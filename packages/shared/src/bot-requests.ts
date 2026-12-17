@@ -1,4 +1,11 @@
 import { z } from 'zod';
+import { escapeXmlTagNames, parseKvTagHeader, sanitizeEnvelopeHeaderLine } from './bot-envelope';
+import {
+  isPlainRecord,
+  normalizeBoundedText,
+  normalizeNonNegativeTimestamp,
+  selectPrunableIds,
+} from './bot-normalize';
 import type { BotId, SessionId } from './ids';
 
 const BOT_COLLAB_REQUEST_VERSION = 1 as const;
@@ -23,6 +30,11 @@ export const BOT_COLLAB_REQUEST_STATUSES = [
 ] as const;
 
 export type BotCollabRequestStatus = (typeof BOT_COLLAB_REQUEST_STATUSES)[number];
+
+export const toRequesterVisibleCollabStatus = (
+  status: BotCollabRequestStatus
+): Exclude<BotCollabRequestStatus, 'draft_ready'> =>
+  status === 'draft_ready' ? 'running' : status;
 
 /**
  * Cross-member Bot collaboration request stored in Workspace Flock
@@ -67,37 +79,6 @@ export type BotCollabRequestDoc = {
   readonly decidedAt?: number;
   readonly completedAt?: number;
 };
-
-export type BotCollabRequestAction =
-  | {
-      readonly kind: 'approve';
-      readonly toBotId: BotId;
-      readonly requestId: string;
-      readonly reviewBeforeSend?: boolean;
-    }
-  | {
-      readonly kind: 'reject';
-      readonly toBotId: BotId;
-      readonly requestId: string;
-      readonly reason?: string;
-    }
-  | {
-      readonly kind: 'read_draft';
-      readonly toBotId: BotId;
-      readonly requestId: string;
-    }
-  | {
-      readonly kind: 'send_draft';
-      readonly toBotId: BotId;
-      readonly requestId: string;
-      readonly replyText: string;
-    }
-  | {
-      readonly kind: 'cancel_draft';
-      readonly toBotId: BotId;
-      readonly requestId: string;
-      readonly reason?: string;
-    };
 
 const BotIdFieldSchema = z
   .string()
@@ -148,19 +129,9 @@ export const BotCollabRequestActionSchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
+export type BotCollabRequestAction = Readonly<z.infer<typeof BotCollabRequestActionSchema>>;
+
 const VALID_STATUSES = new Set<string>(BOT_COLLAB_REQUEST_STATUSES);
-
-const normalizeBounded = (raw: unknown, maxChars: number): string | undefined => {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length > maxChars ? trimmed.slice(0, maxChars).trimEnd() : trimmed;
-};
-
-const normalizeTimestamp = (raw: unknown, fallback?: number): number | undefined => {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw;
-  return fallback;
-};
 
 const isTerminalBotCollabRequestStatus = (status: BotCollabRequestStatus): boolean =>
   status === 'completed' || status === 'rejected' || status === 'failed' || status === 'cancelled';
@@ -176,20 +147,19 @@ export const normalizeBotCollabRequestDoc = (
   raw: unknown,
   fallbackId?: string
 ): BotCollabRequestDoc | undefined => {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  if (r.v !== BOT_COLLAB_REQUEST_VERSION) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
+  if (raw.v !== BOT_COLLAB_REQUEST_VERSION) return undefined;
 
-  const id = normalizeBotCollabRequestId(r.id ?? fallbackId);
-  const toBotId = normalizeBounded(r.toBotId, 200);
-  const toOwnerUserId = normalizeBounded(r.toOwnerUserId, 200);
-  const toBotName = normalizeBounded(r.toBotName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
-  const fromUserId = normalizeBounded(r.fromUserId, 200);
-  const fromSessionId = normalizeBounded(r.fromSessionId, 200);
-  const prompt = normalizeBounded(r.prompt, BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS);
+  const id = normalizeBotCollabRequestId(raw.id ?? fallbackId);
+  const toBotId = normalizeBoundedText(raw.toBotId, 200);
+  const toOwnerUserId = normalizeBoundedText(raw.toOwnerUserId, 200);
+  const toBotName = normalizeBoundedText(raw.toBotName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
+  const fromUserId = normalizeBoundedText(raw.fromUserId, 200);
+  const fromSessionId = normalizeBoundedText(raw.fromSessionId, 200);
+  const prompt = normalizeBoundedText(raw.prompt, BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS);
   const status =
-    typeof r.status === 'string' && VALID_STATUSES.has(r.status)
-      ? (r.status as BotCollabRequestStatus)
+    typeof raw.status === 'string' && VALID_STATUSES.has(raw.status)
+      ? (raw.status as BotCollabRequestStatus)
       : undefined;
 
   if (
@@ -205,17 +175,20 @@ export const normalizeBotCollabRequestDoc = (
     return undefined;
   }
 
-  const toOwnerName = normalizeBounded(r.toOwnerName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
-  const fromUserName = normalizeBounded(r.fromUserName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
-  const fromBotId = normalizeBounded(r.fromBotId, 200);
-  const executionSessionId = normalizeBounded(r.executionSessionId, 200);
-  const replyText = normalizeBounded(r.replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
-  const rejectionReason = normalizeBounded(r.rejectionReason, BOT_COLLAB_REQUEST_REASON_MAX_CHARS);
-  const error = normalizeBounded(r.error, BOT_COLLAB_REQUEST_ERROR_MAX_CHARS);
-  const createdAt = normalizeTimestamp(r.createdAt, 0) ?? 0;
-  const updatedAt = normalizeTimestamp(r.updatedAt, createdAt) ?? createdAt;
-  const decidedAt = normalizeTimestamp(r.decidedAt);
-  const completedAt = normalizeTimestamp(r.completedAt);
+  const toOwnerName = normalizeBoundedText(raw.toOwnerName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
+  const fromUserName = normalizeBoundedText(raw.fromUserName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
+  const fromBotId = normalizeBoundedText(raw.fromBotId, 200);
+  const executionSessionId = normalizeBoundedText(raw.executionSessionId, 200);
+  const replyText = normalizeBoundedText(raw.replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
+  const rejectionReason = normalizeBoundedText(
+    raw.rejectionReason,
+    BOT_COLLAB_REQUEST_REASON_MAX_CHARS
+  );
+  const error = normalizeBoundedText(raw.error, BOT_COLLAB_REQUEST_ERROR_MAX_CHARS);
+  const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
+  const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
+  const decidedAt = normalizeNonNegativeTimestamp(raw.decidedAt);
+  const completedAt = normalizeNonNegativeTimestamp(raw.completedAt);
 
   return {
     v: 1,
@@ -230,8 +203,8 @@ export const normalizeBotCollabRequestDoc = (
     ...(fromBotId ? { fromBotId: fromBotId as BotId } : {}),
     prompt,
     status,
-    ...(r.reviewBeforeSend === true ? { reviewBeforeSend: true } : {}),
-    ...(r.wakeOnSettle === true ? { wakeOnSettle: true } : {}),
+    ...(raw.reviewBeforeSend === true ? { reviewBeforeSend: true } : {}),
+    ...(raw.wakeOnSettle === true ? { wakeOnSettle: true } : {}),
     ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
     ...(replyText ? { replyText } : {}),
     ...(rejectionReason ? { rejectionReason } : {}),
@@ -251,14 +224,13 @@ export const normalizeBotCollabRequestDoc = (
 export const selectPrunableCollabRequestIds = (
   requests: Readonly<Record<string, BotCollabRequestDoc>>,
   maxRetained: number = BOT_COLLAB_REQUEST_RETENTION_LIMIT
-): string[] => {
-  const settled = Object.values(requests)
-    .filter((item) => isTerminalBotCollabRequestStatus(item.status))
-    .sort((left, right) => right.updatedAt - left.updatedAt || right.id.localeCompare(left.id));
-  const limit = Math.max(0, Math.floor(maxRetained));
-  if (settled.length <= limit) return [];
-  return settled.slice(limit).map((item) => item.id);
-};
+): string[] =>
+  selectPrunableIds(
+    Object.values(requests),
+    (item) => isTerminalBotCollabRequestStatus(item.status),
+    maxRetained,
+    'keep-newest'
+  );
 
 export type BotCollabResultWakeStatus = 'completed' | 'rejected' | 'failed';
 
@@ -290,23 +262,17 @@ const VALID_WAKE_STATUSES = new Set<string>(['completed', 'rejected', 'failed'])
 const COLLAB_WAKE_TAG_RE =
   /<(\/?)(bot_collab_result_wake|original_prompt|colleague_reply|rejection_reason|error)\b/gi;
 
-const sanitizeWakeHeaderLine = (value: string | undefined, maxLen: number): string | undefined => {
-  const collapsed = value?.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
-  if (!collapsed) return undefined;
-  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
-};
-
-const escapeWakeSectionBody = (value: string): string =>
-  value.replace(COLLAB_WAKE_TAG_RE, '&lt;$1$2');
-
 /**
  * Formats a strictly factual synthetic wake message delivered to the requester's
  * Primary Bot once an agent-initiated colleague collaboration request settles.
  * Hidden from the human chat stream via `parseBotCollabResultWakePrompt`.
  */
 export function buildBotCollabResultWakePrompt(payload: BotCollabResultWakePayload): string {
-  const toBotName = sanitizeWakeHeaderLine(payload.toBotName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
-  const toOwnerName = sanitizeWakeHeaderLine(
+  const toBotName = sanitizeEnvelopeHeaderLine(
+    payload.toBotName,
+    BOT_COLLAB_REQUEST_NAME_MAX_CHARS
+  );
+  const toOwnerName = sanitizeEnvelopeHeaderLine(
     payload.toOwnerName,
     BOT_COLLAB_REQUEST_NAME_MAX_CHARS
   );
@@ -319,19 +285,23 @@ export function buildBotCollabResultWakePrompt(payload: BotCollabResultWakePaylo
     ...(toOwnerName ? [`to_owner_name: ${toOwnerName}`] : []),
     `status: ${payload.status}`,
     '<original_prompt>',
-    escapeWakeSectionBody(payload.prompt),
+    escapeXmlTagNames(payload.prompt, COLLAB_WAKE_TAG_RE),
     '</original_prompt>',
   ];
   if (payload.status === 'completed' && payload.replyText?.trim()) {
-    lines.push('<colleague_reply>', escapeWakeSectionBody(payload.replyText), '</colleague_reply>');
+    lines.push(
+      '<colleague_reply>',
+      escapeXmlTagNames(payload.replyText, COLLAB_WAKE_TAG_RE),
+      '</colleague_reply>'
+    );
   } else if (payload.status === 'rejected' && payload.rejectionReason?.trim()) {
     lines.push(
       '<rejection_reason>',
-      escapeWakeSectionBody(payload.rejectionReason),
+      escapeXmlTagNames(payload.rejectionReason, COLLAB_WAKE_TAG_RE),
       '</rejection_reason>'
     );
   } else if (payload.status === 'failed' && payload.error?.trim()) {
-    lines.push('<error>', escapeWakeSectionBody(payload.error), '</error>');
+    lines.push('<error>', escapeXmlTagNames(payload.error, COLLAB_WAKE_TAG_RE), '</error>');
   }
   lines.push(COLLAB_RESULT_WAKE_CLOSE);
   return lines.join('\n');
@@ -348,16 +318,7 @@ export function parseBotCollabResultWakePrompt(text: string): ParsedBotCollabRes
   );
   const sectionStart = inner.indexOf('\n<original_prompt>\n');
   const headerBlock = sectionStart >= 0 ? inner.slice(0, sectionStart) : inner;
-  const fields = new Map<string, string>();
-  for (const rawLine of headerBlock.split('\n')) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('<')) continue;
-    const sep = line.indexOf(':');
-    if (sep <= 0) continue;
-    const key = line.slice(0, sep).trim();
-    const val = line.slice(sep + 1).trim();
-    if (key && val) fields.set(key, val);
-  }
+  const fields = parseKvTagHeader(headerBlock);
 
   const requestId = fields.get('request_id');
   const toBotId = fields.get('to_bot_id') as BotId | undefined;

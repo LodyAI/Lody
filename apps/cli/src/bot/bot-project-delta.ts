@@ -1,8 +1,9 @@
 import {
+  buildBotPrSignature,
   deriveSessionPullRequestReadiness,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
-  normalizeSessionTurnInputConfig,
+  parseGitHubPullRequestUrl,
   readMessageAuthor,
   resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
@@ -13,7 +14,9 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { SessionHistoryReader, SessionTurn } from '@lody/shared/session-data';
+import { mapWithConcurrency } from '@/lib/bounded-concurrency';
 import type { BotCursorStorePort, BotReadCursorInput } from '@/orchestration/operation-store';
+import { escapeXmlAttr, extractTurnPlainText, truncatePlainText } from './bot-text-utils';
 
 const MAX_DELTA_TAIL_READ_SESSIONS = 6;
 const MAX_DELTA_CONCURRENT_READS = 4;
@@ -21,55 +24,6 @@ const MAX_TAIL_DIRECTORY_TURNS = 16;
 const MAX_DIRECT_EXCHANGES_PER_SESSION = 4;
 const MAX_EXCERPT_CHARS = 240;
 const MAX_DELTA_BLOCK_CHARS = 4096;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-function truncatePlainText(raw: string, maxChars: number): string {
-  const normalized = raw.replace(/\s+/g, ' ').trim();
-  if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function escapeXmlAttr(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-function extractTurnPlainText(turn: SessionTurn): string {
-  const parts: string[] = [];
-  for (const item of turn.items ?? []) {
-    if (!isRecord(item)) continue;
-    if (item.type === 'text' && typeof item.text === 'string' && item.text.trim().length > 0) {
-      parts.push(item.text.trim());
-    }
-  }
-  if (parts.length > 0) return parts.join('\n');
-  if (turn.role === 'user') {
-    const config = normalizeSessionTurnInputConfig(turn.inputConfig);
-    return config?.prompt?.trim() ?? '';
-  }
-  return '';
-}
-
-function parseGithubPullSlug(url: string): string {
-  try {
-    const parsed = new URL(url);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    if (segments.length >= 4 && segments[2] === 'pull') {
-      const num = Number(segments[3]);
-      if (Number.isSafeInteger(num) && num > 0) {
-        return `${segments[0]}/${segments[1]}#${num}`;
-      }
-    }
-  } catch {
-    return url;
-  }
-  return url;
-}
 
 function createdEpochMs(meta: Pick<SessionMeta, 'createdAt'>): number {
   if (!meta.createdAt) return 0;
@@ -85,21 +39,24 @@ function latestActivityEpochMs(meta: SessionMeta): number {
   return Math.max(msgAt, createdEpochMs(meta));
 }
 
-function resolveWorkItemId(meta: SessionMeta): string {
-  const explicit = meta.workItemId?.trim();
-  return explicit && explicit.length > 0 ? explicit : meta.id;
+function readSessionActivityFlags(
+  meta: SessionMeta,
+  latestAt: number
+): { accepted: boolean; awaiting: boolean } {
+  return {
+    accepted:
+      Boolean(meta.isArchived) ||
+      (typeof meta.botTaskAcceptedAt === 'number' && meta.botTaskAcceptedAt >= latestAt),
+    awaiting: typeof meta.awaitingUserSince === 'number' && meta.awaitingUserSince > 0,
+  };
 }
 
 function buildStatusSignature(meta: SessionMeta, workItemDoc: BotWorkItemDoc | undefined): string {
-  const latestAt = latestActivityEpochMs(meta);
-  const accepted =
-    Boolean(meta.isArchived) ||
-    (typeof meta.botTaskAcceptedAt === 'number' && meta.botTaskAcceptedAt >= latestAt);
-  const awaiting = typeof meta.awaitingUserSince === 'number' && meta.awaitingUserSince > 0;
+  const { accepted, awaiting } = readSessionActivityFlags(meta, latestActivityEpochMs(meta));
   const mode = workItemDoc?.mode ?? 'delegated';
   const role = meta.workItemRole?.trim() ?? '';
   return JSON.stringify({
-    wi: resolveWorkItemId(meta),
+    wi: resolveEffectiveWorkItemId(meta),
     role,
     mode,
     accepted,
@@ -111,27 +68,21 @@ function buildStatusSignature(meta: SessionMeta, workItemDoc: BotWorkItemDoc | u
 function buildPrSignature(meta: SessionMeta): string {
   const prs = meta.pullRequests ?? [];
   if (prs.length === 0) return '';
-  const entries = prs
-    .map((pr) => {
-      const state = meta.pullRequestState?.[pr.url] ?? null;
-      const readiness = pr.status === 'open' ? deriveSessionPullRequestReadiness(state) : null;
-      return {
-        url: pr.url.trim().toLowerCase(),
-        status: pr.status,
-        readiness: readiness ?? '',
-        ci: state?.s ?? '',
-        merge: state?.m ?? '',
-      };
-    })
-    .sort((a, b) => a.url.localeCompare(b.url));
-  return JSON.stringify(entries);
+  return buildBotPrSignature(
+    prs.map((pr) => ({
+      url: pr.url,
+      status: pr.status,
+      state: meta.pullRequestState?.[pr.url] ?? null,
+    }))
+  );
 }
 
 function formatPrSummaryList(meta: SessionMeta): string[] {
   const prs = meta.pullRequests ?? [];
   const out: string[] = [];
   for (const pr of prs) {
-    const slug = parseGithubPullSlug(pr.url);
+    const parsedPr = parseGitHubPullRequestUrl(pr.url);
+    const slug = parsedPr ? `${parsedPr.repoFullName}#${parsedPr.prNumber}` : pr.url;
     const state = meta.pullRequestState?.[pr.url] ?? null;
     const details: string[] = [pr.status];
     if (state?.s === 's') details.push('ci:pass');
@@ -197,8 +148,8 @@ export async function extractChildDirectTailSummary(args: {
   let hasNonBotUserTurn = false;
 
   for (let i = 0; i < turns.length; i += 1) {
-    const turn = turns[i]!;
-    if (turn.role !== 'user') continue;
+    const turn = turns[i];
+    if (!turn || turn.role !== 'user') continue;
     const author = readMessageAuthor(turn.author);
     if (author?.kind === 'agent' && author.sessionId === args.coordinatorSessionId) {
       continue;
@@ -209,7 +160,8 @@ export async function extractChildDirectTailSummary(args: {
 
     let assistantRaw = '';
     for (let j = i + 1; j < turns.length; j += 1) {
-      const nextTurn = turns[j]!;
+      const nextTurn = turns[j];
+      if (!nextTurn) continue;
       if (nextTurn.role === 'user') break;
       if (nextTurn.role === 'assistant') {
         const text = extractTurnPlainText(nextTurn);
@@ -229,25 +181,6 @@ export async function extractChildDirectTailSummary(args: {
     directExchanges: exchanges.slice(-MAX_DIRECT_EXCHANGES_PER_SESSION),
     hasNonBotUserTurn,
   };
-}
-
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T) => Promise<R>
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (nextIndex < items.length) {
-      const current = nextIndex;
-      nextIndex += 1;
-      results[current] = await worker(items[current]!);
-    }
-  });
-  await Promise.all(runners);
-  return results;
 }
 
 /**
@@ -360,14 +293,10 @@ export async function resolveBotProjectFactsDelta(args: {
       meta.latestUserMsgId && meta.latestUserMsgId !== prior?.latestUserMsgId
     );
     const prChanged = prior ? prSignature !== prior.prSignature : prSignature.length > 0;
+    const { accepted, awaiting } = readSessionActivityFlags(meta, activityAt);
     const statusChanged = prior
       ? statusSignature !== prior.statusSignature
-      : Boolean(
-          meta.isArchived ||
-          (typeof meta.botTaskAcceptedAt === 'number' && meta.botTaskAcceptedAt >= activityAt) ||
-          (typeof meta.awaitingUserSince === 'number' && meta.awaitingUserSince > 0) ||
-          workItemDoc?.mode === 'direct'
-        );
+      : accepted || awaiting || workItemDoc?.mode === 'direct';
 
     if (msgChanged || prChanged || statusChanged) {
       candidates.push({
@@ -394,13 +323,14 @@ export async function resolveBotProjectFactsDelta(args: {
   const tailTargetIds = new Set(tailTargets.map((c) => c.meta.id));
   const tailSummaries = new Map<string, ChildDirectTailSummary>();
 
-  if (tailTargets.length > 0 && args.readChildTail) {
+  const readChildTail = args.readChildTail;
+  if (tailTargets.length > 0 && readChildTail) {
     const loaded = await mapWithConcurrency(
       tailTargets,
       MAX_DELTA_CONCURRENT_READS,
       async (candidate) => {
         try {
-          const summary = await args.readChildTail!(
+          const summary = await readChildTail(
             candidate.meta.id,
             candidate.priorCursor?.latestUserMsgId
           );
@@ -440,11 +370,7 @@ export async function resolveBotProjectFactsDelta(args: {
     const uri = `lody://session/${meta.id}?workspace=${args.workspaceId}`;
     const mode = workItemDoc?.mode ?? 'delegated';
     const title = truncatePlainText(workItemDoc?.title || meta.title || meta.id, 100);
-    const latestAt = candidate.activityAt;
-    const accepted =
-      Boolean(meta.isArchived) ||
-      (typeof meta.botTaskAcceptedAt === 'number' && meta.botTaskAcceptedAt >= latestAt);
-    const awaiting = typeof meta.awaitingUserSince === 'number' && meta.awaitingUserSince > 0;
+    const { accepted, awaiting } = readSessionActivityFlags(meta, candidate.activityAt);
     const stateLabel = accepted ? 'accepted' : awaiting ? 'awaiting_user' : 'active';
 
     const attrs = [
@@ -553,8 +479,9 @@ export async function resolveBotProjectFactsDelta(args: {
 
   let deltaText = '';
   if (candidateBlocks.length > 0 || standaloneBlocks.length > 0) {
-    const assembled: string[] = ['<project_facts_delta>'];
-    let currentLen = assembled[0]!.length + '\n</project_facts_delta>'.length;
+    const openTag = '<project_facts_delta>';
+    const assembled: string[] = [openTag];
+    let currentLen = openTag.length + '\n</project_facts_delta>'.length;
     for (const { cursor, block } of standaloneBlocks) {
       if (currentLen + block.length + 1 > MAX_DELTA_BLOCK_CHARS) break;
       assembled.push(block);

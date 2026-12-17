@@ -1,4 +1,5 @@
 import {
+  BOT_WAKE_DEBOUNCE_MS,
   deriveSessionPullRequestReadiness,
   isFreshLodyPresenceState,
   isSessionOwnedByBotWorkItems,
@@ -22,7 +23,7 @@ import { pullRequestCheckpointId } from '../sources/pull-requests';
 import type { AutomationLedger } from '../storage/ledger';
 
 export const BOT_WORK_ITEMS_RESOURCE = 'bot.workItems';
-export const BOT_WAKE_DEBOUNCE_MS = 4_000;
+export { BOT_WAKE_DEBOUNCE_MS };
 const MAX_OBSERVED_WORK_ITEMS = 64;
 
 export type ObservedBotPullRequest = {

@@ -1,6 +1,5 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { constants, createReadStream } from 'node:fs';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import {
   SESSION_FILE_MAX_COUNT,
@@ -13,15 +12,20 @@ import {
   type SessionImagePayload,
   type WorkspaceId,
 } from '@lody/shared';
+import { collectMessageAttachmentPayloads } from '@/orchestration/coordinator-model';
+import { type SessionInputAttachment } from './session-input-content';
+import { type SessionAttachmentTransfer } from './session-attachment-transfer';
+import {
+  ATTACHMENTS_DIR_RELATIVE,
+  buildAttachmentFileName,
+  sha256Hex,
+} from './session-file-attachments';
+import { prepareSessionInputAttachments } from './session-input-attachments';
 
 export type AttachmentHistoryTurn = {
   readonly role?: string;
   readonly items?: readonly unknown[];
 };
-import { type SessionInputAttachment } from './session-input-content';
-import { type SessionAttachmentTransfer } from './session-attachment-transfer';
-import { ATTACHMENTS_DIR_RELATIVE } from './session-file-attachments';
-import { prepareSessionInputAttachments } from './session-input-attachments';
 
 export type ParsedAttachmentReference = {
   kind: 'image' | 'file';
@@ -33,10 +37,9 @@ const ATTACHMENT_REF_RE = /^(image|file):([A-Za-z0-9._-]+)$/;
 export const parseAttachmentReference = (input: string): ParsedAttachmentReference | null => {
   const match = ATTACHMENT_REF_RE.exec(input.trim());
   if (!match) return null;
-  return {
-    kind: match[1] as 'image' | 'file',
-    id: match[2]!,
-  };
+  const [, kind, id] = match;
+  if ((kind !== 'image' && kind !== 'file') || !id) return null;
+  return { kind, id };
 };
 
 const toReusedImageBlock = (
@@ -68,30 +71,12 @@ const toReusedFileBlock = (
 const collectTurnAttachmentBlocks = (
   turn: AttachmentHistoryTurn,
   ownerSessionId: SessionId
-): SessionInputAttachment[] => {
-  const blocks: SessionInputAttachment[] = [];
-  for (const rawItem of turn.items ?? []) {
-    if (!rawItem || typeof rawItem !== 'object') continue;
-    const item = rawItem as MessageContent;
-    if (item.type === 'image') {
-      blocks.push(toReusedImageBlock(item, ownerSessionId));
-    } else if (item.type === 'image_group') {
-      for (const image of item.images) {
-        blocks.push(toReusedImageBlock(image, ownerSessionId));
-      }
-    } else if (item.type === 'file') {
-      blocks.push(toReusedFileBlock(item, ownerSessionId));
-    } else if (item.type === 'bot_message') {
-      for (const image of item.images ?? []) {
-        blocks.push(toReusedImageBlock(image, ownerSessionId));
-      }
-      for (const file of item.files ?? []) {
-        blocks.push(toReusedFileBlock(file, ownerSessionId));
-      }
-    }
-  }
-  return blocks;
-};
+): SessionInputAttachment[] =>
+  collectMessageAttachmentPayloads(turn.items ?? []).map((entry) =>
+    entry.kind === 'image'
+      ? toReusedImageBlock(entry.payload, ownerSessionId)
+      : toReusedFileBlock(entry.payload, ownerSessionId)
+  );
 
 const matchesReference = (
   block: SessionInputAttachment,
@@ -126,11 +111,13 @@ const findDelegatedAttachmentSource = (
       if (!rawItem || typeof rawItem !== 'object') continue;
       const completions = iterOperationCompletions(rawItem as MessageContent);
       for (let cIndex = completions.length - 1; cIndex >= 0; cIndex -= 1) {
-        const opItems = extractCompletionItems(completions[cIndex]!.completion);
+        const completion = completions[cIndex];
+        if (!completion) continue;
+        const opItems = extractCompletionItems(completion.completion);
         for (let rIndex = opItems.length - 1; rIndex >= 0; rIndex -= 1) {
-          const result = opItems[rIndex]!;
+          const result = opItems[rIndex];
           if (
-            result.status === 'succeeded' &&
+            result?.status === 'succeeded' &&
             result.output?.attachments?.some((attachment) => attachment.ref === rawRef)
           ) {
             return {
@@ -154,19 +141,71 @@ const isBlockTransportCompatible = (
   return block.machineId === targetMachineId;
 };
 
-const sha256File = async (filePath: string): Promise<string> => {
-  const hash = crypto.createHash('sha256');
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex').toLowerCase();
-};
-
-const attachmentPrefix = (id: string): string =>
-  `${id.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8) || 'file'}-`;
+const attachmentPrefix = (id: string): string => buildAttachmentFileName(id, 'x').slice(0, -1);
 
 const attachmentBlockKey = (block: SessionInputAttachment): string =>
   block.type === 'image' ? `image:${block.imageId}` : `file:${block.fileId}`;
+
+/**
+ * Opens a non-empty regular file without following symlinks and hashes via the
+ * same open descriptor to avoid a stat-then-reopen TOCTOU race.
+ */
+const openVerifiedRegularAttachment = async <T>(
+  filePath: string,
+  fn: (file: { readonly size: number; readonly readSha256: () => Promise<string> }) => Promise<T>
+): Promise<T | undefined> => {
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(
+      filePath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+  } catch {
+    return undefined;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size <= 0) return undefined;
+    let cachedSha256: string | undefined;
+    return await fn({
+      size: stat.size,
+      readSha256: async () => {
+        cachedSha256 ??= sha256Hex(await handle.readFile()).toLowerCase();
+        return cachedSha256;
+      },
+    });
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+};
+
+const uploadPendingAttachments = async (args: {
+  uploadEntries: ReadonlyArray<{ index: number; input: string }>;
+  resolved: Map<number, SessionInputAttachment>;
+  cwd: string;
+  workspaceId: WorkspaceId;
+  targetSessionId: SessionId;
+  sourceMachineId: MachineId;
+  targetMachineId?: MachineId;
+  relay?: SessionAttachmentTransfer;
+}): Promise<void> => {
+  if (args.uploadEntries.length === 0) return;
+  const uploaded = await prepareSessionInputAttachments({
+    paths: args.uploadEntries.map((entry) => entry.input),
+    cwd: args.cwd,
+    workspaceId: args.workspaceId,
+    sessionId: args.targetSessionId,
+    sourceMachineId: args.sourceMachineId,
+    targetMachineId: args.targetMachineId ?? args.sourceMachineId,
+    ...(args.relay ? { relay: args.relay } : {}),
+  });
+  args.uploadEntries.forEach((entry, uploadedIndex) => {
+    const attachment = uploaded[uploadedIndex];
+    if (attachment) args.resolved.set(entry.index, attachment);
+  });
+};
 
 const findMaterializedAttachmentPath = async (args: {
   block: SessionInputAttachment;
@@ -191,29 +230,13 @@ const findMaterializedAttachmentPath = async (args: {
   for (const name of entries) {
     if (!name.startsWith(prefix)) continue;
     const candidate = path.join(attachmentsRoot, name);
-    try {
-      const handle = await fs.open(
-        candidate,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    const matched = await openVerifiedRegularAttachment(candidate, async ({ size, readSha256 }) => {
+      if (size !== args.block.sizeBytes) return false;
+      return (
+        args.block.type === 'image' || (await readSha256()) === args.block.sha256.toLowerCase()
       );
-      let statSize: number;
-      try {
-        const stat = await handle.stat();
-        if (!stat.isFile() || stat.size !== args.block.sizeBytes) continue;
-        statSize = stat.size;
-      } finally {
-        await handle.close();
-      }
-      if (args.block.type === 'file') {
-        const digest = await sha256File(candidate);
-        if (digest !== args.block.sha256.toLowerCase()) continue;
-      }
-      if (statSize > 0) {
-        return path.join(ATTACHMENTS_DIR_RELATIVE, name);
-      }
-    } catch {
-      continue;
-    }
+    });
+    if (matched) return path.join(ATTACHMENTS_DIR_RELATIVE, name);
   }
   return undefined;
 };
@@ -267,20 +290,16 @@ export async function resolveTurnInheritedAttachments(args: {
     }
   }
 
-  if (uploadEntries.length > 0) {
-    const uploaded = await prepareSessionInputAttachments({
-      paths: uploadEntries.map((entry) => entry.input),
-      cwd: args.cwd,
-      workspaceId: args.workspaceId,
-      sessionId: args.targetSessionId,
-      sourceMachineId: args.sourceMachineId,
-      targetMachineId: args.targetMachineId ?? args.sourceMachineId,
-      ...(args.relay ? { relay: args.relay } : {}),
-    });
-    uploadEntries.forEach((entry, uploadedIndex) => {
-      resolved.set(entry.index, uploaded[uploadedIndex]!);
-    });
-  }
+  await uploadPendingAttachments({
+    uploadEntries,
+    resolved,
+    cwd: args.cwd,
+    workspaceId: args.workspaceId,
+    targetSessionId: args.targetSessionId,
+    sourceMachineId: args.sourceMachineId,
+    targetMachineId: args.targetMachineId,
+    relay: args.relay,
+  });
 
   return deduped.flatMap((_, index) => {
     const entry = resolved.get(index);
@@ -317,48 +336,23 @@ const tryReuseMaterializedPath = async (args: {
     return undefined;
   }
 
-  let statSize: number;
-  try {
-    const handle = await fs.open(
-      absolutePath,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-    );
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size <= 0) return undefined;
-      statSize = stat.size;
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return undefined;
-  }
-
-  let computedSha256: string | undefined;
-  for (let turnIndex = args.callerHistory.length - 1; turnIndex >= 0; turnIndex -= 1) {
-    const blocks = collectTurnAttachmentBlocks(
-      args.callerHistory[turnIndex]!,
-      args.callerSessionId
-    );
-    for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex -= 1) {
-      const block = blocks[blockIndex]!;
-      if (!isBlockTransportCompatible(block, args.targetMachineId)) continue;
-      if (block.type === 'file') {
-        if (!relative.startsWith(attachmentPrefix(block.fileId)) || block.sizeBytes !== statSize) {
-          continue;
-        }
-        computedSha256 ??= await sha256File(absolutePath);
-        if (computedSha256 === block.sha256.toLowerCase()) {
-          return block;
-        }
-      } else {
-        if (relative.startsWith(attachmentPrefix(block.imageId)) && block.sizeBytes === statSize) {
+  return await openVerifiedRegularAttachment(absolutePath, async ({ size, readSha256 }) => {
+    for (let turnIndex = args.callerHistory.length - 1; turnIndex >= 0; turnIndex -= 1) {
+      const turn = args.callerHistory[turnIndex];
+      if (!turn) continue;
+      const blocks = collectTurnAttachmentBlocks(turn, args.callerSessionId);
+      for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex -= 1) {
+        const block = blocks[blockIndex];
+        if (!block || !isBlockTransportCompatible(block, args.targetMachineId)) continue;
+        const id = block.type === 'file' ? block.fileId : block.imageId;
+        if (!relative.startsWith(attachmentPrefix(id)) || block.sizeBytes !== size) continue;
+        if (block.type === 'image' || (await readSha256()) === block.sha256.toLowerCase()) {
           return block;
         }
       }
     }
-  }
-  return undefined;
+    return undefined;
+  });
 };
 
 /**
@@ -407,10 +401,13 @@ export async function resolveOrPrepareSessionAttachments(args: {
       let found: SessionInputAttachment | undefined;
 
       for (let turnIndex = history.length - 1; turnIndex >= 0 && !found; turnIndex -= 1) {
-        const blocks = collectTurnAttachmentBlocks(history[turnIndex]!, args.callerSessionId);
+        const turn = history[turnIndex];
+        if (!turn) continue;
+        const blocks = collectTurnAttachmentBlocks(turn, args.callerSessionId);
         for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex -= 1) {
-          if (matchesReference(blocks[blockIndex]!, ref)) {
-            found = blocks[blockIndex];
+          const block = blocks[blockIndex];
+          if (block && matchesReference(block, ref)) {
+            found = block;
             break;
           }
         }
@@ -444,38 +441,36 @@ export async function resolveOrPrepareSessionAttachments(args: {
       continue;
     }
 
-    {
-      const history = await getCallerHistory();
-      const reused = await tryReuseMaterializedPath({
-        input: trimmed,
-        containWithin: args.containWithin ?? args.cwd,
-        callerSessionId: args.callerSessionId,
-        callerHistory: history,
-        targetMachineId: args.targetMachineId,
-      });
-      if (reused) {
-        resolved.set(index, reused);
-        continue;
-      }
+    const history = await getCallerHistory();
+    const reused = await tryReuseMaterializedPath({
+      input: trimmed,
+      containWithin: args.containWithin ?? args.cwd,
+      callerSessionId: args.callerSessionId,
+      callerHistory: history,
+      targetMachineId: args.targetMachineId,
+    });
+    if (reused) {
+      resolved.set(index, reused);
+      continue;
     }
 
     uploadEntries.push({ index, input: rawInput });
   }
 
-  if (uploadEntries.length > 0) {
-    const uploaded = await prepareSessionInputAttachments({
-      paths: uploadEntries.map((entry) => entry.input),
-      cwd: args.cwd,
-      workspaceId: args.workspaceId,
-      sessionId: args.targetSessionId,
-      sourceMachineId: args.sourceMachineId,
-      targetMachineId: args.targetMachineId ?? args.sourceMachineId,
-      ...(args.relay ? { relay: args.relay } : {}),
-    });
-    uploadEntries.forEach((entry, uploadedIndex) => {
-      resolved.set(entry.index, uploaded[uploadedIndex]!);
-    });
-  }
+  await uploadPendingAttachments({
+    uploadEntries,
+    resolved,
+    cwd: args.cwd,
+    workspaceId: args.workspaceId,
+    targetSessionId: args.targetSessionId,
+    sourceMachineId: args.sourceMachineId,
+    targetMachineId: args.targetMachineId,
+    relay: args.relay,
+  });
 
-  return args.inputs.map((_, index) => resolved.get(index)!);
+  return args.inputs.map((_, index) => {
+    const entry = resolved.get(index);
+    if (!entry) throw new Error(`Missing resolved attachment at index ${index}`);
+    return entry;
+  });
 }

@@ -1061,7 +1061,7 @@ describe('AgentClient session startup', () => {
       },
       { contextKind: 'channel', connectedChannels: ['Feishu / Lark'] }
     );
-    expect(feishuChannelPrompt).toContain('Connected external IM channels: Feishu / Lark');
+    expect(feishuChannelPrompt).not.toContain('Connected external IM channels');
     expect(feishuChannelPrompt).toContain('Call `lody_bot_send_message` IMMEDIATELY');
     expect(feishuChannelPrompt).toContain('processing emoji reaction');
 

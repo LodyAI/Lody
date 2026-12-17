@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isPlainRecord, normalizeBoundedText } from './bot-normalize';
 import { extractLinkedSessionIdsFromText } from './bot-threads';
 import {
   normalizeCardSnapshotTurnBySession,
@@ -133,19 +134,15 @@ export function normalizeBotActionSpecs(raw: unknown): BotActionSpec[] {
 }
 
 export function normalizeBotProactiveCard(raw: unknown): BotProactiveCardSpec | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const record = raw as Record<string, unknown>;
-  const title = typeof record.title === 'string' ? record.title.trim() : '';
+  if (!isPlainRecord(raw)) return undefined;
+  const title = typeof raw.title === 'string' ? raw.title.trim() : '';
   if (!title || title.length > BOT_CARD_TITLE_MAX_CHARS) return undefined;
-  const actions = normalizeBotActionSpecs(record.actions);
+  const actions = normalizeBotActionSpecs(raw.actions);
   if (actions.length === 0) return undefined;
-  const kindParsed = BotCardKindSchema.safeParse(record.kind);
-  const summary =
-    typeof record.summary === 'string' && record.summary.trim().length > 0
-      ? record.summary.trim().slice(0, BOT_CARD_SUMMARY_MAX_CHARS)
-      : undefined;
-  const workItemId = normalizeWorkItemId(record.workItemId);
-  const snapshotTurnBySession = normalizeCardSnapshotTurnBySession(record.snapshotTurnBySession);
+  const kindParsed = BotCardKindSchema.safeParse(raw.kind);
+  const summary = normalizeBoundedText(raw.summary, BOT_CARD_SUMMARY_MAX_CHARS);
+  const workItemId = normalizeWorkItemId(raw.workItemId);
+  const snapshotTurnBySession = normalizeCardSnapshotTurnBySession(raw.snapshotTurnBySession);
   return {
     ...(kindParsed.success ? { kind: kindParsed.data } : {}),
     title,
@@ -157,7 +154,7 @@ export function normalizeBotProactiveCard(raw: unknown): BotProactiveCardSpec | 
 }
 
 export function normalizeBotActionResolutions(raw: unknown): Record<string, BotActionResolution> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (!isPlainRecord(raw)) return {};
   const out: Record<string, BotActionResolution> = {};
   for (const [key, value] of Object.entries(raw)) {
     const trimmedKey = key.trim();

@@ -1,7 +1,19 @@
 import { z } from 'zod';
+import {
+  isPlainRecord,
+  normalizeBoundedText,
+  normalizeNonNegativeTimestamp,
+  selectPrunableIds,
+} from './bot-normalize';
 import { extractLinkedSessionIdsFromText } from './bot-threads';
 import { ConnectorPluginIdSchema, type ConnectorPluginId } from './bot-connectors';
 import type { BotId, SessionId } from './ids';
+import {
+  deriveSessionPullRequestReadiness,
+  type PrStatus,
+  type SessionPullRequestReadiness,
+  type SessionPullRequestStateMeta,
+} from './session-pull-request-meta';
 
 export const WORK_ITEM_ID_MAX_CHARS = 128;
 export const WORK_ITEM_TITLE_MAX_CHARS = 160;
@@ -17,7 +29,9 @@ export const WORK_ITEM_MEMBERS_MAX_COUNT = 32;
 export const BOT_WORK_ITEMS_MAX_COUNT = 500;
 /** Max settled (`done`/accepted/archived) trigger-originated WorkItems retained per Bot in Workspace Flock. */
 export const BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT = 40;
+export const BOT_WAKE_DEBOUNCE_MS = 4_000;
 const BOT_CARD_SNAPSHOT_SESSIONS_MAX_COUNT = 32;
+const BOT_CARD_SNAPSHOT_SESSION_ID_MAX_CHARS = 200;
 const BOT_CARD_SNAPSHOT_TURN_ID_MAX_CHARS = 160;
 
 export const BotCollaborationModeSchema = z.enum(['delegated', 'direct']);
@@ -75,6 +89,12 @@ export type BotWorkItemDoc = {
 };
 
 const WORK_ITEM_ID_PATTERN = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const BOT_SESSION_KEY_PATTERN = /^[a-zA-Z0-9_.:-]+$/;
+
+const normalizePositiveTimestamp = (raw: unknown): number | undefined => {
+  const ts = normalizeNonNegativeTimestamp(raw);
+  return ts !== undefined && ts > 0 ? ts : undefined;
+};
 
 export function normalizeWorkItemId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -89,10 +109,7 @@ export function normalizeWorkItemId(raw: unknown): string | undefined {
 }
 
 export function normalizeWorkItemRole(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.replace(/\s+/g, ' ').trim();
-  if (!trimmed) return undefined;
-  return trimmed.slice(0, WORK_ITEM_ROLE_MAX_CHARS);
+  return normalizeBoundedText(raw, WORK_ITEM_ROLE_MAX_CHARS, { collapseWhitespace: true });
 }
 
 export function normalizeBotExternalRefs(raw: unknown): BotExternalRef[] {
@@ -101,24 +118,16 @@ export function normalizeBotExternalRefs(raw: unknown): BotExternalRef[] {
   const seenUris = new Set<string>();
   for (const item of raw) {
     if (out.length >= WORK_ITEM_EXTERNAL_REFS_MAX_COUNT) break;
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    const kind =
-      typeof rec.kind === 'string' && rec.kind.trim().length > 0
-        ? rec.kind.trim().slice(0, WORK_ITEM_EXTERNAL_REF_KIND_MAX_CHARS)
-        : undefined;
-    const uri =
-      typeof rec.uri === 'string' && rec.uri.trim().length > 0
-        ? rec.uri.trim().slice(0, WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS)
-        : undefined;
+    if (!isPlainRecord(item)) continue;
+    const kind = normalizeBoundedText(item.kind, WORK_ITEM_EXTERNAL_REF_KIND_MAX_CHARS);
+    const uri = normalizeBoundedText(item.uri, WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS);
     if (!kind || !uri || !isHttpOrHttpsUrl(uri)) continue;
     const dedupKey = uri.toLowerCase();
     if (seenUris.has(dedupKey)) continue;
     seenUris.add(dedupKey);
-    const label =
-      typeof rec.label === 'string' && rec.label.trim().length > 0
-        ? rec.label.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS)
-        : undefined;
+    const label = normalizeBoundedText(item.label, WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS, {
+      collapseWhitespace: true,
+    });
     out.push({
       kind,
       uri,
@@ -132,59 +141,43 @@ export function normalizeBotWorkItemDoc(
   raw: unknown,
   fallbackId?: string
 ): BotWorkItemDoc | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const rec = raw as Record<string, unknown>;
-  const id = normalizeWorkItemId(rec.id) ?? normalizeWorkItemId(fallbackId);
+  if (!isPlainRecord(raw)) return undefined;
+  const id = normalizeWorkItemId(raw.id) ?? normalizeWorkItemId(fallbackId);
   if (!id) return undefined;
-  const createdAt =
-    typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) && rec.createdAt > 0
-      ? rec.createdAt
-      : 0;
-  const updatedAt =
-    typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0
-      ? rec.updatedAt
-      : createdAt;
-  const title =
-    typeof rec.title === 'string' && rec.title.trim().length > 0
-      ? rec.title.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_TITLE_MAX_CHARS)
-      : undefined;
-  const stageParsed = BotWorkItemStageSchema.safeParse(rec.stage);
-  const originParsed = BotWorkItemOriginSchema.safeParse(rec.origin);
-  const triggerId =
-    typeof rec.triggerId === 'string' && rec.triggerId.trim().length > 0
-      ? rec.triggerId.trim().slice(0, WORK_ITEM_ID_MAX_CHARS)
-      : undefined;
-  const pluginParsed = ConnectorPluginIdSchema.safeParse(rec.pluginId);
+  const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
+  const updatedAt = normalizePositiveTimestamp(raw.updatedAt) ?? createdAt;
+  const title = normalizeBoundedText(raw.title, WORK_ITEM_TITLE_MAX_CHARS, {
+    collapseWhitespace: true,
+  });
+  const stageParsed = BotWorkItemStageSchema.safeParse(raw.stage);
+  const originParsed = BotWorkItemOriginSchema.safeParse(raw.origin);
+  const triggerId = normalizeBoundedText(raw.triggerId, WORK_ITEM_ID_MAX_CHARS);
+  const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
   const contextSessionId =
-    typeof rec.contextSessionId === 'string' && rec.contextSessionId.trim().length > 0
-      ? (rec.contextSessionId.trim() as SessionId)
+    typeof raw.contextSessionId === 'string' && raw.contextSessionId.trim().length > 0
+      ? (raw.contextSessionId.trim() as SessionId)
       : undefined;
-  const summary =
-    typeof rec.summary === 'string' && rec.summary.trim().length > 0
-      ? rec.summary.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_SUMMARY_MAX_CHARS)
-      : undefined;
-  const progressNote =
-    typeof rec.progressNote === 'string' && rec.progressNote.trim().length > 0
-      ? rec.progressNote.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_PROGRESS_NOTE_MAX_CHARS)
-      : undefined;
-  const pendingAction =
-    typeof rec.pendingAction === 'string' && rec.pendingAction.trim().length > 0
-      ? rec.pendingAction.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_PENDING_ACTION_MAX_CHARS)
-      : undefined;
-  const modeParsed = BotCollaborationModeSchema.safeParse(rec.mode);
+  const summary = normalizeBoundedText(raw.summary, WORK_ITEM_SUMMARY_MAX_CHARS, {
+    collapseWhitespace: true,
+  });
+  const progressNote = normalizeBoundedText(raw.progressNote, WORK_ITEM_PROGRESS_NOTE_MAX_CHARS, {
+    collapseWhitespace: true,
+  });
+  const pendingAction = normalizeBoundedText(
+    raw.pendingAction,
+    WORK_ITEM_PENDING_ACTION_MAX_CHARS,
+    {
+      collapseWhitespace: true,
+    }
+  );
+  const modeParsed = BotCollaborationModeSchema.safeParse(raw.mode);
   const taskNumber =
-    typeof rec.taskNumber === 'number' && Number.isSafeInteger(rec.taskNumber) && rec.taskNumber > 0
-      ? rec.taskNumber
+    typeof raw.taskNumber === 'number' && Number.isSafeInteger(raw.taskNumber) && raw.taskNumber > 0
+      ? raw.taskNumber
       : undefined;
-  const acceptedAt =
-    typeof rec.acceptedAt === 'number' && Number.isFinite(rec.acceptedAt) && rec.acceptedAt > 0
-      ? rec.acceptedAt
-      : undefined;
-  const archivedAt =
-    typeof rec.archivedAt === 'number' && Number.isFinite(rec.archivedAt) && rec.archivedAt > 0
-      ? rec.archivedAt
-      : undefined;
-  const externalRefs = normalizeBotExternalRefs(rec.externalRefs);
+  const acceptedAt = normalizePositiveTimestamp(raw.acceptedAt);
+  const archivedAt = normalizePositiveTimestamp(raw.archivedAt);
+  const externalRefs = normalizeBotExternalRefs(raw.externalRefs);
   return {
     id,
     ...(taskNumber !== undefined ? { taskNumber } : {}),
@@ -207,7 +200,7 @@ export function normalizeBotWorkItemDoc(
 }
 
 export function normalizeBotWorkItemsMap(raw: unknown): Record<string, BotWorkItemDoc> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  if (!isPlainRecord(raw)) return {};
   const out: Record<string, BotWorkItemDoc> = {};
   let count = 0;
   for (const [key, value] of Object.entries(raw)) {
@@ -231,33 +224,37 @@ export function selectPrunableTriggerWorkItemIds(
   items: Readonly<Record<string, BotWorkItemDoc>>,
   maxRetained: number = BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT
 ): string[] {
-  const limit = Math.max(0, Math.floor(maxRetained));
-  const settledTriggerItems = Object.values(items).filter(
+  return selectPrunableIds(
+    Object.values(items).map((item) =>
+      item.updatedAt ? item : { ...item, updatedAt: item.createdAt || 0 }
+    ),
     (item) =>
       item.origin === 'trigger' &&
       (item.stage === 'done' ||
         typeof item.acceptedAt === 'number' ||
-        typeof item.archivedAt === 'number')
+        typeof item.archivedAt === 'number'),
+    maxRetained,
+    'keep-newest'
   );
-  if (settledTriggerItems.length <= limit) return [];
-  settledTriggerItems.sort(
-    (a, b) =>
-      (a.updatedAt || a.createdAt || 0) - (b.updatedAt || b.createdAt || 0) ||
-      a.id.localeCompare(b.id)
-  );
-  return settledTriggerItems.slice(0, settledTriggerItems.length - limit).map((item) => item.id);
 }
 
 export function normalizeCardSnapshotTurnBySession(
   raw: unknown
 ): Record<string, string> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
   const out: Record<string, string> = {};
   let count = 0;
   for (const [rawKey, rawVal] of Object.entries(raw)) {
     if (count >= BOT_CARD_SNAPSHOT_SESSIONS_MAX_COUNT) break;
-    const sessionId = normalizeWorkItemId(rawKey);
-    if (!sessionId || typeof rawVal !== 'string') continue;
+    const sessionId = rawKey.trim();
+    if (
+      !sessionId ||
+      sessionId.length > BOT_CARD_SNAPSHOT_SESSION_ID_MAX_CHARS ||
+      !BOT_SESSION_KEY_PATTERN.test(sessionId) ||
+      typeof rawVal !== 'string'
+    ) {
+      continue;
+    }
     out[sessionId] = rawVal.trim().slice(0, BOT_CARD_SNAPSHOT_TURN_ID_MAX_CHARS);
     count += 1;
   }
@@ -298,17 +295,11 @@ export function isBotCardStaleFromChildActivity(args: {
     }
     return false;
   }
-  if (
-    typeof args.cardCreatedAt === 'number' &&
-    Number.isFinite(args.cardCreatedAt) &&
-    args.cardCreatedAt > 0
-  ) {
+  const cardCreatedAt = normalizePositiveTimestamp(args.cardCreatedAt);
+  if (cardCreatedAt !== undefined) {
     for (const session of args.linkedSessions) {
-      if (
-        typeof session.latestMessageAt === 'number' &&
-        Number.isFinite(session.latestMessageAt) &&
-        session.latestMessageAt > args.cardCreatedAt + 1_000
-      ) {
+      const latestMessageAt = normalizeNonNegativeTimestamp(session.latestMessageAt);
+      if (latestMessageAt !== undefined && latestMessageAt > cardCreatedAt + 1_000) {
         return true;
       }
     }
@@ -369,9 +360,7 @@ export function isSessionOwnedByBotWorkItems(
 }
 
 function workItemSessionCreatedMs(createdAt: string | undefined): number {
-  if (!createdAt) return 0;
-  const parsed = Date.parse(createdAt);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  return createdAt ? (normalizePositiveTimestamp(Date.parse(createdAt)) ?? 0) : 0;
 }
 
 /**
@@ -497,4 +486,38 @@ export function deriveBotWorkItemState(args: {
     return { bucket: 'accepted', stage: 'done' };
   }
   return { bucket: 'review', stage: 'review' };
+}
+
+export type BotPrSignatureInput = {
+  readonly url: string;
+  readonly status: PrStatus;
+  readonly state?: SessionPullRequestStateMeta | null;
+  readonly readiness?: SessionPullRequestReadiness | null;
+};
+
+/**
+ * Canonical PR digest shared by CLI delta cursors and the UI observability
+ * audit so both sides agree on whether a session's pull requests changed.
+ */
+export function buildBotPrSignature(prs: readonly BotPrSignatureInput[]): string {
+  if (prs.length === 0) return '';
+  return JSON.stringify(
+    prs
+      .map((pr) => {
+        const readiness =
+          pr.status === 'open'
+            ? pr.readiness !== undefined
+              ? pr.readiness
+              : deriveSessionPullRequestReadiness(pr.state)
+            : null;
+        return {
+          url: pr.url.trim().toLowerCase(),
+          status: pr.status,
+          readiness: readiness ?? '',
+          ci: pr.state?.s ?? '',
+          merge: pr.state?.m ?? '',
+        };
+      })
+      .sort((a, b) => a.url.localeCompare(b.url))
+  );
 }

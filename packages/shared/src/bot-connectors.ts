@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import { escapeJsonForXmlTag, formatJsonTagEnvelope } from './bot-envelope';
+import {
+  isPlainRecord,
+  normalizeBoundedText,
+  normalizeNonNegativeTimestamp,
+} from './bot-normalize';
 import type { MachineId, SessionId } from './ids';
 
 const CONNECTOR_PLUGIN_IDS = [
@@ -131,23 +137,11 @@ export const BotConnectionDocSchema = z
  * bidirectional Channel conversations and event-driven Triggers without
  * duplicating connections or leaking secrets.
  */
-export interface BotConnectionDoc {
-  id: string;
-  pluginId: ConnectorPluginId;
-  title: string;
-  enabled: boolean;
-  machineId: MachineId;
-  config: BotConnectionConfig;
-  /** Optional non-sensitive account/app identifier formatted by the plugin (e.g. masked App ID or workspace). */
-  accountLabel?: string;
-  remoteBotName?: string;
-  remoteBotId?: string;
-  boundIdentities: BotConnectionIdentityBinding[];
-  lastConnectedAt?: number;
-  lastError?: string;
-  createdAt: number;
-  updatedAt: number;
-}
+export type BotConnectionDoc = Readonly<
+  Omit<z.infer<typeof BotConnectionDocSchema>, 'machineId'> & {
+    machineId: MachineId;
+  }
+>;
 
 export const BotConnectionRuntimeStatusSchema = z
   .object({
@@ -254,33 +248,29 @@ export function maskExternalId(raw: string): string {
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
 }
 
-const isNonNegativeTimestamp = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isFinite(value) && value >= 0;
-
 export function normalizeBotConnectionDoc(
   raw: unknown,
   fallbackId?: string
 ): BotConnectionDoc | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const item = raw as Record<string, unknown>;
+  if (!isPlainRecord(raw)) return undefined;
   const id =
-    typeof item.id === 'string' && item.id.trim()
-      ? item.id.trim()
+    typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim()
       : typeof fallbackId === 'string' && fallbackId.trim()
         ? fallbackId.trim()
         : '';
-  const pluginParsed = ConnectorPluginIdSchema.safeParse(item.pluginId);
-  const configParsed = BotConnectionConfigSchema.safeParse(item.config);
+  const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
+  const configParsed = BotConnectionConfigSchema.safeParse(raw.config);
   const machineId =
-    typeof item.machineId === 'string' && item.machineId.trim()
-      ? (item.machineId.trim() as MachineId)
+    typeof raw.machineId === 'string' && raw.machineId.trim()
+      ? (raw.machineId.trim() as MachineId)
       : '';
   if (!id || !pluginParsed.success || !configParsed.success || !machineId) return undefined;
   if (configParsed.data.pluginId !== pluginParsed.data) return undefined;
 
   const boundIdentities: BotConnectionIdentityBinding[] = [];
-  if (Array.isArray(item.boundIdentities)) {
-    for (const candidate of item.boundIdentities) {
+  if (Array.isArray(raw.boundIdentities)) {
+    for (const candidate of raw.boundIdentities) {
       const parsed = BotConnectionIdentityBindingSchema.safeParse(candidate);
       if (parsed.success) {
         boundIdentities.push(parsed.data);
@@ -288,36 +278,33 @@ export function normalizeBotConnectionDoc(
     }
   }
 
+  const accountLabel = normalizeBoundedText(
+    raw.accountLabel,
+    BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS
+  );
+  const remoteBotName = normalizeBoundedText(
+    raw.remoteBotName,
+    BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS
+  );
+  const remoteBotId = normalizeBoundedText(raw.remoteBotId, BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS);
+  const lastConnectedAt = normalizeNonNegativeTimestamp(raw.lastConnectedAt);
+  const lastError = normalizeBoundedText(raw.lastError, 500);
+
   return {
     id,
     pluginId: pluginParsed.data,
-    title:
-      typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 160) : id,
-    enabled: item.enabled !== false,
+    title: normalizeBoundedText(raw.title, 160) ?? id,
+    enabled: raw.enabled !== false,
     machineId,
     config: configParsed.data,
-    ...(typeof item.accountLabel === 'string' && item.accountLabel.trim()
-      ? { accountLabel: item.accountLabel.trim().slice(0, BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS) }
-      : {}),
-    ...(typeof item.remoteBotName === 'string' && item.remoteBotName.trim()
-      ? {
-          remoteBotName: item.remoteBotName
-            .trim()
-            .slice(0, BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS),
-        }
-      : {}),
-    ...(typeof item.remoteBotId === 'string' && item.remoteBotId.trim()
-      ? { remoteBotId: item.remoteBotId.trim().slice(0, BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS) }
-      : {}),
+    ...(accountLabel ? { accountLabel } : {}),
+    ...(remoteBotName ? { remoteBotName } : {}),
+    ...(remoteBotId ? { remoteBotId } : {}),
     boundIdentities,
-    ...(isNonNegativeTimestamp(item.lastConnectedAt)
-      ? { lastConnectedAt: item.lastConnectedAt }
-      : {}),
-    ...(typeof item.lastError === 'string' && item.lastError.trim()
-      ? { lastError: item.lastError.trim().slice(0, 500) }
-      : {}),
-    createdAt: isNonNegativeTimestamp(item.createdAt) ? item.createdAt : 0,
-    updatedAt: isNonNegativeTimestamp(item.updatedAt) ? item.updatedAt : 0,
+    ...(lastConnectedAt !== undefined ? { lastConnectedAt } : {}),
+    ...(lastError ? { lastError } : {}),
+    createdAt: normalizeNonNegativeTimestamp(raw.createdAt, 0),
+    updatedAt: normalizeNonNegativeTimestamp(raw.updatedAt, 0),
   };
 }
 
@@ -334,15 +321,12 @@ interface BotChannelMessageHeader {
   verifiedOwner: boolean;
 }
 
-const CHANNEL_MSG_OPEN = '<bot_channel_message>';
-const CHANNEL_MSG_CLOSE = '</bot_channel_message>';
+const CHANNEL_MSG_TAG = 'bot_channel_message';
+const CHANNEL_MSG_OPEN = `<${CHANNEL_MSG_TAG}>`;
+const CHANNEL_MSG_CLOSE = `</${CHANNEL_MSG_TAG}>`;
 const QUOTED_MSG_OPEN = '<quoted_message>';
 const QUOTED_MSG_CLOSE = '</quoted_message>';
 const MAX_QUOTED_MESSAGE_CHARS = 2_000;
-
-function escapeJsonForTag(json: string): string {
-  return json.replace(/</g, '\\u003c');
-}
 
 function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null {
   const rawText = quoted.deleted ? '[deleted message]' : quoted.text.trim();
@@ -366,7 +350,7 @@ function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null 
     ...(quoted.deleted ? { deleted: true } : {}),
   };
   return [
-    `${QUOTED_MSG_OPEN}${escapeJsonForTag(JSON.stringify(meta))}`,
+    `${QUOTED_MSG_OPEN}${escapeJsonForXmlTag(JSON.stringify(meta))}`,
     safeText,
     QUOTED_MSG_CLOSE,
   ].join('\n');
@@ -389,9 +373,7 @@ export function formatBotChannelMessagePrompt(args: {
     ...(ref.senderName ? { senderName: ref.senderName } : {}),
     verifiedOwner: args.verifiedOwner,
   };
-  const parts = [
-    `${CHANNEL_MSG_OPEN}${escapeJsonForTag(JSON.stringify(header))}${CHANNEL_MSG_CLOSE}`,
-  ];
+  const parts = [formatJsonTagEnvelope(CHANNEL_MSG_TAG, header)];
   const quotedBlock = args.message.quotedMessage
     ? formatQuotedMessageBlock(args.message.quotedMessage)
     : null;

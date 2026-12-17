@@ -96,6 +96,33 @@ const FrozenConfigSchema = z
   })
   .strict();
 
+const BotOperationItemsSchema = z.array(
+  z.object({
+    target: z
+      .object({
+        sessionId: z.string().optional(),
+        userTurnId: z.string().optional(),
+      })
+      .nullish(),
+    sessionId: z.string().optional(),
+    assistantTurnId: z.string().optional(),
+    status: z.string().optional(),
+  })
+);
+
+const BotFrozenConfigSummarySchema = z.object({
+  sourceTurnId: z.string().optional(),
+  inputConfig: z.record(z.string(), z.unknown()).optional(),
+});
+
+const parseJsonOr = <T>(text: string, schema: z.ZodType<T>, label: string, fallback: T): T => {
+  try {
+    return parseJson(text, schema, label);
+  } catch {
+    return fallback;
+  }
+};
+
 const OperationRowSchema = z
   .object({
     workspace_id: z.string(),
@@ -1013,42 +1040,31 @@ export class LodyOperationStore {
     let inputConfig: SessionTurnInputConfig | undefined;
     const expectedAssistantId = `assistant:${settledTurnId}`;
     for (const row of rows) {
-      let items: Array<Record<string, unknown>> = [];
-      try {
-        const parsed = JSON.parse(row.items_json);
-        if (Array.isArray(parsed)) items = parsed as Array<Record<string, unknown>>;
-      } catch {
-        items = [];
-      }
-      const matchingItems = items.filter((item) => {
-        const target = item.target;
-        return (
-          target !== null &&
-          typeof target === 'object' &&
-          (target as { sessionId?: unknown }).sessionId === targetSessionId
-        );
-      });
+      const items = parseJsonOr(row.items_json, BotOperationItemsSchema, 'Operation items', []);
+      const matchingItems = items.filter((item) => item.target?.sessionId === targetSessionId);
       if (matchingItems.length === 0) continue;
       if (row.state === 'active') active = true;
       for (const item of matchingItems) {
-        const target = item.target as { userTurnId?: unknown };
-        if (target.userTurnId === settledTurnId || item.assistantTurnId === expectedAssistantId) {
+        if (
+          item.target?.userTurnId === settledTurnId ||
+          item.assistantTurnId === expectedAssistantId
+        ) {
           covered = true;
         }
       }
       if (!sourceTurnId || !inputConfig) {
-        try {
-          const frozen = JSON.parse(row.frozen_config_json) as {
-            sourceTurnId?: unknown;
-            inputConfig?: SessionTurnInputConfig;
-          };
-          if (!sourceTurnId && typeof frozen.sourceTurnId === 'string' && frozen.sourceTurnId) {
-            sourceTurnId = frozen.sourceTurnId;
-          }
-          if (!inputConfig && frozen.inputConfig && typeof frozen.inputConfig === 'object') {
-            inputConfig = frozen.inputConfig;
-          }
-        } catch {}
+        const frozen = parseJsonOr(
+          row.frozen_config_json,
+          BotFrozenConfigSummarySchema,
+          'frozen continuation configuration',
+          undefined
+        );
+        if (!sourceTurnId && frozen?.sourceTurnId) {
+          sourceTurnId = frozen.sourceTurnId;
+        }
+        if (!inputConfig && frozen?.inputConfig) {
+          inputConfig = frozen.inputConfig as SessionTurnInputConfig;
+        }
       }
     }
     return {
@@ -1250,27 +1266,17 @@ export class LodyOperationStore {
       items_json: string;
     }>;
     const operations = opRows.map((row) => {
-      let parsedItems: Array<Record<string, unknown>> = [];
-      try {
-        const decoded = JSON.parse(row.items_json);
-        if (Array.isArray(decoded)) parsedItems = decoded as Array<Record<string, unknown>>;
-      } catch {
-        parsedItems = [];
-      }
+      const parsedItems = parseJsonOr(
+        row.items_json,
+        BotOperationItemsSchema,
+        'Operation items',
+        []
+      );
       const targets = parsedItems.map((item) => {
-        const target =
-          item.target && typeof item.target === 'object'
-            ? (item.target as Record<string, unknown>)
-            : undefined;
-        const sid =
-          typeof target?.sessionId === 'string'
-            ? target.sessionId
-            : typeof item.sessionId === 'string'
-              ? item.sessionId
-              : undefined;
+        const sid = item.target?.sessionId ?? item.sessionId;
         return {
           ...(sid ? { sessionId: sid } : {}),
-          status: typeof item.status === 'string' ? item.status : 'unknown',
+          status: item.status ?? 'unknown',
         };
       });
       return {

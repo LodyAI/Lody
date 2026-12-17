@@ -1,24 +1,19 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   BotTriggerPolicySchema,
   ConnectorTriggerConfigSchema,
-  SessionStatusFactory,
-  createSessionBotMarker,
   formatBotTriggerWakePrompt,
   formatConnectorTriggerSummary,
   getServerNow,
   getSessionRoomId,
   isBotSession,
-  isLoroRepoDocDeleted,
   normalizeBotExternalRefs,
   normalizeBotWorkItemsMap,
-  normalizeSessionTurnInputConfig,
   patchSessionBotMarker,
   schedulePolicyTriggerId,
   selectPrunableTriggerWorkItemIds,
-  type BotActionSpec,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -28,7 +23,6 @@ import {
   type BotTriggerDoc,
   type BotTriggerPolicy,
   type BotTriggerReceiptMeta,
-  type BotWorkItemDoc,
   type ConnectorPluginId,
   type ConnectorPluginStatus,
   type ConnectorTriggerConfig,
@@ -44,22 +38,44 @@ import {
   deleteBotTriggerInRepo,
   pruneCompletedTriggerWorkItemsInRepo,
   readWorkspaceBotByIdFromRepo,
-  resolveSessionBotIdFromRepo,
-  upsertBotWorkItemInRepo,
   writeBotTriggerInRepo,
 } from '@/bot/bot-catalog';
-import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
-import { listAliveSessionMetas } from '@/lib/command-runtime';
-import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
+import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { OrchestrationConnection, type DatabaseLocation } from '@/orchestration/platform/database';
 import { createSessionBackend } from '@/session/session-backend';
+import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
+import { automationIdentity } from '../storage/ledger';
+import { BotConnectionRuntime } from './connection-runtime';
+import {
+  LifecycleController,
+  archiveSessionBestEffort,
+  collectWorkspaceHints,
+  createConnectorHostContext,
+  createHiddenBotContextSession,
+  extractAssistantTurnOutcome,
+  parseJsonSafely,
+  pruneRowsByLimit,
+  readAliveSessionMeta,
+  resolveActivePrimaryBotSession,
+  resolveBotIdForSession,
+  rowBelongsToBot,
+  summarizeSingleLine,
+  upsertBotWorkItemBestEffort,
+  type BotTurnOutcomeInput,
+} from './dispatch';
 import {
   createDefaultConnectorRegistry,
   type AnyConnectorPluginRuntime,
   type ConnectorPluginRegistry,
 } from './registry';
-import { BotConnectionRuntime } from './connection-runtime';
+import {
+  initBotConnectorSchema,
+  type StoredTriggerContextRow,
+  type StoredTriggerRow,
+  type StoredTurnPolicyRow,
+} from './schema';
 import {
   InMemoryConnectorSecretStore,
   SystemConnectorSecretStore,
@@ -72,8 +88,6 @@ import type {
   ConnectorOutboundCardTone,
   ConnectorOutboundLink,
   ConnectorOutboundRichCard,
-  ConnectorWorkspaceHints,
-  ResolvedConnectorCredential,
 } from './types';
 
 const COALESCE_WINDOW_MS = 10_000;
@@ -89,86 +103,23 @@ const DEFAULT_MAX_IDLE_CONTEXTS_PER_TRIGGER = 24;
 const SETTLED_TRIGGER_TURNS_RETENTION = 2_000;
 const DEFAULT_SUBJECT_KEY = 'default';
 
-type LifecycleState = 'idle' | 'running' | 'disposing' | 'disposed';
-
-type StoredTriggerRow = {
-  id: string;
-  bot_id: string | null;
-  bot_session_id: string;
-  owner_user_id: string;
-  plugin_id: string;
-  schedule_id: string | null;
-  title: string;
-  enabled: number;
-  config_json: string | null;
-  instruction: string;
-  policy_json: string;
-  cursor_json: string | null;
-  pending_events_json: string;
-  coalesce_due_at: number;
-  next_poll_at: number;
-  last_check_at: number | null;
-  last_triggered_at: number | null;
-  last_error: string | null;
-  created_at: number;
-  updated_at: number;
-};
-
-type StoredTurnPolicyRow = {
-  user_turn_id: string;
-  bot_id: string | null;
-  bot_session_id: string;
-  primary_session_id: string | null;
-  trigger_id: string;
-  subject_key: string | null;
-  ephemeral_context: number;
-  work_item_id: string | null;
-  plugin_id: string | null;
-  trigger_title: string | null;
-  event_count: number;
-  external_refs_json: string | null;
-  policy_json: string;
-  dispatched_children: number;
-  settled_at: number | null;
-  created_at: number;
-};
-
-type StoredTriggerContextRow = {
-  trigger_id: string;
-  subject_key: string;
-  context_session_id: string;
-  turn_count: number;
-  created_at: number;
-  last_used_at: number;
-};
+const DEFAULT_POLICY: BotTriggerPolicy = { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
 
 function parsePolicy(raw: string | null | undefined): BotTriggerPolicy {
-  if (!raw) return { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
-  try {
-    const parsed = BotTriggerPolicySchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
-  } catch {
-    return { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
-  }
+  const parsed = parseJsonSafely<unknown>(raw);
+  if (parsed === null) return { ...DEFAULT_POLICY };
+  const validated = BotTriggerPolicySchema.safeParse(parsed);
+  return validated.success ? validated.data : { ...DEFAULT_POLICY };
 }
 
 function parsePendingEvents(raw: string | null | undefined): NormalizedTriggerEvent[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as NormalizedTriggerEvent[]) : [];
-  } catch {
-    return [];
-  }
+  const parsed = parseJsonSafely<unknown>(raw);
+  return Array.isArray(parsed) ? (parsed as NormalizedTriggerEvent[]) : [];
 }
 
 function parseExternalRefs(raw: string | null | undefined): BotExternalRef[] {
-  if (!raw) return [];
-  try {
-    return normalizeBotExternalRefs(JSON.parse(raw));
-  } catch {
-    return [];
-  }
+  const parsed = parseJsonSafely<unknown>(raw);
+  return parsed === null ? [] : normalizeBotExternalRefs(parsed);
 }
 
 function parseTriggerConfig(
@@ -176,17 +127,14 @@ function parseTriggerConfig(
   logger?: Logger,
   triggerId?: string
 ): ConnectorTriggerConfig | null {
-  if (!raw) return null;
-  try {
-    const parsed = ConnectorTriggerConfigSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) return null;
-    return parsed.data;
-  } catch (error) {
+  const parsed = parseJsonSafely<unknown>(raw, (error) => {
     logger?.debug(
-      `[bot-triggers] Malformed config_json${triggerId ? ` for trigger ${triggerId}` : ''}: ${error instanceof Error ? error.message : String(error)}`
+      `[bot-triggers] Malformed config_json${triggerId ? ` for trigger ${triggerId}` : ''}: ${formatErrorMessage(error)}`
     );
-    return null;
-  }
+  });
+  if (parsed === null) return null;
+  const validated = ConnectorTriggerConfigSchema.safeParse(parsed);
+  return validated.success ? validated.data : null;
 }
 
 function parseCursorJson(
@@ -194,36 +142,17 @@ function parseCursorJson(
   logger?: Logger,
   triggerId?: string
 ): unknown {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch (error) {
+  return parseJsonSafely<unknown>(raw, (error) => {
     logger?.debug(
-      `[bot-triggers] Malformed cursor_json${triggerId ? ` for trigger ${triggerId}` : ''}: ${error instanceof Error ? error.message : String(error)}`
+      `[bot-triggers] Malformed cursor_json${triggerId ? ` for trigger ${triggerId}` : ''}: ${formatErrorMessage(error)}`
     );
-    return null;
-  }
+  });
 }
 
 function readRetryAfterMs(error: unknown): number | undefined {
   if (!error || typeof error !== 'object' || !('retryAfterMs' in error)) return undefined;
   const value = (error as { retryAfterMs?: unknown }).retryAfterMs;
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
-}
-
-function extractSingleLineSummary(raw: string, maxChars = 220): string {
-  const firstLine =
-    raw
-      .split('\n')
-      .map((line) =>
-        line
-          .replace(/^#+\s*/u, '')
-          .replace(/[*_`]/gu, '')
-          .trim()
-      )
-      .find(Boolean) ?? '';
-  if (firstLine.length <= maxChars) return firstLine;
-  return `${firstLine.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
 function buildExternalRefsFromEvents(
@@ -367,14 +296,7 @@ function toTriggerDoc(
   };
 }
 
-export interface BotTriggerTurnOutcomeInput {
-  readonly sessionId: SessionId;
-  readonly turnId: string;
-  readonly assistantTurnId?: string;
-  readonly originTurnIds?: readonly string[];
-  readonly outcomeKind: 'succeeded' | 'failed' | 'cancelled' | 'unknown';
-  readonly errorMessage?: string;
-}
+export type BotTriggerTurnOutcomeInput = BotTurnOutcomeInput;
 
 export interface BotTriggerServiceDeps {
   workspaceId: WorkspaceId;
@@ -412,7 +334,7 @@ export class BotTriggerService {
   private readonly secretStore: ConnectorSecretStore;
   private readonly connectionRuntime: BotConnectionRuntime;
   private readonly credentialProviders = new Map<ConnectorAuthKind, ConnectorCredentialProvider>();
-  private readonly inflight = new Set<Promise<unknown>>();
+  private readonly lifecycle = new LifecycleController();
   private readonly triggerContextMaxTurns: number;
   private readonly triggerContextMaxAgeMs: number;
   private readonly triggerWorkItemRetentionLimit: number;
@@ -422,8 +344,6 @@ export class BotTriggerService {
   private nextTickAt: number | null = null;
   private runningPass = false;
   private dirty = false;
-  private lifecycle: LifecycleState = 'idle';
-  private disposePromise: Promise<void> | null = null;
 
   constructor(private readonly deps: BotTriggerServiceDeps) {
     this.now = deps.nowMs ?? getServerNow;
@@ -454,80 +374,13 @@ export class BotTriggerService {
       this.credentialProviders.set(provider.authKind, provider);
     }
 
-    const hash = createHash('sha256')
-      .update(JSON.stringify([deps.machineId, deps.workspaceId]))
-      .digest('hex')
-      .slice(0, 24);
+    const hash = automationIdentity(deps.machineId, deps.workspaceId).slice(0, 24);
     const location: DatabaseLocation = deps.location ?? {
       kind: 'disk',
       path: path.join(getLodyDataDir(), 'automations', `bot-triggers-${hash}.sqlite`),
     };
     this.connection = new OrchestrationConnection(location);
-    this.connection.raw.exec(`
-      CREATE TABLE IF NOT EXISTS bot_triggers (
-        id TEXT PRIMARY KEY,
-        bot_id TEXT,
-        bot_session_id TEXT NOT NULL,
-        owner_user_id TEXT NOT NULL,
-        plugin_id TEXT NOT NULL,
-        schedule_id TEXT,
-        title TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        config_json TEXT,
-        instruction TEXT NOT NULL,
-        policy_json TEXT NOT NULL,
-        cursor_json TEXT,
-        pending_events_json TEXT NOT NULL DEFAULT '[]',
-        coalesce_due_at INTEGER NOT NULL DEFAULT 0,
-        next_poll_at INTEGER NOT NULL DEFAULT 0,
-        last_check_at INTEGER,
-        last_triggered_at INTEGER,
-        last_error TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS bot_triggers_session
-        ON bot_triggers(bot_session_id);
-      CREATE INDEX IF NOT EXISTS bot_triggers_due
-        ON bot_triggers(enabled, next_poll_at);
-      CREATE INDEX IF NOT EXISTS bot_triggers_coalesce
-        ON bot_triggers(enabled, coalesce_due_at);
-
-      CREATE TABLE IF NOT EXISTS bot_trigger_turns (
-        user_turn_id TEXT PRIMARY KEY,
-        bot_id TEXT,
-        bot_session_id TEXT NOT NULL,
-        primary_session_id TEXT,
-        trigger_id TEXT NOT NULL,
-        subject_key TEXT,
-        ephemeral_context INTEGER NOT NULL DEFAULT 0,
-        work_item_id TEXT,
-        plugin_id TEXT,
-        trigger_title TEXT,
-        event_count INTEGER NOT NULL DEFAULT 0,
-        external_refs_json TEXT,
-        policy_json TEXT NOT NULL,
-        dispatched_children INTEGER NOT NULL DEFAULT 0,
-        settled_at INTEGER,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS bot_trigger_contexts (
-        trigger_id TEXT NOT NULL,
-        subject_key TEXT NOT NULL,
-        context_session_id TEXT NOT NULL,
-        turn_count INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        last_used_at INTEGER NOT NULL,
-        PRIMARY KEY (trigger_id, subject_key)
-      );
-      CREATE INDEX IF NOT EXISTS bot_trigger_contexts_used
-        ON bot_trigger_contexts(trigger_id, last_used_at);
-      CREATE INDEX IF NOT EXISTS bot_triggers_bot
-        ON bot_triggers(bot_id);
-      CREATE INDEX IF NOT EXISTS bot_trigger_turns_active
-        ON bot_trigger_turns(trigger_id, settled_at);
-    `);
+    initBotConnectorSchema(this.connection);
 
     this.secretStore =
       deps.secretStore ??
@@ -548,11 +401,8 @@ export class BotTriggerService {
       registry: this.registry,
       secretStore: this.secretStore,
       now: this.now,
-      hostContext: (anchorSessionId) => this.hostContext(anchorSessionId),
-      resolveBotIdForSession: (sessionId) => this.resolveBotIdForSession(sessionId),
-      extractAssistantOutcome: (contextSessionId, assistantTurnId) =>
-        this.extractAssistantOutcome(contextSessionId, assistantTurnId),
-      signalQueue: (doc) => this.signalQueue(doc),
+      credentialProviders: this.credentialProviders,
+      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
     });
   }
@@ -561,138 +411,51 @@ export class BotTriggerService {
     return this.connectionRuntime;
   }
 
-  private get isDisposingOrDisposed(): boolean {
-    return this.lifecycle === 'disposing' || this.lifecycle === 'disposed';
-  }
-
-  private trackInflight<T>(promise: Promise<T>): Promise<T> {
-    const tracked = promise.then(
-      () => undefined,
-      () => undefined
-    );
-    this.inflight.add(tracked);
-    void tracked.finally(() => {
-      this.inflight.delete(tracked);
-    });
-    return promise;
-  }
-
   private pruneSettledTriggerTurns(): void {
-    const countRow = this.connection.raw
-      .prepare(`SELECT COUNT(*) AS cnt FROM bot_trigger_turns WHERE settled_at IS NOT NULL`)
-      .get() as { cnt: number };
-    if (countRow.cnt <= SETTLED_TRIGGER_TURNS_RETENTION) return;
-    this.connection.raw
-      .prepare(
-        `DELETE FROM bot_trigger_turns
-         WHERE settled_at IS NOT NULL AND user_turn_id NOT IN (
-           SELECT user_turn_id FROM bot_trigger_turns
-           WHERE settled_at IS NOT NULL
-           ORDER BY settled_at DESC, created_at DESC
-           LIMIT ?
-         )`
-      )
-      .run(SETTLED_TRIGGER_TURNS_RETENTION);
+    pruneRowsByLimit(
+      this.connection.raw,
+      'bot_trigger_turns',
+      'user_turn_id',
+      'settled_at DESC, created_at DESC',
+      'settled_at IS NOT NULL',
+      [],
+      SETTLED_TRIGGER_TURNS_RETENTION
+    );
   }
 
   start(): void {
-    if (this.lifecycle !== 'idle') return;
-    this.lifecycle = 'running';
+    if (!this.lifecycle.tryStart()) return;
     this.connectionRuntime.start();
     this.scheduleNextTick(1_000);
   }
 
   dispose(): Promise<void> {
-    if (this.disposePromise) return this.disposePromise;
-    this.lifecycle = 'disposing';
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    this.nextTickAt = null;
-    this.dirty = false;
-
-    const connDispose = this.connectionRuntime.dispose();
-
-    this.disposePromise = (async () => {
-      await Promise.allSettled([connDispose]);
-      while (this.inflight.size > 0) {
-        const pending = [...this.inflight];
-        await Promise.allSettled(pending);
+    return this.lifecycle.dispose(async () => {
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
       }
+      this.nextTickAt = null;
+      this.dirty = false;
+
+      const connDispose = this.connectionRuntime.dispose();
+      await Promise.allSettled([connDispose]);
+      await this.lifecycle.drainInflight();
       await this.connectionRuntime.dispose();
       this.connection.close();
-      this.lifecycle = 'disposed';
-    })();
-    return this.disposePromise;
-  }
-
-  private async collectWorkspaceHints(
-    anchorSessionId?: SessionId
-  ): Promise<ConnectorWorkspaceHints> {
-    const alive = await listAliveSessionMetas(this.deps.manager).catch(() => []);
-    const repos = new Set<string>();
-    const addRepoFromMeta = (meta: SessionMeta | undefined) => {
-      if (!meta) return;
-      if (meta.project?.kind === 'github' && meta.project.repoFullName) {
-        repos.add(meta.project.repoFullName);
-      }
-      if (typeof meta.repoFullName === 'string' && meta.repoFullName.includes('/')) {
-        repos.add(meta.repoFullName);
-      }
-    };
-    if (anchorSessionId) {
-      const anchorRecord = await this.deps.manager.repo
-        .getDocMeta(getSessionRoomId(anchorSessionId))
-        .catch(() => undefined);
-      addRepoFromMeta(anchorRecord?.meta as SessionMeta | undefined);
-    }
-    for (const row of alive) {
-      addRepoFromMeta(row.meta);
-    }
-    return { suggestedRepos: [...repos] };
+    });
   }
 
   private hostContext(anchorSessionId?: SessionId): ConnectorHostContext {
-    return {
+    return createConnectorHostContext({
       workspaceId: this.deps.workspaceId,
       machineId: this.deps.machineId,
       userId: this.deps.userId,
-      resolveCredential: async (authKind, scope): Promise<ResolvedConnectorCredential | null> => {
-        const provider = this.credentialProviders.get(authKind);
-        if (!provider) return null;
-        return await provider.resolve(scope ?? '');
-      },
-      invalidateCredential: (authKind, scope, credential) => {
-        this.credentialProviders.get(authKind)?.invalidate?.(scope, credential);
-      },
-      listWorkspaceHints: () => this.collectWorkspaceHints(anchorSessionId),
-      ...(this.deps.fetchImpl ? { fetchImpl: this.deps.fetchImpl } : {}),
-    };
-  }
-
-  private async resolveBotIdForSession(sessionId: SessionId): Promise<BotId | null> {
-    const record = await this.deps.manager.repo
-      .getDocMeta(getSessionRoomId(sessionId))
-      .catch(() => undefined);
-    const meta =
-      record?.meta && !isLoroRepoDocDeleted(record) ? (record.meta as SessionMeta) : undefined;
-    return await resolveSessionBotIdFromRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      meta ?? { id: sessionId }
-    );
-  }
-
-  private rowBelongsToBot(
-    row: StoredTriggerRow,
-    botSessionId: string,
-    botId: BotId | null
-  ): boolean {
-    if (botId && row.bot_id) {
-      return row.bot_id === botId;
-    }
-    return row.bot_session_id === botSessionId;
+      manager: this.deps.manager,
+      credentialProviders: this.credentialProviders,
+      fetchImpl: this.deps.fetchImpl,
+      anchorSessionId,
+    });
   }
 
   private listForBot(botId: BotId, fallbackSessionId?: string): BotTriggerDoc[] {
@@ -737,20 +500,40 @@ export class BotTriggerService {
       | undefined;
   }
 
-  private async archiveContextSession(sessionId: SessionId | null | undefined): Promise<void> {
-    if (!sessionId) return;
-    try {
-      const record = await this.deps.manager.repo
-        .getDocMeta(getSessionRoomId(sessionId))
-        .catch(() => undefined);
-      const meta = record?.meta as SessionMeta | undefined;
-      if (!record || !meta || isLoroRepoDocDeleted(record) || meta.isArchived) return;
-      await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-        isArchived: true,
-      });
-    } catch {
-      // Best-effort retirement of a rotated or deleted trigger context session.
-    }
+  private upsertTriggerRow(row: StoredTriggerRow): void {
+    this.connection.withImmediate(() => {
+      this.connection.raw
+        .prepare(
+          `INSERT INTO bot_triggers (
+            id, bot_id, bot_session_id,
+            owner_user_id, plugin_id, schedule_id, title,
+            enabled, config_json, instruction, policy_json, cursor_json,
+            pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
+            last_triggered_at, last_error, created_at, updated_at
+          ) VALUES (
+            @id, @bot_id, @bot_session_id,
+            @owner_user_id, @plugin_id, @schedule_id, @title,
+            @enabled, @config_json, @instruction, @policy_json, @cursor_json,
+            @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
+            @last_triggered_at, @last_error, @created_at, @updated_at
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            bot_id = COALESCE(excluded.bot_id, bot_triggers.bot_id),
+            bot_session_id = excluded.bot_session_id,
+            title = excluded.title,
+            enabled = excluded.enabled,
+            config_json = excluded.config_json,
+            instruction = excluded.instruction,
+            policy_json = excluded.policy_json,
+            cursor_json = excluded.cursor_json,
+            pending_events_json = excluded.pending_events_json,
+            coalesce_due_at = excluded.coalesce_due_at,
+            next_poll_at = excluded.next_poll_at,
+            last_error = excluded.last_error,
+            updated_at = excluded.updated_at`
+        )
+        .run(row);
+    });
   }
 
   private async syncTriggerDoc(row: StoredTriggerRow): Promise<void> {
@@ -774,7 +557,7 @@ export class BotTriggerService {
       doc.upsertBotTrigger(row.id, triggerDoc);
     } catch (error) {
       this.deps.logger.debug(
-        `[bot-triggers] Failed to project trigger ${row.id}: ${error instanceof Error ? error.message : String(error)}`
+        `[bot-triggers] Failed to project trigger ${row.id}: ${formatErrorMessage(error)}`
       );
     }
   }
@@ -821,7 +604,7 @@ export class BotTriggerService {
     botSessionId: SessionId,
     action: BotTriggerAction
   ): Promise<SessionBotTriggersResponse> {
-    if (this.isDisposingOrDisposed) {
+    if (this.lifecycle.isDisposingOrDisposed) {
       return {
         type: 'session/bot-triggers_response',
         sessionId: botSessionId,
@@ -829,11 +612,15 @@ export class BotTriggerService {
         error: 'Bot trigger service is disposed',
       };
     }
-    return await this.trackInflight(
+    return await this.lifecycle.track(
       (async (): Promise<SessionBotTriggersResponse> => {
         try {
-          const botId = await this.resolveBotIdForSession(botSessionId);
-          if (this.isDisposingOrDisposed) {
+          const botId = await resolveBotIdForSession(
+            this.deps.manager,
+            this.deps.workspaceId,
+            botSessionId
+          );
+          if (this.lifecycle.isDisposingOrDisposed) {
             throw new Error('Bot trigger service is disposed');
           }
           if (botId) {
@@ -887,7 +674,7 @@ export class BotTriggerService {
               const now = this.now();
               const triggerId = payload.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
               const existing = this.getRow(triggerId);
-              if (existing && !this.rowBelongsToBot(existing, botSessionId, botId)) {
+              if (existing && !rowBelongsToBot(existing, botSessionId, botId)) {
                 throw new Error('Trigger belongs to another Bot');
               }
               const configChanged =
@@ -924,39 +711,7 @@ export class BotTriggerService {
                 updated_at: now,
               };
 
-              this.connection.withImmediate(() => {
-                this.connection.raw
-                  .prepare(
-                    `INSERT INTO bot_triggers (
-                  id, bot_id, bot_session_id,
-                  owner_user_id, plugin_id, schedule_id, title,
-                  enabled, config_json, instruction, policy_json, cursor_json,
-                  pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
-                  last_triggered_at, last_error, created_at, updated_at
-                ) VALUES (
-                  @id, @bot_id, @bot_session_id,
-                  @owner_user_id, @plugin_id, @schedule_id, @title,
-                  @enabled, @config_json, @instruction, @policy_json, @cursor_json,
-                  @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
-                  @last_triggered_at, @last_error, @created_at, @updated_at
-                )
-                ON CONFLICT(id) DO UPDATE SET
-                  bot_id = COALESCE(excluded.bot_id, bot_triggers.bot_id),
-                  bot_session_id = excluded.bot_session_id,
-                  title = excluded.title,
-                  enabled = excluded.enabled,
-                  config_json = excluded.config_json,
-                  instruction = excluded.instruction,
-                  policy_json = excluded.policy_json,
-                  cursor_json = excluded.cursor_json,
-                  pending_events_json = excluded.pending_events_json,
-                  coalesce_due_at = excluded.coalesce_due_at,
-                  next_poll_at = excluded.next_poll_at,
-                  last_error = excluded.last_error,
-                  updated_at = excluded.updated_at`
-                  )
-                  .run(row);
-              });
+              this.upsertTriggerRow(row);
 
               await this.syncTriggerDoc(row);
               if (nextPollAt > 0) {
@@ -972,7 +727,7 @@ export class BotTriggerService {
 
             case 'toggle': {
               const existing = this.getRow(action.triggerId);
-              if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
+              if (!existing || !rowBelongsToBot(existing, botSessionId, botId)) {
                 throw new Error('Trigger not found');
               }
               const now = this.now();
@@ -1035,7 +790,7 @@ export class BotTriggerService {
 
             case 'delete': {
               const existing = this.getRow(action.triggerId);
-              if (existing && !this.rowBelongsToBot(existing, botSessionId, botId)) {
+              if (existing && !rowBelongsToBot(existing, botSessionId, botId)) {
                 throw new Error('Trigger belongs to another Bot');
               }
               const contextSessionIdsToArchive = new Set<SessionId>();
@@ -1061,7 +816,12 @@ export class BotTriggerService {
                   .run(action.triggerId);
               });
               for (const contextSessionId of contextSessionIdsToArchive) {
-                await this.archiveContextSession(contextSessionId);
+                await archiveSessionBestEffort(
+                  this.deps.manager,
+                  contextSessionId,
+                  this.deps.logger,
+                  'bot-triggers'
+                );
               }
               await this.removeTriggerDoc(
                 existing?.bot_session_id ?? botSessionId,
@@ -1087,7 +847,7 @@ export class BotTriggerService {
                 ? schedulePolicyTriggerId(action.scheduleId)
                 : action.triggerId;
               const existing = this.getRow(id);
-              if (existing && !this.rowBelongsToBot(existing, botSessionId, botId)) {
+              if (existing && !rowBelongsToBot(existing, botSessionId, botId)) {
                 throw new Error('Trigger belongs to another Bot');
               }
               if (existing) {
@@ -1123,25 +883,7 @@ export class BotTriggerService {
                   created_at: now,
                   updated_at: now,
                 };
-                this.connection.withImmediate(() => {
-                  this.connection.raw
-                    .prepare(
-                      `INSERT INTO bot_triggers (
-                    id, bot_id, bot_session_id,
-                    owner_user_id, plugin_id, schedule_id, title,
-                    enabled, config_json, instruction, policy_json, cursor_json,
-                    pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
-                    last_triggered_at, last_error, created_at, updated_at
-                  ) VALUES (
-                    @id, @bot_id, @bot_session_id,
-                    @owner_user_id, @plugin_id, @schedule_id, @title,
-                    @enabled, @config_json, @instruction, @policy_json, @cursor_json,
-                    @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
-                    @last_triggered_at, @last_error, @created_at, @updated_at
-                  )`
-                    )
-                    .run(schedRow);
-                });
+                this.upsertTriggerRow(schedRow);
               } else {
                 throw new Error('Trigger not found');
               }
@@ -1157,7 +899,7 @@ export class BotTriggerService {
 
             case 'run_now': {
               const existing = this.getRow(action.triggerId);
-              if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
+              if (!existing || !rowBelongsToBot(existing, botSessionId, botId)) {
                 throw new Error('Trigger not found');
               }
               const matchedCount = await this.evaluateTriggerRow(existing, {
@@ -1236,7 +978,7 @@ export class BotTriggerService {
             type: 'session/bot-triggers_response',
             sessionId: botSessionId,
             ok: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: formatErrorMessage(error),
           };
         }
       })()
@@ -1244,7 +986,7 @@ export class BotTriggerService {
   }
 
   private async readConnectorStatuses(botSessionId: SessionId): Promise<BotConnectorStatusSummary> {
-    const hints = await this.collectWorkspaceHints(botSessionId);
+    const hints = await collectWorkspaceHints(this.deps.manager, botSessionId);
     const ctx = this.hostContext(botSessionId);
     const plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> = {
       schedule: { status: 'builtin' },
@@ -1260,7 +1002,7 @@ export class BotTriggerService {
   }
 
   private scheduleNextTick(delayMs?: number): void {
-    if (this.lifecycle !== 'running') return;
+    if (!this.lifecycle.isRunning) return;
     if (this.runningPass) {
       if (delayMs !== undefined && delayMs < TICK_MIN_SLEEP_MS) {
         this.dirty = true;
@@ -1301,10 +1043,10 @@ export class BotTriggerService {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.nextTickAt = null;
-      this.trackInflight(
+      this.lifecycle.track(
         this.runPass().catch((error) => {
           this.deps.logger.debug(
-            `[bot-triggers] Scheduled pass failed: ${error instanceof Error ? error.message : String(error)}`
+            `[bot-triggers] Scheduled pass failed: ${formatErrorMessage(error)}`
           );
         })
       );
@@ -1313,13 +1055,13 @@ export class BotTriggerService {
   }
 
   async runPass(): Promise<void> {
-    if (this.isDisposingOrDisposed) return;
+    if (this.lifecycle.isDisposingOrDisposed) return;
     if (this.runningPass) {
       this.dirty = true;
       return;
     }
     this.runningPass = true;
-    await this.trackInflight(
+    await this.lifecycle.track(
       (async () => {
         try {
           for (let pass = 0; pass < 2; pass += 1) {
@@ -1332,17 +1074,17 @@ export class BotTriggerService {
               .all(now) as StoredTriggerRow[];
 
             for (const row of duePolls) {
-              if (this.isDisposingOrDisposed) return;
+              if (this.lifecycle.isDisposingOrDisposed) return;
               try {
                 await this.evaluateTriggerRow(row, { immediateFlush: false });
               } catch (error) {
                 this.deps.logger.debug(
-                  `[bot-triggers] Poll pass failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`
+                  `[bot-triggers] Poll pass failed for ${row.id}: ${formatErrorMessage(error)}`
                 );
               }
             }
 
-            if (this.isDisposingOrDisposed) return;
+            if (this.lifecycle.isDisposingOrDisposed) return;
             const flushTime = this.now();
             const dueBatches = this.connection.raw
               .prepare(
@@ -1351,23 +1093,23 @@ export class BotTriggerService {
               .all(flushTime) as StoredTriggerRow[];
 
             for (const row of dueBatches) {
-              if (this.isDisposingOrDisposed) return;
+              if (this.lifecycle.isDisposingOrDisposed) return;
               try {
                 await this.flushPendingBatch(row);
               } catch (error) {
                 this.deps.logger.debug(
-                  `[bot-triggers] Flush pass failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`
+                  `[bot-triggers] Flush pass failed for ${row.id}: ${formatErrorMessage(error)}`
                 );
               }
             }
 
-            if (!this.dirty || this.isDisposingOrDisposed) break;
+            if (!this.dirty || this.lifecycle.isDisposingOrDisposed) break;
           }
         } finally {
           const remainingDirty = this.dirty;
           this.runningPass = false;
           this.dirty = false;
-          if (this.lifecycle === 'running') {
+          if (this.lifecycle.isRunning) {
             this.scheduleNextTick(remainingDirty ? 250 : undefined);
           }
         }
@@ -1396,7 +1138,7 @@ export class BotTriggerService {
         now,
         options.forceManual ? { forceManual: true } : undefined
       );
-      if (this.isDisposingOrDisposed) return 0;
+      if (this.lifecycle.isDisposingOrDisposed) return 0;
 
       const existingPending = parsePendingEvents(row.pending_events_json);
       const seenDedup = new Set(existingPending.map((ev) => ev.dedupKey));
@@ -1457,8 +1199,8 @@ export class BotTriggerService {
       }
       return events.length;
     } catch (error) {
-      if (this.isDisposingOrDisposed) return 0;
-      const errMsg = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+      if (this.lifecycle.isDisposingOrDisposed) return 0;
+      const errMsg = formatErrorMessage(error).slice(0, 500);
       const retryAfterMs = readRetryAfterMs(error);
       const retryDelayMs =
         retryAfterMs !== undefined ? Math.max(backoffPollMs, retryAfterMs) : backoffPollMs;
@@ -1530,7 +1272,12 @@ export class BotTriggerService {
       }
     });
     for (const ctxRow of toRemove) {
-      await this.archiveContextSession(ctxRow.context_session_id as SessionId);
+      await archiveSessionBestEffort(
+        this.deps.manager,
+        ctxRow.context_session_id as SessionId,
+        this.deps.logger,
+        'bot-triggers'
+      );
     }
   }
 
@@ -1560,16 +1307,8 @@ export class BotTriggerService {
 
       if (existingCtx) {
         const existingContextId = existingCtx.context_session_id as SessionId;
-        const existingRecord = await this.deps.manager.repo
-          .getDocMeta(getSessionRoomId(existingContextId))
-          .catch(() => undefined);
-        const existingMeta = existingRecord?.meta as SessionMeta | undefined;
-        if (
-          existingRecord &&
-          existingMeta &&
-          !isLoroRepoDocDeleted(existingRecord) &&
-          !existingMeta.isArchived
-        ) {
+        const existingMeta = await readAliveSessionMeta(this.deps.manager, existingContextId);
+        if (existingMeta) {
           const effectiveCreatedAt =
             existingCtx.created_at > 0
               ? existingCtx.created_at
@@ -1598,39 +1337,28 @@ export class BotTriggerService {
             });
             return { sessionId: existingContextId, meta: existingMeta };
           }
-          await this.archiveContextSession(existingContextId);
+          await archiveSessionBestEffort(
+            this.deps.manager,
+            existingContextId,
+            this.deps.logger,
+            'bot-triggers'
+          );
         }
       }
     }
 
-    const contextSessionId = randomUUID() as SessionId;
     const contextTitle = ephemeral || isDefaultSubject ? row.title : `${row.title} · ${subjectKey}`;
-    const contextMeta: SessionMeta = {
-      id: contextSessionId,
+    const { sessionId: contextSessionId, meta: contextMeta } = await createHiddenBotContextSession({
+      manager: this.deps.manager,
       machineId: this.deps.machineId,
-      createdAt: new Date(now).toISOString(),
-      userId: row.owner_user_id || primaryMeta.userId,
-      status: SessionStatusFactory.idle(),
-      isArchived: false,
-      title: contextTitle.slice(0, 140),
-      titleSource: 'user',
-      cliType: primaryMeta.cliType,
-      agentType: primaryMeta.agentType,
-      ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
-      ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
-      ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
-      ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
-      ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
-      unreadMessageAt: null,
-      bot: createSessionBotMarker({
-        ...(botId ? { botId } : {}),
-        contextKind: 'trigger',
-        contextKey,
-      }),
-    };
-
-    await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(contextSessionId), contextMeta);
-    await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
+      ownerUserId: row.owner_user_id,
+      primaryMeta,
+      botId,
+      contextKind: 'trigger',
+      contextKey,
+      title: contextTitle,
+      now,
+    });
 
     if (!ephemeral) {
       this.connection.withImmediate(() => {
@@ -1673,33 +1401,7 @@ export class BotTriggerService {
       }
     } catch (error) {
       this.deps.logger.debug(
-        `[bot-triggers] Failed to prune settled trigger WorkItems: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
-
-  private async upsertTriggerWorkItem(args: {
-    botId: BotId | null;
-    primarySessionId: SessionId;
-    workItemId: string;
-    updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc;
-  }): Promise<void> {
-    try {
-      if (args.botId) {
-        await upsertBotWorkItemInRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          args.botId,
-          args.workItemId,
-          args.updater
-        );
-        return;
-      }
-      const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(args.primarySessionId);
-      primaryDoc.upsertBotWorkItem(args.workItemId, args.updater);
-    } catch (error) {
-      this.deps.logger.debug(
-        `[bot-triggers] Failed to upsert trigger WorkItem ${args.workItemId}: ${error instanceof Error ? error.message : String(error)}`
+        `[bot-triggers] Failed to prune settled trigger WorkItems: ${formatErrorMessage(error)}`
       );
     }
   }
@@ -1748,48 +1450,38 @@ export class BotTriggerService {
       }
     }
 
-    const primaryRecord = await this.deps.manager.repo.getDocMeta(
-      getSessionRoomId(primarySessionId)
-    );
-    const primaryMeta = primaryRecord?.meta as SessionMeta | undefined;
-
-    if (
-      !primaryRecord ||
-      !primaryMeta ||
-      isLoroRepoDocDeleted(primaryRecord) ||
-      primaryMeta.isArchived
-    ) {
-      const now = this.now();
-      this.connection.withImmediate(() => {
-        this.connection.raw
-          .prepare(
-            `UPDATE bot_triggers
-             SET enabled = 0, next_poll_at = 0, coalesce_due_at = 0, last_error = 'Bot session archived or unavailable', updated_at = ?
-             WHERE id = ?`
-          )
-          .run(now, row.id);
-      });
-      const disabled = this.getRow(row.id);
-      if (disabled) await this.syncTriggerDoc(disabled);
-      return;
-    }
-
-    if (primaryMeta.collaborationStopped) {
-      this.connection.withImmediate(() => {
-        this.connection.raw
-          .prepare(`UPDATE bot_triggers SET coalesce_due_at = ? WHERE id = ?`)
-          .run(this.now() + 15_000, row.id);
-      });
-      return;
-    }
-
-    const cliType = primaryMeta.cliType;
-    const agentType = primaryMeta.agentType;
-    if (!cliType || !agentType) {
+    const primary = await resolveActivePrimaryBotSession(this.deps.manager, primarySessionId);
+    if (!primary.ok) {
+      if (primary.reason === 'archived') {
+        const now = this.now();
+        this.connection.withImmediate(() => {
+          this.connection.raw
+            .prepare(
+              `UPDATE bot_triggers
+               SET enabled = 0, next_poll_at = 0, coalesce_due_at = 0, last_error = 'Bot session archived or unavailable', updated_at = ?
+               WHERE id = ?`
+            )
+            .run(now, row.id);
+        });
+        const disabled = this.getRow(row.id);
+        if (disabled) await this.syncTriggerDoc(disabled);
+        return;
+      }
+      if (primary.reason === 'stopped') {
+        this.connection.withImmediate(() => {
+          this.connection.raw
+            .prepare(`UPDATE bot_triggers SET coalesce_due_at = ? WHERE id = ?`)
+            .run(this.now() + 15_000, row.id);
+        });
+        return;
+      }
       throw new Error('Bot session runtime configuration unavailable');
     }
+    const { meta: primaryMeta, cliType, agentType } = primary;
 
-    const effectiveBotId = botId ?? (await this.resolveBotIdForSession(primarySessionId));
+    const effectiveBotId =
+      botId ??
+      (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
@@ -1838,22 +1530,6 @@ export class BotTriggerService {
 
     const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
     const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
-    const historyCount = await primaryBackend.readHistoryCount();
-    const startIdx = Math.max(0, historyCount - 12);
-    const recentRows = await primaryBackend.readHistoryDirectory(startIdx, historyCount);
-    const defaults = resolveTurnDispatchDefaultsFromHistory(
-      recentRows.flatMap((entry) =>
-        entry.scalars?.role === 'user'
-          ? [
-              {
-                role: 'user' as const,
-                inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
-              },
-            ]
-          : []
-      ),
-      primaryMeta
-    );
 
     for (const group of toDispatch) {
       const { subjectKey, events } = group;
@@ -1883,31 +1559,14 @@ export class BotTriggerService {
       const initialWorkItemTitle =
         events.length === 1 ? events[0]!.title : `${row.title} (${events.length})`;
 
-      const acpSessionConfig = {
-        ...normalizeSessionTurnInputConfig(defaults),
-        prompt,
-        inputBlocks: [{ type: 'text' as const, text: prompt }],
-        cliType,
-        agentType,
-        ...(contextMeta.acpSessionId ? { resume: contextMeta.acpSessionId } : {}),
-      };
-
-      const e2eeIntent = this.deps.manager.isEncryptedWorkspace()
-        ? await this.deps.manager.signMachineInput({
-            sessionId: contextSessionId,
-            targetMachineId: this.deps.machineId,
-            userTurnId,
-            inputConfig: acpSessionConfig,
-          })
-        : undefined;
-      if (this.deps.manager.isEncryptedWorkspace() && !e2eeIntent) {
-        throw new Error('E2EE_EXECUTION_INTENT_UNAVAILABLE');
-      }
-
-      await this.upsertTriggerWorkItem({
+      await upsertBotWorkItemBestEffort({
+        manager: this.deps.manager,
+        workspaceId: this.deps.workspaceId,
         botId: effectiveBotId,
         primarySessionId,
         workItemId,
+        logger: this.deps.logger,
+        tag: 'bot-triggers',
         updater: (existing) => ({
           id: workItemId,
           ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
@@ -1955,76 +1614,92 @@ export class BotTriggerService {
         this.pruneSettledTriggerTurns();
       });
 
-      let contextDoc: SessionDocument;
-      try {
-        contextDoc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
-        await contextDoc.pushMessageQueue({
-          task: prompt,
-          userId: row.owner_user_id,
-          userTurnId,
-          operationId: `trigger:${row.id}:${userTurnId}`,
-          timestamp: new Date(now).toISOString(),
-          isEditing: false,
-          editingStartedAt: undefined,
-          project: contextMeta.project,
-          acpSessionConfig,
-          e2eeIntent,
-        });
-      } catch (error) {
-        if (this.connection.raw.open) {
-          try {
-            this.connection.withImmediate(() => {
-              this.connection.raw
-                .prepare(`DELETE FROM bot_trigger_turns WHERE user_turn_id = ?`)
-                .run(userTurnId);
-            });
-          } catch (cleanupError) {
-            this.deps.logger.debug(
-              `[bot-triggers] Failed to remove staged turn ${userTurnId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`
-            );
-          }
+      const removeStagedTurn = () => {
+        if (!this.connection.raw.open) return;
+        try {
+          this.connection.withImmediate(() => {
+            this.connection.raw
+              .prepare(`DELETE FROM bot_trigger_turns WHERE user_turn_id = ?`)
+              .run(userTurnId);
+          });
+        } catch (cleanupError) {
+          this.deps.logger.debug(
+            `[bot-triggers] Failed to remove staged turn ${userTurnId}: ${formatErrorMessage(cleanupError)}`
+          );
         }
-        throw error;
-      }
+      };
 
       const dispatchedDedupKeys = new Set(events.map((ev) => ev.dedupKey));
-      this.connection.withImmediate(() => {
-        if (!ephemeral) {
+      const stripDispatched = () => {
+        this.connection.withImmediate(() => {
+          if (!ephemeral) {
+            this.connection.raw
+              .prepare(
+                `UPDATE bot_trigger_contexts
+                 SET turn_count = turn_count + 1, last_used_at = ?
+                 WHERE trigger_id = ? AND subject_key = ?`
+              )
+              .run(now, row.id, subjectKey);
+          }
+
+          const latestRow = this.getRow(row.id);
+          const currentPending = parsePendingEvents(latestRow?.pending_events_json);
+          const remainingPending = currentPending.filter(
+            (ev) => !dispatchedDedupKeys.has(ev.dedupKey)
+          );
+          const nextCoalesceDue =
+            remainingPending.length === 0
+              ? 0
+              : latestRow && latestRow.coalesce_due_at > now
+                ? latestRow.coalesce_due_at
+                : now + DEFERRED_RETRY_MS;
           this.connection.raw
             .prepare(
-              `UPDATE bot_trigger_contexts
-               SET turn_count = turn_count + 1, last_used_at = ?
-               WHERE trigger_id = ? AND subject_key = ?`
+              `UPDATE bot_triggers
+               SET pending_events_json = ?,
+                   coalesce_due_at = ?,
+                   last_triggered_at = ?,
+                   last_error = NULL,
+                   updated_at = ?
+               WHERE id = ?`
             )
-            .run(now, row.id, subjectKey);
+            .run(JSON.stringify(remainingPending), nextCoalesceDue, now, now, row.id);
+        });
+      };
+
+      let enqueued = false;
+      try {
+        const result = await enqueueBotSessionTurn({
+          manager: this.deps.manager,
+          sessionId: contextSessionId,
+          machineId: this.deps.machineId,
+          meta: { ...contextMeta, cliType, agentType },
+          userId: row.owner_user_id,
+          prompt,
+          operationId: `trigger:${row.id}:${userTurnId}`,
+          userTurnId,
+          now,
+          historySource: {
+            sessionId: primarySessionId,
+            meta: primaryMeta,
+            doc: primaryDoc,
+            backend: primaryBackend,
+          },
+          isAborted: () => this.lifecycle.isDisposingOrDisposed,
+          onEnqueued: () => {
+            enqueued = true;
+            stripDispatched();
+          },
+          enqueueSessionCheck: this.deps.enqueueSessionCheck,
+        });
+        if (!result.queued) {
+          removeStagedTurn();
+          return;
         }
-
-        const latestRow = this.getRow(row.id);
-        const currentPending = parsePendingEvents(latestRow?.pending_events_json);
-        const remainingPending = currentPending.filter(
-          (ev) => !dispatchedDedupKeys.has(ev.dedupKey)
-        );
-        const nextCoalesceDue =
-          remainingPending.length === 0
-            ? 0
-            : latestRow && latestRow.coalesce_due_at > now
-              ? latestRow.coalesce_due_at
-              : now + DEFERRED_RETRY_MS;
-        this.connection.raw
-          .prepare(
-            `UPDATE bot_triggers
-             SET pending_events_json = ?,
-                 coalesce_due_at = ?,
-                 last_triggered_at = ?,
-                 last_error = NULL,
-                 updated_at = ?
-             WHERE id = ?`
-          )
-          .run(JSON.stringify(remainingPending), nextCoalesceDue, now, now, row.id);
-      });
-
-      await this.signalQueue(contextDoc);
-      this.deps.enqueueSessionCheck?.(contextSessionId);
+      } catch (error) {
+        if (!enqueued) removeStagedTurn();
+        throw error;
+      }
     }
 
     const refreshed = this.getRow(row.id);
@@ -2038,11 +1713,11 @@ export class BotTriggerService {
    *    (plus inline decision card & `pendingDecisionAt` escalation when human decision is needed).
    */
   async handleTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<boolean> {
-    if (this.isDisposingOrDisposed) return false;
-    return await this.trackInflight(
+    if (this.lifecycle.isDisposingOrDisposed) return false;
+    return await this.lifecycle.track(
       (async () => {
         const settledChannel = await this.connectionRuntime.handleTurnOutcome(input);
-        if (this.isDisposingOrDisposed) return settledChannel;
+        if (this.lifecycle.isDisposingOrDisposed) return settledChannel;
         const candidateTurnIds = [
           ...new Set([input.turnId, ...(input.originTurnIds ?? [])].filter(Boolean)),
         ];
@@ -2088,7 +1763,8 @@ export class BotTriggerService {
             }
           }
 
-          const extracted = await this.extractAssistantOutcome(
+          const extracted = await extractAssistantTurnOutcome(
+            this.deps.manager,
             contextSessionId,
             input.assistantTurnId ?? `assistant:${input.turnId}`
           );
@@ -2109,13 +1785,15 @@ export class BotTriggerService {
           const externalRefs = parseExternalRefs(turnRow.external_refs_json);
 
           const summary = isFailure
-            ? extractSingleLineSummary(
-                input.errorMessage || extracted.body || `${triggerTitle} failed while running.`
+            ? summarizeSingleLine(
+                input.errorMessage || extracted.body || `${triggerTitle} failed while running.`,
+                220
               )
-            : extractSingleLineSummary(
+            : summarizeSingleLine(
                 extracted.card?.title ||
                   extracted.body ||
-                  `${triggerTitle} processed ${turnRow.event_count} event(s).`
+                  `${triggerTitle} processed ${turnRow.event_count} event(s).`,
+                220
               );
 
           const detailMarkdown = extracted.body?.trim() || undefined;
@@ -2131,10 +1809,14 @@ export class BotTriggerService {
               ? (extracted.card?.title || summary).slice(0, 180)
               : undefined;
 
-          await this.upsertTriggerWorkItem({
+          await upsertBotWorkItemBestEffort({
+            manager: this.deps.manager,
+            workspaceId: this.deps.workspaceId,
             botId,
             primarySessionId,
             workItemId,
+            logger: this.deps.logger,
+            tag: 'bot-triggers',
             updater: (existing) => ({
               id: workItemId,
               ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
@@ -2231,7 +1913,12 @@ export class BotTriggerService {
           }
 
           if (turnRow.ephemeral_context === 1) {
-            await this.archiveContextSession(contextSessionId);
+            await archiveSessionBestEffort(
+              this.deps.manager,
+              contextSessionId,
+              this.deps.logger,
+              'bot-triggers'
+            );
           }
 
           // If this trigger has deferred subjects waiting on the concurrency cap, release them now.
@@ -2252,105 +1939,6 @@ export class BotTriggerService {
         return settledAny;
       })()
     );
-  }
-
-  private async extractAssistantOutcome(
-    contextSessionId: SessionId,
-    assistantTurnId: string
-  ): Promise<{
-    body: string;
-    card?: BotProactiveCardSpec;
-    actions?: BotActionSpec[];
-    hasStandaloneActions: boolean;
-    botMessages: Array<{
-      id: string;
-      body: string;
-      card?: BotProactiveCardSpec;
-      actions?: BotActionSpec[];
-    }>;
-    dispatchedWork: boolean;
-  }> {
-    try {
-      const record = await this.deps.manager.repo.getDocMeta(getSessionRoomId(contextSessionId));
-      const meta = record?.meta as SessionMeta | undefined;
-      const doc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
-      const backend = await createSessionBackend(doc, meta);
-      const read = await backend.readTurn(assistantTurnId);
-      if (read.state !== 'ready') {
-        return { body: '', hasStandaloneActions: false, botMessages: [], dispatchedWork: false };
-      }
-
-      const botBodies: string[] = [];
-      const botMessages: Array<{
-        id: string;
-        body: string;
-        card?: BotProactiveCardSpec;
-        actions?: BotActionSpec[];
-      }> = [];
-      const fallbackTexts: string[] = [];
-      let card: BotProactiveCardSpec | undefined;
-      let standaloneActions: BotActionSpec[] | undefined;
-      let hasStandaloneActions = false;
-      let dispatchedWork = false;
-
-      for (const item of read.turn.items ?? []) {
-        if (!item || typeof item !== 'object') continue;
-        const rec = item as Record<string, unknown>;
-        if (rec.type === 'bot_message') {
-          const itemId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
-          const itemBody = typeof rec.body === 'string' ? rec.body.trim() : '';
-          if (itemBody) {
-            botBodies.push(itemBody);
-          }
-          let itemCard: BotProactiveCardSpec | undefined;
-          if (rec.card && typeof rec.card === 'object') {
-            const candidateCard = rec.card as BotProactiveCardSpec;
-            itemCard = candidateCard;
-            if (Array.isArray(candidateCard.actions) && candidateCard.actions.length > 0) {
-              card = candidateCard;
-            }
-          }
-          let itemActions: BotActionSpec[] | undefined;
-          if (Array.isArray(rec.actions) && rec.actions.length > 0) {
-            itemActions = rec.actions as BotActionSpec[];
-            standaloneActions = itemActions;
-            hasStandaloneActions = true;
-          }
-          if (itemId && (itemBody || itemCard || itemActions?.length)) {
-            botMessages.push({
-              id: itemId,
-              body: itemBody,
-              ...(itemCard ? { card: itemCard } : {}),
-              ...(itemActions?.length ? { actions: itemActions } : {}),
-            });
-          }
-        } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
-          fallbackTexts.push(rec.text.trim());
-        } else if (rec.type === 'tool_call' && rec.status !== 'failed') {
-          const toolName = typeof rec.toolName === 'string' ? rec.toolName : '';
-          const title = typeof rec.title === 'string' ? rec.title : '';
-          if (
-            toolName.includes('lody_session_create') ||
-            toolName.includes('lody_session_chat') ||
-            title.includes('lody_session_create') ||
-            title.includes('lody_session_chat')
-          ) {
-            dispatchedWork = true;
-          }
-        }
-      }
-
-      return {
-        body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
-        ...(card ? { card } : {}),
-        ...(standaloneActions?.length ? { actions: standaloneActions } : {}),
-        hasStandaloneActions,
-        botMessages,
-        dispatchedWork,
-      };
-    } catch {
-      return { body: '', hasStandaloneActions: false, botMessages: [], dispatchedWork: false };
-    }
   }
 
   private assertDeliveryTargetsBelongToBot(
@@ -2380,13 +1968,8 @@ export class BotTriggerService {
     now: number;
   }): Promise<void> {
     try {
-      const record = await this.deps.manager.repo.getDocMeta(
-        getSessionRoomId(args.primarySessionId)
-      );
-      const primaryMeta = record?.meta as SessionMeta | undefined;
-      if (!record || !primaryMeta || isLoroRepoDocDeleted(record) || primaryMeta.isArchived) {
-        return;
-      }
+      const primaryMeta = await readAliveSessionMeta(this.deps.manager, args.primarySessionId);
+      if (!primaryMeta) return;
       const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(args.primarySessionId);
       const backend = await createSessionBackend(primaryDoc, primaryMeta);
 
@@ -2425,14 +2008,8 @@ export class BotTriggerService {
       await this.deps.manager.repo.flush();
     } catch (error) {
       this.deps.logger.debug(
-        `[bot-triggers] Failed to post primary chat receipt for ${args.receiptMeta.triggerId}: ${error instanceof Error ? error.message : String(error)}`
+        `[bot-triggers] Failed to post primary chat receipt for ${args.receiptMeta.triggerId}: ${formatErrorMessage(error)}`
       );
-    }
-  }
-
-  private async signalQueue(doc: SessionDocument): Promise<void> {
-    if (doc.handle) {
-      await doc.signalMessageQueue();
     }
   }
 
@@ -2451,16 +2028,16 @@ export class BotTriggerService {
       requireRoleWhenAllowlisted = true,
     } = args;
     if (!sourceTurnId) return;
-    if (this.isDisposingOrDisposed) {
+    if (this.lifecycle.isDisposingOrDisposed) {
       throw new Error('Bot trigger service is disposed');
     }
 
-    await this.trackInflight(
+    await this.lifecycle.track(
       (async () => {
         const record = await this.deps.manager.repo.getDocMeta(getSessionRoomId(sessionId));
         const meta = record?.meta as SessionMeta | undefined;
         if (!meta || !isBotSession(meta)) return;
-        if (this.isDisposingOrDisposed) {
+        if (this.lifecycle.isDisposingOrDisposed) {
           throw new Error('Bot trigger service is disposed');
         }
 
@@ -2481,7 +2058,7 @@ export class BotTriggerService {
           if (schedRun && typeof schedRun.scheduleId === 'string' && schedRun.scheduleId) {
             fallbackTriggerId = schedulePolicyTriggerId(schedRun.scheduleId);
           }
-          if (this.isDisposingOrDisposed) {
+          if (this.lifecycle.isDisposingOrDisposed) {
             throw new Error('Bot trigger service is disposed');
           }
         }

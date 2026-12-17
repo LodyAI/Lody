@@ -1,15 +1,14 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
+import { FeishuApiClient } from './feishu-api';
 import {
   buildFeishuCardJson2Payloads,
   extractFeishuReadableMessageText,
-  FeishuApiClient,
-  FeishuWsClient,
   hasFeishuMarkdownFormatting,
   splitFeishuMarkdownChunks,
   splitFeishuTextChunks,
-  type FeishuWsSocketLike,
-} from './feishu-client';
+} from './feishu-format';
+import { FeishuWsClient, type FeishuWsSocketLike } from './feishu-ws';
 import {
   createFeishuConnectorPlugin,
   parseFeishuCardActionEvent,
@@ -711,7 +710,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
         rawContent: JSON.stringify({ text: 'secret' }),
         deleted: true,
       })
-    ).toBe('[原消息已撤回]');
+    ).toBe('[deleted message]');
     now += 10 * 60_000;
   });
 

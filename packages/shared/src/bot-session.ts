@@ -1,4 +1,5 @@
-import type { AcpCapabilityCacheEntry } from './ai';
+import { getBuiltinAgentByAgentType, type AcpCapabilityCacheEntry } from './ai';
+import { normalizeBoundedText, normalizeNonNegativeTimestamp } from './bot-normalize';
 import type { BotId } from './ids';
 import { machineSupportsBotSessions } from './machine-protocol-capabilities';
 import type {
@@ -9,15 +10,6 @@ import type {
 } from './schema';
 const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 export const SESSION_BOT_MARKER: SessionBotMarker = { version: 1 };
-
-const normalizePendingDecisionTitle = (raw: unknown): string | undefined => {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length > BOT_PENDING_DECISION_TITLE_MAX_CHARS
-    ? trimmed.slice(0, BOT_PENDING_DECISION_TITLE_MAX_CHARS).trimEnd()
-    : trimmed;
-};
 
 /**
  * Builds the ultra-slim Workspace Meta link (`SessionMeta.bot`) that binds
@@ -39,14 +31,13 @@ export const createSessionBotMarker = (options?: {
       ? options.contextKind
       : undefined;
   const contextKey = options?.contextKey?.trim();
+  const rawPendingDecisionAt = normalizeNonNegativeTimestamp(options?.pendingDecisionAt);
   const pendingDecisionAt =
-    typeof options?.pendingDecisionAt === 'number' &&
-    Number.isFinite(options.pendingDecisionAt) &&
-    options.pendingDecisionAt > 0
-      ? options.pendingDecisionAt
+    rawPendingDecisionAt !== undefined && rawPendingDecisionAt > 0
+      ? rawPendingDecisionAt
       : undefined;
   const pendingDecisionTitle = pendingDecisionAt
-    ? normalizePendingDecisionTitle(options?.pendingDecisionTitle)
+    ? normalizeBoundedText(options?.pendingDecisionTitle, BOT_PENDING_DECISION_TITLE_MAX_CHARS)
     : undefined;
   return {
     version: 1,
@@ -112,9 +103,12 @@ export const readSessionPendingDecision = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
 ): { at: number; title?: string } | null => {
   if (readSessionBotKind(meta) !== 'v1') return null;
-  const at = meta?.bot?.pendingDecisionAt;
-  if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return null;
-  const title = normalizePendingDecisionTitle(meta?.bot?.pendingDecisionTitle);
+  const at = normalizeNonNegativeTimestamp(meta?.bot?.pendingDecisionAt);
+  if (at === undefined || at <= 0) return null;
+  const title = normalizeBoundedText(
+    meta?.bot?.pendingDecisionTitle,
+    BOT_PENDING_DECISION_TITLE_MAX_CHARS
+  );
   return { at, ...(title ? { title } : {}) };
 };
 
@@ -128,9 +122,12 @@ export const isSupportedBotAgentConfig = (
 export const getBotAgentProviderLabel = (
   config: Pick<AgentConfigMeta, 'agentType'> | null | undefined
 ): string => {
-  if (config?.agentType === 'sorbet') return 'Lody Agent';
-  if (config?.agentType === 'pi') return 'Pi';
-  return config?.agentType ?? 'Agent';
+  const agentType = config?.agentType;
+  return (
+    (agentType ? getBuiltinAgentByAgentType(agentType)?.displayName : undefined) ??
+    agentType ??
+    'Agent'
+  );
 };
 
 /**

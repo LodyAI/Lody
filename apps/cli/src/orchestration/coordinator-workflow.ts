@@ -218,16 +218,27 @@ export class CoordinatorWorkflow {
       workItems: ReturnType<typeof normalizeBotWorkItemsMap>,
       watermarks: ReadonlyMap<string, string>
     ): Effect.fn.Return<void, unknown> {
+      const userId = coordinator.userId;
+      if (!userId) return;
+      const recordDirectCompletion = (
+        settledTurnId: string,
+        extra?: Pick<
+          Parameters<CoordinatorWorkflow['operations']['recordBotDirectChildCompletion']>[0],
+          'sourceTurnId' | 'inputConfig' | 'createdAt' | 'completedAt' | 'completion'
+        >
+      ) =>
+        this.operations.recordBotDirectChildCompletion({
+          workspaceId: this.options.workspaceId,
+          coordinatorSessionId: coordinator.id,
+          userId,
+          targetSessionId: child.id,
+          settledTurnId,
+          ...extra,
+        });
       const prior = watermarks.get(child.id);
       const inFlight = Boolean(child.processingUserMsgId) || hasPendingUserTurnActivation(child);
       if (prior === undefined) {
-        yield* this.operations.recordBotDirectChildCompletion({
-          workspaceId: this.options.workspaceId,
-          coordinatorSessionId: coordinator.id,
-          userId: coordinator.userId!,
-          targetSessionId: child.id,
-          settledTurnId: child.lastHandledUserMsgId ?? '',
-        });
+        yield* recordDirectCompletion(child.lastHandledUserMsgId ?? '');
         return;
       }
       if (inFlight || !child.lastHandledUserMsgId || child.lastHandledUserMsgId === prior) {
@@ -241,13 +252,7 @@ export class CoordinatorWorkflow {
       );
       if (opStatus.active) return;
       if (opStatus.covered) {
-        yield* this.operations.recordBotDirectChildCompletion({
-          workspaceId: this.options.workspaceId,
-          coordinatorSessionId: coordinator.id,
-          userId: coordinator.userId!,
-          targetSessionId: child.id,
-          settledTurnId,
-        });
+        yield* recordDirectCompletion(settledTurnId);
         return;
       }
       if (child.machineId && child.machineId !== this.options.machineId) {
@@ -282,13 +287,7 @@ export class CoordinatorWorkflow {
         userTurn.status === 'canceled' ||
         localCancel === 'user_stop'
       ) {
-        yield* this.operations.recordBotDirectChildCompletion({
-          workspaceId: this.options.workspaceId,
-          coordinatorSessionId: coordinator.id,
-          userId: coordinator.userId!,
-          targetSessionId: child.id,
-          settledTurnId,
-        });
+        yield* recordDirectCompletion(settledTurnId);
         return;
       }
       const workItemTitle = workItems[resolveEffectiveWorkItemId(child)]?.title?.trim();
@@ -297,28 +296,24 @@ export class CoordinatorWorkflow {
         opStatus.sourceTurnId ?? coordinator.lastHandledUserMsgId ?? coordinator.latestUserMsgId;
       const nowIso = new Date(this.now()).toISOString();
       const createdAt = userTurn.timestamp || nowIso;
-
-      if (userTurn.status === 'failed') {
-        const failedAssistant = targetOutput.find(
-          (entry) => entry.role === 'assistant' && entry.userTurnId === settledTurnId
-        );
-        const itemResult: LodyOperationItemResult = {
-          status: 'failed',
-          ...(label ? { label } : {}),
-          target: { sessionId: child.id, userTurnId: settledTurnId },
-          error: targetFailureError(targetOutput, failedAssistant?.id, this.now()),
-        };
-        yield* this.operations.recordBotDirectChildCompletion({
-          workspaceId: this.options.workspaceId,
-          coordinatorSessionId: coordinator.id,
-          userId: coordinator.userId!,
-          targetSessionId: child.id,
-          settledTurnId,
+      const recordDirectResult = (itemResult: LodyOperationItemResult) =>
+        recordDirectCompletion(settledTurnId, {
           ...(sourceTurnId ? { sourceTurnId } : {}),
           ...(opStatus.inputConfig ? { inputConfig: opStatus.inputConfig } : {}),
           createdAt,
           completedAt: nowIso,
           completion: { type: 'result', value: { items: [itemResult] } },
+        });
+
+      if (userTurn.status === 'failed') {
+        const failedAssistant = targetOutput.find(
+          (entry) => entry.role === 'assistant' && entry.userTurnId === settledTurnId
+        );
+        yield* recordDirectResult({
+          status: 'failed',
+          ...(label ? { label } : {}),
+          target: { sessionId: child.id, userTurnId: settledTurnId },
+          error: targetFailureError(targetOutput, failedAssistant?.id, this.now()),
         });
         return;
       }
@@ -333,33 +328,15 @@ export class CoordinatorWorkflow {
       const handoff = yield* this.followSteerHandoff(backend, child, assistant);
       if (handoff._tag === 'Running') return;
       if (handoff._tag === 'Cancelled') {
-        yield* this.operations.recordBotDirectChildCompletion({
-          workspaceId: this.options.workspaceId,
-          coordinatorSessionId: coordinator.id,
-          userId: coordinator.userId!,
-          targetSessionId: child.id,
-          settledTurnId,
-        });
+        yield* recordDirectCompletion(settledTurnId);
         return;
       }
       if (handoff._tag === 'Failed') {
-        const itemResult: LodyOperationItemResult = {
+        yield* recordDirectResult({
           status: 'failed',
           ...(label ? { label } : {}),
           target: { sessionId: child.id, userTurnId: settledTurnId },
           error: targetFailureError(targetOutput, assistant.id, this.now()),
-        };
-        yield* this.operations.recordBotDirectChildCompletion({
-          workspaceId: this.options.workspaceId,
-          coordinatorSessionId: coordinator.id,
-          userId: coordinator.userId!,
-          targetSessionId: child.id,
-          settledTurnId,
-          ...(sourceTurnId ? { sourceTurnId } : {}),
-          ...(opStatus.inputConfig ? { inputConfig: opStatus.inputConfig } : {}),
-          createdAt,
-          completedAt: nowIso,
-          completion: { type: 'result', value: { items: [itemResult] } },
         });
         return;
       }
@@ -368,24 +345,12 @@ export class CoordinatorWorkflow {
         sessionId: child.id,
         turnId: handoff.assistant.id,
       });
-      const itemResult: LodyOperationItemResult = {
+      yield* recordDirectResult({
         status: 'succeeded',
         ...(label ? { label } : {}),
         target: { sessionId: child.id, userTurnId: settledTurnId },
         assistantTurnId: handoff.assistant.id,
         ...(output ? { output } : {}),
-      };
-      yield* this.operations.recordBotDirectChildCompletion({
-        workspaceId: this.options.workspaceId,
-        coordinatorSessionId: coordinator.id,
-        userId: coordinator.userId!,
-        targetSessionId: child.id,
-        settledTurnId,
-        ...(sourceTurnId ? { sourceTurnId } : {}),
-        ...(opStatus.inputConfig ? { inputConfig: opStatus.inputConfig } : {}),
-        createdAt,
-        completedAt: nowIso,
-        completion: { type: 'result', value: { items: [itemResult] } },
       });
     }.bind(this)
   );

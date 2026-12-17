@@ -12,6 +12,7 @@ import type { ProjectRef } from './project';
 import { classifyPermissionModeFace, type AcpConfigOptionSummary } from './ai';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { isAcpFastModeConfigId } from './acp-run-config';
+import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 
 export const SCHEDULE_PROMPT_MAX_BYTES = 32 * 1024;
@@ -34,7 +35,6 @@ const identifier = z
   .regex(/^[a-zA-Z0-9_-]+$/);
 const timestamp = z.number().int().nonnegative().max(8_640_000_000_000_000);
 
-import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 export { ScheduleTriggerSchema, type ScheduleTrigger };
 
 /**

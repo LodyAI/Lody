@@ -10,7 +10,6 @@ import {
   getServerNow,
   getSessionRoomId,
   getWorkspaceFlockDocId,
-  isLoroRepoDocDeleted,
   readSessionBotContextKind,
   readSessionBotId,
   verifyWorkspaceBotOwnership,
@@ -28,11 +27,13 @@ import {
 } from '@lody/shared';
 import type { BotTriggerTurnOutcomeInput } from '@/automations/connectors/service';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import { assistantOutputText } from '@/orchestration/coordinator-model';
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
+import { escapeXmlAttr } from './bot-text-utils';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 import {
   pruneSettledCollabRequestsInRepo,
@@ -107,7 +108,7 @@ const formatCollabRequestPrompt = (args: {
   }
 
   lines.push(
-    `<colleague_request from="${senderLabel.replace(/"/g, "'")}" userId="${request.fromUserId}">`,
+    `<colleague_request from="${escapeXmlAttr(senderLabel)}" userId="${escapeXmlAttr(request.fromUserId)}">`,
     request.prompt,
     '</colleague_request>'
   );
@@ -150,6 +151,66 @@ export class BotCollabRequestService {
   constructor(deps: BotCollabRequestServiceDeps) {
     this.deps = deps;
     this.now = deps.now ?? getServerNow;
+  }
+
+  private reply(
+    sessionId: SessionId,
+    payload: Omit<SessionBotRequestsResponse, 'type' | 'sessionId'>
+  ): SessionBotRequestsResponse {
+    return { type: 'session/bot-requests_response', sessionId, ...payload };
+  }
+
+  private async readSessionMeta(sessionId: SessionId): Promise<SessionMeta | undefined> {
+    return await getAliveDocMeta<SessionMeta>(this.deps.manager, getSessionRoomId(sessionId)).catch(
+      () => undefined
+    );
+  }
+
+  private async resolveDisplayName(
+    existing: string | undefined,
+    userId: string
+  ): Promise<string | undefined> {
+    const trimmed = existing?.trim();
+    if (trimmed) return trimmed;
+    const resolved = this.deps.resolveUserDisplayName
+      ? await this.deps.resolveUserDisplayName(userId).catch(() => undefined)
+      : undefined;
+    return resolved?.trim() || undefined;
+  }
+
+  private async settleRequest(
+    targetBot: WorkspaceBot | null,
+    settled: BotCollabRequestDoc,
+    options?: { archiveSessionId?: SessionId; deleteDraft?: boolean }
+  ): Promise<void> {
+    await writeBotCollabRequestInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      settled.toBotId,
+      settled
+    );
+    if (options?.deleteDraft) {
+      this.privateDrafts.delete(settled.id);
+    }
+    const auditBot =
+      targetBot ??
+      (await readWorkspaceBotByIdFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        settled.toBotId
+      ));
+    if (auditBot) {
+      await this.appendOwnerAuditReceipt(auditBot, settled);
+    }
+    if (options?.archiveSessionId) {
+      await this.archiveExecutionSession(options.archiveSessionId);
+    }
+    await pruneSettledCollabRequestsInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      settled.toBotId,
+      BOT_COLLAB_REQUEST_RETENTION_LIMIT
+    );
   }
 
   private trackInFlight<T>(promise: Promise<T>): Promise<T> {
@@ -289,12 +350,10 @@ export class BotCollabRequestService {
     action: BotCollabRequestAction
   ): Promise<SessionBotRequestsResponse> {
     if (this.disposed) {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         error: 'Bot collaboration request service is stopped',
-      };
+      });
     }
 
     const toBotId = action.toBotId;
@@ -307,31 +366,25 @@ export class BotCollabRequestService {
         toBotId
       );
       if (!targetBot || targetBot.isArchived) {
-        return {
-          type: 'session/bot-requests_response',
-          sessionId,
+        return this.reply(sessionId, {
           ok: false,
           requestId,
           error: 'Target Bot not found or archived',
-        };
+        });
       }
       if (!verifyWorkspaceBotOwnership(targetBot, this.deps.workspaceId)) {
-        return {
-          type: 'session/bot-requests_response',
-          sessionId,
+        return this.reply(sessionId, {
           ok: false,
           requestId,
           error: 'Target Bot ownership verification failed',
-        };
+        });
       }
       if (targetBot.ownerUserId !== this.deps.userId) {
-        return {
-          type: 'session/bot-requests_response',
-          sessionId,
+        return this.reply(sessionId, {
           ok: false,
           requestId,
           error: 'Only the Bot owner can act on incoming collaboration requests',
-        };
+        });
       }
 
       const existing = await readBotCollabRequestByIdFromRepo(
@@ -341,13 +394,11 @@ export class BotCollabRequestService {
         requestId
       );
       if (!existing || existing.toOwnerUserId !== this.deps.userId) {
-        return {
-          type: 'session/bot-requests_response',
-          sessionId,
+        return this.reply(sessionId, {
           ok: false,
           requestId,
           error: 'Collaboration request not found',
-        };
+        });
       }
 
       switch (action.kind) {
@@ -368,13 +419,7 @@ export class BotCollabRequestService {
           return await this.handleCancelDraft(sessionId, targetBot, existing, action.reason);
       }
     } catch (error) {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
-        ok: false,
-        requestId,
-        error: formatErrorMessage(error),
-      };
+      return this.reply(sessionId, { ok: false, requestId, error: formatErrorMessage(error) });
     }
   }
 
@@ -385,14 +430,12 @@ export class BotCollabRequestService {
     reason?: string
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'pending') {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: `Request is already ${existing.status}`,
-      };
+      });
     }
     const now = this.now();
     const cleanedReason = reason?.trim()
@@ -406,26 +449,8 @@ export class BotCollabRequestService {
       completedAt: now,
       updatedAt: now,
     };
-    await writeBotCollabRequestInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      existing.toBotId,
-      updated
-    );
-    await this.appendOwnerAuditReceipt(targetBot, updated);
-    await pruneSettledCollabRequestsInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      existing.toBotId,
-      BOT_COLLAB_REQUEST_RETENTION_LIMIT
-    );
-    return {
-      type: 'session/bot-requests_response',
-      sessionId,
-      ok: true,
-      requestId: existing.id,
-      status: 'rejected',
-    };
+    await this.settleRequest(targetBot, updated);
+    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'rejected' });
   }
 
   private handleApprove(
@@ -446,63 +471,48 @@ export class BotCollabRequestService {
     reviewBeforeSend: boolean
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'pending') {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: `Request is already ${existing.status}`,
-      };
+      });
     }
     if (targetBot.machineId !== this.deps.machineId) {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: 'Target Bot runs on a different host machine',
-      };
+      });
     }
     if (this.inFlightApprovals.has(existing.id)) {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: 'running',
         error: 'Approval is already in progress',
-      };
+      });
     }
 
     this.inFlightApprovals.add(existing.id);
     try {
-      const primaryRecord = await this.deps.manager.repo
-        .getDocMeta(getSessionRoomId(targetBot.activeSessionId))
-        .catch(() => undefined);
-      const primaryMeta =
-        primaryRecord && !isLoroRepoDocDeleted(primaryRecord)
-          ? (primaryRecord.meta as SessionMeta | undefined)
-          : undefined;
+      const primaryMeta = await this.readSessionMeta(targetBot.activeSessionId);
       const cliType = primaryMeta?.cliType;
       const agentType = primaryMeta?.agentType;
       if (!primaryMeta || !cliType || !agentType) {
-        return {
-          type: 'session/bot-requests_response',
-          sessionId,
+        return this.reply(sessionId, {
           ok: false,
           requestId: existing.id,
           status: existing.status,
           error: 'Bot runtime configuration unavailable on this machine',
-        };
+        });
       }
 
-      const resolvedFromUserName =
-        existing.fromUserName?.trim() ||
-        (this.deps.resolveUserDisplayName
-          ? await this.deps.resolveUserDisplayName(existing.fromUserId).catch(() => undefined)
-          : undefined);
+      const resolvedFromUserName = await this.resolveDisplayName(
+        existing.fromUserName,
+        existing.fromUserId
+      );
       const effectiveRequest: BotCollabRequestDoc =
         resolvedFromUserName && resolvedFromUserName !== existing.fromUserName
           ? { ...existing, fromUserName: resolvedFromUserName }
@@ -621,13 +631,7 @@ export class BotCollabRequestService {
         throw error;
       }
 
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
-        ok: true,
-        requestId: existing.id,
-        status: 'running',
-      };
+      return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'running' });
     } finally {
       this.inFlightApprovals.delete(existing.id);
     }
@@ -638,48 +642,40 @@ export class BotCollabRequestService {
     existing: BotCollabRequestDoc
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'draft_ready') {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: `No draft is awaiting review (status: ${existing.status})`,
-      };
+      });
     }
     const cached = this.privateDrafts.get(existing.id);
     if (cached !== undefined) {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: true,
         requestId: existing.id,
         status: 'draft_ready',
         draftReplyText: cached,
-      };
+      });
     }
     if (existing.executionSessionId) {
       const recovered = await this.readLatestAssistantText(existing.executionSessionId);
       if (recovered) {
         this.rememberPrivateDraft(existing.id, recovered);
-        return {
-          type: 'session/bot-requests_response',
-          sessionId,
+        return this.reply(sessionId, {
           ok: true,
           requestId: existing.id,
           status: 'draft_ready',
           draftReplyText: recovered,
-        };
+        });
       }
     }
-    return {
-      type: 'session/bot-requests_response',
-      sessionId,
+    return this.reply(sessionId, {
       ok: false,
       requestId: existing.id,
       status: 'draft_ready',
       error: 'Draft reply text unavailable on this machine',
-    };
+    });
   }
 
   private async handleSendDraft(
@@ -689,58 +685,35 @@ export class BotCollabRequestService {
     replyText: string
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'draft_ready') {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: `Request is not waiting for draft confirmation (status: ${existing.status})`,
-      };
+      });
     }
     const finalReply = boundText(replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
     if (!finalReply) {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: 'Reply text cannot be empty',
-      };
+      });
     }
     const now = this.now();
-    const completed: BotCollabRequestDoc = {
-      ...existing,
-      status: 'completed',
-      replyText: finalReply,
-      completedAt: now,
-      updatedAt: now,
-    };
-    await writeBotCollabRequestInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      existing.toBotId,
-      completed
+    await this.settleRequest(
+      targetBot,
+      {
+        ...existing,
+        status: 'completed',
+        replyText: finalReply,
+        completedAt: now,
+        updatedAt: now,
+      },
+      { archiveSessionId: existing.executionSessionId, deleteDraft: true }
     );
-    this.privateDrafts.delete(existing.id);
-    await this.appendOwnerAuditReceipt(targetBot, completed);
-    if (existing.executionSessionId) {
-      await this.archiveExecutionSession(existing.executionSessionId);
-    }
-    await pruneSettledCollabRequestsInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      existing.toBotId,
-      BOT_COLLAB_REQUEST_RETENTION_LIMIT
-    );
-    return {
-      type: 'session/bot-requests_response',
-      sessionId,
-      ok: true,
-      requestId: existing.id,
-      status: 'completed',
-    };
+    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
   }
 
   private async handleCancelDraft(
@@ -750,50 +723,29 @@ export class BotCollabRequestService {
     reason?: string
   ): Promise<SessionBotRequestsResponse> {
     if (existing.status !== 'draft_ready') {
-      return {
-        type: 'session/bot-requests_response',
-        sessionId,
+      return this.reply(sessionId, {
         ok: false,
         requestId: existing.id,
         status: existing.status,
         error: `Request is not waiting for draft confirmation (status: ${existing.status})`,
-      };
+      });
     }
     const now = this.now();
     const cleanedReason = reason?.trim()
       ? boundText(reason, BOT_COLLAB_REQUEST_REASON_MAX_CHARS)
       : undefined;
-    const rejected: BotCollabRequestDoc = {
-      ...existing,
-      status: 'rejected',
-      ...(cleanedReason ? { rejectionReason: cleanedReason } : {}),
-      completedAt: now,
-      updatedAt: now,
-    };
-    await writeBotCollabRequestInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      existing.toBotId,
-      rejected
+    await this.settleRequest(
+      targetBot,
+      {
+        ...existing,
+        status: 'rejected',
+        ...(cleanedReason ? { rejectionReason: cleanedReason } : {}),
+        completedAt: now,
+        updatedAt: now,
+      },
+      { archiveSessionId: existing.executionSessionId, deleteDraft: true }
     );
-    this.privateDrafts.delete(existing.id);
-    await this.appendOwnerAuditReceipt(targetBot, rejected);
-    if (existing.executionSessionId) {
-      await this.archiveExecutionSession(existing.executionSessionId);
-    }
-    await pruneSettledCollabRequestsInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      existing.toBotId,
-      BOT_COLLAB_REQUEST_RETENTION_LIMIT
-    );
-    return {
-      type: 'session/bot-requests_response',
-      sessionId,
-      ok: true,
-      requestId: existing.id,
-      status: 'rejected',
-    };
+    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'rejected' });
   }
 
   /**
@@ -806,13 +758,7 @@ export class BotCollabRequestService {
    */
   async handleTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<boolean> {
     if (this.disposed) return false;
-    const record = await this.deps.manager.repo
-      .getDocMeta(getSessionRoomId(input.sessionId))
-      .catch(() => undefined);
-    const meta =
-      record && !isLoroRepoDocDeleted(record)
-        ? (record.meta as SessionMeta | undefined)
-        : undefined;
+    const meta = await this.readSessionMeta(input.sessionId);
     if (!meta || readSessionBotContextKind(meta) !== 'collab_request') {
       return false;
     }
@@ -850,33 +796,16 @@ export class BotCollabRequestService {
         : isFailure
           ? 'Bot failed to generate a reply'
           : 'Bot produced an empty reply';
-      const failed: BotCollabRequestDoc = {
-        ...existing,
-        status: 'failed',
-        error: errorMsg,
-        completedAt: now,
-        updatedAt: now,
-      };
-      await writeBotCollabRequestInRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        toBotId,
-        failed
-      );
-      const targetBot = await readWorkspaceBotByIdFromRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        toBotId
-      );
-      if (targetBot) {
-        await this.appendOwnerAuditReceipt(targetBot, failed);
-      }
-      await this.archiveExecutionSession(input.sessionId);
-      await pruneSettledCollabRequestsInRepo(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        toBotId,
-        BOT_COLLAB_REQUEST_RETENTION_LIMIT
+      await this.settleRequest(
+        null,
+        {
+          ...existing,
+          status: 'failed',
+          error: errorMsg,
+          completedAt: now,
+          updatedAt: now,
+        },
+        { archiveSessionId: input.sessionId }
       );
       return true;
     }
@@ -895,33 +824,16 @@ export class BotCollabRequestService {
       return true;
     }
 
-    const completed: BotCollabRequestDoc = {
-      ...existing,
-      status: 'completed',
-      replyText: boundedReply,
-      completedAt: now,
-      updatedAt: now,
-    };
-    await writeBotCollabRequestInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      toBotId,
-      completed
-    );
-    const targetBot = await readWorkspaceBotByIdFromRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      toBotId
-    );
-    if (targetBot) {
-      await this.appendOwnerAuditReceipt(targetBot, completed);
-    }
-    await this.archiveExecutionSession(input.sessionId);
-    await pruneSettledCollabRequestsInRepo(
-      this.deps.manager.repo,
-      this.deps.workspaceId,
-      toBotId,
-      BOT_COLLAB_REQUEST_RETENTION_LIMIT
+    await this.settleRequest(
+      null,
+      {
+        ...existing,
+        status: 'completed',
+        replyText: boundedReply,
+        completedAt: now,
+        updatedAt: now,
+      },
+      { archiveSessionId: input.sessionId }
     );
     return true;
   }
@@ -954,14 +866,7 @@ export class BotCollabRequestService {
     providedMeta?: SessionMeta
   ): Promise<string> {
     try {
-      let meta = providedMeta;
-      if (!meta) {
-        const row = await this.deps.manager.repo
-          .getDocMeta(getSessionRoomId(sessionId))
-          .catch(() => undefined);
-        meta =
-          row && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta | undefined) : undefined;
-      }
+      const meta = providedMeta ?? (await this.readSessionMeta(sessionId));
       if (!meta) return '';
       const doc = await this.deps.manager.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(doc, meta);
@@ -1100,13 +1005,7 @@ export class BotCollabRequestService {
   ): Promise<void> {
     this.inFlightWakes.add(req.id);
     try {
-      const record = await this.deps.manager.repo
-        .getDocMeta(getSessionRoomId(req.fromSessionId))
-        .catch(() => undefined);
-      const primaryMeta =
-        record && !isLoroRepoDocDeleted(record)
-          ? (record.meta as SessionMeta | undefined)
-          : undefined;
+      const primaryMeta = await this.readSessionMeta(req.fromSessionId);
       const cliType = primaryMeta?.cliType;
       const agentType = primaryMeta?.agentType;
       if (!primaryMeta || primaryMeta.machineId !== this.deps.machineId || !cliType || !agentType) {
@@ -1139,17 +1038,13 @@ export class BotCollabRequestService {
         return;
       }
 
-      const toOwnerName =
-        req.toOwnerName?.trim() ||
-        (this.deps.resolveUserDisplayName
-          ? await this.deps.resolveUserDisplayName(req.toOwnerUserId).catch(() => undefined)
-          : undefined);
+      const toOwnerName = await this.resolveDisplayName(req.toOwnerName, req.toOwnerUserId);
       const prompt = buildBotCollabResultWakePrompt({
         requestId: req.id,
         toBotId: req.toBotId,
         toBotName: req.toBotName,
         toOwnerUserId: req.toOwnerUserId,
-        ...(toOwnerName?.trim() ? { toOwnerName: toOwnerName.trim() } : {}),
+        ...(toOwnerName ? { toOwnerName } : {}),
         status,
         prompt: req.prompt,
         ...(req.replyText ? { replyText: req.replyText } : {}),
@@ -1206,20 +1101,10 @@ export class BotCollabRequestService {
       return;
     }
     try {
-      const record = await this.deps.manager.repo
-        .getDocMeta(getSessionRoomId(targetBot.activeSessionId))
-        .catch(() => undefined);
-      const primaryMeta =
-        record && !isLoroRepoDocDeleted(record)
-          ? (record.meta as SessionMeta | undefined)
-          : undefined;
+      const primaryMeta = await this.readSessionMeta(targetBot.activeSessionId);
       if (!primaryMeta) return;
 
-      const fromUserName =
-        settled.fromUserName?.trim() ||
-        (this.deps.resolveUserDisplayName
-          ? await this.deps.resolveUserDisplayName(settled.fromUserId).catch(() => undefined)
-          : undefined);
+      const fromUserName = await this.resolveDisplayName(settled.fromUserName, settled.fromUserId);
       const settledAt = settled.completedAt ?? settled.updatedAt;
       const doc = await this.deps.manager.getOrCreateSessionDoc(targetBot.activeSessionId);
       const backend = await createSessionBackend(doc, primaryMeta);
@@ -1242,7 +1127,7 @@ export class BotCollabRequestService {
                 toOwnerUserId: settled.toOwnerUserId,
                 ...(settled.toOwnerName ? { toOwnerName: settled.toOwnerName } : {}),
                 fromUserId: settled.fromUserId,
-                ...(fromUserName?.trim() ? { fromUserName: fromUserName.trim() } : {}),
+                ...(fromUserName ? { fromUserName } : {}),
                 prompt: settled.prompt,
                 status: settled.status,
                 ...(settled.replyText ? { replyText: settled.replyText } : {}),

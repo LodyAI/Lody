@@ -10,66 +10,16 @@ import {
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
 import {
-  BOT_ACTION_DEDUP_KEY_MAX_CHARS,
-  BOT_ACTION_DESCRIPTION_MAX_CHARS,
-  BOT_ACTION_ID_MAX_CHARS,
-  BOT_ACTION_LABEL_MAX_CHARS,
-  BOT_ACTIONS_MAX_COUNT,
-  BOT_ANCHOR_ID_MAX_CHARS,
-  BOT_CARD_SUMMARY_MAX_CHARS,
-  BOT_CARD_TITLE_MAX_CHARS,
-  BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
-  BOT_LINKED_SESSIONS_MAX_COUNT,
-  BotActionIntentSchema,
-  BotActionToneSchema,
-  BotCardKindSchema,
-  canDirectChatWorkspaceBot,
-  canReadWorkspaceBot,
-  extractActionLinkedSessionIds,
-  extractLinkedSessionIdsFromText,
   isContainedSession,
-  isBotBackgroundContextSession,
   isBotSession,
-  normalizeBotActionSpecs,
-  normalizeBotProactiveCard,
-  patchSessionBotMarker,
   readSessionBotContextKind,
-  readSessionBotId,
-  resolveGitHubTriggerRepos,
-  validateScheduleTrigger,
-  verifyWorkspaceBotOwnership,
-  type BotActionSpec,
-  type BotCollabRequestDoc,
-  type BotId,
-  type BotProactiveCardSpec,
   type ScheduleCommand,
-  type WorkspaceBot,
 } from '@lody/shared';
 import {
-  readBotCollabRequestsFromRepo,
-  readBotWorkItemsFromRepo,
-  readWorkspaceBotByIdFromRepo,
-  readWorkspaceBotByIdStrict,
-  readWorkspaceBotForSession,
-  readWorkspaceBotsFromRepo,
-  resolveSessionBotIdFromRepo,
-  upsertBotWorkItemInRepo,
-  writeBotCollabRequestInRepo,
-} from '@/bot/bot-catalog';
-import {
-  BOT_REACT_TOOL_NAME,
-  BOT_REQUEST_TOOL_NAME,
-  BOT_SEND_MESSAGE_TOOL_NAME,
-  BOT_SET_STATUS_TOOL_NAME,
-  BOT_TRIGGER_TOOL_NAME,
-  BOT_WORK_ITEM_TOOL_NAME,
   COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
   isToolAllowedForBotExposure,
 } from '@/bot/bot-tools-policy';
-import {
-  resolveBotOperationOriginThreadId,
-  resolveBotOutboundReplyRef,
-} from '@/bot/bot-reply-context';
+import { resolveBotOperationOriginThreadId } from '@/bot/bot-reply-context';
 import {
   createSessionPullRequestLinks,
   type SessionPullRequestLinkResult,
@@ -106,13 +56,6 @@ import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   parseGitHubPullRequestUrl,
-  BOT_CLIENT_COMMANDS,
-  BotTriggerPolicyModeSchema,
-  ConnectorTriggerConfigSchema,
-  formatConnectorTriggerSummary,
-  GitHubTriggerEventKindSchema,
-  type BotTriggerUpsertPayload,
-  type ConnectorTriggerConfig,
 } from '@lody/shared';
 import {
   resolveOrPrepareSessionAttachments,
@@ -132,7 +75,6 @@ import {
   resolveSessionMessageAuthor,
   resolveSessionModelDisplayName,
 } from '@/session/message-author';
-import { resolveSessionLinkId } from '@lody/shared/session-link';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'path';
@@ -198,29 +140,12 @@ import {
   type LodyOperationItemResult,
   type LodyOperationSnapshot,
   type SessionTurnInputConfig,
-  type SessionFilePayload,
   type SessionHistoryInput,
-  type SessionImagePayload,
   hasPendingUserTurnActivation,
   normalizeSessionTurnInputConfig,
   describeChatFailure,
   readChatFailureNotice,
   type LodyTurnFailure,
-  BOT_WORK_ITEMS_MAX_COUNT,
-  BotCollaborationModeSchema,
-  BotExternalRefSchema,
-  BotWorkItemStageSchema,
-  normalizeBotExternalRefs,
-  normalizeWorkItemId,
-  normalizeWorkItemRole,
-  WORK_ITEM_EXTERNAL_REFS_MAX_COUNT,
-  WORK_ITEM_ID_MAX_CHARS,
-  WORK_ITEM_MEMBERS_MAX_COUNT,
-  WORK_ITEM_PENDING_ACTION_MAX_CHARS,
-  WORK_ITEM_PROGRESS_NOTE_MAX_CHARS,
-  WORK_ITEM_ROLE_MAX_CHARS,
-  WORK_ITEM_SUMMARY_MAX_CHARS,
-  WORK_ITEM_TITLE_MAX_CHARS,
 } from '@lody/shared';
 import { makeLocalControlClientAuto } from '@lody/shared/node/local-ipc';
 import {
@@ -249,6 +174,7 @@ import {
   loadWorkspaceAgentRoleCatalog,
 } from '@/lib/agent-role-create';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { listWorkspaceGitHubRepositoriesForCliToken } from '@/lib/workspace';
 import {
@@ -293,6 +219,7 @@ import {
   runWithOperationStoreBusyRetry,
   OperationListQuerySchema,
 } from '@/orchestration/operation-store';
+import { botCatalogAction, registerBotTools } from './bot-tools';
 import { registerScheduleTool, scheduleCatalogAction } from './schedule-tools';
 import {
   createTodayEditActions,
@@ -391,399 +318,6 @@ const TODAY_EDIT_TOOL_NAME = 'lody_today_edit';
 const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
 export { COLLAB_REQUEST_ALLOWED_MCP_TOOLS };
-
-const BotRequestToolInputSchema = z
-  .object({
-    action: z
-      .enum(['send', 'status', 'list'])
-      .describe(
-        'send: send a cross-member request to a colleague Primary Bot (requires owner approval before running); status: check one request by requestId; list: list recent requests you sent.'
-      ),
-    targetBotId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe('Target Bot ID (from a [Bot: ... (botId: ...)] mention or lody_catalog bots).'),
-    requestId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('Collaboration request ID (required for action="status").'),
-    prompt: z
-      .string()
-      .trim()
-      .min(1)
-      .max(BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS)
-      .optional()
-      .describe(
-        'Question or request text to deliver for owner approval (required for action="send").'
-      ),
-  })
-  .strict();
-const MAX_BOT_MESSAGE_CHARS = 64 * 1024;
-const MAX_BOT_STATUS_CHARS = 240;
-const MAX_BOT_REACTION_CHARS = 16;
-const DEFAULT_BOT_REACTION_EMOJI = '🫡';
-
-const BotSendMessageActionInputSchema = z
-  .object({
-    id: z
-      .string()
-      .trim()
-      .min(1)
-      .max(BOT_ACTION_ID_MAX_CHARS)
-      .optional()
-      .describe('Optional stable button identifier within this bubble.'),
-    label: z
-      .string()
-      .trim()
-      .min(1)
-      .max(BOT_ACTION_LABEL_MAX_CHARS)
-      .describe('Short button label in the user language.'),
-    description: z
-      .string()
-      .trim()
-      .max(BOT_ACTION_DESCRIPTION_MAX_CHARS)
-      .optional()
-      .describe('Optional tooltip or subtitle explaining what clicking the button does.'),
-    tone: BotActionToneSchema.optional().describe(
-      'Optional visual emphasis: "primary", "default", or "danger".'
-    ),
-    icon: z.string().trim().min(1).max(64).optional(),
-    dedupKey: z
-      .string()
-      .trim()
-      .min(1)
-      .max(BOT_ACTION_DEDUP_KEY_MAX_CHARS)
-      .optional()
-      .describe(
-        'Optional semantic key (such as "pr.merge:<sessionId>" or "pr.create:<sessionId>") to override the matching built-in rule button.'
-      ),
-    intent: BotActionIntentSchema.describe(
-      'Execution primitive: client_command (native zero-token UI action such as task.accept, panel.open, github.pr_merge, github.pr_ready, github.pr_close), session_dispatch (send or prefill a prompt directly in a child sessionId), or bot_prompt (send or prefill a follow-up prompt to this coordinator).'
-    ),
-  })
-  .strict();
-
-const BotSendMessageCardInputSchema = z
-  .object({
-    kind: BotCardKindSchema.optional().describe(
-      'Card category: "next_step" (predicted follow-up options after child results), "decision" (answering a child question or choosing between approaches), "review_ready" (code changes or PR ready for review/merge), or "handoff" (recommending direct collaboration in a child conversation for open-ended design, UI polish, or multi-round co-work).'
-    ),
-    title: z
-      .string()
-      .trim()
-      .min(1)
-      .max(BOT_CARD_TITLE_MAX_CHARS)
-      .describe('Clear, self-contained card headline in the user language.'),
-    summary: z
-      .string()
-      .trim()
-      .max(BOT_CARD_SUMMARY_MAX_CHARS)
-      .optional()
-      .describe(
-        'Concise context summary (findings, affected files, verification status, or trade-offs) so the user can decide directly on the card without opening child conversations.'
-      ),
-    workItemId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(WORK_ITEM_ID_MAX_CHARS)
-      .optional()
-      .describe(
-        'Optional WorkItem identifier when this card applies to a multi-session task group.'
-      ),
-    actions: z
-      .array(BotSendMessageActionInputSchema)
-      .min(1)
-      .max(BOT_ACTIONS_MAX_COUNT)
-      .describe(
-        '1-4 predicted next-step or decision options in the user language. Put the recommended choice first with tone: "primary" and include a 1-sentence description on each option; the user can type directly in the chat input for any other instructions.'
-      ),
-  })
-  .strict();
-
-const BotSendMessageInputSchema = z
-  .object({
-    markdown: z
-      .string()
-      .trim()
-      .max(MAX_BOT_MESSAGE_CHARS)
-      .optional()
-      .describe('Markdown content to display to the user as a single chat bubble.'),
-    attachments: z
-      .array(z.string().trim().min(1))
-      .max(SESSION_FILE_MAX_COUNT)
-      .optional()
-      .describe(
-        'Optional images, videos, or documents to display in this bubble. Accepts zero-copy references from delegated results or this conversation ("image:<id>", "file:<id>") or file paths inside this workspace.'
-      ),
-    threadId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(BOT_ANCHOR_ID_MAX_CHARS)
-      .optional()
-      .describe(
-        "Optional thread root identifier (e.g. from a delegated completion item's originThreadId) when routing bubbles to distinct threads. Omitted calls automatically inherit the active turn's thread."
-      ),
-    card: BotSendMessageCardInputSchema.optional().describe(
-      'Optional standalone interactive card rendered below the bubble when delegated results arrive or a user decision is needed, letting the user pick predicted next steps or send custom feedback without opening child conversations.'
-    ),
-    actions: z
-      .array(BotSendMessageActionInputSchema)
-      .max(BOT_ACTIONS_MAX_COUNT)
-      .optional()
-      .describe(
-        'Optional legacy action list; prefer `card` for standalone next-step or decision cards.'
-      ),
-  })
-  .strict()
-  .refine(
-    (value) =>
-      Boolean(value.markdown?.trim()) || Boolean(value.attachments?.length) || Boolean(value.card),
-    {
-      message: 'Provide markdown text, at least one attachment, or a card',
-    }
-  );
-
-const BotSetStatusInputSchema = z
-  .object({
-    status: z
-      .string()
-      .trim()
-      .max(MAX_BOT_STATUS_CHARS)
-      .describe(
-        'Short single-line working status shown in the coordinator conversation while working.'
-      ),
-  })
-  .strict();
-
-const BotReactInputSchema = z
-  .object({
-    emoji: z
-      .string()
-      .trim()
-      .min(1)
-      .max(MAX_BOT_REACTION_CHARS)
-      .optional()
-      .describe(
-        'Short acknowledgement emoji shown on the user message bubble (such as "🫡", "👌", or "👍"). Defaults to "🫡".'
-      ),
-    targetTurnId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe(
-        'Optional user turn id to attach the reaction to. Omit to react to the user message that triggered this turn.'
-      ),
-  })
-  .strict();
-
-const BotWorkItemMemberInputSchema = z
-  .object({
-    sessionId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(240)
-      .describe(
-        'Child conversation sessionId or lody://session/<id> URI to include in this WorkItem.'
-      ),
-    role: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_ROLE_MAX_CHARS)
-      .optional()
-      .describe(
-        'Optional short role label of this conversation inside the group (for example "implement", "review", or "submodule:pi").'
-      ),
-  })
-  .strict();
-
-const BotWorkItemInputSchema = z
-  .object({
-    workItemId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(WORK_ITEM_ID_MAX_CHARS)
-      .optional()
-      .describe(
-        'Existing WorkItem id (or an existing lead child sessionId so T<n> numbering stays unchanged) to update. Omit to create or derive from the first member.'
-      ),
-    title: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_TITLE_MAX_CHARS)
-      .optional()
-      .describe('Shared task-card title in the user language.'),
-    stage: BotWorkItemStageSchema.optional().describe(
-      'Task card stage: "proposed" (awaiting user confirmation before spawning child conversations), "working", "blocked" (needs user decision/input), "review" (ready for review/acceptance), or "done".'
-    ),
-    summary: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_SUMMARY_MAX_CHARS)
-      .optional()
-      .describe('Concise goal or scope summary displayed on the Task Card (pass "" to clear).'),
-    progressNote: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_PROGRESS_NOTE_MAX_CHARS)
-      .optional()
-      .describe(
-        'Latest 1-sentence milestone progress or conclusion displayed directly on the Task Card (update only at meaningful milestones, not every token; pass "" to clear).'
-      ),
-    pendingAction: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_PENDING_ACTION_MAX_CHARS)
-      .optional()
-      .describe(
-        'Concise confirmation or decision prompt highlighted on the Task Card when stage is "proposed" or "blocked" (pass "" to clear).'
-      ),
-    mode: BotCollaborationModeSchema.optional().describe(
-      'Collaboration mode: "delegated" (coordinator relays outcomes) or "direct" (user works directly in child conversation while coordinator watches milestones).'
-    ),
-    externalRefs: z
-      .array(BotExternalRefSchema)
-      .max(WORK_ITEM_EXTERNAL_REFS_MAX_COUNT)
-      .optional()
-      .describe(
-        'Optional external resource links associated with this WorkItem (for example { kind: "github_issue", uri: "...", label: "#3300" } or Linear/preview links).'
-      ),
-    members: z
-      .array(BotWorkItemMemberInputSchema)
-      .max(WORK_ITEM_MEMBERS_MAX_COUNT)
-      .optional()
-      .describe(
-        'Child conversations that collaborate on this WorkItem (for example an implementer conversation and a reviewer conversation, or conversations across repositories). May be omitted for standalone "proposed" or coordinator-resolved task cards.'
-      ),
-  })
-  .strict()
-  .refine(
-    (val) =>
-      Boolean(val.workItemId?.trim()) ||
-      Boolean(val.title?.trim()) ||
-      Boolean(val.stage) ||
-      val.summary !== undefined ||
-      val.progressNote !== undefined ||
-      val.pendingAction !== undefined ||
-      Boolean(val.mode) ||
-      Boolean(val.externalRefs) ||
-      Boolean(val.members?.length),
-    {
-      message: 'Provide at least one of workItemId, title, mode, externalRefs, or members',
-    }
-  );
-
-const BotTriggerToolInputSchema = z
-  .object({
-    action: z
-      .enum(['list', 'propose', 'pause'])
-      .describe(
-        '"list" reads mounted triggers and connector status; "propose" presents an interactive confirmation card to enable or update a connector trigger; "pause" pauses an existing trigger.'
-      ),
-    triggerId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe(
-        'Target trigger id (required for "pause", optional when updating an existing trigger in "propose").'
-      ),
-    title: z
-      .string()
-      .trim()
-      .min(1)
-      .max(160)
-      .optional()
-      .describe(
-        'Short human-readable trigger title in the user language (required for "propose").'
-      ),
-    config: ConnectorTriggerConfigSchema.optional().describe(
-      'Plugin-specific connector config: { pluginId: "schedule", trigger } (cron/interval/once/manual) or { pluginId: "github", repoFullName, events, ... }. When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
-    ),
-    repoFullName: z
-      .string()
-      .trim()
-      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
-      .optional()
-      .describe('Shorthand for GitHub connector: repository "owner/repo" to monitor.'),
-    repoFullNames: z
-      .array(
-        z
-          .string()
-          .trim()
-          .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
-      )
-      .min(1)
-      .max(16)
-      .optional()
-      .describe(
-        'Shorthand for GitHub connector: multiple repositories ["owner/repo", ...] to monitor in one trigger.'
-      ),
-    events: z
-      .array(GitHubTriggerEventKindSchema)
-      .min(1)
-      .max(6)
-      .optional()
-      .describe(
-        'Shorthand for GitHub connector: events to watch ("issue.opened", "issue.commented", "pr.opened", "pr.review_requested", "workflow_run.failed", "release.published").'
-      ),
-    labels: z
-      .array(z.string().trim().min(1).max(64))
-      .max(12)
-      .optional()
-      .describe(
-        'Shorthand for GitHub connector: optional label filter (matches items carrying at least one of these labels).'
-      ),
-    excludeBots: z
-      .boolean()
-      .optional()
-      .describe('Shorthand for GitHub connector: exclude bot accounts (defaults to true).'),
-    pollIntervalSec: z
-      .number()
-      .int()
-      .min(30)
-      .max(3600)
-      .optional()
-      .describe('Shorthand for GitHub connector: polling interval in seconds (defaults to 60).'),
-    instruction: z
-      .string()
-      .trim()
-      .min(1)
-      .max(8192)
-      .optional()
-      .describe(
-        'Clear instruction for what the Bot should summarize or do when matching events arrive (required for "propose").'
-      ),
-    policyMode: BotTriggerPolicyModeSchema.optional().describe(
-      'Recommended permission mode: default to "summarize_and_notify" (Notify Only) unless the user explicitly asked to automatically create child conversations ("auto_delegate").'
-    ),
-    allowedRoleIds: z
-      .array(z.string().trim().min(1).max(128))
-      .max(16)
-      .optional()
-      .describe('Optional Agent Role IDs allowed when policyMode is "auto_delegate".'),
-    markdown: z
-      .string()
-      .trim()
-      .max(MAX_BOT_MESSAGE_CHARS)
-      .optional()
-      .describe(
-        'Optional accompanying chat bubble message shown above the trigger confirmation card.'
-      ),
-  })
-  .strict();
 const SESSION_FILE_MAX_SIZE_MB = Math.floor(SESSION_FILE_MAX_SIZE_BYTES / (1024 * 1024));
 const SESSION_CONTROL_TIMEOUT_MS = 30_000;
 const MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS = 3_600;
@@ -5051,58 +4585,17 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
-    let inputAttachments: SessionInputAttachment[] = [];
-    if (args.attachments !== undefined) {
-      if (args.attachments.length > 0) {
-        const sourceMachine = await manager.repo.getDocMeta(
-          getMachineRoomId(ctx.machineId as MachineId)
-        );
-        if (
-          !machineSupportsProtocolCapability(
-            sourceMachine?.meta as MachineMeta | undefined,
-            MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-          )
-        ) {
-          throw new Error('Update the calling machine daemon before sending input attachments');
-        }
-        inputAttachments = await resolveOrPrepareSessionAttachments({
-          inputs: args.attachments,
-          cwd: ctx.workdir,
-          workspaceId: workspace.id as WorkspaceId,
-          callerSessionId: ctx.sessionId,
-          targetSessionId: preallocatedSessionId,
-          sourceMachineId: ctx.machineId as MachineId,
-          targetMachineId,
-          relay: createCommandAttachmentTransfer(
-            auth.token,
-            Boolean(getSessionCommandEnvironment())
-          ),
-          readCallerHistory: () =>
-            readCallerAttachmentHistory(manager, ctx.sessionId, currentSession),
-          readDelegatedTurn: (sessionId, turnId) =>
-            readDelegatedAttachmentTurn(manager, sessionId, turnId, ctx.machineId as MachineId),
-        });
-      }
-    } else if (
-      await canInheritBotAttachments(manager, ctx.machineId as MachineId, currentSession)
-    ) {
-      const sourceTurn = await readCallerSourceTurn(
-        manager,
-        ctx.sessionId,
-        invoking.identity.sourceTurnId,
-        currentSession
-      );
-      inputAttachments = await resolveTurnInheritedAttachments({
-        sourceTurn,
-        cwd: ctx.workdir,
-        workspaceId: workspace.id as WorkspaceId,
-        callerSessionId: ctx.sessionId,
-        targetSessionId: preallocatedSessionId,
-        sourceMachineId: ctx.machineId as MachineId,
-        targetMachineId,
-        relay: tryCreateCommandAttachmentTransfer(auth.token),
-      });
-    }
+    const inputAttachments = await resolveDelegatedAttachments({
+      attachments: args.attachments,
+      manager,
+      ctx,
+      workspaceId: workspace.id as WorkspaceId,
+      authToken: auth.token,
+      currentSession,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      targetSessionId: preallocatedSessionId,
+      targetMachineId,
+    });
     await freezeInvokingAuthor(manager, currentSession, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -5456,58 +4949,17 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       ),
     };
     const preallocatedUserTurnId = randomUUID();
-    let inputAttachments: SessionInputAttachment[] = [];
-    if (args.attachments !== undefined) {
-      if (args.attachments.length > 0) {
-        const sourceMachine = await manager.repo.getDocMeta(
-          getMachineRoomId(ctx.machineId as MachineId)
-        );
-        if (
-          !machineSupportsProtocolCapability(
-            sourceMachine?.meta as MachineMeta | undefined,
-            MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-          )
-        ) {
-          throw new Error('Update the calling machine daemon before sending input attachments');
-        }
-        inputAttachments = await resolveOrPrepareSessionAttachments({
-          inputs: args.attachments,
-          cwd: ctx.workdir,
-          workspaceId: workspace.id as WorkspaceId,
-          callerSessionId: ctx.sessionId,
-          targetSessionId: targetSession.id,
-          sourceMachineId: ctx.machineId as MachineId,
-          targetMachineId: targetSession.machineId,
-          relay: createCommandAttachmentTransfer(
-            auth.token,
-            Boolean(getSessionCommandEnvironment())
-          ),
-          readCallerHistory: () =>
-            readCallerAttachmentHistory(manager, ctx.sessionId, currentSession),
-          readDelegatedTurn: (sessionId, turnId) =>
-            readDelegatedAttachmentTurn(manager, sessionId, turnId, ctx.machineId as MachineId),
-        });
-      }
-    } else if (
-      await canInheritBotAttachments(manager, ctx.machineId as MachineId, currentSession)
-    ) {
-      const sourceTurn = await readCallerSourceTurn(
-        manager,
-        ctx.sessionId,
-        invoking.identity.sourceTurnId,
-        currentSession
-      );
-      inputAttachments = await resolveTurnInheritedAttachments({
-        sourceTurn,
-        cwd: ctx.workdir,
-        workspaceId: workspace.id as WorkspaceId,
-        callerSessionId: ctx.sessionId,
-        targetSessionId: targetSession.id,
-        sourceMachineId: ctx.machineId as MachineId,
-        targetMachineId: targetSession.machineId,
-        relay: tryCreateCommandAttachmentTransfer(auth.token),
-      });
-    }
+    const inputAttachments = await resolveDelegatedAttachments({
+      attachments: args.attachments,
+      manager,
+      ctx,
+      workspaceId: workspace.id as WorkspaceId,
+      authToken: auth.token,
+      currentSession,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      targetSessionId: targetSession.id,
+      targetMachineId: targetSession.machineId,
+    });
     await freezeInvokingAuthor(manager, currentSession, invoking);
     let chatOriginThreadId = invoking.originThreadId;
     if (!chatOriginThreadId && isBotSession(currentSession)) {
@@ -5739,26 +5191,30 @@ const renameSessionItems = async (
 
 const MAX_ATTACHMENT_REUSE_HISTORY_TURNS = 200;
 
-const tryCreateCommandAttachmentTransfer = (token: string) => {
+const tryCreateCommandAttachmentTransfer = (token?: string) => {
   try {
-    return createCommandAttachmentTransfer(token, Boolean(getSessionCommandEnvironment()));
+    const resolvedToken = token ?? getCliAuthContextOrThrow('mcp').token;
+    return createCommandAttachmentTransfer(resolvedToken, Boolean(getSessionCommandEnvironment()));
   } catch {
     return undefined;
   }
 };
 
+const sourceMachineSupportsAttachments = async (
+  manager: LoroDocumentManager,
+  sourceMachineId: MachineId
+): Promise<boolean> =>
+  machineSupportsProtocolCapability(
+    await getAliveDocMeta<MachineMeta>(manager, getMachineRoomId(sourceMachineId)),
+    MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
+  );
+
 const canInheritBotAttachments = async (
   manager: LoroDocumentManager,
   sourceMachineId: MachineId,
   requester: SessionMeta | undefined
-): Promise<boolean> => {
-  if (!isBotSession(requester)) return false;
-  const sourceMachine = await manager.repo.getDocMeta(getMachineRoomId(sourceMachineId));
-  return machineSupportsProtocolCapability(
-    sourceMachine?.meta as MachineMeta | undefined,
-    MACHINE_PROTOCOL_CAPABILITIES.sessionInputAttachments
-  );
-};
+): Promise<boolean> =>
+  isBotSession(requester) && (await sourceMachineSupportsAttachments(manager, sourceMachineId));
 
 const readCallerSourceTurn = async (
   manager: LoroDocumentManager,
@@ -5801,9 +5257,7 @@ const readDelegatedAttachmentTurn = async (
   turnId: string,
   callerMachineId: MachineId
 ): Promise<AttachmentHistoryTurn | undefined> => {
-  const row = await manager.repo.getDocMeta(getSessionRoomId(targetSessionId));
-  const targetMeta =
-    row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
+  const targetMeta = await getAliveDocMeta<SessionMeta>(manager, getSessionRoomId(targetSessionId));
   if (targetMeta?.id && targetMeta.machineId) {
     return await readSessionDocForMcp(
       manager,
@@ -5819,6 +5273,102 @@ const readDelegatedAttachmentTurn = async (
   const doc = await manager.getOrCreateSessionDoc(targetSessionId);
   const read = await (await createSessionBackend(doc)).history.readTurn(turnId);
   return read.state === 'ready' ? read.turn : undefined;
+};
+
+const resolveDelegatedAttachments = async (args: {
+  attachments: readonly string[] | undefined;
+  manager: LoroDocumentManager;
+  ctx: McpSessionContext;
+  workspaceId: WorkspaceId;
+  authToken: string;
+  currentSession: SessionMeta;
+  sourceTurnId: string | undefined;
+  targetSessionId: SessionId;
+  targetMachineId?: MachineId;
+}): Promise<SessionInputAttachment[]> => {
+  const sourceMachineId = args.ctx.machineId as MachineId;
+  if (args.attachments !== undefined) {
+    if (args.attachments.length === 0) return [];
+    if (!(await sourceMachineSupportsAttachments(args.manager, sourceMachineId))) {
+      throw new Error('Update the calling machine daemon before sending input attachments');
+    }
+    return await resolveOrPrepareSessionAttachments({
+      inputs: args.attachments,
+      cwd: args.ctx.workdir,
+      workspaceId: args.workspaceId,
+      callerSessionId: args.ctx.sessionId,
+      targetSessionId: args.targetSessionId,
+      sourceMachineId,
+      targetMachineId: args.targetMachineId,
+      relay: createCommandAttachmentTransfer(
+        args.authToken,
+        Boolean(getSessionCommandEnvironment())
+      ),
+      readCallerHistory: () =>
+        readCallerAttachmentHistory(args.manager, args.ctx.sessionId, args.currentSession),
+      readDelegatedTurn: (sessionId, turnId) =>
+        readDelegatedAttachmentTurn(args.manager, sessionId, turnId, sourceMachineId),
+    });
+  }
+  if (!(await canInheritBotAttachments(args.manager, sourceMachineId, args.currentSession))) {
+    return [];
+  }
+  const sourceTurn = await readCallerSourceTurn(
+    args.manager,
+    args.ctx.sessionId,
+    args.sourceTurnId,
+    args.currentSession
+  );
+  return await resolveTurnInheritedAttachments({
+    sourceTurn,
+    cwd: args.ctx.workdir,
+    workspaceId: args.workspaceId,
+    callerSessionId: args.ctx.sessionId,
+    targetSessionId: args.targetSessionId,
+    sourceMachineId,
+    targetMachineId: args.targetMachineId,
+    relay: tryCreateCommandAttachmentTransfer(args.authToken),
+  });
+};
+
+const resolveBatchDelegatedAttachments = async (args: {
+  items: readonly LodyOperationItemResult[];
+  manager: LoroDocumentManager;
+  ctx: McpSessionContext;
+  workspaceId: WorkspaceId;
+  authToken: string;
+  requester: SessionMeta;
+  sourceTurnId: string | undefined;
+  getTargetMachineId: (index: number) => MachineId | undefined;
+}): Promise<SessionInputAttachment[][] | undefined> => {
+  const sourceMachineId = args.ctx.machineId as MachineId;
+  if (!(await canInheritBotAttachments(args.manager, sourceMachineId, args.requester))) {
+    return undefined;
+  }
+  const sourceTurn = await readCallerSourceTurn(
+    args.manager,
+    args.ctx.sessionId,
+    args.sourceTurnId,
+    args.requester
+  );
+  const relay = tryCreateCommandAttachmentTransfer(args.authToken);
+  const perItemAttachments = await Promise.all(
+    args.items.map(async (item, index): Promise<SessionInputAttachment[]> => {
+      if (item.status !== 'active') return [];
+      return await resolveTurnInheritedAttachments({
+        sourceTurn,
+        cwd: args.ctx.workdir,
+        containWithin: args.ctx.workdir,
+        workspaceId: args.workspaceId,
+        callerSessionId: args.ctx.sessionId,
+        targetSessionId: item.target.sessionId,
+        sourceMachineId,
+        targetMachineId: args.getTargetMachineId(index),
+        relay,
+      });
+    })
+  );
+  return perItemAttachments.some((list) => list.length > 0) ? perItemAttachments : undefined;
 };
 
 /** Cancel through the daemon's workspace replica, never a child CLI with its own. */
@@ -6309,39 +5859,19 @@ const startSessionCreateManyOperation = async (
     canonicalCommand = buildBatchCanonical();
     const initialItems = validatedItems.map((item) => item.operationItem);
     const targetDispatchConfigs = validatedItems.map((item) => item.dispatchConfig);
-    let batchTargetInputAttachments: SessionInputAttachment[][] | undefined;
-    if (await canInheritBotAttachments(manager, ctx.machineId as MachineId, requester)) {
-      const sourceTurn = await readCallerSourceTurn(
-        manager,
-        ctx.sessionId,
-        invoking.identity.sourceTurnId,
-        requester
-      );
-      const relay = tryCreateCommandAttachmentTransfer(auth.token);
-      const perItemAttachments = await Promise.all(
-        initialItems.map(async (item, index): Promise<SessionInputAttachment[]> => {
-          if (item.status !== 'active') return [];
-          const resolved = resolvedItems[index]?.resolved;
-          const itemTargetMachineId = (resolved?.input.machineId ?? requester.machineId) as
-            | MachineId
-            | undefined;
-          return await resolveTurnInheritedAttachments({
-            sourceTurn,
-            cwd: ctx.workdir,
-            containWithin: ctx.workdir,
-            workspaceId: workspace.id as WorkspaceId,
-            callerSessionId: ctx.sessionId,
-            targetSessionId: item.target.sessionId,
-            sourceMachineId: ctx.machineId as MachineId,
-            targetMachineId: itemTargetMachineId,
-            relay,
-          });
-        })
-      );
-      if (perItemAttachments.some((list) => list.length > 0)) {
-        batchTargetInputAttachments = perItemAttachments;
-      }
-    }
+    const batchTargetInputAttachments = await resolveBatchDelegatedAttachments({
+      items: initialItems,
+      manager,
+      ctx,
+      workspaceId: workspace.id as WorkspaceId,
+      authToken: auth.token,
+      requester,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      getTargetMachineId: (index) =>
+        (resolvedItems[index]?.resolved?.input.machineId ?? requester.machineId) as
+          | MachineId
+          | undefined,
+    });
     await freezeInvokingAuthor(manager, requester, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -6683,35 +6213,16 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
           : null
       )
     );
-    let batchTargetInputAttachments: SessionInputAttachment[][] | undefined;
-    if (await canInheritBotAttachments(manager, ctx.machineId as MachineId, requester)) {
-      const sourceTurn = await readCallerSourceTurn(
-        manager,
-        ctx.sessionId,
-        invoking.identity.sourceTurnId,
-        requester
-      );
-      const relay = tryCreateCommandAttachmentTransfer(auth.token);
-      const perItemAttachments = await Promise.all(
-        initialItems.map(async (item, index): Promise<SessionInputAttachment[]> => {
-          if (item.status !== 'active') return [];
-          return await resolveTurnInheritedAttachments({
-            sourceTurn,
-            cwd: ctx.workdir,
-            containWithin: ctx.workdir,
-            workspaceId: workspace.id as WorkspaceId,
-            callerSessionId: ctx.sessionId,
-            targetSessionId: item.target.sessionId,
-            sourceMachineId: ctx.machineId as MachineId,
-            targetMachineId: validatedTargets[index]?.machineId,
-            relay,
-          });
-        })
-      );
-      if (perItemAttachments.some((list) => list.length > 0)) {
-        batchTargetInputAttachments = perItemAttachments;
-      }
-    }
+    const batchTargetInputAttachments = await resolveBatchDelegatedAttachments({
+      items: initialItems,
+      manager,
+      ctx,
+      workspaceId: workspace.id as WorkspaceId,
+      authToken: auth.token,
+      requester,
+      sourceTurnId: invoking.identity.sourceTurnId,
+      getTargetMachineId: (index) => validatedTargets[index]?.machineId,
+    });
     await freezeInvokingAuthor(manager, requester, invoking);
     const materializationClaimToken = randomUUID();
     const timing = operationDeadline(args.deadlineSeconds);
@@ -7101,1062 +6612,17 @@ export function buildSessionToolServer(
     isToolAllowed
   );
 
-  if (botToolsExposure !== 'none' && botToolsExposure !== 'collab_request') {
-    const applyBotTurnOutput = async (
-      output:
-        | {
-            kind: 'message';
-            markdown?: string;
-            attachments?: string[];
-            threadId?: string;
-            card?: z.infer<typeof BotSendMessageCardInputSchema>;
-            actions?: z.infer<typeof BotSendMessageActionInputSchema>[];
-          }
-        | { kind: 'status'; status: string }
-        | { kind: 'reaction'; emoji?: string; targetTurnId?: string }
-    ) => {
-      const ctx = getSessionContext();
-      const daemon = getDaemonWorkspace();
-      if (!daemon) throw new Error('Coordinator tools require an active daemon session');
-      const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(ctx.sessionId));
-      const meta = row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
-      if (!isBotSession(meta)) {
-        throw new Error('Coordinator tools are available only inside a coordinator conversation');
-      }
-      const sessionDoc = await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
-      const backend = await createSessionBackend(sessionDoc, meta);
-      const now = getServerNow();
-      const turnId = daemon.readActiveAssistantTurnId?.(ctx.sessionId);
-      const messageId = output.kind === 'message' ? randomUUID() : undefined;
-      const normalizedStatus =
-        output.kind === 'status' ? output.status.replace(/\s+/g, ' ').trim() : '';
-      const normalizedEmoji =
-        output.kind === 'reaction' ? output.emoji?.trim() || DEFAULT_BOT_REACTION_EMOJI : '';
-      const normalizedTargetTurnId =
-        output.kind === 'reaction' ? output.targetTurnId?.trim() || undefined : undefined;
-
-      let images: SessionImagePayload[] | undefined;
-      let files: SessionFilePayload[] | undefined;
-      if (output.kind === 'message' && output.attachments?.length) {
-        let relay: ReturnType<typeof createCommandAttachmentTransfer>;
-        try {
-          const auth = getCliAuthContextOrThrow('mcp');
-          relay = createCommandAttachmentTransfer(
-            auth.token,
-            Boolean(getSessionCommandEnvironment())
-          );
-        } catch {
-          relay = undefined;
-        }
-        const resolvedAttachments = await resolveOrPrepareSessionAttachments({
-          inputs: output.attachments,
-          cwd: ctx.workdir,
-          containWithin: ctx.workdir,
-          workspaceId: getMcpWorkspaceId(ctx) as WorkspaceId,
-          callerSessionId: ctx.sessionId,
-          targetSessionId: ctx.sessionId,
-          sourceMachineId: ctx.machineId as MachineId,
-          relay,
-          readCallerHistory: () => readCallerAttachmentHistory(daemon.manager, ctx.sessionId, meta),
-          readDelegatedTurn: (sessionId, delegatedTurnId) =>
-            readDelegatedAttachmentTurn(
-              daemon.manager,
-              sessionId,
-              delegatedTurnId,
-              ctx.machineId as MachineId
-            ),
-        });
-        const nextImages: SessionImagePayload[] = [];
-        const nextFiles: SessionFilePayload[] = [];
-        for (const attachment of resolvedAttachments) {
-          if (attachment.type === 'image') {
-            const { type: _, ...imagePayload } = attachment;
-            nextImages.push(imagePayload);
-          } else {
-            nextFiles.push(attachment);
-          }
-        }
-        if (nextImages.length > 0) images = nextImages;
-        if (nextFiles.length > 0) files = nextFiles;
-      }
-
-      const replyTo =
-        output.kind === 'message'
-          ? await resolveBotOutboundReplyRef({
-              history: backend.history,
-              activeAssistantTurnId: turnId,
-              explicitThreadId: output.threadId,
-            })
-          : undefined;
-      let normalizedCard: BotProactiveCardSpec | undefined =
-        output.kind === 'message' && output.card
-          ? normalizeBotProactiveCard({
-              ...output.card,
-              actions: output.card.actions.map((item, idx) => ({
-                ...item,
-                id: item.id?.trim() || `card-act-${idx + 1}`,
-                source: 'agent' as const,
-              })),
-            })
-          : undefined;
-      const normalizedActions: BotActionSpec[] | undefined =
-        output.kind === 'message' && output.actions?.length
-          ? normalizeBotActionSpecs(
-              output.actions.map((item, idx) => ({
-                ...item,
-                id: item.id?.trim() || `act-${idx + 1}`,
-                source: 'agent' as const,
-              }))
-            )
-          : undefined;
-      const linkedSessionIds =
-        output.kind === 'message'
-          ? (() => {
-              const merged: SessionId[] = [];
-              const seen = new Set<string>();
-              for (const id of [
-                ...(output.markdown ? extractLinkedSessionIdsFromText(output.markdown) : []),
-                ...(normalizedCard?.summary
-                  ? extractLinkedSessionIdsFromText(normalizedCard.summary)
-                  : []),
-                ...extractActionLinkedSessionIds(normalizedCard?.actions),
-                ...extractActionLinkedSessionIds(normalizedActions),
-              ]) {
-                if (!seen.has(id) && merged.length < BOT_LINKED_SESSIONS_MAX_COUNT) {
-                  seen.add(id);
-                  merged.push(id);
-                }
-              }
-              return merged.length > 0 ? merged : undefined;
-            })()
-          : undefined;
-
-      if (normalizedCard && (linkedSessionIds?.length || normalizedCard.workItemId)) {
-        const snapshotTurnBySession: Record<string, string> = {};
-        const candidateSessionIds = new Set<SessionId>(linkedSessionIds ?? []);
-        const targetWorkItemIds = new Set<string>();
-        if (normalizedCard.workItemId) {
-          targetWorkItemIds.add(normalizedCard.workItemId);
-        }
-        for (const sid of candidateSessionIds) {
-          const childRow = await daemon.manager.repo
-            .getDocMeta(getSessionRoomId(sid))
-            .catch(() => undefined);
-          if (!childRow?.meta || isLoroRepoDocDeleted(childRow)) continue;
-          const childMeta = childRow.meta as SessionMeta;
-          snapshotTurnBySession[sid] = childMeta.latestUserMsgId?.trim() ?? '';
-          if (childMeta.workItemId?.trim()) {
-            targetWorkItemIds.add(childMeta.workItemId.trim());
-          }
-        }
-        if (targetWorkItemIds.size > 0) {
-          const aliveSessions = await listAliveSessionMetas(daemon.manager);
-          for (const entry of aliveSessions) {
-            const entrySid = entry.meta.id;
-            if (!entrySid) continue;
-            const effectiveGroupId = entry.meta.workItemId?.trim() || entrySid;
-            if (!targetWorkItemIds.has(effectiveGroupId)) continue;
-            snapshotTurnBySession[entrySid] = entry.meta.latestUserMsgId?.trim() ?? '';
-          }
-        }
-        if (Object.keys(snapshotTurnBySession).length > 0) {
-          normalizedCard = {
-            ...normalizedCard,
-            snapshotTurnBySession,
-          };
-        }
-      }
-
-      const result = await backend.applyHistoryAction({
-        kind: 'bot-output',
-        ...(turnId ? { turnId } : {}),
-        output:
-          output.kind === 'message'
-            ? {
-                kind: 'message',
-                id: messageId!,
-                body: output.markdown ?? '',
-                ...(images ? { images } : {}),
-                ...(files ? { files } : {}),
-                ...(replyTo ? { replyTo } : {}),
-                ...(linkedSessionIds?.length ? { linkedSessionIds } : {}),
-                ...(normalizedCard ? { card: normalizedCard } : {}),
-                ...(normalizedActions?.length ? { actions: normalizedActions } : {}),
-                createdAt: now,
-              }
-            : output.kind === 'reaction'
-              ? {
-                  kind: 'reaction',
-                  emoji: normalizedEmoji,
-                  ...(normalizedTargetTurnId ? { targetTurnId: normalizedTargetTurnId } : {}),
-                  createdAt: now,
-                }
-              : { kind: 'status', status: normalizedStatus, updatedAt: now },
-      });
-      if (!result.matched) {
-        throw new Error('No open assistant turn is available for coordinator output');
-      }
-      if (output.kind === 'message') {
-        await sessionDoc.setLastMessageAt(now);
-        // Deliver external IM channel bubbles immediately mid-turn instead of buffering until turn end.
-        if (readSessionBotContextKind(meta) === 'channel' && daemon.botTriggers) {
-          await daemon.botTriggers
-            .getConnectionRuntime()
-            .deliverChannelBotMessage({
-              sessionId: ctx.sessionId,
-              ...(turnId ? { turnId } : {}),
-              messageId: messageId!,
-              body: output.markdown ?? '',
-              ...(normalizedCard ? { card: normalizedCard } : {}),
-              ...(normalizedActions?.length ? { actions: normalizedActions } : {}),
-            })
-            .catch(() => {});
-        }
-        const totalActionCount =
-          (normalizedCard?.actions.length ?? 0) + (normalizedActions?.length ?? 0);
-        if (totalActionCount > 0 && meta?.bot && !isBotBackgroundContextSession(meta)) {
-          const decisionRawTitle =
-            normalizedCard?.title?.trim() ||
-            (output.markdown ?? '')
-              .split('\n')
-              .map((line) => line.replace(/[*_`#>]/g, '').trim())
-              .find(Boolean) ||
-            '';
-          const decisionTitle = decisionRawTitle.slice(0, 80).trim();
-          await daemon.manager.repo
-            .upsertDocMeta(getSessionRoomId(ctx.sessionId), {
-              bot: patchSessionBotMarker(meta.bot, {
-                pendingDecisionAt: now,
-                pendingDecisionTitle: decisionTitle || null,
-              }),
-            })
-            .catch(() => {});
-        }
-        return jsonTextResult({
-          ok: true,
-          messageId,
-          ...(replyTo ? { threadId: replyTo.threadRootId } : {}),
-          ...(images ? { imageCount: images.length } : {}),
-          ...(files ? { fileCount: files.length } : {}),
-          ...(normalizedCard ? { hasCard: true } : {}),
-          ...(totalActionCount > 0 ? { actionCount: totalActionCount } : {}),
-        });
-      }
-      if (output.kind === 'reaction') {
-        return jsonTextResult({
-          ok: true,
-          emoji: normalizedEmoji,
-          ...(normalizedTargetTurnId ? { targetTurnId: normalizedTargetTurnId } : {}),
-        });
-      }
-      return jsonTextResult({ ok: true, status: normalizedStatus });
-    };
-
-    registerSessionTool(
-      BOT_SEND_MESSAGE_TOOL_NAME,
-      {
-        summary:
-          'Send one Markdown chat bubble (and optional standalone next-step/decision card or attachments) to the user.',
-        title: 'Send message to user',
-        description:
-          'Send one Markdown chat bubble to the user in this coordinator conversation, optionally attaching images, videos, or documents via zero-copy references ("image:<id>", "file:<id>") or workspace file paths, and optionally attaching a standalone interactive `card` (`title`, `summary`, `actions`) for predicted next steps or decisions. Plain assistant text and thoughts are hidden from the user; every message you want the user to read must be sent with this tool. Ready to call directly without lody_help.',
-        inputSchema: BotSendMessageInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          return await applyBotTurnOutput({
-            kind: 'message',
-            markdown: args.markdown,
-            attachments: args.attachments,
-            threadId: args.threadId,
-            card: args.card,
-            actions: args.actions,
-          });
-        } catch (error) {
-          return mcpErrorResult(error);
-        }
-      }
-    );
-
-    if (isToolAllowed(BOT_SET_STATUS_TOOL_NAME) || isToolAllowed(BOT_REACT_TOOL_NAME)) {
-      registerSessionTool(
-        BOT_SET_STATUS_TOOL_NAME,
-        {
-          summary: 'Show a live working status indicator in a coordinator conversation.',
-          title: 'Set coordinator working status',
-          description:
-            'Update the live working status shown in this coordinator conversation while you look up information, inspect tasks, or prepare and dispatch conversations. Pass a short single-line status phrase in the user language (or an empty string to clear). Replaced by newer calls and automatically hidden once your turn finishes. Ready to call directly without lody_help.',
-          inputSchema: BotSetStatusInputSchema,
-          exemptFromHelp: true,
-        },
-        async (args) => {
-          try {
-            return await applyBotTurnOutput({ kind: 'status', status: args.status });
-          } catch (error) {
-            return mcpErrorResult(error);
-          }
-        }
-      );
-
-      registerSessionTool(
-        BOT_REACT_TOOL_NAME,
-        {
-          summary: 'Add a lightweight emoji reaction (e.g. 🫡 or 👌) onto the user message bubble.',
-          title: 'React to user message',
-          description:
-            'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation. Use this for lightweight acknowledgements instead of sending a redundant confirmation chat bubble. Ready to call directly without lody_help.',
-          inputSchema: BotReactInputSchema,
-          exemptFromHelp: true,
-        },
-        async (args) => {
-          try {
-            return await applyBotTurnOutput({
-              kind: 'reaction',
-              emoji: args.emoji,
-              targetTurnId: args.targetTurnId,
-            });
-          } catch (error) {
-            return mcpErrorResult(error);
-          }
-        }
-      );
-    }
-
-    registerSessionTool(
-      BOT_WORK_ITEM_TOOL_NAME,
-      {
-        summary:
-          'Create or update a multi-session task group (WorkItem) and bind collaborating child conversations, collaboration mode, or external links.',
-        title: 'Manage coordinator work item',
-        description:
-          'Create or update a coordinator WorkItem (task group `T<n>`) in this project. Use this when multiple child conversations collaborate on one goal (such as an implementer conversation plus a reviewer conversation, or conversations across multiple repositories/submodules), when setting `mode: "direct"` vs `"delegated"`, or when attaching external issue/preview links. Pass an existing lead child `sessionId` as `workItemId` when promoting an existing single-conversation task into a group so its `T<n>` number stays unchanged. Ready to call directly without lody_help.',
-        inputSchema: BotWorkItemInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          const ctx = getSessionContext();
-          const daemon = getDaemonWorkspace();
-          if (!daemon) throw new Error('Coordinator tools require an active daemon session');
-          const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(ctx.sessionId));
-          const meta =
-            row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
-          if (!isBotSession(meta)) {
-            throw new Error(
-              'Coordinator tools are available only inside a coordinator conversation'
-            );
-          }
-
-          const resolvedMembers: Array<{
-            sessionId: SessionId;
-            role?: string;
-            createdAtMs: number;
-          }> = [];
-          const seenMemberIds = new Set<string>();
-          for (const member of args.members ?? []) {
-            const extracted =
-              extractLinkedSessionIdsFromText(member.sessionId)[0] ??
-              (resolveSessionLinkId(
-                member.sessionId,
-                getMcpWorkspaceId(ctx)
-              ) as SessionId | null) ??
-              (member.sessionId.trim() as SessionId);
-            if (!extracted || seenMemberIds.has(extracted)) continue;
-            if (extracted === ctx.sessionId) {
-              throw new Error(
-                'Cannot add the coordinator conversation itself as a WorkItem member'
-              );
-            }
-            const memberRow = await daemon.manager.repo.getDocMeta(getSessionRoomId(extracted));
-            const memberMeta =
-              memberRow?.meta && !isLoroRepoDocDeleted(memberRow)
-                ? (memberRow.meta as SessionMeta)
-                : undefined;
-            if (!memberMeta) {
-              throw new Error(`Target conversation not found: ${extracted}`);
-            }
-            if (meta?.userId && memberMeta.userId && memberMeta.userId !== meta.userId) {
-              throw new Error(`Cannot group a conversation owned by another user: ${extracted}`);
-            }
-            seenMemberIds.add(extracted);
-            resolvedMembers.push({
-              sessionId: extracted,
-              role: normalizeWorkItemRole(member.role),
-              createdAtMs: Date.parse(memberMeta.createdAt) || getServerNow(),
-            });
-          }
-
-          const workItemId =
-            normalizeWorkItemId(args.workItemId) ??
-            resolvedMembers[0]?.sessionId ??
-            `wi-${randomUUID().slice(0, 12)}`;
-
-          const workspaceId = getMcpWorkspaceId(ctx) as WorkspaceId;
-          const explicitBotId = readSessionBotId(meta);
-          let owningBot: WorkspaceBot | null;
-          if (explicitBotId) {
-            const botRead = await readWorkspaceBotByIdStrict(
-              daemon.manager.repo,
-              workspaceId,
-              explicitBotId
-            );
-            if (!botRead.ok) {
-              throw new Error('Unable to verify Bot ownership from the workspace catalog');
-            }
-            if (!botRead.bot || !verifyWorkspaceBotOwnership(botRead.bot, workspaceId)) {
-              throw new Error('Bot not found or ownership verification failed');
-            }
-            owningBot = botRead.bot;
-          } else {
-            owningBot = await readWorkspaceBotForSession(daemon.manager.repo, workspaceId, meta);
-            if (owningBot && !verifyWorkspaceBotOwnership(owningBot, workspaceId)) {
-              throw new Error('Bot ownership verification failed');
-            }
-          }
-          // Teammates chatting with a shared Specialist Bot keep their WorkItems
-          // strictly in their own session doc rather than writing into the owner's Flock.
-          const callerUserId = ctx.frozenInvocation?.requesterUserId?.trim() || meta?.userId;
-          const isSharedMemberSession = Boolean(
-            owningBot && (!callerUserId || owningBot.ownerUserId !== callerUserId)
-          );
-          const botId = isSharedMemberSession ? null : (owningBot?.id ?? null);
-          const sessionDoc = botId
-            ? null
-            : await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
-          const currentMap = botId
-            ? await readBotWorkItemsFromRepo(daemon.manager.repo, workspaceId, botId)
-            : ((await sessionDoc!.getDocState())?.workItems ?? {});
-          if (
-            !currentMap[workItemId] &&
-            Object.keys(currentMap).length >= BOT_WORK_ITEMS_MAX_COUNT
-          ) {
-            throw new Error(`Coordinator WorkItem limit (${BOT_WORK_ITEMS_MAX_COUNT}) reached`);
-          }
-
-          const now = getServerNow();
-          const earliestMemberCreatedAt =
-            resolvedMembers.length > 0
-              ? Math.min(...resolvedMembers.map((m) => m.createdAtMs))
-              : now;
-          const normalizedTitle =
-            typeof args.title === 'string' && args.title.trim().length > 0
-              ? args.title.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_TITLE_MAX_CHARS)
-              : undefined;
-          const normalizedSummary =
-            args.summary !== undefined
-              ? args.summary.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_SUMMARY_MAX_CHARS)
-              : undefined;
-          const normalizedProgressNote =
-            args.progressNote !== undefined
-              ? args.progressNote
-                  .replace(/\s+/g, ' ')
-                  .trim()
-                  .slice(0, WORK_ITEM_PROGRESS_NOTE_MAX_CHARS)
-              : undefined;
-          const normalizedPendingAction =
-            args.pendingAction !== undefined
-              ? args.pendingAction
-                  .replace(/\s+/g, ' ')
-                  .trim()
-                  .slice(0, WORK_ITEM_PENDING_ACTION_MAX_CHARS)
-              : undefined;
-          const normalizedRefs =
-            args.externalRefs !== undefined
-              ? normalizeBotExternalRefs(args.externalRefs)
-              : undefined;
-
-          const buildUpdatedWorkItem = (
-            existing: import('@lody/shared').BotWorkItemDoc | undefined
-          ) => {
-            const nextStage = args.stage ?? existing?.stage;
-            const nextSummary =
-              normalizedSummary !== undefined ? normalizedSummary : existing?.summary;
-            const nextProgressNote =
-              normalizedProgressNote !== undefined
-                ? normalizedProgressNote
-                : existing?.progressNote;
-            const nextPendingAction =
-              normalizedPendingAction !== undefined
-                ? normalizedPendingAction
-                : nextStage === 'working' || nextStage === 'review' || nextStage === 'done'
-                  ? ''
-                  : existing?.pendingAction;
-            const nextAcceptedAt =
-              nextStage === 'done'
-                ? (existing?.acceptedAt ?? now)
-                : args.stage && args.stage !== 'done'
-                  ? undefined
-                  : existing?.acceptedAt;
-            return {
-              id: workItemId,
-              ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-              ...(normalizedTitle !== undefined
-                ? { title: normalizedTitle }
-                : existing?.title
-                  ? { title: existing.title }
-                  : {}),
-              ...(nextStage ? { stage: nextStage } : {}),
-              ...(nextSummary ? { summary: nextSummary } : {}),
-              ...(nextProgressNote ? { progressNote: nextProgressNote } : {}),
-              ...(nextPendingAction ? { pendingAction: nextPendingAction } : {}),
-              ...(args.mode !== undefined
-                ? { mode: args.mode }
-                : existing?.mode
-                  ? { mode: existing.mode }
-                  : {}),
-              ...(normalizedRefs !== undefined
-                ? normalizedRefs.length > 0
-                  ? { externalRefs: normalizedRefs }
-                  : {}
-                : existing?.externalRefs?.length
-                  ? { externalRefs: existing.externalRefs }
-                  : {}),
-              ...(nextAcceptedAt !== undefined ? { acceptedAt: nextAcceptedAt } : {}),
-              createdAt: existing?.createdAt
-                ? Math.min(existing.createdAt, earliestMemberCreatedAt)
-                : earliestMemberCreatedAt,
-              updatedAt: now,
-            };
-          };
-
-          const updatedWorkItem = botId
-            ? await upsertBotWorkItemInRepo(
-                daemon.manager.repo,
-                workspaceId,
-                botId,
-                workItemId,
-                buildUpdatedWorkItem
-              )
-            : sessionDoc!.upsertBotWorkItem(workItemId, buildUpdatedWorkItem);
-
-          for (const member of resolvedMembers) {
-            await daemon.manager.repo.upsertDocMeta(getSessionRoomId(member.sessionId), {
-              workItemId,
-              ...(member.role !== undefined ? { workItemRole: member.role } : {}),
-              ...(botId ? { openedByBotId: botId } : {}),
-            });
-          }
-
-          return jsonTextResult({
-            ok: true,
-            workItem: updatedWorkItem,
-            memberSessionIds: resolvedMembers.map((m) => m.sessionId),
-          });
-        } catch (error) {
-          return mcpErrorResult(error);
-        }
-      }
-    );
-
-    if (isToolAllowed(BOT_TRIGGER_TOOL_NAME)) {
-      registerSessionTool(
-        BOT_TRIGGER_TOOL_NAME,
-        {
-          summary:
-            'List mounted Bot triggers, propose a connector trigger (Schedule or GitHub) for user confirmation, or pause a trigger.',
-          title: 'Manage Bot triggers',
-          description:
-            'Manage standing triggers on this Bot (bound to this Bot across conversation resets and running in isolated background contexts). Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a Schedule or GitHub trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). Ready to call directly without lody_help.',
-          inputSchema: BotTriggerToolInputSchema,
-          exemptFromHelp: true,
-        },
-        async (args) => {
-          try {
-            const ctx = getSessionContext();
-            const daemon = getDaemonWorkspace();
-            if (
-              !daemon ||
-              ctx.workspaceId !== daemon.workspaceId ||
-              ctx.machineId !== daemon.machineId
-            ) {
-              throw new Error(`${BOT_TRIGGER_TOOL_NAME} requires the local daemon workspace`);
-            }
-            const sessionId = ctx.sessionId as SessionId;
-            const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
-            const meta = row?.meta as SessionMeta | undefined;
-            if (
-              !row ||
-              !meta ||
-              isLoroRepoDocDeleted(row) ||
-              !isBotSession(meta) ||
-              isBotBackgroundContextSession(meta)
-            ) {
-              throw new Error(
-                `${BOT_TRIGGER_TOOL_NAME} is only available in interactive Bot conversations`
-              );
-            }
-            const explicitBotId = readSessionBotId(meta);
-            let owningBot: WorkspaceBot | null;
-            if (explicitBotId) {
-              const botRead = await readWorkspaceBotByIdStrict(
-                daemon.manager.repo,
-                daemon.workspaceId,
-                explicitBotId
-              );
-              if (!botRead.ok) {
-                throw new Error('Unable to verify Bot ownership from the workspace catalog');
-              }
-              if (!botRead.bot || !verifyWorkspaceBotOwnership(botRead.bot, daemon.workspaceId)) {
-                throw new Error('Bot not found or ownership verification failed');
-              }
-              owningBot = botRead.bot;
-            } else {
-              owningBot = await readWorkspaceBotForSession(
-                daemon.manager.repo,
-                daemon.workspaceId,
-                meta
-              );
-              if (owningBot && !verifyWorkspaceBotOwnership(owningBot, daemon.workspaceId)) {
-                throw new Error('Bot ownership verification failed');
-              }
-            }
-            const callerUserId = ctx.frozenInvocation?.requesterUserId?.trim() || meta.userId;
-            if (owningBot && (!callerUserId || owningBot.ownerUserId !== callerUserId)) {
-              throw new Error(
-                `${BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
-              );
-            }
-            const triggerService = daemon.botTriggers;
-            if (!triggerService) {
-              throw new Error('Coordinator trigger service unavailable on this daemon');
-            }
-
-            if (args.action === 'list') {
-              const botId = await resolveSessionBotIdFromRepo(
-                daemon.manager.repo,
-                daemon.workspaceId,
-                meta
-              );
-              const statusRes = await triggerService.handleAction(sessionId, { kind: 'status' });
-              return jsonTextResult({
-                ok: true,
-                triggers: triggerService.listForSession(sessionId, botId),
-                connectors: statusRes.connectors,
-              });
-            }
-
-            if (args.action === 'pause') {
-              if (!args.triggerId) {
-                throw new Error('triggerId is required for action "pause"');
-              }
-              const res = await triggerService.handleAction(sessionId, {
-                kind: 'toggle',
-                triggerId: args.triggerId,
-                enabled: false,
-              });
-              if (!res.ok) throw new Error(res.error ?? 'Failed to pause trigger');
-              return jsonTextResult({ ok: true, triggerId: args.triggerId, enabled: false });
-            }
-
-            if (!args.title || !args.instruction) {
-              throw new Error('title and instruction are required when proposing a Bot trigger');
-            }
-            let config: ConnectorTriggerConfig;
-            if (args.config) {
-              config = args.config;
-            } else if ((args.repoFullName || args.repoFullNames?.length) && args.events?.length) {
-              const repos = resolveGitHubTriggerRepos({
-                repoFullName: args.repoFullName ?? args.repoFullNames![0]!,
-                ...(args.repoFullNames ? { repoFullNames: args.repoFullNames } : {}),
-              }).slice(0, 16);
-              config = {
-                pluginId: 'github',
-                repoFullName: repos[0]!,
-                ...(repos.length > 1 ? { repoFullNames: repos } : {}),
-                events: args.events,
-                ...(args.labels?.length ? { labels: args.labels } : {}),
-                excludeBots: args.excludeBots ?? true,
-                pollIntervalSec: args.pollIntervalSec ?? 60,
-              };
-            } else {
-              throw new Error(
-                'Provide either config ({ pluginId, ... }) or GitHub shorthand (repoFullName and events) when proposing a trigger'
-              );
-            }
-            if (config.pluginId === 'schedule') {
-              validateScheduleTrigger(config.trigger);
-            }
-            const triggerId = args.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
-            const recommendedMode = args.policyMode ?? 'summarize_and_notify';
-            const basePayload: BotTriggerUpsertPayload = {
-              triggerId,
-              title: args.title,
-              enabled: true,
-              config,
-              instruction: args.instruction,
-              policy: {
-                mode: 'summarize_and_notify',
-                maxChildrenPerRun: 2,
-              },
-            };
-            const delegatePayload: BotTriggerUpsertPayload = {
-              ...basePayload,
-              policy: {
-                mode: 'auto_delegate',
-                ...(args.allowedRoleIds?.length ? { allowedRoleIds: args.allowedRoleIds } : {}),
-                maxChildrenPerRun: 2,
-              },
-            };
-            const summaryLine = `${formatConnectorTriggerSummary(config)} · ${args.instruction.slice(0, 160)}`;
-            const connectorNoun =
-              config.pluginId === 'schedule'
-                ? 'scheduled trigger'
-                : config.pluginId === 'github'
-                  ? 'GitHub trigger'
-                  : 'event trigger';
-            const actions =
-              recommendedMode === 'auto_delegate'
-                ? [
-                    {
-                      id: 'enable_delegate',
-                      label: 'Enable with auto-delegation',
-                      description: `Enable this ${connectorNoun} and allow it to start child conversations automatically when matched.`,
-                      tone: 'primary' as const,
-                      intent: {
-                        kind: 'client_command' as const,
-                        command: BOT_CLIENT_COMMANDS.triggerEnable,
-                        params: { payload: delegatePayload },
-                      },
-                    },
-                    {
-                      id: 'enable_notify',
-                      label: 'Enable as notify-only',
-                      description: `Enable this ${connectorNoun} to send summary notifications only; confirm before starting child conversations.`,
-                      tone: 'default' as const,
-                      intent: {
-                        kind: 'client_command' as const,
-                        command: BOT_CLIENT_COMMANDS.triggerEnable,
-                        params: { payload: basePayload },
-                      },
-                    },
-                  ]
-                : [
-                    {
-                      id: 'enable_notify',
-                      label: 'Enable trigger (notify-only)',
-                      description: `Enable this ${connectorNoun} to send summary notifications when triggered, without starting child conversations automatically.`,
-                      tone: 'primary' as const,
-                      intent: {
-                        kind: 'client_command' as const,
-                        command: BOT_CLIENT_COMMANDS.triggerEnable,
-                        params: { payload: basePayload },
-                      },
-                    },
-                    {
-                      id: 'enable_delegate',
-                      label: 'Enable with auto-delegation',
-                      description: `Enable this ${connectorNoun} to notify you and start child conversations directly when matched.`,
-                      tone: 'default' as const,
-                      intent: {
-                        kind: 'client_command' as const,
-                        command: BOT_CLIENT_COMMANDS.triggerEnable,
-                        params: { payload: delegatePayload },
-                      },
-                    },
-                  ];
-
-            await applyBotTurnOutput({
-              kind: 'message',
-              markdown: args.markdown ?? '',
-              card: {
-                kind: 'decision',
-                title: args.title,
-                summary: summaryLine,
-                actions,
-              },
-            });
-
-            return jsonTextResult({
-              ok: true,
-              proposedTriggerId: triggerId,
-              recommendedMode,
-            });
-          } catch (error) {
-            return mcpErrorResult(error);
-          }
-        }
-      );
-    }
-  }
-
-  if (isToolAllowed(BOT_REQUEST_TOOL_NAME)) {
-    registerSessionTool(
-      BOT_REQUEST_TOOL_NAME,
-      {
-        summary:
-          'Send a cross-member request to a colleague Bot (requires owner approval) or inspect the status/reply of sent requests.',
-        title: 'Request colleague Bot',
-        description:
-          'Send a single-use collaboration request to another workspace member’s Bot (e.g. from a [Bot: <name> (botId: <id>)] mention or lody_catalog action:"bots") or inspect replies. The colleague’s owner must approve before their Bot executes; rejection or approved reply returns to this conversation. Actions: "send" (requires targetBotId and prompt), "status" (requires requestId), "list" (optional targetBotId filter). Ready to call directly without lody_help.',
-        inputSchema: BotRequestToolInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          const ctx = getSessionContext();
-          const daemon = getDaemonWorkspace();
-          if (
-            !daemon ||
-            ctx.workspaceId !== daemon.workspaceId ||
-            ctx.machineId !== daemon.machineId
-          ) {
-            throw new Error(`${BOT_REQUEST_TOOL_NAME} requires the local daemon workspace`);
-          }
-          const requesterUserId = ctx.frozenInvocation?.requesterUserId?.trim();
-          if (!requesterUserId) {
-            throw new Error(`${BOT_REQUEST_TOOL_NAME} requires an authenticated Turn user`);
-          }
-          const sessionId = ctx.sessionId as SessionId;
-          const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
-          const meta = row?.meta as SessionMeta | undefined;
-          const botContextKind = readSessionBotContextKind(meta);
-          if (
-            !row ||
-            !meta ||
-            isLoroRepoDocDeleted(row) ||
-            isBotBackgroundContextSession(meta) ||
-            botContextKind === 'channel'
-          ) {
-            throw new Error(
-              `${BOT_REQUEST_TOOL_NAME} is only available in your Primary Bot conversation`
-            );
-          }
-          const callerBotId = await resolveSessionBotIdFromRepo(
-            daemon.manager.repo,
-            daemon.workspaceId,
-            meta
-          );
-          const callerBot = callerBotId
-            ? await readWorkspaceBotByIdFromRepo(
-                daemon.manager.repo,
-                daemon.workspaceId,
-                callerBotId
-              )
-            : null;
-          if (
-            !callerBot ||
-            callerBot.isArchived ||
-            callerBot.kind !== 'primary' ||
-            callerBot.ownerUserId !== requesterUserId ||
-            !verifyWorkspaceBotOwnership(callerBot, daemon.workspaceId)
-          ) {
-            throw new Error(
-              `${BOT_REQUEST_TOOL_NAME} is only available in your Primary Bot conversation`
-            );
-          }
-
-          if (args.action === 'send') {
-            if (!args.targetBotId || !args.prompt) {
-              throw new Error('targetBotId and prompt are required for action="send"');
-            }
-            const targetBot = await readWorkspaceBotByIdFromRepo(
-              daemon.manager.repo,
-              daemon.workspaceId,
-              args.targetBotId as BotId
-            );
-            if (
-              !targetBot ||
-              targetBot.isArchived ||
-              !canReadWorkspaceBot(targetBot, requesterUserId)
-            ) {
-              throw new Error(`Target Bot not found or not accessible: ${args.targetBotId}`);
-            }
-            if (!verifyWorkspaceBotOwnership(targetBot, daemon.workspaceId)) {
-              throw new Error(`Target Bot ownership verification failed: ${args.targetBotId}`);
-            }
-            if (targetBot.ownerUserId === requesterUserId) {
-              throw new Error(
-                'Target Bot belongs to the current user; use lody_session_chat with its sessionId instead.'
-              );
-            }
-
-            const now = getServerNow();
-            const requestId = `req_${randomUUID()}`;
-            const fromBotId = callerBot.id;
-
-            let sessionBackend: Awaited<ReturnType<typeof createSessionBackend>> | undefined;
-            let fromUserName: string | undefined;
-            try {
-              const sessionDoc = await daemon.manager.getOrCreateSessionDoc(sessionId);
-              sessionBackend = await createSessionBackend(sessionDoc, meta);
-              const sourceTurnId = ctx.frozenInvocation?.sourceTurnId?.trim();
-              if (sourceTurnId) {
-                const sourceTurn = await sessionBackend.history.readTurn(sourceTurnId);
-                if (sourceTurn.state === 'ready' && sourceTurn.turn.role === 'user') {
-                  const author = readMessageAuthor(sourceTurn.turn.author);
-                  if (
-                    author?.kind === 'human' &&
-                    author.userId === requesterUserId &&
-                    author.name?.trim()
-                  ) {
-                    fromUserName = author.name.trim();
-                  }
-                }
-              }
-            } catch {
-              // Non-fatal: fall through to daemon user profile lookup if available.
-            }
-            const [resolvedFromName, resolvedToOwnerName] = await Promise.all([
-              fromUserName
-                ? Promise.resolve(fromUserName)
-                : daemon.resolveUserDisplayName
-                  ? daemon.resolveUserDisplayName(requesterUserId).catch(() => undefined)
-                  : Promise.resolve(undefined),
-              daemon.resolveUserDisplayName
-                ? daemon.resolveUserDisplayName(targetBot.ownerUserId).catch(() => undefined)
-                : Promise.resolve(undefined),
-            ]);
-            fromUserName = resolvedFromName?.trim() || undefined;
-            const toOwnerName = resolvedToOwnerName?.trim() || undefined;
-
-            const requestDoc: BotCollabRequestDoc = {
-              v: 1,
-              id: requestId,
-              toBotId: targetBot.id,
-              toOwnerUserId: targetBot.ownerUserId,
-              toBotName: targetBot.name,
-              ...(toOwnerName ? { toOwnerName } : {}),
-              fromUserId: requesterUserId,
-              ...(fromUserName ? { fromUserName } : {}),
-              fromSessionId: sessionId,
-              ...(fromBotId ? { fromBotId } : {}),
-              prompt: args.prompt,
-              status: 'pending',
-              wakeOnSettle: true,
-              createdAt: now,
-              updatedAt: now,
-            };
-
-            await writeBotCollabRequestInRepo(
-              daemon.manager.repo,
-              daemon.workspaceId,
-              targetBot.id,
-              requestDoc
-            );
-
-            // Append a live status notice into the requester's conversation so they track approval & reply inline.
-            try {
-              const backend =
-                sessionBackend ??
-                (await createSessionBackend(
-                  await daemon.manager.getOrCreateSessionDoc(sessionId),
-                  meta
-                ));
-              await backend.applyHistoryAction({
-                kind: 'upsert-turn',
-                turn: {
-                  id: `bot_collab_request:${requestId}`,
-                  role: 'assistant',
-                  timestamp: new Date(now).toISOString(),
-                  fileDiff: [],
-                  items: [
-                    {
-                      type: 'system_notice',
-                      name: 'bot_collab_request',
-                      meta: {
-                        requestId,
-                        toBotId: targetBot.id,
-                        toBotName: targetBot.name,
-                        toOwnerUserId: targetBot.ownerUserId,
-                        ...(toOwnerName ? { toOwnerName } : {}),
-                        prompt: args.prompt,
-                        createdAt: now,
-                      },
-                    },
-                  ],
-                },
-              });
-            } catch {
-              // Non-fatal: the request row is already persisted in Workspace Flock.
-            }
-
-            return jsonTextResult({
-              ok: true,
-              requestId,
-              status: 'pending',
-              targetBotId: targetBot.id,
-              targetBotName: targetBot.name,
-              toOwnerUserId: targetBot.ownerUserId,
-              ...(toOwnerName ? { toOwnerName } : {}),
-              note: 'Request sent. Waiting for the Bot owner to approve or reject before any execution occurs.',
-            });
-          }
-
-          const allBots = await readWorkspaceBotsFromRepo(daemon.manager.repo, daemon.workspaceId);
-          const targetBots = args.targetBotId
-            ? allBots.filter(
-                (b) => b.id === args.targetBotId && canReadWorkspaceBot(b, requesterUserId)
-              )
-            : allBots.filter((b) => canReadWorkspaceBot(b, requesterUserId));
-          const matching: BotCollabRequestDoc[] = [];
-          for (const bot of targetBots) {
-            const reqs = await readBotCollabRequestsFromRepo(
-              daemon.manager.repo,
-              daemon.workspaceId,
-              bot.id
-            );
-            for (const req of Object.values(reqs)) {
-              if (req.fromUserId !== requesterUserId && req.toOwnerUserId !== requesterUserId) {
-                continue;
-              }
-              matching.push(req);
-            }
-          }
-          matching.sort((a, b) => b.updatedAt - a.updatedAt);
-
-          if (args.action === 'status') {
-            if (!args.requestId) {
-              throw new Error('requestId is required for action="status"');
-            }
-            const found = matching.find((item) => item.id === args.requestId);
-            if (!found) {
-              throw new Error(`Collaboration request not found: ${args.requestId}`);
-            }
-            return jsonTextResult({
-              ok: true,
-              request: {
-                requestId: found.id,
-                toBotId: found.toBotId,
-                toBotName: found.toBotName,
-                toOwnerUserId: found.toOwnerUserId,
-                ...(found.toOwnerName ? { toOwnerName: found.toOwnerName } : {}),
-                ...(found.fromUserName ? { fromUserName: found.fromUserName } : {}),
-                status: found.status === 'draft_ready' ? 'running' : found.status,
-                prompt: found.prompt,
-                ...(found.replyText ? { replyText: found.replyText } : {}),
-                ...(found.rejectionReason ? { rejectionReason: found.rejectionReason } : {}),
-                ...(found.error ? { error: found.error } : {}),
-                createdAt: new Date(found.createdAt).toISOString(),
-                updatedAt: new Date(found.updatedAt).toISOString(),
-              },
-            });
-          }
-
-          return jsonTextResult({
-            ok: true,
-            requests: matching.slice(0, 20).map((item) => ({
-              requestId: item.id,
-              toBotId: item.toBotId,
-              toBotName: item.toBotName,
-              toOwnerUserId: item.toOwnerUserId,
-              ...(item.toOwnerName ? { toOwnerName: item.toOwnerName } : {}),
-              ...(item.fromUserName ? { fromUserName: item.fromUserName } : {}),
-              status: item.status === 'draft_ready' ? 'running' : item.status,
-              prompt: item.prompt,
-              ...(item.replyText ? { replyText: item.replyText } : {}),
-              ...(item.rejectionReason ? { rejectionReason: item.rejectionReason } : {}),
-              ...(item.error ? { error: item.error } : {}),
-              createdAt: new Date(item.createdAt).toISOString(),
-              updatedAt: new Date(item.updatedAt).toISOString(),
-            })),
-          });
-        } catch (error) {
-          return mcpErrorResult(error);
-        }
-      }
-    );
-  }
+  registerBotTools({
+    registerSessionTool,
+    botToolsExposure,
+    isToolAllowed,
+    getSessionContext,
+    jsonTextResult,
+    mcpErrorResult,
+    tryCreateCommandAttachmentTransfer,
+    readCallerAttachmentHistory,
+    readDelegatedAttachmentTurn,
+  });
 
   const withMcpWorkspace = async <T>(
     loggerName: string,
@@ -8234,128 +6700,17 @@ export function buildSessionToolServer(
     // Schedule reads use the schedule command client from this process, as before.
     schedules: scheduleCatalogAction(scheduleDeps),
     members: createTodayMembersCatalogAction(runTodayMcpContext, mcpErrorResult),
-    bots: defineToolAction({
-      summary:
-        'List Bots owned by the current user (primary and specialist Bots) with sessionId, responsibility, visibility, and machine.',
-      description:
-        'List primary and specialist Bots owned by the current user in this workspace. Each item includes sessionId (pass to lody_session_chat to dispatch work), botId, botKind, name, description, visibility, and machineId. Read-only.',
-      inputSchema: z
-        .object({
-          query: z
-            .string()
-            .trim()
-            .min(1)
-            .optional()
-            .describe('Optional case-insensitive filter over Bot name, description, or id.'),
-          kind: z
-            .enum(['all', 'primary', 'specialist'])
-            .optional()
-            .describe('Filter by Bot kind: all (default), primary, or specialist.'),
-          scope: z
-            .enum(['mine', 'shared', 'all'])
-            .optional()
-            .describe(
-              'Ownership filter: mine (default, only the requester’s Bots), shared (teammates’ workspace-visible specialist Bots), or all (mine + shared).'
-            ),
-          includeArchived: z
-            .boolean()
-            .optional()
-            .describe('Include archived Bots (defaults to false).'),
-          limit: z
-            .number()
-            .int()
-            .min(1)
-            .max(100)
-            .optional()
-            .describe('Maximum Bots to return (default 50, max 100).'),
-        })
-        .strict(),
-      run: (args) =>
-        withMcpWorkspace('mcp-bots-catalog', async ({ ctx, source, workspace, manager }) => {
-          try {
-            const allBots = await readWorkspaceBotsFromRepo(
-              manager.repo,
-              workspace.id as WorkspaceId
-            );
-            const queryLower = args.query?.toLowerCase();
-            const kindFilter = args.kind ?? 'all';
-            const scope = args.scope ?? 'mine';
-            const includeArchived = args.includeArchived ?? false;
-            const limit = args.limit ?? 50;
-
-            const workspaceId = workspace.id as WorkspaceId;
-            const matching = allBots
-              .filter((bot) => {
-                if (!verifyWorkspaceBotOwnership(bot, workspaceId)) return false;
-                const isOwn = bot.ownerUserId === source.userId;
-                if (scope === 'mine' && !isOwn) return false;
-                if (scope === 'shared') {
-                  if (isOwn || !canReadWorkspaceBot(bot, source.userId)) {
-                    return false;
-                  }
-                } else if (scope === 'all' && !isOwn) {
-                  if (!canReadWorkspaceBot(bot, source.userId)) {
-                    return false;
-                  }
-                }
-                if (!includeArchived && bot.isArchived) return false;
-                if (kindFilter !== 'all' && bot.kind !== kindFilter) return false;
-                if (queryLower) {
-                  const haystack = [
-                    bot.name,
-                    bot.description ?? '',
-                    bot.id,
-                    isOwn ? (bot.activeSessionId ?? '') : '',
-                  ]
-                    .join('\n')
-                    .toLowerCase();
-                  if (!haystack.includes(queryLower)) return false;
-                }
-                return true;
-              })
-              .sort((a, b) => {
-                const aOwn = a.ownerUserId === source.userId ? 0 : 1;
-                const bOwn = b.ownerUserId === source.userId ? 0 : 1;
-                if (aOwn !== bOwn) return aOwn - bOwn;
-                if (a.kind !== b.kind) return a.kind === 'primary' ? -1 : 1;
-                return a.createdAt - b.createdAt;
-              });
-
-            const items = matching.slice(0, limit).map((bot) => {
-              const isOwner = bot.ownerUserId === source.userId;
-              const directChat = canDirectChatWorkspaceBot(bot, source.userId);
-              return {
-                botId: bot.id,
-                botKind: bot.kind,
-                ownerUserId: bot.ownerUserId,
-                isOwner,
-                canDirectChat: directChat,
-                requiresApproval: !isOwner && bot.kind === 'primary',
-                ...(isOwner && bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
-                name: bot.name,
-                ...(bot.description ? { description: bot.description } : {}),
-                visibility: bot.visibility,
-                ...(bot.machineId ? { machineId: bot.machineId } : {}),
-                isCurrent: Boolean(
-                  isOwner && bot.activeSessionId && bot.activeSessionId === ctx.sessionId
-                ),
-                isArchived: Boolean(bot.isArchived),
-                createdAt: new Date(bot.createdAt).toISOString(),
-              };
-            });
-
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: JSON.stringify({ ok: true, total: matching.length, items }),
-                },
-              ],
-            };
-          } catch (error) {
-            return mcpErrorResult(error);
-          }
-        }),
+    bots: botCatalogAction({
+      withWorkspace: (loggerName, fn) =>
+        withMcpWorkspace(loggerName, ({ ctx, source, workspace, manager }) =>
+          fn({
+            ctx,
+            requesterUserId: source.userId,
+            workspaceId: workspace.id as WorkspaceId,
+            manager,
+          })
+        ),
+      mcpErrorResult,
     }),
   };
   registerSessionTool(
@@ -8766,8 +7121,7 @@ export function buildSessionToolServer(
     const ctx = getSessionContext();
     const sessionId = ctx.sessionId as SessionId;
     if (!daemon.botTriggers) {
-      const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
-      const meta = row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
+      const meta = await getAliveDocMeta<SessionMeta>(daemon.manager, getSessionRoomId(sessionId));
       if (readSessionBotContextKind(meta) === 'trigger') {
         throw new Error(
           'TRIGGER_POLICY_UNAVAILABLE: Coordinator trigger service is unavailable on this daemon; delegation from trigger contexts cannot be verified.'

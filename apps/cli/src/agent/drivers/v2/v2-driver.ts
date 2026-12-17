@@ -15,7 +15,6 @@ import {
   asAgentWireSessionId,
   type AgentSessionPorts,
   type DomainMcpServerConfig,
-  type DomainSystemPromptInput,
   type EstablishedAgentSession,
   type NegotiatedAgentCapabilities,
 } from '@lody/shared/agent-domain';
@@ -25,6 +24,7 @@ import {
   encodeSessionSetupExtensionMeta,
 } from '../extensions/lody-extensions';
 import type { WireConnectionHandle } from '../protocol-driver';
+import { encodeSystemPrompt } from '../system-prompt';
 import {
   asRecord,
   classifyPromptSubmissionError,
@@ -332,21 +332,6 @@ export const encodeInitialConfigOptionsForV2 = (
   );
 };
 
-const encodeSystemPromptForV2 = (
-  systemPrompt: DomainSystemPromptInput | undefined,
-  capabilities: NegotiatedAgentCapabilities,
-  supportsSystemPromptAppend: boolean
-): v2.SystemPrompt | undefined => {
-  if (!systemPrompt || systemPrompt.content.trim().length === 0 || !supportsSystemPromptAppend) {
-    return undefined;
-  }
-  const mode = systemPrompt.mode === 'replace' ? 'override' : 'append';
-  if (mode === 'override' && !capabilities.session.systemPromptReplace) {
-    return undefined;
-  }
-  return { mode, content: [{ type: 'text', text: systemPrompt.content }] };
-};
-
 const projectV2SessionResult = (
   sessionId: string,
   res: {
@@ -405,10 +390,10 @@ export const assembleV2SessionPorts = (args: {
         params.initialConfigValues,
         capabilities.session.optionsProbe
       );
-      const systemPrompt = encodeSystemPromptForV2(
+      const systemPrompt = encodeSystemPrompt(
         params.systemPrompt,
-        capabilities,
-        supportsSystemPrompt
+        supportsSystemPrompt,
+        capabilities.session.systemPromptReplace
       );
       const res = await connection.newSession(
         {
@@ -440,10 +425,10 @@ export const assembleV2SessionPorts = (args: {
               params.initialConfigValues,
               capabilities.session.optionsProbe
             );
-            const systemPrompt = encodeSystemPromptForV2(
+            const systemPrompt = encodeSystemPrompt(
               params.systemPrompt,
-              capabilities,
-              supportsSystemPrompt
+              supportsSystemPrompt,
+              capabilities.session.systemPromptReplace
             );
             const res = await connection.resumeSession(
               {
@@ -498,10 +483,10 @@ export const assembleV2SessionPorts = (args: {
               configOptionValues: params.initialConfigValues,
               includeSessionConfigInMeta: true,
             });
-            const systemPrompt = encodeSystemPromptForV2(
+            const systemPrompt = encodeSystemPrompt(
               params.systemPrompt,
-              capabilities,
-              supportsSystemPrompt
+              supportsSystemPrompt,
+              capabilities.session.systemPromptReplace
             );
             const res = await connection.forkSession(
               {

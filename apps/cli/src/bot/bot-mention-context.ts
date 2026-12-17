@@ -3,17 +3,19 @@ import {
   findBotMemberChatSession,
   getSessionRoomId,
   isBotBackgroundContextSession,
-  isLoroRepoDocDeleted,
-  readSessionBotContextKind,
+  readWorkspaceBotFromFlock,
   verifyWorkspaceBotOwnership,
   type BotId,
   type SessionId,
   type SessionInputBlock,
   type SessionMeta,
+  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
-import { readWorkspaceBotByIdFromRepo, resolveSessionBotIdFromRepo } from './bot-catalog';
+import { getAliveDocMeta } from '@/lib/loro/repo-existence';
+import { readWorkspaceBotForSessionFromFlock, withWorkspaceFlockRead } from './bot-catalog';
+import { truncatePlainText } from './bot-text-utils';
 
 const MAX_MENTIONED_BOTS = 8;
 const BOT_MENTION_TOKEN_RE = /\[Bot:\s*([^\]]+?)\s*\(botId:\s*([^\s)]+)\)\]/g;
@@ -23,10 +25,8 @@ interface ExtractedBotMentionRef {
   readonly label?: string;
 }
 
-const sanitizeInline = (raw: string, maxChars = 160): string => {
-  const collapsed = raw.replace(/\s+/g, ' ').replace(/"/g, "'").trim();
-  return collapsed.length > maxChars ? `${collapsed.slice(0, maxChars).trimEnd()}…` : collapsed;
-};
+const sanitizeInline = (raw: string, maxChars = 160): string =>
+  truncatePlainText(raw.replace(/"/g, "'"), maxChars);
 
 /**
  * Extracts unique mentioned Bot references in order of appearance from committed
@@ -86,6 +86,7 @@ export async function resolveBotMentionsPromptHeader(args: {
   readonly repo: LoroRepo;
   readonly workspaceId: WorkspaceId;
   readonly sessionId: SessionId;
+  readonly ownMeta?: SessionMeta | null;
   readonly requesterUserId?: string;
   readonly inputBlocks: readonly SessionInputBlock[];
   readonly authoredInputBlocks?: readonly SessionInputBlock[];
@@ -109,20 +110,32 @@ export async function resolveBotMentionsPromptHeader(args: {
   const refs = extractBotMentionRefsFromInputBlocks(inputBlocks, authoredInputBlocks);
   if (refs.length === 0) return undefined;
 
-  const ownRow = await repo.getDocMeta(getSessionRoomId(sessionId)).catch(() => undefined);
   const ownMeta =
-    ownRow && !isLoroRepoDocDeleted(ownRow) ? (ownRow.meta as SessionMeta | undefined) : undefined;
-  const botContextKind = readSessionBotContextKind(ownMeta);
-  if (isBotBackgroundContextSession(ownMeta) || botContextKind === 'channel') {
+    args.ownMeta !== undefined
+      ? (args.ownMeta ?? undefined)
+      : await getAliveDocMeta<SessionMeta>({ repo }, getSessionRoomId(sessionId)).catch(
+          () => undefined
+        );
+  if (isBotBackgroundContextSession(ownMeta)) {
     return undefined;
   }
 
-  const callerBotId = await resolveSessionBotIdFromRepo(repo, workspaceId, ownMeta).catch(
-    () => null
+  const flockSnapshot = await withWorkspaceFlockRead(
+    repo,
+    workspaceId,
+    (flock) => {
+      const callerBot = readWorkspaceBotForSessionFromFlock(flock, ownMeta);
+      const mentionedBots = new Map<BotId, WorkspaceBot>();
+      for (const ref of refs) {
+        const bot = readWorkspaceBotFromFlock(flock, ref.botId);
+        if (bot) mentionedBots.set(ref.botId, bot);
+      }
+      return { callerBot, mentionedBots };
+    },
+    null
   );
-  const callerBot = callerBotId
-    ? await readWorkspaceBotByIdFromRepo(repo, workspaceId, callerBotId).catch(() => null)
-    : null;
+  if (!flockSnapshot) return undefined;
+  const { callerBot, mentionedBots } = flockSnapshot;
   const isOwnPrimaryBot = Boolean(
     callerBot &&
     !callerBot.isArchived &&
@@ -140,9 +153,7 @@ export async function resolveBotMentionsPromptHeader(args: {
 
   const lines: string[] = [];
   for (const ref of refs) {
-    const bot = await readWorkspaceBotByIdFromRepo(repo, workspaceId, ref.botId).catch(
-      () => undefined
-    );
+    const bot = mentionedBots.get(ref.botId);
     if (!bot || bot.isArchived) continue;
     if (!canReadWorkspaceBot(bot, normalizedRequester)) continue;
     if (!verifyWorkspaceBotOwnership(bot, workspaceId)) continue;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { escapeXmlTagNames } from './bot-envelope';
 import type { SessionId } from './ids';
 import { SESSION_LINK_SCHEMES } from './session-link-schemes.mjs';
 
@@ -50,7 +51,9 @@ export const BotLinkedSessionIdsSchema = z
   .array(botSessionIdSchema)
   .max(BOT_LINKED_SESSIONS_MAX_COUNT);
 
-export function formatBotAnchorId(anchor: BotAnchorRef): string {
+export type BotAnchorId = `turn:${string}` | `bubble:${string}:${string}`;
+
+export function formatBotAnchorId(anchor: BotAnchorRef): BotAnchorId {
   return anchor.kind === 'user_turn'
     ? `turn:${anchor.turnId}`
     : `bubble:${anchor.turnId}:${anchor.bubbleId}`;
@@ -196,10 +199,10 @@ export function formatBotReplyContextBlock(args: {
       ? [`related_sessions="${escapeReplyContextAttr(args.relatedSessionLinks.join(','))}"`]
       : []),
   ].join(' ');
-  const body = Array.from(args.quotedText.trim())
-    .slice(0, 2000)
-    .join('')
-    .replace(REPLY_CONTEXT_TAG_RE, '&lt;$1$2');
+  const body = escapeXmlTagNames(
+    Array.from(args.quotedText.trim()).slice(0, 2000).join(''),
+    REPLY_CONTEXT_TAG_RE
+  );
   const quotedLines = (body || '(attachment)')
     .split('\n')
     .map((line) => `> ${line}`)

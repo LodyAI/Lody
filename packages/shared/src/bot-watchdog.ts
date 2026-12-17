@@ -1,3 +1,4 @@
+import { parseKvTagHeader, sanitizeEnvelopeHeaderLine } from './bot-envelope';
 import type { MachineId, SessionId } from './ids';
 
 export type BotWatchdogReason =
@@ -35,16 +36,10 @@ const VALID_REASONS = new Set<string>([
   'permission_timeout',
 ]);
 
-const sanitizeSingleLine = (value: string | undefined, maxLen: number): string | undefined => {
-  const collapsed = value?.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
-  if (!collapsed) return undefined;
-  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
-};
-
 export function formatBotWatchdogWakePrompt(payload: BotWatchdogWakePayload): string {
   const silentMinutes = Math.max(1, Math.round(payload.silentMs / 60_000));
-  const title = sanitizeSingleLine(payload.childTitle, 160);
-  const summary = sanitizeSingleLine(payload.lastActivitySummary, 240);
+  const title = sanitizeEnvelopeHeaderLine(payload.childTitle, 160);
+  const summary = sanitizeEnvelopeHeaderLine(payload.lastActivitySummary, 240);
 
   const lines = [
     WATCHDOG_WAKE_OPEN,
@@ -67,16 +62,7 @@ export function parseBotWatchdogWakePrompt(text: string): ParsedBotWatchdogWake 
   if (closeIndex < 0) return null;
 
   const body = trimmed.slice(WATCHDOG_WAKE_OPEN.length, closeIndex);
-  const fields = new Map<string, string>();
-  for (const rawLine of body.split('\n')) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const sep = line.indexOf(':');
-    if (sep <= 0) continue;
-    const key = line.slice(0, sep).trim();
-    const val = line.slice(sep + 1).trim();
-    if (key && val) fields.set(key, val);
-  }
+  const fields = parseKvTagHeader(body);
 
   const childSessionId = fields.get('child_session_id') as SessionId | undefined;
   const userTurnId = fields.get('user_turn_id');

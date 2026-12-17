@@ -468,6 +468,43 @@ it('validates bot collaboration request IPC messages across both guards', () => 
   }
 });
 
+it('validates bot diagnostics requests and responses across both IPC guards', () => {
+  const request = {
+    type: 'session/bot-diagnostics',
+    machineId: 'machine-1',
+    workspaceId: 'workspace-1',
+    sessionId: 'bot-1',
+  };
+  for (const validate of [
+    isLocalSessionControlRequest,
+    isLocalSessionControlRequestCjs,
+    (value: unknown) => LocalSessionControlRequestSchema.safeParse(value).success,
+  ]) {
+    expect(validate(request)).toBe(true);
+    expect(validate({ ...request, sessionId: undefined })).toBe(false);
+    expect(validate({ ...request, workspaceId: 123 })).toBe(false);
+  }
+  const response = {
+    type: 'session/bot-diagnostics_response',
+    sessionId: 'bot-1',
+    observedAt: 1_700_000_000_000,
+    cursors: [],
+    operations: [],
+    waits: [],
+  };
+  for (const validate of [
+    isLocalSessionControlResponse,
+    isLocalSessionControlResponseCjs,
+    (value: unknown) => LocalSessionControlResponseSchema.safeParse(value).success,
+  ]) {
+    expect(validate(response)).toBe(true);
+    expect(validate({ ...response, observedAt: 'now' })).toBe(false);
+    expect(validate({ ...response, cursors: 'invalid' })).toBe(false);
+    expect(validate({ ...response, operations: null })).toBe(false);
+    expect(validate({ ...response, waits: undefined })).toBe(false);
+  }
+});
+
 it('validates protocol v5 history queries, subscriptions, and responses identically in ts and cjs', () => {
   const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'session-1' };
   const subscriptionId = '00000000-0000-4000-8000-000000000001';

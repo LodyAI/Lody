@@ -228,32 +228,12 @@ export function planOperationCompletion(
   const originThreadId = operation.frozenContinuationConfig.originThreadId?.trim();
   const desired = turn.items?.find((item) => item.type === 'operation_completion');
   if (desired?.type !== 'operation_completion') throw new Error('Missing completion item');
-  const existing = history.find((entry) => entry.id === turn.id);
-  if (!existing) {
-    const nextThreadRoots = mergeThreadRootsScalar(turn.threadRoots, [
-      originThreadId,
-      desired.originThreadId,
-    ]);
-    return [
-      ...history,
-      {
-        ...turn,
-        ...(nextThreadRoots ? { threadRoots: nextThreadRoots } : {}),
-        items: turn.items?.map((item) =>
-          item === desired
-            ? {
-                ...item,
-                ...(progressMessageId ? { progressMessageId } : {}),
-                ...(originThreadId ? { originThreadId } : {}),
-              }
-            : item
-        ),
-      },
-    ];
-  }
-  if (existing.role !== 'system') return history;
-  return history.map((entry) => {
-    if (entry !== existing) return entry;
+  const attachOriginThread = (
+    entry: SessionEntry,
+    matches: (
+      item: Extract<NonNullable<SessionEntry['items']>[number], { type: 'operation_completion' }>
+    ) => boolean
+  ): SessionEntry => {
     const nextThreadRoots = mergeThreadRootsScalar(entry.threadRoots, [
       originThreadId,
       desired.originThreadId,
@@ -261,15 +241,25 @@ export function planOperationCompletion(
     return {
       ...entry,
       ...(nextThreadRoots ? { threadRoots: nextThreadRoots } : {}),
-      items: entry.items?.map((item) => {
-        if (item.type !== 'operation_completion' || item.deliveryId !== desired.deliveryId)
-          return item;
-        return {
-          ...item,
-          ...(progressMessageId ? { progressMessageId } : {}),
-          ...(originThreadId ? { originThreadId } : {}),
-        };
-      }),
+      items: entry.items?.map((item) =>
+        item.type === 'operation_completion' && matches(item)
+          ? {
+              ...item,
+              ...(progressMessageId ? { progressMessageId } : {}),
+              ...(originThreadId ? { originThreadId } : {}),
+            }
+          : item
+      ),
     };
-  });
+  };
+  const existing = history.find((entry) => entry.id === turn.id);
+  if (!existing) {
+    return [...history, attachOriginThread(turn, (item) => item === desired)];
+  }
+  if (existing.role !== 'system') return history;
+  return history.map((entry) =>
+    entry === existing
+      ? attachOriginThread(entry, (item) => item.deliveryId === desired.deliveryId)
+      : entry
+  );
 }

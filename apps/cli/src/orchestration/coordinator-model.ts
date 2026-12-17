@@ -4,6 +4,7 @@ import type {
   LodyOperationOutputPreview,
   MachineId,
   MessageContent,
+  SessionFilePayload,
   SessionHistoryInput,
   SessionImagePayload,
   SessionMeta,
@@ -34,47 +35,54 @@ const toOutputImageAttachment = (image: SessionImagePayload): LodyOperationOutpu
   ...(typeof image.height === 'number' && image.height > 0 ? { height: image.height } : {}),
 });
 
+const toOutputFileAttachment = (file: SessionFilePayload): LodyOperationOutputAttachment => ({
+  kind: 'file',
+  ref: `file:${file.fileId}`,
+  ...(file.fileName ? { fileName: file.fileName } : {}),
+  mimeType: file.mimeType,
+  ...(typeof file.sizeBytes === 'number' ? { sizeBytes: file.sizeBytes } : {}),
+});
+
+export type MessageAttachmentPayload =
+  | { readonly kind: 'image'; readonly payload: SessionImagePayload }
+  | { readonly kind: 'file'; readonly payload: SessionFilePayload };
+
+/** Collects raw image and file payloads from turn items (`image`, `image_group`, `file`, `bot_message`). */
+export const collectMessageAttachmentPayloads = (
+  items: readonly unknown[]
+): MessageAttachmentPayload[] => {
+  const out: MessageAttachmentPayload[] = [];
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as MessageContent;
+    if (item.type === 'image') {
+      out.push({ kind: 'image', payload: item });
+    } else if (item.type === 'image_group') {
+      for (const image of item.images) out.push({ kind: 'image', payload: image });
+    } else if (item.type === 'file') {
+      out.push({ kind: 'file', payload: item });
+    } else if (item.type === 'bot_message') {
+      for (const image of item.images ?? []) out.push({ kind: 'image', payload: image });
+      for (const file of item.files ?? []) out.push({ kind: 'file', payload: file });
+    }
+  }
+  return out;
+};
+
 const assistantOutputAttachments = (
   items: readonly MessageContent[]
 ): LodyOperationOutputAttachment[] => {
   const attachments: LodyOperationOutputAttachment[] = [];
   const seen = new Set<string>();
-  const push = (attachment: LodyOperationOutputAttachment) => {
-    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) return;
-    if (seen.has(attachment.ref)) return;
+  for (const entry of collectMessageAttachmentPayloads(items)) {
+    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) break;
+    const attachment =
+      entry.kind === 'image'
+        ? toOutputImageAttachment(entry.payload)
+        : toOutputFileAttachment(entry.payload);
+    if (seen.has(attachment.ref)) continue;
     seen.add(attachment.ref);
     attachments.push(attachment);
-  };
-  for (const item of items) {
-    if (attachments.length >= LODY_OPERATION_OUTPUT_MAX_ATTACHMENTS) break;
-    if (item.type === 'image') {
-      push(toOutputImageAttachment(item));
-    } else if (item.type === 'image_group') {
-      for (const image of item.images) {
-        push(toOutputImageAttachment(image));
-      }
-    } else if (item.type === 'file') {
-      push({
-        kind: 'file',
-        ref: `file:${item.fileId}`,
-        ...(item.fileName ? { fileName: item.fileName } : {}),
-        mimeType: item.mimeType,
-        ...(typeof item.sizeBytes === 'number' ? { sizeBytes: item.sizeBytes } : {}),
-      });
-    } else if (item.type === 'bot_message') {
-      for (const image of item.images ?? []) {
-        push(toOutputImageAttachment(image));
-      }
-      for (const file of item.files ?? []) {
-        push({
-          kind: 'file',
-          ref: `file:${file.fileId}`,
-          ...(file.fileName ? { fileName: file.fileName } : {}),
-          mimeType: file.mimeType,
-          ...(typeof file.sizeBytes === 'number' ? { sizeBytes: file.sizeBytes } : {}),
-        });
-      }
-    }
   }
   return attachments;
 };

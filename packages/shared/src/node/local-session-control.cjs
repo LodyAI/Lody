@@ -561,17 +561,7 @@ function isLocalSessionControlRequest(value) {
     );
   }
 
-  if (value.type === 'session/bot-triggers') {
-    return (
-      typeof value.sessionId === 'string' &&
-      typeof value.machineId === 'string' &&
-      typeof value.workspaceId === 'string' &&
-      isObjectRecord(value.action) &&
-      typeof value.action.kind === 'string'
-    );
-  }
-
-  if (value.type === 'session/bot-requests') {
+  if (value.type === 'session/bot-triggers' || value.type === 'session/bot-requests') {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.machineId === 'string' &&

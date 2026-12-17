@@ -22,25 +22,13 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { SessionHistoryReader, SessionTurn } from '@lody/shared/session-data';
+import { escapeXmlAttr, extractTurnPlainText, isRecord } from './bot-text-utils';
 
 const MAX_RELATED_THREAD_TURN_READS = 16;
 const MAX_REPLY_CONTEXT_HISTORY_SCAN = 200;
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-function extractUserTurnPlainText(turn: SessionTurn): string {
-  const parts: string[] = [];
-  for (const item of turn.items ?? []) {
-    if (!isRecord(item)) continue;
-    if (item.type === 'text' && typeof item.text === 'string' && item.text.trim().length > 0) {
-      parts.push(item.text.trim());
-    }
-  }
-  if (parts.length > 0) return parts.join('\n\n');
-  const config = normalizeSessionTurnInputConfig(turn.inputConfig);
-  return config?.prompt?.trim() ?? '';
-}
+const extractUserTurnPlainText = (turn: SessionTurn): string =>
+  extractTurnPlainText(turn, { separator: '\n\n', fallbackToInputConfig: true });
 
 function collectTurnLinkedSessionIds(
   turn: SessionTurn,
@@ -196,9 +184,6 @@ async function readAnchorSnapshotFromHistory(
 
 const MAX_RECENT_CARD_SCAN_TURNS = 8;
 
-const escapeXmlAttr = (value: string): string =>
-  value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
 async function resolveImplicitRelatedCardHeader(args: {
   history: SessionHistoryReader;
   workspaceId: WorkspaceId;
@@ -237,11 +222,12 @@ async function resolveImplicitRelatedCardHeader(args: {
 
   let lastAssistantTurnId: string | undefined;
   for (let i = priorTurns.length - 1; i >= 0; i -= 1) {
-    if (priorTurns[i]?.role === 'assistant') {
-      lastAssistantTurnId = priorTurns[i]!.id;
+    const prior = priorTurns[i];
+    if (prior?.role === 'assistant') {
+      lastAssistantTurnId = prior.id;
       break;
     }
-    if (priorTurns[i]?.role === 'user') {
+    if (prior?.role === 'user') {
       break;
     }
   }
@@ -276,12 +262,13 @@ async function resolveImplicitRelatedCardHeader(args: {
 
         const bubbleId = String(item.id ?? '');
         const linkedIds = collectTurnLinkedSessionIds(turn, bubbleId);
-        if (card.snapshotTurnBySession && args.readSessionLatestUserMsgId) {
+        const readSessionLatestUserMsgId = args.readSessionLatestUserMsgId;
+        if (card.snapshotTurnBySession && readSessionLatestUserMsgId) {
           const snapshotSids = Object.keys(card.snapshotTurnBySession) as SessionId[];
           const sessionCursors = await Promise.all(
             snapshotSids.map(async (sid) => ({
               id: sid,
-              latestUserMsgId: await args.readSessionLatestUserMsgId!(sid),
+              latestUserMsgId: await readSessionLatestUserMsgId(sid),
             }))
           );
           if (
@@ -570,8 +557,8 @@ export async function resolveBotOutboundReplyRef(args: {
 
   if (causalRead.turn.role === 'system') {
     const roots = parseThreadRootsScalar(causalRead.turn.threadRoots);
-    if (roots.length !== 1) return undefined;
-    const rootId = roots[0]!;
+    const [rootId] = roots;
+    if (roots.length !== 1 || !rootId) return undefined;
     const parsedRoot = parseBotAnchorId(rootId);
     if (!parsedRoot) return undefined;
     const snapshot = await readAnchorSnapshotFromHistory(args.history, parsedRoot);

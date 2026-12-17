@@ -1,4 +1,9 @@
-import type { AgentConfigId, BotId, MachineId, McpServerId, SessionId } from './ids';
+import {
+  isPlainRecord,
+  normalizeBoundedText,
+  normalizeNonNegativeTimestamp,
+} from './bot-normalize';
+import type { AgentConfigId, BotId, MachineId, McpServerId, SessionId, WorkspaceId } from './ids';
 import type { SessionMeta } from './schema';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from './bot-session';
@@ -124,12 +129,17 @@ export const verifyWorkspaceBotOwnership = (
   return true;
 };
 
-const normalizeBoundedText = (raw: unknown, maxChars: number): string | undefined => {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length > maxChars ? trimmed.slice(0, maxChars).trimEnd() : trimmed;
-};
+declare const VERIFIED_WORKSPACE_BOT: unique symbol;
+export type VerifiedWorkspaceBot = WorkspaceBot & { readonly [VERIFIED_WORKSPACE_BOT]: true };
+
+export function verifyWorkspaceBot(
+  bot: WorkspaceBot | null | undefined,
+  workspaceId: WorkspaceId
+): VerifiedWorkspaceBot | null {
+  return bot && workspaceId && verifyWorkspaceBotOwnership(bot, workspaceId)
+    ? (bot as VerifiedWorkspaceBot)
+    : null;
+}
 
 const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
@@ -146,47 +156,43 @@ const normalizeStringList = (raw: unknown, maxCount = BOT_LIST_MAX_ITEMS): strin
   return out.length > 0 ? out : undefined;
 };
 
-const normalizeFiniteTimestamp = (raw: unknown, fallback = 0): number =>
-  typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : fallback;
-
 const normalizeRevision = (raw: unknown): number =>
   typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : 1;
 
 export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined => {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  if (r.v !== WORKSPACE_BOT_VERSION) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
+  if (raw.v !== WORKSPACE_BOT_VERSION) return undefined;
 
-  const id = typeof r.id === 'string' ? r.id.trim() : '';
-  const ownerUserId = typeof r.ownerUserId === 'string' ? r.ownerUserId.trim() : '';
-  const activeSessionId = typeof r.activeSessionId === 'string' ? r.activeSessionId.trim() : '';
-  const machineId = typeof r.machineId === 'string' ? r.machineId.trim() : '';
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const ownerUserId = typeof raw.ownerUserId === 'string' ? raw.ownerUserId.trim() : '';
+  const activeSessionId = typeof raw.activeSessionId === 'string' ? raw.activeSessionId.trim() : '';
+  const machineId = typeof raw.machineId === 'string' ? raw.machineId.trim() : '';
   if (!id || !ownerUserId || !activeSessionId || !machineId) return undefined;
 
-  const kind: BotKind = r.kind === 'specialist' ? 'specialist' : 'primary';
+  const kind: BotKind = raw.kind === 'specialist' ? 'specialist' : 'primary';
   const visibility: BotVisibility =
-    r.visibility === 'workspace' || r.visibility === 'private'
-      ? r.visibility
+    raw.visibility === 'workspace' || raw.visibility === 'private'
+      ? raw.visibility
       : kind === 'specialist'
         ? 'private'
         : 'workspace';
-  const name = normalizeBoundedText(r.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
-  const description = normalizeBoundedText(r.description, BOT_DESCRIPTION_MAX_CHARS);
-  const rawAvatarUrl = typeof r.avatarUrl === 'string' ? r.avatarUrl.trim() : '';
+  const name = normalizeBoundedText(raw.name, BOT_NAME_MAX_CHARS) || DEFAULT_BOT_NAME;
+  const description = normalizeBoundedText(raw.description, BOT_DESCRIPTION_MAX_CHARS);
+  const rawAvatarUrl = typeof raw.avatarUrl === 'string' ? raw.avatarUrl.trim() : '';
   const avatarUrl =
     rawAvatarUrl && rawAvatarUrl.length <= BOT_AVATAR_URL_MAX_CHARS ? rawAvatarUrl : undefined;
   const agentConfigId =
-    typeof r.agentConfigId === 'string' && r.agentConfigId.trim()
-      ? (r.agentConfigId.trim() as AgentConfigId)
+    typeof raw.agentConfigId === 'string' && raw.agentConfigId.trim()
+      ? (raw.agentConfigId.trim() as AgentConfigId)
       : undefined;
-  const tone = normalizeBoundedText(r.tone, BOT_PROMPT_MAX_CHARS);
-  const instructions = normalizeBoundedText(r.instructions, BOT_PROMPT_MAX_CHARS);
-  const mcpServerIds = normalizeMcpServerIdSelection(r.mcpServerIds);
-  const skillNames = normalizeStringList(r.skillNames);
-  const isArchived = r.isArchived === true ? true : undefined;
-  const createdAt = normalizeFiniteTimestamp(r.createdAt, 0);
-  const updatedAt = normalizeFiniteTimestamp(r.updatedAt, createdAt);
-  const revision = normalizeRevision(r.revision);
+  const tone = normalizeBoundedText(raw.tone, BOT_PROMPT_MAX_CHARS);
+  const instructions = normalizeBoundedText(raw.instructions, BOT_PROMPT_MAX_CHARS);
+  const mcpServerIds = normalizeMcpServerIdSelection(raw.mcpServerIds);
+  const skillNames = normalizeStringList(raw.skillNames);
+  const isArchived = raw.isArchived === true ? true : undefined;
+  const createdAt = normalizeNonNegativeTimestamp(raw.createdAt, 0);
+  const updatedAt = normalizeNonNegativeTimestamp(raw.updatedAt, createdAt);
+  const revision = normalizeRevision(raw.revision);
 
   return {
     v: WORKSPACE_BOT_VERSION,

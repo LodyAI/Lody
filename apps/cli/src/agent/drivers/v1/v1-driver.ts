@@ -13,7 +13,6 @@ import {
   type AgentSessionPorts,
   type DomainAvailableCommand,
   type DomainMcpServerConfig,
-  type DomainSystemPromptInput,
   type EstablishedAgentSession,
   type LegacySessionModeState,
   type LegacySessionModelState,
@@ -26,6 +25,7 @@ import {
   encodeSessionSetupExtensionMeta,
 } from '../extensions/lody-extensions';
 import type { WireConnectionHandle } from '../protocol-driver';
+import { encodeSystemPrompt } from '../system-prompt';
 import {
   asRecord,
   classifyPromptSubmissionError,
@@ -327,26 +327,6 @@ const projectV1SessionResult = (
 };
 
 /** Assemble flat `AgentSessionPorts` for an initialized `V1WireConnection`. */
-const encodeSystemPromptForV1 = (
-  systemPrompt: DomainSystemPromptInput | undefined,
-  capabilities: NegotiatedAgentCapabilities,
-  supportsSystemPromptAppend: boolean
-):
-  | {
-      mode: 'append' | 'override';
-      content: Array<{ type: 'text'; text: string }>;
-    }
-  | undefined => {
-  if (!systemPrompt || systemPrompt.content.trim().length === 0 || !supportsSystemPromptAppend) {
-    return undefined;
-  }
-  const mode = systemPrompt.mode === 'replace' ? 'override' : 'append';
-  if (mode === 'override' && !capabilities.session.systemPromptReplace) {
-    return undefined;
-  }
-  return { mode, content: [{ type: 'text', text: systemPrompt.content }] };
-};
-
 export const assembleV1SessionPorts = (args: {
   readonly connection: V1WireConnection;
   readonly capabilities: NegotiatedAgentCapabilities;
@@ -371,10 +351,10 @@ export const assembleV1SessionPorts = (args: {
         configOptionValues: params.initialConfigValues,
         includeSessionConfigInMeta: true,
       });
-      const systemPrompt = encodeSystemPromptForV1(
+      const systemPrompt = encodeSystemPrompt(
         params.systemPrompt,
-        capabilities,
-        supportsSystemPrompt
+        supportsSystemPrompt,
+        capabilities.session.systemPromptReplace
       );
       const res = await connection.newSession(
         {
@@ -403,10 +383,10 @@ export const assembleV1SessionPorts = (args: {
               includeSessionConfigInMeta: true,
             });
             const sendOpts = toSendOptions(params.signal);
-            const systemPrompt = encodeSystemPromptForV1(
+            const systemPrompt = encodeSystemPrompt(
               params.systemPrompt,
-              capabilities,
-              supportsSystemPrompt
+              supportsSystemPrompt,
+              capabilities.session.systemPromptReplace
             );
             const payload = {
               sessionId: params.sessionId,
@@ -455,10 +435,10 @@ export const assembleV1SessionPorts = (args: {
               configOptionValues: params.initialConfigValues,
               includeSessionConfigInMeta: true,
             });
-            const systemPrompt = encodeSystemPromptForV1(
+            const systemPrompt = encodeSystemPrompt(
               params.systemPrompt,
-              capabilities,
-              supportsSystemPrompt
+              supportsSystemPrompt,
+              capabilities.session.systemPromptReplace
             );
             const res = await connection.forkSession(
               {

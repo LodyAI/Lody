@@ -61,23 +61,23 @@ const MemberRow = z.object({
   completion_json: z.string(),
 });
 
+const hashDirectTurnSeed = (seed: string): string =>
+  `direct-turn-${createHash('sha256').update(seed).digest('hex').slice(0, 32)}`;
+
 /** Uses the Operation connection; completion is indexed in its existing transaction. */
 const normalizeDirectTurnOperationId = (raw: string): string => {
   if (!raw.startsWith('direct-turn:')) return raw;
   const rest = raw.slice('direct-turn:'.length);
   const sep = rest.indexOf(':');
-  const seed = sep > 0 ? `${rest.slice(0, sep)}\0${rest.slice(sep + 1)}` : raw;
-  return `direct-turn-${createHash('sha256').update(seed).digest('hex').slice(0, 32)}`;
+  return sep > 0
+    ? buildDirectChildCompletionOperationId(rest.slice(0, sep), rest.slice(sep + 1))
+    : hashDirectTurnSeed(raw);
 };
 
 export const buildDirectChildCompletionOperationId = (
   targetSessionId: string,
   settledTurnId: string
-): string =>
-  `direct-turn-${createHash('sha256')
-    .update(`${targetSessionId}\0${settledTurnId}`)
-    .digest('hex')
-    .slice(0, 32)}`;
+): string => hashDirectTurnSeed(`${targetSessionId}\0${settledTurnId}`);
 
 export class InboxSqlite {
   private operationsTablePresent = false;
@@ -221,16 +221,26 @@ export class InboxSqlite {
     }).immediate();
   }
 
-  /** Persist the receipt and idle wake intent in the same Operation completion transaction. */
-  indexCompletion(operation: StoredLodyOperation): void {
-    if (!operation.completion || !operation.finishedAt) throw new Error('Missing completion');
+  private insertInboxCompletion(args: {
+    scope: InboxScope;
+    operationId: string;
+    operationKind: StoredLodyOperation['kind'];
+    sourceTurnId?: string;
+    createdAt: string;
+    completedAt: string;
+    chainDepth: number;
+    completion: LodyOperationCompletion;
+    inputConfig?: InboxInput['config'];
+    recordNonWakeable: boolean;
+  }): boolean {
     if (
       this.db
         .prepare('SELECT 1 FROM inbox_results WHERE session_id=? AND operation_id=?')
-        .get(operation.requesterSessionId, operation.operationId)
+        .get(args.scope.sessionId, args.operationId)
     )
-      return;
-    const receipt = operationInboxCompletion(operation.completion);
+      return false;
+    const receipt = operationInboxCompletion(args.completion);
+    if (!receipt && !args.recordNonWakeable) return false;
     const { value } = this.db
       .prepare(
         "UPDATE orchestration_meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='inbox_sequence' RETURNING CAST(value AS INTEGER) AS value"
@@ -241,29 +251,43 @@ export class InboxSqlite {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
       .run(
         value,
-        operation.workspaceId,
-        operation.requesterSessionId,
-        operation.requesterUserId,
-        operation.operationId,
-        operation.kind,
-        operation.frozenContinuationConfig.sourceTurnId ?? null,
-        operation.createdAt,
-        operation.finishedAt,
-        operation.initiatorChainDepth,
-        JSON.stringify(receipt ?? operation.completion),
+        args.scope.workspaceId,
+        args.scope.sessionId,
+        args.scope.userId,
+        args.operationId,
+        args.operationKind,
+        args.sourceTurnId ?? null,
+        args.createdAt,
+        args.completedAt,
+        args.chainDepth,
+        JSON.stringify(receipt ?? args.completion),
         receipt ? 0 : 1,
         receipt ? null : this.now()
       );
-    if (!receipt) return;
-    this.requestAutomatic(
-      {
+    if (receipt) {
+      this.requestAutomatic(args.scope, args.inputConfig ?? {}, `completion:${value}`);
+    }
+    return true;
+  }
+  /** Persist the receipt and idle wake intent in the same Operation completion transaction. */
+  indexCompletion(operation: StoredLodyOperation): void {
+    if (!operation.completion || !operation.finishedAt) throw new Error('Missing completion');
+    this.insertInboxCompletion({
+      scope: {
         workspaceId: operation.workspaceId,
         sessionId: operation.requesterSessionId,
         userId: operation.requesterUserId,
       },
-      operation.frozenContinuationConfig.inputConfig ?? {},
-      `completion:${value}`
-    );
+      operationId: operation.operationId,
+      operationKind: operation.kind,
+      sourceTurnId: operation.frozenContinuationConfig.sourceTurnId,
+      createdAt: operation.createdAt,
+      completedAt: operation.finishedAt,
+      chainDepth: operation.initiatorChainDepth,
+      completion: operation.completion,
+      inputConfig: operation.frozenContinuationConfig.inputConfig,
+      recordNonWakeable: true,
+    });
   }
   /** Persist a direct child turn completion receipt for a coordinator conversation. */
   indexDirectCompletion(args: {
@@ -278,45 +302,18 @@ export class InboxSqlite {
     inputConfig?: InboxInput['config'];
   }): boolean {
     if (!args.completion) return false;
-    const operationId = LodyOperationIdSchema.parse(args.operationId);
-    if (
-      this.db
-        .prepare('SELECT 1 FROM inbox_results WHERE session_id=? AND operation_id=?')
-        .get(args.sessionId, operationId)
-    )
-      return false;
-    const receipt = operationInboxCompletion(args.completion);
-    if (!receipt) return false;
-    const { value } = this.db
-      .prepare(
-        "UPDATE orchestration_meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='inbox_sequence' RETURNING CAST(value AS INTEGER) AS value"
-      )
-      .get() as { value: number };
-    this.db
-      .prepare(`INSERT INTO inbox_results(sequence,workspace_id,session_id,user_id,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json,automatic_eligible,consumed,consumed_at)
-      VALUES(?,?,?,?,?,?,?,?,?,0,?,1,0,NULL)`)
-      .run(
-        value,
-        args.workspaceId,
-        args.sessionId,
-        args.userId,
-        operationId,
-        'session_chat',
-        args.sourceTurnId ?? null,
-        args.createdAt,
-        args.completedAt,
-        JSON.stringify(receipt)
-      );
-    this.requestAutomatic(
-      {
-        workspaceId: args.workspaceId,
-        sessionId: args.sessionId,
-        userId: args.userId,
-      },
-      args.inputConfig ?? {},
-      `completion:${value}`
-    );
-    return true;
+    return this.insertInboxCompletion({
+      scope: { workspaceId: args.workspaceId, sessionId: args.sessionId, userId: args.userId },
+      operationId: LodyOperationIdSchema.parse(args.operationId),
+      operationKind: 'session_chat',
+      sourceTurnId: args.sourceTurnId,
+      createdAt: args.createdAt,
+      completedAt: args.completedAt,
+      chainDepth: 0,
+      completion: args.completion,
+      inputConfig: args.inputConfig,
+      recordNonWakeable: false,
+    });
   }
   private requestAutomatic(
     scope: InboxScope,

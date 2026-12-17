@@ -4,7 +4,6 @@ import {
   isBotBackgroundContextSession,
   isBotSession,
   isFreshLodyPresenceState,
-  isLoroRepoDocDeleted,
   type MachineId,
   type SessionId,
   type SessionInputBlock,
@@ -26,13 +25,18 @@ import {
 import { resolveBotMentionsPromptHeader } from '@/bot/bot-mention-context';
 import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import { buildChildTurnWatchdogSnapshot, BotChildWatchdog } from '@/bot/bot-child-watchdog';
 import type { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { readMergedBotWorkItems, resolveSessionBotIdFromRepo } from './bot-catalog';
+import {
+  readBotWorkItemsForSession,
+  readMergedBotWorkItems,
+  resolveSessionBotIdFromRepo,
+} from './bot-catalog';
 
 interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
@@ -72,25 +76,10 @@ export class BotRuntimeService {
       now: getServerNow,
       listSessionMetas: async () =>
         (await listAliveSessionMetas(deps.workspaceDocument)).map((row) => row.meta),
-      readSessionMeta: async (sessionId) => {
-        const row = await deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-        return row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
-      },
-      readBotWorkItems: async (coordinatorSessionId) => {
-        const [metaRow, doc] = await Promise.all([
-          deps.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(coordinatorSessionId))
-            .catch(() => undefined),
-          deps.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId),
-        ]);
-        const state = await doc.getDocState();
-        return await readMergedBotWorkItems({
-          repo: deps.workspaceDocument.repo,
-          workspaceId: deps.workspaceId,
-          meta: metaRow?.meta as SessionMeta | undefined,
-          sessionWorkItems: state?.workItems,
-        });
-      },
+      readSessionMeta: (sessionId) =>
+        getAliveDocMeta<SessionMeta>(deps.workspaceDocument, getSessionRoomId(sessionId)),
+      readBotWorkItems: (coordinatorSessionId) =>
+        readBotWorkItemsForSession(deps.workspaceDocument, deps.workspaceId, coordinatorSessionId),
       hasLocalActiveTurn: deps.hasLocalActiveTurn,
       readMachinePresence: async (targetMachineId) =>
         classifyMachinePresence(
@@ -192,6 +181,13 @@ export class BotRuntimeService {
     return this.deps.operationCoordinator.readBotStoreDiagnostics(sessionId);
   }
 
+  private readAliveSessionMeta(sessionId: SessionId): Promise<SessionMeta | undefined> {
+    return getAliveDocMeta<SessionMeta>(
+      this.deps.workspaceDocument,
+      getSessionRoomId(sessionId)
+    ).catch(() => undefined);
+  }
+
   /**
    * Computes turn-level Bot headers (thread reply anchor, workspace project
    * facts delta, and factual `<bot_mentions>` context for any mentioned Bots).
@@ -213,13 +209,21 @@ export class BotRuntimeService {
       inputBlocks,
       authoredInputBlocks,
     } = args;
+    const hasMentionsInput = Boolean(inputBlocks && inputBlocks.length > 0);
+    if (!userTurnId && !hasMentionsInput) return {};
+    const ownMeta = await this.readAliveSessionMeta(sessionId);
     const [replyContextHeader, projectFactsDeltaHeader, botMentionsHeader] = await Promise.all([
-      userTurnId ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId) : undefined,
-      userTurnId ? this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId) : undefined,
-      inputBlocks && inputBlocks.length > 0
+      userTurnId
+        ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId, ownMeta)
+        : undefined,
+      userTurnId
+        ? this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId, ownMeta)
+        : undefined,
+      inputBlocks && hasMentionsInput
         ? this.readBotMentionsHeader({
             workspaceId,
             sessionId,
+            ownMeta,
             requesterUserId,
             inputBlocks,
             authoredInputBlocks,
@@ -236,6 +240,7 @@ export class BotRuntimeService {
   private async readBotMentionsHeader(args: {
     workspaceId: WorkspaceId;
     sessionId: SessionId;
+    ownMeta: SessionMeta | undefined;
     requesterUserId?: string;
     inputBlocks: readonly SessionInputBlock[];
     authoredInputBlocks?: readonly SessionInputBlock[];
@@ -245,6 +250,7 @@ export class BotRuntimeService {
         repo: this.deps.workspaceDocument.repo,
         workspaceId: args.workspaceId,
         sessionId: args.sessionId,
+        ownMeta: args.ownMeta ?? null,
         requesterUserId: args.requesterUserId,
         inputBlocks: args.inputBlocks,
         authoredInputBlocks: args.authoredInputBlocks,
@@ -263,34 +269,30 @@ export class BotRuntimeService {
   private async readReplyContextHeader(
     workspaceId: WorkspaceId,
     sessionId: SessionId,
-    userTurnId: string
+    userTurnId: string,
+    ownMeta: SessionMeta | undefined
   ): Promise<string | undefined> {
     try {
-      const ownMetaRow = await this.deps.workspaceDocument.repo
-        .getDocMeta(getSessionRoomId(sessionId))
-        .catch(() => undefined);
-      const ownMeta = ownMetaRow?.meta as SessionMeta | undefined;
       if (isBotBackgroundContextSession(ownMeta)) return undefined;
       const isCoordinator = isBotSession(ownMeta);
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc, ownMeta);
+      const targetMetaCache = new Map<SessionId, Promise<SessionMeta | undefined>>();
+      const readTargetMeta = (targetId: SessionId) => {
+        const cached = targetMetaCache.get(targetId);
+        if (cached) return cached;
+        const pending = this.readAliveSessionMeta(targetId);
+        targetMetaCache.set(targetId, pending);
+        return pending;
+      };
       return await resolveBotPromptReplyHeader({
         history: backend.history,
         workspaceId,
         userTurnId,
         isCoordinator,
-        readSessionTitle: async (targetId) => {
-          const targetRow = await this.deps.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(targetId))
-            .catch(() => undefined);
-          return (targetRow?.meta as SessionMeta | undefined)?.title;
-        },
-        readSessionLatestUserMsgId: async (targetId) => {
-          const targetRow = await this.deps.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(targetId))
-            .catch(() => undefined);
-          return (targetRow?.meta as SessionMeta | undefined)?.latestUserMsgId;
-        },
+        readSessionTitle: async (targetId) => (await readTargetMeta(targetId))?.title,
+        readSessionLatestUserMsgId: async (targetId) =>
+          (await readTargetMeta(targetId))?.latestUserMsgId,
       });
     } catch (error) {
       this.deps.logger.warn(
@@ -303,13 +305,10 @@ export class BotRuntimeService {
   private async readProjectFactsDeltaHeader(
     workspaceId: WorkspaceId,
     sessionId: SessionId,
-    userTurnId: string
+    userTurnId: string,
+    ownMeta: SessionMeta | undefined
   ): Promise<string | undefined> {
     try {
-      const ownMetaRow = await this.deps.workspaceDocument.repo
-        .getDocMeta(getSessionRoomId(sessionId))
-        .catch(() => undefined);
-      const ownMeta = ownMetaRow?.meta as SessionMeta | undefined;
       if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta) || !ownMeta?.userId) {
         return undefined;
       }
@@ -337,10 +336,7 @@ export class BotRuntimeService {
         rawWorkItems: mergedWorkItems,
         cursorStore,
         readChildTail: async (childSessionId, previousLatestUserMsgId) => {
-          const childMetaRow = await this.deps.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(childSessionId))
-            .catch(() => undefined);
-          const childMeta = childMetaRow?.meta as SessionMeta | undefined;
+          const childMeta = await this.readAliveSessionMeta(childSessionId);
           const remoteTimeout =
             childMeta?.machineId && childMeta.machineId !== this.deps.machineId ? 800 : 0;
           return await this.deps.workspaceDocument.readSessionDocTransiently(

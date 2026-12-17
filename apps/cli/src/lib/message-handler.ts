@@ -461,7 +461,7 @@ import {
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
-import { readMergedBotWorkItems } from '@/bot/bot-catalog';
+import { readBotWorkItemsForSession } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -5299,21 +5299,8 @@ export class MessageHandler {
         ),
       listSessionMetas: async () =>
         (await listAliveSessionMetas(this.workspaceDocument)).map((row) => row.meta),
-      readBotWorkItems: async (coordinatorSessionId) => {
-        const [metaRow, doc] = await Promise.all([
-          this.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(coordinatorSessionId))
-            .catch(() => undefined),
-          this.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId),
-        ]);
-        const state = await doc.getDocState();
-        return await readMergedBotWorkItems({
-          repo: this.workspaceDocument.repo,
-          workspaceId: this.workspaceId,
-          meta: metaRow?.meta as SessionMeta | undefined,
-          sessionWorkItems: state?.workItems,
-        });
-      },
+      readBotWorkItems: (coordinatorSessionId) =>
+        readBotWorkItemsForSession(this.workspaceDocument, this.workspaceId, coordinatorSessionId),
     });
     this.botRuntime = new BotRuntimeService({
       machineId: this.machineId,

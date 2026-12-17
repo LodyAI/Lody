@@ -28,6 +28,7 @@ import {
   listWorkspacePinSections,
   readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotFromFlock,
+  readWorkspaceBotRequestFromFlock,
   readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
@@ -47,7 +48,10 @@ import {
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
 import {
+  BOT_WAKE_DEBOUNCE_MS,
+  buildBotPrSignature,
   isSessionOwnedByBotWorkItems,
+  normalizeCardSnapshotTurnBySession,
   resolveBotWorkItemNumbers,
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
@@ -57,7 +61,11 @@ import {
   formatConnectorTriggerSummary,
   type BotTriggerDoc,
 } from '../src/bot-triggers';
-import { selectPrunableCollabRequestIds, type BotCollabRequestDoc } from '../src/bot-requests';
+import {
+  selectPrunableCollabRequestIds,
+  toRequesterVisibleCollabStatus,
+  type BotCollabRequestDoc,
+} from '../src/bot-requests';
 import {
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
@@ -72,6 +80,7 @@ import {
   findPrimaryWorkspaceBot,
   listColleaguePrimaryWorkspaceBots,
   listMentionableWorkspaceBots,
+  verifyWorkspaceBot,
   verifyWorkspaceBotOwnership,
   findWorkspaceBotBySessionId,
   listSharedSpecialistWorkspaceBots,
@@ -619,6 +628,39 @@ describe('WorkspaceBot first-class catalog rows', () => {
     );
     expect(numbers.get('wi-auth')).toBe(1);
     expect(numbers.get('worker-1')).toBe(2);
+    expect(BOT_WAKE_DEBOUNCE_MS).toBe(4_000);
+    expect(
+      buildBotPrSignature([
+        { url: 'https://github.com/LodyAI/Lody/pull/2', status: 'open', state: { m: 'c', t: 1 } },
+        {
+          url: 'https://github.com/LodyAI/Lody/pull/1',
+          status: 'merged',
+          readiness: 'y',
+          state: { s: 's', m: 'c', t: 1 },
+        },
+      ])
+    ).toBe(
+      buildBotPrSignature([
+        {
+          url: 'https://github.com/lodyai/lody/pull/1',
+          status: 'merged',
+          state: { s: 's', m: 'c', t: 1 },
+        },
+        {
+          url: 'https://github.com/LodyAI/Lody/pull/2',
+          status: 'open',
+          readiness: 'y',
+          state: { m: 'c', t: 1 },
+        },
+      ])
+    );
+    expect(
+      normalizeCardSnapshotTurnBySession({
+        ' 550e8400-e29b-41d4-a716-446655440000 ': 'turn-1',
+        'bad key': 'turn-2',
+        '': 'turn-3',
+      })
+    ).toEqual({ '550e8400-e29b-41d4-a716-446655440000': 'turn-1' });
 
     expect(deleteWorkspaceBotWorkItemFromFlock(flock, botA, 'wi-auth')).toBe(true);
     expect(deleteWorkspaceBotWorkItemFromFlock(flock, botA, 'wi-auth')).toBe(false);
@@ -852,6 +894,9 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(verifyWorkspaceBotOwnership(alicePrimary, 'ws-other')).toBe(false);
     expect(verifyWorkspaceBotOwnership(aliceShared, wsId)).toBe(true);
     expect(verifyWorkspaceBotOwnership(spoofedPrimary, wsId)).toBe(false);
+    expect(verifyWorkspaceBot(alicePrimary, wsId)?.id).toBe(alicePrimary.id);
+    expect(verifyWorkspaceBot(spoofedPrimary, wsId)).toBeNull();
+    expect(verifyWorkspaceBot(alicePrimary, '' as WorkspaceId)).toBeNull();
 
     // Bob can discover Alice's Primary Bot, CANNOT directly chat with it, CAN directly chat with Alice's Shared Bot,
     // and CANNOT discover Alice's Private Bot.
@@ -916,6 +961,15 @@ describe('WorkspaceBot first-class catalog rows', () => {
 
     const scanned = readWorkspaceBotRequestsFromFlock(flock, alicePrimary.id);
     expect(Object.keys(scanned).sort()).toEqual(['req-1', 'req-2', 'req-3']);
+    flock.scanOptions.length = 0;
+    expect(readWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'req-2')).toEqual(reqDoneOld);
+    expect(readWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'missing')).toBeUndefined();
+    expect(flock.scanOptions).toEqual([
+      { prefix: ['botRequest', alicePrimary.id, 'req-2'] },
+      { prefix: ['botRequest', alicePrimary.id, 'missing'] },
+    ]);
+    expect(toRequesterVisibleCollabStatus('draft_ready')).toBe('running');
+    expect(toRequesterVisibleCollabStatus('completed')).toBe('completed');
 
     const rows = readWorkspaceFlockRowsFromFlock(flock);
     const allRequests = getAllWorkspaceBotRequests(rows);

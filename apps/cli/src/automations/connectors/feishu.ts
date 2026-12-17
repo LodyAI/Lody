@@ -4,13 +4,14 @@ import type {
   ConnectorTriggerConfig,
   ExternalConversationMessage,
 } from '@lody/shared';
+import { formatErrorMessage } from '@/utils/format-error';
+import { FeishuApiClient } from './feishu-api';
 import {
   buildFeishuCardJson2Payloads,
-  FeishuApiClient,
-  FeishuWsClient,
+  extractFeishuReadableMessageText,
   type FeishuDomain,
-  type FeishuWsFactory,
-} from './feishu-client';
+} from './feishu-format';
+import { FeishuWsClient, type FeishuWsFactory } from './feishu-ws';
 import type {
   ConnectorConnectionHandle,
   ConnectorConnectionStartArgs,
@@ -80,29 +81,6 @@ interface FeishuEventEnvelope {
   };
 }
 
-function extractFeishuMessageText(
-  messageType: string,
-  rawContent: string | undefined,
-  mentions: ReadonlyArray<{ readonly key?: string }> | undefined
-): string {
-  if (!rawContent) return '';
-  if (messageType !== 'text') return '';
-  try {
-    const parsed = JSON.parse(rawContent) as { text?: unknown };
-    let text = typeof parsed.text === 'string' ? parsed.text : '';
-    if (mentions?.length) {
-      for (const mention of mentions) {
-        if (mention.key) {
-          text = text.replaceAll(mention.key, '');
-        }
-      }
-    }
-    return text.replace(/\s+/g, ' ').trim();
-  } catch {
-    return '';
-  }
-}
-
 export function parseFeishuInboundMessage(args: {
   connectionId: string;
   config: BotConnectionConfig;
@@ -145,7 +123,18 @@ export function parseFeishuInboundMessage(args: {
 
   const tenantKey = payload.header?.tenant_key?.trim() || sender.tenant_key?.trim() || '';
   const messageType = message.message_type?.trim() || 'unknown';
-  const text = extractFeishuMessageText(messageType, message.content, mentions);
+  const text =
+    messageType === 'text' && message.content
+      ? extractFeishuReadableMessageText({
+          messageType,
+          rawContent: message.content,
+          mentions,
+          keepMentionNames: false,
+          fallbackOnEmpty: false,
+        })
+          .replace(/\s+/g, ' ')
+          .trim()
+      : '';
   const parsedTime = Number(message.create_time ?? payload.header?.create_time);
   const occurredAt =
     Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : (args.now ?? Date.now)();
@@ -327,7 +316,7 @@ export function createFeishuConnectorPlugin(options?: {
       } catch (error) {
         return {
           ok: false,
-          error: error instanceof Error ? error.message : String(error),
+          error: formatErrorMessage(error),
         };
       }
     },
@@ -368,12 +357,12 @@ export function createFeishuConnectorPlugin(options?: {
       }
 
       const messenger: ConnectorMessenger = {
-        sendMessage: async (msg) => await api.sendMessage(msg),
-        replyMessage: async (msg) => await api.replyMessage(msg),
-        getChatTitle: async (chatId) => await api.getChatName(chatId),
-        listChats: async () => await api.listChats(),
-        getMessage: async (messageId) => await api.getMessage(messageId),
-        addReaction: async (msg) => await api.addReaction(msg),
+        sendMessage: api.sendMessage.bind(api),
+        replyMessage: api.replyMessage.bind(api),
+        getChatTitle: api.getChatName.bind(api),
+        listChats: api.listChats.bind(api),
+        getMessage: api.getMessage.bind(api),
+        addReaction: api.addReaction.bind(api),
       };
 
       const wsClient = new FeishuWsClient({
