@@ -419,6 +419,31 @@ export function TodayView(props: {
   useEffect(() => {
     if (controller) controller.mobile = isMobile;
   }, [controller, isMobile]);
+  // A focused node that moved to another day: open it where it lives now (§2 redirects).
+  useEffect(() => {
+    if (!controller || !runtime || !userId || !zoomRoot || !focusDate) return undefined;
+    let live = true;
+    const link = { workspaceId: runtime.workspaceId, userId, date: focusDate, focus: zoomRoot };
+    void controller.resolveTodayLink(link).then((resolved) => {
+      if (!live || !resolved?.moved) return;
+      const { target, onNavigate, self: me } = latest.current;
+      toast.info(t('today.movedHint', 'This note moved to {{date}}', { date: resolved.link.date }));
+      onNavigate({
+        ...target,
+        member: resolved.link.userId === me ? undefined : resolved.link.userId,
+        date: resolved.link.date === today ? undefined : resolved.link.date,
+        focus: resolved.link.focus,
+      });
+    });
+    return () => {
+      live = false;
+    };
+  }, [controller, runtime, userId, zoomRoot, focusDate, today, t]);
+  useEffect(() => {
+    if (!controller) return;
+    controller.onMovedLink = (link) =>
+      toast.info(t('today.movedHint', 'This note moved to {{date}}', { date: link.date }));
+  }, [controller, t]);
   const viewingMember =
     userId && userId !== self ? (members.find((member) => member.userId === userId) ?? null) : null;
   const memberName = viewingMember?.name;

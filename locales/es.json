@@ -8642,5 +8642,21 @@
   "today.turnIntoText": "Convertir en texto",
   "today.nodeLinkOpen": "Abrir {{label}} en Today",
   "today.code.showAll": "Mostrar las {{count}} líneas",
-  "today.code.showLess": "Mostrar menos"
+  "today.code.showLess": "Mostrar menos",
+  "today.movedHint": "Esta nota se movió a {{date}}",
+  "today.table.cell": "Celda de tabla",
+  "today.table.actions": "Acciones de fila y columna",
+  "today.table.insertRowAbove": "Insertar fila arriba",
+  "today.table.insertRowBelow": "Insertar fila debajo",
+  "today.table.moveRowUp": "Subir fila",
+  "today.table.moveRowDown": "Bajar fila",
+  "today.table.deleteRow": "Eliminar fila",
+  "today.table.insertColumnLeft": "Insertar columna a la izquierda",
+  "today.table.insertColumnRight": "Insertar columna a la derecha",
+  "today.table.moveColumnLeft": "Mover columna a la izquierda",
+  "today.table.moveColumnRight": "Mover columna a la derecha",
+  "today.table.deleteColumn": "Eliminar columna",
+  "today.table.alignLeft": "Alinear a la izquierda",
+  "today.table.alignCenter": "Centrar",
+  "today.table.alignRight": "Alinear a la derecha"
 }

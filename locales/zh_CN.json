@@ -8638,5 +8638,21 @@
   "today.turnIntoText": "转为文本",
   "today.nodeLinkOpen": "在每日笔记中打开 {{label}}",
   "today.code.showAll": "显示全部 {{count}} 行",
-  "today.code.showLess": "收起"
+  "today.code.showLess": "收起",
+  "today.movedHint": "这条笔记已移到 {{date}}",
+  "today.table.cell": "表格单元格",
+  "today.table.actions": "行和列操作",
+  "today.table.insertRowAbove": "在上方插入行",
+  "today.table.insertRowBelow": "在下方插入行",
+  "today.table.moveRowUp": "上移行",
+  "today.table.moveRowDown": "下移行",
+  "today.table.deleteRow": "删除行",
+  "today.table.insertColumnLeft": "在左侧插入列",
+  "today.table.insertColumnRight": "在右侧插入列",
+  "today.table.moveColumnLeft": "左移列",
+  "today.table.moveColumnRight": "右移列",
+  "today.table.deleteColumn": "删除列",
+  "today.table.alignLeft": "左对齐",
+  "today.table.alignCenter": "居中对齐",
+  "today.table.alignRight": "右对齐"
 }

@@ -436,7 +436,9 @@ function TodayNodeMention(props: { link: string; label?: string; selected: boole
       }}
       onClick={(event) => {
         event.stopPropagation();
-        if (target) openTodayDeepLink(target);
+        if (!target) return;
+        if (controller) void controller.openTodayLink(target);
+        else openTodayDeepLink(target);
       }}
     >
       <NotebookPen size={12} aria-hidden />

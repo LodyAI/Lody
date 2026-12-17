@@ -8642,5 +8642,21 @@
   "today.turnIntoText": "テキストに変換",
   "today.nodeLinkOpen": "Today で {{label}} を開く",
   "today.code.showAll": "全 {{count}} 行を表示",
-  "today.code.showLess": "折りたたむ"
+  "today.code.showLess": "折りたたむ",
+  "today.movedHint": "このメモは {{date}} に移動しました",
+  "today.table.cell": "表のセル",
+  "today.table.actions": "行と列の操作",
+  "today.table.insertRowAbove": "上に行を挿入",
+  "today.table.insertRowBelow": "下に行を挿入",
+  "today.table.moveRowUp": "行を上へ移動",
+  "today.table.moveRowDown": "行を下へ移動",
+  "today.table.deleteRow": "行を削除",
+  "today.table.insertColumnLeft": "左に列を挿入",
+  "today.table.insertColumnRight": "右に列を挿入",
+  "today.table.moveColumnLeft": "列を左へ移動",
+  "today.table.moveColumnRight": "列を右へ移動",
+  "today.table.deleteColumn": "列を削除",
+  "today.table.alignLeft": "左揃え",
+  "today.table.alignCenter": "中央揃え",
+  "today.table.alignRight": "右揃え"
 }

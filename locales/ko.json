@@ -8642,5 +8642,21 @@
   "today.turnIntoText": "텍스트로 전환",
   "today.nodeLinkOpen": "Today에서 {{label}} 열기",
   "today.code.showAll": "{{count}}줄 모두 보기",
-  "today.code.showLess": "접기"
+  "today.code.showLess": "접기",
+  "today.movedHint": "이 메모는 {{date}}(으)로 이동했습니다",
+  "today.table.cell": "표 셀",
+  "today.table.actions": "행 및 열 작업",
+  "today.table.insertRowAbove": "위에 행 삽입",
+  "today.table.insertRowBelow": "아래에 행 삽입",
+  "today.table.moveRowUp": "행 위로 이동",
+  "today.table.moveRowDown": "행 아래로 이동",
+  "today.table.deleteRow": "행 삭제",
+  "today.table.insertColumnLeft": "왼쪽에 열 삽입",
+  "today.table.insertColumnRight": "오른쪽에 열 삽입",
+  "today.table.moveColumnLeft": "열 왼쪽으로 이동",
+  "today.table.moveColumnRight": "열 오른쪽으로 이동",
+  "today.table.deleteColumn": "열 삭제",
+  "today.table.alignLeft": "왼쪽 정렬",
+  "today.table.alignCenter": "가운데 정렬",
+  "today.table.alignRight": "오른쪽 정렬"
 }

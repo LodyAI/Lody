@@ -33,9 +33,11 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A mention drags out only through `startSessionMentionDrag` with `source: 'today'`, never a private
   channel; the outline surface refuses that source (no line, no drop, no editor text drop), and the
   editor's `DRAGSTART_COMMAND` leaves a drag from `[data-today-mention]` alone.
-- Nodes move between two days' pages only through `moveTodayNodesBetweenPages`, followed by recording
-  the controller's `createTodayLinkedHistory`, so one undo steps both pages; never extract and delete
-  across pages by hand.
+- Nodes move between two days' pages only through `moveTodayNodesBetweenPages` with the target's
+  `nodeLink` (so the source page records redirects), followed by recording the controller's
+  `createTodayLinkedHistory`, so one undo steps both pages; never extract and delete across pages
+  by hand. Opening a node focus or a Today mention follows redirects only through the controller's
+  `resolveTodayLink` / `todayLinkText` (`followTodayRedirects`).
 - Folds go through `TodayOutline.setCollapsed` (a `sys:` commit, never an undo step); a peer's fold
   change never refolds an open page's view (`viewFolds` in the outline).
 - `TodayToolbar` takes `surface: 'page' | 'pinned' | 'standalone'`: every surface is a window-top
@@ -61,7 +63,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
   `__root.tsx`, `today.tsx`, and `todayPinnedTargetAtom`.
 - Code and table nodes ([contract](../../../../../.agents/docs/today-rich-nodes.md)) render as static
   rows like any other node; only the code node being edited mounts the one editor, inside the same frame.
-  A table is never edited as text: activating it selects the node. Text never merges into a block.
+  A table is never edited as text: activating the node selects it, and a cell edits in place in
+  `TodayTableView`, every cell write and row/column action being one `TodayOutline.editTable` call
+  inside `undo.structural`. Text never merges into a block.
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
   CLI/MCP stay single-source.

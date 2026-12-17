@@ -20,9 +20,12 @@ import {
 import {
   buildTodayLink,
   createTodayLinkedHistory,
+  followTodayRedirects,
+  TODAY_REDIRECT_MAX_HOPS,
   getTodayDocId,
   normalizeTodayCodeLang,
   moveTodayNodesBetweenPages,
+  parseTodayTable,
   sliceTodayRich,
   type FocusIntent,
   type TodayMoveTarget,
@@ -31,6 +34,7 @@ import {
   type TodayNodeView,
   type TodayMentionTarget,
   type TodayNodeId,
+  type TodayTableEdit,
 } from '@lody/shared';
 import { buildTodayWebUrl, parseTodayLink, type TodayLink } from '@lody/shared/session-link';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
@@ -79,6 +83,7 @@ import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../to
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
 import {
   paintTodayLinks,
   todayLinkAtPoint,
@@ -180,6 +185,9 @@ type CaretTarget =
  * The page holding the caret is pinned so scrolling never releases it.
  * Behavior: specs/today-outline.md (Outline editing).
  */
+/** A table cell by row (0 = header) and column. */
+export type TodayTableCell = { row: number; col: number };
+
 export class TodayEditorController {
   readonly editor: LexicalEditor;
   private active: TodayActiveNode | null = null;
@@ -661,7 +669,17 @@ export class TodayEditorController {
     const keepMultiSelect = this.isMultiSelecting();
     this.clearBlockSelection();
     source.undo.setSelection({ blockSelect: [...ids] });
-    const moved = moveTodayNodesBetweenPages(source, ids, target, at, {
+    const workspaceId = this.workspaceId;
+    // The old page records where each moved node went, so its links follow it.
+    const targetPage = workspaceId
+      ? {
+          outline: target.outline,
+          undo: target.undo,
+          nodeLink: (id: TodayNodeId) =>
+            buildTodayLink(workspaceId, target.userId, target.date, id),
+        }
+      : target;
+    const moved = moveTodayNodesBetweenPages(source, ids, targetPage, at, {
       within: this.zoomRoot(source) ?? undefined,
       expandParent,
     });
@@ -1487,13 +1505,75 @@ export class TodayEditorController {
     return this.cache.peek(getTodayDocId(target.userId, target.date)) ?? null;
   }
 
-  /** A linked node's current label, when its page is open; null otherwise. */
+  /** A linked node's current label, when its page (or the page it moved to) is open; null otherwise. */
   todayLinkText(target: TodayLink): string | null {
-    const page = this.todayLinkPage(target);
-    if (!page || !target.focus || target.focus === 'day') return null;
-    const node = page.outline.getNode(target.focus as TodayNodeId);
-    return node ? todayNodeLinkLabel(node, this.mentionTitle, target.date) : null;
+    const current = this.followOpenRedirects(target);
+    const page = current && this.todayLinkPage(current);
+    if (!current || !page || !current.focus || current.focus === 'day') return null;
+    const node = page.outline.getNode(current.focus as TodayNodeId);
+    return node ? todayNodeLinkLabel(node, this.mentionTitle, current.date) : null;
   }
+
+  /** Where a node link points now, following redirects through pages already open. */
+  private followOpenRedirects(target: TodayLink): TodayLink | null {
+    let current = target;
+    for (let hop = 0; hop <= TODAY_REDIRECT_MAX_HOPS; hop += 1) {
+      const page = this.todayLinkPage(current);
+      if (!page || !current.focus || current.focus === 'day') return current;
+      const id = current.focus as TodayNodeId;
+      if (page.outline.getNode(id)) return current;
+      const next = page.outline.redirectOf(id);
+      const parsed = next ? parseTodayLink(next) : null;
+      if (!parsed || parsed.workspaceId !== target.workspaceId) return current;
+      current = parsed;
+    }
+    return current;
+  }
+
+  /** How long a node lookup waits for a page's first sync before calling the node absent. */
+  pageSyncWaitMs = 3000;
+
+  /**
+   * Where a node link's node lives now (.agents/docs/today-rich-nodes.md §2):
+   * itself, the final node of its redirect chain (`moved`), or null when it is gone.
+   */
+  async resolveTodayLink(target: TodayLink): Promise<{ link: TodayLink; moved: boolean } | null> {
+    return followTodayRedirects(target, async (link) => {
+      const docId = getTodayDocId(link.userId, link.date);
+      const store = await this.cache.acquire(docId);
+      try {
+        const id = link.focus as TodayNodeId;
+        const read = () => ({
+          exists: store.outline.getNode(id) !== undefined,
+          redirect: store.outline.redirectOf(id),
+        });
+        const first = read();
+        if (first.exists || first.redirect || this.pageSyncWaitMs <= 0) return first;
+        // A page that has not synced yet may still bring the node or its redirect.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.pageSyncWaitMs);
+          void store.synced.then(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return read();
+      } finally {
+        this.cache.releaseRef(docId);
+      }
+    });
+  }
+
+  /** Open a node link where its node lives now; `onMovedLink` hears about a followed move. */
+  async openTodayLink(target: TodayLink): Promise<void> {
+    const resolved =
+      target.focus && target.focus !== 'day' ? await this.resolveTodayLink(target) : null;
+    if (resolved?.moved) this.onMovedLink?.(resolved.link);
+    openTodayDeepLink(resolved?.link ?? target);
+  }
+
+  /** Told when a link was followed to a node that moved to another day (set by the host). */
+  onMovedLink: ((link: TodayLink) => void) | null = null;
 
   /** The address "Copy link" writes for a node: https in cloud workspaces, `lody://` otherwise. */
   nodeLink(store: TodayPageStore, nodeId: TodayNodeId): { url: string; label: string } | null {
@@ -2032,6 +2112,51 @@ export class TodayEditorController {
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, kind === 'code' ? { kind: 'code', lang: '' } : undefined)
     );
+  }
+
+  /** One structural table change (`TodayOutline.editTable`), one undo step. */
+  editTable(store: TodayPageStore, nodeId: TodayNodeId, edit: TodayTableEdit): boolean {
+    return store.undo.structural(() => store.outline.editTable(nodeId, edit));
+  }
+
+  /** A table cell starts editing: the text editor and any block selection step aside. */
+  beginTableCell() {
+    this.deactivate(false);
+    this.clearBlockSelection();
+    this.notify();
+  }
+
+  /**
+   * Write a table cell being edited (one undo step when it changed) and return
+   * the cell to edit next: `next` is Tab (the last cell adds a body row first),
+   * `previous` Shift+Tab, `none` Enter or leaving the cell.
+   */
+  commitTableCell(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    cell: TodayTableCell,
+    value: string,
+    move: 'next' | 'previous' | 'none'
+  ): TodayTableCell | null {
+    const node = store.outline.getNode(nodeId);
+    const table = node?.block?.kind === 'table' ? parseTodayTable(node.text) : null;
+    if (!table) return null;
+    const current = cell.row === 0 ? table.header : table.rows[cell.row - 1];
+    if (current && (current[cell.col] ?? '') !== value) {
+      this.editTable(store, nodeId, { type: 'cell', row: cell.row, col: cell.col, value });
+    }
+    const cols = table.header.length;
+    const rows = table.rows.length + 1;
+    if (move === 'none') return null;
+    if (move === 'previous') {
+      if (cell.col > 0) return { row: cell.row, col: cell.col - 1 };
+      return cell.row > 0 ? { row: cell.row - 1, col: cols - 1 } : null;
+    }
+    if (cell.col + 1 < cols) return { row: cell.row, col: cell.col + 1 };
+    if (cell.row + 1 < rows) return { row: cell.row + 1, col: 0 };
+    return this.editTable(store, nodeId, { type: 'insertRow', index: rows })
+      ? { row: rows, col: 0 }
+      : null;
   }
 
   private run(

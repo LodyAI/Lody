@@ -8,6 +8,7 @@ import {
 } from 'lexical';
 import { registerPlainText } from '@lexical/plain-text';
 import { LoroDoc } from 'loro-crdt';
+import { parseTodayTable } from '@lody/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
@@ -2282,6 +2283,36 @@ describe('Today moves between days', () => {
     ctx.done();
   });
 
+  it('a node moved to another day leaves a redirect that links and mentions follow', async () => {
+    const ctx = await setup();
+    ctx.controller.workspaceId = 'ws1';
+    ctx.controller.pageSyncWaitMs = 0;
+    const wish = ctx.id(ctx.yesterday, 'wish');
+    ctx.controller.selectBlocks(ctx.yesterday, [wish]);
+    await ctx.controller.moveSelectionToToday();
+    const moved = ctx.id(ctx.today, 'wish');
+    const old = { workspaceId: 'ws1', userId: 'me', date: '2026-11-19', focus: wish } as never;
+
+    expect(ctx.yesterday.outline.redirectOf(wish)).toBe(
+      `lody://today/me/2026-11-20?workspace=ws1&focus=${encodeURIComponent(moved)}`
+    );
+    expect(await ctx.controller.resolveTodayLink(old)).toEqual({
+      link: { workspaceId: 'ws1', userId: 'me', date: '2026-11-20', focus: moved },
+      moved: true,
+    });
+    // A mention of the old place shows the node's current text.
+    expect(ctx.controller.todayLinkText(old)).toBe('wish');
+    // A node still in place resolves to itself.
+    const keep = ctx.id(ctx.yesterday, 'keep');
+    expect(
+      await ctx.controller.resolveTodayLink({ ...(old as object), focus: keep } as never)
+    ).toEqual({
+      link: { workspaceId: 'ws1', userId: 'me', date: '2026-11-19', focus: keep },
+      moved: false,
+    });
+    ctx.done();
+  });
+
   it('the node menu offers Move to today on an earlier day only, and it moves the node', async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const { TodayNodeActions } = await import('../src/components/today/today-view');
@@ -3279,6 +3310,160 @@ describe('Today code blocks and node links in the editor', () => {
     expect(ctx.controller.nodeLink(ctx.store, row!.id)!.url).toBe(
       `lody://today/me/2026-12-17?workspace=ws1&focus=${encodeURIComponent(row!.id)}`
     );
+    ctx.done();
+  });
+
+  it('Markdown in text/plain wins over the HTML a chat UI puts beside it', async () => {
+    const ctx = await mount('here');
+    ctx.edit(ctx.rows()[0]!.id, 'end');
+    const { PASTE_COMMAND } = await import('lexical');
+    const event = new Event('paste', { cancelable: true }) as ClipboardEvent;
+    const markdown = '## Plan\n- ship\n\n```ts\nconst a = 1;\n```';
+    Object.defineProperty(event, 'clipboardData', {
+      value: {
+        types: ['text/html', 'text/plain'],
+        getData: (type: string) =>
+          type === 'text/plain'
+            ? markdown
+            : type === 'text/html'
+              ? '<h2>Plan</h2><ul><li>ship</li></ul><pre>const a = 1;</pre>'
+              : '',
+      },
+    });
+    ctx.controller.editor.dispatchCommand(PASTE_COMMAND, event);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctx.rows().map((row) => [row.text, row.block?.kind ?? 'text'])).toEqual([
+      ['herePlan', 'text'],
+      ['ship', 'text'],
+      ['const a = 1;', 'code'],
+    ]);
+    ctx.done();
+  });
+
+  it('a table cell edits in place: Enter writes it, Tab on the last cell adds a row, one undo step each', async () => {
+    const { parseTodayPaste } = await import('@lody/shared');
+    const ctx = await mount('x');
+    ctx.store.outline.paste(
+      { kind: 'page-end' },
+      parseTodayPaste('| a | b |\n| --- | --- |\n| 1 | 2 |\n\n## Notes\n- one')
+    );
+    const table = ctx.rows().find((row) => row.block?.kind === 'table')!;
+    const cells = () => {
+      const view = ctx.store.outline.getNode(table.id)!;
+      return parseTodayTable(view.text);
+    };
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    const cache = {
+      peek: () => ctx.store,
+      acquire: async () => ctx.store,
+      releaseRef: () => {},
+    } as unknown as TodayPageStoreCache;
+    const render = () =>
+      reactRoot.render(
+        withTestI18n(
+          createElement(
+            TodayEditorContext.Provider,
+            { value: ctx.controller },
+            createElement(TodayDaySection, {
+              cache,
+              userId: 'me',
+              date: '2026-12-17' as never,
+              today: '2026-12-17' as never,
+              isTop: true,
+              onEmptyChange: () => {},
+            })
+          ),
+          createTestI18n()
+        )
+      );
+    await act(async () => render());
+    const cell = (at: string) =>
+      host.querySelector<HTMLElement>(`[data-today-table-cell="${at}"]`)!;
+    const input = () => host.querySelector<HTMLTextAreaElement>('textarea')!;
+    const key = async (key: string, init: KeyboardEventInit = {}) =>
+      act(async () => {
+        input().dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })
+        );
+      });
+    const type = (value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(input(), value);
+    };
+
+    await act(async () => {
+      cell('1:0').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    });
+    expect(input().value).toBe('1');
+    type('one');
+    await key('Enter');
+    expect(cells()?.rows).toEqual([['one', '2']]);
+    expect(host.querySelector('textarea')).toBeNull();
+
+    // Tab from the last cell writes it and adds a body row, editing its first cell.
+    await act(async () => {
+      cell('1:1').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    });
+    type('two');
+    await key('Tab');
+    expect(cells()?.rows).toEqual([
+      ['one', 'two'],
+      ['', ''],
+    ]);
+    expect(input().closest('[data-today-table-cell]')!.getAttribute('data-today-table-cell')).toBe(
+      '2:0'
+    );
+    await key('Escape');
+
+    // The structure holds the table; the node text is only its projection.
+    const data = ctx.store.outline.getNode(table.id)!;
+    expect(data.block?.kind).toBe('table');
+    ctx.store.undo.undo();
+    expect(cells()?.rows).toEqual([['one', 'two']]);
+    ctx.store.undo.undo();
+    expect(cells()?.rows).toEqual([['one', '2']]);
+    ctx.store.undo.undo();
+    expect(cells()?.rows).toEqual([['1', '2']]);
+    act(() => reactRoot.unmount());
+    host.remove();
+    ctx.done();
+  });
+
+  it('row and column actions each write one table edit and one undo step', async () => {
+    const { parseTodayPaste } = await import('@lody/shared');
+    const ctx = await mount('x');
+    ctx.store.outline.paste(
+      { kind: 'page-end' },
+      parseTodayPaste('| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |')
+    );
+    const id = ctx.rows().find((row) => row.block?.kind === 'table')!.id;
+    const read = () => parseTodayTable(ctx.store.outline.getNode(id)!.text)!;
+    ctx.controller.editTable(ctx.store, id, { type: 'moveRow', from: 2, to: 1 });
+    ctx.controller.editTable(ctx.store, id, { type: 'insertColumn', index: 1 });
+    ctx.controller.editTable(ctx.store, id, { type: 'align', col: 0, align: 'right' });
+    expect(read()).toEqual({
+      header: ['a', '', 'b'],
+      align: ['right', null, null],
+      rows: [
+        ['3', '', '4'],
+        ['1', '', '2'],
+      ],
+    });
+    // The header row never goes, nor the last column.
+    expect(ctx.controller.editTable(ctx.store, id, { type: 'deleteRow', row: 0 })).toBe(false);
+    ctx.store.undo.undo();
+    expect(read().align).toEqual([null, null, null]);
+    ctx.store.undo.undo();
+    expect(read().header).toEqual(['a', 'b']);
+    ctx.store.undo.undo();
+    expect(read().rows).toEqual([
+      ['1', '2'],
+      ['3', '4'],
+    ]);
     ctx.done();
   });
 });

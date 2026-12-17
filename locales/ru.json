@@ -8782,5 +8782,21 @@
   "today.turnIntoText": "Превратить в текст",
   "today.nodeLinkOpen": "Открыть {{label}} в Today",
   "today.code.showAll": "Показать все строки ({{count}})",
-  "today.code.showLess": "Свернуть"
+  "today.code.showLess": "Свернуть",
+  "today.movedHint": "Эта заметка перемещена на {{date}}",
+  "today.table.cell": "Ячейка таблицы",
+  "today.table.actions": "Действия со строкой и столбцом",
+  "today.table.insertRowAbove": "Вставить строку выше",
+  "today.table.insertRowBelow": "Вставить строку ниже",
+  "today.table.moveRowUp": "Переместить строку вверх",
+  "today.table.moveRowDown": "Переместить строку вниз",
+  "today.table.deleteRow": "Удалить строку",
+  "today.table.insertColumnLeft": "Вставить столбец слева",
+  "today.table.insertColumnRight": "Вставить столбец справа",
+  "today.table.moveColumnLeft": "Переместить столбец влево",
+  "today.table.moveColumnRight": "Переместить столбец вправо",
+  "today.table.deleteColumn": "Удалить столбец",
+  "today.table.alignLeft": "По левому краю",
+  "today.table.alignCenter": "По центру",
+  "today.table.alignRight": "По правому краю"
 }

@@ -31,6 +31,7 @@ import {
   TodayCodeView,
   TodayTableView,
   todayCodeEditorProps,
+  type TodayTableEditing,
 } from './today-rich-blocks';
 import {
   openTodayLink,
@@ -805,6 +806,21 @@ const TodayRow = memo(function TodayRow(props: {
     () => (mobile || title || block || !nodeText ? null : todayEmbedFor(nodeText)),
     [mobile, title, block, nodeText]
   );
+  const nodeId = node?.id;
+  const tableEditing = useMemo<TodayTableEditing | undefined>(
+    () =>
+      controller && nodeId && block?.kind === 'table' && !mobile
+        ? {
+            begin: () => controller.beginTableCell(),
+            commit: (cell, value, move) =>
+              controller.commitTableCell(store, nodeId, cell, value, move),
+            edit: (edit) => {
+              controller.editTable(store, nodeId, edit);
+            },
+          }
+        : undefined,
+    [controller, nodeId, block?.kind, mobile, store]
+  );
   const selectionMode = mobile && !!props.selecting;
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
@@ -1268,6 +1284,10 @@ const TodayRow = memo(function TodayRow(props: {
               if (event.altKey) return;
               // A block's controls (copy, "Show all") handle their own presses.
               if (block && (event.target as Element).closest('button')) return;
+              // A table cell edits itself (TodayTableView).
+              if (tableEditing && (event.target as Element).closest('[data-today-table-cell]')) {
+                return;
+              }
               event.preventDefault();
               if (!event.shiftKey && todayLinkTarget(event.target)) return;
               if (!node) {
@@ -1285,7 +1305,7 @@ const TodayRow = memo(function TodayRow(props: {
             {node && block?.kind === 'code' ? (
               <TodayCodeView code={node.text} lang={block.lang} />
             ) : node && block?.kind === 'table' ? (
-              <TodayTableView text={node.text} />
+              <TodayTableView text={node.text} editing={tableEditing} />
             ) : node ? (
               <TodayStaticText node={node} />
             ) : (

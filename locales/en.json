@@ -8639,5 +8639,21 @@
   "today.turnIntoText": "Turn into text",
   "today.nodeLinkOpen": "Open {{label}} in Today",
   "today.code.showAll": "Show all {{count}} lines",
-  "today.code.showLess": "Show less"
+  "today.code.showLess": "Show less",
+  "today.movedHint": "This note moved to {{date}}",
+  "today.table.cell": "Table cell",
+  "today.table.actions": "Row and column actions",
+  "today.table.insertRowAbove": "Insert row above",
+  "today.table.insertRowBelow": "Insert row below",
+  "today.table.moveRowUp": "Move row up",
+  "today.table.moveRowDown": "Move row down",
+  "today.table.deleteRow": "Delete row",
+  "today.table.insertColumnLeft": "Insert column left",
+  "today.table.insertColumnRight": "Insert column right",
+  "today.table.moveColumnLeft": "Move column left",
+  "today.table.moveColumnRight": "Move column right",
+  "today.table.deleteColumn": "Delete column",
+  "today.table.alignLeft": "Align left",
+  "today.table.alignCenter": "Align center",
+  "today.table.alignRight": "Align right"
 }

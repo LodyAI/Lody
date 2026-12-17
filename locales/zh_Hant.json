@@ -8642,5 +8642,21 @@
   "today.turnIntoText": "轉為文字",
   "today.nodeLinkOpen": "在每日筆記中開啟 {{label}}",
   "today.code.showAll": "顯示全部 {{count}} 行",
-  "today.code.showLess": "收合"
+  "today.code.showLess": "收合",
+  "today.movedHint": "這則筆記已移到 {{date}}",
+  "today.table.cell": "表格儲存格",
+  "today.table.actions": "列與欄操作",
+  "today.table.insertRowAbove": "在上方插入列",
+  "today.table.insertRowBelow": "在下方插入列",
+  "today.table.moveRowUp": "上移列",
+  "today.table.moveRowDown": "下移列",
+  "today.table.deleteRow": "刪除列",
+  "today.table.insertColumnLeft": "在左側插入欄",
+  "today.table.insertColumnRight": "在右側插入欄",
+  "today.table.moveColumnLeft": "左移欄",
+  "today.table.moveColumnRight": "右移欄",
+  "today.table.deleteColumn": "刪除欄",
+  "today.table.alignLeft": "靠左對齊",
+  "today.table.alignCenter": "置中對齊",
+  "today.table.alignRight": "靠右對齊"
 }
