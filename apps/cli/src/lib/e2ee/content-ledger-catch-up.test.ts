@@ -11,7 +11,7 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { CloudE2eeDeviceRevoked, CloudE2eeMemberRemoved } from '../cloud-e2ee-errors';
 import { makeCliE2eeCustody } from './custody';
 import { openCliE2eeWorkspaceLegacy, retainCliE2eeWorkspaceBinding } from './workspace-legacy';
-import { execute, hex, noKeyring, page, setup } from '../../../tests/e2ee-runtime-helpers';
+import { execute, hex, page, setup } from '../../../tests/e2ee-runtime-helpers';
 import {
   LEDGER_LOOKAHEAD_EPOCHS,
   RECEIVE_KEY_COOLDOWN_MS,
@@ -299,7 +299,6 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
-              keyring: noKeyring,
             });
             return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
           })
@@ -313,7 +312,6 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
         host = await openCliE2eeWorkspaceLegacy({
           accountId,
           ...binding,
-          keyring: noKeyring,
           onUnavailable: () => {},
           onRemoved: async () => {
             throw drainFailure;
@@ -440,7 +438,6 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(root, 'custody'),
-            keyring: noKeyring,
           });
           const opened = yield* custody.openDevice(fixture.genesis);
           return {
@@ -464,7 +461,6 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
       host = await openCliE2eeWorkspaceLegacy({
         accountId,
         ...binding,
-        keyring: noKeyring,
         onUnavailable: () => {},
         cloud: {
           getHistory: async () => page(activeRecords),
@@ -554,7 +550,6 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
           Effect.gen(function* () {
             const custody = yield* makeCliE2eeCustody({
               directory: join(root, 'custody'),
-              keyring: noKeyring,
             });
             return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
           })
@@ -567,7 +562,6 @@ describe('CLI content ledger catch-up (skew-convex-slow parity)', () => {
         host = await openCliE2eeWorkspaceLegacy({
           accountId,
           ...binding,
-          keyring: noKeyring,
           onUnavailable: () => {},
           onRemoved: async () => {},
           cloud: {

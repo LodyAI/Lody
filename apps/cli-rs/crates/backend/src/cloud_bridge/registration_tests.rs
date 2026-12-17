@@ -2633,6 +2633,47 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
             Some(json!(["u_reg", method, params]))
         );
         assert!(coord.run_session_control(&link, &req).await.is_none());
+
+        // Web and mobile send the plain params without a token: owner only.
+        let plain = json!({"id":format!("plain-{index}"),"workspaceId":"ws","machineId":"m_reg",
+            "method":method,"expiresAt":1_760_000_030_000u64,"replyTo":"ws:rpc:res:a",
+            "params":params});
+        let mut spoof = plain.clone();
+        spoof["params"]["userId"] = json!("other");
+        assert!(
+            coord
+                .run_owner_session_control(&link, &spoof)
+                .await
+                .is_none()
+        );
+        let mut foreign = plain.clone();
+        foreign["params"]["sessionId"] = json!("author");
+        assert!(
+            coord
+                .run_owner_session_control(&link, &foreign)
+                .await
+                .is_none()
+        );
+        let mut expired = plain.clone();
+        expired["expiresAt"] = json!(1);
+        assert!(
+            coord
+                .run_owner_session_control(&link, &expired)
+                .await
+                .is_none()
+        );
+        let mut bare = plain.clone();
+        if let Some(p) = bare["params"].as_object_mut() {
+            p.remove("userId");
+        }
+        let mut expected = params.clone();
+        if index > 0 {
+            expected["userId"] = json!("u_reg");
+        }
+        assert_eq!(
+            coord.run_owner_session_control(&link, &bare).await,
+            Some(json!(["u_reg", method, expected]))
+        );
     }
     coord.root_cancel.cancel();
 }

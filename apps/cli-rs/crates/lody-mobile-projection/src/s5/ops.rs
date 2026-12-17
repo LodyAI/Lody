@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::catalog::{
-    PinSection, Session, compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
+    Catalog, PinSection, Session, StatusViewContext, build_catalog_status_view,
+    compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
+    status_view_layout_contains, status_view_visible_child_ids,
 };
 
 // ---------------------------------------------------------------------------
@@ -524,6 +526,9 @@ pub struct SessionPreviewParams {
     pub restart: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_process: Option<bool>,
+    /// Loopback target the user chose; defaults to the session doc's preview target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1097,6 +1102,20 @@ pub fn plan_status_view_writes_with_sections(
     command: &StatusViewCommand,
     now_ms: i64,
 ) -> Vec<PlannedStatusViewWrite> {
+    plan_status_view_writes_with_scope(sessions, pin_sections, command, now_ms, None, None)
+}
+
+/// Scope-aware statusView command planner: Settle and Snooze with `includeOpened`
+/// reach only sub-conversations visible under `sessionId` in the same Status view
+/// partition for the active scope (`mine` / `team`).
+pub fn plan_status_view_writes_with_scope(
+    sessions: &[Session],
+    pin_sections: &[PinSection],
+    command: &StatusViewCommand,
+    now_ms: i64,
+    scope: Option<StatusViewCommandScope>,
+    current_user_id: Option<&str>,
+) -> Vec<PlannedStatusViewWrite> {
     let mut writes = Vec::new();
     let by_id: HashMap<&str, &Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     let opened_descendants = |root_id: &str| -> Vec<String> {
@@ -1116,6 +1135,35 @@ pub fn plan_status_view_writes_with_sections(
         }
         ids
     };
+    let visible_status_targets = |root_id: &str| -> Vec<String> {
+        let temp_catalog = Catalog {
+            sessions: sessions.to_vec(),
+            pin_sections: Some(pin_sections.to_vec()),
+            ..Catalog::default()
+        };
+        let sv = build_catalog_status_view(
+            &temp_catalog,
+            &StatusViewContext {
+                now_ms: now_ms.max(0) as u64,
+                current_user_id,
+                sections_loaded: true,
+                can_manage_workspace: true,
+                can_prefer: true,
+                presence_entries: &[],
+            },
+        );
+        let layout = match scope {
+            Some(StatusViewCommandScope::Mine)
+                if status_view_layout_contains(&sv.mine, root_id) =>
+            {
+                &sv.mine
+            }
+            _ => &sv.team,
+        };
+        let mut ids = vec![root_id.to_string()];
+        ids.extend(status_view_visible_child_ids(layout, root_id));
+        ids
+    };
 
     let mut ordered_sections: Vec<&PinSection> = pin_sections.iter().collect();
     ordered_sections.sort_by(|a, b| {
@@ -1129,7 +1177,7 @@ pub fn plan_status_view_writes_with_sections(
             include_opened,
         } => {
             let targets = if *include_opened {
-                opened_descendants(session_id)
+                visible_status_targets(session_id)
             } else {
                 vec![session_id.clone()]
             };
@@ -1151,7 +1199,7 @@ pub fn plan_status_view_writes_with_sections(
             include_opened,
         } => {
             let targets = if *include_opened {
-                opened_descendants(session_id)
+                visible_status_targets(session_id)
             } else {
                 vec![session_id.clone()]
             };
@@ -1452,4 +1500,110 @@ pub fn plan_status_view_writes_with_sections(
         }
     }
     writes
+}
+
+#[cfg(test)]
+mod status_view_visible_targets_tests {
+    use super::*;
+    use serde_json::Number;
+
+    fn make_session(id: &str) -> Session {
+        serde_json::from_value(json!({
+            "id": id,
+            "machineId": "m1",
+            "title": id,
+            "status": "idle",
+            "cliType": "claude",
+            "agentType": "claude",
+            "resume": "",
+            "archived": false,
+            "pinned": false,
+            "projectId": "p1",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+        }))
+        .expect("session fixture")
+    }
+
+    fn written_session_ids(writes: &[PlannedStatusViewWrite]) -> HashSet<String> {
+        writes
+            .iter()
+            .filter_map(|w| match w {
+                PlannedStatusViewWrite::MetaField { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settle_and_snooze_only_target_visible_same_partition_children() {
+        let now_ms = 1_700_000_000_000_i64;
+        let mut root = make_session("root");
+        root.user_id = Some("u1".to_string());
+
+        let mut focus_child = make_session("focus-child");
+        focus_child.opened_by_session_id = Some("root".to_string());
+        focus_child.user_id = Some("u1".to_string());
+
+        let mut other_user_focus_child = make_session("teammate-focus-child");
+        other_user_focus_child.opened_by_session_id = Some("root".to_string());
+        other_user_focus_child.user_id = Some("u2".to_string());
+
+        let mut later_child = make_session("later-child");
+        later_child.opened_by_session_id = Some("root".to_string());
+        later_child.user_id = Some("u1".to_string());
+        later_child.snoozed_until = Some(Number::from(now_ms + 3_600_000));
+
+        let mut settled_child = make_session("settled-child");
+        settled_child.opened_by_session_id = Some("root".to_string());
+        settled_child.user_id = Some("u1".to_string());
+        settled_child.settled_at = Some(Number::from(now_ms - 1_000));
+        settled_child.last_message_at = Some(Number::from(now_ms - 2_000));
+
+        let sessions = vec![
+            root,
+            focus_child,
+            other_user_focus_child,
+            later_child,
+            settled_child,
+        ];
+
+        // In Mine scope, only root + own focus-child are visible in Focus.
+        let settle_mine = plan_status_view_writes_with_scope(
+            &sessions,
+            &[],
+            &StatusViewCommand::Settle {
+                session_id: "root".to_string(),
+                include_opened: true,
+            },
+            now_ms,
+            Some(StatusViewCommandScope::Mine),
+            Some("u1"),
+        );
+        assert_eq!(
+            written_session_ids(&settle_mine),
+            HashSet::from(["root".to_string(), "focus-child".to_string()])
+        );
+
+        // In Team scope, both own and teammate Focus children are visible, while Later/Settled stay untouched.
+        let snooze_team = plan_status_view_writes_with_scope(
+            &sessions,
+            &[],
+            &StatusViewCommand::Snooze {
+                session_id: "root".to_string(),
+                until: (now_ms + 7_200_000) as f64,
+                include_opened: true,
+            },
+            now_ms,
+            Some(StatusViewCommandScope::Team),
+            Some("u1"),
+        );
+        assert_eq!(
+            written_session_ids(&snooze_team),
+            HashSet::from([
+                "root".to_string(),
+                "focus-child".to_string(),
+                "teammate-focus-child".to_string(),
+            ])
+        );
+    }
 }

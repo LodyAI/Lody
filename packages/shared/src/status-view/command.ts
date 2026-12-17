@@ -14,6 +14,7 @@ import {
 import { FractionalIndex, type JitterOptions } from '../vendor/loro-fractional-index';
 import {
   buildStatusViewLayout,
+  statusViewVisibleChildIds,
   type StatusViewLayoutInput,
   type StatusViewSession,
 } from './layout';
@@ -142,6 +143,49 @@ function statusTargets(
   if (!pool.has(sessionId)) return null;
   const ids = includeOpened ? openedTree(pool, sessionId) : [sessionId];
   return ids.map((id) => pool.get(id)!);
+}
+
+function syntheticSectionsFor(sessions: readonly StatusViewSession[]): PinSection[] {
+  const seen = new Set<string>();
+  const sections: PinSection[] = [];
+  for (const session of sessions) {
+    if (!session.isPinned || !session.pinSectionId || seen.has(session.pinSectionId)) continue;
+    seen.add(session.pinSectionId);
+    sections.push({ id: session.pinSectionId, name: session.pinSectionId, orderKey: '80' });
+  }
+  return sections;
+}
+
+/**
+ * Visible targets for Settle and Later when `includeOpened` is set: the row
+ * itself plus the sub-conversations rendered under it in the same Status view
+ * partition (same Focus / Later / Settled tier, or same Pinned section).
+ * Conversations hidden from the list (`related`) or sitting in another tier
+ * stay untouched. When `sessionId` was passed only via `related` (headless
+ * callers without a mounted list), the same layout partitioning runs over
+ * `related`.
+ */
+function visibleStatusTargets(
+  state: StatusViewState,
+  pool: Pool,
+  sessionId: string,
+  includeOpened: boolean,
+  nowMs: number
+): StatusViewSession[] | null {
+  const target = pool.get(sessionId);
+  if (!target) return null;
+  if (!includeOpened) return [target];
+  const listed = state.sessions.some((session) => session.id === sessionId);
+  const layoutSessions = listed ? state.sessions : (state.related ?? []);
+  const layout = buildStatusViewLayout({
+    ...state,
+    sessions: layoutSessions,
+    sections: listed ? state.sections : syntheticSectionsFor(layoutSessions),
+    sectionsLoaded: listed ? state.sectionsLoaded : true,
+    nowMs,
+  });
+  const childIds = statusViewVisibleChildIds(layout, sessionId);
+  return [sessionId, ...childIds].map((id) => pool.get(id)!);
 }
 
 function indexBefore(ids: readonly string[], beforeId: string | null): number {
@@ -273,7 +317,13 @@ export function planStatusViewCommand(
   switch (command.type) {
     case 'snooze': {
       if (!Number.isFinite(command.until) || command.until <= nowMs) return [];
-      const targets = statusTargets(pool, command.sessionId, command.includeOpened);
+      const targets = visibleStatusTargets(
+        state,
+        pool,
+        command.sessionId,
+        command.includeOpened,
+        nowMs
+      );
       if (!targets) return [];
       return allowed(
         pool,
@@ -283,7 +333,13 @@ export function planStatusViewCommand(
       );
     }
     case 'settle': {
-      const targets = statusTargets(pool, command.sessionId, command.includeOpened);
+      const targets = visibleStatusTargets(
+        state,
+        pool,
+        command.sessionId,
+        command.includeOpened,
+        nowMs
+      );
       if (!targets) return [];
       return allowed(
         pool,

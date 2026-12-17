@@ -65,6 +65,7 @@ mod ts_schedule_params;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
+mod turn_execution_content;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
@@ -684,7 +685,10 @@ impl DaemonRuntime {
         let Some(mount) = guard.get_mut(workspace_id) else {
             return;
         };
-        if mount.supervisor_is_alive() {
+        // The supervisor's first Meta scan opens the workspace namespace.
+        if matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
+            || mount.supervisor_is_alive()
+        {
             return;
         }
         let Some(resources) = mount.supervisor_resources() else {
@@ -1001,6 +1005,7 @@ impl DaemonRuntime {
                 cancel_drain_timeout: self.cancel_drain_timeout,
                 supervisor_wake,
                 tonbo_hold: Some(Arc::clone(&self.tonbo_hold)),
+                data_dir: self.project_catalog_data_dir.clone(),
             },
             Arc::clone(&self.deps),
             &spawner,

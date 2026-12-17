@@ -169,6 +169,9 @@ fn dispatch(
         "session/cancel" => {
             session_cancel(context.service.as_ref(), principal, workspace_id, params)
         }
+        "session/dispatch-turn" => {
+            session_dispatch_turn(context.service.as_ref(), principal, workspace_id, params)
+        }
         "session/steer" => session_steer(context.service.as_ref(), principal, workspace_id, params),
         "session/withdraw-input" => {
             session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
@@ -181,6 +184,27 @@ fn dispatch(
             session_preview(&context.service, principal, workspace_id, method, params)
         }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "file/preview"
+        | "file/download-chunk"
+        | "code-collab/open-current-diff"
+        | "code-collab/open-all-changes-diff"
+        | "code-collab/open-turn-diff" => {
+            let sid = session_id(
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )?;
+            let scoped_caller =
+                scoped_code_collab_principal(principal, workspace_id, &context.machine_id, &sid)?;
+            context.service.code_collab_extended_rpc(
+                &scoped_caller,
+                workspace_id,
+                None,
+                method,
+                params,
+            )
+        }
         method if method.starts_with("code-collab/") => {
             let port = context
                 .code_collab
@@ -386,20 +410,25 @@ struct SessionSteerParams {
     input_config: Value,
 }
 
-pub(crate) fn session_steer(
-    service: &dyn ApplicationService,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionDispatchTurnParams {
+    session_id: String,
+    user_turn_id: String,
+    user_id: String,
+    timestamp: String,
+    input_config: Value,
+    #[serde(default)]
+    #[allow(dead_code)]
+    e2ee_intent: Option<Value>,
+}
+
+fn build_pending_user_turn(
     principal: &VerifiedPrincipal,
-    workspace_id: &WorkspaceId,
-    params: &Value,
-) -> PortResult<Value> {
-    let params: SessionSteerParams = parse_params(params, "session/steer")?;
-    let session_id = session_id(&params.session_id)?;
-    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
-    let expected_turn_id = require_non_empty(params.expected_turn_id, "expectedTurnId")?;
-    require_non_empty(params.user_id, "userId")?;
-    require_non_empty(params.timestamp, "timestamp")?;
-    let input_config = params
-        .input_config
+    user_turn_id: &str,
+    input_config_val: &Value,
+) -> PortResult<LoroPendingUserTurn> {
+    let input_config = input_config_val
         .as_object()
         .ok_or_else(|| invalid_input("params.inputConfig must be an object"))?;
     let user_id = principal
@@ -428,8 +457,8 @@ pub(crate) fn session_steer(
             }
         }
     }
-    let turn = LoroPendingUserTurn {
-        turn_id: user_turn_id.clone(),
+    Ok(LoroPendingUserTurn {
+        turn_id: user_turn_id.to_string(),
         user_id: Some(user_id),
         prompt,
         input_blocks: blocks,
@@ -450,7 +479,48 @@ pub(crate) fn session_steer(
         model_id: string_field(input_config, "modelId"),
         config_option_values,
         status: "pending".to_string(),
-    };
+    })
+}
+
+fn session_dispatch_turn(
+    service: &dyn ApplicationService,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: &Value,
+) -> PortResult<Value> {
+    let params: SessionDispatchTurnParams = parse_params(params, "session/dispatch-turn")?;
+    let session_id = session_id(&params.session_id)?;
+    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
+    require_non_empty(params.user_id, "userId")?;
+    require_non_empty(params.timestamp, "timestamp")?;
+    let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
+    let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
+    let accepted = matches!(
+        disposition.as_str(),
+        "accepted" | "duplicate" | "already-terminal"
+    );
+    Ok(json!({
+        "type": "session/dispatch-turn_response",
+        "sessionId": session_id.0,
+        "userTurnId": user_turn_id,
+        "accepted": accepted,
+        "disposition": disposition,
+    }))
+}
+
+pub(crate) fn session_steer(
+    service: &dyn ApplicationService,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: &Value,
+) -> PortResult<Value> {
+    let params: SessionSteerParams = parse_params(params, "session/steer")?;
+    let session_id = session_id(&params.session_id)?;
+    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
+    let expected_turn_id = require_non_empty(params.expected_turn_id, "expectedTurnId")?;
+    require_non_empty(params.user_id, "userId")?;
+    require_non_empty(params.timestamp, "timestamp")?;
+    let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
     let outcome = service.steer_session_rpc(
         principal,
         workspace_id,

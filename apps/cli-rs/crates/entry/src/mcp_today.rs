@@ -11,20 +11,36 @@ const MAX_BATCH_REFS: usize = 100;
 const MAX_READ_LIMIT: i64 = 500;
 const MAX_SEARCH_LIMIT: i64 = 100;
 const MAX_READ_DEPTH: i64 = 32;
+/// `getImage` replies carry the inline copy (§6: scaled to 1568 px, ≤ 1 MB) under this
+/// key; it becomes an MCP image content block and leaves the JSON.
+const INLINE_IMAGE_KEY: &str = "inlineImage";
+/// Node refs may be https Today URLs, which run longer than `lody://` links.
+const MAX_REF_CHARS: usize = 2048;
+const READ_ACTIONS: [&str; 4] = ["read", "list", "search", "getImage"];
+const EDIT_ACTIONS: [&str; 8] = [
+    "add",
+    "edit",
+    "cell",
+    "todo",
+    "move",
+    "rm",
+    "uploadImage",
+    "removeImage",
+];
 
 pub(crate) fn today_tool_definition() -> Value {
     json!({
         "name": TODAY_TOOL_NAME,
         "title": "Read Lody Today notes",
-        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), and search (optional query and/or todo filter).",
+        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, table, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an inline image block when a copy scaled to 1568 px is at most 1 MB). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
         "annotations": { "readOnlyHint": true },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["read", "list", "search"],
-                    "description": "read{date, member, under, depth, limit, timeZone} | list | search{query, todo, date, last, from, to, member, allMembers, limit, timeZone}"
+                    "enum": READ_ACTIONS,
+                    "description": "read{date, member, under, depth, limit, timeZone} | list | search{query, todo, date, last, from, to, member, allMembers, limit, timeZone} | getImage{target, out, date, member, timeZone}"
                 },
                 "arguments": {
                     "type": "object",
@@ -41,14 +57,14 @@ pub(crate) fn today_edit_tool_definition() -> Value {
     json!({
         "name": TODAY_EDIT_TOOL_NAME,
         "title": "Edit Lody Today notes",
-        "description": "Mutate workspace Today outline notes: add (single node or --outline subtree), edit (preserves newlines and protects existing mentions), todo (toggle/open/done/clear), move (same-page only), and rm (requires recursive:true for non-empty subtrees).",
+        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions; a GFM table replaces a table node), cell (one table cell; row 0 is the header), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), and uploadImage/removeImage (one image per node). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["add", "edit", "todo", "move", "rm"],
-                    "description": "add{text, date, member, under, top, before, after, todo, outline, timeZone} | edit{ref, text, date, member, expectText, allowDropMentions, timeZone} | todo | move | rm"
+                    "enum": EDIT_ACTIONS,
+                    "description": "add{text, markdown, kind, lang, date, member, under, top, before, after, todo, outline, timeZone} | edit{ref, text, markdown, kind, lang, date, member, expectText, allowDropMentions, timeZone} | cell{target, row, col, text, date, member, timeZone} | todo | move | rm | uploadImage{target, path | url, alt, displayWidth} | removeImage{target}"
                 },
                 "arguments": {
                     "type": "object",
@@ -159,8 +175,8 @@ fn required_refs(obj: &Map<String, Value>) -> Result<Vec<String>, String> {
         };
         let trimmed = raw.trim();
         let len = utf16_len(trimmed);
-        if len == 0 || len > 512 {
-            return Err("Each ref must be 1-512 characters".to_string());
+        if len == 0 || len > MAX_REF_CHARS {
+            return Err(format!("Each ref must be 1-{MAX_REF_CHARS} characters"));
         }
         out.push(trimmed.to_string());
     }
@@ -207,7 +223,7 @@ fn validate_today_read_args(action: &str, sub: &Map<String, Value>) -> Result<Va
             if let Some(v) = optional_trimmed_str(sub, "member", 256)? {
                 out.insert("member".into(), v.into());
             }
-            if let Some(v) = optional_trimmed_str(sub, "under", 512)? {
+            if let Some(v) = optional_trimmed_str(sub, "under", MAX_REF_CHARS)? {
                 out.insert("under".into(), v.into());
             }
             if let Some(v) = optional_int_range(sub, "depth", 1, MAX_READ_DEPTH)? {
@@ -329,6 +345,7 @@ fn validate_today_read_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 out.insert("timeZone".into(), v.into());
             }
         }
+        "getImage" => validate_image_args(action, sub, &mut out)?,
         other => return Err(format!("Unknown action '{other}'")),
     }
     Ok(Value::Object(out))
@@ -341,8 +358,8 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
             reject_unknown_keys(
                 sub,
                 &[
-                    "text", "date", "member", "under", "top", "before", "after", "todo", "outline",
-                    "timeZone",
+                    "text", "markdown", "kind", "lang", "date", "member", "under", "top", "before",
+                    "after", "todo", "outline", "timeZone",
                 ],
             )?;
             let Some(text) = sub.get("text").and_then(Value::as_str) else {
@@ -353,9 +370,21 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 return Err(format!("text must be 1-{MAX_NODE_TEXT_CHARS} characters"));
             }
             out.insert("text".into(), text.into());
+            if let Some(v) = optional_bool(sub, "markdown")? {
+                out.insert("markdown".into(), v.into());
+            }
+            copy_block_args(sub, &mut out)?;
+            let modes = [
+                sub.get("outline") == Some(&Value::Bool(true)),
+                out.get("markdown") == Some(&Value::Bool(true)),
+                out.get("kind").and_then(Value::as_str) == Some("code"),
+            ];
+            if modes.iter().filter(|mode| **mode).count() > 1 {
+                return Err("Specify at most one of outline, markdown, or kind code.".to_string());
+            }
             let top = optional_bool(sub, "top")?;
-            let before = optional_trimmed_str(sub, "before", 512)?;
-            let after = optional_trimmed_str(sub, "after", 512)?;
+            let before = optional_trimmed_str(sub, "before", MAX_REF_CHARS)?;
+            let after = optional_trimmed_str(sub, "after", MAX_REF_CHARS)?;
             let pos_count = usize::from(top == Some(true))
                 + usize::from(before.is_some())
                 + usize::from(after.is_some());
@@ -368,7 +397,7 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
             if let Some(v) = optional_trimmed_str(sub, "member", 256)? {
                 out.insert("member".into(), v.into());
             }
-            if let Some(v) = optional_trimmed_str(sub, "under", 512)? {
+            if let Some(v) = optional_trimmed_str(sub, "under", MAX_REF_CHARS)? {
                 out.insert("under".into(), v.into());
             }
             if let Some(v) = top {
@@ -396,6 +425,9 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 &[
                     "ref",
                     "text",
+                    "markdown",
+                    "kind",
+                    "lang",
                     "date",
                     "member",
                     "expectText",
@@ -403,7 +435,7 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                     "timeZone",
                 ],
             )?;
-            let target_ref = required_trimmed_str(sub, "ref", 512)?;
+            let target_ref = required_trimmed_str(sub, "ref", MAX_REF_CHARS)?;
             out.insert("ref".into(), target_ref.into());
             let Some(text) = sub.get("text").and_then(Value::as_str) else {
                 return Err("text is required and must be a string".to_string());
@@ -414,6 +446,13 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 ));
             }
             out.insert("text".into(), text.into());
+            if let Some(v) = optional_bool(sub, "markdown")? {
+                out.insert("markdown".into(), v.into());
+            }
+            copy_block_args(sub, &mut out)?;
+            if out.get("markdown") == Some(&Value::Bool(true)) && out.contains_key("kind") {
+                return Err("Specify either markdown or kind, not both.".to_string());
+            }
             if let Some(v) = optional_trimmed_str(sub, "date", 32)? {
                 out.insert("date".into(), v.into());
             }
@@ -471,9 +510,9 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 ],
             )?;
             let refs = required_refs(sub)?;
-            let under = optional_trimmed_str(sub, "under", 512)?;
-            let before = optional_trimmed_str(sub, "before", 512)?;
-            let after = optional_trimmed_str(sub, "after", 512)?;
+            let under = optional_trimmed_str(sub, "under", MAX_REF_CHARS)?;
+            let before = optional_trimmed_str(sub, "before", MAX_REF_CHARS)?;
+            let after = optional_trimmed_str(sub, "after", MAX_REF_CHARS)?;
             if under.is_none() && before.is_none() && after.is_none() {
                 return Err("Specify at least one of under, before, or after.".to_string());
             }
@@ -517,9 +556,158 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 out.insert("timeZone".into(), v.into());
             }
         }
+        "uploadImage" | "removeImage" => validate_image_args(action, sub, &mut out)?,
+        "cell" => {
+            reject_unknown_keys(
+                sub,
+                &["target", "row", "col", "text", "date", "member", "timeZone"],
+            )?;
+            out.insert(
+                "target".into(),
+                required_trimmed_str(sub, "target", MAX_REF_CHARS)?.into(),
+            );
+            for key in ["row", "col"] {
+                let index = optional_int_range(sub, key, 0, 10_000)?
+                    .ok_or_else(|| format!("{key} is required"))?;
+                out.insert(key.into(), index.into());
+            }
+            let Some(text) = sub.get("text").and_then(Value::as_str) else {
+                return Err("text is required and must be a string".to_string());
+            };
+            if utf16_len(text) > MAX_NODE_TEXT_CHARS {
+                return Err(format!(
+                    "text must be at most {MAX_NODE_TEXT_CHARS} characters"
+                ));
+            }
+            out.insert("text".into(), text.into());
+            for key in ["date", "member", "timeZone"] {
+                if let Some(v) = optional_trimmed_str(sub, key, 256)? {
+                    out.insert(key.into(), v.into());
+                }
+            }
+        }
         other => return Err(format!("Unknown action '{other}'")),
     }
     Ok(Value::Object(out))
+}
+
+/// `uploadImage` / `removeImage` (lody_today_edit) and `getImage` (lody_today).
+fn validate_image_args(
+    action: &str,
+    sub: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+) -> Result<(), String> {
+    let mut allowed = vec!["target", "date", "member", "timeZone"];
+    match action {
+        "uploadImage" => allowed.extend(["path", "url", "alt", "displayWidth"]),
+        "getImage" => allowed.push("out"),
+        _ => {}
+    }
+    reject_unknown_keys(sub, &allowed)?;
+    out.insert(
+        "target".into(),
+        required_trimmed_str(sub, "target", MAX_REF_CHARS)?.into(),
+    );
+    if action == "uploadImage" {
+        let path = optional_trimmed_str(sub, "path", 4096)?;
+        let url = optional_trimmed_str(sub, "url", 8192)?;
+        match (path, url) {
+            (Some(path), None) => {
+                out.insert("path".into(), path.into());
+            }
+            (None, Some(url)) => {
+                out.insert("url".into(), url.into());
+            }
+            _ => return Err("Pass exactly one of path or url.".to_string()),
+        }
+        if let Some(alt) = sub.get("alt") {
+            let Some(alt) = alt.as_str().filter(|alt| utf16_len(alt.trim()) <= 512) else {
+                return Err("alt must be a string of at most 512 characters".to_string());
+            };
+            out.insert("alt".into(), alt.trim().into());
+        }
+        if let Some(width) = sub.get("displayWidth") {
+            let Some(width) = width.as_f64().filter(|w| *w > 0.0 && *w <= 10_000.0) else {
+                return Err("displayWidth must be a number in (0, 10000]".to_string());
+            };
+            out.insert("displayWidth".into(), width.into());
+        }
+    }
+    if let Some(v) = optional_trimmed_str(sub, "out", 4096)? {
+        out.insert("out".into(), v.into());
+    }
+    for key in ["date", "member", "timeZone"] {
+        if let Some(v) = optional_trimmed_str(sub, key, 256)? {
+            out.insert(key.into(), v.into());
+        }
+    }
+    Ok(())
+}
+
+/// `kind` (`text` | `code`; tables are written as Markdown) and `lang` (code fence word).
+fn copy_block_args(sub: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
+    if let Some(kind) = sub.get("kind") {
+        match kind.as_str() {
+            Some("text" | "code") => {
+                out.insert("kind".into(), kind.clone());
+            }
+            Some("table") => {
+                return Err(
+                    "kind 'table' is not set directly: add a GFM table with markdown: true, or edit a table node with a GFM table"
+                        .to_string(),
+                );
+            }
+            _ => return Err("kind must be 'text' or 'code'".to_string()),
+        }
+    }
+    if let Some(lang) = sub.get("lang") {
+        let Some(lang) = lang.as_str().filter(|lang| utf16_len(lang.trim()) <= 32) else {
+            return Err("lang must be a string of at most 32 characters".to_string());
+        };
+        if out.get("kind").and_then(Value::as_str) == Some("text") {
+            return Err("lang applies to code blocks only".to_string());
+        }
+        out.insert("lang".into(), lang.into());
+    }
+    Ok(())
+}
+
+/// `getImage`: the inline copy (if any) leaves the JSON and becomes MCP image content.
+fn take_image_content(payload: &mut Value) -> Option<Value> {
+    let inline = payload.as_object_mut()?.remove(INLINE_IMAGE_KEY)?;
+    Some(json!({
+        "type": "image",
+        "data": inline.get("data")?.as_str()?,
+        "mimeType": inline.get("mimeType")?.as_str()?,
+    }))
+}
+
+/// `path` (uploadImage) and `out` (getImage) resolve against the calling Session's
+/// working directory, like `lody_upload`.
+fn resolve_workdir_paths(mut args: Value, workdir: &str) -> Result<Value, String> {
+    let Some(map) = args.as_object_mut() else {
+        return Ok(args);
+    };
+    for key in ["path", "out"] {
+        let Some(raw) = map.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if raw.contains('\0') {
+            return Err(format!("{key} contains a NUL byte"));
+        }
+        let path = std::path::Path::new(raw);
+        if path.is_absolute() {
+            continue;
+        }
+        if workdir.trim().is_empty() {
+            return Err(format!(
+                "Cannot resolve relative {key} '{raw}' without a session working directory"
+            ));
+        }
+        let joined = std::path::Path::new(workdir.trim()).join(path);
+        map.insert(key.into(), joined.to_string_lossy().into_owned().into());
+    }
+    Ok(args)
 }
 
 fn wrap_ok_payload(value: Value) -> Value {
@@ -538,11 +726,13 @@ pub(crate) async fn handle_mcp_lody_today(
     principal: &VerifiedPrincipal,
     args: &Value,
 ) -> Value {
-    let (action, sub) = match parse_action_envelope(args, &["read", "list", "search"]) {
+    let (action, sub) = match parse_action_envelope(args, &READ_ACTIONS) {
         Ok(parsed) => parsed,
         Err(msg) => return invalid_input(msg),
     };
-    let validated = match validate_today_read_args(action, sub) {
+    let validated = match validate_today_read_args(action, sub)
+        .and_then(|v| resolve_workdir_paths(v, &ctx.workdir))
+    {
         Ok(v) => v,
         Err(msg) => return invalid_input(msg),
     };
@@ -557,7 +747,17 @@ pub(crate) async fn handle_mcp_lody_today(
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
     .and_then(|inner| inner);
     match res {
-        Ok(payload) => mcp_tool_result(&wrap_ok_payload(payload), false),
+        Ok(mut payload) => {
+            let image = take_image_content(&mut payload);
+            let mut result = mcp_tool_result(&wrap_ok_payload(payload), false);
+            if let (Some(image), Some(content)) = (
+                image,
+                result.get_mut("content").and_then(Value::as_array_mut),
+            ) {
+                content.push(image);
+            }
+            result
+        }
         Err(err) => mcp_tool_result(
             &json!({
                 "ok": false,
@@ -575,11 +775,13 @@ pub(crate) async fn handle_mcp_lody_today_edit(
     principal: &VerifiedPrincipal,
     args: &Value,
 ) -> Value {
-    let (action, sub) = match parse_action_envelope(args, &["add", "edit", "todo", "move", "rm"]) {
+    let (action, sub) = match parse_action_envelope(args, &EDIT_ACTIONS) {
         Ok(parsed) => parsed,
         Err(msg) => return invalid_input(msg),
     };
-    let validated = match validate_today_edit_args(action, sub) {
+    let validated = match validate_today_edit_args(action, sub)
+        .and_then(|v| resolve_workdir_paths(v, &ctx.workdir))
+    {
         Ok(v) => v,
         Err(msg) => return invalid_input(msg),
     };

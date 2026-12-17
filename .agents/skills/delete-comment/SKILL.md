@@ -1,18 +1,17 @@
 ---
 name: delete-comment
-description: Audit code comments in a scope, classify each as Tautology, Excuse, Stale, or Decision Record, delete the removable ones, relocate durable rationale, and tighten the comment ratchet. Use for comment audits, comment cleanup passes, or any request to reduce or review comments.
+description: Audit code comments in a scope, classify each as Tautology, Excuse, Stale, or Decision Record, delete the removable ones, and relocate durable rationale. Use for comment audits, comment cleanup passes, or any request to reduce or review comments.
 ---
 
 # Delete comments
 
-`scripts/check-comment-ratchet.mjs` bans comment growth per scope: counted
-comment lines may only shrink against `scripts/comment-ratchet-baseline.json`.
-This skill is the repeatable audit procedure for that ratchet.
+A repeatable, manual comment audit. `scripts/scan-comments.mjs` finds and
+counts prose comments; nothing enforces a comment count.
 
 ## Census
 
-1. `node scripts/check-comment-ratchet.mjs --report` for per-scope counts.
-2. `node scripts/check-comment-ratchet.mjs --dump <dir>` to list comments with
+1. `node scripts/scan-comments.mjs --report` for per-scope counts.
+2. `node scripts/scan-comments.mjs --dump <dir>` to list comments with
    file and line ranges. The scanner is string/template/regex-aware; trust its
    ranges, never `grep //`.
 3. Weighted sample: the heaviest files per scope plus a spread across file
@@ -45,6 +44,3 @@ annotations, triple-slash, `@dec:`). The scanner marks these exempt.
   hand from the dump; never a line-level `//` regex — comments inside template
   literals (GLSL shaders, embedded docs) are false positives.
 - After each file, syntax-check: `git diff` review plus a parse of the file.
-- Then `node scripts/check-comment-ratchet.mjs --update` to tighten the
-  baseline (it keeps 0.5% headroom for concurrently queued changes); re-run
-  with no args to verify the ratchet passes.

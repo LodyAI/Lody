@@ -28,6 +28,8 @@ export function todayRichToComposer(rich: TodayRichText): ComposerMentionRange[]
     end: mention.start + 1,
     value: mention.id || PLACEHOLDER_VALUE,
     kind: mention.kind,
+    // Rides along on the chip's range, so reading the editor back keeps it.
+    ...(mention.label ? { label: mention.label } : {}),
   }));
 }
 
@@ -40,7 +42,13 @@ export function $readTodayEditorRich(): TodayRichText {
       .filter((range) => range.end - range.start === 1)
       .map((range) => {
         const kind = range.kind ?? '';
-        return { start: range.start, kind, id: kind ? range.value : '' };
+        const label = (range as { label?: unknown }).label;
+        return {
+          start: range.start,
+          kind,
+          id: kind ? range.value : '',
+          ...(kind && typeof label === 'string' && label ? { label } : {}),
+        };
       }),
   };
 }

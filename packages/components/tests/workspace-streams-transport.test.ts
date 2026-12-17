@@ -1,3 +1,4 @@
+import { enableStreamsSharing } from '../src/lib/streams-host';
 import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
@@ -103,11 +104,13 @@ function createMetaServer() {
   server.put(keyA, 'A');
   const snapshot = server.exportFile();
   const requests: URL[] = [];
+  const diagnosticHeaders: Headers[] = [];
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input);
       requests.push(url);
+      diagnosticHeaders.push(new Headers(init?.headers));
       if (init?.method === 'POST') {
         const headers = new Headers(init.headers);
         return new Response(null, {
@@ -146,7 +149,7 @@ function createMetaServer() {
     })
   );
   const bootstraps = () => requests.filter((url) => url.pathname.endsWith('/bootstrap')).length;
-  return { bootstraps };
+  return { bootstraps, diagnosticHeaders };
 }
 
 type Tab = { repo: LoroRepo; workspaceId: WorkspaceId; cursorDbName: string };
@@ -210,6 +213,11 @@ afterEach(async () => {
 
 describe('renderer Streams checkpoints are bound to the replica that loaded them', () => {
   it.each(['meta', 'flock'] as const)('resumes %s after a gateway alias switch', async (kind) => {
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), { localStorage: { getItem: () => null } })
+    );
+    const stop = enableStreamsSharing();
     const server = createMetaServer();
     const workspace = `alias-${++sequence}` as WorkspaceId;
     const sync = async (tab: Tab, baseUrl: string) => {
@@ -236,7 +244,18 @@ describe('renderer Streams checkpoints are bound to the replica that loaded them
       await tab.repo.flush();
     };
     const first = await openTab(workspace);
-    await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    try {
+      await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    } finally {
+      stop();
+    }
+    expect(
+      server.diagnosticHeaders.some(
+        (headers) =>
+          headers.get('X-Loro-Client')?.includes('runtime=renderer') &&
+          headers.get('X-Loro-Context')?.includes('cursor=empty_store')
+      )
+    ).toBe(true);
     await first.repo.destroy();
     openTabs.delete(first);
     await sync(await openTab(workspace), DEFAULT_LORO_STREAMS_BASE_URL);

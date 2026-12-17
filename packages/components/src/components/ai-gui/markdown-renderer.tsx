@@ -28,7 +28,7 @@ import { createPortal } from 'react-dom';
 import { buildTodayLink, type SessionId } from '@lody/shared';
 import { useAtomValue, useStore } from 'jotai';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
-import { parseAppSessionUrl } from '@/lib/session-app-url';
+import { parseAnyTodayLink, parseAppSessionUrl } from '@/lib/session-app-url';
 import type { StreamdownProps } from '@lobehub/streamdown';
 import Markdown, {
   defaultUrlTransform,
@@ -1778,7 +1778,8 @@ const createMarkdownComponents = ({
         </MarkdownSessionLink>
       );
     }
-    const linkedToday = parseTodayLink(href);
+    // A Today node's https address (from a trusted origin) shows as the same chip.
+    const linkedToday = parseAnyTodayLink(href);
     if (linkedToday) {
       return (
         <MarkdownTodayLink target={linkedToday} inert={readonly}>

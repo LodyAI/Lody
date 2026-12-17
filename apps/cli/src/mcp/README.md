@@ -9,12 +9,13 @@ callback and HTTP streams. The deprecated Promise facade connects the existing
 SessionManager and local Machine RPC to this native Effect service. Shutdown stops
 sessions before closing the service.
 
-The system credential store uses `@napi-rs/keyring` (Keychain, Credential Manager,
-or Linux Secret Service), with no plaintext fallback. Discovery checks an actual
-Bearer challenge and validates protected-resource and issuer metadata before
-reporting OAuth support. Authorization opens only after a user action, uses PKCE,
-and discards state/code/verifier on completion, cancellation or ten-minute expiry.
-Provider consent and secure-store availability remain provider/host dependent.
+Local credentials are stored in owner-only private files under `<LodyDataDir>/mcp-auth`
+(`0700` directory, `0600` atomic files, non-symlink verification, Windows owner-only DACL),
+using a deterministic SHA-256 filename mapping shared between the TypeScript CLI and Rust
+daemon. Discovery checks an actual Bearer challenge and validates protected-resource and
+issuer metadata before reporting OAuth support. Authorization opens only after a user action,
+uses PKCE, and discards state/code/verifier on completion, cancellation or ten-minute expiry.
+Provider consent remains provider/host dependent.
 
 Selected HTTP servers receive per-runtime loopback connections. Agents get a local
 capability rather than upstream credentials; Linux also verifies socket ownership.

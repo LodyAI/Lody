@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import React from 'react';
+import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
@@ -16,7 +16,7 @@ import {
   toStatusViewSession,
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
-import { SidebarIdleSessionsContext } from '@/components/sidebar-row-shared';
+import { SidebarRowEndSlot, sidebarIdleSessionIdsAtom } from '@/components/sidebar-row-shared';
 import { sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
 import { buildOpenedBySessionTree } from '@/lib/session-opened-by-tree';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -524,14 +524,16 @@ describe('Status view row actions', () => {
   });
 
   it('draws a quiet idle mark only while the row shows no status', () => {
+    const store = createStore();
+    store.set(sidebarIdleSessionIdsAtom, new Set(['focus-row', 'later-row']));
     const items = statusItems.map((item) =>
       item.id === 'later-row' ? { ...item, hasUnreadMessages: true } : item
     );
     flushSync(() => {
       root?.render(
         React.createElement(
-          SidebarIdleSessionsContext.Provider,
-          { value: new Set(['focus-row', 'later-row']) },
+          JotaiProvider,
+          { store },
           React.createElement(SidebarUpdatedSessionList, {
             items,
             now: new Date(NOW),
@@ -546,6 +548,70 @@ describe('Status view row actions', () => {
     expect(idle?.getAttribute('title')).toBe('Quiet for 7 days');
     expect(rowOf('later-row').querySelector('[data-session-idle]')).toBeNull();
     expect(rowOf('later-row').querySelector('[data-session-unread-dot]')).not.toBeNull();
+  });
+
+  it('scopes idle-atom updates strictly to rows whose idle state changed', async () => {
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+      .IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const store = createStore();
+    store.set(sidebarIdleSessionIdsAtom, new Set(['focus-row']));
+    const renders: Record<string, number> = {
+      'focus-row': 0,
+      'later-row': 0,
+      'settled-row': 0,
+    };
+    const ProbeRow = React.memo(function ProbeRow({ id }: { id: string }) {
+      return React.createElement(
+        'div',
+        { 'data-probe-id': id },
+        React.createElement(
+          React.Profiler,
+          {
+            id,
+            onRender: () => {
+              renders[id] = (renders[id] ?? 0) + 1;
+            },
+          },
+          React.createElement(SidebarRowEndSlot, { sessionId: id })
+        )
+      );
+    });
+    try {
+      await act(async () => {
+        root?.render(
+          React.createElement(
+            JotaiProvider,
+            { store },
+            React.createElement(ProbeRow, { id: 'focus-row' }),
+            React.createElement(ProbeRow, { id: 'later-row' }),
+            React.createElement(ProbeRow, { id: 'settled-row' })
+          )
+        );
+      });
+      const baseline = { ...renders };
+      expect(
+        container?.querySelector('[data-probe-id="focus-row"] [data-session-idle]')
+      ).not.toBeNull();
+      expect(
+        container?.querySelector('[data-probe-id="settled-row"] [data-session-idle]')
+      ).toBeNull();
+
+      // Flipping `settled-row` into the idle Set must only re-render `settled-row`'s end slot.
+      await act(async () => {
+        store.set(sidebarIdleSessionIdsAtom, new Set(['focus-row', 'settled-row']));
+      });
+      expect(renders).toEqual({
+        'focus-row': baseline['focus-row'],
+        'later-row': baseline['later-row'],
+        'settled-row': (baseline['settled-row'] ?? 0) + 1,
+      });
+      expect(
+        container?.querySelector('[data-probe-id="settled-row"] [data-session-idle]')
+      ).not.toBeNull();
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    }
   });
 
   it('parks the snooze countdown last in the row trailing cluster', () => {

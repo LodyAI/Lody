@@ -1,7 +1,7 @@
 //! Wave `S5-A` collaboration & discovery RPC handlers:
 //! `parentConversationCandidates`, `mentionCatalog`, `promptShortcuts`,
 //! `conversationMarkdown`, `conversationShareMessages`, `sessionSharing`,
-//! `sessionAutomation`, `sessionPreview`, `sessionWorkspacePath`, `unlinkPullRequest`.
+//! `sessionAutomation`, `sessionWorkspacePath`, `unlinkPullRequest`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,22 +19,21 @@ use lody_mobile_projection::{
     MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
     ParentConversationCandidatesParams, ParentConversationCandidatesResult, PromptShortcut,
     PromptShortcutIndexEntry, PromptShortcutsParams, PromptShortcutsResult, ReadFileChunkParams,
-    ReadFileParams, SessionAutomationParams, SessionPreviewAction, SessionPreviewParams,
-    SessionSharingAction, SessionSharingCandidateItem, SessionSharingParams, SessionSharingResult,
-    SessionWorkspacePathParams, SessionWorkspacePathResult, TurnDiffParams,
-    UnlinkPullRequestParams, WorkspaceChanges, WorkspaceChangesFileItem, WorkspaceChangesFileKind,
-    WorkspaceChangesParams, compute_parent_conversation_candidates, merge_workspace_catalog,
-    present_message_text, resolve_session_workspace_path, validate_relative_file_path,
+    ReadFileParams, SessionAutomationParams, SessionSharingAction, SessionSharingCandidateItem,
+    SessionSharingParams, SessionSharingResult, SessionWorkspacePathParams,
+    SessionWorkspacePathResult, TurnDiffParams, UnlinkPullRequestParams, WorkspaceChanges,
+    WorkspaceChangesFileItem, WorkspaceChangesFileKind, WorkspaceChangesParams,
+    compute_parent_conversation_candidates, merge_workspace_catalog, present_message_text,
+    resolve_session_workspace_path, validate_relative_file_path,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::ReadMode;
 use serde_json::{Value, json};
 
 use super::{
-    S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc,
-    load_session_meta_fields_cas, read_machine_acp_capability, read_mode, read_session_doc_root,
-    require_writable, resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history,
-    validate_non_empty_session_id,
+    S3_S4_CAS_RETRIES, batch_session_meta_cas, load_session_meta_fields_cas,
+    read_machine_acp_capability, read_mode, read_session_doc_root, require_writable,
+    resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -454,37 +453,16 @@ pub(super) async fn handle_mention_catalog(
                 let truncated = reply["truncated"].as_bool().unwrap_or(false);
                 return Ok(json!({"items":items,"incomplete":false,"truncated":truncated}));
             }
-            let global = request(json!({ "type": "local-project/list-global-skills" })).await;
-            let project = match &local_project_id {
-                Some(pid) => Some(
-                    request(json!({ "type": "local-project/list-skills", "localProjectId": pid, "skillDirs": [] }))
-                        .await,
-                ),
-                None => None,
-            };
-            let asked = 1 + usize::from(project.is_some());
-            let good: Vec<Value> = std::iter::once(global)
-                .chain(project)
-                .filter_map(Result::ok)
+            let (skills, incomplete, truncated) =
+                skill_mentions(runtime, &ws, &mid, &p.user_id, local_project_id.as_deref()).await?;
+            let items: Vec<Value> = skills
+                .iter()
+                .map(|s| {
+                    json!({"path":s.path,"name":s.name,"kind":"skill","subtitle":s.subtitle,
+                           "insertText":format!("${}", s.token)})
+                })
                 .collect();
-            if good.is_empty() {
-                return Err(PortError::new(
-                    PortErrorKind::CapabilityUnavailable,
-                    "skills_unavailable",
-                ));
-            }
-            let mut items = Vec::new();
-            let mut truncated = false;
-            for reply in &good {
-                truncated |= reply["truncated"].as_bool().unwrap_or(false);
-                for group in reply["groups"].as_array().into_iter().flatten() {
-                    truncated |= group["truncated"].as_bool().unwrap_or(false);
-                    for skill in group["skills"].as_array().into_iter().flatten() {
-                        items.push(json!({"path":skill["relativePath"],"name":skill["name"],"kind":"skill","subtitle":skill["description"].as_str().unwrap_or_default()}));
-                    }
-                }
-            }
-            Ok(json!({"items":items,"incomplete":good.len() != asked,"truncated":truncated}))
+            Ok(json!({"items":items,"incomplete":incomplete,"truncated":truncated}))
         }
     }
 }
@@ -1191,40 +1169,6 @@ pub(super) async fn handle_session_automation(
         PortErrorKind::CapabilityUnavailable,
         "unsupported_method: sessionAutomation",
     ))
-}
-
-pub(super) async fn handle_session_preview(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
-    params: Value,
-) -> PortResult<Value> {
-    let p: SessionPreviewParams = decode_params("sessionPreview", params)?;
-    let (ws, _ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
-    let sid = validate_non_empty_session_id(&p.session_id)?;
-    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let machine_id = fields
-        .get("machineId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "session_not_ready"))?;
-    let action = p.action.unwrap_or(SessionPreviewAction::Status);
-    let mut payload = json!({"sessionId":p.session_id,"requestedByUserId":p.user_id});
-    let method = match action {
-        // The mobile DTO has no user-approved target. Do not fabricate consent.
-        SessionPreviewAction::Create => {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "unsupported_method: sessionPreview.create",
-            ));
-        }
-        SessionPreviewAction::Status => "session/preview-status",
-        SessionPreviewAction::Revoke => {
-            if let Some(stop) = p.stop_process {
-                payload["stopProcess"] = json!(stop);
-            }
-            "session/preview-revoke"
-        }
-    };
-    best_effort_feature_rpc(runtime, &ws, machine_id, method, payload).await
 }
 
 pub(super) async fn handle_session_workspace_path(
@@ -2113,13 +2057,16 @@ pub(super) async fn handle_workspace_changes(
 /// Expands composer references before a user turn is written, as the WebView
 /// runtime does (`expandShortcuts` then `expandMentions`): `/shortcut:<slug>`
 /// becomes the saved prompt, `@session:<id>` a session link and
-/// `@role:<id>[@machine]` an Agent Role reference. Code spans keep their text.
-/// `$skill` tokens are left for the agent; their catalog needs a skill scan.
+/// `@role:<id>[@machine]` an Agent Role reference and `$skill` the skill's path on
+/// the session's machine. Code spans keep their text. When the machine cannot list
+/// its skills, `$skill` tokens stay as typed rather than blocking the turn.
 pub(super) async fn expand_turn_references(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     ns: &loro_repo_client::Namespace,
     text: &str,
+    machine_id: Option<&str>,
+    local_project_id: Option<&str>,
 ) -> PortResult<String> {
     let tokens = reference_tokens(text);
     if tokens.is_empty() {
@@ -2140,10 +2087,30 @@ pub(super) async fn expand_turn_references(
     } else {
         None
     };
+    let skills = match machine_id.filter(|_| tokens.iter().any(|t| t.2.starts_with('$'))) {
+        Some(mid) => match super::require_user_id(runtime, None).await {
+            Ok(user) => skill_mentions(runtime, ws, mid, &user, local_project_id)
+                .await
+                .ok()
+                .filter(|(_, incomplete, truncated)| !incomplete && !truncated)
+                .map(|(items, _, _)| items)
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
+        None => Vec::new(),
+    };
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for (start, end, token) in tokens {
-        let replacement = if let Some(slug) = token.strip_prefix("/shortcut:") {
+        let replacement = if let Some(name) = token.strip_prefix('$') {
+            let Some(skill) = skills.iter().find(|s| s.token == name) else {
+                continue;
+            };
+            if text[end..].trim_start().starts_with("[Skill Path](") {
+                continue;
+            }
+            skill_prompt(skill)
+        } else if let Some(slug) = token.strip_prefix("/shortcut:") {
             let mut found = shortcuts.iter().filter(|e| e["slug"] == slug);
             let (Some(entry), None) = (found.next(), found.next()) else {
                 return Err(unavailable("shortcut_unavailable"));
@@ -2236,6 +2203,7 @@ fn reference_tokens(text: &str) -> Vec<(usize, usize, &str)> {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         });
         shortcut
+            || is_skill_token(token)
             || ["@session:", "@role:"]
                 .iter()
                 .any(|p| token.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
@@ -2263,4 +2231,229 @@ fn reference_tokens(text: &str) -> Vec<(usize, usize, &str)> {
         .map(|(s, e)| (s, e, &text[s..e]))
         .filter(|(_, _, token)| is_reference(token))
         .collect()
+}
+
+/// One skill as the composer inserts it: `$token` and the `SKILL.md` it names.
+pub(super) struct SkillMention {
+    pub(super) path: String,
+    pub(super) name: String,
+    pub(super) subtitle: String,
+    pub(super) token: String,
+}
+
+/// The machine's skills, project scope first (`mentionCatalog` skill category in
+/// `runtime/mentions.ts`). Returns `(items, incomplete, truncated)`.
+pub(super) async fn skill_mentions(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    user_id: &str,
+    local_project_id: Option<&str>,
+) -> PortResult<(Vec<SkillMention>, bool, bool)> {
+    let request = |mut req: Value| {
+        req["requestedByUserId"] = json!(user_id);
+        super::project_control(runtime, ws, machine_id, req)
+    };
+    let global = request(json!({ "type": "local-project/list-global-skills" })).await;
+    let project = match local_project_id {
+        Some(pid) => Some(
+            request(
+                json!({ "type": "local-project/list-skills", "localProjectId": pid,
+                "skillDirs": [] }),
+            )
+            .await,
+        ),
+        None => None,
+    };
+    let asked = 1 + usize::from(project.is_some());
+    let good: Vec<Value> = std::iter::once(global)
+        .chain(project)
+        .filter_map(Result::ok)
+        .collect();
+    if good.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "skills_unavailable",
+        ));
+    }
+    let mut incomplete = good.len() != asked;
+    let mut truncated = false;
+    let mut groups: Vec<&Value> = Vec::new();
+    for reply in &good {
+        truncated |= reply["truncated"].as_bool().unwrap_or(false);
+        groups.extend(reply["groups"].as_array().into_iter().flatten());
+    }
+    let rank = |g: &Value| match g["scope"].as_str() {
+        Some("project") => 0,
+        Some("global") => 1,
+        Some("system") => 2,
+        _ => 3,
+    };
+    groups.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| text_of(&a["dir"]).cmp(text_of(&b["dir"])))
+    });
+    let mut items: Vec<SkillMention> = Vec::new();
+    for group in groups {
+        truncated |= group["truncated"].as_bool().unwrap_or(false);
+        incomplete |= !group["error"].is_null();
+        for skill in group["skills"].as_array().into_iter().flatten() {
+            let path = if group["scope"] == "project" {
+                text_of(&skill["relativePath"])
+            } else {
+                skill["absolutePath"]
+                    .as_str()
+                    .unwrap_or_else(|| text_of(&skill["relativePath"]))
+            };
+            let name = text_of(&skill["name"]);
+            if path.is_empty() || name.is_empty() || !path.to_lowercase().ends_with("/skill.md") {
+                incomplete = true;
+                continue;
+            }
+            let trimmed = name.trim();
+            let token = if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+                let dir = &path[..path.len() - "/SKILL.md".len()];
+                dir.rsplit('/')
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("-")
+            } else {
+                trimmed.to_string()
+            };
+            if token.is_empty() || items.iter().any(|i| i.token == token) {
+                continue;
+            }
+            let subtitle = skill["description"]
+                .as_str()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| text_of(&group["dir"]));
+            items.push(SkillMention {
+                path: path.to_string(),
+                name: name.to_string(),
+                subtitle: subtitle.to_string(),
+                token,
+            });
+        }
+    }
+    Ok((items, incomplete, truncated))
+}
+
+fn text_of(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+/// `$name` composer token: whitespace-delimited, no `$` or `@` after the sign, and at
+/// least one letter, so prose like `costs $100` stays prose.
+fn is_skill_token(token: &str) -> bool {
+    token.strip_prefix('$').is_some_and(|rest| {
+        !rest.is_empty() && !rest.contains(['$', '@']) && rest.chars().any(char::is_alphabetic)
+    })
+}
+
+/// `mentionPrompt` for a skill.
+fn skill_prompt(item: &SkillMention) -> String {
+    let destination = item.path.replace('\\', "\\\\").replace(')', "\\)");
+    format!("use /{} [Skill Path]({destination})", item.token)
+}
+
+/// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
+/// session's previous selection, the project's default, then servers enabled by
+/// default. A session that already ran without a selection keeps none.
+pub(super) async fn session_mcp_selection(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    session_meta: &std::collections::BTreeMap<String, Value>,
+    session_root: &Value,
+    explicit: Option<Vec<String>>,
+) -> PortResult<Option<Vec<String>>> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    let history = session_root["history"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mq = session_root["mq"].as_array().map_or(&[][..], Vec::as_slice);
+    let persisted = mq
+        .iter()
+        .rev()
+        .map(|item| &item["acpSessionConfig"]["mcpServerIds"])
+        .chain(
+            history
+                .iter()
+                .rev()
+                .filter(|e| e["role"] == "user")
+                .map(|e| &e["inputConfig"]["mcpServerIds"]),
+        )
+        .find(|ids| ids.is_array())
+        .cloned();
+    let persisted = match persisted {
+        Some(ids) => Some(ids),
+        None if !history.is_empty() || !mq.is_empty() => Some(json!([])),
+        None => None,
+    };
+    if persisted
+        .as_ref()
+        .is_some_and(|ids| ids.as_array().is_some_and(Vec::is_empty))
+    {
+        return Ok(Some(Vec::new()));
+    }
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+    let catalog =
+        lody_mobile_projection::build_mcp_catalog(&snap.workspace_rows, snap.workspace_synced);
+    let project = session_meta.get("project").cloned().unwrap_or(Value::Null);
+    let project_key = match project["kind"].as_str() {
+        Some("github") => Some(format!(
+            "github:{}",
+            text_of(&project["repoFullName"]).trim().to_lowercase()
+        ))
+        .filter(|k| k.len() > "github:".len()),
+        Some("local") => {
+            let machine = session_meta
+                .get("machineId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            let local = text_of(&project["localProjectId"]).trim();
+            (!machine.is_empty() && !local.is_empty()).then(|| format!("{machine}:local:{local}"))
+        }
+        _ => None,
+    };
+    let selected: Vec<String> = match (&persisted, &project_key) {
+        (Some(ids), _) => ids
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect(),
+        (None, Some(key)) if catalog.project_defaults.contains_key(key) => {
+            catalog.project_defaults[key].clone()
+        }
+        _ => catalog
+            .servers
+            .iter()
+            .filter(|s| s.enabled_by_default)
+            .map(|s| s.id.clone())
+            .collect(),
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for id in selected {
+        let Some(server) = catalog.servers.iter().find(|s| s.id == id) else {
+            continue;
+        };
+        if server.connection_summary.is_none() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "mcp_connection_missing",
+            ));
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(Some(ids))
 }

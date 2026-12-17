@@ -47,16 +47,17 @@ export function isCatalogVersionCompatible(privateVersion, ossVersion) {
   return privBase.patch >= ossBase.patch;
 }
 
-function parseCatalogEntries(yamlText) {
+function parseYamlSectionMap(yamlText, sectionKey) {
   const lines = String(yamlText ?? '').split(/\r?\n/u);
+  const header = new RegExp(`^${sectionKey}:\\s*(?:#.*)?$`, 'u');
   const entries = new Map();
-  let inCatalog = false;
+  let inSection = false;
   for (const line of lines) {
-    if (/^catalog:\s*(?:#.*)?$/u.test(line)) {
-      inCatalog = true;
+    if (header.test(line)) {
+      inSection = true;
       continue;
     }
-    if (!inCatalog) {
+    if (!inSection) {
       continue;
     }
     if (line.trim() === '' || /^\s*#/u.test(line)) {
@@ -81,8 +82,76 @@ function parseCatalogEntries(yamlText) {
   return entries;
 }
 
+export function mergePatchedDependenciesFromOss(privateYaml, ossYaml, ossPrefix = 'lody-oss') {
+  const ossPatches = parseYamlSectionMap(ossYaml, 'patchedDependencies');
+  if (ossPatches.size === 0) {
+    return { changed: false, content: privateYaml };
+  }
+  const newline = privateYaml.includes('\r\n') ? '\r\n' : '\n';
+  const lines = privateYaml.split(/\r?\n/u);
+  let inSection = false;
+  let sectionHeaderIndex = -1;
+  let lastEntryIndex = -1;
+  const seenKeys = new Set();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^patchedDependencies:\s*(?:#.*)?$/u.test(line)) {
+      inSection = true;
+      sectionHeaderIndex = i;
+      lastEntryIndex = i;
+      continue;
+    }
+    if (!inSection) {
+      continue;
+    }
+    if (line.trim() === '' || /^\s*#/u.test(line)) {
+      continue;
+    }
+    if (!/^\s/u.test(line)) {
+      inSection = false;
+      continue;
+    }
+    lastEntryIndex = i;
+    const match = /^\s+((?:'([^']+)'|"([^"]+)"|([^:#\s]+)))\s*:/u.exec(line);
+    const key = match?.[2] ?? match?.[3] ?? match?.[4];
+    if (key) {
+      seenKeys.add(key);
+    }
+  }
+
+  const normalizedPrefix = ossPrefix.replace(/\/+$/u, '');
+  const missingLines = [];
+  for (const [key, { rawKey, value }] of ossPatches) {
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    const unquoted = value.replace(/^['"]|['"]$/gu, '');
+    const mappedPath =
+      unquoted.startsWith('/') || unquoted.startsWith(`${normalizedPrefix}/`)
+        ? unquoted
+        : `${normalizedPrefix}/${unquoted}`;
+    missingLines.push(`  ${rawKey}: ${mappedPath}`);
+  }
+
+  if (missingLines.length === 0) {
+    return { changed: false, content: privateYaml };
+  }
+
+  if (sectionHeaderIndex === -1) {
+    if (lines.length > 0 && lines[lines.length - 1] !== '') {
+      lines.push('');
+    }
+    lines.push('patchedDependencies:', ...missingLines, '');
+  } else {
+    lines.splice(lastEntryIndex + 1, 0, ...missingLines);
+  }
+
+  return { changed: true, content: lines.join(newline) };
+}
+
 export function mergeCatalogFromOss(privateYaml, ossYaml) {
-  const ossCatalog = parseCatalogEntries(ossYaml);
+  const ossCatalog = parseYamlSectionMap(ossYaml, 'catalog');
   if (ossCatalog.size === 0) {
     return { changed: false, content: privateYaml };
   }
@@ -412,6 +481,11 @@ export async function installSelfhostWorkspace({
       const excludeMerged = mergeMinimumReleaseAgeExcludeFromOss(nextContent, ossYaml);
       if (excludeMerged.changed) {
         nextContent = excludeMerged.content;
+        changed = true;
+      }
+      const patchedMerged = mergePatchedDependenciesFromOss(nextContent, ossYaml);
+      if (patchedMerged.changed) {
+        nextContent = patchedMerged.content;
         changed = true;
       }
     }

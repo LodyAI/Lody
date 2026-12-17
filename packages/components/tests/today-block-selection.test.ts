@@ -105,6 +105,54 @@ describe('Today block selection', () => {
   });
 });
 
+describe('Today node links and blocks in the clipboard', () => {
+  it('turns pasted Today links into Today mentions labelled with their link text', async () => {
+    const { linkifyTodayText } = await import('../src/components/today/editor/block-selection');
+    const lody = 'lody://today/u1/2026-12-17?workspace=ws1&focus=3%401';
+    const resolve = (link: string, label?: string) =>
+      link.startsWith('lody://today/') || link.startsWith('https://lody.ai/acme/today')
+        ? { kind: 'today', id: lody, ...(label ? { label } : {}) }
+        : null;
+    expect(
+      linkifyTodayText(
+        `a ${lody} b [Plan](https://lody.ai/acme/today?member=u1&date=2026-12-17&workspace=ws1&focus=3%401)`,
+        resolve
+      )
+    ).toEqual({
+      text: `a ${TODAY_MENTION_CHAR} b ${TODAY_MENTION_CHAR}`,
+      mentions: [
+        { start: 2, kind: 'today', id: lody },
+        { start: 6, kind: 'today', id: lody, label: 'Plan' },
+      ],
+    });
+  });
+
+  it('keeps code blocks, tables and Today mention labels through the clipboard payload', () => {
+    const { model, id } = outline('a');
+    model.paste({ kind: 'after', nodeId: id('a') }, [
+      { text: 'let x', block: { kind: 'code', lang: 'ts' }, children: [] },
+    ]);
+    model.insertMention(id('a'), 1, 0, {
+      kind: 'today',
+      id: 'lody://today/u/2026-12-17?workspace=w',
+      label: 'Plan',
+    });
+    const fragments = model.extract(model.getAllNodes().map((node) => node.id));
+    expect(parseTodayClipboard({ json: JSON.stringify({ v: 2, fragments }) })).toEqual(fragments);
+    expect(fragments[1]).toMatchObject({ block: { kind: 'code', lang: 'ts' } });
+    expect(fragments[0]!.mentions?.[0]).toMatchObject({ label: 'Plan' });
+  });
+
+  it('reads pasted Markdown with headings and fences as nested nodes and blocks', () => {
+    expect(parseTodayClipboard({ text: '# Plan\n\n```sh\npnpm i\n```\n- step' })).toMatchObject([
+      {
+        text: 'Plan',
+        children: [{ text: 'pnpm i', block: { kind: 'code', lang: 'sh' } }, { text: 'step' }],
+      },
+    ]);
+  });
+});
+
 describe('Today to-dos in the clipboard and on block keys', () => {
   it('copies to-dos as Markdown tasks and pastes both forms back with their state', () => {
     const { model, id } = outline('- [ ] a\n  - [x] a1\nb');

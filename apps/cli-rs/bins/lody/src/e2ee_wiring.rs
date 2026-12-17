@@ -94,7 +94,6 @@ impl WiredE2eeBundle {
 
         let keyring_bridge = Arc::new(HubKeyringBridgeAdapter::deferred(
             LocalFsE2eeWipeFence::new(effective_data_dir),
-            host_env.e2ee_at_rest,
         ));
         let wipe_fence_store = Arc::new(E2eeWipeFenceStore::new(effective_data_dir));
         let wipe_fence: Arc<dyn E2eeWipeFencePort> =
@@ -107,7 +106,6 @@ impl WiredE2eeBundle {
             Arc::clone(&clock),
         );
         cfg.custody_mode = custody_mode;
-        cfg.at_rest_encryption = host_env.e2ee_at_rest;
         cfg.auth_token = auth_token;
         cfg.keyring_bridge = Arc::clone(&keyring_bridge) as Arc<dyn E2eeKeyringBridgePort>;
         cfg.wipe_fence = wipe_fence;
@@ -299,16 +297,23 @@ fn resolve_profile_and_token(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(CANONICAL_LODY_CLOUD_ORIGIN);
-    let auth_origin = host_env
+    let control_origin = host_env
         .auth_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(origin);
+    let auth_origin = host_env
+        .auth_site_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(control_origin);
     let discovery_json = json!({
         "schemaVersion": 1,
         "instanceId": "default",
-        "controlApiUrl": origin,
+        "controlApiUrl": control_origin,
+        "streamsSyncUrl": origin,
         "authIssuerUrl": auth_origin
     })
     .to_string();
@@ -321,34 +326,22 @@ fn resolve_profile_and_token(
 // 1. HubKeyringBridgeAdapter (`LoroEngineHub` + `HubKeyringAdapter` -> `E2eeKeyringBridgePort`)
 // ---------------------------------------------------------------------------
 
-/// Bridges the lifecycle controller to the engine hub's keyring and R19 at-rest key registry.
-///
-/// With at-rest sealing required, `apply_state` refuses a workspace whose at-rest key is not
-/// installed, because applying state opens the namespace database and an open without the key
-/// would create (or keep) plaintext content for an encrypted workspace.
+/// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
-    require_at_rest: bool,
-    at_rest_workspaces: Mutex<BTreeSet<String>>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
 impl HubKeyringBridgeAdapter {
-    pub fn new(
-        hub: Arc<LoroEngineHub>,
-        fallback_fence: LocalFsE2eeWipeFence,
-        require_at_rest: bool,
-    ) -> Self {
-        let bridge = Self::deferred(fallback_fence, require_at_rest);
+    pub fn new(hub: Arc<LoroEngineHub>, fallback_fence: LocalFsE2eeWipeFence) -> Self {
+        let bridge = Self::deferred(fallback_fence);
         bridge.attach_hub(hub);
         bridge
     }
 
-    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence, require_at_rest: bool) -> Self {
+    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
         Self {
             adapter: OnceLock::new(),
-            require_at_rest,
-            at_rest_workspaces: Mutex::new(BTreeSet::new()),
             _fallback_fence: fallback_fence,
         }
     }
@@ -383,12 +376,6 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         state: &NamespaceKeyringState,
     ) -> PortResult<()> {
         let adapter = self.require_adapter()?;
-        if self.require_at_rest && !self.has_at_rest_key(workspace_id) {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "e2ee_at_rest_key_required: encrypted workspace at-rest key is not installed",
-            ));
-        }
         let hub_state = HubKeyringState {
             genesis: state.genesis,
             content_version: state.content_version,
@@ -433,22 +420,16 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         key: Zeroizing<[u8; 32]>,
     ) -> PortResult<()> {
         let hub = self.require_hub()?;
-        hub.install_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()), *key);
-        self.at_rest_workspaces
-            .lock()
-            .insert(workspace_id.to_string());
-        Ok(())
+        hub.install_workspace_at_rest_key(
+            &WorkspaceId(workspace_id.to_string()),
+            lody_engine::hub::AtRestKey::from_zeroizing(key),
+        )
     }
 
     fn forget_at_rest_key(&self, workspace_id: &str) {
-        self.at_rest_workspaces.lock().remove(workspace_id);
         if let Some((hub, _)) = self.adapter.get() {
             hub.forget_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()));
         }
-    }
-
-    fn has_at_rest_key(&self, workspace_id: &str) -> bool {
-        self.at_rest_workspaces.lock().contains(workspace_id)
     }
 }
 
@@ -904,6 +885,26 @@ impl MachineSharingReadPort for ControllerLedgerTrustAdapter {
 pub struct ControllerLocalControlAdapter {
     controller: Arc<E2eeMachineLifecycleController>,
     clock: Arc<dyn lody_ports::ClockPort>,
+    pairing: Mutex<BTreeMap<String, usize>>,
+}
+
+// Remote claims never enter the controller's local prepared-session map. Cover the
+// call itself, including custody setup, and release on failure or cancellation.
+struct PairingGuard<'a> {
+    adapter: &'a ControllerLocalControlAdapter,
+    workspace_id: String,
+}
+
+impl Drop for PairingGuard<'_> {
+    fn drop(&mut self) {
+        let mut pairing = self.adapter.pairing.lock();
+        if let Some(count) = pairing.get_mut(&self.workspace_id) {
+            *count -= 1;
+            if *count == 0 {
+                pairing.remove(&self.workspace_id);
+            }
+        }
+    }
 }
 
 impl ControllerLocalControlAdapter {
@@ -911,12 +912,28 @@ impl ControllerLocalControlAdapter {
         controller: Arc<E2eeMachineLifecycleController>,
         clock: Arc<dyn lody_ports::ClockPort>,
     ) -> Self {
-        Self { controller, clock }
+        Self {
+            controller,
+            clock,
+            pairing: Mutex::default(),
+        }
+    }
+
+    fn begin_pairing(&self, workspace_id: String) -> PairingGuard<'_> {
+        *self.pairing.lock().entry(workspace_id.clone()).or_default() += 1;
+        PairingGuard {
+            adapter: self,
+            workspace_id,
+        }
     }
 }
 
 impl LocalE2eeControlPort for ControllerLocalControlAdapter {
     fn handle_local_e2ee_pairing(&self, payload: Value) -> PortResult<Value> {
+        let _pairing = payload
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(|id| self.begin_pairing(id.to_owned()));
         let controller = Arc::clone(&self.controller);
         block_on_controller_fut(async move { controller.handle_local_pairing(payload).await })
     }
@@ -929,6 +946,11 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
     }
 
     fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
+        let workspace_id =
+            lody_core::e2ee::machine_pairing::RemoteMachineCommandV2::decode_payload(offer_token)?
+                .offer
+                .workspace_id;
+        let _pairing = self.begin_pairing(workspace_id);
         block_on_controller_fut(self.controller.pair_remote_offer_with_progress(
             offer_token,
             |progress| {
@@ -949,10 +971,11 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
     }
 
     fn is_workspace_encrypted(&self, workspace_id: &str) -> bool {
-        matches!(
-            self.controller.workspace_stream_mode(workspace_id),
-            lody_backend::WorkspaceStreamMode::Encrypted
-        )
+        self.pairing.lock().contains_key(workspace_id)
+            || matches!(
+                self.controller.workspace_stream_mode(workspace_id),
+                lody_backend::WorkspaceStreamMode::Encrypted
+            )
     }
 
     fn upload_encrypted_file(
@@ -1035,6 +1058,34 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 "path": dest.to_string_lossy(),
             }))
         })
+    }
+
+    fn put_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        ciphertext: &[u8],
+    ) -> PortResult<()> {
+        block_on_controller_fut(self.controller.put_today_asset_chunk(
+            workspace_id,
+            asset_id,
+            index,
+            ciphertext,
+        ))
+    }
+
+    fn get_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        block_on_controller_fut(self.controller.get_today_asset_chunk(
+            workspace_id,
+            asset_id,
+            index,
+        ))
     }
 }
 
@@ -1692,5 +1743,92 @@ async fn reconcile_rpc_workers(
             }
         });
         workers.insert(ws_id, (worker_cancel, handle));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "dev-custody")]
+    #[test]
+    fn desktop_e2ee_pairing_is_scoped_to_live_calls_and_prepared_sessions() {
+        use loro_e2ee_core::ProtocolProfile;
+        use loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+
+        let data = tempfile::tempdir().unwrap();
+        let env = HostEnv::from_lookup(|key| {
+            (key == lody_env::keys::LODY_DATA_DIR)
+                .then(|| data.path().to_string_lossy().into_owned())
+        })
+        .unwrap();
+        let (profile, _) =
+            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        let open = || {
+            let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+            let mut config = E2eeMachineControllerConfig::new(
+                profile.clone(),
+                data.path().to_owned(),
+                "machine",
+                clock.clone(),
+            );
+            config.custody_mode = ControllerCustodyMode::DeterministicDev;
+            let controller = E2eeMachineLifecycleController::new(config).unwrap();
+            ControllerLocalControlAdapter::new(Arc::new(controller), clock)
+        };
+        let control = open();
+        let first = control.begin_pairing("ws".into());
+        let second = control.begin_pairing("ws".into());
+        drop(first);
+        assert!(control.is_workspace_encrypted("ws"));
+        assert!(!control.is_workspace_encrypted("other"));
+        drop(second);
+        assert!(!control.is_workspace_encrypted("ws"));
+
+        let approver = NodeDeviceSecrets {
+            transport_seed: [1; 32],
+            encryption_seed: [2; 32],
+            signature_seed: [3; 32],
+        }
+        .derive_identity(&ProtocolProfile::LODY_V1)
+        .unwrap();
+        control
+            .handle_local_e2ee_pairing(json!({
+                "type": "prepare", "version": 2, "machineId": "machine",
+                "accountId": "account", "workspaceId": "ws",
+                "genesisHash": "ab".repeat(32), "checkpointHash": "ab".repeat(32),
+                "checkpointPosition": 0, "membershipId": "cd".repeat(16),
+                "pairingSessionId": "ef".repeat(16),
+                "approverDeviceId": hex::encode(approver.device_id),
+                "approverSigningPublicKey": hex::encode(approver.signing_public_key),
+            }))
+            .unwrap();
+        assert!(control.is_workspace_encrypted("ws"));
+        drop(control);
+        // A new controller has no pending session even though the sealed file remains.
+        assert!(!open().is_workspace_encrypted("ws"));
+    }
+
+    #[test]
+    fn desktop_e2ee_uses_convex_for_control_and_preserves_worker_identity() {
+        let data = tempfile::tempdir().unwrap();
+        let env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data.path().to_string_lossy().into_owned()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://worker.example".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://site.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let (profile, _) =
+            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        assert_eq!(profile.server_origin, "https://worker.example");
+        assert_eq!(profile.discovery.control_api_url, "https://convex.example");
+        assert_eq!(profile.discovery.auth_issuer_url, "https://site.example");
+        assert_eq!(
+            profile.discovery.streams_sync_url.as_deref(),
+            Some("https://worker.example")
+        );
     }
 }

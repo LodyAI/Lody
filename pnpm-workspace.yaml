@@ -289,6 +289,9 @@ packageExtensions:
 packageManagerStrictVersion: true
 
 patchedDependencies:
+  '@loro-dev/streams-crdt@0.26.2': patches/@loro-dev__streams-crdt@0.26.2.patch
+  '@loro-dev/streams-client@0.17.2': patches/@loro-dev__streams-client@0.17.2.patch
+  'loro-repo@0.29.2': patches/loro-repo@0.29.2.patch
   '@better-auth/api-key@1.7.29': patches/@better-auth__api-key@1.7.29.patch
   '@lobehub/streamdown@1.4.0': patches/@lobehub__streamdown@1.4.0.patch
   '@pierre/diffs@1.6.1': patches/@pierre__diffs@1.6.1.patch

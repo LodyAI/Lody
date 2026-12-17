@@ -65,6 +65,9 @@ pub struct PullRequestReference {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<String>,
+    /// GitHub merge state: `c` clean, `b` blocked, `d` conflicts, `h` behind, `u` unstable,
+    /// `q` in the merge queue. `q` is emitted only while `status` is `open`; `status` itself
+    /// never carries a queued value, so a client that ignores unknown merge codes shows Open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<String>,
 }
@@ -1420,13 +1423,17 @@ fn pull_request_references(
             .and_then(Value::as_str)
             .filter(|s| matches!(*s, "s" | "f" | "p" | "e" | "x"))
             .map(ToOwned::to_owned);
+        let status = lifecycle_status(meta, &parts.repository, parts.number)
+            .unwrap_or_else(|| raw_status.to_string());
+        // `q` (in GitHub's merge queue) only describes an open PR: a merged or closed
+        // lifecycle wins over a stale queue mark, matching `resolveSessionPullRequestDisplayStatus`.
         let merge = state_entry
             .and_then(|e| e.get("m"))
             .and_then(Value::as_str)
-            .filter(|m| matches!(*m, "c" | "b" | "d" | "h" | "u"))
+            .filter(|m| {
+                matches!(*m, "c" | "b" | "d" | "h" | "u") || (*m == "q" && status == "open")
+            })
             .map(ToOwned::to_owned);
-        let status = lifecycle_status(meta, &parts.repository, parts.number)
-            .unwrap_or_else(|| raw_status.to_string());
         refs.push(PullRequestReference {
             url: parts.url,
             repository: parts.repository,
@@ -2796,6 +2803,42 @@ pub fn build_catalog_status_view(
         sections_loaded: ctx.sections_loaded,
         parents: Some(parents),
     }
+}
+
+/// Whether `session_id` appears in `layout` (as a root or nested child row).
+pub fn status_view_layout_contains(layout: &StatusViewLayout, session_id: &str) -> bool {
+    let in_rows = |rows: &[StatusViewRow]| {
+        rows.iter()
+            .any(|row| row.id == session_id || row.children.iter().any(|c| c.id == session_id))
+    };
+    layout.pinned.iter().any(|section| in_rows(&section.rows))
+        || in_rows(&layout.focus)
+        || in_rows(&layout.later)
+        || in_rows(&layout.settled)
+}
+
+/// Visible sub-conversation row ids rendered under `session_id` in the same
+/// Status view partition (same Focus / Later / Settled tier, or same Pinned
+/// section). A nested row has none of its own.
+pub fn status_view_visible_child_ids(layout: &StatusViewLayout, session_id: &str) -> Vec<String> {
+    let mut lists: Vec<&[StatusViewRow]> = Vec::with_capacity(layout.pinned.len() + 3);
+    for section in &layout.pinned {
+        lists.push(&section.rows);
+    }
+    lists.push(&layout.focus);
+    lists.push(&layout.later);
+    lists.push(&layout.settled);
+    for rows in lists {
+        for row in rows {
+            if row.id == session_id {
+                return row.children.iter().map(|child| child.id.clone()).collect();
+            }
+            if row.children.iter().any(|child| child.id == session_id) {
+                return Vec::new();
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

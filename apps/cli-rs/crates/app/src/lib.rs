@@ -1277,6 +1277,33 @@ pub trait LocalE2eeControlPort: Send + Sync {
             "e2ee_attachment_unavailable",
         ))
     }
+
+    /// Uploads one opaque encrypted Today image chunk (`today-assets/:assetId/chunks/:n`).
+    fn put_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+        _ciphertext: &[u8],
+    ) -> PortResult<()> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
+
+    /// Downloads one opaque encrypted Today image chunk.
+    fn get_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
 }
 
 pub trait ApplicationService: Send + Sync {
@@ -1626,23 +1653,6 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
-    /// Same-machine `mcp/authentication` (`status`, `configure`, `signout`, ...). Local IPC
-    /// only: never reachable from the encrypted feature channel. Credentials stay in the OS
-    /// vault; `requesterUserId` must be this machine's authenticated account.
-    fn mcp_local_authentication(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _params: Value,
-    ) -> PortResult<Value> {
-        Err(PortError::capability_unavailable("mcpLocalAuthentication"))
-    }
-
-    /// Same-machine `mcp/list-tools` for one server definition, with this machine's local
-    /// credentials when `requesterUserId` is its authenticated account.
-    fn mcp_list_tools(&self, _workspace_id: &WorkspaceId, _params: Value) -> PortResult<Value> {
-        Err(PortError::capability_unavailable("mcpToolDiscovery"))
-    }
-
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
     fn today_read(
         &self,
@@ -1721,5 +1731,18 @@ pub trait ApplicationService: Send + Sync {
                 "unexpected schedule proposal response",
             )),
         }
+    }
+
+    /// Handles extended Code Collab and File Preview v3 RPCs (`file/list-dir`, `file/preview`,
+    /// `file/download-chunk`, `code-collab/open-{current,all-changes,turn}-diff`).
+    fn code_collab_extended_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _owner_session_id_hint: Option<&str>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("codeCollabRpc"))
     }
 }

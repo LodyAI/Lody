@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import { leaseE2eeIdentity } from '@lody/shared/node/e2ee-identity';
-import { clearCachedCliE2eeKeyring, makeCliE2eeCustody, type MachineKeyring } from './custody';
+import { makeCliE2eeCustody } from './custody';
 import { CLI_E2EE_REMOTE_ACTIVATION_FILE, cliE2eeIdentityDirectory } from './retained-binding';
 import {
   acquirePairingMutex,
@@ -205,7 +205,6 @@ export async function wipeRevokedRoost(directory: string, receipt: DeviceRevoked
 export async function eraseRemovedWorkspace(options: {
   accountId: string;
   workspaceId: string;
-  keyring?: MachineKeyring;
   expectedSigningPublicKey?: string;
 }): Promise<boolean> {
   const directory = cliE2eeIdentityDirectory(options.accountId, options.workspaceId);
@@ -239,7 +238,6 @@ export async function eraseRemovedWorkspace(options: {
             Effect.gen(function* () {
               const custody = yield* makeCliE2eeCustody({
                 directory: join(directory, 'custody'),
-                keyring: options.keyring,
               });
               const { Bytes } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
               const genesis = yield* Effect.fromResult(
@@ -264,7 +262,6 @@ export async function eraseRemovedWorkspace(options: {
           });
           for (const name of ['custody', 'runtime'])
             await rm(join(directory, name), { recursive: true, force: true });
-          clearCachedCliE2eeKeyring(join(directory, 'custody'));
           for (const name of [
             CLI_E2EE_REMOTE_ACTIVATION_FILE,
             'remote-bootstrap.json',

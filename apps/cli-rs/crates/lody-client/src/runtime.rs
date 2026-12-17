@@ -72,6 +72,10 @@ pub enum RuntimeRpcMethod {
     LocalProjects,
     ProjectGroups,
     AgentProviders,
+    AgentProviderOperation,
+    AgentProviderDetail,
+    AgentProviderProbe,
+    AgentProviderAuth,
     AgentRoles,
     McpCatalog,
     OpenSession,
@@ -128,6 +132,8 @@ pub enum RuntimeRpcMethod {
     SessionPreview,
     SessionWorkspacePath,
     UnlinkPullRequest,
+    InspectProposal,
+    DecideProposal,
     Schedules,
     ScheduleDetail,
     ScheduleCommand,
@@ -163,6 +169,10 @@ impl RuntimeRpcMethod {
             "localProjects" => Self::LocalProjects,
             "projectGroups" => Self::ProjectGroups,
             "agentProviders" => Self::AgentProviders,
+            "agentProviderOperation" => Self::AgentProviderOperation,
+            "agentProviderDetail" => Self::AgentProviderDetail,
+            "agentProviderProbe" => Self::AgentProviderProbe,
+            "agentProviderAuth" => Self::AgentProviderAuth,
             "agentRoles" => Self::AgentRoles,
             "mcpCatalog" => Self::McpCatalog,
             "openSession" => Self::OpenSession,
@@ -219,6 +229,8 @@ impl RuntimeRpcMethod {
             "sessionPreview" => Self::SessionPreview,
             "sessionWorkspacePath" => Self::SessionWorkspacePath,
             "unlinkPullRequest" => Self::UnlinkPullRequest,
+            "inspectProposal" => Self::InspectProposal,
+            "decideProposal" => Self::DecideProposal,
             "schedules" => Self::Schedules,
             "scheduleDetail" => Self::ScheduleDetail,
             "scheduleCommand" => Self::ScheduleCommand,
@@ -246,7 +258,8 @@ impl RuntimeRpcMethod {
             | Self::RequestCatalog
             | Self::CreationOptions
             | Self::ProjectGroups
-            | Self::AgentProviders
+            | Self::AgentProviderDetail
+            | Self::InspectProposal
             | Self::AgentRoles
             | Self::McpCatalog
             | Self::OpenSession
@@ -296,6 +309,10 @@ impl RuntimeRpcMethod {
             | Self::SetSessionOwner
             | Self::SetTabClosed
             | Self::UnlinkPullRequest
+            | Self::AgentProviderOperation
+            | Self::AgentProviderProbe
+            | Self::AgentProviderAuth
+            | Self::DecideProposal
             | Self::ScheduleCommand
             | Self::StatusViewCommand => RuntimeRpcAccessClass::WorkspaceWrite,
 
@@ -303,6 +320,16 @@ impl RuntimeRpcMethod {
                 if matches!(
                     params.get("action").and_then(serde_json::Value::as_str),
                     Some("list" | "browseDir")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::AgentProviders => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    None | Some("list" | "reviewRead")
                 ) {
                     RuntimeRpcAccessClass::ReadOnly
                 } else {
@@ -471,7 +498,11 @@ pub struct LodyClientRuntime {
     session_sync: Arc<SessionSyncHub>,
     role_policy: RwLock<WorkspaceRolePolicy>,
     state: Mutex<RuntimePhase>,
+    provider_auth_flows: ProviderAuthFlows,
 }
+
+/// Agent sign-in flows by `flowId`: the flow's scope key and its last state.
+pub(crate) type ProviderAuthFlows = Arc<Mutex<BTreeMap<String, (String, serde_json::Value)>>>;
 
 impl LodyClientRuntime {
     /// Constructs a new [`LodyClientRuntime`] with explicit dependency injection.
@@ -525,6 +556,7 @@ impl LodyClientRuntime {
             session_sync,
             role_policy: RwLock::new(WorkspaceRolePolicy::ReadWrite),
             state: Mutex::new(RuntimePhase::Stopped),
+            provider_auth_flows: Arc::default(),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -587,6 +619,14 @@ impl LodyClientRuntime {
     /// Returns the injected [`ClientE2eeEngine`].
     pub fn e2ee_engine(&self) -> &Arc<dyn ClientE2eeEngine> {
         &self.e2ee_engine
+    }
+
+    pub(crate) fn host_bridge_arc(&self) -> Arc<dyn ClientHostBridge> {
+        Arc::clone(&self.host_bridge)
+    }
+
+    pub(crate) fn provider_auth_flows(&self) -> ProviderAuthFlows {
+        Arc::clone(&self.provider_auth_flows)
     }
 
     /// Returns the current active workspace, if any.

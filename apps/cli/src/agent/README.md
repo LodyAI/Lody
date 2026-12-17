@@ -17,7 +17,7 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
-| Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
+| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
 | Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
 
 ## Files
@@ -420,7 +420,8 @@ Lody. Only the complete Google sign-in URL is sent as progress, not device
 codes inferred from URL parameters or raw terminal output.
 Grok runs the official `login --device-auth`; Claude Code runs the official
 `auth login --claudeai` subscription flow. Codex ChatGPT runs official
-`login --device-auth`; managed API profiles use the existing secret-input interaction
+`login --device-auth`; managed API profiles use the existing secret-input interaction,
+owner-only private file storage (`codex-credential-vault.ts`, `0700` dir / `0600` atomic files),
 and a tools-free Responses probe. [Account profiles](../../../../specs/codex-account-profiles.md)
 owns isolation, generation rotation, concurrency and compatibility guarantees.
 Each new ChatGPT profile lets Codex use its native credential-storage default inside

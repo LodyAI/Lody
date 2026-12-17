@@ -333,6 +333,129 @@ fn mq_item<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|i| i["userTurnId"].as_str() == Some(id))
 }
 
+/// The last unfinished assistant turn, as `controlTurn` resolves it for a cancel.
+fn active_turn_id(raw: &Value) -> Option<String> {
+    raw["doc"]["history"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|e| {
+            (e["role"] == "assistant" && e["finished"] != true && !e["endedAt"].is_number())
+                .then(|| e["id"].as_str().map(str::to_owned))
+                .flatten()
+        })
+}
+
+/// A plaintext Web/mobile caller on the workspace Streams RPC: no session-control token.
+struct StreamsRpc<'a> {
+    http: &'a reqwest::Client,
+    rt: &'a tokio::runtime::Runtime,
+    worker: String,
+}
+
+impl StreamsRpc<'_> {
+    /// Returns the daemon's raw JSON-RPC reply (`result` or `error`).
+    fn call(&self, ws: &str, mid: &str, method: &str, params: Value) -> Result<Value, String> {
+        let enc = |s: &str| {
+            s.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect::<String>()
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        let id = format!("chat-turns-{}-{now_ms}", method.replace('/', "-"));
+        let reply_stream = format!("{ws}:rpc:res:chat-turns-{now_ms}");
+        let req_url = format!(
+            "{}/ds/lody/{}",
+            self.worker,
+            enc(&format!("{ws}:rpc:req:{mid}"))
+        );
+        let res_url = format!("{}/ds/lody/{}", self.worker, enc(&reply_stream));
+        let bearer = "parity-cloud-streams-token";
+        let body = json!({ "jsonrpc": "2.0", "rpcVersion": "1", "id": id, "method": method,
+            "workspaceId": ws, "machineId": mid, "replyTo": reply_stream,
+            "expiresAt": now_ms + 30_000, "params": params });
+        self.rt.block_on(async {
+            for u in [&req_url, &res_url] {
+                let r = self
+                    .http
+                    .put(u)
+                    .bearer_auth(bearer)
+                    .header("content-type", "application/json")
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !matches!(r.status().as_u16(), 200 | 201 | 409) {
+                    return Err(format!("PUT {u} -> {}", r.status()));
+                }
+            }
+            let head = self
+                .http
+                .get(format!("{res_url}?offset=now"))
+                .bearer_auth(bearer)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut offset = head
+                .headers()
+                .get("stream-next-offset")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("0")
+                .to_string();
+            let post = self
+                .http
+                .post(&req_url)
+                .bearer_auth(bearer)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !post.status().is_success() {
+                return Err(format!("POST {req_url} -> {}", post.status()));
+            }
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                let Ok(resp) = self
+                    .http
+                    .get(format!("{res_url}?offset={}&live=long-poll", enc(&offset)))
+                    .bearer_auth(bearer)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if let Some(next) = resp
+                    .headers()
+                    .get("stream-next-offset")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    offset = next.to_string();
+                }
+                let text = resp.text().await.unwrap_or_default();
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    let items = match serde_json::from_str(line).unwrap_or(Value::Null) {
+                        Value::Array(a) => a,
+                        other => vec![other],
+                    };
+                    if let Some(found) = items.into_iter().find(|i| i["id"] == id) {
+                        return Ok(found);
+                    }
+                }
+            }
+            Err(format!("rpc_timeout for {method}"))
+        })
+    }
+}
+
 #[test]
 #[ignore = "driven by selfhost_e2e_chat_turns, which owns the server and the CA trust"]
 fn chat_turns_journey() {
@@ -416,6 +539,11 @@ fn chat_turns_journey() {
     });
     let holds = tempfile::tempdir().expect("hold barriers");
     let mut checks = Checks::default();
+    let streams = StreamsRpc {
+        http: &http,
+        rt: &rt,
+        worker: url("workerUrl"),
+    };
     let create = |sid: &str, prompt: &str, roost: bool, extra: Value| {
         let mut params = json!({
             "workspaceId": ws, "sessionId": sid, "machineId": machine,
@@ -574,23 +702,114 @@ fn chat_turns_journey() {
         raw["doc"].get("cancelRequest").is_none_or(Value::is_null),
         format!("cancelRequest={}", raw["doc"]["cancelRequest"]),
     );
-    let honest = match &steered {
-        Ok(r) if r["state"] == "applied" => events
-            .try_wait(|| {
-                history_has_user(&session_raw(&client, &ws, sid_a), steer_id).then_some(())
-            })
-            .is_some(),
-        Ok(r) => r["state"] == "not_applied",
-        // An explicit refusal is honest; plaintext remote steer still needs a
-        // cloud-issued session-control token this client does not mint yet.
-        Err(_) => true,
-    };
     eprintln!("[chat-turns] controlTurn(steer) -> {steered:?}");
+    // Plaintext Web/mobile steer carries no session-control token, as with the TS CLI.
+    let applied = steered.as_ref().is_ok_and(|r| r["state"] == "applied")
+        && mq_item(&raw, steer_id).is_none();
     checks.check(
-        "controlTurn(steer) reports applied only when the daemon took the steer",
-        honest,
+        "plaintext controlTurn(steer) without requestToken steers the running turn",
+        applied,
         format!("{steered:?}"),
     );
+    let steered_entry = raw["doc"]["history"].as_array().and_then(|h| {
+        h.iter()
+            .rfind(|e| e["role"] == "user" && e["id"].as_str() == Some(steer_id))
+    });
+    let steer_persisted = steered_entry.is_some_and(|e| {
+        matches!(e["status"].as_str(), Some("processing" | "handled"))
+            && e["read"] == true
+            && e["finished"] == true
+            && e["userId"].as_str() == Some(user.as_str())
+            && e["fileDiff"].is_array()
+            && e["author"]["kind"] == "human"
+            && e["author"]["userId"].as_str() == Some(user.as_str())
+            && e["items"][0]["type"] == "text"
+            && e["items"][0]["text"] == "Steer into the running turn"
+            && e["inputConfig"]["_lodyDeliveryKind"] == "steer"
+    }) && raw["doc"]["humanInputReceipts"][steer_id]["userId"].as_str()
+        == Some(user.as_str())
+        && raw["doc"]["lodySteerLinks"][steer_id]["targetId"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+        && raw["doc"]["lodySteerLinks"][steer_id]["mode"] == "native";
+    checks.check(
+        "controlTurn(steer) persists steered user entry in Loro history, receipt, and steer link",
+        steer_persisted,
+        format!(
+            "entry={steered_entry:?} receipt={} link={}",
+            raw["doc"]["humanInputReceipts"][steer_id], raw["doc"]["lodySteerLinks"][steer_id]
+        ),
+    );
+    let spoof_id = "0f1e2d3c-4b5a-4968-8776-655443322106";
+    must(
+        &client,
+        "sendTurn",
+        json!({ "sessionId": sid_a, "machineId": machine, "id": spoof_id,
+                "text": "Spoofed steer" }),
+    );
+    let stale_steer = call(
+        &client,
+        "controlTurn",
+        json!({ "action": "steer", "sessionId": sid_a, "machineId": machine,
+                "turnId": "00000000-0000-0000-0000-000000000000", "messageId": spoof_id }),
+    );
+    let raw_after_stale = session_raw(&client, &ws, sid_a);
+    checks.check(
+        "rejected controlTurn(steer) keeps queued item and leaves no orphan steer history",
+        stale_steer
+            .as_ref()
+            .is_ok_and(|r| r["state"] == "not_applied")
+            && mq_item(&raw_after_stale, spoof_id).is_some()
+            && !history_has_user(&raw_after_stale, spoof_id)
+            && raw_after_stale["doc"]["humanInputReceipts"]
+                .get(spoof_id)
+                .is_none_or(Value::is_null)
+            && raw_after_stale["doc"]["lodySteerLinks"]
+                .get(spoof_id)
+                .is_none_or(Value::is_null),
+        format!(
+            "stale={stale_steer:?} history_has={} mq_present={}",
+            history_has_user(&raw_after_stale, spoof_id),
+            mq_item(&raw_after_stale, spoof_id).is_some()
+        ),
+    );
+    let active = active_turn_id(&session_raw(&client, &ws, sid_a)).unwrap_or_default();
+    let spoofed = streams.call(
+        &ws,
+        &machine,
+        "session/steer",
+        json!({ "sessionId": sid_a, "expectedTurnId": active, "userTurnId": spoof_id,
+                "userId": "intruder-user", "timestamp": "2026-12-17T00:00:00.000Z",
+                "inputConfig": {} }),
+    );
+    checks.check(
+        "plaintext session/steer naming another userId is refused",
+        spoofed.as_ref().is_ok_and(|r| r.get("error").is_some())
+            && !history_has_user(&session_raw(&client, &ws, sid_a), spoof_id),
+        format!("{spoofed:?}"),
+    );
+
+    // v2 machines take preview control over workspace RPC directly (WebView `webRpc`).
+    let target = json!({ "protocol": "http", "host": "127.0.0.1", "port": 47_831, "path": "/" });
+    for action in ["create", "status", "revoke"] {
+        let reply = call(
+            &client,
+            "sessionPreview",
+            json!({ "sessionId": sid_a, "userId": user, "action": action, "target": target }),
+        );
+        eprintln!("[chat-turns] sessionPreview({action}) -> {reply:?}");
+        let reached = match &reply {
+            // Normalized `ControlResult`, never the raw daemon response.
+            Ok(r) => r.get("type").is_none() && r.get("success").is_none(),
+            // The daemon's own verdict, not a client-side stub.
+            Err(e) => !e.contains("unsupported_method"),
+        };
+        checks.check(
+            &format!("plaintext sessionPreview({action}) reaches the daemon over v2 RPC"),
+            reached,
+            format!("{reply:?}"),
+        );
+    }
     std::fs::write(hold_a.join("release"), b"go").expect("release loro hold");
     events.try_wait(|| {
         let raw = session_raw(&client, &ws, sid_a);
@@ -617,6 +836,11 @@ fn chat_turns_journey() {
         "conversationShareMessages extracts turn text from items",
         share_msgs.iter().any(|m| {
             m["role"] == "user" && m["text"].as_str().is_some_and(|t| t.contains("Loro hold"))
+        }) && share_msgs.iter().any(|m| {
+            m["role"] == "user"
+                && m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Steer into the running turn"))
         }) && share_msgs
             .iter()
             .any(|m| m["role"] == "assistant" && m["text"].as_str().is_some_and(|t| !t.is_empty())),
@@ -661,6 +885,49 @@ fn chat_turns_journey() {
             meta.get("parentConversationId")
         ),
     );
+
+    // 3b. Plaintext session/cancel without a requestToken stops the owner's running turn.
+    let sid_c = "6b2f6c1e-1d4a-4e0b-9a51-0c1d2e3f4a06";
+    let hold_c = holds.path().join("loro-cancel");
+    create(
+        sid_c,
+        &hold_prompt(&hold_c, "Cancel hold"),
+        false,
+        json!({}),
+    );
+    checks.check(
+        "loro cancel hold turn started",
+        wait_entered(&events, &hold_c),
+        "hold barrier never entered",
+    );
+    let turn_c = events
+        .try_wait(|| active_turn_id(&session_raw(&client, &ws, sid_c)))
+        .unwrap_or_default();
+    let spoofed = streams.call(
+        &ws,
+        &machine,
+        "session/cancel",
+        json!({ "sessionId": sid_c, "turnId": turn_c, "userId": "intruder-user" }),
+    );
+    checks.check(
+        "plaintext session/cancel naming another userId is refused",
+        spoofed.as_ref().is_ok_and(|r| r.get("error").is_some()),
+        format!("{spoofed:?}"),
+    );
+    let cancelled = streams.call(
+        &ws,
+        &machine,
+        "session/cancel",
+        json!({ "sessionId": sid_c, "turnId": turn_c, "pauseInbox": true }),
+    );
+    checks.check(
+        "plaintext session/cancel without requestToken cancels the running turn",
+        cancelled
+            .as_ref()
+            .is_ok_and(|r| r["result"]["success"] == true),
+        format!("{cancelled:?}"),
+    );
+    std::fs::write(hold_c.join("release"), b"go").expect("release cancel hold");
 
     // 4. Encrypted workspace: a member turn carries this device's signed ExecutionIntentV2.
     let created = must(

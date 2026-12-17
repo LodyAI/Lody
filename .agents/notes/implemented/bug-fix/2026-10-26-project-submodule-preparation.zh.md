@@ -12,6 +12,12 @@ Translation: current
 
 ## 责任与证据
 
+本文部分内容已被[未选子模块按需初始化决定](../simplification/2026-12-17-lazy-project-unselected-submodules.zh.md)取代：
+`initializeMissingProjectSubmodules`、`findProjectSubmoduleReference` 以及针对未选后代子模块的
+迫切初始化和对象借用路径随后已被移除，改为由 Agent 按需初始化。针对部分克隆、浅克隆和
+linked worktree 的 `canReferenceProjectRepository` 校验，以及未物化子模块的归档和恢复保证，
+继续适用于已配置的子模块 Member。
+
 所属设计见[项目组决定](../../proposed/architecture/2026-10-16-multi-repo-projects.zh.md)。本次检查的源码版本为 `274d74a724de7bfb42c6ff0685c52c0abce7d487`，也核对了已安装桌面版本使用相同的命令构造。本文不包含捕获的对话或机器记录。
 
 ### 部分克隆不是完整的对象参考库
@@ -49,7 +55,10 @@ Translation: current
 
 对象参考检查扩展已有的原生 Effect 工作流。迁移清单中的 manager 修改、setup 和 GC 仍有未完成的 Promise 依赖，本修复保留原有所有者及已登记的 Legacy Git 边界，不声称完成更大的生命周期迁移，也不改变迁移依赖清单。
 
-## 未选为成员的后代复用对象
+## 未选为成员的后代复用对象（已移除）
+
+> 已被[未选子模块按需初始化决定](../simplification/2026-12-17-lazy-project-unselected-submodules.zh.md)取代：
+> 项目物化阶段不再初始化未选为成员的子模块。下文保留移除前对象借用机制的历史记录。
 
 未选为成员的子模块原来始终使用普通递归 clone，即使本地父仓库已经包含完整副本。
 现在对应源路径也使用 `--reference` / `--dissociate`；原有远端和 gitlink 仍然决定

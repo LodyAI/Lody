@@ -16,9 +16,10 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 mod diff;
+mod file_and_diff;
 
 /// An authorized session file root.
-struct ResolvedCodeCollabSession {
+pub(super) struct ResolvedCodeCollabSession {
     owner_session_id: String,
     root: PathBuf,
     /// `Branch` for worktree and repository sessions, `Uncommitted` otherwise.
@@ -43,14 +44,33 @@ impl RuntimeCodeCollabRpc {
         root_id: Option<&str>,
     ) -> PortResult<CodeCollabRpcResult<(String, PathBuf)>> {
         Ok(self
-            .resolve_session(
+            .resolve_session_with_policy(
                 caller,
                 workspace_id,
                 session_id,
                 owner_session_id_hint,
                 root_id,
+                false,
             )?
             .map(|r| (r.owner_session_id, r.root)))
+    }
+
+    pub(super) fn resolve_session_extended(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        owner_session_id_hint: Option<&str>,
+        root_id: Option<&str>,
+    ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
+        self.resolve_session_with_policy(
+            caller,
+            workspace_id,
+            session_id,
+            owner_session_id_hint,
+            root_id,
+            true,
+        )
     }
 
     fn resolve_session(
@@ -61,7 +81,26 @@ impl RuntimeCodeCollabRpc {
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
     ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
-        if let Err(err) = authorize_caller(caller, workspace_id) {
+        self.resolve_session_with_policy(
+            caller,
+            workspace_id,
+            session_id,
+            owner_session_id_hint,
+            root_id,
+            false,
+        )
+    }
+
+    fn resolve_session_with_policy(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        owner_session_id_hint: Option<&str>,
+        root_id: Option<&str>,
+        allow_remote_member: bool,
+    ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
+        if let Err(err) = authorize_caller(caller, workspace_id, allow_remote_member) {
             return Ok(Err(err));
         }
 
@@ -397,6 +436,32 @@ impl RuntimeCodeCollabRpc {
             "Session chat workspace directory is unavailable.",
         ))
     }
+
+    pub(super) fn list_dir_extended(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        owner_session_id_hint: Option<&str>,
+        path: &str,
+        limit: Option<usize>,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabListDirOk>> {
+        let resolved = match self.resolve_session_extended(
+            caller,
+            workspace_id,
+            session_id,
+            owner_session_id_hint,
+            None,
+        )? {
+            Ok(resolved) => resolved,
+            Err(err) => return Ok(Err(err)),
+        };
+        Ok(self
+            .runtime
+            .deps
+            .worktree
+            .code_collab_list_dir(&resolved.root, path, limit, None))
+    }
 }
 
 impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
@@ -679,6 +744,7 @@ fn parse_readonly_meta(fields: serde_json::Map<String, Value>) -> ReadonlySessio
 fn authorize_caller(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
+    allow_remote_member: bool,
 ) -> CodeCollabRpcResult<()> {
     match caller {
         VerifiedPrincipal::LocalHost { .. } => Ok(()),
@@ -697,11 +763,15 @@ fn authorize_caller(
             }
         }
         VerifiedPrincipal::ConnectedMember { .. } | VerifiedPrincipal::EncryptedMember { .. } => {
-            Err(CodeCollabRpcError::new(
-                CodeCollabErrorCode::PermissionDenied,
-                "Remote principal is not permitted on local Code Collab RPC.",
-            )
-            .with_retryable(false))
+            if allow_remote_member {
+                Ok(())
+            } else {
+                Err(CodeCollabRpcError::new(
+                    CodeCollabErrorCode::PermissionDenied,
+                    "Remote principal is not permitted on local Code Collab RPC.",
+                )
+                .with_retryable(false))
+            }
         }
     }
 }

@@ -51,6 +51,7 @@ import {
   MACHINE_PROTOCOL_CAPABILITIES,
   planStatusViewCommand,
   resolveSessionEffectiveUnreadAt,
+  resolveSessionOperationTargetsFromMetas,
   resolveSessionTreeParentId,
   validateSetParentConversation,
   type StatusViewCommand,
@@ -62,15 +63,24 @@ import { usePostHog } from '@/lib/posthog-context';
 // Default import: `debug` is CJS. Named `{ debug }` breaks Vite 8 / TanStack
 // module-runner interop used by site-docs SSR (UNEXPECTED named-export error).
 import debug from 'debug';
+import { toast } from '@/lib/toast';
+import i18next from 'i18next';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
+import {
+  buildStatusViewSessionsWithPresence,
+  readActiveStatusViewState,
+} from '@/atoms/status-view-state';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
 } from '@/atoms/session-run-config-drafts';
 import {
+  readWarmArchiveTreeTargets,
   setDocMetaByRoomIdAtom,
   sessionMetaCacheAtom,
   sessionMetaCountAtom,
+  type RepoArchiveTreeTargets,
 } from '@/atoms/doc-meta';
 import {
   addRpcDeliveredTurn,
@@ -409,7 +419,7 @@ export type SessionActions = {
   /** Archives contained Tabs; opened Sessions only with `includeOpenedSessions`. */
   archiveSession: (
     sessionId: SessionId,
-    options?: { includeOpenedSessions?: boolean }
+    options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
   ) => Promise<void>;
   setTreeCollaborationStopped: (sessionId: SessionId, stopped: boolean) => Promise<void>;
   setSessionTabClosed: (sessionId: SessionId, closed: boolean) => Promise<void>;
@@ -1172,7 +1182,10 @@ export function useSessionActions(): SessionActions {
   );
 
   const archiveSession = useCallback(
-    async (sessionId: SessionId, options?: { includeOpenedSessions?: boolean }) => {
+    async (
+      sessionId: SessionId,
+      options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
+    ) => {
       const includeOpenedSessions = options?.includeOpenedSessions === true;
       log('[session-archive] start', { sessionId, includeOpenedSessions });
       if (!runtime) {
@@ -1198,7 +1211,14 @@ export function useSessionActions(): SessionActions {
         }
       }
       const operation = includeOpenedSessions ? 'archive-tree' : 'archive';
-      const archiveTargets = await runtime.readSessionOperationTargets(sessionId, operation);
+      const prefetched = options?.prefetchedTargets;
+      const archiveTargets =
+        prefetched &&
+        prefetched.runtime === runtime &&
+        prefetched.rootId === sessionId &&
+        !includeOpenedSessions
+          ? resolveSessionOperationTargetsFromMetas(prefetched.targets, sessionId, 'archive')
+          : await runtime.readSessionOperationTargets(sessionId, operation);
       await assertCanManageSessions(archiveTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before archiving');
@@ -1259,10 +1279,38 @@ export function useSessionActions(): SessionActions {
       } finally {
         // Start persistence now rather than after the meta debounce; nothing waits
         // for it, so unrelated dirty documents never delay the archive.
-        void runtime.repo.flush().catch((error: unknown) => {
-          recordClientError('session.archive_flush_failed', error, { sessionId }, 'warn');
-        });
+        const flushToastId = `archive-flush-failed:${sessionId}`;
+        let showedFlushError = false;
+        const flushArchive = () => {
+          void runtime.repo.flush().then(
+            () => {
+              if (showedFlushError) {
+                showedFlushError = false;
+                toast.dismiss(flushToastId);
+              }
+            },
+            (error: unknown) => {
+              recordClientError('session.archive_flush_failed', error, { sessionId }, 'warn');
+              if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+              showedFlushError = true;
+              toast.error(i18next.t('archive.saveFailed', 'Could not save archive to disk'), {
+                id: flushToastId,
+                description: error instanceof Error ? error.message : String(error),
+                duration: 10_000,
+                action: {
+                  label: i18next.t('common.retry', 'Retry'),
+                  onClick: () => {
+                    if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+                    flushArchive();
+                  },
+                },
+              });
+            }
+          );
+        };
+        flushArchive();
       }
+
       log('[session-archive] archived', {
         sessionId,
         targetSessionIds: archiveTargets.map((session) => session.id),
@@ -1368,7 +1416,7 @@ export function useSessionActions(): SessionActions {
     async (sessionId: SessionId, includeOpened: boolean): Promise<SessionMeta[]> => {
       if (!runtime) throw new Error('Runtime not ready');
       if (includeOpened) {
-        const tree = await runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+        const tree = [...(await readWarmArchiveTreeTargets(store, runtime, sessionId))];
         if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
           throw new Error('Workspace changed during session operation');
         }
@@ -1397,18 +1445,20 @@ export function useSessionActions(): SessionActions {
       }
       if (managed.length > 0) await assertCanManageSessions(managed);
       if (preferred.length > 0) await assertReadablePreferences(preferred);
-      for (const write of writes) {
-        if (write.type === 'session') {
-          await runtime.writer.upsertDocMeta(
-            getSessionRoomId(write.sessionId as SessionId),
-            statusViewPatchToMeta(write.patch) as RepoDocMetaPatch
-          );
-        } else if (write.type === 'putSection') {
-          await writeWorkspacePinSection(runtime, write.section);
-        } else {
-          await deleteWorkspacePinSection(runtime, write.sectionId);
-        }
-      }
+      await Promise.all(
+        writes.map((write) => {
+          if (write.type === 'session') {
+            return runtime.writer.upsertDocMeta(
+              getSessionRoomId(write.sessionId as SessionId),
+              statusViewPatchToMeta(write.patch) as RepoDocMetaPatch
+            );
+          }
+          if (write.type === 'putSection') {
+            return writeWorkspacePinSection(runtime, write.section);
+          }
+          return deleteWorkspacePinSection(runtime, write.sectionId);
+        })
+      );
     },
     [runtime, assertCanManageSessions, assertReadablePreferences]
   );
@@ -1417,12 +1467,28 @@ export function useSessionActions(): SessionActions {
     async (requested: StatusViewCommand, state?: StatusViewState) => {
       if (!runtime) throw new Error('Runtime not ready');
       let command = requested;
-      const base = state ?? emptyStatusViewState();
+      const isVisiblePartitionCommand = command.type === 'snooze' || command.type === 'settle';
+      const commandSessionId = 'sessionId' in command ? command.sessionId : undefined;
+      const activeVisibleState =
+        !state && isVisiblePartitionCommand
+          ? readActiveStatusViewState(store, runtime.workspaceId)
+          : null;
+      const base =
+        state ??
+        (activeVisibleState &&
+        commandSessionId !== undefined &&
+        activeVisibleState.sessions.some((session) => session.id === commandSessionId)
+          ? activeVisibleState
+          : emptyStatusViewState());
       const listed = new Set(base.sessions.map((session) => session.id));
       let reached: SessionMeta[] = [];
       switch (command.type) {
         case 'snooze':
         case 'settle':
+          if (!listed.has(command.sessionId)) {
+            reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+          }
+          break;
         case 'moveToFocus':
           reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
           break;
@@ -1458,9 +1524,18 @@ export function useSessionActions(): SessionActions {
         default:
           break;
       }
-      const related = statusViewSessionsFromMetas(reached, {
-        keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
-      }).filter((session) => !listed.has(session.id));
+      const related = (
+        isVisiblePartitionCommand
+          ? buildStatusViewSessionsWithPresence(
+              reached,
+              store.get(lodyPresenceStatesAtom),
+              store.get(lodyPresenceNowMsAtom),
+              { keepArchivedId: 'sessionId' in command ? command.sessionId : undefined }
+            )
+          : statusViewSessionsFromMetas(reached, {
+              keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
+            })
+      ).filter((session) => !listed.has(session.id));
       const writes = planStatusViewCommand(
         { ...base, related: [...(base.related ?? []), ...related] },
         command,

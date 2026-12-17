@@ -1,6 +1,7 @@
 import { getAppOriginForUrlParsing, getAppShareOrigin, getAppShareUrl } from '@/lib/app-location';
 import { readPastedSessionLink } from '@/lib/session-deep-link';
 import { parseSessionTabSearch } from './session-tab-url';
+import { parseTodayLink, parseTodayWebUrl, type TodayLink } from '@lody/shared/session-link';
 
 const DEFAULT_APP_SITE_ORIGIN = 'https://lody.ai';
 
@@ -156,4 +157,21 @@ export function buildAppSessionUrl(workspaceSlug: string, sessionId: string): st
   const id = sessionId.trim();
   if (!slug || !id) return '';
   return getAppShareUrl(`/${slug}/sessions/${id}`);
+}
+
+/**
+ * A Today address in either form: `lody://today/…`, or the https form from a
+ * trusted origin (`lody.ai`, its subdomains, or `trustedOrigins`, by default
+ * this app's origins). Contract: .agents/docs/today-rich-nodes.md §2.
+ */
+export function parseAnyTodayLink(
+  raw: string,
+  trustedOrigins: readonly string[] = getAppSessionUrlOrigins()
+): TodayLink | null {
+  const link = parseTodayLink(raw);
+  if (link) return link;
+  const web = parseTodayWebUrl(raw, trustedOrigins);
+  if (!web) return null;
+  const { workspaceSlug: _slug, ...rest } = web;
+  return rest;
 }

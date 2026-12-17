@@ -1,6 +1,6 @@
 //! E2EE core security and wire-format primitives shared across Lody client and host layers:
 //! - [`execution_intent`][] — `ExecutionIntentV2` (ECDSA-P384 + 170B / 227-char canonical encoding + ECMA canonical JSON)
-//! - [`machine_custody`][] — lazy machine KEK custody (OS keystore / owner-only file fallback / non-release `dev-custody`)
+//! - [`machine_custody`][] — lazy machine KEK custody (owner-only private file custody / non-release `dev-custody`)
 //! - [`machine_pairing`][] — Local + Remote Machine Pairing v2 codecs, `possess/v3` evidence, claim MAC, and bootstrap verification
 //! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
 //! - [`retained_binding`][] — `binding.json` anti-downgrade classifier and atomic persistence
@@ -23,12 +23,13 @@ use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro_e2ee_core::{CborError, HpkeError, PqSigError};
 
 pub use encrypted_attachment::{
-    AttachmentContext, ENCRYPTED_ATTACHMENT_AAD_DOMAIN, ENCRYPTED_ATTACHMENT_CHUNK_BYTES,
-    ENCRYPTED_ATTACHMENT_IMAGE_ALLOWED_MIME_TYPES, ENCRYPTED_ATTACHMENT_IMAGE_MAX_BYTES,
-    ENCRYPTED_ATTACHMENT_MAX_BYTES, ENCRYPTED_ATTACHMENT_MAX_PARTS, ENCRYPTED_ATTACHMENT_TAG_BYTES,
-    ENCRYPTED_ATTACHMENT_VERSION, EncryptedAttachmentChunk, EncryptedAttachmentDecryptor,
-    EncryptedAttachmentEncryptor, EncryptedAttachmentKind, EncryptedAttachmentManifest,
-    attachment_chunk_aad, attachment_chunk_iv, strip_encrypted_attachment_metadata,
+    AttachmentAadContext, AttachmentContext, ENCRYPTED_ATTACHMENT_AAD_DOMAIN,
+    ENCRYPTED_ATTACHMENT_CHUNK_BYTES, ENCRYPTED_ATTACHMENT_IMAGE_ALLOWED_MIME_TYPES,
+    ENCRYPTED_ATTACHMENT_IMAGE_MAX_BYTES, ENCRYPTED_ATTACHMENT_MAX_BYTES,
+    ENCRYPTED_ATTACHMENT_MAX_PARTS, ENCRYPTED_ATTACHMENT_TAG_BYTES, ENCRYPTED_ATTACHMENT_VERSION,
+    EncryptedAttachmentChunk, EncryptedAttachmentDecryptor, EncryptedAttachmentEncryptor,
+    EncryptedAttachmentKind, EncryptedAttachmentManifest, attachment_chunk_aad,
+    attachment_chunk_aad_for, attachment_chunk_iv, strip_encrypted_attachment_metadata,
 };
 pub use execution_intent::{
     EXECUTION_INTENT_MAX_FIELD_BYTES, EXECUTION_INTENT_MAX_LEDGER_POSITION,
@@ -39,9 +40,8 @@ pub use execution_intent::{
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;
 pub use machine_custody::{
-    CustodyProtection, DEFAULT_KEYRING_TIMEOUT, MACHINE_CUSTODY_PROVIDER_ID,
-    MACHINE_KEYRING_SERVICE, MachineCustody, MachineCustodyConfig, MachineKekCustody,
-    MachineKekCustodyError, OsKeyringDriver, SubprocessOsKeyringDriver, WrappedKekBlob,
+    CustodyProtection, MACHINE_CUSTODY_PROVIDER_ID, MachineCustody, MachineCustodyConfig,
+    MachineKekCustody, MachineKekCustodyError, WrappedKekBlob,
 };
 pub use machine_pairing::{
     AdmissionDeviceKind, CHECKPOINT_INTERVAL, CoreLocalActivateRequestV2,

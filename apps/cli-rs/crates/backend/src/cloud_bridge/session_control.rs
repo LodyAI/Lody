@@ -1,5 +1,8 @@
-//! A control is a single edit to a session. Reuse the cloud's single-use edit
-//! authorization with a distinct digest domain, never an unsigned stream identity.
+//! A control is a single edit to a session. A CLI-to-CLI request carries a
+//! `requestToken` and reuses the cloud's single-use edit authorization with a
+//! distinct digest domain. Web and mobile clients on a plaintext workspace send no
+//! token, as with the TS CLI; those are limited to the machine owner's own live
+//! sessions on this machine.
 use super::{CloudCoordinator, WorkspaceCloudLink, WorkspaceId, WorkspaceStreamMode};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -52,6 +55,87 @@ fn verified_source(token: &str, owner: &str, expires: u64) -> Option<String> {
 }
 
 impl CloudCoordinator {
+    /// Returns `(rootSessionId, localProjectId)` when `sid` is a live session on this
+    /// machine owned by `owner`, with a non-deleted root owned by the same user.
+    fn owned_local_session(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+        owner: &str,
+    ) -> Option<(String, Option<String>)> {
+        let info = self.ctx.sync_port.read_session_meta_entry(ws, sid).ok()??;
+        if owner.is_empty()
+            || info.machine_id != self.ctx.machine_id
+            || info.is_deleted
+            || info.is_archived
+            || info.owner_user_id.as_deref() != Some(owner)
+        {
+            return None;
+        }
+        let root = info.parent_session_id.as_deref().unwrap_or(sid).to_owned();
+        if root != sid {
+            let parent = self
+                .ctx
+                .sync_port
+                .read_session_meta_entry(ws, &root)
+                .ok()??;
+            if parent.is_deleted || parent.owner_user_id.as_deref() != Some(owner) {
+                return None;
+            }
+        }
+        Some((root, info.local_project_id))
+    }
+
+    /// Plaintext Streams control without a session-control token, authorized like the
+    /// TS CLI's session/machine access check: only the machine owner's own live
+    /// sessions on this machine. A `userId` naming anyone else is refused.
+    pub(super) async fn run_owner_session_control(
+        self: &Arc<Self>,
+        link: &Arc<WorkspaceCloudLink>,
+        req: &Value,
+    ) -> Option<Value> {
+        let dispatch = self.ctx.session_control.clone()?;
+        let ws = WorkspaceId(link.workspace_id.clone());
+        let method = req["method"].as_str()?.to_owned();
+        let mut params = req["params"].as_object()?.clone();
+        let sid = params.get("sessionId")?.as_str()?.to_owned();
+        let owner = self.cloud_user_id.lock().clone();
+        let deadline = req["expiresAt"].as_u64()?;
+        let active = || {
+            !link.cancel.is_cancelled()
+                && !link.auth.is_revoked()
+                && self.workspace_stream_mode(&ws.0) == WorkspaceStreamMode::Plaintext
+                && self.ctx.clock.now_epoch_ms().as_u64() < deadline
+                && *self.cloud_user_id.lock() == owner
+        };
+        if !active()
+            || params.get("userId").is_some_and(|v| v != owner.as_str())
+            || self.owned_local_session(&ws, &sid, &owner).is_none()
+        {
+            return None;
+        }
+        // The daemon's control params are strict: cancel carries no requester.
+        if method == "session/cancel" {
+            params.remove("userId");
+        } else {
+            params.insert("userId".into(), json!(owner));
+        }
+        let link = link.clone();
+        let clock = self.ctx.clock.clone();
+        tokio::task::spawn_blocking(move || {
+            if link.cancel.is_cancelled()
+                || link.auth.is_revoked()
+                || clock.now_epoch_ms().as_u64() >= deadline
+            {
+                return None;
+            }
+            dispatch(&ws, &owner, &method, Value::Object(params)).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     pub(super) async fn run_session_control(
         self: &Arc<Self>,
         link: &Arc<WorkspaceCloudLink>,
@@ -78,33 +162,11 @@ impl CloudCoordinator {
             return None;
         }
         let target = || {
-            let info = self
-                .ctx
-                .sync_port
-                .read_session_meta_entry(&ws, sid)
-                .ok()??;
-            if info.machine_id != self.ctx.machine_id
-                || info.is_deleted
-                || info.is_archived
-                || info.owner_user_id.as_deref() != Some(owner.as_str())
-            {
-                return None;
-            }
-            let root = info.parent_session_id.as_deref().unwrap_or(sid);
-            if root != sid {
-                let parent = self
-                    .ctx
-                    .sync_port
-                    .read_session_meta_entry(&ws, root)
-                    .ok()??;
-                if parent.is_deleted || parent.owner_user_id.as_deref() != Some(owner.as_str()) {
-                    return None;
-                }
-            }
+            let (root, project) = self.owned_local_session(&ws, sid, &owner)?;
             let mut body = json!({"workspaceId":ws.0,"machineId":self.ctx.machine_id,
                 "sessionId":sid,"rootSessionId":root,"sessionOwnerUserId":owner,
                 "requestId":req["id"],"intentDigest":digest,"requestToken":token});
-            if let Some(project) = info.local_project_id {
+            if let Some(project) = project {
                 body["localProjectId"] = json!(project)
             }
             Some(body)

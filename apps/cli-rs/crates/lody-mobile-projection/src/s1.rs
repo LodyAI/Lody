@@ -1764,6 +1764,12 @@ pub struct AgentProvidersResult {
     pub providers: Vec<ProviderItem>,
     pub setups: Vec<ProviderSetup>,
     pub catalog: Vec<ProviderCatalogItem>,
+    /// `refresh`: the machine answered that the Agent needs sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_required: Option<bool>,
+    /// `reviewRead`: what an Agent waiting for its owner's review would run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Value>,
 }
 
 const BUILTIN_PROVIDER_NAMES: [(&str, &str); 10] = [
@@ -2015,6 +2021,8 @@ pub fn build_agent_providers_list(
         providers,
         setups,
         catalog,
+        auth_required: None,
+        review: None,
     })
 }
 

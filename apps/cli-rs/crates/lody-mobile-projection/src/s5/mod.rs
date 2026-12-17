@@ -67,16 +67,33 @@ pub const S5_NEW_METHODS: [&str; 45] = [
     "turnDiff",
 ];
 
-/// Returns all runtime JSON-RPC methods supported through Wave `S5-A`.
+/// Agent provider and proposal methods the client answers beyond Wave `S5-A`.
+pub const PROVIDER_PROPOSAL_METHODS: [&str; 6] = [
+    "agentProviderOperation",
+    "agentProviderDetail",
+    "agentProviderProbe",
+    "agentProviderAuth",
+    "inspectProposal",
+    "decideProposal",
+];
+
+/// Returns every runtime JSON-RPC method `hello` and `capabilities` advertise.
 pub fn s5_supported_methods() -> Vec<String> {
     let mut methods = s3_s4_supported_methods();
-    methods.extend(S5_NEW_METHODS.iter().map(|m| (*m).to_string()));
+    methods.extend(
+        S5_NEW_METHODS
+            .iter()
+            .chain(PROVIDER_PROPOSAL_METHODS.iter())
+            .map(|m| (*m).to_string()),
+    );
     methods
 }
 
-/// Returns `true` if `method` is supported through Wave `S5-A`.
+/// Returns `true` if `method` is advertised by [`s5_supported_methods`].
 pub fn is_s5_supported_method(method: &str) -> bool {
-    is_s3_s4_supported_method(method) || S5_NEW_METHODS.contains(&method)
+    is_s3_s4_supported_method(method)
+        || S5_NEW_METHODS.contains(&method)
+        || PROVIDER_PROPOSAL_METHODS.contains(&method)
 }
 
 #[cfg(test)]
@@ -109,14 +126,15 @@ mod tests {
         let methods = s5_supported_methods();
         let unique: std::collections::BTreeSet<&str> = methods.iter().map(String::as_str).collect();
         assert_eq!(unique.len(), methods.len());
-        assert_eq!(methods.len(), 40 + 45);
-        for m in S5_NEW_METHODS {
+        assert_eq!(methods.len(), 40 + 45 + 6);
+        for m in S5_NEW_METHODS
+            .iter()
+            .chain(PROVIDER_PROPOSAL_METHODS.iter())
+        {
             assert!(is_s5_supported_method(m), "missing {m}");
         }
         assert!(!is_s5_supported_method("androidEmulatorControl"));
         assert!(!is_s5_supported_method("iosSimulatorControl"));
-        assert!(!is_s5_supported_method("decideProposal"));
-        assert!(!is_s5_supported_method("inspectProposal"));
     }
 
     #[test]

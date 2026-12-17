@@ -46,15 +46,16 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   RPC deadlines independent of bulk uploads.
 - `readJsonLive` keeps `liveIdleTimeoutMs` (default 120s; `0` disables) and aborts
   with plain `AbortError`, so `runResponseLoop` / `runLoop` resume saved offsets.
-- Web Machine RPC responses are **SSE-first with a bounded long-poll fallback**, owned by
-  `LoroStreamsLiveModePolicy` (`src/live-mode-policy.ts`) and passed to
-  `LoroStreamsRpcResponseDispatcher` as `liveModePolicy`; it picks the mode per read, so do
-  **not** re-pin a static `liveMode` on the web json stream client. It falls back on
-  unsupported SSE, failed reads and response starvation. Appended Roost input writes
-  renew the shared response read once after 2s; retain offsets, pending calls and
-  deadlines, never replay the write or infer acceptance. Stop/cancel removes that
-  recovery; explicit pins disable it. Read the linked Machine RPC map before changes.
+- Pass `LoroStreamsLiveModePolicy` to the web response dispatcher for SSE-first reads
+  with bounded long-poll fallback. Keep selection per read and preserve the
+  [foreground renewal contract](../../.agents/docs/rpc-loro-streams-rpc.md#foreground-input-and-control-receipt-recovery).
   CLI request reads keep static `'sse'` plus the watchdog.
+- Only the response dispatcher owns [response retries](README.md#request-deadlines).
+  Retain backoff across transport changes. Bound early reads on wake or while
+  awaiting receipts after append. Share deadline probes across pending calls
+  and preserve the regular retry schedule when a probe fails.
+  Exclude idle subscriptions and honor server retry hints. Advance only after
+  handling replies and suppress replayed notifications within a partial page.
 - The CLI owns/listens to the request stream via `src/machine-rpc-server.ts`
   `LoroStreamsMachineRpcServer`.
 - Handler permits wait inside tracked tasks, never behind ordinary intake. Bound

@@ -647,6 +647,8 @@ export type SidebarUpdatedSessionListProps = {
   footer?: ReactNode;
 };
 
+const COLLAPSED_ALL = { all: true } as const;
+
 const defaultLabels: SidebarUpdatedSessionListLabels = {
   heading: 'Chats',
   emptyTitle: 'Nothing yet',
@@ -778,6 +780,20 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
       moveToFocus: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
     }),
     [t]
+  );
+
+  const focusLabels = useMemo<SidebarUpdatedSessionListLabels>(
+    () => ({
+      heading: bucketLabels.focus,
+      emptyTitle: merged.emptyTitle,
+      emptyDescription: merged.emptyDescription,
+    }),
+    [bucketLabels.focus, merged.emptyDescription, merged.emptyTitle]
+  );
+  const canToggleFocusBucket = Boolean(onToggleBucket && !isLoading);
+  const toggleFocusBucket = useMemo(
+    () => (canToggleFocusBucket && onToggleBucket ? () => onToggleBucket('focus') : undefined),
+    [canToggleFocusBucket, onToggleBucket]
   );
 
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -934,13 +950,9 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                       showStatusActions
                       pinSectionId={FOCUS_SECTION_DND_KEY}
                       onDropPinnedSession={onDropFocusSession}
-                      labels={{
-                        heading: bucketLabels.focus,
-                        emptyTitle: merged.emptyTitle,
-                        emptyDescription: merged.emptyDescription,
-                      }}
-                      collapsedBuckets={collapsed ? { all: true } : undefined}
-                      onToggleBucket={canToggleBucket ? handleToggle : undefined}
+                      labels={focusLabels}
+                      collapsedBuckets={collapsed ? COLLAPSED_ALL : undefined}
+                      onToggleBucket={toggleFocusBucket}
                       toggleBucketLabel={toggleBucketLabel}
                       headerAction={bucketHeaderAction}
                       onSelectItem={onSelectItem}
@@ -1471,7 +1483,6 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // Reverse leg of the opened-by relationship. Available even when the row is
   // NOT nested (opener archived or filtered
   // out), which is exactly when the tree cannot show the link.
-  const openParentPicker = useOpenParentConversationPicker();
   const openerSessionId = normalizeSessionRowId(item.openedBySessionId);
   const currentParentId = resolveSidebarRowParentId(item);
   const openerRootSessionId = resolveSidebarRowOpenerRootId(item);
@@ -1527,6 +1538,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   );
   const rowAriaLabel = projectLabel ? `${item.title}, ${projectLabel}` : item.title;
 
+  const openParentPicker = useOpenParentConversationPicker();
   const [rowMenuOpen, setRowMenuOpen] = useState(false);
 
   const row = (

@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import type { SessionSharingState } from '@/lib/session-sharing';
 
 /**
@@ -63,14 +63,15 @@ export function reuseUnchangedSidebarRows<T>(
 /** {@link reuseUnchangedSidebarRows} for a map keyed by row id. */
 export function reuseUnchangedSidebarEntries<V>(
   previous: ReadonlyMap<string, V>,
-  next: ReadonlyMap<string, V>
+  next: ReadonlyMap<string, V>,
+  equal: (a: V, b: V) => boolean = sidebarRowValueEqual
 ): ReadonlyMap<string, V> {
   if (previous.size === 0) return next;
   let allReused = previous.size === next.size;
   const entries = new Map<string, V>();
   for (const [id, value] of next) {
     const before = previous.get(id);
-    const kept = before !== undefined && sidebarRowValueEqual(before, value) ? before : value;
+    const kept = before !== undefined && equal(before, value) ? before : value;
     if (kept !== before) allReused = false;
     entries.set(id, kept);
   }
@@ -89,13 +90,26 @@ export function useStableSidebarRows<T>(rows: T[], getId: (row: T) => string): T
   }, [rows]);
 }
 
+/** Returns `value` while `isEqual(previous, value)` holds, keeping its reference identity. */
+export function useStableValue<T>(value: T, isEqual: (prev: T, next: T) => boolean): T {
+  const ref = useRef(value);
+  const stable = isEqual(ref.current, value) ? ref.current : value;
+  useLayoutEffect(() => {
+    ref.current = stable;
+  }, [stable]);
+  return stable;
+}
+
 /** Keeps entry identity across rebuilds of a per-row map; see {@link reuseUnchangedSidebarEntries}. */
 export function useStableSidebarEntries<V>(
-  entries: ReadonlyMap<string, V>
+  entries: ReadonlyMap<string, V>,
+  equal: (a: V, b: V) => boolean = sidebarRowValueEqual
 ): ReadonlyMap<string, V> {
   const previousRef = useRef<ReadonlyMap<string, V>>(new Map());
+  const equalRef = useRef(equal);
+  equalRef.current = equal;
   return useMemo(() => {
-    const stable = reuseUnchangedSidebarEntries(previousRef.current, entries);
+    const stable = reuseUnchangedSidebarEntries(previousRef.current, entries, equalRef.current);
     previousRef.current = stable;
     return stable;
   }, [entries]);

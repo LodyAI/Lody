@@ -244,7 +244,7 @@ impl LoroE2eeRuntimeEngine {
         }
     }
 
-    /// Installs each unlocked encrypted workspace's R19 namespace at-rest key into `ring`,
+    /// Installs each unlocked encrypted workspace's legacy namespace migration key into `ring`,
     /// which the `RepoEngine` composition root reads through its `AtRestKeyProvider`.
     #[must_use]
     pub fn with_at_rest_key_ring(mut self, ring: Arc<AtRestKeyRing>) -> Self {
