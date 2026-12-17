@@ -396,6 +396,107 @@ fn node_exists(tree: &LoroTree, tid: TreeID) -> bool {
     tree.contains(tid) && !tree.is_node_deleted(&tid).unwrap_or(true)
 }
 
+fn target_address(workspace_id: &WorkspaceId, target: &TargetRef) -> TodayNodeAddress {
+    TodayNodeAddress {
+        workspace_id: workspace_id.0.clone(),
+        user_id: target.user_id.clone(),
+        date: target.date.clone(),
+        node_id: target.node_id.clone(),
+    }
+}
+
+/// What the page of `at` says about it, opening (and caching) the page once.
+fn redirect_lookup(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    pages: &mut HashMap<String, LoroDoc>,
+    at: &TodayNodeAddress,
+) -> PortResult<TodayRedirectLookup> {
+    let tid = parse_tree_id(&at.node_id)?;
+    let doc_id = today_doc_id(&at.user_id, &at.date);
+    if !pages.contains_key(&doc_id) {
+        let (doc, _) = open_today_doc(runtime, dp, workspace_id, &doc_id)?;
+        pages.insert(doc_id.clone(), doc);
+    }
+    let doc = &pages[&doc_id];
+    let redirect = match doc.get_map(TODAY_REDIRECTS_MAP).get(&at.node_id) {
+        Some(ValueOrContainer::Value(LoroValue::String(link))) => Some(link.to_string()),
+        _ => None,
+    };
+    Ok(TodayRedirectLookup {
+        exists: node_exists(&doc.get_tree(TODAY_OUTLINE_TREE), tid),
+        redirect,
+    })
+}
+
+/// Resolves the node references of one request through §2 redirects and remembers which
+/// moved, so the reply can report them. A reference that resolves nowhere is returned
+/// unchanged and fails where the operation looks the node up.
+struct RefResolver<'a> {
+    runtime: &'a DaemonRuntime,
+    dp: &'a Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &'a WorkspaceId,
+    pages: HashMap<String, LoroDoc>,
+    moved: Vec<(String, String)>,
+}
+
+impl<'a> RefResolver<'a> {
+    fn new(
+        runtime: &'a DaemonRuntime,
+        dp: &'a Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &'a WorkspaceId,
+    ) -> Self {
+        Self {
+            runtime,
+            dp,
+            workspace_id,
+            pages: HashMap::new(),
+            moved: Vec::new(),
+        }
+    }
+
+    fn resolve(&mut self, raw: &str, target: TargetRef) -> PortResult<TargetRef> {
+        let (runtime, dp, workspace_id) = (self.runtime, self.dp, self.workspace_id);
+        let pages = &mut self.pages;
+        let found = follow_today_redirects(target_address(workspace_id, &target), |at| {
+            redirect_lookup(runtime, dp, workspace_id, pages, at)
+        })?;
+        match found {
+            Some((at, true)) => {
+                self.moved.push((
+                    raw.to_string(),
+                    build_today_node_link(&workspace_id.0, &at.user_id, &at.date, &at.node_id),
+                ));
+                Ok(TargetRef {
+                    user_id: at.user_id,
+                    date: at.date,
+                    node_id: at.node_id,
+                })
+            }
+            _ => Ok(target),
+        }
+    }
+
+    /// Reply shape for moved references: `moved: true` and `movedRefs: [{ref, link}]`
+    /// (`link` is the node's current address). Nothing is added when none moved.
+    fn annotate(&self, reply: &mut Value) {
+        let Some(map) = reply.as_object_mut().filter(|_| !self.moved.is_empty()) else {
+            return;
+        };
+        map.insert("moved".into(), json!(true));
+        map.insert(
+            "movedRefs".into(),
+            Value::Array(
+                self.moved
+                    .iter()
+                    .map(|(raw, link)| json!({ "ref": raw, "link": link }))
+                    .collect(),
+            ),
+        );
+    }
+}
+
 /// Opens `target`'s page and follows cross-day redirects (at most 8 hops, same
 /// workspace, loops stop) to the node's current page.
 fn open_target(
@@ -405,28 +506,8 @@ fn open_target(
     target: TargetRef,
 ) -> PortResult<OpenedTarget> {
     let mut pages: HashMap<String, LoroDoc> = HashMap::new();
-    let start = TodayNodeAddress {
-        workspace_id: workspace_id.0.clone(),
-        user_id: target.user_id.clone(),
-        date: target.date.clone(),
-        node_id: target.node_id.clone(),
-    };
-    let found = follow_today_redirects(start, |at| {
-        let tid = parse_tree_id(&at.node_id)?;
-        let doc_id = today_doc_id(&at.user_id, &at.date);
-        if !pages.contains_key(&doc_id) {
-            let (doc, _) = open_today_doc(runtime, dp, workspace_id, &doc_id)?;
-            pages.insert(doc_id.clone(), doc);
-        }
-        let doc = &pages[&doc_id];
-        let redirect = match doc.get_map(TODAY_REDIRECTS_MAP).get(&at.node_id) {
-            Some(ValueOrContainer::Value(LoroValue::String(link))) => Some(link.to_string()),
-            _ => None,
-        };
-        Ok(TodayRedirectLookup {
-            exists: node_exists(&doc.get_tree(TODAY_OUTLINE_TREE), tid),
-            redirect,
-        })
+    let found = follow_today_redirects(target_address(workspace_id, &target), |at| {
+        redirect_lookup(runtime, dp, workspace_id, &mut pages, at)
     })?;
     let Some((at, moved)) = found else {
         return Err(PortError::new(
@@ -934,10 +1015,13 @@ pub(crate) fn handle_today_read(
                 &caller_uid,
             )?;
             let mut date = default_date;
+            let mut refs = RefResolver::new(runtime, &dp, workspace_id);
             let under_tid = match obj.and_then(|m| m.get("under")).and_then(Value::as_str) {
                 Some(raw_under) => {
-                    let target =
-                        parse_target_ref(&web, raw_under, &workspace_id.0, &user_id, &date)?;
+                    let target = refs.resolve(
+                        raw_under,
+                        parse_target_ref(&web, raw_under, &workspace_id.0, &user_id, &date)?,
+                    )?;
                     user_id = target.user_id;
                     date = target.date;
                     Some(parse_tree_id(&target.node_id)?)
@@ -1000,7 +1084,7 @@ pub(crate) fn handle_today_read(
                 })
                 .collect();
 
-            Ok(json!({
+            let mut reply = json!({
                 "workspaceId": workspace_id.0,
                 "userId": user_id,
                 "date": date,
@@ -1014,7 +1098,9 @@ pub(crate) fn handle_today_read(
                 "truncated": truncated,
                 "nodes": nodes_json,
                 "markdown": markdown,
-            }))
+            });
+            refs.annotate(&mut reply);
+            Ok(reply)
         }
         "list" => {
             let all_members = obj
@@ -1484,9 +1570,13 @@ pub(crate) fn handle_today_edit(
 
             let mut user_id = default_user;
             let mut date = default_date;
+            let mut refs = RefResolver::new(runtime, &dp, workspace_id);
             let under_tid = match obj.get("under").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?;
+                    let t = refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
+                    )?;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1495,7 +1585,10 @@ pub(crate) fn handle_today_edit(
             };
             let before_tid = match obj.get("before").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?;
+                    let t = refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
+                    )?;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1504,7 +1597,10 @@ pub(crate) fn handle_today_edit(
             };
             let after_tid = match obj.get("after").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?;
+                    let t = refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
+                    )?;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1629,7 +1725,7 @@ pub(crate) fn handle_today_edit(
             }
 
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
-            Ok(json!({
+            let mut reply = json!({
                 "workspaceId": workspace_id.0,
                 "userId": user_id,
                 "date": date,
@@ -1638,7 +1734,9 @@ pub(crate) fn handle_today_edit(
                 "createdIds": created_ids,
                 "createdLinks": created_links,
                 "sync": sync,
-            }))
+            });
+            refs.annotate(&mut reply);
+            Ok(reply)
         }
         "edit" => {
             let raw_ref = obj
@@ -1881,12 +1979,15 @@ pub(crate) fn handle_today_edit(
 
             let mut by_page: BTreeMap<(String, String), Vec<TreeID>> = BTreeMap::new();
             let mut order: Vec<(String, String, TreeID)> = Vec::new();
+            let mut resolver_refs = RefResolver::new(runtime, &dp, workspace_id);
             for entry in refs {
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                let target =
-                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?;
+                let target = resolver_refs.resolve(
+                    raw,
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?,
+                )?;
                 let tid = parse_tree_id(&target.node_id)?;
                 by_page
                     .entry((target.user_id.clone(), target.date.clone()))
@@ -1963,10 +2064,12 @@ pub(crate) fn handle_today_edit(
                 .into_iter()
                 .filter_map(|k| updated_map.get(&k).cloned())
                 .collect();
-            Ok(json!({
+            let mut reply = json!({
                 "updated": updated,
                 "sync": sync,
-            }))
+            });
+            resolver_refs.annotate(&mut reply);
+            Ok(reply)
         }
         "move" => {
             let refs = obj
@@ -1974,17 +2077,14 @@ pub(crate) fn handle_today_edit(
                 .and_then(Value::as_array)
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "refs is required"))?;
             let mut targets = Vec::with_capacity(refs.len());
+            let mut resolver_refs = RefResolver::new(runtime, &dp, workspace_id);
             for entry in refs {
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                targets.push(parse_target_ref(
-                    &web,
-                    raw,
-                    &workspace_id.0,
-                    &default_user,
-                    &default_date,
-                )?);
+                let target =
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?;
+                targets.push(resolver_refs.resolve(raw, target)?);
             }
             let first = targets.first().ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "refs cannot be empty")
@@ -2034,7 +2134,10 @@ pub(crate) fn handle_today_edit(
             let under_opt = match obj.get("under").and_then(Value::as_str) {
                 Some("root") => Some(TreeParentId::Root),
                 Some(r) => {
-                    let t = parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = resolver_refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
+                    )?;
                     if t.user_id != page_user || t.date != page_date {
                         return Err(PortError::new(
                             PortErrorKind::InvalidInput,
@@ -2054,14 +2157,20 @@ pub(crate) fn handle_today_edit(
             };
             let before_tid = match obj.get("before").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = resolver_refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
+                    )?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
             };
             let after_tid = match obj.get("after").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = resolver_refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
+                    )?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
@@ -2076,10 +2185,12 @@ pub(crate) fn handle_today_edit(
                 .collect();
 
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
-            Ok(json!({
+            let mut reply = json!({
                 "movedLinks": moved_links,
                 "sync": sync,
-            }))
+            });
+            resolver_refs.annotate(&mut reply);
+            Ok(reply)
         }
         "rm" => {
             let refs = obj
@@ -2092,12 +2203,15 @@ pub(crate) fn handle_today_edit(
                 .unwrap_or(false);
 
             let mut by_page: BTreeMap<(String, String), Vec<(String, TreeID)>> = BTreeMap::new();
+            let mut resolver_refs = RefResolver::new(runtime, &dp, workspace_id);
             for entry in refs {
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                let target =
-                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?;
+                let target = resolver_refs.resolve(
+                    raw,
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?,
+                )?;
                 let tid = parse_tree_id(&target.node_id)?;
                 by_page
                     .entry((target.user_id, target.date))
@@ -2150,11 +2264,13 @@ pub(crate) fn handle_today_edit(
                 }
             }
 
-            Ok(json!({
+            let mut reply = json!({
                 "removedLinks": removed_links,
                 "alreadyMissing": already_missing,
                 "sync": sync,
-            }))
+            });
+            resolver_refs.annotate(&mut reply);
+            Ok(reply)
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,

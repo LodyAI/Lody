@@ -750,6 +750,54 @@ fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
     assert_eq!(edited["node"]["text"], "wish!");
     let missing = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": "78@9", "text": "x" }));
     assert_eq!(missing.unwrap_err().kind, PortErrorKind::NotFound);
+
+    // Every reference follows the redirect: anchors, `read under` and batch refs.
+    let moved_ref = json!([{ "ref": "77@9", "link": new_link }]);
+    let child = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "child", "under": "77@9" }),
+        )
+        .unwrap();
+    assert_eq!(child["date"], "2026-12-16");
+    assert_eq!(child["movedRefs"], moved_ref);
+    let under = runtime
+        .today_read(&caller, &ws, "read", json!({ "under": "77@9" }))
+        .unwrap();
+    assert_eq!(under["moved"], true);
+    assert_eq!(under["nodes"][0]["text"], "child");
+    let todo = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "todo",
+            json!({ "refs": ["77@9"], "mode": "open" }),
+        )
+        .unwrap();
+    assert_eq!(todo["movedRefs"], moved_ref);
+    assert_eq!(todo["updated"][0]["id"], new_id.as_str());
+    assert_eq!(todo["updated"][0]["todo"], "open");
+    let moved = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "move",
+            json!({ "refs": ["77@9"], "under": "root" }),
+        )
+        .unwrap();
+    assert_eq!(moved["movedRefs"], moved_ref);
+    let removed = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "rm",
+            json!({ "refs": ["77@9"], "recursive": true }),
+        )
+        .unwrap();
+    assert_eq!(removed["moved"], true);
+    assert_eq!(removed["removedLinks"], json!([new_link]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

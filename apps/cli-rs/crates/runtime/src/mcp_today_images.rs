@@ -415,8 +415,69 @@ fn check_scheme(url: &url::Url) -> PortResult<()> {
     }
 }
 
-/// Downloads an agent-supplied URL under the §6 SSRF guards.
-async fn fetch_url(raw: &str) -> PortResult<Vec<u8>> {
+/// Chooses the proxy for one request URL, or `None` for a direct connection.
+pub(super) type ProxyFor<'a> = &'a (dyn Fn(&url::Url) -> Option<reqwest::Url> + Sync);
+
+/// The proxy other daemon HTTP uses: the profile's `https_proxy` (minus `no_proxy`), else
+/// the system and `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` settings.
+fn daemon_proxy_matcher(runtime: &DaemonRuntime) -> hyper_util::client::proxy::matcher::Matcher {
+    use hyper_util::client::proxy::matcher::Matcher;
+    let network = runtime
+        .deps
+        .backend
+        .as_ref()
+        .map(|backend| backend.profile().network.clone())
+        .unwrap_or_default();
+    match network
+        .https_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|proxy| !proxy.is_empty())
+    {
+        Some(proxy) => Matcher::builder()
+            .all(proxy.to_string())
+            .no(network.no_proxy.join(","))
+            .build(),
+        None => Matcher::from_system(),
+    }
+}
+
+/// The proxy URL `matcher` picks for `url`, credentials included.
+fn proxy_url_for(
+    matcher: &hyper_util::client::proxy::matcher::Matcher,
+    url: &url::Url,
+) -> Option<reqwest::Url> {
+    let intercept = matcher.intercept(&url.as_str().parse::<http::Uri>().ok()?)?;
+    let mut proxy = reqwest::Url::parse(&intercept.uri().to_string()).ok()?;
+    // hyper-util exposes http(s) proxy credentials as a Basic header, SOCKS ones raw.
+    let basic = intercept
+        .basic_auth()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|encoded| BASE64.decode(encoded.trim()).ok())
+        .and_then(|decoded| String::from_utf8(decoded).ok());
+    let credentials = match (intercept.raw_auth(), basic.as_deref()) {
+        (Some((user, pass)), _) => Some((user.to_string(), pass.to_string())),
+        (None, Some(creds)) => {
+            let (user, pass) = creds.split_once(':').unwrap_or((creds, ""));
+            Some((user.to_string(), pass.to_string()))
+        }
+        (None, None) => None,
+    };
+    if let Some((user, pass)) = credentials {
+        proxy.set_username(&user).ok()?;
+        proxy
+            .set_password(Some(pass.as_str()).filter(|p| !p.is_empty()))
+            .ok()?;
+    }
+    Some(proxy)
+}
+
+/// Downloads an agent-supplied URL under the §6 SSRF guards. Every hop's host is resolved
+/// here and must be public. Direct hops connect to that checked address; proxied hops
+/// (owner decision) go through the daemon proxy, which resolves again, a DNS-rebinding
+/// risk accepted for proxied networks.
+async fn fetch_url(raw: &str, proxy_for: ProxyFor<'_>) -> PortResult<Vec<u8>> {
     let unavailable = |err: reqwest::Error| {
         PortError::from_source(PortErrorKind::Unavailable, "Image download failed", err)
     };
@@ -424,11 +485,17 @@ async fn fetch_url(raw: &str) -> PortResult<Vec<u8>> {
     for _ in 0..=URL_MAX_REDIRECTS {
         check_scheme(&url)?;
         let addr = resolve_public(&url).await?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy();
-        if let Some(domain) = url.domain() {
-            builder = builder.resolve(domain, addr);
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        match proxy_for(&url) {
+            Some(proxy) => {
+                builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(unavailable)?);
+            }
+            None => {
+                builder = builder.no_proxy();
+                if let Some(domain) = url.domain() {
+                    builder = builder.resolve(domain, addr);
+                }
+            }
         }
         let client = builder.build().map_err(unavailable)?;
         let mut resp = client.get(url.clone()).send().await.map_err(unavailable)?;
@@ -481,7 +548,9 @@ fn read_source(
     }
     let url = url.ok_or_else(|| invalid("uploadImage requires path or url"))?;
     runtime.block_on_sync("Image download unavailable", async move {
-        tokio::time::timeout(URL_TIMEOUT, fetch_url(url))
+        let matcher = daemon_proxy_matcher(runtime);
+        let proxy_for = move |url: &url::Url| proxy_url_for(&matcher, url);
+        tokio::time::timeout(URL_TIMEOUT, fetch_url(url, &proxy_for))
             .await
             .map_err(|_| {
                 PortError::new(
@@ -800,11 +869,100 @@ mod tests {
             .enable_all()
             .build()
             .expect("rt");
+        let direct = |_: &url::Url| None;
         let err = runtime
-            .block_on(fetch_url("http://127.0.0.1:9/x.png"))
+            .block_on(fetch_url("http://127.0.0.1:9/x.png", &direct))
             .expect_err("loopback refused");
         assert_eq!(err.kind, PortErrorKind::InvalidInput);
-        assert!(runtime.block_on(fetch_url("file:///etc/passwd")).is_err());
+        assert!(
+            runtime
+                .block_on(fetch_url("file:///etc/passwd", &direct))
+                .is_err()
+        );
+    }
+
+    /// A forward proxy on loopback: answers `/img` with bytes and `/hop` with a redirect
+    /// to a private address, recording each request line.
+    async fn fake_proxy() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = request.lines().next().unwrap_or("").to_string();
+                let reply = if line.contains("/hop ") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.7/img\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+                        .to_string()
+                };
+                log.lock().expect("log").push(line);
+                drop(stream.write_all(reply.as_bytes()).await);
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[test]
+    fn proxied_url_fetches_keep_the_address_checks() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (proxy, seen) = runtime.block_on(fake_proxy());
+        let proxy_url = reqwest::Url::parse(&proxy).expect("proxy url");
+        let via_proxy = move |_: &url::Url| Some(proxy_url.clone());
+        // A public address is fetched through the proxy (absolute-form request line).
+        let body = runtime
+            .block_on(fetch_url("http://93.184.216.34/img", &via_proxy))
+            .expect("proxied fetch");
+        assert_eq!(body, b"abc");
+        assert_eq!(
+            seen.lock().expect("log").as_slice(),
+            ["GET http://93.184.216.34/img HTTP/1.1"]
+        );
+        // A private target is refused before anything reaches the proxy.
+        let err = runtime
+            .block_on(fetch_url("http://192.168.1.10/img", &via_proxy))
+            .expect_err("private refused");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert_eq!(seen.lock().expect("log").len(), 1);
+        // A redirect to a private address is re-checked and refused.
+        let err = runtime
+            .block_on(fetch_url("http://93.184.216.34/hop", &via_proxy))
+            .expect_err("redirect refused");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert_eq!(seen.lock().expect("log").len(), 2);
+    }
+
+    #[test]
+    fn the_profile_proxy_applies_except_for_no_proxy_hosts() {
+        let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://user:pw@proxy.corp:3128".to_string())
+            .no("images.internal.example".to_string())
+            .build();
+        let proxied = proxy_url_for(
+            &matcher,
+            &url::Url::parse("https://cdn.example/a.png").unwrap(),
+        )
+        .expect("proxied");
+        assert_eq!(proxied.host_str(), Some("proxy.corp"));
+        assert_eq!(proxied.username(), "user");
+        assert_eq!(
+            proxy_url_for(
+                &matcher,
+                &url::Url::parse("https://images.internal.example/a.png").unwrap()
+            ),
+            None
+        );
     }
 
     #[test]
