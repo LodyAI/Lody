@@ -594,7 +594,6 @@ export class BotCollabRequestService {
             window: 8,
           },
           overrides: {
-            // Never inherit third-party MCP servers or resume owner's private ACP transcript.
             mcpServerIds: [],
             resume: undefined,
           },
@@ -814,7 +813,6 @@ export class BotCollabRequestService {
     const boundedReply = boundText(assistantText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS);
 
     if (existing.reviewBeforeSend) {
-      // Keep draft strictly private on owner's daemon/session until owner clicks Send!
       this.rememberPrivateDraft(existing.id, boundedReply);
       await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
         ...pickBotCollabRequestBase(existing),
@@ -1031,7 +1029,6 @@ export class BotCollabRequestService {
         return;
       }
       if (existingTurn.state !== 'missing') {
-        // Leave `wokenResultIds` clear while storage is unavailable so a later scan can retry.
         return;
       }
 

@@ -1,18 +1,10 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  buildSessionTurnInputConfig,
-  getAcpCapabilityCacheKey,
   normalizeSessionInputBlocks,
   resolveActiveAssistantTurnId,
-  resolveSessionAcpRuntimeConfig,
-  resolveSessionConversationConfig,
-  resolveSessionConversationSourceFence,
   toBotProfile,
   type BotReplyRef,
-  type McpServerId,
   type MessageQueueItem,
-  type MessageQueueItemInput,
-  type SessionId,
   type SessionInputBlock,
   type SessionMeta,
   type SessionStatus,
@@ -39,7 +31,6 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { v4 as uuidv4 } from 'uuid';
 import {
   conversationFontSizeAtom,
   currentWorkspaceIdAtom,
@@ -51,12 +42,11 @@ import { browserOnlineAtom } from '@/atoms/control-connection';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { getSessionRunConfigDraftTargetKey } from '@/atoms/session-run-config-drafts';
 import { developerModeEnabledAtom } from '@/atoms/settings';
 import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
 import { MessageSendStatusContext } from '@/components/ai-gui/message-send-status-context';
 import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
-import type { AgentActivityTone, UnreadEntryAnchor } from '@/components/ai-gui/view';
+import type { AgentActivityTone } from '@/components/ai-gui/view';
 import { reportMcpDefaultsBlocked } from '@/components/chat/mcp-defaults-recovery';
 import { useSessionPendingMessages } from '@/components/chat/session-pending-messages';
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -67,10 +57,8 @@ import {
 } from '@/components/sessions/floating-permission-request';
 import {
   MessageQueueDisplay,
-  resolveNativeSteerSupport,
   useHasPendingQueueRecords,
 } from '@/components/sessions/message-queue';
-import { queueTask } from '@/components/sessions/message-queue/queue-task';
 import { MessageListErrorFallback } from '@/components/sessions/message-list-error-fallback';
 import {
   SessionChatInputArea,
@@ -85,13 +73,8 @@ import { resolveSessionStatusStripState } from '@/components/sessions/session-st
 import { useSessionDocStaleReport } from '@/components/sessions/use-session-doc-stale-report';
 import {
   isThoughtLevelSelector,
-  type AcpConfigOptionValue,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
-import {
-  useAcpSessionConfigSelectionState,
-  useResolvedAcpSessionConfigSelection,
-} from '@/hooks/use-acp-session-config-selection';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
 import { useConversationStreamItems } from '@/hooks/use-conversation-stream-items';
 import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
@@ -102,60 +85,38 @@ import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awa
 import { useHistoryLiveWindow } from '@/hooks/use-history-live-window';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { useSessionAcpSelectorContext } from '@/hooks/use-session-acp-selector-context';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { useSessionAgentSwitch } from '@/hooks/use-session-agent-switch';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
-import { useSessionPendingConfig } from '@/hooks/use-session-pending-config';
+import { useSessionReadReceipts } from '@/hooks/use-session-read-receipts';
+import { useSessionRunConfig } from '@/hooks/use-session-run-config';
+import { useSessionSendPipeline } from '@/hooks/use-session-send-pipeline';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { buildCloudMachineDisplayInfo } from '@/lib/cloud-machines';
-import {
-  collectConversationConfigSources,
-  resolveInFlightTurnAgentConfigId,
-  type ConversationView,
-  type TurnIndexRow,
-} from '@/lib/conversation-view';
+import type { ConversationView, TurnIndexRow } from '@/lib/conversation-view';
 import { resolveHistoryLiveSync } from '@/components/ai-gui/assistant-turn-timing';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
-import {
-  buildDraftUserHistoryEntry,
-  ownDisplayName,
-  type SessionAttachmentDraft,
-} from '@/lib/session-attachment-draft';
+import { ownDisplayName } from '@/lib/session-attachment-draft';
 import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
 import {
   resolveUnstartedTrailingDispatchAtMs,
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '@/lib/session-dispatch-state';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
-import {
-  getEffectiveSessionLastMessageAt,
-  resolveManualUnreadLatch,
-  sessionHasUnreadMessages,
-  shouldAcknowledgeSessionFailure,
-  shouldMarkSessionRead,
-  type ReadReceiptSnapshot,
-} from '@/lib/session-read-receipt';
-import type { HistorySendDelivery } from '@/lib/session-send-delivery';
 import { toast } from '@/lib/toast';
-import { useWindowReadEngagement } from '@/lib/window-read-engagement';
 import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
-import {
-  BotNeedsYouIslandBanner,
-  useBotNeedsYouController,
-  usePendingBotDecisions,
-} from './bot-needs-you-island';
+import { usePendingBotDecisions } from './use-pending-bot-decisions';
 import { useRegisterActiveBotInboxDecisions } from '../../inbox';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
+import { isOwnPrimaryBotSession } from './bot-collab-shared';
 import {
   extractDirectColleagueBotRequest,
   resolveWorkspaceMemberDisplayName,
@@ -315,14 +276,10 @@ export const BotChatSurface = memo(
     const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
     const directDispatchInFlightRef = useRef(false);
     const [inputActionState, setInputActionState] = useState<'ready' | 'dispatching'>('ready');
-    const [sendingMessageIds, setSendingMessageIds] = useState<ReadonlySet<string>>(
-      () => new Set()
-    );
 
     useEffect(() => {
       directDispatchInFlightRef.current = false;
       setInputActionState('ready');
-      setSendingMessageIds(new Set());
     }, [session.id]);
 
     const {
@@ -358,147 +315,39 @@ export const BotChatSurface = memo(
       { extendToLastUserTurn: true }
     );
 
-    const conversationConfigSources = useMemo(
-      () =>
-        conversationView ? collectConversationConfigSources(conversationView, sessionTailFrom) : [],
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-      [conversationVersion, conversationView, sessionTailFrom]
-    );
-    const durableConversationConfig = useMemo(
-      () => resolveSessionConversationConfig(conversationConfigSources, sessionDoc?.mq ?? []),
-      [conversationConfigSources, sessionDoc?.mq]
-    );
-    const durableConversationSourceFence = useMemo(
-      () => resolveSessionConversationSourceFence(conversationConfigSources, sessionDoc?.mq ?? []),
-      [conversationConfigSources, sessionDoc?.mq]
-    );
     const {
-      config: sessionConversationConfig,
-      sourceFence: sessionConversationSourceFence,
-      hasPendingConfig,
-    } = useSessionPendingConfig({
-      sessionId: session.id,
-      pendingSends: runtime?.pendingSends,
-      history: conversationView,
-      config: durableConversationConfig,
-      sourceFence: durableConversationSourceFence,
-      documentReady: sessionDocReady,
-    });
-    const sessionRuntimeConfig = useMemo(
-      () =>
-        resolveSessionAcpRuntimeConfig(
-          conversationConfigSources,
-          sessionDoc?.mq ?? [],
-          sessionDoc?.acpRuntimeConfig
-        ),
-      [sessionDoc?.acpRuntimeConfig, conversationConfigSources, sessionDoc?.mq]
-    );
-
-    const sessionHistoryLength = conversationView?.turnCount ?? 0;
-    const isEmptyConversation = sessionDocReady && sessionHistoryLength === 0;
-    const isArchivedSession = session.isArchived === true;
-
-    const inFlightHistoryAgentConfigId = useMemo(
-      () =>
-        conversationView ? resolveInFlightTurnAgentConfigId(conversationView, session) : undefined,
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-      [conversationVersion, conversationView, session]
-    );
-    const agentSwitch = useSessionAgentSwitch({
-      session,
-      pendingSendAgentConfigId: hasPendingConfig
-        ? sessionConversationConfig.agentConfigId
-        : undefined,
-      mq: sessionDoc?.mq,
-      inFlightHistoryAgentConfigId,
-      hasPendingConfig,
-      conversationConfig: sessionConversationConfig,
-      sessionRuntimeConfig,
-      sessionRuntimeAvailableCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
-      isEmptyConversation,
-      isChildSession: false,
-      hasRuntime: Boolean(runtime),
-      onUpdateEmptyChildAgent: (config) => {
-        void updateSessionMetadata(session.id, {
-          agentConfigId: config.id,
-          cliType: config.cliType,
-          agentType: config.agentType,
-        } as Partial<SessionMeta>).catch((error: unknown) => toast.error(getErrorMessage(error)));
-      },
-    });
-    const {
-      committedAgentConfig,
-      switchesCommittedAgent,
-      activeTarget: {
-        agentConfigId: effectiveAgentConfigId,
-        cliType: effectiveCliType,
-        agentType: effectiveAgentType,
-      },
-    } = agentSwitch;
-
-    const sessionConversationConfigRevision = `${session.id}:${
-      sessionConversationSourceFence.currentTurnKey ?? ''
-    }`;
-    const sessionRunConfigTargetKey = getSessionRunConfigDraftTargetKey({
-      agentConfigId: effectiveAgentConfigId,
-      cliType: effectiveCliType,
-      agentType: effectiveAgentType,
-    });
-    const {
-      selection: sessionConfigSelection,
-      candidates: sessionConfigCandidates,
-      hasUserEdits: sessionRunConfigHasUserEdits,
-      selectMode: handleModeChange,
-      selectModel: handleModelChange,
-      selectConfigOption: handleConfigOptionChange,
-      captureForSend: captureRunConfigForSend,
-    } = useAcpSessionConfigSelectionState({
-      enabled: sessionDocReady || hasPendingConfig,
-      targetKey: sessionRunConfigTargetKey,
-      preferenceRevision: sessionConversationConfigRevision,
-      preferences: agentSwitch.preferences,
-      runtimePreferences: agentSwitch.runtimePreferences,
-      storage: {
-        kind: 'session-draft',
-        scope:
-          runtime?.accountId && runtime.workspaceId
-            ? {
-                accountId: runtime.accountId,
-                workspaceId: runtime.workspaceId,
-                sessionId: session.id,
-              }
-            : undefined,
-      },
-    });
-    const {
+      agentSwitch,
       availableCommands,
-      capabilityAuthority,
+      captureRunConfigForSend,
       configOptionSelectors,
+      configOptionValues,
+      hasPendingConfig,
+      isEmptyConversation,
       modeOptions,
       modelOptions,
-      selectorOptions,
+      nativeSteerSupport,
+      selectConfigOption: handleConfigOptionChange,
+      selectMode: handleModeChange,
+      selectModel: handleModelChange,
+      selectedModeId,
+      selectedModelId,
+      sessionConversationConfig,
+      sessionConversationSourceFence,
+      sessionHistoryLength,
       sessionMachine,
-    } = useSessionAcpSelectorContext({
-      machineId: session.machineId,
-      configId: effectiveAgentConfigId,
-      cliType: effectiveCliType,
-      agentType: effectiveAgentType,
-      selectedModeId: sessionConfigCandidates.modeId,
-      selectedModelId: sessionConfigCandidates.modelId,
-      configOptionValues: sessionConfigCandidates.configOptionValues,
-      sessionCommands: agentSwitch.sessionCommands,
+      sessionRunConfigHasUserEdits,
+    } = useSessionRunConfig({
+      session,
+      sessionDoc,
+      conversationView,
+      conversationVersion,
+      sessionTailFrom,
+      documentReady: sessionDocReady,
+      runtime,
+      updateSessionMetadata,
     });
-    const steerCapability = effectiveAgentConfigId
-      ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
-      : undefined;
-    const nativeSteerSupport = !switchesCommittedAgent
-      ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
-      : 'unknown';
-    const { selectedModeId, selectedModelId, configOptionValues } =
-      useResolvedAcpSessionConfigSelection(sessionConfigSelection, selectorOptions, {
-        cliType: effectiveCliType,
-        agentType: effectiveAgentType,
-      });
+    const { committedAgentConfig } = agentSwitch;
+    const isArchivedSession = session.isArchived === true;
 
     const thinkEffortSelector = useMemo(
       () =>
@@ -761,358 +610,42 @@ export const BotChatSurface = memo(
       session.id
     );
 
-    // Unread entry anchor + read receipt acknowledgement
-    const [unreadEntryState, setUnreadEntryState] = useState<{
-      sessionId: SessionId;
-      wasVisible: boolean;
-      token: number;
-      active: boolean;
-    }>(() => ({
-      sessionId: session.id,
-      wasVisible: isVisible,
-      token: isVisible ? 1 : 0,
-      active: isVisible && sessionHasUnreadMessages(session),
-    }));
-    if (unreadEntryState.sessionId !== session.id || unreadEntryState.wasVisible !== isVisible) {
-      const becameVisible =
-        isVisible && (unreadEntryState.sessionId !== session.id || !unreadEntryState.wasVisible);
-      setUnreadEntryState({
-        sessionId: session.id,
-        wasVisible: isVisible,
-        token: becameVisible ? unreadEntryState.token + 1 : unreadEntryState.token,
-        active: becameVisible
-          ? sessionHasUnreadMessages(session)
-          : unreadEntryState.sessionId === session.id
-            ? unreadEntryState.active
-            : false,
-      });
-    }
-    const unreadEntry = useMemo<UnreadEntryAnchor | null>(
-      () =>
-        unreadEntryState.active && unreadEntryState.token > 0
-          ? {
-              token: unreadEntryState.token,
-              active: true,
-              synced: historyLive.sync === 'live',
-            }
-          : null,
-      [historyLive.sync, unreadEntryState.active, unreadEntryState.token]
-    );
-
-    const {
-      isWindowActive: isWindowReadActive,
-      hasPageInteraction: hasWindowReadInteraction,
-      engagementRevision: windowReadEngagementRevision,
-      getLatestState: getLatestWindowReadEngagement,
-    } = useWindowReadEngagement();
-    const manualUnreadAtMessageRef = useRef<number | null>(null);
-    const prevReadSnapshotRef = useRef<ReadReceiptSnapshot | null>(null);
-
-    useEffect(() => {
-      const lastMessageAt = getEffectiveSessionLastMessageAt(session);
-      const lastReadAt =
-        typeof session.lastReadAt === 'string' && session.lastReadAt
-          ? Date.parse(session.lastReadAt) || null
-          : typeof session.lastReadAt === 'number'
-            ? session.lastReadAt
-            : null;
-      const nextSnapshot: ReadReceiptSnapshot = {
-        sessionId: session.id,
-        isVisible,
-        lastMessageAt,
-        lastReadAt,
-      };
-      const manualUnreadAt = resolveManualUnreadLatch(
-        prevReadSnapshotRef.current,
-        nextSnapshot,
-        manualUnreadAtMessageRef.current
-      );
-      prevReadSnapshotRef.current = nextSnapshot;
-      manualUnreadAtMessageRef.current = manualUnreadAt;
-
-      const manualUnreadLatched =
-        manualUnreadAt !== null && lastMessageAt !== null && lastMessageAt <= manualUnreadAt;
-      const liveEngagement = getLatestWindowReadEngagement();
-      const readGate = {
-        rendersConversation: true,
-        isVisible,
-        isWindowActive: isWindowReadActive && liveEngagement.isWindowActive,
-        hasPageInteraction: hasWindowReadInteraction && liveEngagement.hasPageInteraction,
-      };
-      const needsRead =
-        !manualUnreadLatched && shouldMarkSessionRead({ ...readGate, lastMessageAt, lastReadAt });
-      const needsFailureAck = shouldAcknowledgeSessionFailure({
-        ...readGate,
-        isTabClosed: session.isTabClosed,
-        isArchived: session.isArchived,
-        lastFailedUserMsgId: session.lastFailedUserMsgId,
-        lastHandledUserMsgId: session.lastHandledUserMsgId,
-        lastSeenFailedUserMsgId: session.lastSeenFailedUserMsgId,
-      });
-      if (needsRead) {
-        void markSessionRead(session.id, lastMessageAt).catch((error: unknown) => {
-          console.warn('Failed to mark Bot session as read', error);
-        });
-      } else if (needsFailureAck && session.lastFailedUserMsgId) {
-        void acknowledgeSessionFailure(session.id, session.lastFailedUserMsgId).catch(
-          (error: unknown) => {
-            console.warn('Failed to acknowledge Bot session failure', error);
-          }
-        );
-      }
-    }, [
-      acknowledgeSessionFailure,
-      getLatestWindowReadEngagement,
-      hasWindowReadInteraction,
-      isVisible,
-      isWindowReadActive,
-      markSessionRead,
+    const unreadEntry = useSessionReadReceipts({
       session,
-      windowReadEngagementRevision,
-    ]);
+      isVisible,
+      isHistoryLive: historyLive.sync === 'live',
+      markSessionRead,
+      acknowledgeSessionFailure,
+    });
 
-    const trackMessageSend = useCallback(
-      (messageId: string) => {
-        setSendingMessageIds((prev) => new Set(prev).add(messageId));
-        waitUntilSynced()
-          .then(() => {
-            setSendingMessageIds((prev) => {
-              const next = new Set(prev);
-              next.delete(messageId);
-              return next;
-            });
-          })
-          .catch(() => {
-            setSendingMessageIds((prev) => {
-              const next = new Set(prev);
-              next.delete(messageId);
-              return next;
-            });
-          });
+    const { sendingMessageIds, enqueueInputBlocks, queueInputBlocks } = useSessionSendPipeline({
+      sessionId: session.id,
+      machineId: session.machineId,
+      project: session.project,
+      senderUserId: currentUserId ?? session.userId,
+      currentUser,
+      selectedModeId,
+      selectedModelId,
+      configOptionValues,
+      conversationMemory: sessionConversationConfig.memory,
+      selectedMcpServerIds: mcpSelection.selectedIds,
+      prepareTurnSend: agentSwitch.prepareTurnSend,
+      captureRunConfigForSend,
+      addSessionHistory,
+      pushMessageQueue,
+      waitUntilSynced,
+      touchSessionActivity,
+      requestSessionCancel,
+      requestSessionDispatch,
+      requestSessionSteer,
+      onAnchorMessage: (userTurnId) => {
+        streamRef.current?.anchorMessage(userTurnId);
       },
-      [waitUntilSynced]
-    );
-
-    const buildTurnInputConfig = useCallback(
-      (
-        inputBlocks: SessionInputBlock[],
-        options?: {
-          modeIdOverride?: string | null;
-          modelIdOverride?: string | null;
-          configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
-          agentRole?: SessionTurnAgentRoleSelection;
-          mcpServerIds?: readonly McpServerId[];
-          replyTo?: BotReplyRef;
-        }
-      ) => {
-        const turnModeId =
-          options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
-        const turnModelId =
-          options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
-        const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
-        const turnPlan = agentSwitch.prepareTurnSend();
-        const mcpIds = [...(options?.mcpServerIds ?? mcpSelection.selectedIds)];
-        const inputConfig = buildSessionTurnInputConfig({
-          inputBlocks,
-          ...(turnPlan.fields.agentConfigId
-            ? { agentConfigId: turnPlan.fields.agentConfigId }
-            : {}),
-          cliType: turnPlan.fields.cliType,
-          agentType: turnPlan.fields.agentType,
-          modeId: turnModeId,
-          modelId: turnModelId,
-          configOptionValues: turnConfigOptionValues,
-          replyTo: options?.replyTo,
-          mcpServerIds: mcpIds,
-          agentRoleId:
-            options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
-          agentRoleRevision: options?.agentRole?.agentRoleRevision,
-          memory:
-            options?.agentRole === undefined
-              ? sessionConversationConfig.memory
-              : options.agentRole?.memory,
-          agentRoleSnapshot: options?.agentRole?.agentRoleSnapshot,
-          resume: turnPlan.fields.resume,
-        });
-        const runConfigOnAccepted =
-          turnPlan.kind === 'composer-turn' ? captureRunConfigForSend(inputConfig) : undefined;
-        const onAccepted =
-          turnPlan.kind === 'composer-turn'
-            ? () => {
-                runConfigOnAccepted?.();
-                turnPlan.onAccepted();
-              }
-            : undefined;
-        const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
-          prompt: inputConfig.prompt,
-          inputBlocks,
-          ...(inputConfig.agentConfigId ? { agentConfigId: inputConfig.agentConfigId } : {}),
-          cliType: inputConfig.cliType,
-          agentType: inputConfig.agentType,
-          modeId: inputConfig.modeId ?? undefined,
-          modelId: inputConfig.modelId ?? undefined,
-          configOptionValues: inputConfig.configOptionValues ?? undefined,
-          mcpServerIds: mcpIds,
-          agentRoleId: inputConfig.agentRoleId,
-          agentRoleRevision: inputConfig.agentRoleRevision,
-          memory: inputConfig.memory,
-          agentRoleSnapshot: inputConfig.agentRoleSnapshot,
-          resume: inputConfig.resume ?? undefined,
-          ...(inputConfig.replyTo ? { replyTo: inputConfig.replyTo } : {}),
-          chainDepth: 0,
-        };
-        return { inputConfig, queuedInputConfig, onAccepted };
+      onClearDispatching: (releaseInFlightLock) => {
+        if (releaseInFlightLock) directDispatchInFlightRef.current = false;
+        setInputActionState('ready');
       },
-      [
-        agentSwitch,
-        captureRunConfigForSend,
-        configOptionValues,
-        mcpSelection.selectedIds,
-        selectedModeId,
-        selectedModelId,
-        sessionConversationConfig.memory,
-      ]
-    );
-
-    const enqueueInputBlocks = useCallback(
-      async (
-        inputBlocks: SessionInputBlock[],
-        options: {
-          delivery: HistorySendDelivery;
-          attachments?: SessionAttachmentDraft[];
-          agentRole?: SessionTurnAgentRoleSelection;
-          mcpServerIds?: readonly McpServerId[];
-          replyTo?: BotReplyRef;
-        }
-      ): Promise<boolean> => {
-        try {
-          const { delivery } = options;
-          const { inputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
-          const derivedUserId = currentUserId ?? session.userId;
-
-          const pendingHistoryEntry = buildDraftUserHistoryEntry(
-            {
-              userId: derivedUserId,
-              userName: ownDisplayName(currentUser, derivedUserId),
-              inputBlocks,
-              timestamp: new Date().toISOString(),
-              inputConfig,
-              status: delivery.kind === 'guide' ? 'pending_apply' : 'pending',
-            },
-            options.attachments
-          );
-          if (!pendingHistoryEntry) return false;
-
-          const { entry: historyEntry, accepted } = await addSessionHistory(pendingHistoryEntry, {
-            delivery,
-            attachments: options.attachments,
-            onAccepted,
-          });
-          const userTurnId = historyEntry.id;
-          touchSessionActivity(session.id).catch((err: unknown) => {
-            console.warn('Failed to update Bot session activity', err);
-          });
-          trackMessageSend(userTurnId);
-
-          if (delivery.kind === 'dispatch') {
-            if (delivery.interruptTurnId && accepted !== 'pending') {
-              setInputActionState('ready');
-              try {
-                await requestSessionCancel(session.id, delivery.interruptTurnId, {
-                  interrupt: true,
-                });
-              } catch (error) {
-                toast.error(t('sessions.interruptFailed', 'Failed to interrupt current task'), {
-                  description: getErrorMessage(error),
-                });
-              }
-            }
-            void requestSessionDispatch(session.id, userTurnId, {
-              inputConfig,
-              machineId: session.machineId,
-            }).catch((err: unknown) => {
-              directDispatchInFlightRef.current = false;
-              setInputActionState('ready');
-              toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
-            });
-          } else if (delivery.kind === 'guide') {
-            void requestSessionSteer(session.id, delivery.expectedTurnId, userTurnId, {
-              machineId: session.machineId,
-            }).catch((error: unknown) => {
-              toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
-            });
-          }
-
-          if (delivery.kind !== 'guide') {
-            streamRef.current?.anchorMessage(userTurnId);
-          }
-          return true;
-        } catch (err) {
-          toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
-          return false;
-        }
-      },
-      [
-        addSessionHistory,
-        buildTurnInputConfig,
-        currentUser,
-        currentUserId,
-        requestSessionCancel,
-        requestSessionDispatch,
-        requestSessionSteer,
-        session.id,
-        session.machineId,
-        session.userId,
-        t,
-        touchSessionActivity,
-        trackMessageSend,
-      ]
-    );
-
-    const queueInputBlocks = useCallback(
-      async (
-        inputBlocks: SessionInputBlock[],
-        options?: {
-          attachments?: SessionAttachmentDraft[];
-          agentRole?: SessionTurnAgentRoleSelection;
-          mcpServerIds?: readonly McpServerId[];
-          replyTo?: BotReplyRef;
-        }
-      ): Promise<boolean> => {
-        try {
-          const { queuedInputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
-          const derivedUserId = currentUserId ?? session.userId;
-          const userTurnId = uuidv4();
-          await pushMessageQueue(
-            {
-              task: queueTask(inputBlocks, options?.attachments),
-              project: session.project,
-              userId: derivedUserId,
-              userName: ownDisplayName(currentUser, derivedUserId),
-              userTurnId,
-              acpSessionConfig: queuedInputConfig,
-              attachments: options?.attachments,
-            },
-            { onAccepted }
-          );
-          return true;
-        } catch (err) {
-          toast.error(t('sessions.queueError', 'Failed to queue message'), {
-            description: getErrorMessage(err),
-          });
-          return false;
-        }
-      },
-      [
-        buildTurnInputConfig,
-        currentUser,
-        currentUserId,
-        pushMessageQueue,
-        session.project,
-        session.userId,
-        t,
-      ]
-    );
+    });
 
     const dispatchInputBlocks = useCallback(
       async (
@@ -1188,12 +721,7 @@ export const BotChatSurface = memo(
       ]
     );
 
-    const isOwnPrimaryBot = Boolean(
-      bot &&
-      bot.kind === 'primary' &&
-      pendingSenderUserId &&
-      bot.ownerUserId === pendingSenderUserId
-    );
+    const isOwnPrimaryBot = isOwnPrimaryBotSession(bot, session.id, pendingSenderUserId);
 
     const handleSendMessage = useCallback(
       async (
@@ -1329,18 +857,10 @@ export const BotChatSurface = memo(
       hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
     });
 
-    const registeredInGlobalInbox = useRegisterActiveBotInboxDecisions({
+    useRegisterActiveBotInboxDecisions({
       bot,
       pendingItems: pendingDecisions,
       onJumpToTurn: handleScrollToMessage,
-    });
-
-    const needsYouController = useBotNeedsYouController({
-      enabled: !registeredInGlobalInbox,
-      sessionId: session.id,
-      history: sessionHistory,
-      pendingItems: pendingDecisions,
-      hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
     });
 
     const queueItems = useMemo(
@@ -1413,12 +933,6 @@ export const BotChatSurface = memo(
           <div {...stylex.props(styles.body)}>
             <BotCollabApprovalBanner bot={bot} />
             <div {...stylex.props(styles.messageArea)}>
-              {!registeredInGlobalInbox ? (
-                <BotNeedsYouIslandBanner
-                  controller={needsYouController}
-                  onJumpToTurn={handleScrollToMessage}
-                />
-              ) : null}
               <ErrorBoundary
                 name="BotMessageStream"
                 variant="section"

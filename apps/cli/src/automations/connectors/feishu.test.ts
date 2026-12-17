@@ -185,7 +185,7 @@ function encodeDataFrame(args: {
 }
 
 class FakeWsSocket extends EventEmitter implements FeishuWsSocketLike {
-  readyState = 0; // CONNECTING
+  readyState = 0;
   readonly sentFrames: Uint8Array[] = [];
   closed = false;
   terminated = false;
@@ -206,7 +206,7 @@ class FakeWsSocket extends EventEmitter implements FeishuWsSocketLike {
   }
 
   simulateOpen(): void {
-    this.readyState = 1; // OPEN
+    this.readyState = 1;
     this.emit('open');
   }
 
@@ -296,7 +296,6 @@ describe('FeishuApiClient & text chunking', () => {
     expect(await api.getBotInfo()).toEqual({ appName: 'Chief', openId: 'ou_bot_chief_1' });
     expect(mock.getTokenCalls()).toBe(2);
 
-    // Subsequent reply reuses the cached token without re-fetching.
     const replyRes = await api.replyMessage({
       messageId: 'om_in_1',
       text: '已收到，正在处理 PR #42。',
@@ -429,7 +428,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       },
     });
 
-    // Self-echo from the bot's own open_id is strictly ignored.
     expect(
       parseFeishuInboundMessage({
         connectionId: 'conn_feishu_1',
@@ -552,7 +550,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       })?.ref.conversationKey
     ).toBe('group:tenant_1:oc_group_product');
 
-    // Mentioning another colleague or @all without mentioning the bot is ignored.
     expect(
       parseFeishuInboundMessage({
         connectionId: 'conn_1',
@@ -571,7 +568,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       })
     ).toBeNull();
 
-    // Group chat disabled -> ignored even when @Bot is present.
     expect(
       parseFeishuInboundMessage({
         connectionId: 'conn_1',
@@ -673,7 +669,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       '发布清单\n文档见 Spec (https://example.com/spec)\n@Owner 确认一下'
     );
 
-    // Missing scope degrades cleanly to undefined and is not cached as a hit.
     expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
     expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
     expect(mock.requestedUrls.filter((u) => u.includes('om_quoted_denied'))).toHaveLength(2);
@@ -717,7 +712,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     });
     const api = makeApiClient(mock.fetchImpl, { appId: 'cli_card_test', appSecret: 'secret-card' });
 
-    // 1. Plain short text stays lightweight `msg_type: "text"`.
     expect(hasFeishuMarkdownFormatting('已收到，正在处理 PR #42。')).toBe(false);
     await api.replyMessage({
       messageId: 'om_in_plain',
@@ -726,7 +720,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     });
     expect(mock.sentRequests[0]?.body.msg_type).toBe('text');
 
-    // 2. Markdown chat reply automatically renders as headerless Card JSON 2.0.
     const mdReply = [
       '## 排查结论',
       '- 根因：`Safari 18` 回调丢失 `state` 参数',
@@ -757,7 +750,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       { tag: 'markdown', content: mdReply },
     ]);
 
-    // 3. Explicit rich card renders header, links (<=3 buttons + overflow, stripping javascript:), and footer.
     await api.sendMessage({
       chatId: 'oc_eng_alerts',
       text: 'fallback plain text',
@@ -811,7 +803,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       content: 'Lody Bot · GitHub · 4 条动态',
     });
 
-    // 4. Quoting our own Card JSON 2.0 extracts header + subtitle + markdown cleanly.
     expect(
       extractFeishuReadableMessageText({
         messageType: 'interactive',
@@ -819,7 +810,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       })
     ).toContain('GitHub · acme/app\nCI 构建失败\n**Workflow `test` failed** on `main`.');
 
-    // 5. Recoverable card validation error (230099) falls back to plain text with fallback uuid.
     rejectNextInteractiveWithCode = 230099;
     const beforeFallbackCount = mock.sentRequests.length;
     await api.sendMessage({
@@ -833,7 +823,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     ]);
     expect(mock.sentRequests[beforeFallbackCount + 1]?.body.uuid).toBe('fallback-case:text');
 
-    // 6. Non-recoverable errors (230011) propagate without retrying as text.
     rejectNextInteractiveWithCode = 230011;
     const beforeNonRecoverableCount = mock.sentRequests.length;
     await expect(
@@ -845,7 +834,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     ).rejects.toThrow(/code=230011/);
     expect(mock.sentRequests.slice(beforeNonRecoverableCount)).toHaveLength(1);
 
-    // 7. Code-fence-aware chunking closes and reopens fenced blocks across split cards.
     const fenced = `\`\`\`ts\n${'const line = 1234567890;\n'.repeat(20)}\`\`\``;
     const mdChunks = splitFeishuMarkdownChunks(fenced, 140, 400);
     expect(mdChunks.length).toBeGreaterThan(1);
@@ -1017,7 +1005,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
   it('aborts in-flight pullEndpoint and handshake on close without emitting post-close status or sending late ACKs across reconnect', async () => {
     vi.useFakeTimers();
     try {
-      // 1. close() during pullEndpoint() aborts fetch, resolves start(), and suppresses post-close status.
       let endpointSignal: AbortSignal | undefined;
       const endpointStarted = createDeferred<void>();
       const pullStatuses: string[] = [];
@@ -1048,7 +1035,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       await pullClient.start();
       expect(pullStatuses).toHaveLength(pullStatusCountAfterClose);
 
-      // 2. close() during WS handshake terminates the pending socket and ignores stale events.
       const { fetchImpl: wsEndpointFetch } = makeApiFetch({
         wsEndpoint: {
           url: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=7',
@@ -1089,7 +1075,6 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       pendingSocket?.emit('close', 1006, Buffer.alloc(0));
       expect(handshakeStatuses).toHaveLength(hsStatusCountAfterClose);
 
-      // 3. A slow onEvent from socket 1 never sends a late ACK onto reconnected socket 2.
       const sockets: FakeWsSocket[] = [];
       const secondConnected = createDeferred<void>();
       let connectCount = 0;

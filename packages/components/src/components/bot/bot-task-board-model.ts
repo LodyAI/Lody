@@ -237,6 +237,15 @@ export { resolveEffectiveWorkItemId };
 export const formatTaskNumber = (taskNumber: number | null): string | null =>
   taskNumber === null ? null : `T${taskNumber}`;
 
+export function isSafeExternalUrl(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Ordered pull requests associated with one conversation: primary PR first,
  * followed by remaining associated PRs across any repository (newest first).

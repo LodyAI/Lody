@@ -119,9 +119,6 @@ export function resolveBotToolsExposureForSession(
     return bot.kind === 'primary' ? 'owner_primary' : 'owner_specialist';
   }
 
-  // Legacy Bot sessions (`bot: { version: 1 }` without a `WorkspaceBot` pointer)
-  // retain interactive Bot tools for their session owner, without granting
-  // cross-member `lody_bot_request` (which requires a verified primary Bot).
   const normalizedUserId = userId?.trim();
   const metaUserId = meta.userId?.trim();
   if (normalizedUserId && metaUserId && metaUserId !== normalizedUserId) {

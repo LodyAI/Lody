@@ -63,6 +63,7 @@ import {
 import { botSurface } from './bot-surface';
 import {
   formatTaskNumber,
+  isSafeExternalUrl,
   resolveOwnerSessionForPullRequest,
   type BotTaskBoardRow,
 } from './bot-task-board-model';
@@ -572,6 +573,10 @@ const styles = stylex.create({
     color: colors.label,
     fontSize: 11,
     cursor: 'pointer',
+  },
+  jumpBtnStatic: {
+    backgroundColor: { default: colors.background, ':hover': colors.background },
+    cursor: 'default',
   },
   auditTable: {
     display: 'flex',
@@ -1481,18 +1486,29 @@ export function BotObservabilityDialog({
                                   </button>
                                 );
                               })}
-                              {wi.externalRefs.map((ref) => (
-                                <button
-                                  key={ref.uri}
-                                  type="button"
-                                  onClick={() => void openExternalUrl(ref.uri)}
-                                  {...stylex.props(styles.jumpBtn)}
-                                >
-                                  <span>
-                                    {ref.kind}: {ref.label || ref.uri}
+                              {wi.externalRefs.map((ref) =>
+                                isSafeExternalUrl(ref.uri) ? (
+                                  <button
+                                    key={ref.uri}
+                                    type="button"
+                                    onClick={() => void openExternalUrl(ref.uri)}
+                                    {...stylex.props(styles.jumpBtn)}
+                                  >
+                                    <span>
+                                      {ref.kind}: {ref.label || ref.uri}
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <span
+                                    key={ref.uri}
+                                    {...stylex.props(styles.jumpBtn, styles.jumpBtnStatic)}
+                                  >
+                                    <span>
+                                      {ref.kind}: {ref.label || ref.uri}
+                                    </span>
                                   </span>
-                                </button>
-                              ))}
+                                )
+                              )}
                             </div>
                           ) : null}
                         </div>

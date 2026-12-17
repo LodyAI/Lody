@@ -539,8 +539,6 @@ export class BotTriggerService {
 
   private async syncTriggerDoc(row: StoredTriggerRow): Promise<void> {
     try {
-      // Exclude volatile poll `lastCheckAt` from Workspace Flock so idle polls never churn
-      // the workspace-wide CRDT; UI panels read fresh check times on demand via `status`.
       const triggerDoc = toTriggerDoc(row, {
         includeLastCheckAt: false,
         logger: this.deps.logger,
@@ -740,8 +738,6 @@ export class BotTriggerService {
               if (parsedConfig) {
                 const runtime = this.registry.get(parsedConfig.pluginId);
                 if (action.enabled && runtime) {
-                  // Schedule-like plugins with exact next-slot calculation re-seed from `now` on re-enable
-                  // so pausing never fires stale slots from while disabled.
                   const cursor =
                     typeof runtime.getNextPollAt === 'function'
                       ? (runtime.seedCursor?.(parsedConfig, now) ?? {})
@@ -1192,7 +1188,6 @@ export class BotTriggerService {
         if (flushImmediately && bounded.length > 0) {
           await this.flushPendingBatch(refreshed);
         } else if (errorChanged) {
-          // Only project back to Workspace Flock when durable error state actually changed.
           await this.syncTriggerDoc(refreshed);
         }
       }
@@ -1473,8 +1468,6 @@ export class BotTriggerService {
     const runtime = this.registry.get(pluginId);
     const ephemeral = Boolean(runtime?.ephemeralContext);
 
-    // Partition pending events by subjectKey so distinct subjects (e.g. PR #101 vs PR #102)
-    // run in parallel isolated contexts while follow-ups on the same subject share history.
     const groupedBySubject = new Map<string, NormalizedTriggerEvent[]>();
     for (const ev of pending) {
       const subjectKey = ev.subjectKey?.trim() || DEFAULT_SUBJECT_KEY;
@@ -1854,9 +1847,6 @@ export class BotTriggerService {
             now,
           });
 
-          // Deterministically forward settled trigger summaries to owner-configured channel targets
-          // (e.g. Feishu group or owner DM) without waking the primary chat or letting untrusted
-          // trigger inputs pick arbitrary external destinations.
           const liveTriggerRow = this.getRow(turnRow.trigger_id);
           const effectivePolicy = parsePolicy(liveTriggerRow?.policy_json ?? turnRow.policy_json);
           const deliveryTargets = effectivePolicy.deliveryTargets ?? [];
@@ -1906,7 +1896,6 @@ export class BotTriggerService {
             );
           }
 
-          // If this trigger has deferred subjects waiting on the concurrency cap, release them now.
           const triggerRow = this.getRow(turnRow.trigger_id);
           if (triggerRow && triggerRow.enabled !== 0) {
             const remaining = parsePendingEvents(triggerRow.pending_events_json);

@@ -253,8 +253,6 @@ export const makeBotChildWatchdog = Effect.fnUntraced(function* (
   const scanGate = yield* Semaphore.make(1);
   const startedRef = yield* Ref.make(false);
 
-  // Registered before any scan fiber forks so sequential scope close interrupts
-  // in-flight scans first and clears tracked state last.
   yield* Effect.addFinalizer(() => Ref.set(tracked, new Map()));
 
   const setTracked = (key: string, state: TrackedChildTurnState) =>

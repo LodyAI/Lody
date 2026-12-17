@@ -118,8 +118,7 @@ const styles = stylex.create({
 });
 
 /**
- * Shared inline detail view for a pending Bot decision, used inside both the
- * Global Inbox detail panel and the standalone `BotNeedsYouIslandBanner`.
+ * Inline detail view for a pending Bot decision inside the Global Inbox detail panel.
  */
 export function ActiveBotDecisionDetailView({
   item,

@@ -96,7 +96,6 @@ export function parseFeishuInboundMessage(args: {
   const message = payload.event?.message;
   if (!sender || !message) return null;
 
-  // Ignore non-human/bot senders and echoes of the bot itself.
   if (sender.sender_type && sender.sender_type !== 'user') return null;
   const senderOpenId = sender.sender_id?.open_id?.trim() || sender.sender_id?.user_id?.trim();
   const chatId = message.chat_id?.trim();
@@ -194,7 +193,6 @@ export function parseFeishuCardActionEvent(args: {
         open_chat_id?: string;
       };
     };
-    // Legacy card callback shape fallback:
     open_id?: string;
     tenant_key?: string;
     open_message_id?: string;
@@ -342,8 +340,6 @@ export function createFeishuConnectorPlugin(options?: {
       let remoteBotOpenId: string | undefined = args.knownRemoteBot?.id;
       let disposed = false;
       if (!remoteBotOpenId) {
-        // Populate bot open_id asynchronously without blocking startup or save RPCs;
-        // `sender.sender_type !== 'user'` already drops bot echoes before open_id loads.
         void api
           .getBotInfo()
           .then((info) => {
@@ -351,9 +347,7 @@ export function createFeishuConnectorPlugin(options?: {
             remoteBotName = info.appName;
             remoteBotOpenId = info.openId;
           })
-          .catch(() => {
-            // Non-fatal: WS status callback reports auth issues independently.
-          });
+          .catch(() => {});
       }
 
       const messenger: ConnectorMessenger = {
@@ -415,11 +409,7 @@ export function createFeishuConnectorPlugin(options?: {
         },
       });
 
-      // Kick off the persistent long-connection without blocking caller indefinitely on retries;
-      // initial connect errors surface through `onStatusChange` and `getRuntimeStatus()`.
-      void wsClient.start().catch(() => {
-        // Connect failures are already surfaced through `onStatusChange` and `getRuntimeStatus()`.
-      });
+      void wsClient.start().catch(() => {});
 
       return {
         messenger,

@@ -1,5 +1,5 @@
 import { Cause, Effect } from 'effect';
-import { AsyncEntry } from '@napi-rs/keyring';
+import { createSystemKeyringVault } from '../../lib/keyring-vault';
 import {
   assertPublicMcpServer,
   mcpConnectionFingerprint,
@@ -22,27 +22,18 @@ import { makeMcpAuthenticationIO, type McpAuthenticationIO } from './io';
 import { listMcpTools } from '../list-mcp-tools';
 
 export function systemMcpCredentialStore(): McpCredentialStore {
-  const operation = <A>(
-    key: string,
-    action: (entry: AsyncEntry, signal: AbortSignal) => Promise<A>
-  ) =>
+  const vault = createSystemKeyringVault('Lody MCP Authentication');
+  const operation = <A>(action: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({
-      try: (signal) =>
-        action(
-          new AsyncEntry('Lody MCP Authentication', key, { linux: { store: 'secret-service' } }),
-          AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-        ),
+      try: action,
       catch: () => new McpAuthenticationError({ reason: 'storage_unavailable' }),
     });
   return {
-    read: (key) => operation(key, (entry, signal) => entry.getPassword(signal)),
-    write: (key, value) =>
-      operation(key, async (entry, signal) => {
-        await entry.setPassword(value, signal);
-      }),
+    read: (key) => operation((signal) => vault.get(key, signal)),
+    write: (key, value) => operation((signal) => vault.set(key, value, signal)),
     remove: (key) =>
-      operation(key, async (entry, signal) => {
-        await entry.deleteCredential(signal);
+      operation(async (signal) => {
+        await vault.delete(key, signal);
       }),
   };
 }

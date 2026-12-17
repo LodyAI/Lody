@@ -2003,8 +2003,6 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(turn2).toContain('task="T2"');
       expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(true);
 
-      // Trigger-originated standalone WorkItems ARE injected into <project_facts_delta>
-      // so the main Bot learns what its background trigger context discovered.
       const triggerWorkItems = {
         ...workItems,
         trg_gh_1_abcd: {
@@ -2027,7 +2025,6 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(turn3).toContain('trg_gh_1_abcd');
       expect(turn3).toContain('ctx-trigger-1');
 
-      // Unchanged trigger WorkItem is not re-emitted on the following turn.
       expect(await nextDelta('budget-turn-4', triggerWorkItems)).toBeUndefined();
 
       store.close();

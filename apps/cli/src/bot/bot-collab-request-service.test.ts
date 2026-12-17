@@ -299,7 +299,6 @@ describe('BotCollabRequestService', () => {
     expect(denied.error).toMatch(/owner/i);
     expect(fixture.docs.size).toBe(0);
 
-    // Tampering ownerUserId in Workspace Flock to match Mallory still fails botId ownership check.
     writeWorkspaceBotToFlock(
       fixture.flock,
       makeBot({
@@ -361,7 +360,6 @@ describe('BotCollabRequestService', () => {
     expect(queuedTurn.acpSessionConfig?.mcpServerIds).toEqual([]);
     expect(queuedTurn.acpSessionConfig?.resume).toBeUndefined();
 
-    // Re-approving an already-running request fails idempotently.
     const doubleApprove = await service.handleAction(alicePrimarySessionId, {
       kind: 'approve',
       toBotId: alicePrimaryBotId,
@@ -386,7 +384,6 @@ describe('BotCollabRequestService', () => {
     });
     expect((await fixture.getMeta(execSessionId))?.isArchived).toBe(true);
 
-    // Owner's home chat receives a read-only incoming audit receipt (still zero model wakes / empty `mq`).
     expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
     expect(enqueueSessionCheck).not.toHaveBeenCalledWith(alicePrimarySessionId);
     expect(await fixture.readReceipt(alicePrimarySessionId, 'req-approve')).toMatchObject({
@@ -434,7 +431,6 @@ describe('BotCollabRequestService', () => {
       timestamp: clock,
     });
 
-    // Shared Workspace Flock row and audit receipt must not expose the unapproved draft text.
     const draftRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
       'req-draft'
     ]!;
@@ -618,14 +614,12 @@ describe('BotCollabRequestService', () => {
     expect(header).not.toContain(alicePrivateSpecialist.id);
     expect(header).not.toContain('Secret Bot');
 
-    // Ordinary (non-Primary-Bot) sessions must not inject colleague Bot mentions.
     const ordinaryHeader = await resolveMentions(bobChatSessionId);
     expect(ordinaryHeader).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
     expect(ordinaryHeader).not.toContain(alicePrimaryBotId);
     expect(ordinaryHeader).not.toContain(aliceSharedSpecialist.id);
     expect(ordinaryHeader).not.toContain('lody_bot_request');
 
-    // Background trigger contexts must never receive <bot_mentions>.
     expect(
       await resolveMentions(triggerSessionId, `[Bot: Alice (botId: ${alicePrimaryBotId})] hi`)
     ).toBeUndefined();
@@ -672,7 +666,6 @@ describe('BotCollabRequestService', () => {
       enqueueSessionCheck,
     });
 
-    // Direct user `@` mention (no `wakeOnSettle`) and stale (>24h) settled request must never wake.
     seedRequest(fixture, 'req-direct-no-wake', {
       fromSessionId: bobPrimarySessionId,
       fromBotId: bobPrimaryBotId,
@@ -734,7 +727,6 @@ describe('BotCollabRequestService', () => {
     expect(enqueueSessionCheck).toHaveBeenCalledTimes(1);
     expect(enqueueSessionCheck).toHaveBeenCalledWith(bobPrimarySessionId);
 
-    // Restart with queued wake still in `mq`, then with `mq` drained and wake persisted in history.
     await bobService.dispose();
     const restartedEnqueue = vi.fn();
     const newBobService = () =>

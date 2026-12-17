@@ -146,7 +146,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     h.advanceBy(11_000);
     await h.service.runPass();
 
-    // Primary Bot chat queue remains completely clean; wake is routed to isolated trigger context.
     expect(await h.getQueue(h.coordinatorId)).toHaveLength(0);
     const contextMeta = h.findTriggerContextSession('trg_gh_bugs');
     expect(contextMeta).toBeDefined();
@@ -170,7 +169,6 @@ describe('BotTriggerService & pluggable connectors', () => {
       ],
     });
 
-    // Trigger WorkItem is created in `working` stage linked to the background context session.
     const workingItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
     expect(workingItems).toHaveLength(1);
     expect(workingItems[0]).toMatchObject({
@@ -189,7 +187,6 @@ describe('BotTriggerService & pluggable connectors', () => {
       })
     ).rejects.toThrow(/Notify-Only/i);
 
-    // Background assistant finishes with a routine summary (no decision card).
     const settled = await h.settleTurn({
       sessionId: contextMeta!.id,
       turnId: wakeItem.userTurnId!,
@@ -199,7 +196,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(settled).toBe(true);
 
-    // WorkItem transitions to done; primary chat receives a quiet 1-line receipt without pendingDecisionAt.
     expect(Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId))[0]?.stage).toBe(
       'done'
     );
@@ -219,7 +215,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(receiptMeta?.summary).toContain('Issue #42');
 
-    // ETag 304 avoids re-enqueueing.
     h.advanceBy(65_000);
     await h.service.runPass();
     h.advanceBy(15_000);
@@ -541,7 +536,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(statusRes.ok).toBe(true);
     expect(statusRes.lastCheckAtByTriggerId?.trg_quiet).toBe(h.now());
 
-    // First failure syncs error to Flock once; identical retry does not re-write Flock.
     failMode = 'upstream unavailable';
     h.advanceBy(61_000);
     await h.service.runPass();
@@ -552,7 +546,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     await h.service.runPass();
     expect(h.getFlockWriteCount()).toBe(2);
 
-    // Recovery clears lastError once, then stays quiet.
     failMode = null;
     h.advanceBy(61_000);
     await h.service.runPass();
@@ -607,14 +600,12 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(contexts()).toHaveLength(1);
     expect(h.metaMap.get(firstCtx.id)?.isArchived).toBe(false);
 
-    // Turn 3 exceeds maxTurns=2 -> archives firstCtx and rotates.
     h.advanceBy(60_000);
     await pushOne(3);
     expect(h.metaMap.get(firstCtx.id)?.isArchived).toBe(true);
     const secondCtx = contexts().find((m) => !m.isArchived)!;
     expect(secondCtx.id).not.toBe(firstCtx.id);
 
-    // Advance past triggerContextMaxAgeMs (10 min) -> rotates by age even after 1 turn.
     h.advanceBy(11 * 60_000);
     await pushOne(4);
     expect(h.metaMap.get(secondCtx.id)?.isArchived).toBe(true);
@@ -769,7 +760,6 @@ describe('BotTriggerService & pluggable connectors', () => {
 
     h.resetPrimarySession(newSessionId);
 
-    // At 09:00 UTC: fires immediately (no 10s coalesce wait) in a fresh ephemeral hidden context.
     h.setNow(Date.parse('2026-12-12T09:00:00.000Z'));
     await h.service.runPass();
     expect(scheduleContexts()).toHaveLength(1);
@@ -799,7 +789,6 @@ describe('BotTriggerService & pluggable connectors', () => {
       stage: 'done',
     });
 
-    // Manual "Run now" opens a fresh second one-shot context without clobbering tomorrow's slot.
     h.setNow(Date.parse('2026-12-12T09:10:00.000Z'));
     const runNowRes = await h.service.handleAction(newSessionId, {
       kind: 'run_now',
@@ -810,7 +799,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(scheduleContexts()).toHaveLength(2);
     expect(scheduleContexts().find((m) => m.id !== firstRunCtx.id)?.isArchived).toBe(false);
 
-    // Past misfire grace skips stale 09:00 slot; next on-time slot fires cleanly.
     h.setNow(Date.parse('2026-12-13T12:00:00.000Z'));
     await h.service.runPass();
     expect(scheduleContexts()).toHaveLength(2);
@@ -819,7 +807,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     await h.service.runPass();
     expect(scheduleContexts()).toHaveLength(3);
 
-    // One-time (`once`) schedule fires once and never again.
     const onceRes = await h.service.handleAction(newSessionId, {
       kind: 'upsert',
       payload: {
@@ -921,7 +908,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(ctx101!.id).not.toBe(ctx102!.id);
     expect(h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#103')).toBeUndefined();
 
-    // Follow-up comment + failed CI coalesce onto PR #101's context while PR #103 stays queued.
     phase = 'pr101_followups';
     h.advanceBy(61_000);
     await h.service.runPass();
@@ -938,7 +924,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     ]);
     expect(h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#103')).toBeUndefined();
 
-    // Settling PR #102 frees a slot and dispatches PR #103 immediately on the next pass.
     await h.settleTurn({
       sessionId: ctx102!.id,
       turnId: (await h.getQueue(ctx102!.id))[0]!.userTurnId!,
@@ -1053,7 +1038,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(seenIfNoneMatch.get('acme/frontend')).toBe('"etag-fe-1"');
     expect(seenIfNoneMatch.get('acme/backend')).toBe('"etag-be-1"');
 
-    // Fault isolation & clean watermark when adding a new repo to an existing cursor.
     const t0 = Date.parse('2026-12-01T10:00:00.000Z');
     const t1 = t0 + 60_000;
     const prevCursor: GitHubConnectorCursor = {

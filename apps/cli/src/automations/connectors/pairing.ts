@@ -33,6 +33,7 @@ import type { ConnectorConnectionHandle } from './types';
 export const PAIRING_TTL_MS = 10 * 60_000;
 export const MAX_PAIRINGS_PER_CONNECTION = 50;
 export const PAIRING_MAX_ATTEMPTS = 5;
+export const MAX_KNOWN_GROUPS_PER_CONNECTION = 200;
 const INBOUND_TURNS_RETENTION_PER_SESSION = 64;
 const SEEN_EVENTS_RETENTION_PER_CONNECTION = 2_000;
 
@@ -473,6 +474,52 @@ export function stageChannelInboundTurn(
   });
 }
 
+function readAllowedGroupIds(
+  db: OrchestrationConnection['raw'],
+  connectionId: string
+): readonly string[] {
+  const row = db
+    .prepare(`SELECT config_json FROM bot_connections WHERE id = ?`)
+    .get(connectionId) as { config_json: string } | undefined;
+  const parsed = parseJsonSafely<unknown>(row?.config_json);
+  if (parsed === null) return [];
+  const validated = BotConnectionConfigSchema.safeParse(parsed);
+  return validated.success ? validated.data.channel.allowedGroupIds : [];
+}
+
+/**
+ * Bounds `bot_connector_groups` to `MAX_KNOWN_GROUPS_PER_CONNECTION` rows per connection,
+ * evicting oldest unallowlisted groups first while never evicting `allowedGroupIds`
+ * (schema-capped at 200 in `BotConnectionConfigSchema`).
+ */
+export function pruneKnownGroups(db: OrchestrationConnection['raw'], connectionId: string): void {
+  const countRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM bot_connector_groups WHERE connection_id = ?`)
+    .get(connectionId) as { cnt: number };
+  if (countRow.cnt <= MAX_KNOWN_GROUPS_PER_CONNECTION) return;
+  const protectedIds = [
+    ...new Set(
+      readAllowedGroupIds(db, connectionId)
+        .map((id) => id.trim())
+        .filter(Boolean)
+    ),
+  ];
+  const unallowedLimit = Math.max(0, MAX_KNOWN_GROUPS_PER_CONNECTION - protectedIds.length);
+  const whereClause =
+    protectedIds.length > 0
+      ? `connection_id = ? AND chat_id NOT IN (${protectedIds.map(() => '?').join(', ')})`
+      : 'connection_id = ?';
+  pruneRowsByLimit(
+    db,
+    'bot_connector_groups',
+    'chat_id',
+    'last_seen_at DESC, rowid DESC',
+    whereClause,
+    [connectionId, ...protectedIds],
+    unallowedLimit
+  );
+}
+
 export async function recordKnownGroup(
   connection: OrchestrationConnection,
   handle: ConnectorConnectionHandle | undefined,
@@ -503,6 +550,7 @@ export async function recordKnownGroup(
            last_seen_at = excluded.last_seen_at`
       )
       .run(args.connectionId, args.chatId, args.tenantKey, title ?? null, args.now);
+    pruneKnownGroups(connection.raw, args.connectionId);
   });
   return title;
 }

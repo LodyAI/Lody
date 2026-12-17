@@ -3190,7 +3190,6 @@ export class MessageHandler {
       fileBlocks: fileInputBlocks,
     });
 
-    // Build the full text prompt: comment references first, then user text
     const [senderHeader, botPromptHeaders] = await Promise.all([
       this.readSenderHeader(args.sessionId, args.userTurnId),
       this.botRuntime.resolveTurnPromptHeaders({

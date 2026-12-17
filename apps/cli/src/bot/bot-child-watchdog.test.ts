@@ -106,16 +106,13 @@ describe('BotChildWatchdog', () => {
       readSessionMeta: async (id) => (id === CHILD_ID ? child : coordinator),
     });
 
-    // t=0: first observation starts grace window, no wake yet.
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(0);
 
-    // t=60s: still within 90s grace window.
     now += 60_000;
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(0);
 
-    // t=90s: grace elapsed -> wakes once with parseable <bot_watchdog_wake>.
     now += 30_000;
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(1);
@@ -127,7 +124,6 @@ describe('BotChildWatchdog', () => {
       reason: 'runtime_dead',
     });
 
-    // Subsequent scans past cooldown must not repeat the same reason for the same turn.
     now += 15 * 60_000;
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(1);
@@ -197,9 +193,7 @@ describe('BotChildWatchdog', () => {
         buildChildTurnWatchdogSnapshot(assistantTurn, meta),
     });
 
-    // t=0: failed tool #1 observed.
     await watchdog.scanOnce();
-    // t=4m: agent retries with another failed tool -> fingerprint changes, resets stall clock!
     now += 4 * 60_000;
     assistantTurn = {
       ...assistantTurn,
@@ -211,12 +205,10 @@ describe('BotChildWatchdog', () => {
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(0);
 
-    // t=8m (4m after last tool): still below 5m stall threshold.
     now += 4 * 60_000;
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(0);
 
-    // t=9m (5m with zero progress): triggers stalled wake.
     now += 60_000;
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(1);
@@ -260,13 +252,11 @@ describe('BotChildWatchdog', () => {
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(0);
 
-    // Owner navigates away -> permission_timeout fires on next scan.
     ownerViewing = false;
     await watchdog.scanOnce();
     expect(wakes).toHaveLength(1);
     expect(wakes[0]?.payload.reason).toBe('permission_timeout');
 
-    // Race check: if child finishes before final re-confirmation, no wake fires for a new turn.
     const nextChild = makeMeta({
       id: CHILD_ID,
       openedBySessionId: COORD_ID,
@@ -417,24 +407,20 @@ describe('BotChildWatchdog', () => {
             yield* sleepEntered.await;
           });
 
-        // t=90s observes dead turn-1; t=180s wakes once (wakeCount=1).
         yield* advanceTick();
         expect(wakes).toHaveLength(0);
         yield* advanceTick();
         expect(wakes.map((wake) => wake.payload.reason)).toEqual(['runtime_dead']);
 
-        // t=270s fails readBotWorkItems transiently; tracked state and wakeCount must survive.
         failWorkItems = true;
         yield* advanceTick();
         failWorkItems = false;
 
-        // Recovering and stalling past stallTimeoutMs must still be blocked by maxWakesPerTurn=1.
         activeLocalTurn = true;
         yield* advanceTick();
         yield* advanceTick();
         expect(wakes).toHaveLength(1);
 
-        // Start turn-2, observe dead at t=540s, then close scope mid-scan at t=630s before dispatchWake.
         child = makeMeta({
           id: CHILD_ID,
           openedBySessionId: COORD_ID,
@@ -457,7 +443,6 @@ describe('BotChildWatchdog', () => {
         expect(wakes).toHaveLength(1);
         expect(scanCount).toBe(scansAtClose);
 
-        // Legacy facade: idempotent start/stop, clean restart after stop, and in-flight scan cancellation.
         let now = 1_000_000;
         let facadeGate: Gate | null = null;
         const { watchdog, wakes: facadeWakes } = createWatchdog(

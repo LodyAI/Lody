@@ -87,10 +87,6 @@ export const scheduleConnectorPlugin: ConnectorPluginRuntime<
       return { events: [], nextCursor: cursor };
     }
 
-    // Jump directly to the latest due slot at or before `now` without stepping
-    // through every missed occurrence. If multiple slots elapsed while offline,
-    // advance the cursor and fire it only if the latest slot is within
-    // `SCHEDULE_MISFIRE_GRACE_MS` (matches Schedule's `skip` misfire policy).
     const latestDueSlot = latestScheduleSlot(config.trigger, cursor.activeFrom, now);
 
     if (latestDueSlot === undefined || latestDueSlot <= cursor.lastSlotMs) {

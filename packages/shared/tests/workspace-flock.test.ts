@@ -598,7 +598,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
     });
     expect(getAllWorkspaceBotTriggers(rows)).toEqual({ [botA]: { trg_gh_1: trigA } });
 
-    // A child opened during an earlier Bot session still belongs to the Bot after reset via openedByBotId.
     const childFromOldSession = {
       id: 'worker-1',
       openedBySessionId: 'bot-sess-old',
@@ -761,14 +760,12 @@ describe('WorkspaceBot first-class catalog rows', () => {
     );
     expect(findBotMemberChatSession(sessions, aliceSharedRelease, 'carol')).toBeNull();
 
-    // Access checks: owner always allowed; Bob allowed only in Bob's own member chat while public.
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'alice')).toEqual({
       allowed: true,
     });
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[3], 'bob')).toEqual({
       allowed: true,
     });
-    // Bob cannot post into Alice's own activeSessionId or trigger context, nor can Carol post into Bob's session.
     expect(canAccessBotSessionForUser(aliceSharedRelease, sessions[0], 'bob')).toEqual({
       allowed: false,
       reason: 'bot_owner_only',
@@ -781,7 +778,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
       allowed: false,
       reason: 'bot_owner_only',
     });
-    // Primary Bots remain owner-only even when discoverable in workspace.
     expect(
       canAccessBotSessionForUser(
         alicePrimary,
@@ -793,7 +789,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
         'bob'
       )
     ).toEqual({ allowed: false, reason: 'bot_owner_only' });
-    // Revocation: switching back to private or archiving immediately blocks Bob's next turn.
     expect(
       canAccessBotSessionForUser(
         { ...aliceSharedRelease, visibility: 'private' },
@@ -851,7 +846,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
       ownerUserId: 'mallory',
     };
 
-    // Deterministic ownership verification rejects tampered Flock rows.
     expect(verifyWorkspaceBotOwnership(alicePrimary, wsId)).toBe(true);
     expect(verifyWorkspaceBotOwnership(alicePrimary, 'ws-other')).toBe(false);
     expect(verifyWorkspaceBotOwnership(aliceShared, wsId)).toBe(true);
@@ -860,8 +854,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(verifyWorkspaceBot(spoofedPrimary, wsId)).toBeNull();
     expect(verifyWorkspaceBot(alicePrimary, '' as WorkspaceId)).toBeNull();
 
-    // Bob can discover Alice's Primary Bot, CANNOT directly chat with it, CAN directly chat with Alice's Shared Bot,
-    // and CANNOT discover Alice's Private Bot.
     expect(canReadWorkspaceBot(alicePrimary, 'bob')).toBe(true);
     expect(canDirectChatWorkspaceBot(alicePrimary, 'bob')).toBe(false);
     expect(canDirectChatWorkspaceBot(alicePrimary, 'alice')).toBe(true);
@@ -883,7 +875,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
       )
     ).toEqual([bobPrimary.id, alicePrivate.id]);
 
-    // Collaboration request Flock CRUD + retention pruning (keeps active, prunes oldest settled).
     const reqPending = {
       v: 1,
       id: 'req-1',

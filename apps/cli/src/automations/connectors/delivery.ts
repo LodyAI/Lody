@@ -203,8 +203,6 @@ async function deliverTextToChannel(
   );
   const anchorMessageId = matchedInbound?.message_id ?? ctxRow.last_inbound_message_id;
   const anchorThreadId = matchedInbound ? matchedInbound.thread_id : ctxRow.thread_id;
-  // In group chats, anchor every turn (including async worker completions) to the
-  // originating message/thread so replies never float unanchored in a busy group.
   const shouldReplyToMessage =
     Boolean(anchorMessageId) &&
     (ctxRow.chat_type === 'group' || (isDirectReplyToInbound && replyToMessage));

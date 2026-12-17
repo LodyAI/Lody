@@ -78,8 +78,8 @@ class ByteWriter {
     this.writeVarintBigInt(BigInt(value >>> 0));
   }
 
+  /** Encodes negative int32 as a 10-byte two's complement 64-bit varint per protobuf. */
   writeInt32(value: number): void {
-    // Protobuf encodes negative int32 as 10-byte two's complement 64-bit varint.
     this.writeVarintBigInt(BigInt(value | 0));
   }
 

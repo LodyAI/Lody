@@ -41,6 +41,7 @@ import type {
 } from './types';
 
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
+const NARROW = '@media (max-width: 599px), (max-height: 479px)';
 const SPRING = 'cubic-bezier(0.34, 1.56, 0.64, 1)';
 const INK_HOVER = `color-mix(in oklab, ${colors.label}, ${colors.background} 10%)`;
 const INK_MUTED = `color-mix(in oklab, ${colors.background} 64%, ${colors.label})`;
@@ -71,13 +72,33 @@ const dotPulse = stylex.keyframes({
 const styles = stylex.create({
   anchorOverlay: {
     position: 'absolute',
-    top: 52,
+    top: {
+      default: 52,
+      [NARROW]: 'calc(52px + env(safe-area-inset-top, 0px))',
+    },
+    bottom: {
+      default: null,
+      [NARROW]: 0,
+    },
     left: 0,
     right: 0,
     zIndex: 45,
+    boxSizing: 'border-box',
     display: 'flex',
+    alignItems: 'flex-start',
     justifyContent: 'center',
-    paddingInline: space[3],
+    paddingLeft: {
+      default: space[3],
+      [NARROW]: 'max(8px, env(safe-area-inset-left, 0px))',
+    },
+    paddingRight: {
+      default: space[3],
+      [NARROW]: 'max(8px, env(safe-area-inset-right, 0px))',
+    },
+    paddingBottom: {
+      default: 0,
+      [NARROW]: 'max(8px, env(safe-area-inset-bottom, 0px))',
+    },
     pointerEvents: 'none',
   },
 
@@ -121,10 +142,14 @@ const styles = stylex.create({
     animationIterationCount: 'infinite',
   },
   capsuleCount: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
     fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
   },
   capsuleNoticeTag: {
+    flexShrink: 0,
     paddingInline: 6,
     paddingBlock: 1,
     borderRadius: radius.full,
@@ -287,7 +312,10 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     width: 'min(560px, 100%)',
-    maxHeight: 'min(74vh, 640px)',
+    maxHeight: {
+      default: 'min(74vh, 640px)',
+      [NARROW]: 'min(74dvh, 100%, 640px)',
+    },
     overflow: 'hidden',
     minWidth: 0,
     borderRadius: 18,
@@ -308,7 +336,7 @@ const styles = stylex.create({
     gap: space[2],
     minWidth: 0,
     paddingBlock: 11,
-    paddingInline: space[4],
+    paddingInline: { default: space[4], [NARROW]: space[3] },
     borderBottomWidth: 1,
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -320,6 +348,9 @@ const styles = stylex.create({
     minWidth: 0,
   },
   headerTitle: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     fontWeight: 600,
@@ -362,7 +393,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 4,
     paddingBlock: 8,
-    paddingInline: space[4],
+    paddingInline: { default: space[4], [NARROW]: space[3] },
     borderBottomWidth: 1,
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -417,7 +448,7 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[3],
     paddingBlock: space[3],
-    paddingInline: space[4],
+    paddingInline: { default: space[4], [NARROW]: space[3] },
   },
   detailBody: {
     flex: 1,

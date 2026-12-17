@@ -8,6 +8,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl } from '@/lib/native-browser';
 import { useBotConversation } from './bot-conversation';
+import { isSafeExternalUrl } from './bot-task-board-model';
 import { ConnectorBrandLogo } from './connector-brand-logo';
 
 const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 14%)`;
@@ -165,14 +166,18 @@ const styles = stylex.create({
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: { default: colors.secondaryBackground, ':hover': SUBTLE_HOVER },
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    backgroundColor: colors.secondaryBackground,
+    color: colors.secondaryLabel,
     fontSize: textScale.captionSize,
-    cursor: 'pointer',
     maxWidth: 280,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+  },
+  refChipInteractive: {
+    backgroundColor: { default: colors.secondaryBackground, ':hover': SUBTLE_HOVER },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+    cursor: 'pointer',
   },
   cardBox: {
     display: 'flex',
@@ -316,17 +321,23 @@ export function BotTriggerReceiptRow({
 
           {meta.externalRefs && meta.externalRefs.length > 0 ? (
             <div {...stylex.props(styles.refsRow)}>
-              {meta.externalRefs.map((ref) => (
-                <button
-                  key={ref.uri}
-                  type="button"
-                  onClick={() => void openExternalUrl(ref.uri)}
-                  {...stylex.props(styles.refChip)}
-                >
-                  <ExternalLink size={10} aria-hidden="true" />
-                  <span>{ref.label || ref.uri}</span>
-                </button>
-              ))}
+              {meta.externalRefs.map((ref) =>
+                isSafeExternalUrl(ref.uri) ? (
+                  <button
+                    key={ref.uri}
+                    type="button"
+                    onClick={() => void openExternalUrl(ref.uri)}
+                    {...stylex.props(styles.refChip, styles.refChipInteractive)}
+                  >
+                    <ExternalLink size={10} aria-hidden="true" />
+                    <span>{ref.label || ref.uri}</span>
+                  </button>
+                ) : (
+                  <span key={ref.uri} {...stylex.props(styles.refChip)}>
+                    <span>{ref.label || ref.uri}</span>
+                  </span>
+                )
+              )}
             </div>
           ) : null}
 

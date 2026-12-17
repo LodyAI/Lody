@@ -59,6 +59,7 @@ import {
   listConnectionRowsForBot,
   parseConnectionConfig,
   pluginDisplayName,
+  pruneKnownGroups,
   readConnectionStatusSnapshot,
   recordKnownGroup,
   releaseInboundEventDedup,
@@ -338,7 +339,7 @@ export class BotConnectionRuntime {
         connectionId
       );
     } catch {
-      // Best-effort cleanup.
+      return;
     }
   }
 
@@ -1484,6 +1485,7 @@ export class BotConnectionRuntime {
               if (!cleanId) continue;
               stmt.run(row.id, cleanId, chat.title?.trim() || null, now);
             }
+            pruneKnownGroups(this.deps.connection.raw, row.id);
           });
         }
       })()

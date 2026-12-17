@@ -955,7 +955,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
       });
 
       await sessionDoc.setLastMessageAt(now);
-      // Deliver external IM channel bubbles immediately mid-turn instead of buffering until turn end.
       if (readSessionBotContextKind(meta) === 'channel' && daemon.botTriggers) {
         await daemon.botTriggers
           .getConnectionRuntime()
@@ -1127,8 +1126,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
             resolvedMembers[0]?.sessionId ??
             `wi-${randomUUID().slice(0, 12)}`;
 
-          // Teammates chatting with a shared Specialist Bot keep their WorkItems
-          // strictly in their own session doc rather than writing into the owner's Flock.
           const isSharedMemberSession = Boolean(
             callerBot && (!callerUserId || callerBot.ownerUserId !== callerUserId)
           );
@@ -1488,9 +1485,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
                   }
                 }
               }
-            } catch {
-              // Non-fatal: fall through to daemon user profile lookup if available.
-            }
+            } catch {}
             const [resolvedFromName, resolvedToOwnerName] = await Promise.all([
               fromUserName
                 ? Promise.resolve(fromUserName)
@@ -1529,7 +1524,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
               requestDoc
             );
 
-            // Append a live status notice into the requester's conversation so they track approval & reply inline.
             try {
               const backend =
                 sessionBackend ??
@@ -1561,9 +1555,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
                   ],
                 },
               });
-            } catch {
-              // Non-fatal: the request row is already persisted in Workspace Flock.
-            }
+            } catch {}
 
             return jsonTextResult({
               ok: true,

@@ -92,8 +92,6 @@ export async function executeDaemonSessionTool(
       }
     }
   }
-  // Authoritative exposure is always derived daemon-side from persisted metadata
-  // and verified Flock ownership, never from the caller's `x-lody-mcp-bot` header.
   const exposure = resolveBotToolsExposureForSession(meta, verifiedBot, frozenRequesterUserId);
   if (!isToolAllowedForBotExposure(exposure, name)) {
     throw new Error(

@@ -1,5 +1,6 @@
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { z } from 'zod';
+import { createSystemKeyringVault } from '../lib/keyring-vault';
 
 type Field = NonNullable<PluginManifest['config']>[string];
 type Value = string | number | boolean;
@@ -11,18 +12,13 @@ export interface MachineConfigVault {
   write(key: string, value: string): Promise<void>;
 }
 
-async function entry(key: string) {
-  const { AsyncEntry } = await import('@napi-rs/keyring');
-  return new AsyncEntry('Lody Plugin Configuration', key, { linux: { store: 'secret-service' } });
-}
+const vault = createSystemKeyringVault('Lody Plugin Configuration');
 export const systemMachineConfigVault: MachineConfigVault & {
   remove(key: string): Promise<boolean>;
 } = {
-  remove: async (key) => (await entry(key)).deleteCredential(AbortSignal.timeout(30_000)),
-  read: async (key) => (await entry(key)).getPassword(AbortSignal.timeout(30_000)),
-  write: async (key, value) => {
-    await (await entry(key)).setPassword(value, AbortSignal.timeout(30_000));
-  },
+  remove: (key) => vault.delete(key),
+  read: (key) => vault.get(key),
+  write: (key, value) => vault.set(key, value),
 };
 
 export function valueFor(field: Field, value: unknown): Value {

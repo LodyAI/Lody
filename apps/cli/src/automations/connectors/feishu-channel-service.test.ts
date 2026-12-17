@@ -9,6 +9,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
+import { OrchestrationConnection } from '@/orchestration/platform/database';
 import {
   SAMPLE_GITHUB_TRIGGER_CONFIG,
   connectAndPairFeishu,
@@ -22,6 +23,8 @@ import {
   pairFeishuDm,
   parseChannelPrompt,
 } from './connector-test-harness.test-support';
+import { MAX_KNOWN_GROUPS_PER_CONNECTION, pruneKnownGroups, recordKnownGroup } from './pairing';
+import { initBotConnectorSchema } from './schema';
 
 afterEach(disposeTrackedServices);
 
@@ -44,7 +47,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     const feishu = h.feishu!;
 
-    // 1. Invalid credentials fail fast without saving secret or projecting to Flock.
     const badUpsert = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
       payload: makeFeishuConnectionPayload({
@@ -55,7 +57,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(badUpsert.ok).toBe(false);
     expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
 
-    // 2. Valid credentials connect, store secret ONLY in vault, never in Flock.
     const connectRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
       payload: makeFeishuConnectionPayload({
@@ -73,7 +74,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(flockConn?.accountLabel).toBe('cli_a1b2c3d4e5f60001');
     expect(JSON.stringify(flockConn)).not.toContain('sec_valid_feishu');
 
-    // 3. Unpaired user DM receives 6-digit pairing code with zero LLM/session wake.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId: 'conn_feishu_poc',
@@ -91,14 +91,12 @@ describe('BotTriggerService Feishu channel integration', () => {
     const pairingCode = feishu.sent[0]!.text.match(/配对码：(\d{6})/)?.[1];
     expect(pairingCode).toBeDefined();
 
-    // Status exposes pending pairing metadata without leaking the 6-digit code.
     const statusBeforePair = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     expect(statusBeforePair.ok).toBe(true);
     expect(statusBeforePair.connectors?.plugins.feishu?.status).toBe('connected');
     expect(statusBeforePair.pendingPairings).toHaveLength(1);
     expect(JSON.stringify(statusBeforePair.pendingPairings)).not.toContain(pairingCode!);
 
-    // Wrong pairing code fails; correct code binds owner and sends confirmation.
     const wrongPair = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_pair_confirm',
       connectionId: 'conn_feishu_poc',
@@ -116,7 +114,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(feishu.sent).toHaveLength(2);
     expect(feishu.sent[1]!.text).toContain('身份绑定');
 
-    // 4. Unauthorized second user is still blocked and gets their own pairing gate.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId: 'conn_feishu_poc',
@@ -131,7 +128,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions).toHaveLength(0);
     expect(feishu.sent[2]!.text).toContain('配对码：');
 
-    // 5. Bound owner DM #1 creates isolated channel session + WorkItem; exact redelivery is deduped.
     h.advanceBy(1_000);
     const dm1 = makeFeishuMessageInput({
       connectionId: 'conn_feishu_poc',
@@ -169,7 +165,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(parsedPrompt1?.header.verifiedOwner).toBe(true);
     expect(parsedPrompt1?.body).toBe('帮我看看 PR #42 的 CI 为什么红了');
 
-    // 6. Turn 1 settles via replyMessage; duplicate outcome settlement is idempotent.
     const turn1Id = mq1[0]!.userTurnId!;
     await h.settleTurn({
       sessionId: channelSessionId,
@@ -191,7 +186,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       text: '收到，已派发 Worker 去排查 PR #42 的 CI 日志。',
     });
 
-    // 7. Async Worker wakes Turn 2 on the same channel context -> delivered via sendMessage.
     h.advanceBy(120_000);
     await h.settleTurn({
       sessionId: channelSessionId,
@@ -206,7 +200,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       text: 'PR #42 的 CI 失败是因为单测超时，Worker 已修复并推送。',
     });
 
-    // 8. Follow-up DM #2 from owner reuses the exact same channel context session.
     h.advanceBy(5_000);
     await feishu.emit(
       makeFeishuMessageInput({
@@ -222,7 +215,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions).toEqual([channelSessionId, channelSessionId]);
     expect(await h.getQueue(channelSessionId)).toHaveLength(2);
 
-    // 9. Unbinding owner identity immediately revokes execution access.
     await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_unbind_identity',
       connectionId: 'conn_feishu_poc',
@@ -242,7 +234,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions).toHaveLength(2);
     expect(feishu.sent[5]!.text).toContain('配对码：');
 
-    // 10. Disconnect closes WS handle, purges secret vault, and clears Flock row.
     const delRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_delete',
       connectionId: 'conn_feishu_poc',
@@ -331,7 +322,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(conflictRes.error).toContain('already connected to another Bot');
     expect(readWorkspaceBotConnectionsFromFlock(h.flock, bot2Id)).toEqual({});
 
-    // Toggling local routing skips redundant testConnection re-auth.
     const toggleGroupRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
       payload: makeFeishuConnectionPayload({
@@ -377,7 +367,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       enableGroupAt: true,
     });
 
-    // 1. Before owner DM pairing, @Bot in a group never leaks a pairing code or creates pending pairing.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -401,7 +390,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       (await h.service.handleAction(h.coordinatorId, { kind: 'status' })).pendingPairings
     ).toHaveLength(0);
 
-    // 2. Admin completes pairing strictly via 1:1 DM.
     await pairFeishuDm(h, {
       connectionId,
       senderId: 'ou_admin',
@@ -410,7 +398,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       occurredAt: h.now() + 1_000,
     });
 
-    // 3. Unbound coworker @Bot in the group is denied without leaking a pairing code or waking model.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -433,7 +420,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       [expect.objectContaining({ connectionId, chatId: 'oc_eng', title: '研发群' })]
     );
 
-    // 4. Two @Bot messages in the same group reuse one session, quote-replying each originating message.
     h.advanceBy(3_000);
     await feishu.emit(
       makeFeishuMessageInput({
@@ -477,7 +463,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     const turn1Id = mq[0]!.userTurnId!;
     const turn2InboundId = mq[1]!.userTurnId!;
 
-    // Live mid-turn send delivers immediately; settling with the same bot_message id does not double-send.
     const liveSent = await h.service.getConnectionRuntime().deliverChannelBotMessage({
       sessionId: groupSessionId,
       turnId: `assistant:${turn1Id}`,
@@ -502,7 +487,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     expect(feishu.sent).toHaveLength(sentCountAfterLive);
 
-    // Turn 2 settles -> replies to om_main_2 without stale replyInThread.
     await h.settleTurn({
       sessionId: groupSessionId,
       turnId: turn2InboundId,
@@ -517,7 +501,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     expect(feishu.sent.at(-1)?.replyInThread).toBeUndefined();
 
-    // Async Worker completion anchors via replyMessage to the group's latest message.
     await h.settleTurn({
       sessionId: groupSessionId,
       turnId: 'worker-done-group-3',
@@ -532,7 +515,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     });
     expect(feishu.sent.at(-1)?.replyInThread).toBeUndefined();
 
-    // 5. Second distinct group gets its own independent session.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -550,7 +532,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions[2]).not.toBe(groupSessionId);
     expect(h.metaMap.get(h.enqueuedSessions[2]!)?.title).toBe('Feishu Group · 产品群');
 
-    // 6. Authorizing `oc_eng` for all members requires zero WS restart and zero re-auth.
     const authGroupRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
       payload: makeFeishuConnectionPayload({
@@ -565,7 +546,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(feishu.startCallCount).toBe(1);
     expect(authGroupRes.knownGroups?.map((g) => g.chatId).sort()).toEqual(['oc_eng', 'oc_product']);
 
-    // Coworker quoting an unmentioned message injects escaped `<quoted_message>` with verifiedOwner: false.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -596,7 +576,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       senderType: 'user',
     });
 
-    // Bare @Bot with accessible quote succeeds; inaccessible quote prompts for instructions.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -636,7 +615,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions).toHaveLength(5);
     expect(feishu.sent.at(-1)?.text).toContain('附带具体问题或指令');
 
-    // Silent turn that called `lody_session_create` sends an automatic dispatch confirmation.
     await h.settleTurn({
       sessionId: groupSessionId,
       turnId: mqAfterCoworker.at(-1)!.userTurnId!,
@@ -656,7 +634,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       text: '已收到并派发后台任务处理，完成后会在这里同步结果。',
     });
 
-    // Coworker in unauthorized `oc_product` remains blocked.
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -673,7 +650,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(h.enqueuedSessions).toHaveLength(5);
     expect(feishu.sent.at(-1)!.text).toContain('尚未向群成员开放使用权限');
 
-    // Revoking `oc_eng` blocks coworker immediately without dropping WS.
     const revokeRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'connection_upsert',
       payload: makeFeishuConnectionPayload({
@@ -730,14 +706,12 @@ describe('BotTriggerService Feishu channel integration', () => {
       enableGroupAt: true,
     });
 
-    // Status discovers joined groups via listChats() before any @Bot traffic.
     expect((await h.service.handleAction(h.coordinatorId, { kind: 'status' })).knownGroups).toEqual(
       [expect.objectContaining({ connectionId, chatId: 'oc_eng_alerts', title: '研发告警群' })]
     );
 
     await pairFeishuDm(h, { connectionId });
 
-    // Cross-Bot isolation: another Bot cannot point its trigger at this Bot's Feishu connection.
     const crossBotRes = await h.service.handleAction(otherBotSessionId, {
       kind: 'upsert',
       payload: {
@@ -755,7 +729,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(crossBotRes.ok).toBe(false);
     expect(crossBotRes.error).toContain('another Bot');
 
-    // Configure GitHub trigger forwarding to both Feishu group and owner DM.
     const triggerRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'upsert',
       payload: {
@@ -817,7 +790,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(sentMessages[1]!.text).toBe(sentMessages[0]!.text);
     expect(sentMessages[1]!.card).toEqual(sentMessages[0]!.card);
 
-    // Idempotent retry does not double-send.
     const dupRes = await h.service.getConnectionRuntime().deliverProactiveMessage({
       botSessionId: h.coordinatorId,
       botId: null,
@@ -927,21 +899,18 @@ describe('BotTriggerService Feishu channel integration', () => {
         })
       );
 
-    // Unauthorized outsider is blocked without consuming the card.
     const outsiderResp = await clickCard('ou_stranger', runToken, 2_000);
     expect(outsiderResp?.toast?.type).toBe('warning');
     expect(outsiderResp?.toast?.content).toContain('权限');
     await h.service.awaitPendingWork();
     expect(h.enqueuedSessions).toHaveLength(1);
 
-    // Desktop-only client_command returns info toast without consuming the card.
     const desktopResp = await clickCard('ou_owner', desktopToken, 2_500);
     expect(desktopResp?.toast?.type).toBe('info');
     expect(desktopResp?.toast?.content).toContain('桌面端');
     await h.service.awaitPendingWork();
     expect(h.enqueuedSessions).toHaveLength(1);
 
-    // Authorized owner click resolves card in-place and enqueues turn in same channel session.
     const okResp = await clickCard('ou_owner', runToken, 3_000, 'evt_click_1');
     expect(okResp?.toast).toEqual({ type: 'success', content: '已选择：开始排查' });
     expect(okResp?.updatedCard?.buttons).toBeUndefined();
@@ -952,7 +921,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(channelQueue).toHaveLength(2);
     expect(channelQueue[1]!.acpSessionConfig.prompt).toContain('立即开始排查线上 502 问题');
 
-    // Clicking another button on the same resolved card is idempotently ignored.
     const repeatResp = await clickCard('ou_owner', skipToken, 4_000);
     expect(repeatResp?.toast).toEqual({ type: 'info', content: '已完成操作：开始排查' });
     await h.service.awaitPendingWork();
@@ -1012,7 +980,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       mentionedBot: true,
     });
 
-    // 1. Group message ACK resolves before gated getChatTitle; retry is deduped immediately.
     expect(await feishu.emit(slowGroupMsg)).toBeUndefined();
     await chatTitleEntered.promise;
     expect(findGroupSession()).toBeUndefined();
@@ -1027,7 +994,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     const groupDoc = await h.getDoc(groupSession.id);
     expect(await h.getQueue(groupSession.id)).toHaveLength(1);
 
-    // 2. Quoted message ACK resolves before gated getMessage, then enqueues cleanly after release.
     const quoteAck = await feishu.emit(
       makeFeishuMessageInput({
         connectionId,
@@ -1053,7 +1019,6 @@ describe('BotTriggerService Feishu channel integration', () => {
       'quoted slow payload'
     );
 
-    // 3. Failure before pushMessageQueue succeeds releases SQLite dedup so a retry queues cleanly.
     const origPush = groupDoc.pushMessageQueue.bind(groupDoc);
     let failOnce = true;
     groupDoc.pushMessageQueue = (async (...args) => {
@@ -1083,7 +1048,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(await h.getQueue(groupSession.id)).toHaveLength(3);
     groupDoc.pushMessageQueue = origPush;
 
-    // 4. Card action returns toast + updatedCard synchronously before slow Loro lookup settles.
     await h.service.getConnectionRuntime().deliverChannelBotMessage({
       sessionId: groupSession.id,
       messageId: 'bm_slow_card',
@@ -1131,7 +1095,6 @@ describe('BotTriggerService Feishu channel integration', () => {
     await cardMetaEntered.promise;
     expect(await h.getQueue(groupSession.id)).toHaveLength(3);
 
-    // Duplicate click while async follow-up is paused is rejected immediately from SQLite claim.
     const dupCardResp = await feishu.emit(
       makeFeishuCardActionInput({
         connectionId,
@@ -1150,5 +1113,93 @@ describe('BotTriggerService Feishu channel integration', () => {
     const mqAfterCard = await h.getQueue(groupSession.id);
     expect(mqAfterCard).toHaveLength(4);
     expect(mqAfterCard[3]!.acpSessionConfig.prompt).toContain('run async card action');
+  });
+
+  it('bounds bot_connector_groups per connection while protecting allowlisted groups', async () => {
+    const connection = new OrchestrationConnection({ kind: 'memory' });
+    try {
+      initBotConnectorSchema(connection);
+      const insertConn = connection.raw.prepare(
+        `INSERT INTO bot_connections (id, bot_id, bot_session_id, owner_user_id, plugin_id, title, enabled, config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'feishu', 'Feishu', 1, ?, 1, 1)`
+      );
+      insertConn.run(
+        'conn_1',
+        'bot_1',
+        'sess_1',
+        'user_1',
+        JSON.stringify({
+          pluginId: 'feishu',
+          settings: { appId: 'cli_1' },
+          channel: { allowedGroupIds: ['oc_allowed'] },
+        })
+      );
+      insertConn.run(
+        'conn_2',
+        'bot_2',
+        'sess_2',
+        'user_1',
+        JSON.stringify({ pluginId: 'feishu', settings: { appId: 'cli_2' } })
+      );
+
+      await recordKnownGroup(connection, undefined, {
+        connectionId: 'conn_1',
+        chatId: 'oc_allowed',
+        tenantKey: 't1',
+        now: 1,
+      });
+      await recordKnownGroup(connection, undefined, {
+        connectionId: 'conn_2',
+        chatId: 'oc_other',
+        tenantKey: 't2',
+        now: 1,
+      });
+
+      const totalUnallowed = MAX_KNOWN_GROUPS_PER_CONNECTION + 5;
+      for (let i = 0; i < totalUnallowed; i += 1) {
+        await recordKnownGroup(connection, undefined, {
+          connectionId: 'conn_1',
+          chatId: `oc_u_${i}`,
+          tenantKey: 't1',
+          now: 2 + i,
+        });
+      }
+
+      const remaining = (
+        connection.raw
+          .prepare(`SELECT chat_id FROM bot_connector_groups WHERE connection_id = 'conn_1'`)
+          .all() as Array<{ chat_id: string }>
+      ).map((row) => row.chat_id);
+      expect(remaining).toHaveLength(MAX_KNOWN_GROUPS_PER_CONNECTION);
+      expect(remaining).toContain('oc_allowed');
+      expect(remaining).not.toContain('oc_u_0');
+      expect(remaining).not.toContain('oc_u_5');
+      expect(remaining).toContain('oc_u_6');
+      expect(remaining).toContain(`oc_u_${totalUnallowed - 1}`);
+
+      const otherConn = connection.raw
+        .prepare(`SELECT chat_id FROM bot_connector_groups WHERE connection_id = 'conn_2'`)
+        .all() as Array<{ chat_id: string }>;
+      expect(otherConn.map((row) => row.chat_id)).toEqual(['oc_other']);
+
+      connection.raw
+        .prepare(
+          `INSERT INTO bot_connector_groups (connection_id, chat_id, tenant_key, title, last_seen_at)
+           VALUES ('conn_1', 'oc_batch_new', 't1', 'Batch', 9999)`
+        )
+        .run();
+      pruneKnownGroups(connection.raw, 'conn_1');
+      const afterBatch = (
+        connection.raw
+          .prepare(`SELECT chat_id FROM bot_connector_groups WHERE connection_id = 'conn_1'`)
+          .all() as Array<{ chat_id: string }>
+      ).map((row) => row.chat_id);
+      expect(afterBatch).toHaveLength(MAX_KNOWN_GROUPS_PER_CONNECTION);
+      expect(afterBatch).toContain('oc_allowed');
+      expect(afterBatch).toContain('oc_batch_new');
+      expect(afterBatch).not.toContain('oc_u_6');
+    } finally {
+      connection.close();
+    }
   });
 });

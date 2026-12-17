@@ -8,7 +8,7 @@
 - Map `draft_ready` to `running` via `toRequesterVisibleCollabStatus` on every requester-visible surface (`bot-collab-request-card.tsx`, `bot-task-board.tsx`) so requesters never see unpublished review drafts.
 - Gate own-primary-Bot collaboration features (including outgoing request listings and colleague `@`-mention interception) through `isOwnPrimaryBotSession` (`bot-collab-shared.tsx`), requiring the caller's own active `primary` Bot rather than a shared Specialist Bot or another member's Bot.
 - Keep `BotDetail` (`bot-detail.tsx`) fail-closed when `bot === null` or archived: derive `isOwner`, `canDiscoverBot`, and `canDirectChatBot` as `false`, leave `activeSession` undefined, and render `BotAccessGate` (after catalog and metadata caches finish loading) for missing, revoked, archived, or non-owner colleague Primary Bots.
-- Restrict `BotExternalRef` URIs to `http:` or `https:` (via `new URL(uri)` protocol inspection, as in `isSafeExternalUrl` in `bot-task-board.tsx`) before rendering clickable links or opening external URLs.
+- Restrict `BotExternalRef` URIs to `http:` or `https:` (via `new URL(uri)` protocol inspection, as in `isSafeExternalUrl` in `bot-task-board-model.ts`) before rendering clickable links or opening external URLs.
 
 ## Stream routing, presence, and shared primitives
 

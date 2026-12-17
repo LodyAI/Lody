@@ -201,12 +201,11 @@ function projectRuntimeStatus(
 
 function terminateSocket(socket: FeishuWsSocketLike): void {
   socket.removeAllListeners();
-  // Retain a permanent error sink so delayed ws abort errors cannot crash the daemon.
   socket.on('error', () => {});
   try {
     socket.terminate();
   } catch {
-    // Best-effort abort.
+    return;
   }
 }
 
@@ -260,7 +259,7 @@ function createFeishuWsWorkflow(options: FeishuWsClientOptions) {
         try {
           options.onStatusChange?.(nextStatus);
         } catch {
-          // Ignore observer callback failures.
+          return;
         }
       });
     }

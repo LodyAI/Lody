@@ -4757,7 +4757,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       { ...userFile, storageSessionId: sessionId },
     ];
 
-    // 1. Single lody_session_create with omitted `attachments` auto-forwards user attachments.
     const singleCreateRes = await call('lody_session_create', {
       operationId: 'op-auto-create-1',
       prompt: 'Investigate screenshot and log',
@@ -4766,7 +4765,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(singleCreateRes.isError, JSON.stringify(singleCreateRes.content)).not.toBe(true);
     expect(createdCalls[0]?.inputAttachments).toEqual(expectedInherited);
 
-    // 2. Explicit `attachments: []` opts out of automatic inheritance.
     const optOutCreateRes = await call('lody_session_create', {
       operationId: 'op-auto-create-optout',
       prompt: 'Unrelated task without attachments',
@@ -4776,7 +4774,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(optOutCreateRes.isError, JSON.stringify(optOutCreateRes.content)).not.toBe(true);
     expect(createdCalls[1]?.inputAttachments).toBeUndefined();
 
-    // 3. Batch lody_session_create auto-forwards user attachments to every created item.
     const batchCreateRes = await call('lody_session_create', {
       operationId: 'op-auto-create-batch',
       defaults: { useCurrentSessionAsParent: false },
@@ -4789,7 +4786,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(createdCalls[2]?.inputAttachments).toEqual(expectedInherited);
     expect(createdCalls[3]?.inputAttachments).toEqual(expectedInherited);
 
-    // 4. Single lody_session_chat with omitted `attachments` auto-forwards user attachments.
     const singleChatRes = await call('lody_session_chat', {
       operationId: 'op-auto-chat-1',
       sessionId: existingChildA,
@@ -4801,7 +4797,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       attachments: expectedInherited,
     });
 
-    // 5. Batch lody_session_chat auto-forwards user attachments to every target item.
     const batchChatRes = await call('lody_session_chat', {
       operationId: 'op-auto-chat-batch',
       items: [
@@ -4815,7 +4810,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       { sessionId: existingChildB, attachments: expectedInherited },
     ]);
 
-    // 6. Ordinary (non-coordinator) session does NOT auto-inherit attachments when omitted.
     const ordinarySessionId = 'ordinary-no-auto-attach' as SessionId;
     await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {
       id: ordinarySessionId,
@@ -4966,7 +4960,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       canDirectChat: false,
       requiresApproval: true,
     });
-    // Must never leak another user's private activeSessionId.
     expect(sharedSpecialist.sessionId).toBeUndefined();
     expect(colleaguePrimary.sessionId).toBeUndefined();
 
@@ -5016,7 +5009,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       prompt: 'Can you confirm the release date?',
     });
 
-    // Cross-member colleague Bot requests are restricted to the user's own Primary Bot.
     const ordinarySessionId = 'sess-ordinary-interactive' as SessionId;
     const triggerSessionId = 'sess-trigger-bg' as SessionId;
     await manager.repo.upsertDocMeta(getSessionRoomId(ordinarySessionId), {

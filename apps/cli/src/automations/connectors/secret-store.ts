@@ -1,7 +1,6 @@
-import type { AsyncEntry } from '@napi-rs/keyring';
+import { createSystemKeyringVault } from '@/lib/keyring-vault';
 
 const KEYRING_SERVICE = 'Lody Bot Connectors';
-const KEYRING_TIMEOUT_MS = 30_000;
 
 export interface ConnectorSecretStore {
   get(connectionId: string): Promise<Record<string, string> | null>;
@@ -53,6 +52,7 @@ function parseSecretPayload(raw: string | undefined | null): Record<string, stri
  */
 export class SystemConnectorSecretStore implements ConnectorSecretStore {
   private readonly scopeKey: string;
+  private readonly vault = createSystemKeyringVault(KEYRING_SERVICE);
 
   constructor(options: { machineId: string; workspaceId: string }) {
     this.scopeKey = `${options.machineId}:${options.workspaceId}`;
@@ -62,18 +62,10 @@ export class SystemConnectorSecretStore implements ConnectorSecretStore {
     return `${this.scopeKey}:${connectionId}`;
   }
 
-  private async openKeyringEntry(connectionId: string): Promise<AsyncEntry> {
-    const { AsyncEntry } = await import('@napi-rs/keyring');
-    return new AsyncEntry(KEYRING_SERVICE, this.keyringAccount(connectionId), {
-      linux: { store: 'secret-service' },
-    });
-  }
-
   async get(connectionId: string): Promise<Record<string, string> | null> {
     let raw: string | undefined;
     try {
-      const entry = await this.openKeyringEntry(connectionId);
-      raw = await entry.getPassword(AbortSignal.timeout(KEYRING_TIMEOUT_MS));
+      raw = await this.vault.get(this.keyringAccount(connectionId));
     } catch {
       throw new Error('The system credential store is unavailable or locked');
     }
@@ -83,8 +75,7 @@ export class SystemConnectorSecretStore implements ConnectorSecretStore {
   async set(connectionId: string, secrets: Readonly<Record<string, string>>): Promise<void> {
     const serialized = JSON.stringify(secrets);
     try {
-      const entry = await this.openKeyringEntry(connectionId);
-      await entry.setPassword(serialized, AbortSignal.timeout(KEYRING_TIMEOUT_MS));
+      await this.vault.set(this.keyringAccount(connectionId), serialized);
     } catch {
       throw new Error('Could not save the connector credential in the system credential store');
     }
@@ -92,8 +83,7 @@ export class SystemConnectorSecretStore implements ConnectorSecretStore {
 
   async delete(connectionId: string): Promise<void> {
     try {
-      const entry = await this.openKeyringEntry(connectionId);
-      await entry.deleteCredential(AbortSignal.timeout(KEYRING_TIMEOUT_MS));
+      await this.vault.delete(this.keyringAccount(connectionId));
     } catch {
       throw new Error('Could not remove the connector credential from the system credential store');
     }

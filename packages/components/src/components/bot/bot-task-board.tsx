@@ -71,21 +71,13 @@ import {
   buildBotTaskBoard,
   BOT_TASK_BOARD_BUCKETS,
   formatTaskNumber,
+  isSafeExternalUrl,
   type BotTaskBoard as BotTaskBoardData,
   type BotTaskBoardBucket,
   type BotTaskBoardRow,
   type BotTaskBoardSessionMember,
 } from './bot-task-board-model';
 import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
-
-const isSafeExternalUrl = (uri: string): boolean => {
-  try {
-    const parsed = new URL(uri);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-};
 
 const WIDE = '@container board (min-width: 560px)';
 

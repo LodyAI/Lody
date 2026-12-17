@@ -1017,7 +1017,6 @@ describe('AgentClient session startup', () => {
     const systemPrompt = resolveBotSystemPrompt('v1');
     expect(systemPrompt).toContain(BOT_SYSTEM_PROMPT);
 
-    // Verify first-class Bot bootstrap reads WorkspaceBot from Workspace Flock.
     const wsId = 'ws-bot-bootstrap' as WorkspaceId;
     const releaseBotId = 'bot:specialist:user-1:rel' as BotId;
     const ownerSessionMeta = {
@@ -1066,7 +1065,6 @@ describe('AgentClient session startup', () => {
     expect(triggerBootstrap.systemPrompt).toContain('<untrusted_external_events>');
     expect(triggerBootstrap.systemPrompt).not.toContain('lody_bot_react');
 
-    // Shared Specialist Bot: member chat gets 'member' tools, isolated WorkItems, and live revocation enforcement.
     writeWorkspaceBotWorkItemToFlock(flockHandle.flock, releaseBotId, {
       id: 'owner-private-wi',
       title: 'Owner private release checklist',

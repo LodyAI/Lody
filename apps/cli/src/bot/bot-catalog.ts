@@ -525,7 +525,6 @@ export async function resolveBotSessionBootstrap(
     return ORDINARY_SESSION_BOOTSTRAP;
   }
   if (botKind === 'unsupported') {
-    // Throws the canonical `[BOT_SESSION_UNSUPPORTED]` error.
     resolveBotSystemPrompt('unsupported', null);
   }
   const botId = readSessionBotId(meta);
@@ -572,7 +571,6 @@ export async function resolveBotSessionBootstrap(
       ...(connectedChannels.length > 0 ? { connectedChannels } : {}),
     }),
     exposeBotTools: resolveBotToolsExposureForSession(meta, bot, meta?.userId),
-    // Isolated cross-member requests never auto-mount arbitrary owner write MCP servers.
     defaultMcpServerIds:
       contextKind === 'collab_request'
         ? []
