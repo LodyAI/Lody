@@ -1025,7 +1025,6 @@ async function startAgentService(
     }
     logger.info(`Press ${chalk.yellow('Ctrl+C')} to stop`);
 
-    // 保持进程活跃
     await new Promise<void>(() => {});
   } catch (error) {
     let failure = error;
