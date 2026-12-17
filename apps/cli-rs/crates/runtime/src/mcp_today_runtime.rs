@@ -478,13 +478,13 @@ impl<'a> RefResolver<'a> {
         }
     }
 
-    /// Reply shape for moved references: `moved: true` and `movedRefs: [{ref, link}]`
-    /// (`link` is the node's current address). Nothing is added when none moved.
+    /// Multi-ref reply shape (`add`, `todo`, `move`, `rm`): `movedRefs: [{ref, link}]` for
+    /// the refs that moved, in input order (`ref` verbatim, `link` the current address);
+    /// omitted when none moved.
     fn annotate(&self, reply: &mut Value) {
         let Some(map) = reply.as_object_mut().filter(|_| !self.moved.is_empty()) else {
             return;
         };
-        map.insert("moved".into(), json!(true));
         map.insert(
             "movedRefs".into(),
             Value::Array(
@@ -495,6 +495,29 @@ impl<'a> RefResolver<'a> {
             ),
         );
     }
+
+    /// Single-node reply shape (`read` with `under`, whose `link` is already the node's
+    /// current address): adds `moved: true`.
+    fn annotate_single(&self, reply: &mut Value) {
+        if let (false, Some(map)) = (self.moved.is_empty(), reply.as_object_mut()) {
+            map.insert("moved".into(), json!(true));
+        }
+    }
+}
+
+/// Fails when an anchor resolves to a different page than the one the request already
+/// targets; `add` anchors and `move` refs and anchors must all land on one page.
+fn require_same_page(target: &TargetRef, user_id: &str, date: &str) -> PortResult<()> {
+    if target.user_id != user_id || target.date != date {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!(
+                "Conflicting Today pages across references ({user_id}/{date} vs {}/{}).",
+                target.user_id, target.date
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Opens `target`'s page and follows cross-day redirects (at most 8 hops, same
@@ -1040,7 +1063,12 @@ pub(crate) fn handle_today_read(
                 .unwrap_or(DEFAULT_READ_LIMIT);
 
             let doc_id = today_doc_id(&user_id, &date);
-            let link = build_today_page_link(&workspace_id.0, &user_id, &date);
+            let link = match under_tid {
+                Some(under) => {
+                    build_today_node_link(&workspace_id.0, &user_id, &date, &under.to_string())
+                }
+                None => build_today_page_link(&workspace_id.0, &user_id, &date),
+            };
             let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
             let tree = doc.get_tree(TODAY_OUTLINE_TREE);
             if let Some(under) = under_tid
@@ -1099,7 +1127,7 @@ pub(crate) fn handle_today_read(
                 "nodes": nodes_json,
                 "markdown": markdown,
             });
-            refs.annotate(&mut reply);
+            refs.annotate_single(&mut reply);
             Ok(reply)
         }
         "list" => {
@@ -1571,12 +1599,17 @@ pub(crate) fn handle_today_edit(
             let mut user_id = default_user;
             let mut date = default_date;
             let mut refs = RefResolver::new(runtime, &dp, workspace_id);
+            let mut anchored = false;
             let under_tid = match obj.get("under").and_then(Value::as_str) {
                 Some(r) => {
                     let t = refs.resolve(
                         r,
                         parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
                     )?;
+                    if anchored {
+                        require_same_page(&t, &user_id, &date)?;
+                    }
+                    anchored = true;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1589,6 +1622,10 @@ pub(crate) fn handle_today_edit(
                         r,
                         parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
                     )?;
+                    if anchored {
+                        require_same_page(&t, &user_id, &date)?;
+                    }
+                    anchored = true;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1601,6 +1638,9 @@ pub(crate) fn handle_today_edit(
                         r,
                         parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
                     )?;
+                    if anchored {
+                        require_same_page(&t, &user_id, &date)?;
+                    }
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -2161,6 +2201,7 @@ pub(crate) fn handle_today_edit(
                         r,
                         parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
                     )?;
+                    require_same_page(&t, &page_user, &page_date)?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
@@ -2171,6 +2212,7 @@ pub(crate) fn handle_today_edit(
                         r,
                         parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
                     )?;
+                    require_same_page(&t, &page_user, &page_date)?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,

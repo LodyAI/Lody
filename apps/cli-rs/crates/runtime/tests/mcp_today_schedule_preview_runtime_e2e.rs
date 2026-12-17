@@ -751,7 +751,9 @@ fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
     let missing = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": "78@9", "text": "x" }));
     assert_eq!(missing.unwrap_err().kind, PortErrorKind::NotFound);
 
-    // Every reference follows the redirect: anchors, `read under` and batch refs.
+    // Every reference follows the redirect: anchors, `read under` and batch refs. A
+    // single-node reply says `moved` + `link`; a multi-ref reply lists only the refs that
+    // moved in `movedRefs`, and never carries `moved`.
     let moved_ref = json!([{ "ref": "77@9", "link": new_link }]);
     let child = runtime
         .today_edit(
@@ -763,31 +765,102 @@ fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
         .unwrap();
     assert_eq!(child["date"], "2026-12-16");
     assert_eq!(child["movedRefs"], moved_ref);
+    assert!(child.get("moved").is_none(), "{child}");
     let under = runtime
         .today_read(&caller, &ws, "read", json!({ "under": "77@9" }))
         .unwrap();
     assert_eq!(under["moved"], true);
+    assert_eq!(under["link"], new_link.as_str());
+    assert!(under.get("movedRefs").is_none(), "{under}");
     assert_eq!(under["nodes"][0]["text"], "child");
+
+    let add_link = |reply: Value| reply["createdLinks"][0].as_str().unwrap().to_string();
+    let stays = add_link(
+        runtime
+            .today_edit(
+                &caller,
+                &ws,
+                "add",
+                json!({ "text": "stays", "date": "2026-12-15" }),
+            )
+            .unwrap(),
+    );
+    let other = add_link(
+        runtime
+            .today_edit(
+                &caller,
+                &ws,
+                "add",
+                json!({ "text": "other", "date": "2026-12-16" }),
+            )
+            .unwrap(),
+    );
+    let fresh = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "fresh", "after": stays }),
+        )
+        .unwrap();
+    assert!(fresh.get("movedRefs").is_none(), "{fresh}");
+    let split_anchors = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "x", "before": "77@9", "after": stays }),
+        )
+        .unwrap_err();
+    assert_eq!(split_anchors.kind, PortErrorKind::InvalidInput);
+    assert!(
+        split_anchors.message.contains("Conflicting Today pages"),
+        "{}",
+        split_anchors.message
+    );
+
+    // `todo` may span days; only the moved ref is listed.
     let todo = runtime
         .today_edit(
             &caller,
             &ws,
             "todo",
-            json!({ "refs": ["77@9"], "mode": "open" }),
+            json!({ "refs": [stays, "77@9"], "mode": "open" }),
         )
         .unwrap();
     assert_eq!(todo["movedRefs"], moved_ref);
-    assert_eq!(todo["updated"][0]["id"], new_id.as_str());
-    assert_eq!(todo["updated"][0]["todo"], "open");
+    assert!(todo.get("moved").is_none(), "{todo}");
+    let updated_links: Vec<&str> = todo["updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["link"].as_str().unwrap())
+        .collect();
+    assert!(updated_links.contains(&new_link.as_str()), "{todo}");
+    assert!(updated_links.contains(&stays.as_str()), "{todo}");
+
+    // `move` lands on one day after following the redirect.
     let moved = runtime
         .today_edit(
             &caller,
             &ws,
             "move",
-            json!({ "refs": ["77@9"], "under": "root" }),
+            json!({ "refs": ["77@9"], "after": other }),
         )
         .unwrap();
     assert_eq!(moved["movedRefs"], moved_ref);
+    assert!(moved.get("moved").is_none(), "{moved}");
+    assert_eq!(moved["movedLinks"], json!([new_link]));
+    let cross_day = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "move",
+            json!({ "refs": ["77@9"], "after": stays }),
+        )
+        .unwrap_err();
+    assert_eq!(cross_day.kind, PortErrorKind::InvalidInput);
+
     let removed = runtime
         .today_edit(
             &caller,
@@ -796,7 +869,8 @@ fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
             json!({ "refs": ["77@9"], "recursive": true }),
         )
         .unwrap();
-    assert_eq!(removed["moved"], true);
+    assert_eq!(removed["movedRefs"], moved_ref);
+    assert!(removed.get("moved").is_none(), "{removed}");
     assert_eq!(removed["removedLinks"], json!([new_link]));
 }
 

@@ -32,7 +32,7 @@ pub(crate) fn today_tool_definition() -> Value {
     json!({
         "name": TODAY_TOOL_NAME,
         "title": "Read Lody Today notes",
-        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, table, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an inline image block when a copy scaled to 1568 px is at most 1 MB). Targets moved to another day resolve to their current node (moved: true, link).",
+        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, table, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an inline image block when a copy scaled to 1568 px is at most 1 MB). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
         "annotations": { "readOnlyHint": true },
         "inputSchema": {
             "type": "object",
@@ -57,7 +57,7 @@ pub(crate) fn today_edit_tool_definition() -> Value {
     json!({
         "name": TODAY_EDIT_TOOL_NAME,
         "title": "Edit Lody Today notes",
-        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions; a GFM table replaces a table node), cell (one table cell; row 0 is the header), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), and uploadImage/removeImage (one image per node). Targets moved to another day resolve to their current node (moved: true, link).",
+        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions; a GFM table replaces a table node), cell (one table cell; row 0 is the header), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), and uploadImage/removeImage (one image per node). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
         "inputSchema": {
             "type": "object",
             "properties": {
