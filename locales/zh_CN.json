@@ -7749,6 +7749,8 @@
   "e2ee.create.storageWeb": "当前浏览器无法保存加密密钥（可能处于无痕模式或存储受限），请退出无痕模式、允许网站存储或改用桌面端。",
   "e2ee.team.error.storageWeb": "当前浏览器无法保存加密授权记录（可能处于无痕模式或存储受限），你的邀请资格不受影响。请退出无痕模式、允许网站存储或改用桌面端。",
   "e2ee.team.alreadyMember": "你已经是此工作区的成员。",
+  "e2ee.team.previousJoinPending": "此设备已通过另一个邀请提交了加入该工作区的申请，仍在等待审批。",
+  "e2ee.team.cancelPreviousJoin": "取消原申请并使用此邀请",
   "e2ee.team.inviteExpired": "此邀请链接已过期或已撤销，请联系管理员重新发送邀请。",
   "e2ee.team.pinMismatch": "此邀请与工作区的安全记录不匹配，请联系管理员重新发送邀请。",
   "e2ee.pairing.cameraDenied": "未获得相机权限。请在浏览器或系统设置中允许相机权限，或直接输入或粘贴 28 位配对码。",

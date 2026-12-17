@@ -136,6 +136,11 @@ receive/report/distribution 原件；共享有限维护流程只确认已观察�
 mailbox 分发随后在现有 session 下执行，记录失败，不重新打开已关闭的 reader。
 自动配对若发现临时激活 reader 已关闭，会借用自己的 reader 检查和接收密钥，完成后只释放它。
 
+加入中的设备在先前申请仍待审批时，可以改用另一个邀请。
+`cancelPendingMemberJoin(workspaceId, expectedRequestId)` 先确认保留的申请就是页面看到的那个，
+否则以 `conflict` 拒绝；随后请 relay 以 `cancelPending` 撤回它。只有 `cancelled` 回复才写入
+终态 claim 收据，下一个邀请因此准备替换身份；`admitting` 或 `committed` 回复原样返回，先前的加入继续。
+
 ## 后量子身份与持有证据
 
 客户端身份保存四个包装原件：32 字节签名种子、Ed25519 传输种子、X-Wing 种子和设备凭证。
