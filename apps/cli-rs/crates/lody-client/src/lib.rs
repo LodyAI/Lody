@@ -22,6 +22,7 @@ pub mod rooms;
 mod rpc;
 pub mod runtime;
 mod session_sync;
+mod session_sync_roost;
 pub mod streams_remote_rpc;
 pub use streams_remote_rpc::StreamsRemoteMachineRpc;
 pub mod today;

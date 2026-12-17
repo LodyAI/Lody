@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries};
+use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries_with_options};
 use lody_mobile_projection::{
     CatalogLabels, CloseSessionParams, EditSessionParams, EditSessionResult, EnsureSessionParams,
     ForkSessionAction, ForkSessionConfirmationReason, ForkSessionDestination, ForkSessionParams,
@@ -848,7 +848,8 @@ pub(crate) fn load_merged_history(
     if roost_turns.is_empty() {
         return Some(doc_history);
     }
-    let roost_entries = reconstruct_roost_entries(&roost_turns);
+    let roost_opts = session_coord.roost_projection_options();
+    let roost_entries = reconstruct_roost_entries_with_options(&roost_turns, &roost_opts);
     Some(
         lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
             &doc_history,
