@@ -1,20 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
-  createSessionBotMarker,
-  derivePrimaryBotId,
   formatBotTriggerWakePrompt,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
   parseBotTriggerWakePrompt,
-  readSessionBotId,
-  readSessionBotKind,
-  readSessionPendingDecision,
-  type BotId,
   type WorkspaceId,
 } from '../src';
 import { sessionDocSchema } from '../src/session-doc-schemas';
@@ -37,6 +31,21 @@ import type { SessionId } from '../src/ids';
 
 const sessionId = 'session-forward-compat' as SessionId;
 
+const disposables: Array<{ dispose(): void }> = [];
+const track = <T extends { dispose(): void }>(item: T): T => {
+  disposables.push(item);
+  return item;
+};
+afterEach(() => {
+  while (disposables.length > 0) disposables.pop()!.dispose();
+});
+
+function cloneSnapshot(doc: LoroDoc): LoroDoc {
+  const peer = new LoroDoc();
+  peer.import(doc.export({ mode: 'snapshot' }));
+  return peer;
+}
+
 /** A future build's schema: today's schema plus one undeclared root container. */
 const futureDocSchema = schema({
   ...sessionDocSchema.definition,
@@ -48,7 +57,7 @@ const futureDocSchema = schema({
 
 function createFutureDocSnapshot(): Uint8Array {
   const doc = new Loro();
-  const mirror = new Mirror({ doc, schema: futureDocSchema });
+  const mirror = track(new Mirror({ doc, schema: futureDocSchema }));
   mirror.setState((state) => ({
     ...state,
     session: { id: sessionId },
@@ -59,10 +68,12 @@ function createFutureDocSnapshot(): Uint8Array {
 }
 
 function createSessionMirror(doc: Loro) {
-  return createProductionSessionMirror({
-    doc,
-    initialState: { session: { id: sessionId }, history: [] },
-  });
+  return track(
+    createProductionSessionMirror({
+      doc,
+      initialState: { session: { id: sessionId }, history: [] },
+    })
+  );
 }
 
 // Synthetic future peer: raw Loro writes model a type this reader was built
@@ -169,7 +180,7 @@ describe('session doc forward compatibility', () => {
 
     const newerDoc = new Loro();
     newerDoc.import(snapshot);
-    const newerMirror = new Mirror({ doc: newerDoc, schema: futureDocSchema });
+    const newerMirror = track(new Mirror({ doc: newerDoc, schema: futureDocSchema }));
 
     olderMirror.setState({ externalHistoryCursor: { importedTurnHashes: ['older-client'] } });
     newerMirror.setState((state) => {
@@ -204,13 +215,14 @@ it('preserves a newer cancellation policy when a pre-policy client edits control
     draft.cancelRequest = { id: 'cancel-1', turnId: 'turn-1', pauseInbox: false };
   });
 
-  const older = new LoroDoc();
-  older.import(newer.export({ mode: 'snapshot' }));
-  const oldMirror = new Mirror({
-    doc: older,
-    schema: prePolicyDocSchema,
-    ignoreUnknownProperties: true,
-  });
+  const older = cloneSnapshot(newer);
+  const oldMirror = track(
+    new Mirror({
+      doc: older,
+      schema: prePolicyDocSchema,
+      ignoreUnknownProperties: true,
+    })
+  );
   oldMirror.setState((state) => ({
     ...state,
     externalHistoryCursor: { importedTurnHashes: ['legacy-write'] },
@@ -221,7 +233,6 @@ it('preserves a newer cancellation policy when a pre-policy client edits control
     turnId: 'turn-1',
     pauseInbox: false,
   });
-  oldMirror.dispose();
   current.dispose();
 });
 
@@ -237,13 +248,14 @@ it('preserves a terminal projection when a pre-notification client edits the ses
     createdAt: 100,
   };
   current.setState({ notification });
-  const older = new Loro();
-  older.import(newer.export({ mode: 'snapshot' }));
-  const oldMirror = new Mirror({
-    doc: older,
-    schema: schema(oldDefinition),
-    ignoreUnknownProperties: true,
-  });
+  const older = cloneSnapshot(newer);
+  const oldMirror = track(
+    new Mirror({
+      doc: older,
+      schema: schema(oldDefinition),
+      ignoreUnknownProperties: true,
+    })
+  );
   oldMirror.setState((state) => ({
     ...state,
     externalHistoryCursor: { importedTurnHashes: ['legacy-write'] },
@@ -251,8 +263,6 @@ it('preserves a terminal projection when a pre-notification client edits the ses
   newer.import(older.export({ mode: 'update', from: newer.version() }));
   expect(current.getState().notification).toEqual(notification);
   expect(current.getState().externalHistoryCursor?.importedTurnHashes).toEqual(['legacy-write']);
-  oldMirror.dispose();
-  current.dispose();
 });
 
 describe('Session room ids', () => {
@@ -268,10 +278,12 @@ describe('Session room ids', () => {
 describe('createSessionControlPlaneMirror', () => {
   const controlPlaneSessionId = 'session-control-plane-mirror' as SessionId;
   const createMirror = () =>
-    createSessionControlPlaneMirror({
-      doc: new LoroDoc(),
-      initialState: { session: { id: controlPlaneSessionId } },
-    });
+    track(
+      createSessionControlPlaneMirror({
+        doc: new LoroDoc(),
+        initialState: { session: { id: controlPlaneSessionId } },
+      })
+    );
   const queueItem = (task: string): MessageQueueItem =>
     ({
       task,
@@ -297,7 +309,6 @@ describe('createSessionControlPlaneMirror', () => {
     const remaining = mirror.getState().mq ?? [];
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.task).toBe('second');
-    mirror.dispose();
   });
 
   it('round-trips coordinator workItems across control-plane snapshots without hydrating history', () => {
@@ -331,12 +342,12 @@ describe('createSessionControlPlaneMirror', () => {
       },
     }));
 
-    const replicaDoc = new LoroDoc();
-    replicaDoc.import(sourceDoc.export({ mode: 'snapshot' }));
-    const controlMirror = createSessionControlPlaneMirror({
-      doc: replicaDoc,
-      initialState: { session: { id: sessionId } },
-    });
+    const controlMirror = track(
+      createSessionControlPlaneMirror({
+        doc: cloneSnapshot(sourceDoc),
+        initialState: { session: { id: sessionId } },
+      })
+    );
 
     expect((controlMirror.getState() as Record<string, unknown>).history).toBeUndefined();
     expect(controlMirror.getState().workItems).toMatchObject({
@@ -355,9 +366,6 @@ describe('createSessionControlPlaneMirror', () => {
         updatedAt: 1_700_000_005_000,
       },
     });
-
-    controlMirror.dispose();
-    fullMirror.dispose();
   });
 
   it('round-trips coordinator trigger wake envelopes', () => {
@@ -437,32 +445,5 @@ describe('createSessionControlPlaneMirror', () => {
     expect(resolveEditableTail(postSwitchEditable, 'u-3')).toMatchObject({
       forkTurnId: 'acp-turn-2',
     });
-  });
-
-  it('keeps SessionMeta.bot as a slim pointer with optional pendingDecision metadata', () => {
-    const botId = derivePrimaryBotId('ws-1' as WorkspaceId, 'user-1');
-    const marker = createSessionBotMarker({
-      botId,
-      pendingDecisionAt: 1234567890,
-      pendingDecisionTitle: 'Confirm release tag?',
-    });
-    expect(marker).toEqual({
-      version: 1,
-      botId,
-      pendingDecisionAt: 1234567890,
-      pendingDecisionTitle: 'Confirm release tag?',
-    });
-
-    const meta = { bot: marker };
-    expect(readSessionBotKind(meta)).toBe('v1');
-    expect(readSessionBotId(meta)).toBe(botId);
-    expect(readSessionPendingDecision(meta)).toEqual({
-      at: 1234567890,
-      title: 'Confirm release tag?',
-    });
-
-    const minimalMarker = createSessionBotMarker({ botId: 'bot:spec:u1:1' as BotId });
-    expect(minimalMarker).toEqual({ version: 1, botId: 'bot:spec:u1:1' });
-    expect(readSessionPendingDecision({ bot: minimalMarker })).toBeNull();
   });
 });

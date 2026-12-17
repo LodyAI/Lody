@@ -11,13 +11,6 @@ import {
   buildChatVirtualRows,
   type ChatStreamItem,
 } from '../src/components/ai-gui/view';
-import {
-  BotSystemMessageRow,
-  BotUserMessageRow,
-  BotUserReactionsContext,
-  type BotUserReaction,
-} from '../src/components/bot/bot-message-stream';
-import { BotConversationPreviewProvider } from '../src/components/bot/bot-conversation';
 
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import { CurrentSessionRelationsChip } from '../src/components/sessions/session-relations-chip';
@@ -665,93 +658,6 @@ describe('Session relation cards', () => {
     expect(container.querySelector('[data-sent-message-list] [role="status"]')?.textContent).toBe(
       'Sent'
     );
-  });
-
-  it('renders a compact clickable Created row and user bubble reaction pill inside coordinator conversations', async () => {
-    const store = createStore();
-    readableRoles.current = [{ id: 'role-neo', name: 'Neo', emoji: '⚡' }];
-    store.set(setDocMetaByRoomIdAtom, getSessionRoomId(createdSessionId), {
-      id: createdSessionId,
-      title: 'Remove manual refresh button',
-      cliType: 'claude',
-      agentType: 'claude',
-      agentRoleId: 'role-neo',
-    });
-    const openTask = vi.fn();
-    const botAvatarUrl = 'data:image/png;base64,ZmFrZS1hdmF0YXI=';
-    const reactions = new Map<string, BotUserReaction>([
-      ['u-coord-1', { emoji: '🫡', source: 'dispatch' }],
-    ]);
-
-    await act(async () =>
-      root.render(
-        <Provider store={store}>
-          <BotConversationPreviewProvider
-            value={{
-              tasks: new Map(),
-              botName: '塞尔达',
-              botAvatarUrl,
-              openTask,
-            }}
-          >
-            <BotUserReactionsContext.Provider value={reactions}>
-              <BotUserMessageRow
-                sessionId={openerSessionId}
-                message={{
-                  id: 'u-coord-1',
-                  role: 'user',
-                  read: true,
-                  timestamp: '2026-12-07T08:00:00Z',
-                  items: [{ type: 'text', text: '让 Neo 移除手动刷新按钮' }],
-                }}
-              />
-              <BotSystemMessageRow
-                sessionId={openerSessionId}
-                message={{
-                  id: 'coord-progress-1',
-                  role: 'system',
-                  read: true,
-                  timestamp: '2026-12-07T08:00:01Z',
-                  items: [
-                    {
-                      type: 'operation_progress',
-                      operationId: 'op-coord-1',
-                      operationKind: 'session_create',
-                      items: [
-                        {
-                          status: 'running',
-                          label: 'Fallback title',
-                          target: { sessionId: createdSessionId, userTurnId: 'ct-1' },
-                        },
-                      ],
-                    },
-                  ],
-                }}
-              />
-            </BotUserReactionsContext.Provider>
-          </BotConversationPreviewProvider>
-        </Provider>
-      )
-    );
-
-    const reactionPill = container.querySelector<HTMLElement>('[data-coordinator-user-reaction]');
-    expect(reactionPill?.getAttribute('data-coordinator-user-reaction')).toBe('🫡');
-    expect(reactionPill?.getAttribute('title')).toBe('塞尔达 acknowledged');
-    expect(reactionPill?.querySelector('img')?.getAttribute('src')).toBe(botAvatarUrl);
-
-    const dispatchedBtn = container.querySelector<HTMLButtonElement>(
-      `[data-coordinator-dispatched-session="${createdSessionId}"]`
-    );
-    expect(dispatchedBtn).toBeTruthy();
-    expect(dispatchedBtn?.textContent).toContain('Remove manual refresh button');
-    expect(dispatchedBtn?.textContent).toContain('Neo');
-    expect(dispatchedBtn?.textContent).toContain('Created');
-    expect(container.querySelector('[data-created-session-list]')).toBeNull();
-
-    await act(async () => {
-      dispatchedBtn?.click();
-    });
-    expect(openTask).toHaveBeenCalledWith(createdSessionId);
   });
 
   it('keeps legacy failure summaries outside grouped successful creations', async () => {

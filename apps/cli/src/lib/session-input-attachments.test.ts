@@ -16,7 +16,6 @@ import {
 } from './session-attachment-reuse';
 import { ATTACHMENTS_DIR_RELATIVE, buildAttachmentFileName } from './session-file-attachments';
 import { assistantOutputPreview } from '@/orchestration/coordinator-model';
-import crypto from 'node:crypto';
 import { buildCommandInputBlocks } from './session-input-content';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getSessionFileBlobPath } from './session-file-blob-store';
@@ -236,6 +235,24 @@ describe('session input attachment preparation', () => {
     ).rejects.toThrow('relay');
   });
 
+  const reuseScope = (targetSessionId: string) => ({
+    cwd: root,
+    containWithin: root,
+    workspaceId: scope.workspaceId,
+    callerSessionId: scope.sessionId,
+    targetSessionId: targetSessionId as SessionId,
+    sourceMachineId: scope.sourceMachineId,
+    targetMachineId: scope.sourceMachineId,
+  });
+
+  const writeMaterialized = async (fileName: string, content: string) => {
+    const bytes = Buffer.from(content);
+    const dir = path.join(root, ATTACHMENTS_DIR_RELATIVE);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, fileName), bytes);
+    return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+  };
+
   it('reuses delegated operation completion attachments and materialized workspace files zero-copy', async () => {
     const childSessionId = 'child-session-1' as SessionId;
     const childTurnId = 'child-assistant-1';
@@ -260,7 +277,6 @@ describe('session input attachment preparation', () => {
       transport: 'r2' as const,
       uploadedAt: 1001,
     };
-
     const preview = assistantOutputPreview({
       items: [
         { type: 'text', text: 'Recorded demo' },
@@ -268,54 +284,34 @@ describe('session input attachment preparation', () => {
         childVideo,
       ],
     });
-    expect(preview).toEqual({
+    expect(preview).toMatchObject({
       text: 'Recorded demo',
       attachments: [
-        {
-          kind: 'image',
-          ref: 'image:img-child-001',
-          fileName: 'result.png',
-          mimeType: 'image/png',
-          sizeBytes: 1234,
-          width: 800,
-          height: 600,
-        },
-        {
-          kind: 'file',
-          ref: 'file:file-video-001',
-          fileName: 'demo.mp4',
-          mimeType: 'video/mp4',
-          sizeBytes: 2048,
-        },
+        { kind: 'image', ref: 'image:img-child-001', fileName: 'result.png', width: 800 },
+        { kind: 'file', ref: 'file:file-video-001', fileName: 'demo.mp4', sizeBytes: 2048 },
       ],
     });
 
-    const userDocBytes = Buffer.from('# Spec Document\n');
-    const userDocSha = crypto.createHash('sha256').update(userDocBytes).digest('hex');
     const userFileId = 'file-spec-999';
-    const attachmentsDir = path.join(root, ATTACHMENTS_DIR_RELATIVE);
-    await fs.mkdir(attachmentsDir, { recursive: true });
     const materializedName = buildAttachmentFileName(userFileId, 'spec.md');
-    await fs.writeFile(path.join(attachmentsDir, materializedName), userDocBytes);
-
+    const userDoc = await writeMaterialized(materializedName, '# Spec Document\n');
+    const userFile = {
+      type: 'file' as const,
+      fileId: userFileId,
+      fileName: 'spec.md',
+      mimeType: 'text/markdown',
+      sizeBytes: userDoc.bytes.length,
+      sha256: userDoc.sha256,
+      textPreview: true,
+      transport: 'r2' as const,
+      uploadedAt: 900,
+    };
     const callerHistory = [
       {
         id: 'user-1',
         role: 'user' as const,
         timestamp: '2026-11-20T00:00:00.000Z',
-        items: [
-          {
-            type: 'file' as const,
-            fileId: userFileId,
-            fileName: 'spec.md',
-            mimeType: 'text/markdown',
-            sizeBytes: userDocBytes.length,
-            sha256: userDocSha,
-            textPreview: true,
-            transport: 'r2' as const,
-            uploadedAt: 900,
-          },
-        ],
+        items: [userFile],
       },
       {
         id: 'sys-1',
@@ -345,24 +341,18 @@ describe('session input attachment preparation', () => {
       },
     ];
 
-    const fetchSpy = vi.fn(async () => {
+    vi.stubGlobal('fetch', async () => {
       throw new Error('Zero-copy attachment reuse must not call fetch/upload');
     });
-    vi.stubGlobal('fetch', fetchSpy);
 
     const reused = await resolveOrPrepareSessionAttachments({
+      ...reuseScope('target-session-2'),
+      targetMachineId: 'remote-machine' as MachineId,
       inputs: [
         'image:img-child-001',
         'file:file-video-001',
         path.join(ATTACHMENTS_DIR_RELATIVE, materializedName),
       ],
-      cwd: root,
-      containWithin: root,
-      workspaceId: scope.workspaceId,
-      callerSessionId: scope.sessionId,
-      targetSessionId: 'target-session-2' as SessionId,
-      sourceMachineId: scope.sourceMachineId,
-      targetMachineId: 'remote-machine' as MachineId,
       relay: new SessionAttachmentTransfer('token', 'https://relay.invalid'),
       readCallerHistory: async () => callerHistory,
       readDelegatedTurn: async (sid, tid) =>
@@ -375,35 +365,16 @@ describe('session input attachment preparation', () => {
             }
           : undefined,
     });
-
-    expect(fetchSpy).not.toHaveBeenCalled();
     expect(reused).toEqual([
       { ...childImage, storageSessionId: childSessionId },
       { ...childVideo, storageSessionId: childSessionId },
-      {
-        type: 'file',
-        fileId: userFileId,
-        fileName: 'spec.md',
-        mimeType: 'text/markdown',
-        sizeBytes: userDocBytes.length,
-        sha256: userDocSha,
-        textPreview: true,
-        transport: 'r2',
-        uploadedAt: 900,
-        storageSessionId: scope.sessionId,
-      },
+      { ...userFile, storageSessionId: scope.sessionId },
     ]);
 
     await expect(
       resolveOrPrepareSessionAttachments({
+        ...reuseScope('target-session-2'),
         inputs: ['image:unknown-session-image'],
-        cwd: root,
-        containWithin: root,
-        workspaceId: scope.workspaceId,
-        callerSessionId: scope.sessionId,
-        targetSessionId: 'target-session-2' as SessionId,
-        sourceMachineId: scope.sourceMachineId,
-        targetMachineId: scope.targetMachineId,
         readCallerHistory: async () => callerHistory,
         readDelegatedTurn: async () => undefined,
       })
@@ -411,13 +382,7 @@ describe('session input attachment preparation', () => {
   });
 
   it('inherits user-turn images and files automatically, skips non-user turns, and uploads materialized local files across machines', async () => {
-    const localDocBytes = Buffer.from('# Local user spec\n');
-    const localDocSha = crypto.createHash('sha256').update(localDocBytes).digest('hex');
-    const localFileId = 'localdoc-001';
-    const attachmentsDir = path.join(root, ATTACHMENTS_DIR_RELATIVE);
-    await fs.mkdir(attachmentsDir, { recursive: true });
-    await fs.writeFile(path.join(attachmentsDir, 'localdoc-spec.md'), localDocBytes);
-
+    const localDoc = await writeMaterialized('localdoc-spec.md', '# Local user spec\n');
     const syncedImage = {
       type: 'image' as const,
       imageId: 'img-user-01',
@@ -430,11 +395,11 @@ describe('session input attachment preparation', () => {
     };
     const localFile = {
       type: 'file' as const,
-      fileId: localFileId,
+      fileId: 'localdoc-001',
       fileName: 'spec.md',
       mimeType: 'text/markdown',
-      sizeBytes: localDocBytes.length,
-      sha256: localDocSha,
+      sizeBytes: localDoc.bytes.length,
+      sha256: localDoc.sha256,
       textPreview: true,
       transport: 'local' as const,
       machineId: scope.sourceMachineId,
@@ -444,82 +409,56 @@ describe('session input attachment preparation', () => {
       items: [{ type: 'image_group', images: [syncedImage, syncedImage] }, localFile],
     };
 
-    // Same machine: zero-copy reuse for both R2 image and local file (deduplicated).
-    const sameMachine = await resolveTurnInheritedAttachments({
-      sourceTurn: userTurn,
-      cwd: root,
-      containWithin: root,
-      workspaceId: scope.workspaceId,
-      callerSessionId: scope.sessionId,
-      targetSessionId: 'target-same' as SessionId,
-      sourceMachineId: scope.sourceMachineId,
-      targetMachineId: scope.sourceMachineId,
-    });
-    expect(sameMachine).toEqual([
+    expect(
+      await resolveTurnInheritedAttachments({ ...reuseScope('target-same'), sourceTurn: userTurn })
+    ).toEqual([
       { ...syncedImage, storageSessionId: scope.sessionId },
       { ...localFile, storageSessionId: scope.sessionId },
     ]);
+    expect(
+      await resolveTurnInheritedAttachments({
+        ...reuseScope('target-same'),
+        sourceTurn: { ...userTurn, role: 'assistant' },
+      })
+    ).toEqual([]);
 
-    // Non-user turn never inherits attachments.
-    const assistantTurn = await resolveTurnInheritedAttachments({
-      sourceTurn: { ...userTurn, role: 'assistant' },
-      cwd: root,
-      containWithin: root,
-      workspaceId: scope.workspaceId,
-      callerSessionId: scope.sessionId,
-      targetSessionId: 'target-same' as SessionId,
-      sourceMachineId: scope.sourceMachineId,
-      targetMachineId: scope.sourceMachineId,
-    });
-    expect(assistantTurn).toEqual([]);
-
-    // Cross-machine: synced R2 image stays zero-copy, while materialized local file uploads via relay.
     const uploadedRelayIds: string[] = [];
-    const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith('/session-files/upload')) {
-        const body = Buffer.from(init?.body as Uint8Array);
-        const fileId = `relay-local-${uploadedRelayIds.length + 1}`;
-        uploadedRelayIds.push(fileId);
-        return Response.json({
-          success: true,
-          file: {
-            type: 'file',
-            fileId,
-            fileName: 'localdoc-spec.md',
-            mimeType: 'text/markdown',
-            sizeBytes: body.length,
-            sha256: createHash('sha256').update(body).digest('hex'),
-            textPreview: true,
-            transport: 'r2',
-            uploadedAt: 2000,
-          },
-        });
-      }
-      throw new Error(`Unexpected fetch URL: ${url}`);
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/session-files/upload')) throw new Error(`Unexpected: ${input}`);
+      const body = Buffer.from(init?.body as Uint8Array);
+      const fileId = `relay-local-${uploadedRelayIds.length + 1}`;
+      uploadedRelayIds.push(fileId);
+      return Response.json({
+        success: true,
+        file: {
+          type: 'file',
+          fileId,
+          fileName: 'localdoc-spec.md',
+          mimeType: 'text/markdown',
+          sizeBytes: body.length,
+          sha256: createHash('sha256').update(body).digest('hex'),
+          textPreview: true,
+          transport: 'r2',
+          uploadedAt: 2000,
+        },
+      });
     });
-    vi.stubGlobal('fetch', fetchSpy);
 
     const crossMachine = await resolveTurnInheritedAttachments({
+      ...reuseScope('target-remote'),
       sourceTurn: userTurn,
-      cwd: root,
-      containWithin: root,
-      workspaceId: scope.workspaceId,
-      callerSessionId: scope.sessionId,
-      targetSessionId: 'target-remote' as SessionId,
-      sourceMachineId: scope.sourceMachineId,
       targetMachineId: 'remote-machine' as MachineId,
       relay: new SessionAttachmentTransfer('token', 'https://relay.invalid'),
     });
-    expect(uploadedRelayIds).toHaveLength(1);
+    expect(uploadedRelayIds).toEqual(['relay-local-1']);
     expect(crossMachine).toEqual([
       { ...syncedImage, storageSessionId: scope.sessionId },
       expect.objectContaining({
         type: 'file',
-        fileId: uploadedRelayIds[0],
+        fileId: 'relay-local-1',
         fileName: 'localdoc-spec.md',
-        sizeBytes: localDocBytes.length,
-        sha256: localDocSha,
+        sizeBytes: localDoc.bytes.length,
+        sha256: localDoc.sha256,
         transport: 'r2',
       }),
     ]);

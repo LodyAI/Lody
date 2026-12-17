@@ -100,6 +100,7 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 - Session automation readers require `sessionAutomations` locally or `remoteAutomationControl` remotely; unsupported machines expose no controls, polling or connection warning.
 - Before changing Code Collab diff methods or generation rows, read the
   [file-index contracts](src/AGENTS.md#code-collab).
+- Starting a Bot session requires `canStartBotSession` (both `MachineMeta.protocolCapabilities.botSessions` and cached ACP `systemPrompt === true`).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
   Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
   explicit per-schedule `definition.mcpServerIds` requires v4; on-demand AI title

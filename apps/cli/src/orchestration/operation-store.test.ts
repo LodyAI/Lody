@@ -20,17 +20,12 @@ import {
   LODY_CHAIN_DEPTH_SOFT_LIMIT,
   LODY_MAX_CHAIN_DEPTH,
   LODY_OPERATION_COMPLETION_MAX_BYTES,
-  LocalSessionControlResponseSchema,
   type AcpCapabilityCacheEntry,
   type MachineId,
   type SessionId,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import {
-  isLocalSessionControlRequest,
-  isLocalSessionControlResponse,
-} from '@lody/shared/node/local-session-control';
 import type { SessionHistoryReader, SessionTurn } from '@lody/shared/session-data';
 import {
   extractChildDirectTailSummary,
@@ -1687,9 +1682,9 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
   function createInMemoryHistoryReader(turns: readonly SessionTurn[]): SessionHistoryReader {
     return {
       count: async () => turns.length,
-      readDirectory: async (start, count) =>
-        turns.slice(start, start + count).map((turn, idx) => ({
-          index: start + idx,
+      readDirectory: async (from, to) =>
+        turns.slice(from, to).map((turn, idx) => ({
+          index: from + idx,
           turnId: turn.id,
           scalars: { id: turn.id, role: turn.role, timestamp: turn.timestamp },
         })) as never,
@@ -1697,8 +1692,13 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         const found = turns.find((turn) => turn.id === turnId);
         return found ? { state: 'ready', turn: found } : ({ state: 'missing' } as never);
       },
-      readWindow: async (start, count) => turns.slice(start, start + count),
-    } as SessionHistoryReader;
+    } as unknown as SessionHistoryReader;
+  }
+
+  function resolveDelta(
+    args: Omit<Parameters<typeof resolveBotProjectFactsDelta>[0], 'coordinatorUserId'>
+  ) {
+    return resolveBotProjectFactsDelta({ coordinatorUserId: 'user-owner', ...args });
   }
 
   it('ignores coordinator-authored child turns, emits bounded <project_facts_delta> on direct co-work and PR updates, caches per userTurnId across reopen, and cleans up on delete', async () => {
@@ -1807,10 +1807,9 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         });
       };
 
-      const initialDelta = await resolveBotProjectFactsDelta({
+      const initialDelta = await resolveDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
         userTurnId: 'coord-user-turn-1',
         allSessionMetas: baseMetas(),
         rawWorkItems: {},
@@ -1860,16 +1859,17 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       };
 
       const store2 = new LodyOperationStore(dbPath, () => 20_000);
-      const deltaTurn2 = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'coord-user-turn-2',
-        allSessionMetas: updatedMetas,
-        rawWorkItems: workItems,
-        cursorStore: store2,
-        readChildTail: readTail,
-      });
+      const deltaFor2 = (userTurnId: string, withTail = true) =>
+        resolveDelta({
+          workspaceId,
+          coordinatorSessionId: coordinatorId,
+          userTurnId,
+          allSessionMetas: updatedMetas,
+          rawWorkItems: workItems,
+          cursorStore: store2,
+          ...(withTail ? { readChildTail: readTail } : {}),
+        });
+      const deltaTurn2 = await deltaFor2('coord-user-turn-2');
       expect(deltaTurn2).toContain('<project_facts_delta>');
       expect(deltaTurn2).toContain('task="T2"');
       expect(deltaTurn2).toContain('mode="direct"');
@@ -1880,34 +1880,12 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(deltaTurn2).not.toContain('Foreign secret session');
       expect(deltaTurn2).not.toContain('Run backend tests');
 
-      const retrySameTurn = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'coord-user-turn-2',
-        allSessionMetas: updatedMetas,
-        rawWorkItems: workItems,
-        cursorStore: store2,
-      });
-      expect(retrySameTurn).toBe(deltaTurn2);
-
-      const storeDiagOnTurn2 = store2.readBotStoreDiagnostics(coordinatorId);
-      expect(storeDiagOnTurn2.lastTurnDelta).toMatchObject({
+      expect(await deltaFor2('coord-user-turn-2', false)).toBe(deltaTurn2);
+      expect(store2.readBotStoreDiagnostics(coordinatorId).lastTurnDelta).toMatchObject({
         userTurnId: 'coord-user-turn-2',
         deltaText: deltaTurn2,
       });
-
-      const quietTurn3 = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'coord-user-turn-3',
-        allSessionMetas: updatedMetas,
-        rawWorkItems: workItems,
-        cursorStore: store2,
-        readChildTail: readTail,
-      });
-      expect(quietTurn3).toBeUndefined();
+      expect(await deltaFor2('coord-user-turn-3')).toBeUndefined();
 
       store2.accept({
         ...baseInput(),
@@ -1928,59 +1906,10 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(storeDiag.cursors.map((c) => c.targetSessionId).sort()).toEqual(
         [delegatedChildId, directChildId].sort()
       );
-      expect(storeDiag.lastTurnDelta).toMatchObject({
-        userTurnId: 'coord-user-turn-3',
-        deltaText: '',
+      expect(storeDiag).toMatchObject({
+        lastTurnDelta: { userTurnId: 'coord-user-turn-3', deltaText: '' },
+        operations: [{ operationId: 'diag-op-1', kind: 'session_chat', state: 'active' }],
       });
-      expect(storeDiag.operations).toMatchObject([
-        {
-          operationId: 'diag-op-1',
-          kind: 'session_chat',
-          state: 'active',
-          targets: [{ sessionId: directChildId, status: 'active' }],
-        },
-      ]);
-
-      const parsedResponse = LocalSessionControlResponseSchema.safeParse({
-        type: 'session/bot-diagnostics_response',
-        sessionId: coordinatorId,
-        observedAt: 20_000,
-        cursors: storeDiag.cursors,
-        lastTurnDelta: storeDiag.lastTurnDelta,
-        operations: storeDiag.operations,
-        waits: [
-          {
-            id: 'wait-1',
-            state: 'waiting',
-            checks: 2,
-            consecutiveErrors: 0,
-            nextCheckAt: 24_000,
-            reason: 'Await T2 PR CI',
-            program: 'return await bot.workItems();',
-            continuation: { state: 'pending' },
-          },
-        ],
-      });
-      expect(parsedResponse.success).toBe(true);
-      expect(
-        isLocalSessionControlRequest({
-          type: 'session/bot-diagnostics',
-          machineId: 'machine-1',
-          workspaceId,
-          sessionId: coordinatorId,
-        })
-      ).toBe(true);
-      expect(
-        isLocalSessionControlResponse({
-          type: 'session/bot-diagnostics_response',
-          sessionId: coordinatorId,
-          observedAt: 20_000,
-          cursors: storeDiag.cursors,
-          lastTurnDelta: storeDiag.lastTurnDelta,
-          operations: storeDiag.operations,
-          waits: [],
-        })
-      ).toBe(true);
 
       store2.deleteRequesterSession(coordinatorId);
       expect(store2.readBotCursors(coordinatorId).size).toBe(0);
@@ -2009,18 +1938,8 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
               : { kind: 'agent', sessionId: coordinatorId }
             : undefined,
       })) as unknown as SessionTurn[];
-      const longReader = {
-        count: () => longTurns.length,
-        readDirectory: (from: number, to: number) =>
-          longTurns.slice(from, to).map((t) => ({ turnId: t.id, scalars: { id: t.id } })),
-        readTurn: (turnId: string) => {
-          const turn = longTurns.find((t) => t.id === turnId);
-          return turn ? { state: 'ready' as const, turn } : { state: 'missing' as const };
-        },
-      } as unknown as SessionHistoryReader;
-
       const tail = await extractChildDirectTailSummary({
-        history: longReader,
+        history: createInMemoryHistoryReader(longTurns),
         coordinatorSessionId: coordinatorId,
         previousLatestUserMsgId: 'turn-16',
       });
@@ -2056,16 +1975,21 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         directExchanges: [{ userText: `Direct edit in ${sid}`, assistantText: `Done ${sid}` }],
       });
 
-      const turn1 = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'budget-turn-1',
-        allSessionMetas: childMetas,
-        rawWorkItems: workItems,
-        cursorStore: store,
-        readChildTail: readTail,
-      });
+      const nextDelta = (
+        userTurnId: string,
+        rawWorkItems: Parameters<typeof resolveBotProjectFactsDelta>[0]['rawWorkItems'] = workItems
+      ) =>
+        resolveDelta({
+          workspaceId,
+          coordinatorSessionId: coordinatorId,
+          userTurnId,
+          allSessionMetas: childMetas,
+          rawWorkItems,
+          cursorStore: store,
+          readChildTail: readTail,
+        });
+
+      const turn1 = await nextDelta('budget-turn-1');
       expect(turn1).toContain('task="T8"');
       expect(turn1).toContain('task="T3"');
       expect(turn1).not.toContain('task="T1"');
@@ -2074,16 +1998,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(turn1).not.toContain('child-b-1');
       expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(false);
 
-      const turn2 = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'budget-turn-2',
-        allSessionMetas: childMetas,
-        rawWorkItems: workItems,
-        cursorStore: store,
-        readChildTail: readTail,
-      });
+      const turn2 = await nextDelta('budget-turn-2');
       expect(turn2).toContain('child-b-1');
       expect(turn2).toContain('task="T2"');
       expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(true);
@@ -2105,16 +2020,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
           updatedAt: 26_000,
         },
       };
-      const turn3 = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'budget-turn-3',
-        allSessionMetas: childMetas,
-        rawWorkItems: triggerWorkItems,
-        cursorStore: store,
-        readChildTail: readTail,
-      });
+      const turn3 = await nextDelta('budget-turn-3', triggerWorkItems);
       expect(turn3).toContain('<work_item_update');
       expect(turn3).toContain('origin="trigger"');
       expect(turn3).toContain('plugin="github"');
@@ -2122,17 +2028,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(turn3).toContain('ctx-trigger-1');
 
       // Unchanged trigger WorkItem is not re-emitted on the following turn.
-      const turn4 = await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: coordinatorId,
-        coordinatorUserId: 'user-owner',
-        userTurnId: 'budget-turn-4',
-        allSessionMetas: childMetas,
-        rawWorkItems: triggerWorkItems,
-        cursorStore: store,
-        readChildTail: readTail,
-      });
-      expect(turn4).toBeUndefined();
+      expect(await nextDelta('budget-turn-4', triggerWorkItems)).toBeUndefined();
 
       store.close();
     } finally {

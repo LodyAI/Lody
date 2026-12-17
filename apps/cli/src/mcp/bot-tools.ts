@@ -50,6 +50,7 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   resolveGitHubTriggerRepos,
+  toRequesterVisibleCollabStatus,
   validateScheduleTrigger,
   verifyWorkspaceBotOwnership,
   type BotCollabRequestDoc,
@@ -672,7 +673,7 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
   toOwnerUserId: req.toOwnerUserId,
   ...(req.toOwnerName ? { toOwnerName: req.toOwnerName } : {}),
   ...(req.fromUserName ? { fromUserName: req.fromUserName } : {}),
-  status: req.status === 'draft_ready' ? 'running' : req.status,
+  status: toRequesterVisibleCollabStatus(req.status),
   prompt: req.prompt,
   ...(req.status === 'completed' ? { replyText: req.replyText } : {}),
   ...((req.status === 'rejected' || req.status === 'cancelled') && req.rejectionReason

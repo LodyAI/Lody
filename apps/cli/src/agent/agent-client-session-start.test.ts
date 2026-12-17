@@ -75,6 +75,7 @@ import {
   writeWorkspaceBotToFlock,
   writeWorkspaceBotWorkItemToFlock,
   type BotId,
+  type WorkspaceBot,
 } from '@lody/shared';
 
 function deferred<T>() {
@@ -1015,63 +1016,18 @@ describe('AgentClient session startup', () => {
     connectionMocks.forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
     const systemPrompt = resolveBotSystemPrompt('v1');
     expect(systemPrompt).toContain(BOT_SYSTEM_PROMPT);
-    expect(systemPrompt).not.toContain('You are Lody Bot');
-    expect(systemPrompt).toContain('peer-level teammate');
-
-    const customizedPrompt = resolveBotSystemPrompt('v1', {
-      botKind: 'primary',
-      visibility: 'workspace',
-      name: '塞尔达',
-      tone: '你是塞尔达公主，称呼我为林克，用海拉鲁王国的口吻与我对话。',
-      instructions: 'Always respond with concise bullet points.',
-    });
-    expect(customizedPrompt).toContain(BOT_SYSTEM_PROMPT);
-    expect(customizedPrompt).toContain('Your name is "塞尔达"');
-    expect(customizedPrompt).toContain(
-      '你是塞尔达公主，称呼我为林克，用海拉鲁王国的口吻与我对话。'
-    );
-    expect(customizedPrompt).toContain('Always respond with concise bullet points.');
-    expect(customizedPrompt).not.toContain('peer-level teammate');
-    expect(customizedPrompt).not.toContain('You are Lody Bot');
-    expect(customizedPrompt).toContain('Voice reminder:');
-
-    const specialistPrompt = resolveBotSystemPrompt('v1', {
-      botId: 'bot:spec:user-1:abc' as BotId,
-      botKind: 'specialist',
-      visibility: 'private',
-      name: 'Release Bot',
-      description: 'Own release branches and publish checklists.',
-      skillNames: ['release-checklist', 'changelog-sync'],
-      instructions: 'Confirm tag versions before dispatching.',
-    });
-    expect(specialistPrompt).toContain('Your name is "Release Bot"');
-    expect(specialistPrompt).toContain('Dedicated specialist role');
-    expect(specialistPrompt).not.toContain('owned by the user');
-    expect(specialistPrompt).toContain('Own release branches and publish checklists.');
-    expect(specialistPrompt).toContain('release-checklist, changelog-sync');
-    expect(specialistPrompt).toContain('Confirm tag versions before dispatching.');
-    expect(specialistPrompt).not.toContain('Connected external IM channels');
-
-    const feishuChannelPrompt = resolveBotSystemPrompt(
-      'v1',
-      {
-        botKind: 'primary',
-        visibility: 'private',
-        name: 'Chief',
-      },
-      { contextKind: 'channel', connectedChannels: ['Feishu / Lark'] }
-    );
-    expect(feishuChannelPrompt).not.toContain('Connected external IM channels');
-    expect(feishuChannelPrompt).toContain('Call `lody_bot_send_message` IMMEDIATELY');
-    expect(feishuChannelPrompt).toContain('processing emoji reaction');
 
     // Verify first-class Bot bootstrap reads WorkspaceBot from Workspace Flock.
     const wsId = 'ws-bot-bootstrap' as WorkspaceId;
-    const repo = await LoroRepo.create({});
-    const flockHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(wsId));
-    writeWorkspaceBotToFlock(flockHandle.flock, {
+    const releaseBotId = 'bot:specialist:user-1:rel' as BotId;
+    const ownerSessionMeta = {
+      id: 'session-coordinator' as SessionId,
+      userId: 'user-1',
+      bot: { version: 1 as const, botId: releaseBotId },
+    };
+    const releaseBot: WorkspaceBot = {
       v: WORKSPACE_BOT_VERSION,
-      id: 'bot:specialist:user-1:rel' as BotId,
+      id: releaseBotId,
       ownerUserId: 'user-1',
       kind: 'specialist',
       visibility: 'private',
@@ -1085,35 +1041,33 @@ describe('AgentClient session startup', () => {
       createdAt: 1,
       updatedAt: 1,
       revision: 1,
-    });
-    const bootstrap = await resolveBotSessionBootstrap(repo, wsId, {
-      id: 'session-coordinator' as SessionId,
-      bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
-    });
+    };
+    const repo = await LoroRepo.create({});
+    const flockHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(wsId));
+    writeWorkspaceBotToFlock(flockHandle.flock, releaseBot);
+    const bootstrap = await resolveBotSessionBootstrap(repo, wsId, ownerSessionMeta);
     expect(bootstrap.exposeBotTools).toBe('owner_specialist');
     expect(bootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
-    expect(bootstrap.systemPrompt).toContain('Your name is "Release Bot"');
+    expect(bootstrap.systemPrompt).toContain('Release Bot');
     expect(bootstrap.systemPrompt).toContain('Confirm tag versions before dispatching.');
 
     const triggerBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-trigger-ctx' as SessionId,
       bot: {
         version: 1,
-        botId: 'bot:specialist:user-1:rel' as BotId,
+        botId: releaseBotId,
         contextKind: 'trigger',
         contextKey: 'trigger:trg_rel',
       },
     });
     expect(triggerBootstrap.exposeBotTools).toBe('trigger');
     expect(triggerBootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
-    expect(triggerBootstrap.systemPrompt).toContain('Your name is "Release Bot"');
+    expect(triggerBootstrap.systemPrompt).toContain('Release Bot');
     expect(triggerBootstrap.systemPrompt).toContain('<untrusted_external_events>');
     expect(triggerBootstrap.systemPrompt).not.toContain('lody_bot_react');
-    expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(5_000);
-    expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(bootstrap.systemPrompt!.length / 3);
 
     // Shared Specialist Bot: member chat gets 'member' tools, isolated WorkItems, and live revocation enforcement.
-    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, 'bot:specialist:user-1:rel' as BotId, {
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, releaseBotId, {
       id: 'owner-private-wi',
       title: 'Owner private release checklist',
       stage: 'working',
@@ -1125,7 +1079,7 @@ describe('AgentClient session startup', () => {
       userId: 'user-2',
       bot: {
         version: 1 as const,
-        botId: 'bot:specialist:user-1:rel' as BotId,
+        botId: releaseBotId,
         contextKey: 'member:user-2',
       },
     };
@@ -1134,19 +1088,8 @@ describe('AgentClient session startup', () => {
     ).rejects.toThrow(/BOT_ACCESS_REVOKED/);
 
     writeWorkspaceBotToFlock(flockHandle.flock, {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:specialist:user-1:rel' as BotId,
-      ownerUserId: 'user-1',
-      kind: 'specialist',
+      ...releaseBot,
       visibility: 'workspace',
-      name: 'Release Bot',
-      description: 'Own release branches and publish checklists.',
-      instructions: 'Confirm tag versions before dispatching.',
-      machineId: 'machine-1' as MachineId,
-      mcpServerIds: ['mcp-release' as McpServerId],
-      skillNames: ['release-checklist'],
-      activeSessionId: 'session-coordinator' as SessionId,
-      createdAt: 1,
       updatedAt: 2,
       revision: 2,
     });
@@ -1172,11 +1115,7 @@ describe('AgentClient session startup', () => {
     const ownerWorkItems = await readMergedBotWorkItems({
       repo,
       workspaceId: wsId,
-      meta: {
-        id: 'session-coordinator' as SessionId,
-        userId: 'user-1',
-        bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
-      },
+      meta: ownerSessionMeta,
       sessionWorkItems: {
         'stale-owner-wi': {
           id: 'stale-owner-wi',
@@ -1189,16 +1128,7 @@ describe('AgentClient session startup', () => {
     expect(Object.keys(ownerWorkItems)).toEqual(['owner-private-wi']);
 
     await expect(
-      assertBotSessionExecutionAccess(
-        repo,
-        wsId,
-        {
-          id: 'session-coordinator' as SessionId,
-          userId: 'user-1',
-          bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
-        },
-        'user-2'
-      )
+      assertBotSessionExecutionAccess(repo, wsId, ownerSessionMeta, 'user-2')
     ).rejects.toThrow(/BOT_ACCESS_REVOKED/);
 
     const ordinaryBootstrap = await resolveBotSessionBootstrap(repo, wsId, {

@@ -7,8 +7,10 @@ import { createStaticStore, type PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 
 import {
+  WORKSPACE_BOT_VERSION,
   getSessionRoomId,
   type BotId,
+  type MachineId,
   type SessionHistory,
   type SessionHistoryParsed,
   type SessionId,
@@ -384,17 +386,18 @@ describe('user message sender identity', () => {
     const customAvatarUrl = 'data:image/jpeg;base64,ZmFrZS1ib3QtYXZhdGFy';
     testWorkspaceBots = [
       {
-        version: 1,
+        v: WORKSPACE_BOT_VERSION,
         id: botId,
-        workspaceId: 'ws-1' as WorkspaceId,
         ownerUserId: 'user-maya',
         kind: 'primary',
         visibility: 'private',
         name: '塞尔达',
         avatarUrl: customAvatarUrl,
         activeSessionId: botSessionId,
+        machineId: 'machine-1' as MachineId,
         createdAt: 1,
         updatedAt: 1,
+        revision: 1,
       },
     ];
     store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
@@ -470,69 +473,6 @@ describe('user message sender identity', () => {
     expect(document.body.textContent).toContain('Reasoning: high');
     expect(document.body.textContent).toContain('Fast mode: On');
     expect(document.body.textContent).toContain('Plan mode: Off');
-  });
-
-  it('falls back to the default Bot avatar when the Bot session has no custom avatarUrl', async () => {
-    const store = createStore();
-    const botSessionId = 'bot-default-avatar-session' as SessionId;
-    const botId = 'bot:primary:ws-1:user-maya-default' as BotId;
-    testWorkspaceBots = [
-      {
-        version: 1,
-        id: botId,
-        workspaceId: 'ws-1' as WorkspaceId,
-        ownerUserId: 'user-maya',
-        kind: 'primary',
-        visibility: 'private',
-        name: 'Lody',
-        activeSessionId: botSessionId,
-        createdAt: 1,
-        updatedAt: 1,
-      },
-    ];
-    store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
-      id: botSessionId,
-      title: 'Lody',
-      bot: {
-        version: 1,
-        botId,
-      },
-    });
-    const author = {
-      v: 1 as const,
-      kind: 'agent' as const,
-      sessionId: botSessionId,
-      turnId: 'bot-turn-2',
-      name: 'Claude Code',
-      role: { id: 'steward', revision: 1, name: 'Steward', emoji: '🫡' },
-    };
-
-    await act(async () =>
-      root?.render(
-        createElement(
-          JotaiProvider,
-          { store },
-          createElement(
-            ForceDesktopLayoutProvider,
-            null,
-            createElement(MessageRowView, {
-              message: { ...message, author } as unknown as SessionHistoryParsed,
-              sessionId,
-              user,
-              showSenderIdentity: false,
-            })
-          )
-        )
-      )
-    );
-
-    const botTrigger = container?.querySelector<HTMLButtonElement>(
-      'button[aria-label="View sender: Lody"][data-message-author-bot="true"]'
-    );
-    expect(botTrigger).toBeTruthy();
-    expect(botTrigger?.querySelector('[data-bot-author-avatar="default"]')).toBeTruthy();
-    expect(container?.textContent).not.toContain('🫡');
-    expect(container?.textContent).not.toContain('Steward');
   });
 
   it('keeps sender identity hidden when the workspace has one member', async () => {

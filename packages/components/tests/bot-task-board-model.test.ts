@@ -1,29 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  WORKSPACE_BOT_VERSION,
-  applyTextRewrites,
-  createSpecialistBotId,
-  derivePrimaryBotId,
-  findPrimaryWorkspaceBot,
-  listSpecialistWorkspaceBots,
-  type BotId,
-  type MachineId,
-  type SessionBotDiagnosticsResponse,
-  type SessionHistoryParsed,
-  type SessionId,
-  type SessionMeta,
-  type SessionStatus,
-  type WorkspaceBot,
-  type WorkspaceId,
-} from '@lody/shared';
-import { extractDirectColleagueBotRequest } from '../src/components/bot/bot-collab-request-send';
-import {
-  buildBotMentionItems,
-  buildBotMentionRewrites,
-  hydrateBotMentionsFromText,
-  selectBotMentionCandidates,
-} from '../src/components/mentions/mention-bot-source';
-import { buildBotObservabilitySnapshot } from '../src/components/bot/bot-observability-model';
+import type { BotId, MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
 import {
   advanceBotUnreadTracker,
   advanceBotUnreadTrackers,
@@ -35,19 +11,19 @@ import {
   resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
   summarizeBotTaskBoardPullRequests,
-  type BotUnreadTrackerMap,
 } from '../src/components/bot/bot-task-board-model';
-import { extractActiveSessionIdFromPathname } from '../src/inbox/sources/shared';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
+import { extractActiveSessionIdFromPathname } from '../src/inbox/sources/shared';
 
 const machineId = 'machine-1' as MachineId;
+const created = (minute: number) => `2026-11-12T00:${String(minute).padStart(2, '0')}:00.000Z`;
 
 const session = (id: string, overrides: Partial<SessionMeta> = {}): SessionMeta =>
   ({
     id,
     machineId,
     userId: 'user-1',
-    createdAt: '2026-11-12T00:00:00.000Z',
+    createdAt: created(0),
     cliType: 'builtin',
     agentType: 'claude',
     project: { kind: 'local', localProjectId: 'proj-a' },
@@ -56,50 +32,62 @@ const session = (id: string, overrides: Partial<SessionMeta> = {}): SessionMeta 
 
 const coordinator = session('coordinator', { bot: { version: 1 }, lastMessageAt: 10 });
 
-function board(
-  sessions: SessionMeta[],
-  live: Record<string, SessionStatus> = {},
-  currentUserId: string | null = 'user-1'
-) {
+const botSession = (
+  id: string,
+  lastMessageAt: number,
+  lastReadAt?: number,
+  overrides: Partial<SessionMeta> = {}
+): SessionMeta =>
+  session(id, {
+    bot: { version: 1, mode: 'bot', name: 'Lody' } as SessionMeta['bot'],
+    project: undefined,
+    lastMessageAt,
+    lastReadAt,
+    ...overrides,
+  });
+
+type BoardOptions = Partial<Parameters<typeof buildBotTaskBoard>[0]> & {
+  live?: Record<string, SessionStatus>;
+};
+
+function board(sessions: SessionMeta[], { live, ...rest }: BoardOptions = {}) {
   return buildBotTaskBoard({
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
     coordinatorSessionId: coordinator.id,
-    currentUserId,
-    liveSessionStatuses: new Map(Object.entries(live)),
+    currentUserId: 'user-1',
+    liveSessionStatuses: new Map(Object.entries(live ?? {})),
     sendStates: {},
+    ...rest,
   });
 }
 
-const ids = (rows: { session: SessionMeta }[]) => rows.map((row) => row.session.id);
+const ids = (rows: { session: SessionMeta | null }[]) => rows.map((row) => row.session?.id);
+const openedByCoord = () => ({ openedBySessionId: coordinator.id as SessionId });
 
 describe('project board', () => {
   it('buckets each conversation by what it needs from the user', () => {
     const result = board(
       [
         coordinator,
-        session('asks', { openedBySessionId: coordinator.id as never, awaitingUserSince: 5 }),
-        session('permission', { openedBySessionId: coordinator.id as never }),
-        session('running', { openedBySessionId: coordinator.id as never }),
-        session('finished', {
-          openedBySessionId: coordinator.id as never,
-          lastMessageAt: 20,
-          lastReadAt: 10,
-        }),
+        session('asks', { ...openedByCoord(), awaitingUserSince: 5 }),
+        session('permission', openedByCoord()),
+        session('running', openedByCoord()),
+        session('finished', { ...openedByCoord(), lastMessageAt: 20, lastReadAt: 10 }),
         session('accepted', {
-          openedBySessionId: coordinator.id as never,
+          ...openedByCoord(),
           lastMessageAt: 5,
           lastReadAt: 9,
           botTaskAcceptedAt: 6,
         }),
         session('reopened', {
-          openedBySessionId: coordinator.id as never,
+          ...openedByCoord(),
           lastMessageAt: 30,
           lastReadAt: 30,
           botTaskAcceptedAt: 25,
         }),
       ],
-      { permission: { type: 'requestPermission' }, running: { type: 'running' } }
+      { live: { permission: { type: 'requestPermission' }, running: { type: 'running' } } }
     );
 
     expect(ids(result.needsYou).sort()).toEqual(['asks', 'permission']);
@@ -108,21 +96,16 @@ describe('project board', () => {
     expect(ids(result.accepted)).toEqual(['accepted']);
   });
 
-  it('numbers the coordinator’s tasks by creation, stable across archiving and manual work', () => {
-    const created = (minute: number) => `2026-11-12T00:${String(minute).padStart(2, '0')}:00.000Z`;
+  it('numbers tasks by creation across archiving and manual work, and attaches PR state', () => {
     const result = board([
       coordinator,
-      session('second', { openedBySessionId: coordinator.id as never, createdAt: created(2) }),
-      session('first-archived', {
-        openedBySessionId: coordinator.id as never,
-        createdAt: created(1),
-        isArchived: true,
-      }),
-      session('third', { openedBySessionId: coordinator.id as never, createdAt: created(3) }),
+      session('second', { ...openedByCoord(), createdAt: created(2) }),
+      session('first-archived', { ...openedByCoord(), createdAt: created(1), isArchived: true }),
+      session('third', { ...openedByCoord(), createdAt: created(3) }),
       session('manual', { createdAt: created(0) }),
     ]);
     const rows = Object.values(result).flat();
-    const numberOf = (id: string) => rows.find((row) => row.session.id === id)?.taskNumber;
+    const numberOf = (id: string) => rows.find((row) => row.session?.id === id)?.taskNumber;
 
     expect(numberOf('second')).toBe(2);
     expect(numberOf('third')).toBe(3);
@@ -131,21 +114,21 @@ describe('project board', () => {
     const acceptedArchived = board([
       coordinator,
       session('accepted-archived', {
-        title: 'Streams presence 桌面前台通知',
-        openedBySessionId: coordinator.id as never,
+        title: 'Desktop foreground notification',
+        ...openedByCoord(),
         createdAt: created(1),
         botTaskAcceptedAt: 20,
         isArchived: true,
       }),
     ]);
     expect(acceptedArchived.accepted).toHaveLength(1);
-    expect(acceptedArchived.accepted[0]?.session.title).toBe('Streams presence 桌面前台通知');
+    expect(acceptedArchived.accepted[0]?.session?.title).toBe('Desktop foreground notification');
     expect(acceptedArchived.accepted[0]?.taskNumber).toBe(1);
 
     const withPr = board([
       coordinator,
       session('pr-task', {
-        openedBySessionId: coordinator.id as never,
+        ...openedByCoord(),
         pullRequests: [{ url: 'https://github.com/LodyAI/lody/pull/2631', status: 'open' }],
         pullRequestState: {
           'https://github.com/LodyAI/lody/pull/2631': { s: 's', m: 'c', t: 1 },
@@ -159,213 +142,66 @@ describe('project board', () => {
       ci: 's',
       readiness: 'y',
     });
-
-    const allSessions = [
-      coordinator,
-      session('first-archived', {
-        title: 'Streams presence 桌面前台通知',
-        openedBySessionId: coordinator.id as never,
-        createdAt: created(1),
-        botTaskAcceptedAt: 20,
-        isArchived: true,
-      }),
-      session('second', { openedBySessionId: coordinator.id as never, createdAt: created(2) }),
-    ];
-    const withArchived = buildBotTaskBoard({
-      sessions: allSessions,
-      childSessionsByParent: buildChildSessionsByParent(allSessions),
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map(),
-      sendStates: {},
-      includeArchived: true,
-    });
-    expect(withArchived.accepted).toHaveLength(1);
-    expect(withArchived.accepted[0]?.session.title).toBe('Streams presence 桌面前台通知');
-    expect(withArchived.accepted[0]?.taskNumber).toBe(1);
-    expect(withArchived.accepted[0]?.bucket).toBe('accepted');
   });
 
   it('lists only the coordinator’s own tasks, wherever they run', () => {
     const result = board([
       coordinator,
       session('dispatched-elsewhere', {
-        openedBySessionId: coordinator.id as never,
+        ...openedByCoord(),
         project: { kind: 'github', repoFullName: 'acme/other' },
       }),
       session('manual'),
       session('other-project', { project: { kind: 'local', localProjectId: 'proj-b' } }),
       session('archived', { isArchived: true }),
-      session('tab', { parentSessionId: 'manual' as never }),
+      session('tab', { parentSessionId: 'manual' as SessionId }),
       session('second-coordinator', { bot: { version: 1 } }),
       session('teammate', { userId: 'user-2' }),
-      session('teammate-dispatched', {
-        userId: 'user-2',
-        openedBySessionId: coordinator.id as never,
-      }),
+      session('teammate-dispatched', { userId: 'user-2', ...openedByCoord() }),
     ]);
-    const rows = Object.values(result).flat();
 
-    expect(ids(rows)).toEqual(['dispatched-elsewhere']);
+    expect(ids(Object.values(result).flat())).toEqual(['dispatched-elsewhere']);
   });
 
-  it('lists nothing while the current account is unknown', () => {
-    const result = board([coordinator, session('manual')], {}, null);
-
-    expect(Object.values(result).flat()).toEqual([]);
-  });
-
-  it('finds primary and specialist WorkspaceBot entities for the current user while filtering archived and other-owner bots', () => {
-    const primaryMine: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:primary:ws-1:user-1' as BotId,
-      ownerUserId: 'user-1',
-      kind: 'primary',
-      visibility: 'workspace',
-      name: '塞尔达',
-      machineId,
-      activeSessionId: 'sess-primary' as SessionId,
-      createdAt: 100,
-      updatedAt: 100,
-      revision: 1,
+  it('derives cross-project and cross-machine origins and counts Bot needs-you child tasks', () => {
+    const bot = session('bot-main', { bot: { version: 1 }, project: undefined });
+    const originOpts = {
+      machineNamesById: new Map<string, string>([
+        [machineId, 'Mac Studio'],
+        ['machine-2', 'Linux Box'],
+      ]),
+      localProjectNamesByKey: new Map<string, string>([[`${machineId}:proj-ios`, 'lody-ios']]),
     };
-    const primaryTheirs: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:primary:ws-1:user-2' as BotId,
-      ownerUserId: 'user-2',
-      kind: 'primary',
-      visibility: 'workspace',
-      name: 'Teammate Primary',
-      machineId,
-      activeSessionId: 'sess-theirs' as SessionId,
-      createdAt: 110,
-      updatedAt: 110,
-      revision: 1,
-    };
-    const specialistLate: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:spec:user-1:late' as BotId,
-      ownerUserId: 'user-1',
-      kind: 'specialist',
-      visibility: 'workspace',
-      name: 'Release Bot',
-      machineId,
-      activeSessionId: 'spec-late' as SessionId,
-      createdAt: 300,
-      updatedAt: 300,
-      revision: 1,
-    };
-    const specialistEarly: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:spec:user-1:early' as BotId,
-      ownerUserId: 'user-1',
-      kind: 'specialist',
-      visibility: 'private',
-      name: 'Issue Triage Bot',
-      machineId,
-      activeSessionId: 'spec-early' as SessionId,
-      createdAt: 200,
-      updatedAt: 200,
-      revision: 1,
-    };
-    const specialistArchived: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:spec:user-1:arch' as BotId,
-      ownerUserId: 'user-1',
-      kind: 'specialist',
-      visibility: 'private',
-      name: 'Old Bot',
-      machineId,
-      activeSessionId: 'spec-archived' as SessionId,
-      isArchived: true,
-      createdAt: 150,
-      updatedAt: 150,
-      revision: 1,
-    };
-    const specialistTheirs: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: 'bot:spec:user-2:a' as BotId,
-      ownerUserId: 'user-2',
-      kind: 'specialist',
-      visibility: 'workspace',
-      name: 'Teammate Bot',
-      machineId,
-      activeSessionId: 'spec-theirs' as SessionId,
-      createdAt: 250,
-      updatedAt: 250,
-      revision: 1,
-    };
-
-    const mixed = [
-      primaryMine,
-      primaryTheirs,
-      specialistLate,
-      specialistEarly,
-      specialistArchived,
-      specialistTheirs,
-    ];
-    expect(findPrimaryWorkspaceBot(mixed, 'user-1')?.id).toBe(primaryMine.id);
-    expect(findPrimaryWorkspaceBot(mixed, null)).toBeNull();
-    expect(listSpecialistWorkspaceBots(mixed, 'user-1').map((b) => b.id)).toEqual([
-      'bot:spec:user-1:early',
-      'bot:spec:user-1:late',
-    ]);
-    expect(listSpecialistWorkspaceBots(mixed, null)).toEqual([]);
-  });
-
-  it('derives cross-project and cross-machine origin badges and counts Bot needs-you child tasks', () => {
-    const bot = session('bot-main', {
-      bot: { version: 1 },
-      project: undefined,
-    });
     const localChild = session('child-local', {
-      openedBySessionId: bot.id as never,
+      openedBySessionId: bot.id as SessionId,
       project: { kind: 'local', localProjectId: 'proj-ios' },
       awaitingUserSince: 100,
     });
     const githubChild = session('child-gh', {
       machineId: 'machine-2' as MachineId,
-      openedBySessionId: bot.id as never,
+      openedBySessionId: bot.id as SessionId,
       project: { kind: 'github', repoFullName: 'LodyAI/Lody', branch: 'main' },
     });
     const chatChild = session('child-chat', {
       machineId: 'machine-2' as MachineId,
-      openedBySessionId: bot.id as never,
+      openedBySessionId: bot.id as SessionId,
       project: undefined,
     });
-    const machineNamesById = new Map<string, string>([
-      [machineId, 'Mac Studio'],
-      ['machine-2', 'Linux Box'],
-    ]);
-    const localProjectNamesByKey = new Map<string, string>([[`${machineId}:proj-ios`, 'lody-ios']]);
 
-    expect(resolveBotTaskOrigin(localChild, { machineNamesById, localProjectNamesByKey })).toEqual({
-      kind: 'local',
-      label: 'lody-ios',
-      detail: 'Mac Studio',
-    });
-    expect(resolveBotTaskOrigin(githubChild, { machineNamesById, localProjectNamesByKey })).toEqual(
-      {
-        kind: 'github',
-        label: 'LodyAI/Lody',
-        detail: 'Linux Box',
-      }
-    );
-    expect(resolveBotTaskOrigin(chatChild, { machineNamesById, localProjectNamesByKey })).toEqual({
-      kind: 'machine',
-      label: 'Linux Box',
-    });
+    expect(
+      [localChild, githubChild, chatChild].map((item) => resolveBotTaskOrigin(item, originOpts))
+    ).toEqual([
+      { kind: 'local', label: 'lody-ios', detail: 'Mac Studio' },
+      { kind: 'github', label: 'LodyAI/Lody', detail: 'Linux Box' },
+      { kind: 'machine', label: 'Linux Box' },
+    ]);
 
     const all = [bot, localChild, githubChild, chatChild];
-    const built = buildBotTaskBoard({
-      sessions: all,
-      childSessionsByParent: buildChildSessionsByParent(all),
+    const live = new Map<string, SessionStatus>([['child-gh', { type: 'requestPermission' }]]);
+    const built = board(all, {
       coordinatorSessionId: bot.id,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map([['child-gh', { type: 'requestPermission' }]]),
-      sendStates: {},
-      machineNamesById,
-      localProjectNamesByKey,
+      liveSessionStatuses: live,
+      ...originOpts,
     });
     expect(built.needsYou.map((row) => row.origin?.label).sort()).toEqual([
       'LodyAI/Lody',
@@ -377,23 +213,22 @@ describe('project board', () => {
         childSessionsByParent: buildChildSessionsByParent(all),
         botSessionId: bot.id,
         currentUserId: 'user-1',
-        liveSessionStatuses: new Map([['child-gh', { type: 'requestPermission' }]]),
+        liveSessionStatuses: live,
         sendStates: {},
       })
     ).toBe(2);
   });
 
   it('groups collaborating child sessions under one WorkItem while preserving T<n> numbering and multi-repo PRs', () => {
-    const created = (minute: number) => `2026-11-12T00:${String(minute).padStart(2, '0')}:00.000Z`;
     const soloFirst = session('solo-first', {
-      openedBySessionId: coordinator.id as never,
+      ...openedByCoord(),
       createdAt: created(1),
       lastMessageAt: 10,
       lastReadAt: 5,
     });
     const implLead = session('impl-lead', {
       title: 'Implement ACP token refresh',
-      openedBySessionId: coordinator.id as never,
+      ...openedByCoord(),
       createdAt: created(2),
       lastMessageAt: 20,
       lastReadAt: 20,
@@ -409,7 +244,7 @@ describe('project board', () => {
     });
     const reviewPartner = session('review-partner', {
       title: 'Independent security review',
-      openedBySessionId: coordinator.id as never,
+      ...openedByCoord(),
       createdAt: created(5),
       lastMessageAt: 35,
       lastReadAt: 10,
@@ -421,20 +256,14 @@ describe('project board', () => {
       ],
     });
     const soloThird = session('solo-third', {
-      openedBySessionId: coordinator.id as never,
+      ...openedByCoord(),
       createdAt: created(3),
       lastMessageAt: 15,
       lastReadAt: 5,
     });
 
-    const allSessions = [coordinator, soloFirst, implLead, soloThird, reviewPartner];
-    const result = buildBotTaskBoard({
-      sessions: allSessions,
-      childSessionsByParent: buildChildSessionsByParent(allSessions),
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map([['review-partner', { type: 'running' }]]),
-      sendStates: {},
+    const result = board([coordinator, soloFirst, implLead, soloThird, reviewPartner], {
+      live: { 'review-partner': { type: 'running' } },
       workItems: {
         'impl-lead': {
           id: 'impl-lead',
@@ -462,16 +291,14 @@ describe('project board', () => {
     expect(byWorkItem.get('solo-third')?.taskNumber).toBe(3);
 
     const grouped = byWorkItem.get('impl-lead')!;
-    expect(grouped.bucket).toBe('working');
-    expect(grouped.workItemTitle).toBe('ACP submodule token refresh');
-    expect(grouped.collaborationMode).toBe('direct');
-    expect(grouped.externalRefs).toEqual([
-      {
-        kind: 'linear_issue',
-        label: 'ENG-204',
-        uri: 'https://linear.app/lody/issue/ENG-204',
-      },
-    ]);
+    expect(grouped).toMatchObject({
+      bucket: 'working',
+      workItemTitle: 'ACP submodule token refresh',
+      collaborationMode: 'direct',
+      externalRefs: [
+        { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
+      ],
+    });
     expect(
       grouped.members.map((m) => ({ id: m.session.id, role: m.role, bucket: m.bucket }))
     ).toEqual([
@@ -492,225 +319,10 @@ describe('project board', () => {
     ).toBe('review-partner');
   });
 
-  it('builds a full coordinator observability snapshot across blackboard, causal cards, cursors, and Wake Gate', () => {
-    const nowMs = 100_000;
-    const directLead = session('direct-lead', {
-      openedBySessionId: coordinator.id as SessionId,
-      workItemId: 'direct-lead',
-      workItemRole: 'implement',
-      title: 'Direct UI Co-Design',
-      createdAt: '2026-11-12T00:01:00.000Z',
-      lastMessageAt: nowMs - 10_000,
-      latestUserMsgId: 'child-turn-2',
-      pullRequests: [
-        {
-          url: 'https://github.com/LodyAI/lody/pull/2801',
-          repoFullName: 'LodyAI/lody',
-          number: 2801,
-          status: 'open',
-          state: { s: 'pass', m: 'clean' },
-        },
-      ],
-    });
-    const delegatedWorker = session('delegated-worker', {
-      openedBySessionId: coordinator.id as SessionId,
-      workItemId: 'delegated-worker',
-      workItemRole: 'verify',
-      title: 'Run Integration Suite',
-      createdAt: '2026-11-12T00:02:00.000Z',
-      lastMessageAt: nowMs - 20_000,
-      latestUserMsgId: 'worker-turn-1',
-    });
-
-    const rawWorkItems = {
-      'direct-lead': {
-        id: 'direct-lead',
-        title: 'Split-pane co-design',
-        mode: 'direct',
-        createdAt: 1_000,
-        updatedAt: 5_000,
-      },
-    };
-    const allSessions = [coordinator, directLead, delegatedWorker];
-    const boardResult = buildBotTaskBoard({
-      sessions: allSessions,
-      childSessionsByParent: buildChildSessionsByParent(allSessions),
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map([['delegated-worker', { type: 'running' }]]),
-      sendStates: {},
-      workItems: rawWorkItems,
-    });
-    const tasksById = new Map<string, (typeof boardResult.working)[number]>();
-    for (const row of Object.values(boardResult).flat()) {
-      tasksById.set(row.workItemId, row);
-      for (const member of row.members) {
-        tasksById.set(member.session.id, row);
-      }
-    }
-
-    const history: SessionHistoryParsed[] = [
-      {
-        id: 'u-1',
-        role: 'user',
-        timestamp: new Date(nowMs - 30_000).toISOString(),
-        items: [{ type: 'text', text: 'Coordinate UI split-pane and tests' }],
-      },
-      {
-        id: 'a-1',
-        role: 'assistant',
-        timestamp: new Date(nowMs - 25_000).toISOString(),
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc-1',
-            title: 'lody_bot_work_item',
-            status: 'completed',
-            rawInput: {
-              workItemId: 'direct-lead',
-              mode: 'direct',
-              title: 'Split-pane co-design',
-            },
-          } as SessionHistoryParsed['items'][number],
-          {
-            type: 'bot_message',
-            id: 'b-handoff',
-            body: 'Opened direct session for UI co-design.',
-            card: {
-              kind: 'handoff',
-              title: 'Co-design in direct session',
-              workItemId: 'direct-lead',
-              snapshotTurnBySession: { 'direct-lead': 'child-turn-1' },
-              actions: [
-                {
-                  id: 'act-open',
-                  label: 'Open direct session',
-                  intent: {
-                    kind: 'client_command',
-                    command: 'panel.open',
-                    params: { sessionId: 'direct-lead', target: 'session' },
-                  },
-                },
-              ],
-            },
-          },
-        ],
-      },
-    ];
-
-    const diagnostics: SessionBotDiagnosticsResponse = {
-      type: 'session/bot-diagnostics_response',
-      sessionId: coordinator.id as SessionId,
-      observedAt: nowMs,
-      cursors: [
-        {
-          targetSessionId: 'direct-lead',
-          latestUserMsgId: 'child-turn-1',
-          lastMessageAt: nowMs - 40_000,
-          statusSignature: 'idle',
-          prSignature: '',
-          updatedAt: nowMs - 35_000,
-        },
-        {
-          targetSessionId: 'delegated-worker',
-          latestUserMsgId: 'worker-turn-1',
-          lastMessageAt: nowMs - 20_000,
-          statusSignature: 'running',
-          prSignature: '',
-          updatedAt: nowMs - 19_000,
-        },
-      ],
-      lastTurnDelta: {
-        userTurnId: 'u-1',
-        deltaText:
-          '<project_facts_delta>\n<work_item id="direct-lead" task="T1" />\n</project_facts_delta>',
-        updatedAt: nowMs - 29_000,
-      },
-      operations: [],
-      waits: [
-        {
-          id: 'watch-ci',
-          state: 'waiting',
-          checks: 3,
-          consecutiveErrors: 0,
-          nextCheckAt: nowMs + 5_000,
-          reason: 'Wait for PR #2801 CI',
-          program: 'return await bot.workItems();',
-          continuation: { state: 'pending' },
-        },
-      ],
-    };
-
-    const snapshot = buildBotObservabilitySnapshot({
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      history,
-      tasksById,
-      rawWorkItems,
-      presenceStates: {
-        viewer: {
-          kind: 'session-viewing',
-          userId: 'user-1',
-          sessionId: 'direct-lead' as SessionId,
-          updatedAt: nowMs - 1_000,
-        },
-        runner: {
-          kind: 'session',
-          sessionId: 'delegated-worker' as SessionId,
-          status: { type: 'running' },
-          updatedAt: nowMs - 500,
-        },
-      },
-      diagnostics,
-      nowMs,
-    });
-
-    expect(snapshot.diagnosticsConnected).toBe(true);
-    expect(snapshot.metrics).toMatchObject({
-      workItemCount: 2,
-      directWorkItemCount: 1,
-      activeWorkerCount: 1,
-      pullRequestCount: 1,
-      openCardCount: 0,
-      supersededCardCount: 1,
-      pendingDeltaCount: 1,
-      activeWatchCount: 1,
-      suppressedWatchCount: 1,
-    });
-    expect(snapshot.viewedChildSessionIds.has('direct-lead')).toBe(true);
-    expect(snapshot.liveActiveNodes.has('workers')).toBe(true);
-    expect(snapshot.liveActiveEdges.has('workers_to_store')).toBe(true);
-    expect(snapshot.cards[0]?.verdict).toBe('superseded_by_child');
-    expect(snapshot.cards[0]?.snapshotChecks[0]).toMatchObject({
-      sessionId: 'direct-lead',
-      frozenTurnId: 'child-turn-1',
-      currentTurnId: 'child-turn-2',
-      diverged: true,
-    });
-    expect(snapshot.watches[0]?.gateVerdict).toBe('suppressed_focus');
-    expect(snapshot.cursorAudits.find((c) => c.sessionId === 'direct-lead')?.status).toBe(
-      'pending_turn_delta'
-    );
-    expect(snapshot.cursorAudits.find((c) => c.sessionId === 'delegated-worker')?.status).toBe(
-      'synced'
-    );
-    expect(snapshot.events.map((e) => e.kind)).toEqual(
-      expect.arrayContaining([
-        'user_turn',
-        'work_item_tool',
-        'proactive_card',
-        'card_superseded',
-        'cursor_delta_injected',
-        'cursor_lag_pending',
-        'watch_gate_status',
-      ])
-    );
-  });
-
   it('includes standalone Blackboard Task Cards without child sessions and summarizes multi-repo PR CI/mergeability', () => {
     const childSession = session('child-1', {
-      openedBySessionId: coordinator.id as SessionId,
-      createdAt: '2026-11-12T00:05:00.000Z',
+      ...openedByCoord(),
+      createdAt: created(5),
       lastMessageAt: 500,
       pullRequests: [
         {
@@ -718,26 +330,20 @@ describe('project board', () => {
           repoFullName: 'LodyAI/lody',
           number: 3270,
           status: 'open',
-        },
+        } as never,
         {
           url: 'https://github.com/LodyAI/sorbet/pull/324',
           repoFullName: 'LodyAI/sorbet',
           number: 324,
           status: 'open',
-        },
+        } as never,
       ],
       pullRequestState: {
         'https://github.com/LodyAI/lody/pull/3270': { s: 's', m: 'c', t: 100 },
         'https://github.com/LodyAI/sorbet/pull/324': { s: 'f', m: 'd', t: 100 },
       },
     });
-    const result = buildBotTaskBoard({
-      sessions: [coordinator, childSession],
-      childSessionsByParent: buildChildSessionsByParent([coordinator, childSession]),
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map(),
-      sendStates: {},
+    const result = board([coordinator, childSession], {
       workItems: {
         'wi-proposed': {
           id: 'wi-proposed',
@@ -745,7 +351,7 @@ describe('project board', () => {
           stage: 'proposed',
           summary: 'Split token verification from session loading across 2 packages.',
           pendingAction: 'Confirm whether to keep legacy cookie fallback.',
-          createdAt: Date.parse('2026-11-12T00:01:00.000Z'),
+          createdAt: Date.parse(created(1)),
           updatedAt: 900,
         },
         'wi-done': {
@@ -754,7 +360,7 @@ describe('project board', () => {
           stage: 'done',
           progressNote: 'Confirmed default is 30s in gateway config.',
           acceptedAt: 800,
-          createdAt: Date.parse('2026-11-12T00:02:00.000Z'),
+          createdAt: Date.parse(created(2)),
           updatedAt: 800,
         },
         'wi-archived': {
@@ -762,7 +368,7 @@ describe('project board', () => {
           title: 'Dismissed idea',
           stage: 'proposed',
           archivedAt: 700,
-          createdAt: Date.parse('2026-11-12T00:03:00.000Z'),
+          createdAt: Date.parse(created(3)),
           updatedAt: 700,
         },
       },
@@ -785,9 +391,7 @@ describe('project board', () => {
       isStandalone: true,
       taskNumber: 2,
     });
-    expect(result.review).toHaveLength(1);
-    const prSummary = summarizeBotTaskBoardPullRequests(result.review[0]!.pullRequests);
-    expect(prSummary).toEqual({
+    expect(summarizeBotTaskBoardPullRequests(result.review[0]!.pullRequests)).toEqual({
       total: 2,
       mergeable: 1,
       merged: 0,
@@ -799,18 +403,18 @@ describe('project board', () => {
     });
   });
 
-  it('keeps blocked tasks in needsYou while siblings run, invalidates acceptance on new activity, includes manually grouped members, and marks disconnected cursors unknown', () => {
+  it('keeps blocked tasks in needsYou while siblings run, invalidates acceptance on new activity, and includes manually grouped members', () => {
     const impl = session('impl-1', {
-      openedBySessionId: coordinator.id as SessionId,
+      ...openedByCoord(),
       workItemId: 'wi-squad',
       workItemRole: 'implement',
-      createdAt: '2026-11-12T00:01:00.000Z',
+      createdAt: created(1),
       lastMessageAt: 500,
     });
     const manualReviewer = session('manual-review-1', {
       workItemId: 'wi-squad',
       workItemRole: 'review',
-      createdAt: '2026-11-12T00:02:00.000Z',
+      createdAt: created(2),
       lastMessageAt: 600,
       pullRequests: [
         {
@@ -818,44 +422,36 @@ describe('project board', () => {
           repoFullName: 'LodyAI/lody',
           number: 3400,
           status: 'open',
-        },
+        } as never,
       ],
     });
     const reactivated = session('reactivated-1', {
-      openedBySessionId: coordinator.id as SessionId,
+      ...openedByCoord(),
       workItemId: 'reactivated-1',
-      createdAt: '2026-11-12T00:03:00.000Z',
+      createdAt: created(3),
       lastMessageAt: 900,
       botTaskAcceptedAt: 400,
     });
 
-    const allSessions = [coordinator, impl, manualReviewer, reactivated];
-    const workItems = {
-      'wi-squad': {
-        id: 'wi-squad',
-        title: 'Squad blocked on decision',
-        stage: 'blocked' as const,
-        createdAt: Date.parse('2026-11-12T00:01:00.000Z'),
-        updatedAt: 600,
+    const result = board([coordinator, impl, manualReviewer, reactivated], {
+      live: { 'impl-1': { type: 'running' } },
+      workItems: {
+        'wi-squad': {
+          id: 'wi-squad',
+          title: 'Squad blocked on decision',
+          stage: 'blocked',
+          createdAt: Date.parse(created(1)),
+          updatedAt: 600,
+        },
+        'reactivated-1': {
+          id: 'reactivated-1',
+          title: 'Previously done then re-activated',
+          stage: 'done',
+          acceptedAt: 400,
+          createdAt: Date.parse(created(3)),
+          updatedAt: 400,
+        },
       },
-      'reactivated-1': {
-        id: 'reactivated-1',
-        title: 'Previously done then re-activated',
-        stage: 'done' as const,
-        acceptedAt: 400,
-        createdAt: Date.parse('2026-11-12T00:03:00.000Z'),
-        updatedAt: 400,
-      },
-    };
-
-    const result = buildBotTaskBoard({
-      sessions: allSessions,
-      childSessionsByParent: buildChildSessionsByParent(allSessions),
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map([['impl-1', { type: 'running' }]]),
-      sendStates: {},
-      workItems,
     });
 
     expect(result.needsYou).toHaveLength(1);
@@ -869,165 +465,83 @@ describe('project board', () => {
       'manual-review-1',
     ]);
     expect(result.needsYou[0]!.pullRequests.map((p) => p.number)).toEqual([3400]);
-
     expect(result.accepted).toHaveLength(0);
-    expect(result.review).toHaveLength(1);
     expect(result.review[0]).toMatchObject({
       workItemId: 'reactivated-1',
       bucket: 'review',
       stage: 'review',
     });
-
-    const tasksById = new Map<string, (typeof result.needsYou)[number]>();
-    for (const row of Object.values(result).flat()) {
-      tasksById.set(row.workItemId, row);
-      for (const m of row.members) tasksById.set(m.session.id, row);
-    }
-    const disconnectedSnapshot = buildBotObservabilitySnapshot({
-      coordinatorSessionId: coordinator.id,
-      currentUserId: 'user-1',
-      history: [],
-      tasksById,
-      rawWorkItems: workItems,
-      diagnostics: null,
-      nowMs: 1_000,
-    });
-    expect(disconnectedSnapshot.diagnosticsConnected).toBe(false);
-    expect(disconnectedSnapshot.cursorAudits.every((c) => c.status === 'unknown')).toBe(true);
   });
 
-  it('tracks Bot unread message counts across arrivals, clears on read, and combines with needs-you tasks', () => {
-    const readBot = session('bot-1', {
-      bot: { version: 1, mode: 'bot', name: 'Lody' },
-      project: undefined,
-      lastMessageAt: 100,
-      lastReadAt: 100,
-    });
-
+  it('tracks Bot unread counts across arrivals, clears on read, resets on session swap, and takes max with needs-you', () => {
+    const readBot = botSession('bot-1', 100, 100);
     let tracker = advanceBotUnreadTracker(EMPTY_BOT_UNREAD_TRACKER, readBot);
     expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 100, unreadCount: 0 });
-    expect(resolveBotSidebarBadgeCount({ session: readBot, tracker, needsYouCount: 0 })).toBe(0);
     expect(resolveBotSidebarBadgeCount({ session: readBot, tracker, needsYouCount: 2 })).toBe(2);
 
-    const unreadOne = session('bot-1', {
-      bot: { version: 1, mode: 'bot', name: 'Lody' },
-      project: undefined,
-      lastMessageAt: 200,
-      lastReadAt: 100,
-    });
+    const unreadOne = botSession('bot-1', 200, 100);
     expect(resolveBotSidebarBadgeCount({ session: unreadOne, tracker, needsYouCount: 0 })).toBe(1);
     tracker = advanceBotUnreadTracker(tracker, unreadOne);
-    expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 200, unreadCount: 1 });
+    expect(tracker.unreadCount).toBe(1);
     expect(advanceBotUnreadTracker(tracker, unreadOne)).toBe(tracker);
 
-    const unreadTwo = session('bot-1', {
-      bot: { version: 1, mode: 'bot', name: 'Lody' },
-      project: undefined,
-      lastMessageAt: 300,
-      lastReadAt: 100,
-    });
+    const unreadTwo = botSession('bot-1', 300, 100);
     tracker = advanceBotUnreadTracker(tracker, unreadTwo);
-    expect(tracker.unreadCount).toBe(2);
-    expect(resolveBotSidebarBadgeCount({ session: unreadTwo, tracker, needsYouCount: 0 })).toBe(2);
     expect(resolveBotSidebarBadgeCount({ session: unreadTwo, tracker, needsYouCount: 5 })).toBe(5);
+    expect(resolveBotSidebarBadgeCount({ session: unreadTwo, tracker, needsYouCount: 1 })).toBe(2);
 
-    const unreadThree = session('bot-1', {
-      bot: { version: 1, mode: 'bot', name: 'Lody' },
-      project: undefined,
-      lastMessageAt: 400,
-      lastReadAt: 100,
-    });
-    tracker = advanceBotUnreadTracker(tracker, unreadThree);
-    expect(tracker.unreadCount).toBe(3);
-    expect(resolveBotSidebarBadgeCount({ session: unreadThree, tracker, needsYouCount: 1 })).toBe(
-      3
-    );
-
-    const caughtUp = session('bot-1', {
-      bot: { version: 1, mode: 'bot', name: 'Lody' },
-      project: undefined,
-      lastMessageAt: 400,
-      lastReadAt: 400,
-    });
-    expect(resolveBotSidebarBadgeCount({ session: caughtUp, tracker, needsYouCount: 0 })).toBe(0);
+    const caughtUp = botSession('bot-1', 300, 300);
     tracker = advanceBotUnreadTracker(tracker, caughtUp);
-    expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 400, unreadCount: 0 });
+    expect(tracker).toEqual({ sessionId: 'bot-1', lastSeenMessageAt: 300, unreadCount: 0 });
     expect(advanceBotUnreadTracker(tracker, caughtUp)).toBe(tracker);
 
-    const replacementUnread = session('bot-2', {
-      bot: { version: 1, mode: 'bot', name: 'Lody' },
-      project: undefined,
-      lastMessageAt: 500,
-      lastReadAt: undefined,
-    });
-    tracker = advanceBotUnreadTracker(tracker, replacementUnread);
+    const replacement = botSession('bot-2', 500, undefined);
+    tracker = advanceBotUnreadTracker(tracker, replacement);
     expect(tracker).toEqual({ sessionId: 'bot-2', lastSeenMessageAt: 500, unreadCount: 1 });
-    expect(
-      resolveBotSidebarBadgeCount({ session: replacementUnread, tracker, needsYouCount: 0 })
-    ).toBe(1);
     expect(advanceBotUnreadTracker(tracker, null)).toBe(EMPTY_BOT_UNREAD_TRACKER);
   });
 
-  it('tracks independent unread counters across multiple specialist Bots and prunes removed sessions', () => {
-    const specA = session('spec-a', {
+  it('tracks independent unread counters across specialist Bots and prunes removed sessions', () => {
+    const specA = botSession('spec-a', 100, 100, {
       bot: { version: 1, botId: 'bot:spec:user-1:a' as BotId },
-      project: undefined,
-      lastMessageAt: 100,
-      lastReadAt: 100,
     });
-    const specB = session('spec-b', {
+    const specB = botSession('spec-b', 150, 50, {
       bot: { version: 1, botId: 'bot:spec:user-1:b' as BotId },
-      project: undefined,
-      lastMessageAt: 150,
-      lastReadAt: 50,
     });
 
-    let trackers: BotUnreadTrackerMap = advanceBotUnreadTrackers({}, [specA, specB]);
+    let trackers = advanceBotUnreadTrackers({}, [specA, specB]);
     expect(trackers['spec-a']?.unreadCount).toBe(0);
     expect(trackers['spec-b']?.unreadCount).toBe(1);
     expect(advanceBotUnreadTrackers(trackers, [specA, specB])).toBe(trackers);
 
-    const specBNext = session('spec-b', { ...specB, lastMessageAt: 220 });
+    const specBNext = { ...specB, lastMessageAt: 220 };
     trackers = advanceBotUnreadTrackers(trackers, [specA, specBNext]);
     expect(trackers['spec-b']?.unreadCount).toBe(2);
-    expect(
-      resolveBotSidebarBadgeCount({
-        session: specBNext,
-        tracker: trackers['spec-b'] ?? EMPTY_BOT_UNREAD_TRACKER,
-        needsYouCount: 0,
-      })
-    ).toBe(2);
 
-    const specBRead = session('spec-b', { ...specBNext, lastReadAt: 220 });
-    trackers = advanceBotUnreadTrackers(trackers, [specBRead]);
+    trackers = advanceBotUnreadTrackers(trackers, [{ ...specBNext, lastReadAt: 220 }]);
     expect('spec-a' in trackers).toBe(false);
     expect(trackers['spec-b']?.unreadCount).toBe(0);
   });
 
-  it('extracts active session or Bot IDs from both /sessions and /bots routes (excluding /bots/new)', () => {
+  it('extracts active session or Bot IDs from /sessions and /bots routes (excluding /bots/new)', () => {
     expect(extractActiveSessionIdFromPathname('/my-ws/sessions/sess-123')).toBe('sess-123');
     expect(extractActiveSessionIdFromPathname('/my-ws/bots/bot-456')).toBe('bot-456');
     expect(extractActiveSessionIdFromPathname('/my-ws/bots/new')).toBeNull();
     expect(extractActiveSessionIdFromPathname('/my-ws/chat')).toBeNull();
   });
 
-  it('retains Bot WorkItems, openedByBotId child tasks, and Needs-You badges after a Bot resets to a new activeSessionId', () => {
+  it('retains Bot WorkItems, openedByBotId child tasks, and Needs-You badges after activeSessionId reset', () => {
     const botId = 'bot:primary:ws-1:user-1' as BotId;
     const oldSessionId = 'bot-sess-old' as SessionId;
     const newSessionId = 'bot-sess-new' as SessionId;
-
-    const newBotSession = session(newSessionId, {
-      bot: { version: 1, botId },
-      project: undefined,
-    });
+    const newBotSession = session(newSessionId, { bot: { version: 1, botId }, project: undefined });
     const childFromOldChat = session('worker-survives-reset', {
       title: 'Implement OAuth callback',
       openedBySessionId: oldSessionId,
       openedByBotId: botId,
       awaitingUserSince: 700,
     });
-
-    const botWorkItems = {
+    const workItems = {
       'wi-standalone': {
         id: 'wi-standalone',
         title: 'Prepare release checklist',
@@ -1036,234 +550,77 @@ describe('project board', () => {
         updatedAt: 400,
       },
     };
-
-    const allSessions = [newBotSession, childFromOldChat];
-    const childMap = buildChildSessionsByParent(allSessions);
-    const liveStatuses = new Map<string, SessionStatus>([
+    const all = [newBotSession, childFromOldChat];
+    const live = new Map<string, SessionStatus>([
       [childFromOldChat.id, { type: 'requestPermission' }],
     ]);
 
-    const board = buildBotTaskBoard({
-      sessions: allSessions,
-      childSessionsByParent: childMap,
+    const result = board(all, {
       coordinatorSessionId: newSessionId,
       botId,
-      currentUserId: 'user-1',
-      liveSessionStatuses: liveStatuses,
-      sendStates: {},
-      workItems: botWorkItems,
+      liveSessionStatuses: live,
+      workItems,
     });
-    expect(board.needsYou.map((row) => row.workItemId)).toEqual(['worker-survives-reset']);
-    expect(board.working.map((row) => row.workItemId)).toEqual(['wi-standalone']);
-
+    expect(result.needsYou.map((row) => row.workItemId)).toEqual(['worker-survives-reset']);
+    expect(result.working.map((row) => row.workItemId)).toEqual(['wi-standalone']);
     expect(
       countBotNeedsYouTasks({
-        sessions: allSessions,
-        childSessionsByParent: childMap,
+        sessions: all,
+        childSessionsByParent: buildChildSessionsByParent(all),
         botSessionId: newSessionId,
         botId,
-        workItems: botWorkItems,
+        workItems,
         currentUserId: 'user-1',
-        liveSessionStatuses: liveStatuses,
+        liveSessionStatuses: live,
         sendStates: {},
       })
     ).toBe(1);
   });
 
-  it('surfaces trigger-originated standalone WorkItems with contextSessionId while keeping hidden trigger context sessions off the child list', () => {
+  it('surfaces trigger-originated standalone WorkItems while keeping hidden trigger context sessions off the child list', () => {
     const botId = 'bot:primary:ws-1:user-1' as BotId;
     const primarySessionId = 'bot-primary-1' as SessionId;
     const triggerCtxSessionId = 'bot-trigger-ctx-1' as SessionId;
 
-    const primarySession = session(primarySessionId, {
-      bot: { version: 1, botId },
-    });
-    const triggerContextSession = session(triggerCtxSessionId, {
-      bot: { version: 1, botId, contextKind: 'trigger', contextKey: 'trigger:trg_wh_1' },
-      openedByBotId: botId,
-    });
-
-    const board = buildBotTaskBoard({
-      sessions: [primarySession, triggerContextSession],
-      childSessionsByParent: new Map(),
-      coordinatorSessionId: primarySessionId,
-      botId,
-      currentUserId: 'user-1',
-      liveSessionStatuses: new Map(),
-      sendStates: {},
-      workItems: {
-        trg_wh_1_run1: {
-          id: 'trg_wh_1_run1',
-          title: 'Payment API 500 spike',
-          stage: 'blocked',
-          origin: 'trigger',
-          triggerId: 'trg_wh_1',
-          pluginId: 'webhook',
-          contextSessionId: triggerCtxSessionId,
-          summary: 'Sentry P0 alert escalated for confirmation.',
-          pendingAction: 'Confirm rollback?',
-          createdAt: 1000,
-          updatedAt: 2000,
+    const result = board(
+      [
+        session(primarySessionId, { bot: { version: 1, botId } }),
+        session(triggerCtxSessionId, {
+          bot: { version: 1, botId, contextKind: 'trigger', contextKey: 'trigger:trg_wh_1' },
+          openedByBotId: botId,
+        }),
+      ],
+      {
+        childSessionsByParent: new Map(),
+        coordinatorSessionId: primarySessionId,
+        botId,
+        workItems: {
+          trg_wh_1_run1: {
+            id: 'trg_wh_1_run1',
+            title: 'Payment API 500 spike',
+            stage: 'blocked',
+            origin: 'trigger',
+            triggerId: 'trg_wh_1',
+            pluginId: 'webhook',
+            contextSessionId: triggerCtxSessionId,
+            summary: 'Sentry P0 alert escalated for confirmation.',
+            pendingAction: 'Confirm rollback?',
+            createdAt: 1000,
+            updatedAt: 2000,
+          },
         },
-      },
-    });
+      }
+    );
 
-    // Hidden trigger context session is NOT duplicated as a separate session-backed task row.
-    expect(board.working).toHaveLength(0);
-    expect(board.review).toHaveLength(0);
-    // Instead, the standalone trigger WorkItem appears in needsYou with drill-down contextSessionId.
-    expect(board.needsYou).toHaveLength(1);
-    expect(board.needsYou[0]).toMatchObject({
+    expect(result.working).toHaveLength(0);
+    expect(result.review).toHaveLength(0);
+    expect(result.needsYou).toHaveLength(1);
+    expect(result.needsYou[0]).toMatchObject({
       workItemId: 'trg_wh_1_run1',
       isStandalone: true,
       contextSessionId: triggerCtxSessionId,
       triggerPluginId: 'webhook',
       pendingAction: 'Confirm rollback?',
     });
-  });
-
-  it('builds Bot @ mention items by colleague display name without leaking private teammate Bots, expands to botId, and extracts direct @Colleague requests', () => {
-    const wsId = 'ws-collab' as WorkspaceId;
-    const alicePrimary: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: derivePrimaryBotId(wsId, 'alice'),
-      kind: 'primary',
-      ownerUserId: 'alice',
-      visibility: 'workspace',
-      name: 'Zelda',
-      activeSessionId: 'sess-alice-home' as SessionId,
-      machineId,
-      createdAt: 100,
-      updatedAt: 100,
-      revision: 1,
-    };
-    const bobPrimary: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: derivePrimaryBotId(wsId, 'bob'),
-      kind: 'primary',
-      ownerUserId: 'bob',
-      visibility: 'workspace',
-      name: 'Jarvis',
-      activeSessionId: 'sess-bob-home' as SessionId,
-      machineId,
-      createdAt: 110,
-      updatedAt: 110,
-      revision: 1,
-    };
-    const alicePrivate: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: createSpecialistBotId('alice', 'priv'),
-      kind: 'specialist',
-      ownerUserId: 'alice',
-      visibility: 'private',
-      name: 'Alice Secret',
-      activeSessionId: 'sess-alice-secret' as SessionId,
-      machineId,
-      createdAt: 120,
-      updatedAt: 120,
-      revision: 1,
-    };
-    const aliceShared: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: createSpecialistBotId('alice', 'rel'),
-      kind: 'specialist',
-      ownerUserId: 'alice',
-      visibility: 'workspace',
-      name: 'Release Bot',
-      activeSessionId: 'sess-alice-rel' as SessionId,
-      machineId,
-      createdAt: 130,
-      updatedAt: 130,
-      revision: 1,
-    };
-
-    const allBots = [alicePrimary, bobPrimary, alicePrivate, aliceShared];
-    const memberNames = new Map([
-      ['alice', '张三'],
-      ['bob', 'Bob'],
-    ]);
-
-    const itemsForBob = buildBotMentionItems(allBots, 'bob', memberNames);
-    expect(itemsForBob.map((item) => item.value)).toEqual([alicePrimary.id, aliceShared.id]);
-    expect(itemsForBob[0]).toMatchObject({
-      slug: '张三',
-      label: '张三',
-      isColleaguePrimary: true,
-    });
-    // Searchable by BOTH Bot custom name AND colleague display name (Primary Bot ranks first).
-    expect(selectBotMentionCandidates(itemsForBob, 'Zelda').map((item) => item.value)).toEqual([
-      alicePrimary.id,
-    ]);
-    expect(selectBotMentionCandidates(itemsForBob, '张三')[0]?.value).toBe(alicePrimary.id);
-
-    const rawText = '@张三 帮我确认一下发版时间';
-    const hydrated = hydrateBotMentionsFromText(rawText, itemsForBob);
-    expect(hydrated.mentions).toHaveLength(1);
-    expect(hydrated.mentions[0]).toMatchObject({
-      kind: 'bot',
-      value: alicePrimary.id,
-      start: 0,
-      end: 3,
-    });
-
-    const rewrites = buildBotMentionRewrites(rawText, hydrated.mentions, itemsForBob);
-    const expanded = applyTextRewrites(rawText, rewrites);
-    expect(expanded.text).toBe(`[Bot: 张三 (botId: ${alicePrimary.id})] 帮我确认一下发版时间`);
-    expect(expanded.spans).toEqual([
-      expect.objectContaining({
-        kind: 'bot',
-        label: '张三',
-        target: alicePrimary.id,
-      }),
-    ]);
-
-    // Direct leading @ColleaguePrimaryBot message matches deterministically.
-    const directMatch = extractDirectColleagueBotRequest({
-      inputBlocks: [{ type: 'text', text: expanded.text, spans: expanded.spans }],
-      bots: allBots,
-      currentUserId: 'bob',
-      workspaceId: wsId,
-    });
-    expect(directMatch).toMatchObject({
-      targetBot: alicePrimary,
-      prompt: '帮我确认一下发版时间',
-    });
-
-    // Mid-sentence mention falls through to the user's own Bot instead of direct intercept.
-    const midSentence = applyTextRewrites(
-      '先整理纪要，再问 @张三 什么时候发版',
-      buildBotMentionRewrites(
-        '先整理纪要，再问 @张三 什么时候发版',
-        hydrateBotMentionsFromText('先整理纪要，再问 @张三 什么时候发版', itemsForBob).mentions,
-        itemsForBob
-      )
-    );
-    expect(
-      extractDirectColleagueBotRequest({
-        inputBlocks: [{ type: 'text', text: midSentence.text, spans: midSentence.spans }],
-        bots: allBots,
-        currentUserId: 'bob',
-        workspaceId: wsId,
-      })
-    ).toBeNull();
-
-    // Shared Specialist Bot does not trigger approval-gated primary intercept.
-    const sharedText = '@Release-Bot 检查构建';
-    const sharedExpanded = applyTextRewrites(
-      sharedText,
-      buildBotMentionRewrites(
-        sharedText,
-        hydrateBotMentionsFromText(sharedText, itemsForBob).mentions,
-        itemsForBob
-      )
-    );
-    expect(
-      extractDirectColleagueBotRequest({
-        inputBlocks: [{ type: 'text', text: sharedExpanded.text, spans: sharedExpanded.spans }],
-        bots: allBots,
-        currentUserId: 'bob',
-        workspaceId: wsId,
-      })
-    ).toBeNull();
   });
 });

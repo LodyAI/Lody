@@ -130,6 +130,7 @@ suite, so a missed name is caught at release, later and at higher cost.
 | --------------------------- | ----------------------------------------------------------------- |
 | `agent-provider-lifecycle`  | Agent Provider configuration add, edit, disable, delete           |
 | `agent-role`                | Agent Role execution target freezing                              |
+| `bot-lifecycle`             | Bot beta flags, onboarding custom-agent filter, and sidebar Bots  |
 | `conversation-context-copy` | Copying a Session's context as Markdown                           |
 | `desktop-windows` (P0)      | Multiple workspace windows                                        |
 | `lifecycle` (P0)            | Desktop resource lifecycle, large diffs and the side-panel Review |

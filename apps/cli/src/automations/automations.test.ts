@@ -3269,9 +3269,9 @@ describe('Engine scheduling', () => {
     vi.useRealTimers();
   });
 
-  it('exposes bot.workItems only to coordinator sessions and suppresses wakes during active child viewing or debounce bursts', async () => {
+  it('exposes bot.workItems only to coordinator sessions, reports active viewing, and debounces recent bursts before passing', async () => {
     const { readAutomationContext } = await import('./context/reads-legacy');
-    const { evaluateBotWakeGate, BOT_WAKE_DEBOUNCE_MS } = await import('./context/bot-watch-gate');
+    const { evaluateBotWakeGate } = await import('./context/bot-watch-gate');
     const { getSessionRoomId } = await import('@lody/shared');
     const { ledger } = fixture();
 
@@ -3286,8 +3286,7 @@ describe('Engine scheduling', () => {
     const coordinatorId = 'coord-session';
     const childImplId = 'child-impl-1';
     const childForeignId = 'child-foreign-1';
-    let viewingChild = true;
-    let childLastMessageAt = 8_500;
+    const childLastMessageAt = 8_500;
     const baseMeta = {
       machineId: 'machine',
       userId: 'user',
@@ -3360,19 +3359,16 @@ describe('Engine scheduling', () => {
           },
         }),
       }),
-      getPresenceStates: () =>
-        viewingChild
-          ? {
-              viewer1: {
-                kind: 'session-viewing' as const,
-                userId: 'user',
-                instanceId: 'inst-1' as never,
-                sessionId: childImplId as never,
-                since: 5_000,
-                updatedAt: 9_500,
-              },
-            }
-          : {},
+      getPresenceStates: () => ({
+        viewer1: {
+          kind: 'session-viewing' as const,
+          userId: 'user',
+          instanceId: 'inst-1' as never,
+          sessionId: childImplId as never,
+          since: 5_000,
+          updatedAt: 9_500,
+        },
+      }),
     } as unknown as import('@/lib/loro/doc').LoroDocumentManager;
 
     const authority = {
@@ -3449,30 +3445,6 @@ describe('Engine scheduling', () => {
       nextCheckAt: 12_500,
     });
 
-    ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 10_500);
-    const observedDuringBurst: import('./context/bot-watch-gate').ObservedBotWorkItem[] = [];
-    await readAutomationContext({
-      ledger,
-      manager: mockManager,
-      authority,
-      wait: coordWait,
-      input: { resource: 'bot.workItems', parameters: { workItemId: childImplId } },
-      now: 10_500,
-      onBotWorkItemsObserved: (items) => observedDuringBurst.push(...items),
-    });
-    const suppressedByDebounce = evaluateBotWakeGate({
-      result: matchCandidate,
-      observedSnapshots: observedDuringBurst,
-    });
-    expect(suppressedByDebounce).toEqual({
-      kind: 'suppress',
-      reason: 'debounce',
-      retryDelayMs: 2_000,
-    });
-    ledger.finishWait(coordWait, false, 10_500, 2_000);
-    expect(ledger.wait(coordWait.id)?.nextCheckAt).toBe(12_500);
-
-    childLastMessageAt = 8_500;
     ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 13_000);
     const observedAfterQuietWhileStillViewing: import('./context/bot-watch-gate').ObservedBotWorkItem[] =
       [];

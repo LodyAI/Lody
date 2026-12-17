@@ -14,6 +14,24 @@ export type AcpCapabilitiesOption = {
   fork?: boolean;
   goal?: boolean;
   connectMcp?: boolean;
+  httpMcp?: boolean;
+  systemPrompt?: boolean;
+};
+
+export type AcpMcpServerEntry = {
+  type?: string;
+  name: string;
+  command?: string;
+  args?: string[];
+  env?: Array<{ name: string; value: string }>;
+  url?: string;
+  headers?: Array<{ name: string; value: string }>;
+};
+
+export type AcpMcpCall = {
+  server?: string;
+  name: string;
+  arguments?: Record<string, unknown>;
 };
 
 export type GoalSnapshot = {
@@ -34,7 +52,7 @@ export type AcpPromptContext = {
   promptText: string;
   currentRequest: string;
   goalControl?: { version: number; action: string };
-  mcpServers: Array<{ name: string; command?: string; args?: string[] }>;
+  mcpServers: AcpMcpServerEntry[];
 };
 
 export type AcpPromptAction =
@@ -64,7 +82,8 @@ export type AcpPromptAction =
       holdKey?: string;
       mode?: string;
     }
-  | { type: 'load'; sizeBytes: number; mode?: string };
+  | { type: 'load'; sizeBytes: number; mode?: string }
+  | { type: 'call-mcp'; calls: AcpMcpCall[]; text?: string; mode?: string };
 
 export type AcpGoalControlContext = {
   pid: number;
@@ -103,12 +122,13 @@ export type AcpEvent = {
   tokensUsed?: number | null;
   timeUsedSeconds?: number | null;
   goalControl?: { version: number; action: string };
-  mcpServers?: Array<{
-    name: string;
-    command?: string;
-    args?: string[];
-    env?: Array<{ name: string; value: string }>;
-  }>;
+  systemPrompt?: unknown;
+  mcpServers?: AcpMcpServerEntry[];
+  mcpTools?: Record<string, string[]>;
+  server?: string;
+  name?: string;
+  arguments?: Record<string, unknown>;
+  result?: unknown;
   [key: string]: unknown;
 };
 

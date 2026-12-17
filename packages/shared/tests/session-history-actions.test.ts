@@ -1,6 +1,6 @@
 import v8 from 'node:v8';
 import vm from 'node:vm';
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import { LoroDoc, LoroMap, LoroList, globalMemoryStats, reclaimGlobalMemory } from 'loro-crdt';
 import {
   createLoroSessionData,
@@ -9,7 +9,6 @@ import {
   type SessionTurn,
   type SessionEntry,
   type SessionTurnStatus,
-  applyHistoryAction,
 } from '../src/session-data';
 import type { SessionId } from '../src/ids';
 import type { StoredLodyOperation } from '../src/session-orchestration';
@@ -30,6 +29,21 @@ import {
   normalizeBotProactiveCard,
 } from '../src/bot-actions';
 const sid = 'actions' as SessionId;
+const disposables: Array<{ dispose(): void }> = [];
+const track = <T extends { dispose(): void }>(item: T): T => {
+  disposables.push(item);
+  return item;
+};
+const openSessionData = (doc = new LoroDoc()) =>
+  track(createLoroSessionData({ sessionId: sid, doc }));
+const cloneSnapshot = (doc: LoroDoc): LoroDoc => {
+  const peer = new LoroDoc();
+  peer.import(doc.export({ mode: 'snapshot' }));
+  return peer;
+};
+afterEach(() => {
+  while (disposables.length > 0) disposables.pop()!.dispose();
+});
 const row = (id: string, role: SessionTurn['role'] = 'assistant'): SessionEntry => ({
   id,
   role,
@@ -37,30 +51,32 @@ const row = (id: string, role: SessionTurn['role'] = 'assistant'): SessionEntry 
   items: [{ type: 'text', text: id }],
   fileDiff: [],
 });
+const makeOperation = (overrides: Partial<StoredLodyOperation> = {}): StoredLodyOperation => ({
+  workspaceId: 'workspace' as StoredLodyOperation['workspaceId'],
+  ownerMachineId: 'machine' as StoredLodyOperation['ownerMachineId'],
+  requesterSessionId: sid,
+  requesterUserId: 'user',
+  operationId: 'op',
+  kind: 'session_create_many',
+  fingerprint: 'synthetic',
+  canonicalCommand: {},
+  frozenContinuationConfig: { inputConfig: {} },
+  initiatorChainDepth: 0,
+  createdAt: '2026-01-01T00:00:00Z',
+  deadlineAt: '2026-01-02T00:00:00Z',
+  state: 'active',
+  items: [
+    {
+      status: 'active',
+      inputDurable: true,
+      target: { sessionId: 'child' as SessionId, userTurnId: 'input' },
+    },
+  ],
+  ...overrides,
+});
 
 describe('operation progress local history writes', () => {
-  const operation = (): StoredLodyOperation => ({
-    workspaceId: 'workspace' as StoredLodyOperation['workspaceId'],
-    ownerMachineId: 'machine' as StoredLodyOperation['ownerMachineId'],
-    requesterSessionId: sid,
-    requesterUserId: 'user',
-    operationId: 'op',
-    kind: 'session_create_many',
-    fingerprint: 'synthetic',
-    canonicalCommand: {},
-    frozenContinuationConfig: { inputConfig: {} },
-    initiatorChainDepth: 0,
-    createdAt: '2026-01-01T00:00:00Z',
-    deadlineAt: '2026-01-02T00:00:00Z',
-    state: 'active',
-    items: [
-      {
-        status: 'active',
-        inputDurable: true,
-        target: { sessionId: 'child' as SessionId, userTurnId: 'input' },
-      },
-    ],
-  });
+  const operation = () => makeOperation();
   const action = (op = operation()) => ({
     kind: 'operation-progress' as const,
     operation: op,
@@ -70,10 +86,9 @@ describe('operation progress local history writes', () => {
 
   it('follows imported duplicate cards and uncommitted row shifts without stale positions', async () => {
     const doc = new LoroDoc();
-    const data = createLoroSessionData({ sessionId: sid, doc });
+    const data = openSessionData(doc);
     await data.commands.applyHistoryAction(action());
-    const peer = new LoroDoc();
-    peer.import(doc.export({ mode: 'snapshot' }));
+    const peer = cloneSnapshot(doc);
     const peerWriter = createHistoryWriter(peer);
     const card = planOperationProgress([], operation(), action().timestamp)[0]!;
     peerWriter.append({ ...card, id: `${card.id}:duplicate:peer` });
@@ -89,7 +104,6 @@ describe('operation progress local history writes', () => {
     expect(peer.toJSON()).toEqual(doc.toJSON());
     expect(await data.history.readAll()).toHaveLength(2);
     expect((await data.history.readAll())[0]?.id).toBe('pending');
-    data.dispose();
   });
 
   it('merges concurrent canonical copies without regressing a terminal target and converges by local updates', () => {
@@ -101,8 +115,7 @@ describe('operation progress local history writes', () => {
     rightWriter.updateOperationProgress({ ...action(), statuses: [['child\0input', 'succeeded']] });
     left.import(right.export({ mode: 'update' }));
     expect(leftWriter.readStored()).toHaveLength(2);
-    const observer = new LoroDoc();
-    observer.import(left.export({ mode: 'snapshot' }));
+    const observer = cloneSnapshot(left);
     const unsubscribe = left.subscribeLocalUpdates((update) => observer.import(update));
     expect(leftWriter.updateOperationProgress(action())).toBe(true);
     expect(leftWriter.readStored()).toHaveLength(1);
@@ -172,7 +185,7 @@ describe('operation progress local history writes', () => {
     'persists %s progress across real LoroDoc/Mirror snapshot reload without linking completion progressMessageId',
     async (kind) => {
       const doc = new LoroDoc();
-      const data = createLoroSessionData({ sessionId: sid, doc });
+      const data = openSessionData(doc);
       const chatOp: StoredLodyOperation = { ...operation(), kind };
       expect(
         await data.commands.applyHistoryAction({
@@ -216,52 +229,48 @@ describe('operation progress local history writes', () => {
         })
       ).toEqual({ matched: true });
 
-      const peerDoc = new LoroDoc();
-      peerDoc.import(doc.export({ mode: 'snapshot' }));
-      const mirror = createSessionMirror({
-        doc: peerDoc,
-        initialState: { session: { id: sid }, history: [] },
+      const peerDoc = cloneSnapshot(doc);
+      const mirror = track(
+        createSessionMirror({
+          doc: peerDoc,
+          initialState: { session: { id: sid }, history: [] },
+        })
+      );
+      const storedHistory = mirror.getState().history;
+      expect(storedHistory).toHaveLength(1);
+      expect(storedHistory[0]).toMatchObject({
+        id: getOperationProgressTurnId(sid, 'op'),
+        role: 'system',
+        items: [
+          {
+            type: 'operation_progress',
+            operationId: 'op',
+            operationKind: kind,
+            items: [{ target: { sessionId: 'child', userTurnId: 'input' }, status: 'succeeded' }],
+          },
+        ],
       });
-      try {
-        const storedHistory = mirror.getState().history;
-        expect(storedHistory).toHaveLength(1);
-        expect(storedHistory[0]).toMatchObject({
-          id: getOperationProgressTurnId(sid, 'op'),
-          role: 'system',
-          items: [
-            {
-              type: 'operation_progress',
-              operationId: 'op',
-              operationKind: kind,
-              items: [{ target: { sessionId: 'child', userTurnId: 'input' }, status: 'succeeded' }],
-            },
-          ],
-        });
-        expect(findProgressMessageId(storedHistory, finishedOp)).toBeUndefined();
-        const completionTurn: SessionEntry = {
-          id: 'completion-turn',
-          role: 'system',
-          timestamp: '2026-01-01T00:00:02Z',
-          fileDiff: [],
-          items: [
-            {
-              type: 'operation_completion',
-              deliveryId: 'delivery-1',
-              operationId: 'op',
-              operationKind: kind,
-              completion: finishedOp.completion!,
-            },
-          ],
-        };
-        const withCompletion = planOperationCompletion(storedHistory, finishedOp, completionTurn);
-        const completionItem = withCompletion[1]?.items?.[0];
-        expect(completionItem?.type).toBe('operation_completion');
-        if (completionItem?.type === 'operation_completion') {
-          expect(completionItem.progressMessageId).toBeUndefined();
-        }
-      } finally {
-        mirror.dispose();
-        data.dispose();
+      expect(findProgressMessageId(storedHistory, finishedOp)).toBeUndefined();
+      const completionTurn: SessionEntry = {
+        id: 'completion-turn',
+        role: 'system',
+        timestamp: '2026-01-01T00:00:02Z',
+        fileDiff: [],
+        items: [
+          {
+            type: 'operation_completion',
+            deliveryId: 'delivery-1',
+            operationId: 'op',
+            operationKind: kind,
+            completion: finishedOp.completion!,
+          },
+        ],
+      };
+      const withCompletion = planOperationCompletion(storedHistory, finishedOp, completionTurn);
+      const completionItem = withCompletion[1]?.items?.[0];
+      expect(completionItem?.type).toBe('operation_completion');
+      if (completionItem?.type === 'operation_completion') {
+        expect(completionItem.progressMessageId).toBeUndefined();
       }
     }
   );
@@ -346,210 +355,208 @@ describe('operation progress local history writes', () => {
     });
   });
 });
-for (const backend of ['loro'] as const)
-  describe(`history actions ${backend}`, () => {
-    const create = () => createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
-    const seed = async (data: SessionData) => {
-      for (const t of [row('u', 'user'), row('a'), row('other')]) await data.commands.appendTurn(t);
-    };
-    it('updates the selected user and keeps status/read paired', async () => {
-      const data = create();
-      await seed(data);
-      await data.commands.applyHistoryAction({
-        kind: 'user-status',
-        turnId: 'u',
-        status: 'pending',
-      });
-      const before = await data.history.readAll();
-      await data.commands.applyHistoryAction({
-        kind: 'user-status',
-        turnId: 'u',
-        status: 'processing',
-        deliveredSteer: true,
-      });
-      const after = await data.history.readAll();
-      expect(after[0]).toMatchObject({
-        status: 'processing',
-        read: true,
-        inputConfig: { _lodyDeliveryKind: 'steer' },
-      });
-      expect(after.slice(1)).toEqual(before.slice(1));
-      expect(
-        (
-          await data.commands.applyHistoryAction({
-            kind: 'user-status',
-            turnId: 'u',
-            status: 'pending',
-            requeueUndelivered: true,
-          })
-        ).matched
-      ).toBe(false);
-      expect(await data.history.readAll()).toEqual(after);
+describe('history actions loro', () => {
+  const create = () => openSessionData();
+  const seed = async (data: SessionData) => {
+    for (const t of [row('u', 'user'), row('a'), row('other')]) await data.commands.appendTurn(t);
+  };
+  it('updates the selected user and keeps status/read paired', async () => {
+    const data = create();
+    await seed(data);
+    await data.commands.applyHistoryAction({
+      kind: 'user-status',
+      turnId: 'u',
+      status: 'pending',
     });
-    it.each(['switch_mode', 'execute'] as const)(
-      'merges pending %s review content before the user answers',
-      async (kind) => {
-        const data = create();
-        const preview = [
-          { type: 'content' as const, content: { type: 'text' as const, text: '{}' } },
-        ];
-        const review = [
-          {
-            type: 'content' as const,
-            content: { type: 'text' as const, text: '# Plan\n\nAdd a regression test.' },
-          },
-          {
-            type: 'content' as const,
-            content: { type: 'text' as const, text: 'Requesting approval to implement' },
-          },
-        ];
-        await data.commands.appendTurn({
-          ...row('a'),
-          items: [
-            { type: 'tool_call', toolCallId: 'c', kind, status: 'in_progress', content: preview },
-          ],
-        });
-        const request = {
-          sessionId: 'acp',
-          toolCall: { toolCallId: 'c', content: review },
-          options: [{ optionId: 'approve', name: 'Approve', kind: 'allow_once' as const }],
-        };
+    const before = await data.history.readAll();
+    await data.commands.applyHistoryAction({
+      kind: 'user-status',
+      turnId: 'u',
+      status: 'processing',
+      deliveredSteer: true,
+    });
+    const after = await data.history.readAll();
+    expect(after[0]).toMatchObject({
+      status: 'processing',
+      read: true,
+      inputConfig: { _lodyDeliveryKind: 'steer' },
+    });
+    expect(after.slice(1)).toEqual(before.slice(1));
+    expect(
+      (
         await data.commands.applyHistoryAction({
-          kind: 'permission-request',
-          requestId: 'review',
-          request,
-        });
-        const expected = kind === 'switch_mode' ? review : preview;
-        expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
-          content: expected,
-          permissionRequest: { requestId: 'review', options: request.options },
-        });
-        const item = (await data.history.readAll())[0]?.items?.[0];
-        expect(item?.type === 'tool_call' && item.permissionRequest?.outcome).toBeUndefined();
-
-        // A request without content must not erase the displayed review.
-        await data.commands.applyHistoryAction({
-          kind: 'permission-request',
-          requestId: 'review',
-          request: { ...request, toolCall: { toolCallId: 'c' } },
-        });
-        expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({ content: expected });
-        await data.commands.respondPermission('review', { outcome: 'cancelled' });
-        await data.commands.applyHistoryAction({
-          kind: 'permission-request',
-          requestId: 'review',
-          request: { ...request, toolCall: { toolCallId: 'c', content: preview } },
-        });
-        expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
-          content: expected,
-          permissionRequest: { outcome: { outcome: 'cancelled' } },
-        });
-        data.dispose();
-      }
-    );
-    it('finishes only the requested assistant and preserves its original end time', async () => {
-      const data = create();
-      await seed(data);
-      await data.commands.applyHistoryAction({
-        kind: 'finish-assistant',
-        turnId: 'a',
-        endedAt: 42,
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'finish-assistant',
-        turnId: 'a',
-        endedAt: 99,
-      });
-      const history = await data.history.readAll();
-      expect(history[1]).toMatchObject({ finished: true, endedAt: 42 });
-      expect(history[2]?.finished).toBeUndefined();
-    });
-    it('sums token usage on the selected assistant, across finish and reopen', async () => {
-      const data = create();
-      await seed(data);
-      const usage = (inputTokens: number, cacheReadInputTokens = 0) => ({
-        inputTokens,
-        outputTokens: 5,
-        cacheReadInputTokens,
-        cacheCreationInputTokens: 1,
-        reasoningOutputTokens: 2,
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: usage(10, 1000),
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'finish-assistant',
-        turnId: 'a',
-        endedAt: 42,
-      });
-      // A late report after finalization adds instead of replacing.
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: usage(3),
-      });
-      const history = await data.history.readAll();
-      expect(history[1]?.tokenUsage).toEqual({
-        inputTokens: 13,
-        outputTokens: 10,
-        cacheReadInputTokens: 1000,
-        cacheCreationInputTokens: 2,
-        reasoningOutputTokens: 4,
-      });
-      expect(history[2]?.tokenUsage).toBeUndefined();
-      expect(
-        (
-          await data.commands.applyHistoryAction({
-            kind: 'assistant-token-usage',
-            turnId: 'u',
-            add: usage(1),
-          })
-        ).matched
-      ).toBe(false);
-    });
-    it('sums a known per-turn cost and keeps mixed unknown costs unknown', async () => {
-      const data = create();
-      await seed(data);
-      const usage = (inputTokens: number, costUSD: number | null | undefined) => ({
-        inputTokens,
-        outputTokens: 5,
-        cacheReadInputTokens: 0,
-        cacheCreationInputTokens: 1,
-        reasoningOutputTokens: 2,
-        ...(costUSD !== undefined ? { costUSD } : {}),
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: usage(10, 0.5),
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: usage(3, 0.25),
-      });
-      expect((await data.history.readAll())[1]?.tokenUsage).toMatchObject({ costUSD: 0.75 });
-
-      // Once a contribution has no tariff, the turn total is unknown rather than partial.
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: usage(1, undefined),
-      });
-      await data.commands.applyHistoryAction({
-        kind: 'assistant-token-usage',
-        turnId: 'a',
-        add: usage(1, 0.1),
-      });
-      expect((await data.history.readAll())[1]?.tokenUsage).toMatchObject({ costUSD: null });
-    });
+          kind: 'user-status',
+          turnId: 'u',
+          status: 'pending',
+          requeueUndelivered: true,
+        })
+      ).matched
+    ).toBe(false);
+    expect(await data.history.readAll()).toEqual(after);
   });
+  it.each(['switch_mode', 'execute'] as const)(
+    'merges pending %s review content before the user answers',
+    async (kind) => {
+      const data = create();
+      const preview = [
+        { type: 'content' as const, content: { type: 'text' as const, text: '{}' } },
+      ];
+      const review = [
+        {
+          type: 'content' as const,
+          content: { type: 'text' as const, text: '# Plan\n\nAdd a regression test.' },
+        },
+        {
+          type: 'content' as const,
+          content: { type: 'text' as const, text: 'Requesting approval to implement' },
+        },
+      ];
+      await data.commands.appendTurn({
+        ...row('a'),
+        items: [
+          { type: 'tool_call', toolCallId: 'c', kind, status: 'in_progress', content: preview },
+        ],
+      });
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'c', content: review },
+        options: [{ optionId: 'approve', name: 'Approve', kind: 'allow_once' as const }],
+      };
+      await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'review',
+        request,
+      });
+      const expected = kind === 'switch_mode' ? review : preview;
+      expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
+        content: expected,
+        permissionRequest: { requestId: 'review', options: request.options },
+      });
+      const item = (await data.history.readAll())[0]?.items?.[0];
+      expect(item?.type === 'tool_call' && item.permissionRequest?.outcome).toBeUndefined();
+
+      // A request without content must not erase the displayed review.
+      await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'review',
+        request: { ...request, toolCall: { toolCallId: 'c' } },
+      });
+      expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({ content: expected });
+      await data.commands.respondPermission('review', { outcome: 'cancelled' });
+      await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'review',
+        request: { ...request, toolCall: { toolCallId: 'c', content: preview } },
+      });
+      expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
+        content: expected,
+        permissionRequest: { outcome: { outcome: 'cancelled' } },
+      });
+    }
+  );
+  it('finishes only the requested assistant and preserves its original end time', async () => {
+    const data = create();
+    await seed(data);
+    await data.commands.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a',
+      endedAt: 42,
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a',
+      endedAt: 99,
+    });
+    const history = await data.history.readAll();
+    expect(history[1]).toMatchObject({ finished: true, endedAt: 42 });
+    expect(history[2]?.finished).toBeUndefined();
+  });
+  it('sums token usage on the selected assistant, across finish and reopen', async () => {
+    const data = create();
+    await seed(data);
+    const usage = (inputTokens: number, cacheReadInputTokens = 0) => ({
+      inputTokens,
+      outputTokens: 5,
+      cacheReadInputTokens,
+      cacheCreationInputTokens: 1,
+      reasoningOutputTokens: 2,
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'assistant-token-usage',
+      turnId: 'a',
+      add: usage(10, 1000),
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a',
+      endedAt: 42,
+    });
+    // A late report after finalization adds instead of replacing.
+    await data.commands.applyHistoryAction({
+      kind: 'assistant-token-usage',
+      turnId: 'a',
+      add: usage(3),
+    });
+    const history = await data.history.readAll();
+    expect(history[1]?.tokenUsage).toEqual({
+      inputTokens: 13,
+      outputTokens: 10,
+      cacheReadInputTokens: 1000,
+      cacheCreationInputTokens: 2,
+      reasoningOutputTokens: 4,
+    });
+    expect(history[2]?.tokenUsage).toBeUndefined();
+    expect(
+      (
+        await data.commands.applyHistoryAction({
+          kind: 'assistant-token-usage',
+          turnId: 'u',
+          add: usage(1),
+        })
+      ).matched
+    ).toBe(false);
+  });
+  it('sums a known per-turn cost and keeps mixed unknown costs unknown', async () => {
+    const data = create();
+    await seed(data);
+    const usage = (inputTokens: number, costUSD: number | null | undefined) => ({
+      inputTokens,
+      outputTokens: 5,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 1,
+      reasoningOutputTokens: 2,
+      ...(costUSD !== undefined ? { costUSD } : {}),
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'assistant-token-usage',
+      turnId: 'a',
+      add: usage(10, 0.5),
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'assistant-token-usage',
+      turnId: 'a',
+      add: usage(3, 0.25),
+    });
+    expect((await data.history.readAll())[1]?.tokenUsage).toMatchObject({ costUSD: 0.75 });
+
+    // Once a contribution has no tariff, the turn total is unknown rather than partial.
+    await data.commands.applyHistoryAction({
+      kind: 'assistant-token-usage',
+      turnId: 'a',
+      add: usage(1, undefined),
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'assistant-token-usage',
+      turnId: 'a',
+      add: usage(1, 0.1),
+    });
+    expect((await data.history.readAll())[1]?.tokenUsage).toMatchObject({ costUSD: null });
+  });
+});
 
 describe('user status on duplicate turn copies', () => {
   const withCopies = async (...statuses: SessionTurnStatus[]) => {
-    const data = createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
+    const data = openSessionData();
     // Concurrent queue promotion and queued steering can store one turn twice.
     for (const status of statuses) await data.commands.appendTurn({ ...row('u', 'user'), status });
     await data.commands.appendTurn(row('next', 'user'));
@@ -582,7 +589,7 @@ describe('user status on duplicate turn copies', () => {
 
   it('reaches copies stored after its first lookup, wherever and however they arrive', async () => {
     const doc = new LoroDoc();
-    const data = createLoroSessionData({ sessionId: sid, doc });
+    const data = openSessionData(doc);
     await data.commands.appendTurn({ ...row('u', 'user'), status: 'pending' });
     await data.commands.appendTurn({ ...row('other', 'user'), status: 'pending' });
     const status = async (next: SessionTurnStatus) =>
@@ -593,8 +600,7 @@ describe('user status on duplicate turn copies', () => {
     expect(await copies()).toEqual(['seen']);
 
     const peerEdit = (edit: (history: LoroList) => void) => {
-      const peer = new LoroDoc();
-      peer.import(doc.export({ mode: 'snapshot' }));
+      const peer = cloneSnapshot(doc);
       edit(peer.getList('history'));
       peer.commit();
       doc.import(peer.export({ mode: 'update', from: doc.oplogVersion() }));
@@ -620,7 +626,7 @@ describe('user status on duplicate turn copies', () => {
 
   it('still finds a turn the directory cannot describe after a complete directory read', async () => {
     const doc = new LoroDoc();
-    const data = createLoroSessionData({ sessionId: sid, doc });
+    const data = openSessionData(doc);
     await data.commands.appendTurn({ ...row('a', 'user'), status: 'pending' });
     doc.getList('history').insertContainer(1, new LoroMap()).set('id', 'unreadable');
     doc.commit();
@@ -634,7 +640,7 @@ describe('user status on duplicate turn copies', () => {
 
   it('still finds an invalid tail row after a tail-paged directory read', async () => {
     const doc = new LoroDoc();
-    const data = createLoroSessionData({ sessionId: sid, doc });
+    const data = openSessionData(doc);
     await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
     await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
     await data.commands.appendTurn({ ...row('t3', 'user'), status: 'handled' });
@@ -662,7 +668,7 @@ describe('user status on duplicate turn copies', () => {
       observedNewState = data.history.readTurn('t3-replaced').state;
     });
 
-    data = createLoroSessionData({ sessionId: sid, doc });
+    data = openSessionData(doc);
     await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
     await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
     await data.commands.appendTurn({ ...row('t3', 'user'), status: 'pending' });
@@ -762,7 +768,7 @@ it('business full reads preserve normalization without rewriting opaque stored h
     inputConfig: { prompt: '  hello  ', mcpServerIds: [], future: 'keep' },
   });
   doc.commit();
-  const data = createLoroSessionData({ sessionId: sid, doc });
+  const data = openSessionData(doc);
   const before = doc.toJSON();
   const version = doc.version().toJSON();
   const projected = await readSessionHistory(data.history);
@@ -778,7 +784,7 @@ it.each(['handled', 'failed', 'canceled', 'delivery_unknown'] as const)(
   'late steer projection cannot resurrect %s across peer import',
   async (status) => {
     const doc = new LoroDoc();
-    const data = createLoroSessionData({ sessionId: sid, doc });
+    const data = openSessionData(doc);
     await data.commands.appendTurn({ ...row('guide', 'user'), status: 'pending_apply' });
     await data.commands.applyHistoryAction({
       kind: 'user-status',
@@ -786,9 +792,8 @@ it.each(['handled', 'failed', 'canceled', 'delivery_unknown'] as const)(
       status,
       steerProjection: true,
     });
-    const peer = new LoroDoc();
-    peer.import(doc.export({ mode: 'snapshot' }));
-    const imported = createLoroSessionData({ sessionId: sid, doc: peer });
+    const peer = cloneSnapshot(doc);
+    const imported = openSessionData(peer);
     const result = await imported.commands.applyHistoryAction({
       kind: 'user-status',
       turnId: 'guide',
@@ -805,7 +810,7 @@ it.each(['handled', 'failed', 'canceled', 'delivery_unknown'] as const)(
 );
 
 it('updates one matching batch receipt while preserving the original user input and other batches', async () => {
-  const data = createLoroSessionData({ sessionId: sid, doc: new LoroDoc() });
+  const data = openSessionData();
   const input = {
     ...row('user', 'user'),
     inputConfig: { prompt: 'current request', chainDepth: 0 },
@@ -866,7 +871,7 @@ it('updates one matching batch receipt while preserving the original user input 
 
 it('keeps manual Stop provenance on the exact user turn across peer import and shallow output reads', async () => {
   const doc = new LoroDoc();
-  const data = createLoroSessionData({ sessionId: sid, doc });
+  const data = openSessionData(doc);
   await data.commands.appendTurn({ ...row('stopped', 'user'), status: 'processing' });
   await data.commands.appendTurn({ ...row('other', 'user'), status: 'pending' });
   await data.commands.applyHistoryAction({
@@ -875,9 +880,8 @@ it('keeps manual Stop provenance on the exact user turn across peer import and s
     status: 'canceled',
     cancellationReason: 'user_stop',
   });
-  const peer = new LoroDoc();
-  peer.import(doc.export({ mode: 'snapshot' }));
-  const copy = createLoroSessionData({ sessionId: sid, doc: peer });
+  const peer = cloneSnapshot(doc);
+  const copy = openSessionData(peer);
   expect((await copy.history.readTurnOutput('stopped'))[0]).toMatchObject({
     id: 'stopped',
     status: 'canceled',
@@ -892,7 +896,7 @@ it('keeps manual Stop provenance on the exact user turn across peer import and s
 
 it('keeps update-interruption provenance on the user turn so peers can offer Continue', async () => {
   const doc = new LoroDoc();
-  const data = createLoroSessionData({ sessionId: sid, doc });
+  const data = openSessionData(doc);
   await data.commands.appendTurn({ ...row('interrupted', 'user'), status: 'processing' });
   await data.commands.applyHistoryAction({
     kind: 'user-status',
@@ -900,9 +904,8 @@ it('keeps update-interruption provenance on the user turn so peers can offer Con
     status: 'canceled',
     cancellationReason: 'machine_update',
   });
-  const peer = new LoroDoc();
-  peer.import(doc.export({ mode: 'snapshot' }));
-  const copy = createLoroSessionData({ sessionId: sid, doc: peer });
+  const peer = cloneSnapshot(doc);
+  const copy = openSessionData(peer);
   expect((await copy.history.readTurnOutput('interrupted'))[0]).toMatchObject({
     status: 'canceled',
     cancellationReason: 'machine_update',
@@ -912,7 +915,7 @@ it('keeps update-interruption provenance on the user turn so peers can offer Con
   });
 });
 
-it('syncs coordinator bubble replies, originThreadId progress, and shallow directory threadRoots without extra Loro containers', async () => {
+it('syncs bot bubble replies, originThreadId progress, threadRoots, and action resolutions across snapshots, and normalizes/matches proactive cards', async () => {
   expect(
     parseBotAnchorId(
       formatBotAnchorId({
@@ -933,7 +936,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
 
   const doc = new LoroDoc();
-  const data = createLoroSessionData({ sessionId: sid, doc });
+  const data = openSessionData(doc);
   const replyToRoot = {
     target: {
       kind: 'bot_bubble' as const,
@@ -1006,23 +1009,16 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
 
   await data.commands.applyHistoryAction({
     kind: 'operation-progress',
-    operation: {
-      workspaceId: 'workspace' as StoredLodyOperation['workspaceId'],
-      ownerMachineId: 'machine' as StoredLodyOperation['ownerMachineId'],
-      requesterSessionId: sid,
-      requesterUserId: 'user',
+    operation: makeOperation({
       operationId: 'op-thread-a',
       kind: 'session_create',
       fingerprint: 'synthetic-thread',
-      canonicalCommand: {},
       frozenContinuationConfig: {
         inputConfig: {},
         originThreadId: 'bubble:assistant:other-turn:b-other',
       },
-      initiatorChainDepth: 0,
       createdAt: '2026-11-21T00:00:03.000Z',
       deadlineAt: '2026-11-22T00:00:03.000Z',
-      state: 'active',
       items: [
         {
           status: 'active',
@@ -1030,14 +1026,13 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
           target: { sessionId: 'child-task-2' as SessionId, userTurnId: 'u-2' },
         },
       ],
-    },
+    }),
     timestamp: '2026-11-21T00:00:03.000Z',
     statuses: [['child-task-2\0u-2', 'running']],
   });
 
-  const peer = new LoroDoc();
-  peer.import(doc.export({ mode: 'snapshot' }));
-  const copy = createLoroSessionData({ sessionId: sid, doc: peer });
+  const peer = cloneSnapshot(doc);
+  const copy = openSessionData(peer);
 
   const directory = await copy.history.readDirectory(0, 10);
   expect(
@@ -1131,9 +1126,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
   expect(resolvedRes.matched).toBe(true);
 
-  const peer2 = new LoroDoc();
-  peer2.import(doc.export({ mode: 'snapshot' }));
-  const copy2 = createLoroSessionData({ sessionId: sid, doc: peer2 });
+  const copy2 = openSessionData(cloneSnapshot(doc));
   const updatedAssistant = await copy2.history.readTurn('assistant:user-reply-1');
   expect(updatedAssistant).toMatchObject({
     state: 'ready',
@@ -1237,9 +1230,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
   expect(cardWrite.matched).toBe(true);
 
-  const peer3 = new LoroDoc();
-  peer3.import(doc.export({ mode: 'snapshot' }));
-  const copy3 = createLoroSessionData({ sessionId: sid, doc: peer3 });
+  const copy3 = openSessionData(cloneSnapshot(doc));
   const assistantWithCard = await copy3.history.readTurn('assistant:user-reply-1');
   expect(assistantWithCard).toMatchObject({
     state: 'ready',
@@ -1337,7 +1328,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
 
 it('records and replaces bot_reaction items per target turn on open assistant turns', async () => {
   const doc = new LoroDoc();
-  const data = createLoroSessionData({ sessionId: sid, doc });
+  const data = openSessionData(doc);
   await data.commands.appendTurn({
     id: 'assistant:u-react-1',
     role: 'assistant',
@@ -1368,7 +1359,6 @@ it('records and replaces bot_reaction items per target turn on open assistant tu
     { type: 'bot_reaction', emoji: '🫡', createdAt: 200 },
     { type: 'bot_reaction', emoji: '👌', targetTurnId: 'u-other', createdAt: 300 },
   ]);
-  data.dispose();
 });
 
 it('allows garbage collection of LoroDocs indexed by historyIdIndex', async () => {

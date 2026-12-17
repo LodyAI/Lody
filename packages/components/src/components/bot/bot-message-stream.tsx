@@ -138,8 +138,6 @@ import {
   getTextContentFromMessageItems,
   isHiddenBotWakePrompt,
   resolveActiveBotStatus,
-  type ActiveBotStatus,
-  type BotAssistantRowContent,
   type BotUserReaction,
   type BotVirtualRow,
 } from './bot-stream-model';
@@ -154,16 +152,6 @@ const CONVERSATION_VIEWPORT_STYLE: CSSProperties = {
   paddingBottom: '1.5rem',
   paddingLeft: '0px',
   paddingRight: '0px',
-};
-
-export {
-  buildBotUserReactionsByTurnId,
-  buildBotVirtualRows,
-  resolveActiveBotStatus,
-  type ActiveBotStatus,
-  type BotAssistantRowContent,
-  type BotUserReaction,
-  type BotVirtualRow,
 };
 
 const CoordinatorSupersededCardsContext = createContext<ReadonlySet<string> | undefined>(undefined);

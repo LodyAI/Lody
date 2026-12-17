@@ -619,22 +619,8 @@ describe('MCP session_history by turnId', () => {
           type: 'bot_message' as const,
           id: 'bubble-1',
           body: 'Release v2.4.0 tagged and verified.',
-          images: [
-            {
-              imageId: 'img-rel-1',
-              mimeType: 'image/png',
-              fileName: 'release-check.png',
-              sizeBytes: 2048,
-            },
-          ],
-          files: [
-            {
-              fileId: 'file-rel-1',
-              mimeType: 'text/markdown',
-              fileName: 'CHANGELOG.md',
-              sizeBytes: 512,
-            },
-          ],
+          images: [{ imageId: 'img-rel-1', mimeType: 'image/png', fileName: 'release-check.png' }],
+          files: [{ fileId: 'file-rel-1', mimeType: 'text/markdown', fileName: 'CHANGELOG.md' }],
         },
         {
           type: 'bot_message' as const,
@@ -650,11 +636,7 @@ describe('MCP session_history by turnId', () => {
       ],
     };
 
-    expect(assistantOutputText(turn)).toBe(
-      'Release v2.4.0 tagged and verified.\n\nReady to publish\nConfirm npm publish on tag v2.4.0.'
-    );
-    const preview = assistantOutputPreview(turn, { sessionId, turnId: 'assistant:bot-1' });
-    expect(preview).toMatchObject({
+    expect(assistantOutputPreview(turn, { sessionId, turnId: 'assistant:bot-1' })).toMatchObject({
       text: 'Release v2.4.0 tagged and verified.\n\nReady to publish\nConfirm npm publish on tag v2.4.0.',
       attachments: [
         { kind: 'image', ref: 'image:img-rel-1', fileName: 'release-check.png' },

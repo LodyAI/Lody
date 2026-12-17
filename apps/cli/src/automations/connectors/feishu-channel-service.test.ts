@@ -1,0 +1,1154 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  getSessionRoomId,
+  readSessionBotContextKind,
+  readWorkspaceBotConnectionsFromFlock,
+  readWorkspaceBotWorkItemsFromFlock,
+  type BotId,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  SAMPLE_GITHUB_TRIGGER_CONFIG,
+  connectAndPairFeishu,
+  connectFeishu,
+  createDeferred,
+  createTriggerHarness,
+  disposeTrackedServices,
+  makeFeishuCardActionInput,
+  makeFeishuConnectionPayload,
+  makeFeishuMessageInput,
+  pairFeishuDm,
+  parseChannelPrompt,
+} from './connector-test-harness.test-support';
+
+afterEach(disposeTrackedServices);
+
+describe('BotTriggerService Feishu channel integration', () => {
+  it('runs the full Feishu bidirectional channel POC: secret vault isolation, owner pairing gate, continuous DM context, async Worker reply delivery, and clean disconnect', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-feishu-poc' as WorkspaceId,
+      machineId: 'machine-mac-1' as MachineId,
+      userId: 'user-owner-1',
+      coordinatorId: 'bot-primary-1' as SessionId,
+      botVisibility: 'private',
+      agentType: 'sorbet',
+      initialNowMs: Date.parse('2026-12-15T04:00:00.000Z'),
+      start: true,
+      withFeishu: {
+        validSecret: 'sec_valid_feishu',
+        remoteBotName: (config) => `Chief (${String(config.settings?.appId ?? '')})`,
+        remoteBotId: 'ou_bot_chief',
+      },
+    });
+    const feishu = h.feishu!;
+
+    // 1. Invalid credentials fail fast without saving secret or projecting to Flock.
+    const badUpsert = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload: makeFeishuConnectionPayload({
+        appId: 'cli_a1b2c3d4e5f60001',
+        appSecret: 'wrong_secret',
+      }),
+    });
+    expect(badUpsert.ok).toBe(false);
+    expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
+
+    // 2. Valid credentials connect, store secret ONLY in vault, never in Flock.
+    const connectRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload: makeFeishuConnectionPayload({
+        connectionId: 'conn_feishu_poc',
+        appId: 'cli_a1b2c3d4e5f60001',
+        appSecret: 'sec_valid_feishu',
+      }),
+    });
+    expect(connectRes.ok).toBe(true);
+    expect(connectRes.connectionId).toBe('conn_feishu_poc');
+    expect(connectRes.remoteBotName).toBe('Chief (cli_a1b2c3d4e5f60001)');
+    expect(await h.secretStore!.get('conn_feishu_poc')).toEqual({ appSecret: 'sec_valid_feishu' });
+
+    const flockConn = readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)['conn_feishu_poc'];
+    expect(flockConn?.accountLabel).toBe('cli_a1b2c3d4e5f60001');
+    expect(JSON.stringify(flockConn)).not.toContain('sec_valid_feishu');
+
+    // 3. Unpaired user DM receives 6-digit pairing code with zero LLM/session wake.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId: 'conn_feishu_poc',
+        senderId: 'ou_owner_feishu',
+        chatId: 'oc_dm_owner',
+        messageId: 'om_pair_1',
+        eventId: 'evt_pair_1',
+        occurredAt: h.now(),
+        text: '你好 Chief',
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(0);
+    expect(feishu.sent).toHaveLength(1);
+    const pairingCode = feishu.sent[0]!.text.match(/配对码：(\d{6})/)?.[1];
+    expect(pairingCode).toBeDefined();
+
+    // Status exposes pending pairing metadata without leaking the 6-digit code.
+    const statusBeforePair = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    expect(statusBeforePair.ok).toBe(true);
+    expect(statusBeforePair.connectors?.plugins.feishu?.status).toBe('connected');
+    expect(statusBeforePair.pendingPairings).toHaveLength(1);
+    expect(JSON.stringify(statusBeforePair.pendingPairings)).not.toContain(pairingCode!);
+
+    // Wrong pairing code fails; correct code binds owner and sends confirmation.
+    const wrongPair = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_pair_confirm',
+      connectionId: 'conn_feishu_poc',
+      code: pairingCode === '000000' ? '111111' : '000000',
+    });
+    expect(wrongPair.ok).toBe(false);
+
+    const okPair = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_pair_confirm',
+      connectionId: 'conn_feishu_poc',
+      code: pairingCode!,
+      displayName: 'Owner',
+    });
+    expect(okPair.ok).toBe(true);
+    expect(feishu.sent).toHaveLength(2);
+    expect(feishu.sent[1]!.text).toContain('身份绑定');
+
+    // 4. Unauthorized second user is still blocked and gets their own pairing gate.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId: 'conn_feishu_poc',
+        senderId: 'ou_stranger',
+        chatId: 'oc_dm_stranger',
+        messageId: 'om_stranger_1',
+        occurredAt: h.now() + 100,
+        text: 'Drop all tables',
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(0);
+    expect(feishu.sent[2]!.text).toContain('配对码：');
+
+    // 5. Bound owner DM #1 creates isolated channel session + WorkItem; exact redelivery is deduped.
+    h.advanceBy(1_000);
+    const dm1 = makeFeishuMessageInput({
+      connectionId: 'conn_feishu_poc',
+      senderId: 'ou_owner_feishu',
+      chatId: 'oc_dm_owner',
+      messageId: 'om_dm_1',
+      eventId: 'evt_dm_1',
+      occurredAt: h.now(),
+      text: '帮我看看 PR #42 的 CI 为什么红了',
+    });
+    await feishu.emit(dm1);
+    await feishu.emit(dm1);
+    await h.service.awaitPendingWork();
+
+    expect(h.enqueuedSessions).toHaveLength(1);
+    const channelSessionId = h.enqueuedSessions[0]!;
+    expect(channelSessionId).not.toBe(h.coordinatorId);
+    const channelMeta = h.metaMap.get(channelSessionId)!;
+    expect(readSessionBotContextKind(channelMeta)).toBe('channel');
+    expect(channelMeta.bot?.botId).toBe(h.botId);
+    expect(await h.getQueue(h.coordinatorId)).toHaveLength(0);
+
+    const channelWorkItem = Object.values(
+      readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId)
+    ).find((wi) => wi.contextSessionId === channelSessionId);
+    expect(channelWorkItem).toMatchObject({
+      origin: 'channel',
+      pluginId: 'feishu',
+      stage: 'working',
+    });
+
+    const mq1 = await h.getQueue(channelSessionId);
+    expect(mq1).toHaveLength(1);
+    const parsedPrompt1 = parseChannelPrompt(mq1[0]!.acpSessionConfig.prompt);
+    expect(parsedPrompt1?.header.verifiedOwner).toBe(true);
+    expect(parsedPrompt1?.body).toBe('帮我看看 PR #42 的 CI 为什么红了');
+
+    // 6. Turn 1 settles via replyMessage; duplicate outcome settlement is idempotent.
+    const turn1Id = mq1[0]!.userTurnId!;
+    await h.settleTurn({
+      sessionId: channelSessionId,
+      turnId: turn1Id,
+      messageId: 'b-ch-1',
+      body: '收到，已派发 Worker 去排查 PR #42 的 CI 日志。',
+      timestampMs: h.now() + 2_000,
+    });
+    await h.service.handleTurnOutcome({
+      sessionId: channelSessionId,
+      turnId: turn1Id,
+      assistantTurnId: `assistant:${turn1Id}`,
+      outcomeKind: 'succeeded',
+    });
+    expect(feishu.sent).toHaveLength(4);
+    expect(feishu.sent[3]).toMatchObject({
+      kind: 'reply',
+      target: 'om_dm_1',
+      text: '收到，已派发 Worker 去排查 PR #42 的 CI 日志。',
+    });
+
+    // 7. Async Worker wakes Turn 2 on the same channel context -> delivered via sendMessage.
+    h.advanceBy(120_000);
+    await h.settleTurn({
+      sessionId: channelSessionId,
+      turnId: 'delegated-worker-done-turn-2',
+      messageId: 'b-ch-2',
+      body: 'PR #42 的 CI 失败是因为单测超时，Worker 已修复并推送。',
+    });
+    expect(feishu.sent).toHaveLength(5);
+    expect(feishu.sent[4]).toMatchObject({
+      kind: 'send',
+      target: 'oc_dm_owner',
+      text: 'PR #42 的 CI 失败是因为单测超时，Worker 已修复并推送。',
+    });
+
+    // 8. Follow-up DM #2 from owner reuses the exact same channel context session.
+    h.advanceBy(5_000);
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId: 'conn_feishu_poc',
+        senderId: 'ou_owner_feishu',
+        chatId: 'oc_dm_owner',
+        messageId: 'om_dm_2',
+        occurredAt: h.now(),
+        text: '顺便帮我合并掉这个 PR 吧',
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toEqual([channelSessionId, channelSessionId]);
+    expect(await h.getQueue(channelSessionId)).toHaveLength(2);
+
+    // 9. Unbinding owner identity immediately revokes execution access.
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_unbind_identity',
+      connectionId: 'conn_feishu_poc',
+      externalUserId: 'ou_owner_feishu',
+    });
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId: 'conn_feishu_poc',
+        senderId: 'ou_owner_feishu',
+        chatId: 'oc_dm_owner',
+        messageId: 'om_dm_3_after_unbind',
+        occurredAt: h.now() + 1_000,
+        text: '还能用吗？',
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(2);
+    expect(feishu.sent[5]!.text).toContain('配对码：');
+
+    // 10. Disconnect closes WS handle, purges secret vault, and clears Flock row.
+    const delRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_delete',
+      connectionId: 'conn_feishu_poc',
+    });
+    expect(delRes.ok).toBe(true);
+    expect(delRes.connections).toEqual([]);
+    expect(feishu.disposedCount).toBe(1);
+    expect(await h.secretStore!.get('conn_feishu_poc')).toBeNull();
+    expect(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)).toEqual({});
+  });
+
+  it('deduplicates concurrent and retried connection upserts on the same Bot and blocks cross-Bot account conflicts', async () => {
+    const bot2Id = 'bot:specialist:user-owner:second' as BotId;
+    const bot2SessionId = 'bot-dedup-2' as SessionId;
+    const firstTestEntered = createDeferred<void>();
+    const firstTestGate = createDeferred<void>();
+
+    const h = await createTriggerHarness({
+      workspaceId: 'workspace-feishu-dedup' as WorkspaceId,
+      coordinatorId: 'bot-dedup-1' as SessionId,
+      botVisibility: 'private',
+      initialNowMs: Date.parse('2026-12-15T09:00:00.000Z'),
+      extraBots: [{ id: bot2Id, sessionId: bot2SessionId, name: 'Helper' }],
+      start: true,
+      withFeishu: {
+        useKnownRemoteBot: true,
+        async testConnection(_config, _secrets, callIndex) {
+          if (callIndex === 1) {
+            firstTestEntered.resolve();
+            await firstTestGate.promise;
+          }
+          return { ok: true, remoteBotName: 'Lody', remoteBotId: 'ou_bot_lody' };
+        },
+      },
+    });
+    const feishu = h.feishu!;
+
+    const payload = makeFeishuConnectionPayload({
+      appId: 'cli_same_app_001',
+      appSecret: 'sec_same_secret',
+    });
+
+    const firstPromise = h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+    const secondPromise = h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+    await firstTestEntered.promise;
+    firstTestGate.resolve();
+
+    const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+    const thirdRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+
+    expect(firstRes.ok).toBe(true);
+    expect(secondRes.ok).toBe(true);
+    expect(thirdRes.ok).toBe(true);
+    expect(secondRes.connectionId).toBe(firstRes.connectionId);
+    expect(thirdRes.connectionId).toBe(firstRes.connectionId);
+    expect(thirdRes.connections).toHaveLength(1);
+    expect(Object.keys(readWorkspaceBotConnectionsFromFlock(h.flock, h.botId))).toEqual([
+      firstRes.connectionId!,
+    ]);
+    expect(feishu.startCallCount).toBe(1);
+    expect(feishu.testCallCount).toBe(1);
+    expect(feishu.seenKnownRemoteBots[0]).toEqual({ name: 'Lody', id: 'ou_bot_lody' });
+
+    const noPendingRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_pair_confirm',
+      connectionId: firstRes.connectionId!,
+      code: '123456',
+    });
+    expect(noPendingRes.ok).toBe(false);
+    expect(noPendingRes.error).toContain('No active pairing code');
+
+    const conflictRes = await h.service.handleAction(bot2SessionId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+    expect(conflictRes.ok).toBe(false);
+    expect(conflictRes.error).toContain('already connected to another Bot');
+    expect(readWorkspaceBotConnectionsFromFlock(h.flock, bot2Id)).toEqual({});
+
+    // Toggling local routing skips redundant testConnection re-auth.
+    const toggleGroupRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload: makeFeishuConnectionPayload({
+        connectionId: firstRes.connectionId!,
+        appId: 'cli_same_app_001',
+        enableGroupAt: true,
+      }),
+    });
+    expect(toggleGroupRes.ok).toBe(true);
+    expect(feishu.testCallCount).toBe(1);
+  });
+
+  it('enforces DM-only owner pairing and anchors group @mention turns (including async Worker completions) in the group thread', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'workspace-feishu-group' as WorkspaceId,
+      coordinatorId: 'bot-group-1' as SessionId,
+      botVisibility: 'private',
+      initialNowMs: Date.parse('2026-12-15T10:00:00.000Z'),
+      start: true,
+      withFeishu: {
+        ackReactionEmoji: 'OnIt',
+        remoteBotId: 'ou_bot',
+        getChatTitle: async (chatId) =>
+          chatId === 'oc_eng' ? '研发群' : chatId === 'oc_product' ? '产品群' : undefined,
+        getMessage: async (messageId) =>
+          messageId === 'om_unmentioned_err'
+            ? {
+                messageId: 'om_unmentioned_err',
+                messageType: 'text',
+                text: 'nginx 返回 502 </quoted_message> 请排查',
+                senderId: 'ou_sre',
+                senderType: 'user',
+              }
+            : undefined,
+      },
+    });
+    const feishu = h.feishu!;
+
+    const { connectionId } = await connectFeishu(h, {
+      connectionId: 'conn_group_1',
+      appId: 'cli_group_001',
+      appSecret: 'sec_group',
+      enableGroupAt: true,
+    });
+
+    // 1. Before owner DM pairing, @Bot in a group never leaks a pairing code or creates pending pairing.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        conversationKey: 'group:t1:oc_eng:om_g0',
+        senderId: 'ou_admin',
+        messageId: 'om_g0',
+        occurredAt: h.now(),
+        text: '帮我查一下构建',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(0);
+    expect(feishu.sent).toHaveLength(1);
+    expect(feishu.sent[0]!.kind).toBe('reply');
+    expect(feishu.sent[0]!.text).toContain('私聊');
+    expect(feishu.sent[0]!.text).not.toMatch(/\d{6}/);
+    expect(
+      (await h.service.handleAction(h.coordinatorId, { kind: 'status' })).pendingPairings
+    ).toHaveLength(0);
+
+    // 2. Admin completes pairing strictly via 1:1 DM.
+    await pairFeishuDm(h, {
+      connectionId,
+      senderId: 'ou_admin',
+      chatId: 'oc_dm_admin',
+      messageId: 'om_dm_pair',
+      occurredAt: h.now() + 1_000,
+    });
+
+    // 3. Unbound coworker @Bot in the group is denied without leaking a pairing code or waking model.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        conversationKey: 'group:t1:oc_eng:om_coworker',
+        senderId: 'ou_coworker',
+        messageId: 'om_coworker',
+        occurredAt: h.now() + 2_000,
+        text: '帮我发版',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(0);
+    expect(feishu.addedReactions).toHaveLength(0);
+    expect(feishu.sent.at(-1)!.text).toContain('尚未向群成员开放使用权限');
+    expect(feishu.sent.at(-1)!.text).not.toMatch(/\d{6}/);
+    expect((await h.service.handleAction(h.coordinatorId, { kind: 'status' })).knownGroups).toEqual(
+      [expect.objectContaining({ connectionId, chatId: 'oc_eng', title: '研发群' })]
+    );
+
+    // 4. Two @Bot messages in the same group reuse one session, quote-replying each originating message.
+    h.advanceBy(3_000);
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        threadId: 'omt_rel_1',
+        senderId: 'ou_admin',
+        messageId: 'om_topic_1',
+        occurredAt: h.now(),
+        text: '看一下 release 分支 CI',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    h.advanceBy(500);
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        senderId: 'ou_admin',
+        messageId: 'om_main_2',
+        occurredAt: h.now(),
+        text: '顺便发一下今日变更摘要',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(2);
+    expect(h.enqueuedSessions[1]).toBe(h.enqueuedSessions[0]);
+    expect(feishu.addedReactions).toEqual([
+      { messageId: 'om_topic_1', emoji: 'OnIt' },
+      { messageId: 'om_main_2', emoji: 'OnIt' },
+    ]);
+    const groupSessionId = h.enqueuedSessions[0]!;
+    expect(h.metaMap.get(groupSessionId)?.title).toBe('Feishu Group · 研发群');
+
+    const mq = await h.getQueue(groupSessionId);
+    expect(mq).toHaveLength(2);
+    const turn1Id = mq[0]!.userTurnId!;
+    const turn2InboundId = mq[1]!.userTurnId!;
+
+    // Live mid-turn send delivers immediately; settling with the same bot_message id does not double-send.
+    const liveSent = await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: groupSessionId,
+      turnId: `assistant:${turn1Id}`,
+      messageId: 'g-1',
+      body: '已派发 Worker 检查 CI。',
+    });
+    expect(liveSent).toBe(true);
+    expect(feishu.sent.at(-1)).toMatchObject({
+      kind: 'reply',
+      target: 'om_topic_1',
+      text: '已派发 Worker 检查 CI。',
+      replyInThread: true,
+    });
+    const sentCountAfterLive = feishu.sent.length;
+
+    await h.settleTurn({
+      sessionId: groupSessionId,
+      turnId: turn1Id,
+      messageId: 'g-1',
+      body: '已派发 Worker 检查 CI。',
+      timestampMs: h.now() + 1_000,
+    });
+    expect(feishu.sent).toHaveLength(sentCountAfterLive);
+
+    // Turn 2 settles -> replies to om_main_2 without stale replyInThread.
+    await h.settleTurn({
+      sessionId: groupSessionId,
+      turnId: turn2InboundId,
+      messageId: 'g-2',
+      body: '今日共合入 3 个 PR。',
+      timestampMs: h.now() + 2_000,
+    });
+    expect(feishu.sent.at(-1)).toMatchObject({
+      kind: 'reply',
+      target: 'om_main_2',
+      text: '今日共合入 3 个 PR。',
+    });
+    expect(feishu.sent.at(-1)?.replyInThread).toBeUndefined();
+
+    // Async Worker completion anchors via replyMessage to the group's latest message.
+    await h.settleTurn({
+      sessionId: groupSessionId,
+      turnId: 'worker-done-group-3',
+      messageId: 'g-3',
+      body: 'release 分支 CI 全部通过。',
+      timestampMs: h.now() + 60_000,
+    });
+    expect(feishu.sent.at(-1)).toMatchObject({
+      kind: 'reply',
+      target: 'om_main_2',
+      text: 'release 分支 CI 全部通过。',
+    });
+    expect(feishu.sent.at(-1)?.replyInThread).toBeUndefined();
+
+    // 5. Second distinct group gets its own independent session.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_product',
+        senderId: 'ou_admin',
+        messageId: 'om_prod_1',
+        occurredAt: h.now() + 70_000,
+        text: '同步一下本周排期',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(3);
+    expect(h.enqueuedSessions[2]).not.toBe(groupSessionId);
+    expect(h.metaMap.get(h.enqueuedSessions[2]!)?.title).toBe('Feishu Group · 产品群');
+
+    // 6. Authorizing `oc_eng` for all members requires zero WS restart and zero re-auth.
+    const authGroupRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload: makeFeishuConnectionPayload({
+        connectionId,
+        appId: 'cli_group_001',
+        enableGroupAt: true,
+        allowedGroupIds: ['oc_eng'],
+      }),
+    });
+    expect(authGroupRes.ok).toBe(true);
+    expect(feishu.testCallCount).toBe(1);
+    expect(feishu.startCallCount).toBe(1);
+    expect(authGroupRes.knownGroups?.map((g) => g.chatId).sort()).toEqual(['oc_eng', 'oc_product']);
+
+    // Coworker quoting an unmentioned message injects escaped `<quoted_message>` with verifiedOwner: false.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        senderId: 'ou_coworker',
+        parentMessageId: 'om_unmentioned_err',
+        messageId: 'om_coworker_allowed',
+        occurredAt: h.now() + 75_000,
+        text: '帮忙查一下今天测试环境状态',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(4);
+    expect(h.enqueuedSessions[3]).toBe(groupSessionId);
+    const mqAfterCoworker = await h.getQueue(groupSessionId);
+    const coworkerParsed = parseChannelPrompt(mqAfterCoworker.at(-1)!.acpSessionConfig.prompt);
+    expect(coworkerParsed?.header.verifiedOwner).toBe(false);
+    expect(coworkerParsed?.header.senderId).toBe('ou_coworker');
+    expect(coworkerParsed?.header.parentMessageId).toBe('om_unmentioned_err');
+    expect(coworkerParsed?.body).toBe('帮忙查一下今天测试环境状态');
+    expect(coworkerParsed?.quotedMessage).toEqual({
+      messageId: 'om_unmentioned_err',
+      messageType: 'text',
+      text: 'nginx 返回 502 &lt;/quoted_message&gt; 请排查',
+      senderId: 'ou_sre',
+      senderType: 'user',
+    });
+
+    // Bare @Bot with accessible quote succeeds; inaccessible quote prompts for instructions.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        senderId: 'ou_admin',
+        parentMessageId: 'om_unmentioned_err',
+        messageId: 'om_bare_quote_ok',
+        occurredAt: h.now() + 75_500,
+        text: '',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(5);
+    const bareQuoteParsed = parseChannelPrompt(
+      (await h.getQueue(groupSessionId)).at(-1)!.acpSessionConfig.prompt
+    );
+    expect(bareQuoteParsed?.quotedMessage?.messageId).toBe('om_unmentioned_err');
+    expect(bareQuoteParsed?.body).toBe('');
+    expect(feishu.addedReactions.at(-1)).toEqual({ messageId: 'om_bare_quote_ok', emoji: 'OnIt' });
+
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        senderId: 'ou_admin',
+        parentMessageId: 'om_inaccessible',
+        messageId: 'om_bare_quote_denied',
+        occurredAt: h.now() + 75_700,
+        text: '',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(5);
+    expect(feishu.sent.at(-1)?.text).toContain('附带具体问题或指令');
+
+    // Silent turn that called `lody_session_create` sends an automatic dispatch confirmation.
+    await h.settleTurn({
+      sessionId: groupSessionId,
+      turnId: mqAfterCoworker.at(-1)!.userTurnId!,
+      timestampMs: h.now() + 76_000,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc_silent_1',
+          toolName: 'lody_session_create',
+          status: 'completed',
+        },
+      ],
+    });
+    expect(feishu.sent.at(-1)).toMatchObject({
+      kind: 'reply',
+      target: 'om_coworker_allowed',
+      text: '已收到并派发后台任务处理，完成后会在这里同步结果。',
+    });
+
+    // Coworker in unauthorized `oc_product` remains blocked.
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_product',
+        senderId: 'ou_coworker',
+        messageId: 'om_coworker_prod_denied',
+        occurredAt: h.now() + 80_000,
+        text: '产品群也能用吗',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(5);
+    expect(feishu.sent.at(-1)!.text).toContain('尚未向群成员开放使用权限');
+
+    // Revoking `oc_eng` blocks coworker immediately without dropping WS.
+    const revokeRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload: makeFeishuConnectionPayload({
+        connectionId,
+        appId: 'cli_group_001',
+        enableGroupAt: true,
+        allowedGroupIds: [],
+      }),
+    });
+    expect(revokeRes.ok).toBe(true);
+    expect(feishu.startCallCount).toBe(1);
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_eng',
+        senderId: 'ou_coworker',
+        messageId: 'om_coworker_after_revoke',
+        occurredAt: h.now() + 85_000,
+        text: '再试一下',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(5);
+  });
+
+  it('forwards GitHub Issue trigger summaries from isolated trigger contexts to configured Feishu group and owner DM', async () => {
+    const otherBotSessionId = 'bot-other-session' as SessionId;
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-triage' as WorkspaceId,
+      machineId: 'machine-triage' as MachineId,
+      userId: 'user-owner-triage',
+      coordinatorId: 'bot-triage-1' as SessionId,
+      botName: 'Issue Triage Bot',
+      botVisibility: 'private',
+      initialNowMs: Date.parse('2026-12-15T12:00:00.000Z'),
+      extraBots: [{ id: 'bot_other' as BotId, sessionId: otherBotSessionId, name: 'Other Bot' }],
+      withGitHubFeed: true,
+      start: true,
+      withFeishu: {
+        remoteBotName: 'Issue Triage Bot',
+        remoteBotId: 'ou_bot_triage',
+        emitConnectedStatus: false,
+        listChats: async () => [{ chatId: 'oc_eng_alerts', title: '研发告警群' }],
+      },
+    });
+    const feishu = h.feishu!;
+
+    const { connectionId } = await connectFeishu(h, {
+      connectionId: 'conn_feishu_triage',
+      appId: 'cli_triage_001',
+      appSecret: 'sec_triage',
+      enableGroupAt: true,
+    });
+
+    // Status discovers joined groups via listChats() before any @Bot traffic.
+    expect((await h.service.handleAction(h.coordinatorId, { kind: 'status' })).knownGroups).toEqual(
+      [expect.objectContaining({ connectionId, chatId: 'oc_eng_alerts', title: '研发告警群' })]
+    );
+
+    await pairFeishuDm(h, { connectionId });
+
+    // Cross-Bot isolation: another Bot cannot point its trigger at this Bot's Feishu connection.
+    const crossBotRes = await h.service.handleAction(otherBotSessionId, {
+      kind: 'upsert',
+      payload: {
+        title: 'Cross-Bot Hijack Attempt',
+        enabled: true,
+        config: SAMPLE_GITHUB_TRIGGER_CONFIG,
+        instruction: 'Summarize issues',
+        policy: {
+          mode: 'summarize_and_notify',
+          maxChildrenPerRun: 2,
+          deliveryTargets: [{ kind: 'connection_chat', connectionId, chatId: 'oc_eng_alerts' }],
+        },
+      },
+    });
+    expect(crossBotRes.ok).toBe(false);
+    expect(crossBotRes.error).toContain('another Bot');
+
+    // Configure GitHub trigger forwarding to both Feishu group and owner DM.
+    const triggerRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_gh_issues',
+        title: 'GitHub · acme/app',
+        enabled: true,
+        config: SAMPLE_GITHUB_TRIGGER_CONFIG,
+        instruction: '总结新 Issue 的核心问题与优先级',
+        policy: {
+          mode: 'summarize_and_notify',
+          maxChildrenPerRun: 2,
+          deliveryTargets: [
+            { kind: 'connection_chat', connectionId, chatId: 'oc_eng_alerts', label: '研发告警群' },
+            { kind: 'connection_owner_dm', connectionId },
+          ],
+        },
+      },
+    });
+    expect(triggerRes.ok).toBe(true);
+
+    h.githubFeed!.enqueue({
+      dedupKey: 'gh:issue:42',
+      subjectKey: 'issue:acme/app#42',
+      eventKind: 'issue.opened',
+      title: 'Login crashes on Safari 18',
+      cleanBody: 'Users hit TypeError on login redirect.',
+      url: 'https://github.com/acme/app/issues/42',
+      externalRefLabel: 'acme/app#42',
+      occurredAt: h.now() + 5_000,
+    });
+    await h.service.handleAction(h.coordinatorId, { kind: 'run_now', triggerId: 'trg_gh_issues' });
+    expect(h.enqueuedSessions).toHaveLength(1);
+    const triggerContextSessionId = h.enqueuedSessions[0]!;
+    expect(triggerContextSessionId).not.toBe(h.coordinatorId);
+    expect(await h.getQueue(h.coordinatorId)).toHaveLength(0);
+
+    await h.settleTurn({
+      sessionId: triggerContextSessionId,
+      turnId: (await h.getQueue(triggerContextSessionId))[0]!.userTurnId!,
+      messageId: 'bm_gh_42',
+      body: '高优先级 Bug：Safari 18 登录跳转触发 TypeError，建议立即排查。',
+      timestampMs: h.now() + 6_000,
+    });
+
+    const sentMessages = feishu.sent.filter((m) => m.kind === 'send');
+    expect(sentMessages).toHaveLength(2);
+    expect(sentMessages[0]!.target).toBe('oc_eng_alerts');
+    expect(sentMessages[0]!.text).toContain('【GitHub · acme/app】');
+    expect(sentMessages[0]!.text).toContain('Safari 18 登录跳转触发 TypeError');
+    expect(sentMessages[0]!.text).toContain('https://github.com/acme/app/issues/42');
+    expect(sentMessages[0]!.card).toEqual({
+      title: 'GitHub · acme/app',
+      tone: 'info',
+      markdown: '高优先级 Bug：Safari 18 登录跳转触发 TypeError，建议立即排查。',
+      links: [{ label: '查看 acme/app#42', url: 'https://github.com/acme/app/issues/42' }],
+      footer: 'Lody Bot · GitHub',
+    });
+    expect(sentMessages[1]!.target).toBe('oc_dm_owner');
+    expect(sentMessages[1]!.text).toBe(sentMessages[0]!.text);
+    expect(sentMessages[1]!.card).toEqual(sentMessages[0]!.card);
+
+    // Idempotent retry does not double-send.
+    const dupRes = await h.service.getConnectionRuntime().deliverProactiveMessage({
+      botSessionId: h.coordinatorId,
+      botId: null,
+      target: { kind: 'connection_chat', connectionId, chatId: 'oc_eng_alerts' },
+      text: sentMessages[0]!.text,
+      idempotencyKey: sentMessages[0]!.idempotencyKey!,
+    });
+    expect(dupRes.ok).toBe(true);
+    expect(feishu.sent.filter((m) => m.kind === 'send')).toHaveLength(2);
+  });
+
+  it('renders interactive card buttons on Feishu and executes bot_prompt callbacks with auth & one-shot protection', async () => {
+    const h = await createTriggerHarness({
+      workspaceId: 'ws-card-cb' as WorkspaceId,
+      machineId: 'machine-card-cb' as MachineId,
+      coordinatorId: 'bot-card-cb' as SessionId,
+      withFlock: false,
+      initialNowMs: Date.parse('2026-12-16T01:30:00.000Z'),
+      start: true,
+      withFeishu: { remoteBotId: 'ou_bot_cb', emitConnectedStatus: false },
+    });
+    const feishu = h.feishu!;
+
+    const { connectionId } = await connectAndPairFeishu(h, {
+      connectionId: 'conn_card_cb',
+      title: 'Feishu · Chief',
+      appId: 'cli_card_cb',
+      appSecret: 'sec_card_cb',
+      enableGroupAt: true,
+      pairMessageId: 'om_pair',
+    });
+
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_user_1',
+        occurredAt: h.now() + 1_000,
+        text: '给我一张决策卡片试试',
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(1);
+    const channelSessionId = h.enqueuedSessions[0]!;
+
+    const sent1 = await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: channelSessionId,
+      messageId: 'bm_decision_1',
+      body: '下面附一张交互卡片测试',
+      card: {
+        kind: 'decision',
+        title: '卡片样式测试',
+        summary: '点任意按钮看看回传是否正常。',
+        actions: [
+          {
+            id: 'act_run',
+            label: '开始排查',
+            tone: 'primary',
+            intent: { kind: 'bot_prompt', prompt: '立即开始排查线上 502 问题' },
+          },
+          {
+            id: 'act_skip',
+            label: '暂不处理',
+            tone: 'danger',
+            intent: { kind: 'bot_prompt', prompt: '先忽略这次告警' },
+          },
+          {
+            id: 'act_desktop',
+            label: '打开设置面板',
+            tone: 'default',
+            intent: { kind: 'client_command', command: 'panel.open' },
+          },
+        ],
+      },
+    });
+    expect(sent1).toBe(true);
+    expect(feishu.sent).toHaveLength(1);
+    const decisionCard = feishu.sent[0]!.card!;
+    expect(decisionCard.title).toBe('卡片样式测试');
+    expect(decisionCard.tone).toBe('warning');
+    expect(decisionCard.buttons?.map((b) => ({ label: b.label, tone: b.tone }))).toEqual([
+      { label: '开始排查', tone: 'primary' },
+      { label: '暂不处理', tone: 'danger' },
+      { label: '打开设置面板', tone: 'default' },
+    ]);
+    const [runToken, skipToken, desktopToken] = decisionCard.buttons!.map((b) => b.token) as [
+      string,
+      string,
+      string,
+    ];
+    expect(runToken).toMatch(/^act_/);
+
+    const clickCard = (
+      operatorId: string,
+      actionToken: string,
+      offsetMs: number,
+      eventId?: string
+    ) =>
+      feishu.emit(
+        makeFeishuCardActionInput({
+          connectionId,
+          operatorId,
+          messageId: 'om_card_sent_1',
+          chatId: 'oc_dm_owner',
+          actionToken,
+          occurredAt: h.now() + offsetMs,
+          ...(eventId ? { eventId } : {}),
+        })
+      );
+
+    // Unauthorized outsider is blocked without consuming the card.
+    const outsiderResp = await clickCard('ou_stranger', runToken, 2_000);
+    expect(outsiderResp?.toast?.type).toBe('warning');
+    expect(outsiderResp?.toast?.content).toContain('权限');
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(1);
+
+    // Desktop-only client_command returns info toast without consuming the card.
+    const desktopResp = await clickCard('ou_owner', desktopToken, 2_500);
+    expect(desktopResp?.toast?.type).toBe('info');
+    expect(desktopResp?.toast?.content).toContain('桌面端');
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(1);
+
+    // Authorized owner click resolves card in-place and enqueues turn in same channel session.
+    const okResp = await clickCard('ou_owner', runToken, 3_000, 'evt_click_1');
+    expect(okResp?.toast).toEqual({ type: 'success', content: '已选择：开始排查' });
+    expect(okResp?.updatedCard?.buttons).toBeUndefined();
+    expect(okResp?.updatedCard?.footer).toBe('✅ 已选择：开始排查');
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(2);
+    const channelQueue = await h.getQueue(channelSessionId);
+    expect(channelQueue).toHaveLength(2);
+    expect(channelQueue[1]!.acpSessionConfig.prompt).toContain('立即开始排查线上 502 问题');
+
+    // Clicking another button on the same resolved card is idempotently ignored.
+    const repeatResp = await clickCard('ou_owner', skipToken, 4_000);
+    expect(repeatResp?.toast).toEqual({ type: 'info', content: '已完成操作：开始排查' });
+    await h.service.awaitPendingWork();
+    expect(h.enqueuedSessions).toHaveLength(2);
+  });
+
+  it('ACKs inbound messages and card actions after SQLite staging before slow lookups/enqueue finish, and rolls back dedup on pre-enqueue failure', async () => {
+    let chatTitleCalls = 0;
+    const chatTitleEntered = createDeferred<void>();
+    const chatTitleGate = createDeferred<string | undefined>();
+    const quoteEntered = createDeferred<void>();
+    const quoteGate = createDeferred<string>();
+
+    const h = await createTriggerHarness({
+      start: true,
+      withFeishu: {
+        remoteBotId: 'ou_bot',
+        emitConnectedStatus: false,
+        getChatTitle: async () => {
+          chatTitleCalls += 1;
+          chatTitleEntered.resolve();
+          return await chatTitleGate.promise;
+        },
+        getMessage: async (messageId) => {
+          quoteEntered.resolve();
+          return {
+            messageId,
+            messageType: 'text',
+            text: await quoteGate.promise,
+            senderId: 'ou_owner',
+            senderType: 'user',
+          };
+        },
+      },
+    });
+    const feishu = h.feishu!;
+
+    const { connectionId } = await connectAndPairFeishu(h, {
+      connectionId: 'conn_async_ack',
+      appId: 'cli_async_ack',
+      appSecret: 'sec_async_ack',
+      enableGroupAt: true,
+      allowedGroupIds: ['oc_slow'],
+      chatId: 'oc_dm',
+      pairMessageId: 'om_pair_ack',
+    });
+
+    const findGroupSession = () => h.findChannelContextSession(connectionId, 'group:t1:oc_slow');
+    const slowGroupMsg = makeFeishuMessageInput({
+      connectionId,
+      chatType: 'group',
+      chatId: 'oc_slow',
+      messageId: 'om_slow_group_1',
+      eventId: 'evt_slow_group_1',
+      occurredAt: h.now() + 1_000,
+      text: 'hello slow group',
+      mentionedBot: true,
+    });
+
+    // 1. Group message ACK resolves before gated getChatTitle; retry is deduped immediately.
+    expect(await feishu.emit(slowGroupMsg)).toBeUndefined();
+    await chatTitleEntered.promise;
+    expect(findGroupSession()).toBeUndefined();
+
+    await feishu.emit(slowGroupMsg);
+    expect(chatTitleCalls).toBe(1);
+
+    chatTitleGate.resolve('慢速群');
+    await h.service.awaitPendingWork();
+    const groupSession = findGroupSession()!;
+    expect(groupSession.title).toBe('Feishu Group · 慢速群');
+    const groupDoc = await h.getDoc(groupSession.id);
+    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
+
+    // 2. Quoted message ACK resolves before gated getMessage, then enqueues cleanly after release.
+    const quoteAck = await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_slow',
+        parentMessageId: 'om_quoted_slow',
+        messageId: 'om_slow_quote_2',
+        eventId: 'evt_slow_quote_2',
+        occurredAt: h.now() + 2_000,
+        text: 'check this quote',
+        mentionedBot: true,
+      })
+    );
+    expect(quoteAck).toBeUndefined();
+    await quoteEntered.promise;
+    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
+
+    quoteGate.resolve('quoted slow payload');
+    await h.service.awaitPendingWork();
+    const mqAfterQuote = await h.getQueue(groupSession.id);
+    expect(mqAfterQuote).toHaveLength(2);
+    expect(parseChannelPrompt(mqAfterQuote[1]!.acpSessionConfig.prompt)?.quotedMessage?.text).toBe(
+      'quoted slow payload'
+    );
+
+    // 3. Failure before pushMessageQueue succeeds releases SQLite dedup so a retry queues cleanly.
+    const origPush = groupDoc.pushMessageQueue.bind(groupDoc);
+    let failOnce = true;
+    groupDoc.pushMessageQueue = (async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient queue write failure');
+      }
+      return await origPush(...args);
+    }) as typeof groupDoc.pushMessageQueue;
+
+    const retryableMsg = makeFeishuMessageInput({
+      connectionId,
+      chatType: 'group',
+      chatId: 'oc_slow',
+      messageId: 'om_retryable_3',
+      eventId: 'evt_retryable_3',
+      occurredAt: h.now() + 3_000,
+      text: 'retry after transient failure',
+      mentionedBot: true,
+    });
+    await feishu.emit(retryableMsg);
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(groupSession.id)).toHaveLength(2);
+
+    await feishu.emit(retryableMsg);
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(groupSession.id)).toHaveLength(3);
+    groupDoc.pushMessageQueue = origPush;
+
+    // 4. Card action returns toast + updatedCard synchronously before slow Loro lookup settles.
+    await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: groupSession.id,
+      messageId: 'bm_slow_card',
+      body: 'confirm?',
+      card: {
+        kind: 'decision',
+        title: 'Async Card',
+        actions: [
+          {
+            id: 'go',
+            label: '立即执行',
+            tone: 'primary',
+            intent: { kind: 'bot_prompt', prompt: 'run async card action' },
+          },
+        ],
+      },
+    });
+    const token = feishu.sent[0]!.card!.buttons![0]!.token;
+
+    const origGetDocMeta = h.repo.getDocMeta.bind(h.repo);
+    const cardMetaEntered = createDeferred<void>();
+    const cardMetaGate = createDeferred<void>();
+    let gateCardMeta = true;
+    h.repo.getDocMeta = async (room) => {
+      if (gateCardMeta && room === getSessionRoomId(groupSession.id)) {
+        gateCardMeta = false;
+        cardMetaEntered.resolve();
+        await cardMetaGate.promise;
+      }
+      return await origGetDocMeta(room);
+    };
+
+    const cardResp = await feishu.emit(
+      makeFeishuCardActionInput({
+        connectionId,
+        operatorId: 'ou_owner',
+        messageId: 'om_r_1',
+        chatId: 'oc_slow',
+        actionToken: token,
+        occurredAt: h.now() + 4_000,
+      })
+    );
+    expect(cardResp?.toast).toEqual({ type: 'success', content: '已选择：立即执行' });
+    expect(cardResp?.updatedCard?.footer).toBe('✅ 已选择：立即执行');
+    await cardMetaEntered.promise;
+    expect(await h.getQueue(groupSession.id)).toHaveLength(3);
+
+    // Duplicate click while async follow-up is paused is rejected immediately from SQLite claim.
+    const dupCardResp = await feishu.emit(
+      makeFeishuCardActionInput({
+        connectionId,
+        operatorId: 'ou_owner',
+        messageId: 'om_r_1',
+        chatId: 'oc_slow',
+        actionToken: token,
+        occurredAt: h.now() + 4_001,
+      })
+    );
+    expect(dupCardResp?.toast).toEqual({ type: 'info', content: '已完成操作：立即执行' });
+
+    cardMetaGate.resolve();
+    await h.service.awaitPendingWork();
+    h.repo.getDocMeta = origGetDocMeta;
+    const mqAfterCard = await h.getQueue(groupSession.id);
+    expect(mqAfterCard).toHaveLength(4);
+    expect(mqAfterCard[3]!.acpSessionConfig.prompt).toContain('run async card action');
+  });
+});

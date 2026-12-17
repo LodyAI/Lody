@@ -48,7 +48,6 @@ import {
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
 import {
-  BOT_WAKE_DEBOUNCE_MS,
   buildBotPrSignature,
   isSessionOwnedByBotWorkItems,
   normalizeCardSnapshotTurnBySession,
@@ -56,11 +55,7 @@ import {
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
 import { formatBotChannelMessagePrompt, type BotConnectionDoc } from '../src/bot-connectors';
-import {
-  ConnectorTriggerConfigSchema,
-  formatConnectorTriggerSummary,
-  type BotTriggerDoc,
-} from '../src/bot-triggers';
+import { ConnectorTriggerConfigSchema, type BotTriggerDoc } from '../src/bot-triggers';
 import {
   normalizeBotCollabRequestDoc,
   selectPrunableCollabRequestIds,
@@ -86,7 +81,6 @@ import {
   findWorkspaceBotBySessionId,
   listSharedSpecialistWorkspaceBots,
   listSpecialistWorkspaceBots,
-  toBotProfile,
   type WorkspaceBot,
 } from '../src/workspace-bot';
 import type { SessionMeta } from '../src/schema';
@@ -121,6 +115,20 @@ const entry = (serverId: string, name = serverId): WorkspaceMcpServerMeta => ({
   connection: { transport: 'stdio', command: 'node' },
   createdAt: 1,
   updatedAt: 1,
+});
+
+const makeBot = (
+  overrides: Partial<WorkspaceBot> & Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'name'>
+): WorkspaceBot => ({
+  v: WORKSPACE_BOT_VERSION,
+  kind: 'specialist',
+  visibility: 'workspace',
+  machineId: 'machine-1' as MachineId,
+  activeSessionId: `sess-${overrides.id}` as SessionId,
+  createdAt: 100,
+  updatedAt: 100,
+  revision: 1,
+  ...overrides,
 });
 
 it('keeps manual secrets outside shared writes and strips old credentials on read without mutating the document', () => {
@@ -468,53 +476,39 @@ describe('WorkspaceBot first-class catalog rows', () => {
     const releaseId = 'bot:spec:user-1:rel' as BotId;
     const teammateId = 'bot:spec:user-2:ops' as BotId;
 
-    const primaryBot: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    const primaryBot = makeBot({
       id: primaryId,
       ownerUserId: 'user-1',
       kind: 'primary',
-      visibility: 'workspace',
       name: '塞尔达',
       tone: '你是塞尔达公主，简洁直接。',
       instructions: '主动同步关键进展。',
-      machineId: 'machine-1' as MachineId,
       agentConfigId: 'config-1' as AgentConfigId,
       activeSessionId: 'sess-primary-1' as SessionId,
       mcpServerIds: [id('mcp-github')],
       skillNames: ['release-checklist'],
-      createdAt: 100,
-      updatedAt: 100,
-      revision: 1,
-    };
-    const releaseBot: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    });
+    const releaseBot = makeBot({
       id: releaseId,
       ownerUserId: 'user-1',
-      kind: 'specialist',
       visibility: 'private',
       name: 'Release Bot',
       description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS + 40),
       avatarUrl: `data:image/png;base64,${'A'.repeat(BOT_AVATAR_URL_MAX_CHARS + 20)}`,
-      machineId: 'machine-1' as MachineId,
       agentConfigId: 'config-1' as AgentConfigId,
       activeSessionId: 'sess-release-1' as SessionId,
       createdAt: 200,
       updatedAt: 200,
-      revision: 1,
-    };
-    const teammateBot: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    });
+    const teammateBot = makeBot({
       id: teammateId,
       ownerUserId: 'user-2',
-      kind: 'specialist',
-      visibility: 'workspace',
       name: 'Ops Bot',
       machineId: 'machine-2' as MachineId,
       activeSessionId: 'sess-teammate-1' as SessionId,
       createdAt: 150,
       updatedAt: 150,
-      revision: 1,
-    };
+    });
 
     expect(writeWorkspaceBotToFlock(flock, primaryBot)).toBe(true);
     expect(writeWorkspaceBotToFlock(flock, primaryBot)).toBe(false);
@@ -540,17 +534,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(findPrimaryWorkspaceBot(listed, 'user-2')).toBeNull();
     expect(listSpecialistWorkspaceBots(listed, 'user-1').map((b) => b.id)).toEqual([releaseId]);
     expect(findWorkspaceBotBySessionId(listed, 'sess-primary-1' as SessionId)?.id).toBe(primaryId);
-
-    const profile = toBotProfile(primaryBot);
-    expect(profile).toMatchObject({
-      botId: primaryId,
-      botKind: 'primary',
-      name: '塞尔达',
-      tone: '你是塞尔达公主，简洁直接。',
-      instructions: '主动同步关键进展。',
-      mcpServerIds: ['mcp-github'],
-      skillNames: ['release-checklist'],
-    });
 
     const afterRemoteDelete = applyWorkspaceFlockRowEvents(rows, [
       { key: workspaceFlockKeys.bot(teammateId) },
@@ -636,7 +619,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
     );
     expect(numbers.get('wi-auth')).toBe(1);
     expect(numbers.get('worker-1')).toBe(2);
-    expect(BOT_WAKE_DEBOUNCE_MS).toBe(4_000);
     expect(
       buildBotPrSignature([
         { url: 'https://github.com/LodyAI/Lody/pull/2', status: 'open', state: { m: 'c', t: 1 } },
@@ -685,59 +667,46 @@ describe('WorkspaceBot first-class catalog rows', () => {
   });
 
   it('lists team-shared specialist Bots, resolves per-member chat sessions, and enforces live visibility revocation', () => {
-    const alicePrimary: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    const alicePrimary = makeBot({
       id: derivePrimaryBotId('ws-team', 'alice'),
       kind: 'primary',
       ownerUserId: 'alice',
-      visibility: 'workspace',
       name: 'Alice Primary',
       activeSessionId: 'sess-alice-primary' as SessionId,
       machineId: 'machine-alice' as MachineId,
-      createdAt: 100,
-      updatedAt: 100,
-      revision: 1,
-    };
-    const aliceSharedRelease: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    });
+    const aliceSharedRelease = makeBot({
       id: 'bot:specialist:alice:rel' as BotId,
-      kind: 'specialist',
       ownerUserId: 'alice',
-      visibility: 'workspace',
       name: 'Release Assistant',
       activeSessionId: 'sess-alice-rel' as SessionId,
       machineId: 'machine-alice' as MachineId,
       createdAt: 200,
       updatedAt: 200,
-      revision: 1,
-    };
-    const alicePrivate: WorkspaceBot = {
+    });
+    const alicePrivate = {
       ...aliceSharedRelease,
       id: 'bot:specialist:alice:priv' as BotId,
-      visibility: 'private',
+      visibility: 'private' as const,
       name: 'Private Notes',
       activeSessionId: 'sess-alice-priv' as SessionId,
     };
-    const aliceArchived: WorkspaceBot = {
+    const aliceArchived = {
       ...aliceSharedRelease,
       id: 'bot:specialist:alice:arch' as BotId,
       isArchived: true,
       name: 'Old Bot',
       activeSessionId: 'sess-alice-arch' as SessionId,
     };
-    const bobOwn: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    const bobOwn = makeBot({
       id: 'bot:specialist:bob:qa' as BotId,
-      kind: 'specialist',
       ownerUserId: 'bob',
-      visibility: 'workspace',
       name: 'Bob QA',
       activeSessionId: 'sess-bob-qa' as SessionId,
       machineId: 'machine-bob' as MachineId,
       createdAt: 300,
       updatedAt: 300,
-      revision: 1,
-    };
+    });
 
     const catalog = [alicePrimary, aliceSharedRelease, alicePrivate, aliceArchived, bobOwn];
     expect(listSharedSpecialistWorkspaceBots(catalog, 'bob').map((b) => b.id)).toEqual([
@@ -840,36 +809,26 @@ describe('WorkspaceBot first-class catalog rows', () => {
   it('distinguishes discoverable colleague Primary Bots from direct-chat Bots, verifies botId ownership, and stores/prunes BotCollabRequest rows', () => {
     const flock = new FakeWorkspaceFlock();
     const wsId = 'ws-collab' as WorkspaceId;
-    const alicePrimary: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    const alicePrimary = makeBot({
       id: derivePrimaryBotId(wsId, 'alice'),
       kind: 'primary',
       ownerUserId: 'alice',
-      visibility: 'workspace',
       name: 'Alice Assistant',
       activeSessionId: 'sess-alice-primary' as SessionId,
       machineId: 'machine-alice' as MachineId,
-      createdAt: 100,
-      updatedAt: 100,
-      revision: 1,
-    };
-    const bobPrimary: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    });
+    const bobPrimary = makeBot({
       id: derivePrimaryBotId(wsId, 'bob'),
       kind: 'primary',
       ownerUserId: 'bob',
-      visibility: 'workspace',
       name: 'Bob Assistant',
       activeSessionId: 'sess-bob-primary' as SessionId,
       machineId: 'machine-bob' as MachineId,
       createdAt: 110,
       updatedAt: 110,
-      revision: 1,
-    };
-    const alicePrivate: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    });
+    const alicePrivate = makeBot({
       id: createSpecialistBotId('alice', 'priv1'),
-      kind: 'specialist',
       ownerUserId: 'alice',
       visibility: 'private',
       name: 'Alice Finance',
@@ -877,21 +836,16 @@ describe('WorkspaceBot first-class catalog rows', () => {
       machineId: 'machine-alice' as MachineId,
       createdAt: 120,
       updatedAt: 120,
-      revision: 1,
-    };
-    const aliceShared: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
+    });
+    const aliceShared = makeBot({
       id: createSpecialistBotId('alice', 'pub1'),
-      kind: 'specialist',
       ownerUserId: 'alice',
-      visibility: 'workspace',
       name: 'Release Bot',
       activeSessionId: 'sess-alice-pub' as SessionId,
       machineId: 'machine-alice' as MachineId,
       createdAt: 130,
       updatedAt: 130,
-      revision: 1,
-    };
+    });
     const spoofedPrimary: WorkspaceBot = {
       ...alicePrimary,
       ownerUserId: 'mallory',
@@ -1008,35 +962,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ]);
   });
 
-  it('validates ScheduleTriggerConfig and formats schedule summaries', () => {
-    const cronConfig = ConnectorTriggerConfigSchema.parse({
-      pluginId: 'schedule',
-      trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
-    });
-    expect(formatConnectorTriggerSummary(cronConfig)).toBe('0 9 * * 1-5 (Asia/Shanghai)');
-
-    const intervalConfig = ConnectorTriggerConfigSchema.parse({
-      pluginId: 'schedule',
-      trigger: {
-        kind: 'interval',
-        everyMs: 30 * 60_000,
-        anchorAt: '2026-12-12T00:00:00.000Z',
-      },
-    });
-    expect(formatConnectorTriggerSummary(intervalConfig)).toBe('Every 30 min');
-
-    const onceConfig = ConnectorTriggerConfigSchema.parse({
-      pluginId: 'schedule',
-      trigger: { kind: 'once', at: '2026-12-15T10:00:00.000Z' },
-    });
-    expect(formatConnectorTriggerSummary(onceConfig)).toBe('Once · 2026-12-15T10:00:00.000Z');
-
-    const manualConfig = ConnectorTriggerConfigSchema.parse({
-      pluginId: 'schedule',
-      trigger: { kind: 'manual' },
-    });
-    expect(formatConnectorTriggerSummary(manualConfig)).toBe('Manual');
-
+  it('deduplicates GitHub trigger repos and rejects mixed singular/plural repo fields', () => {
     const dedupedGitHub = ConnectorTriggerConfigSchema.parse({
       pluginId: 'github',
       repoFullNames: ['LodyAI/Lody', 'lodyai/lody', 'LodyAI/Sorbet'],

@@ -91,10 +91,6 @@ function createScopedDraftStore<K extends string, V>(options: {
         /** Ignore unavailable or quota-full storage while keeping in-memory state. */
       }
     },
-    clear(): void {
-      memoryCache.clear();
-      storageKeys.clear();
-    },
   };
 }
 
@@ -180,10 +176,4 @@ export function writeBotThreadDraft(
     workspaceId ? botThreadDraftKey(workspaceId, coordinatorSessionId, threadRootId) : null,
     draft
   );
-}
-
-/** Reset in-memory coordinator draft caches in tests to simulate a cold reload. */
-export function evictBotComposerMemoryDraftsForTest(): void {
-  replyDraftStore.clear();
-  threadDraftStore.clear();
 }

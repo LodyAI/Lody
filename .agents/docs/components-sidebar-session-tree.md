@@ -176,8 +176,10 @@ separate one to make.
 
 ## Proposed: projects as the sidebar unit
 
-The sidebar's unit is the conversation today. A proposal to list projects instead, with
-a coordinator conversation and a board of its child conversations inside each project, is
-recorded in the
+The sidebar's main session tree still uses the conversation as its unit, while the
+Bot workspace model has since been implemented alongside it (Primary and Specialist Bot
+sidebar entries, Bot views, and task boards; see
+[Bot UI rules](../../packages/components/src/components/bot/AGENTS.md) and the
+[Bot workspace collaboration draft](../../specs/bot-workspace-collaboration.md)).
+The earlier proposal to list projects instead is recorded in the
 [project mode note](../notes/proposed/feature/2026-11-11-project-coordinator-mode.md).
-Nothing in it is implemented.

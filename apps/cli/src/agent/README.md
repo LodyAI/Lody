@@ -602,9 +602,16 @@ conversation that sends a client system prompt. `AgentClient` receives it as the
 `systemPrompt: { mode: 'append', content: [{ type: 'text', text }] }` on every
 `session/new`, `session/load`, `session/resume` and `session/fork`, including
 edit-and-resend replacements, because adapters persist it only on some paths. Append
-keeps the provider's own instructions, tools and permissions. The prompt text is
-[`bot/bot-system-prompt.md`](../bot/bot-system-prompt.md),
-sent verbatim.
+keeps the provider's own instructions, tools and permissions. `resolveBotSystemPrompt`
+in [`bot/bot-system-prompt.ts`](../bot/bot-system-prompt.ts) assembles a layered prompt
+from Identity & Voice (configured `name` and `tone`, falling back to `DEFAULT_BOT_NAME`
+and `DEFAULT_BOT_TONE`), optional Bot Scope & Capabilities and user Working Instructions,
+and the context-specific runtime protocol — [`bot-system-prompt.md`](../bot/bot-system-prompt.md)
+for interactive `chat`, [`bot-trigger-system-prompt.md`](../bot/bot-trigger-system-prompt.md)
+for `trigger`, [`bot-collab-request-system-prompt.md`](../bot/bot-collab-request-system-prompt.md)
+for `collab_request`, and [`bot-channel-system-prompt.md`](../bot/bot-channel-system-prompt.md)
+for `channel` — plus a trailing voice reminder for non-background (`chat` and `channel`)
+contexts.
 
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.

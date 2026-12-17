@@ -1,6 +1,6 @@
 # Desktop E2E specs
 
-The active suite contains 32 scenarios: 6 `@P0` smoke journeys and 26 `@P1` deeper journeys.
+The active suite contains 33 scenarios: 6 `@P0` smoke journeys and 27 `@P1` deeper journeys.
 
 Every spec runs against the real built OSS Electron desktop and bundled CLI via Playwright Test ([`playwright.config.ts`](../../playwright.config.ts)). Non-onboarding scenarios enter the workspace directly (`forceOnboarding: false`) and seed prerequisite agents/projects through the unpackaged `LODY_E2E=1` bridge (`window.__LODY_E2E_BRIDGE__`) backed by production atoms/commands, while simulating only external ACP wires through [`ScriptedAcpServer`](../harness/scripted-acp-server.ts).
 
@@ -8,6 +8,7 @@ Every spec runs against the real built OSS Electron desktop and bundled CLI via 
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | [`agent-provider-lifecycle.spec.ts`](./agent-provider-lifecycle.spec.ts)   | `LODY-AGENT-001` custom command provider validation, CRUD, isolated dispatch, deletion      |
 | [`agent-role.spec.ts`](./agent-role.spec.ts)                               | `LODY-ROLE-001` Agent Role target freezing into a Session and cleanup                       |
+| [`bot-lifecycle.spec.ts`](./bot-lifecycle.spec.ts)                         | `LODY-BOT-001` Bot beta flags, onboarding custom-agent filter, and sidebar Bots collapse    |
 | [`conversation-context-copy.spec.ts`](./conversation-context-copy.spec.ts) | `LODY-CONTEXT-001` Markdown context export across message boundaries and streaming cancel   |
 | [`desktop-windows.spec.ts`](./desktop-windows.spec.ts)                     | `LODY-WINDOW-001` (`@P0`) multiple workspace windows sharing isolated sync caches           |
 | [`lifecycle.spec.ts`](./lifecycle.spec.ts)                                 | `LODY-SESSION-001` (`@P0`), `LODY-REVIEW-001`, `LODY-WORK-001` (`@P0`) lifecycle & cleanup  |
