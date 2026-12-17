@@ -664,6 +664,58 @@ describe('workspace-presence-transport', () => {
           vi.useRealTimers();
         }
       });
+
+      it('skips UI snapshot delivery on local viewing mutations while still delivering remote imports', async () => {
+        const store = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        const peer = new EphemeralStore(LODY_PRESENCE_TTL_MS);
+        const transport = new FakePresenceTransport();
+        const snapshots: LodyPresenceStateMap[] = [];
+        const presence = new WorkspacePresenceTransport({
+          workspaceId: 'workspace-1' as WorkspaceId,
+          createStore: () => store,
+          createTransport: () => transport,
+          onSnapshot: (states) => snapshots.push(states),
+        });
+        try {
+          presence.start({ baseUrl: 'https://streams.example.test', auth: async () => 'token' });
+          transport.resolve({ ok: true, value: { unsubscribe: vi.fn() } } as JoinResult);
+          await flush();
+          transport.emitStatus('joined');
+          const countAfterJoin = snapshots.length;
+
+          // Local viewing publish/switch/clear must update the store without
+          // triggering redundant UI snapshot cascades.
+          presence.publishSessionViewing({ sessionId: 'session-1' as SessionId, userId: 'user-1' });
+          presence.publishSessionViewing({ sessionId: 'session-2' as SessionId, userId: 'user-1' });
+          expect(
+            Object.values(parseLodyPresenceStates(store.getAllStates())).filter(
+              (state) => state.kind === 'session-viewing'
+            )
+          ).toMatchObject([{ sessionId: 'session-2', userId: 'user-1' }]);
+          expect(snapshots.length).toBe(countAfterJoin);
+
+          // Remote presence imports still deliver snapshots immediately.
+          const remoteKey = getLodySessionPresenceKey(
+            'session-remote' as SessionId,
+            'instance-remote' as LodyPresenceInstanceId
+          );
+          peer.set(remoteKey, {
+            kind: 'session',
+            sessionId: 'session-remote',
+            machineId: 'machine-remote',
+            instanceId: 'instance-remote',
+            status: SessionStatusFactory.initializing(),
+            updatedAt: Date.now(),
+          });
+          store.apply(peer.encode(remoteKey));
+          expect(snapshots.length).toBe(countAfterJoin + 1);
+          expect(snapshots.at(-1)?.[remoteKey]).toBeDefined();
+
+          await presence.stop();
+        } finally {
+          await presence.stop();
+        }
+      });
     });
 
     describe('publishDesktopForeground', () => {

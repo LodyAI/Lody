@@ -51,11 +51,10 @@ import {
 import type { SessionSendState } from '@/lib/session-send-status';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import type { PrStatus, SessionPullRequestCiState } from '@lody/shared';
-import { Tooltip } from '@lody/ui/tooltip';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import * as stylex from '@stylexjs/stylex';
 import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
-import { ContextMenu } from '@lody/ui/context-menu';
 import { Skeleton } from '@lody/ui/skeleton';
 import {
   getGitHostPresentation,
