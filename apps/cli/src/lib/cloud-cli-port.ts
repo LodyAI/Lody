@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { hostname, type as osType, release as osRelease } from 'node:os';
 import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
@@ -550,7 +552,10 @@ export function createCloudE2eePort(
       const streamId = getLoroStreamIdForDocId(input.workspaceId as WorkspaceId, input.docId);
       const streams = new StreamsClient({
         url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
-        fetch: fetchImpl,
+        fetch: createStreamsAttribution(cliStreamsHost, {
+          target: token.gatewayBaseUrl,
+          fetch: fetchImpl,
+        }).fetch as typeof fetch,
         auth: token.token,
       });
       const result = await streams.readBackwardMessages({

@@ -1,3 +1,4 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { decodeE2eeIntentRecord } from '@lody/shared';
@@ -2043,6 +2044,7 @@ async function openWorkspaceOwned(
         DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
       );
       return createLoroStreamsJsonStreamClient({
+        host: cliStreamsHost,
         bucketId,
         getBaseUrl: provider.getGatewayBaseUrl,
         getToken: () => Effect.runPromise(provider.getToken()),

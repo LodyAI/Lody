@@ -1,3 +1,5 @@
+import { rendererStreamsHost } from '../lib/streams-host';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import {
   EphemeralStoreAdaptor,
   EphemeralStreamCrdt,
@@ -301,6 +303,10 @@ export abstract class EphemeralRoomTransport<
     return new EphemeralStreamCrdt({
       ...(args.webSocket ? { webSocket: args.webSocket } : {}),
       streamUrl: args.streamUrl,
+      fetch: createStreamsAttribution(rendererStreamsHost(), {
+        target: args.streamUrl,
+        wsTarget: args.webSocket?.url,
+      }).fetch,
       auth: args.auth,
       adaptor: EphemeralStoreAdaptor(args.store as unknown as EphemeralStore),
     });

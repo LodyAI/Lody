@@ -1,0 +1,19 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1046,6 +1046,7 @@
+ 			const timeoutMs = input.live === "long-poll" ? this.longPollDeadlineMs() : this.timeoutConfig.connectTimeoutMs;
+ 			const phase = input.live === "long-poll" ? "poll" : "connect";
+ 			const response = await this.http.fetchAuthorized(requestUrl, {
++				...(input.loroWsCatchup && { loroWsCatchup: true }),
+ 				method: "GET",
+ 				headers: this.mergeHeaders(input.headers),
+ 				signal: input.signal
+@@ -1705,6 +1706,7 @@
+ 		let attempt = 0;
+ 		for (;;) {
+ 			const result = await this.readOnce({
++				loroWsCatchup: true,
+ 				offset,
+ 				signal
+ 			});

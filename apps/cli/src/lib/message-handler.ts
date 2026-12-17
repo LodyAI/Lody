@@ -1,3 +1,4 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { PluginTurnEvents } from '../plugins/session-turn-events';
 import { bindDaemonCommands } from '../plugins/workflow/daemon-command-runtime';
 import {
@@ -4601,6 +4602,7 @@ export class MessageHandler {
       const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
+            host: cliStreamsHost,
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
             ...(authCallback ? { auth: authCallback } : {}),

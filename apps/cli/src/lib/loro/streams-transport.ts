@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { ProcessDocumentRemoteCursorStore } from './sqlite-repo-store';
 import { createWorkspaceStreamsTransportAdapter } from '@lody/shared/workspace-streams-persistence';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
@@ -106,13 +108,25 @@ export async function createCliStreamsTransport(args: {
   const tokenProvider = args.tokenProvider;
   const gatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(tokenProvider);
   const auth = tokenProvider.createAuthCallback();
-  const basePersistence = createRepoStreamsPersistence(args.repo, {
-    documentRemoteCursorStore: args.documentRemoteCursorStore,
-  });
   const processDocumentCursors =
     args.documentRemoteCursorStore instanceof ProcessDocumentRemoteCursorStore
       ? args.documentRemoteCursorStore
       : null;
+  const shardUrls = getLoroStreamsShardUrls(gatewayBaseUrl, tokenProvider.getShardHostSuffix());
+  const attribution = createStreamsAttribution(cliStreamsHost, {
+    target: gatewayBaseUrl,
+    shardUrls,
+  });
+  const basePersistence = createRepoStreamsPersistence(args.repo, {
+    documentRemoteCursorStore: processDocumentCursors
+      ? {
+          load: (url) =>
+            processDocumentCursors.load(url, (reason) => attribution.cursor(url, reason)),
+          save: (cursor) => processDocumentCursors.save(cursor),
+          delete: (url) => processDocumentCursors.delete(url),
+        }
+      : args.documentRemoteCursorStore,
+  });
   const basePersistDoc = basePersistence.persistDoc;
   const persistence =
     processDocumentCursors && basePersistDoc
@@ -171,7 +185,8 @@ export async function createCliStreamsTransport(args: {
               args.webSocketAuth ?? createLoroStreamsWebSocketAuth(auth)
             ),
             baseUrl: gatewayBaseUrl,
-            shardUrls: getLoroStreamsShardUrls(gatewayBaseUrl, tokenProvider.getShardHostSuffix()),
+            shardUrls,
+            fetch: attribution.fetch,
             snapshotUpload:
               content.mode === 'protected'
                 ? content.snapshotUpload
@@ -199,6 +214,7 @@ export async function createCliStreamsTransport(args: {
         ),
       {
         auth,
+        attribution,
         owner: args.incompleteRecoveryScope ?? args.repo,
         persistence,
         recoverFlockCheckpointsOnTimeout: true,

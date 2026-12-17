@@ -1,3 +1,5 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import {
   EphemeralStoreAdaptor,
   EphemeralStreamCrdt,
@@ -123,6 +125,10 @@ export class CliMachineMonitorRuntime {
     // Relies on EphemeralStreamCrdt default retry.maxAttempts: Infinity for self-healing.
     this.transport = new EphemeralStreamCrdt({
       streamUrl: toLodyMachineMonitorStreamUrl(durableStreamUrl),
+      fetch: createStreamsAttribution(cliStreamsHost, {
+        target: durableStreamUrl,
+        wsTarget: streamsOptions.streamsBaseUrl,
+      }).fetch,
       auth: streamsOptions.auth,
       ...loroStreamsWebSocketOptions(
         resolveCliLoroStreamsWebSocketEnabled(
