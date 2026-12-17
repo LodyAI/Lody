@@ -1782,7 +1782,14 @@ export type BotCollabRequestNoticeMeta = {
   readonly toBotName: string;
   readonly toOwnerUserId: string;
   readonly toOwnerName?: string;
+  readonly direction?: 'outgoing' | 'incoming';
+  readonly fromUserId?: string;
+  readonly fromUserName?: string;
   readonly prompt: string;
+  readonly status?: import('./bot-requests').BotCollabRequestStatus;
+  readonly replyText?: string;
+  readonly rejectionReason?: string;
+  readonly error?: string;
   readonly createdAt: number;
 };
 

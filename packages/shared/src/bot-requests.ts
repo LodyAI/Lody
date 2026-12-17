@@ -49,6 +49,13 @@ export type BotCollabRequestDoc = {
   readonly prompt: string;
   readonly status: BotCollabRequestStatus;
   readonly reviewBeforeSend?: boolean;
+  /**
+   * When true, the requester's Primary Bot daemon automatically enqueues one
+   * idempotent factual wake turn on `fromSessionId` once the request settles
+   * (`completed`, `rejected`, or `failed`). Set for agent-initiated
+   * `lody_bot_request(action: "send")`; omitted for direct user `@` mentions.
+   */
+  readonly wakeOnSettle?: boolean;
   /** Isolated one-shot execution session ID on the owner's machine (never owner's private chat). */
   readonly executionSessionId?: SessionId;
   /** Final owner-approved reply returned to the requester. */
@@ -224,6 +231,7 @@ export const normalizeBotCollabRequestDoc = (
     prompt,
     status,
     ...(r.reviewBeforeSend === true ? { reviewBeforeSend: true } : {}),
+    ...(r.wakeOnSettle === true ? { wakeOnSettle: true } : {}),
     ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
     ...(replyText ? { replyText } : {}),
     ...(rejectionReason ? { rejectionReason } : {}),
@@ -259,3 +267,122 @@ export const selectPrunableCollabRequestIds = (
   if (settled.length <= limit) return [];
   return settled.slice(limit).map((item) => item.id);
 };
+
+export type BotCollabResultWakeStatus = 'completed' | 'rejected' | 'failed';
+
+export type BotCollabResultWakePayload = {
+  readonly requestId: string;
+  readonly toBotId: BotId;
+  readonly toBotName: string;
+  readonly toOwnerUserId: string;
+  readonly toOwnerName?: string;
+  readonly status: BotCollabResultWakeStatus;
+  readonly prompt: string;
+  readonly replyText?: string;
+  readonly rejectionReason?: string;
+  readonly error?: string;
+};
+
+export type ParsedBotCollabResultWake = {
+  readonly requestId: string;
+  readonly toBotId: BotId;
+  readonly toBotName?: string;
+  readonly toOwnerUserId?: string;
+  readonly toOwnerName?: string;
+  readonly status: BotCollabResultWakeStatus;
+};
+
+const COLLAB_RESULT_WAKE_OPEN = '<bot_collab_result_wake>';
+const COLLAB_RESULT_WAKE_CLOSE = '</bot_collab_result_wake>';
+const VALID_WAKE_STATUSES = new Set<string>(['completed', 'rejected', 'failed']);
+const COLLAB_WAKE_TAG_RE =
+  /<(\/?)(bot_collab_result_wake|original_prompt|colleague_reply|rejection_reason|error)\b/gi;
+
+const sanitizeWakeHeaderLine = (value: string | undefined, maxLen: number): string | undefined => {
+  const collapsed = value?.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+  if (!collapsed) return undefined;
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
+};
+
+const escapeWakeSectionBody = (value: string): string =>
+  value.replace(COLLAB_WAKE_TAG_RE, '&lt;$1$2');
+
+/**
+ * Formats a strictly factual synthetic wake message delivered to the requester's
+ * Primary Bot once an agent-initiated colleague collaboration request settles.
+ * Hidden from the human chat stream via `parseBotCollabResultWakePrompt`.
+ */
+export function buildBotCollabResultWakePrompt(payload: BotCollabResultWakePayload): string {
+  const toBotName = sanitizeWakeHeaderLine(payload.toBotName, BOT_COLLAB_REQUEST_NAME_MAX_CHARS);
+  const toOwnerName = sanitizeWakeHeaderLine(
+    payload.toOwnerName,
+    BOT_COLLAB_REQUEST_NAME_MAX_CHARS
+  );
+  const lines = [
+    COLLAB_RESULT_WAKE_OPEN,
+    `request_id: ${payload.requestId}`,
+    `to_bot_id: ${payload.toBotId}`,
+    ...(toBotName ? [`to_bot_name: ${toBotName}`] : []),
+    `to_owner_user_id: ${payload.toOwnerUserId}`,
+    ...(toOwnerName ? [`to_owner_name: ${toOwnerName}`] : []),
+    `status: ${payload.status}`,
+    '<original_prompt>',
+    escapeWakeSectionBody(payload.prompt),
+    '</original_prompt>',
+  ];
+  if (payload.status === 'completed' && payload.replyText?.trim()) {
+    lines.push('<colleague_reply>', escapeWakeSectionBody(payload.replyText), '</colleague_reply>');
+  } else if (payload.status === 'rejected' && payload.rejectionReason?.trim()) {
+    lines.push(
+      '<rejection_reason>',
+      escapeWakeSectionBody(payload.rejectionReason),
+      '</rejection_reason>'
+    );
+  } else if (payload.status === 'failed' && payload.error?.trim()) {
+    lines.push('<error>', escapeWakeSectionBody(payload.error), '</error>');
+  }
+  lines.push(COLLAB_RESULT_WAKE_CLOSE);
+  return lines.join('\n');
+}
+
+export function parseBotCollabResultWakePrompt(text: string): ParsedBotCollabResultWake | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(COLLAB_RESULT_WAKE_OPEN) || !trimmed.endsWith(COLLAB_RESULT_WAKE_CLOSE)) {
+    return null;
+  }
+  const inner = trimmed.slice(
+    COLLAB_RESULT_WAKE_OPEN.length,
+    trimmed.length - COLLAB_RESULT_WAKE_CLOSE.length
+  );
+  const sectionStart = inner.indexOf('\n<original_prompt>\n');
+  const headerBlock = sectionStart >= 0 ? inner.slice(0, sectionStart) : inner;
+  const fields = new Map<string, string>();
+  for (const rawLine of headerBlock.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('<')) continue;
+    const sep = line.indexOf(':');
+    if (sep <= 0) continue;
+    const key = line.slice(0, sep).trim();
+    const val = line.slice(sep + 1).trim();
+    if (key && val) fields.set(key, val);
+  }
+
+  const requestId = fields.get('request_id');
+  const toBotId = fields.get('to_bot_id') as BotId | undefined;
+  const status = fields.get('status');
+  if (!requestId || !toBotId || !status || !VALID_WAKE_STATUSES.has(status)) {
+    return null;
+  }
+
+  const toBotName = fields.get('to_bot_name');
+  const toOwnerUserId = fields.get('to_owner_user_id');
+  const toOwnerName = fields.get('to_owner_name');
+  return {
+    requestId,
+    toBotId,
+    ...(toBotName ? { toBotName } : {}),
+    ...(toOwnerUserId ? { toOwnerUserId } : {}),
+    ...(toOwnerName ? { toOwnerName } : {}),
+    status: status as BotCollabResultWakeStatus,
+  };
+}

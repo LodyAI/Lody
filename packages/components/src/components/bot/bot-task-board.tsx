@@ -824,6 +824,7 @@ export function useBotTasksData(
 
 export interface BotTaskBoardCollabItem {
   readonly request: BotCollabRequestDoc;
+  readonly direction?: 'outgoing' | 'incoming';
   readonly targetOwnerName: string;
   readonly targetAvatarUrl: string | null;
   readonly visibleStatus: 'pending' | 'running' | 'completed' | 'rejected' | 'failed' | 'cancelled';
@@ -885,23 +886,43 @@ export function BotTaskBoard({
   const outgoingCollabRequests = useMemo<BotTaskBoardCollabItem[]>(() => {
     if (!isOwnPrimaryBot || !currentUserId || !botRequestsByBotId) return [];
     const botsById = new Map(allBots.map((item) => [item.id, item] as const));
+    const primaryBotByOwner = new Map(
+      allBots
+        .filter((item) => item.kind === 'primary' && !item.isArchived)
+        .map((item) => [item.ownerUserId, item] as const)
+    );
     const collected: BotTaskBoardCollabItem[] = [];
     for (const reqMap of Object.values(botRequestsByBotId)) {
       for (const req of Object.values(reqMap)) {
-        if (req.fromUserId !== currentUserId) continue;
-        const targetBot = botsById.get(req.toBotId);
-        const targetOwnerName =
-          resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
-          req.toOwnerName?.trim() ||
-          targetBot?.name ||
-          req.toBotName;
         const visibleStatus = req.status === 'draft_ready' ? 'running' : req.status;
-        collected.push({
-          request: req,
-          targetOwnerName,
-          targetAvatarUrl: targetBot?.avatarUrl ?? null,
-          visibleStatus,
-        });
+        if (req.fromUserId === currentUserId) {
+          const targetBot = botsById.get(req.toBotId);
+          const targetOwnerName =
+            resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
+            req.toOwnerName?.trim() ||
+            targetBot?.name ||
+            req.toBotName;
+          collected.push({
+            request: req,
+            direction: 'outgoing',
+            targetOwnerName,
+            targetAvatarUrl: targetBot?.avatarUrl ?? null,
+            visibleStatus,
+          });
+        } else if (req.toOwnerUserId === currentUserId) {
+          const requesterBot = primaryBotByOwner.get(req.fromUserId);
+          const requesterName =
+            resolveWorkspaceMemberDisplayName(members, req.fromUserId) ||
+            req.fromUserName?.trim() ||
+            req.fromUserId;
+          collected.push({
+            request: req,
+            direction: 'incoming',
+            targetOwnerName: requesterName,
+            targetAvatarUrl: requesterBot?.avatarUrl ?? null,
+            visibleStatus,
+          });
+        }
       }
     }
     const rank = (status: BotTaskBoardCollabItem['visibleStatus']) =>
@@ -967,7 +988,12 @@ export function BotTaskBoard({
       onCancelCollabRequest={runtime ? handleCancelCollabRequest : undefined}
       onJumpToCollabRequest={
         onJumpToMessage
-          ? (requestId) => onJumpToMessage(`bot_collab_request:${requestId}`)
+          ? (requestId, item) =>
+              onJumpToMessage(
+                item.direction === 'incoming'
+                  ? `bot_collab_receipt:${requestId}`
+                  : `bot_collab_request:${requestId}`
+              )
           : undefined
       }
       getSessionHref={getSessionHref}
@@ -1002,7 +1028,7 @@ export function BotTaskBoardView({
   botName?: string;
   outgoingCollabRequests?: readonly BotTaskBoardCollabItem[];
   onCancelCollabRequest?: (request: BotCollabRequestDoc) => Promise<void> | void;
-  onJumpToCollabRequest?: (requestId: string) => void;
+  onJumpToCollabRequest?: (requestId: string, item: BotTaskBoardCollabItem) => void;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
@@ -1083,6 +1109,14 @@ export function BotTaskBoardView({
           <div {...stylex.props(styles.cardStack)}>
             {outgoingCollabRequests.map((item) => {
               const { request, targetOwnerName, targetAvatarUrl, visibleStatus } = item;
+              const isIncoming = item.direction === 'incoming';
+              const isSettledReceipt =
+                visibleStatus === 'completed' ||
+                visibleStatus === 'rejected' ||
+                visibleStatus === 'failed';
+              const canCancel =
+                !isIncoming && visibleStatus === 'pending' && Boolean(onCancelCollabRequest);
+              const canJump = Boolean(onJumpToCollabRequest && (!isIncoming || isSettledReceipt));
               const ts = request.updatedAt || request.createdAt;
               const relTime = formatCompactRelativeTime(ts, nowMs);
               const isCancelling = cancellingCollabId === request.id;
@@ -1090,6 +1124,7 @@ export function BotTaskBoardView({
                 <div
                   key={request.id}
                   data-bot-task-board-collab-id={request.id}
+                  data-bot-task-board-collab-direction={isIncoming ? 'incoming' : 'outgoing'}
                   data-bot-task-board-collab-status={visibleStatus}
                   {...stylex.props(styles.collabCard)}
                 >
@@ -1107,9 +1142,13 @@ export function BotTaskBoardView({
                         )}
                       />
                       <span {...stylex.props(styles.collabTitle)}>
-                        {t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
-                          name: targetOwnerName,
-                        })}
+                        {isIncoming
+                          ? t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', {
+                              name: targetOwnerName,
+                            })
+                          : t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
+                              name: targetOwnerName,
+                            })}
                       </span>
                     </div>
                     {visibleStatus === 'pending' ? (
@@ -1147,19 +1186,29 @@ export function BotTaskBoardView({
                   <div {...stylex.props(styles.collabPrompt)}>{request.prompt}</div>
 
                   {visibleStatus === 'completed' && request.replyText ? (
-                    <div {...stylex.props(styles.collabReplyPreview)}>{request.replyText}</div>
+                    <div {...stylex.props(styles.collabReplyPreview)}>
+                      {isIncoming
+                        ? `${t('bot.collab.sentReplyLabel', 'Reply sent on your behalf')}: ${request.replyText}`
+                        : request.replyText}
+                    </div>
                   ) : visibleStatus === 'rejected' ? (
                     <div {...stylex.props(styles.collabReplyPreview)}>
-                      {request.rejectionReason
-                        ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
-                            name: targetOwnerName,
-                            reason: request.rejectionReason,
-                          })
-                        : t(
-                            'bot.collab.rejectedDefault',
-                            '{{name}} declined this request. Their assistant did not run or read any private data.',
-                            { name: targetOwnerName }
-                          )}
+                      {isIncoming
+                        ? request.rejectionReason
+                          ? t('bot.collab.incomingRejectedWithReason', 'You declined: {{reason}}', {
+                              reason: request.rejectionReason,
+                            })
+                          : t('bot.collab.incomingRejectedDefault', 'You declined this request.')
+                        : request.rejectionReason
+                          ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
+                              name: targetOwnerName,
+                              reason: request.rejectionReason,
+                            })
+                          : t(
+                              'bot.collab.rejectedDefault',
+                              '{{name}} declined this request. Their assistant did not run or read any private data.',
+                              { name: targetOwnerName }
+                            )}
                     </div>
                   ) : visibleStatus === 'failed' && request.error ? (
                     <div {...stylex.props(styles.collabReplyPreview)}>{request.error}</div>
@@ -1168,7 +1217,7 @@ export function BotTaskBoardView({
                   <div {...stylex.props(styles.collabFooter)}>
                     <span {...stylex.props(styles.collabTime)}>{relTime}</span>
                     <div {...stylex.props(styles.collabFooterActions)}>
-                      {visibleStatus === 'pending' && onCancelCollabRequest ? (
+                      {canCancel && onCancelCollabRequest ? (
                         <Button
                           size="mini"
                           variant="ghost"
@@ -1183,11 +1232,11 @@ export function BotTaskBoardView({
                           {t('bot.collab.cancelAction', 'Cancel')}
                         </Button>
                       ) : null}
-                      {onJumpToCollabRequest ? (
+                      {canJump && onJumpToCollabRequest ? (
                         <Button
                           size="mini"
                           variant="ghost"
-                          onClick={() => onJumpToCollabRequest(request.id)}
+                          onClick={() => onJumpToCollabRequest(request.id, item)}
                         >
                           <CornerDownRight size={12} aria-hidden="true" />
                           {t('bot.needsYouIsland.jumpToMessage', 'Jump to message')}

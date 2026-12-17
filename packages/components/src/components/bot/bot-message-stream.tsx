@@ -3,6 +3,7 @@ import {
   createBotReplyRef,
   DEFAULT_BOT_NAME,
   formatBotAnchorId,
+  parseBotCollabResultWakePrompt,
   parseBotTriggerWakePrompt,
   parseBotWatchdogWakePrompt,
   type AgentRoleProposalMeta,
@@ -185,7 +186,8 @@ export function buildBotUserReactionsByTurnId(
       const userText = getTextContentFromMessageItems(msg.items);
       const isSyntheticWake =
         Boolean(parseBotTriggerWakePrompt(userText)) ||
-        Boolean(parseBotWatchdogWakePrompt(userText));
+        Boolean(parseBotWatchdogWakePrompt(userText)) ||
+        Boolean(parseBotCollabResultWakePrompt(userText));
       activeUserTurnId = isSyntheticWake ? null : msg.id;
       continue;
     }
@@ -511,7 +513,8 @@ export function buildBotVirtualRows({
     const messageIndex = item.turnIndex;
     const msg = item.message;
     if (msg.role === 'user') {
-      if (parseBotWatchdogWakePrompt(getTextContentFromMessageItems(msg.items))) {
+      const userText = getTextContentFromMessageItems(msg.items);
+      if (parseBotWatchdogWakePrompt(userText) || parseBotCollabResultWakePrompt(userText)) {
         continue;
       }
       rows.push({
@@ -1735,8 +1738,9 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   const rawText = useMemo(() => getTextContentFromMessageItems(message.items), [message.items]);
   const triggerWakeHeader = useMemo(() => parseBotTriggerWakePrompt(rawText), [rawText]);
   const watchdogWakeHeader = useMemo(() => parseBotWatchdogWakePrompt(rawText), [rawText]);
+  const collabResultWakeHeader = useMemo(() => parseBotCollabResultWakePrompt(rawText), [rawText]);
 
-  if (watchdogWakeHeader) return null;
+  if (watchdogWakeHeader || collabResultWakeHeader) return null;
   if (triggerWakeHeader) {
     return <BotTriggerWakeBanner header={triggerWakeHeader} timestampLabel={timestampLabel} />;
   }

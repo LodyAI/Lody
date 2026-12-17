@@ -889,6 +889,20 @@ export const getWorkspaceBotRequests = (
   return out;
 };
 
+/** Prefix-scans every Bot's collaboration requests directly from a readable Flock. */
+export const readAllWorkspaceBotRequestsFromFlock = (
+  flock: WorkspaceFlockReadableFlock
+): BotCollabRequestDoc[] => {
+  const out: BotCollabRequestDoc[] = [];
+  for (const candidate of flock.scan({ prefix: ['botRequest'] })) {
+    const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
+    if (row && isBotRequestRow(row)) {
+      out.push(row.value);
+    }
+  }
+  return out;
+};
+
 /** Prefix-scans a single Bot's collaboration requests directly from a readable Flock. */
 export const readWorkspaceBotRequestsFromFlock = (
   flock: WorkspaceFlockReadableFlock,

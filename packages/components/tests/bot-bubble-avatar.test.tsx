@@ -44,6 +44,7 @@ import { BotObservabilityHeaderButton } from '../src/components/bot/bot-observab
 import { BotConnectorsPanel } from '../src/components/bot/bot-triggers-panel';
 import { BotTriggerReceiptRow } from '../src/components/bot/bot-trigger-receipt-row';
 import { BotTaskBoardView } from '../src/components/bot/bot-task-board';
+import { BotCollabRequestCard } from '../src/components/bot/bot-collab-request-card';
 import { SidebarSpecialistBotsSection } from '../src/components/bot/sidebar-specialist-bots-section';
 import {
   GLOBAL_NEEDS_YOU_TOAST_MS,
@@ -1882,6 +1883,38 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
       updatedAt: Date.now() - 30_000,
     };
 
+    const incomingCompletedReq: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-in-3',
+      toBotId: 'bot:primary:ws:leon' as BotId,
+      toOwnerUserId: 'leon',
+      toBotName: 'Leon Bot',
+      fromUserId: 'alice',
+      fromUserName: 'Alice',
+      fromSessionId: 'sess-alice' as SessionId,
+      prompt: '帮我看一下今天发布节奏',
+      status: 'completed',
+      replyText: '今天下午 5 点冻结分支。',
+      createdAt: Date.now() - 90_000,
+      completedAt: Date.now() - 10_000,
+      updatedAt: Date.now() - 10_000,
+    };
+
+    const incomingPendingReq: BotCollabRequestDoc = {
+      v: 1,
+      id: 'req-in-pending-4',
+      toBotId: 'bot:primary:ws:leon' as BotId,
+      toOwnerUserId: 'leon',
+      toBotName: 'Leon Bot',
+      fromUserId: 'charlie',
+      fromUserName: 'Charlie',
+      fromSessionId: 'sess-charlie' as SessionId,
+      prompt: '能同步下测试环境状态吗？',
+      status: 'pending',
+      createdAt: Date.now() - 5_000,
+      updatedAt: Date.now() - 5_000,
+    };
+
     await act(async () => {
       root!.render(
         React.createElement(BotTaskBoardView, {
@@ -1889,22 +1922,38 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
           outgoingCollabRequests: [
             {
               request: pendingReq,
+              direction: 'outgoing',
               targetOwnerName: 'Alice',
               targetAvatarUrl: null,
               visibleStatus: 'pending',
             },
             {
               request: completedReq,
+              direction: 'outgoing',
               targetOwnerName: 'Bob',
               targetAvatarUrl: null,
               visibleStatus: 'completed',
+            },
+            {
+              request: incomingCompletedReq,
+              direction: 'incoming',
+              targetOwnerName: 'Alice',
+              targetAvatarUrl: null,
+              visibleStatus: 'completed',
+            },
+            {
+              request: incomingPendingReq,
+              direction: 'incoming',
+              targetOwnerName: 'Charlie',
+              targetAvatarUrl: null,
+              visibleStatus: 'pending',
             },
           ],
           onCancelCollabRequest: (req) => {
             cancelled.push(req.id);
           },
-          onJumpToCollabRequest: (id) => {
-            jumped.push(id);
+          onJumpToCollabRequest: (id, item) => {
+            jumped.push(item.direction === 'incoming' ? `receipt:${id}` : id);
           },
           getSessionHref: (id) => `#${id}`,
           onOpenSession: () => undefined,
@@ -1918,20 +1967,75 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
     expect(collabSection!.textContent).toContain('等待对方同意');
     expect(collabSection!.textContent).toContain('确认下今天 iOS 版本的发布时间');
     expect(collabSection!.textContent).toContain('已经合入 main 分支，CI 全绿。');
+    expect(collabSection!.textContent).toContain('来自 Alice 的协作请求');
+    expect(collabSection!.textContent).toContain('已代表你回复: 今天下午 5 点冻结分支。');
 
     const pendingCard = container!.querySelector('[data-bot-task-board-collab-id="req-pending-1"]');
     expect(pendingCard?.getAttribute('data-bot-task-board-collab-status')).toBe('pending');
+    expect(pendingCard?.getAttribute('data-bot-task-board-collab-direction')).toBe('outgoing');
     const pendingButtons = Array.from(pendingCard!.querySelectorAll<HTMLButtonElement>('button'));
     const cancelBtn = pendingButtons.find((btn) => btn.textContent?.includes('撤回'));
     const jumpBtn = pendingButtons.find((btn) => btn.textContent?.includes('定位原文'));
     expect(cancelBtn).not.toBeNull();
     expect(jumpBtn).not.toBeNull();
 
+    const incomingDoneCard = container!.querySelector('[data-bot-task-board-collab-id="req-in-3"]');
+    expect(incomingDoneCard?.getAttribute('data-bot-task-board-collab-direction')).toBe('incoming');
+    const incomingDoneJump = Array.from(
+      incomingDoneCard!.querySelectorAll<HTMLButtonElement>('button')
+    ).find((btn) => btn.textContent?.includes('定位原文'));
+    expect(incomingDoneJump).not.toBeNull();
+
+    // Pending incoming requests belong to the top approval banner: no cancel or jump button on the board card.
+    const incomingPendingCard = container!.querySelector(
+      '[data-bot-task-board-collab-id="req-in-pending-4"]'
+    );
+    expect(incomingPendingCard!.querySelectorAll('button')).toHaveLength(0);
+
     await act(async () => {
       cancelBtn!.click();
       jumpBtn!.click();
+      incomingDoneJump!.click();
     });
     expect(cancelled).toEqual(['req-pending-1']);
-    expect(jumped).toEqual(['req-pending-1']);
+    expect(jumped).toEqual(['req-pending-1', 'receipt:req-in-3']);
+  });
+
+  it('renders incoming BotCollabRequestCard audit receipts from meta snapshots after Flock pruning', async () => {
+    await initI18n('zh_CN');
+    const store = createStore();
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          Provider,
+          { store },
+          React.createElement(BotCollabRequestCard, {
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-pruned-1',
+              toBotId: 'bot:primary:ws:alice' as BotId,
+              toBotName: 'Alice Bot',
+              toOwnerUserId: 'alice',
+              toOwnerName: 'Alice',
+              fromUserId: 'bob',
+              fromUserName: 'Bob',
+              prompt: '确认一下明天的发布窗口',
+              status: 'completed',
+              replyText: '明天上午 10 点开始灰度发布。',
+              createdAt: 1_700_000_000_000,
+            },
+          })
+        )
+      );
+    });
+
+    const card = container!.querySelector('[data-testid="bot-collab-request-card"]');
+    expect(card).not.toBeNull();
+    expect(card?.getAttribute('data-request-direction')).toBe('incoming');
+    expect(card?.getAttribute('data-request-status')).toBe('completed');
+    expect(card?.textContent).toContain('来自 Bob 的协作请求');
+    expect(card?.textContent).toContain('确认一下明天的发布窗口');
+    expect(card?.textContent).toContain('已代表你回复');
+    expect(card?.textContent).toContain('明天上午 10 点开始灰度发布。');
   });
 });

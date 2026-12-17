@@ -4487,7 +4487,14 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         toBotName: SharedStringSchema,
         toOwnerUserId: SharedTrimmedNonEmptyStringSchema,
         toOwnerName: SharedOptionalStringSchema,
+        direction: z.enum(['outgoing', 'incoming']).optional(),
+        fromUserId: SharedOptionalStringSchema,
+        fromUserName: SharedOptionalStringSchema,
         prompt: SharedStringSchema,
+        status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+        replyText: SharedOptionalStringSchema,
+        rejectionReason: SharedOptionalStringSchema,
+        error: SharedOptionalStringSchema,
         createdAt: z.number(),
       })
       .strict()

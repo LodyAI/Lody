@@ -118,6 +118,18 @@ const styles = stylex.create({
     whiteSpace: 'pre-wrap',
     overflowWrap: 'anywhere',
   },
+  replySection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    minWidth: 0,
+  },
+  replyLabel: {
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    fontWeight: 600,
+    color: colors.secondaryLabel,
+  },
   replyBody: {
     fontSize: textScale.subheadlineSize,
     lineHeight: textScale.subheadlineLeading,
@@ -159,16 +171,37 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const targetBot = useWorkspaceBotById(meta.toBotId);
   const [cancelling, setCancelling] = useState(false);
 
+  const isIncoming =
+    meta.direction === 'incoming' ||
+    (meta.direction !== 'outgoing' &&
+      Boolean(
+        currentUserId &&
+        (liveRequest?.toOwnerUserId ?? meta.toOwnerUserId) === currentUserId &&
+        (liveRequest?.fromUserId ?? meta.fromUserId) !== currentUserId
+      ));
+
   const targetName =
     resolveWorkspaceMemberDisplayName(members, meta.toOwnerUserId) ||
     meta.toOwnerName?.trim() ||
     meta.toBotName;
 
+  const senderUserId = liveRequest?.fromUserId ?? meta.fromUserId;
+  const senderName =
+    (senderUserId ? resolveWorkspaceMemberDisplayName(members, senderUserId) : undefined) ||
+    liveRequest?.fromUserName?.trim() ||
+    meta.fromUserName?.trim() ||
+    senderUserId ||
+    targetName;
+
   // Never expose `draft_ready` to the requester — treat it as still processing until owner confirms send.
-  const rawStatus = liveRequest?.status ?? 'pending';
+  const rawStatus = liveRequest?.status ?? meta.status ?? 'pending';
   const visibleStatus = rawStatus === 'draft_ready' ? 'running' : rawStatus;
+  const replyText = liveRequest?.replyText ?? meta.replyText;
+  const rejectionReason = liveRequest?.rejectionReason ?? meta.rejectionReason;
+  const errorText = liveRequest?.error ?? meta.error;
 
   const canCancel =
+    !isIncoming &&
     visibleStatus === 'pending' &&
     Boolean(liveRequest && runtime && currentUserId && liveRequest.fromUserId === currentUserId);
 
@@ -198,6 +231,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     <div
       data-testid="bot-collab-request-card"
       data-request-id={meta.requestId}
+      data-request-direction={isIncoming ? 'incoming' : 'outgoing'}
       data-request-status={visibleStatus}
       {...stylex.props(styles.card)}
     >
@@ -212,7 +246,11 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
             {...stylex.props(styles.avatar, Boolean(targetBot?.avatarUrl) && styles.avatarCover)}
           />
           <span {...stylex.props(styles.title)}>
-            {t('bot.collab.cardTitle', "Request to {{name}}'s assistant", { name: targetName })}
+            {isIncoming
+              ? t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', { name: senderName })
+              : t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
+                  name: targetName,
+                })}
           </span>
         </div>
 
@@ -248,33 +286,49 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
         )}
       </div>
 
-      {visibleStatus === 'completed' && liveRequest?.replyText ? (
-        <div {...stylex.props(styles.replyBody)}>
-          <MarkdownRenderer text={liveRequest.replyText} />
-        </div>
+      {isIncoming ? <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div> : null}
+
+      {visibleStatus === 'completed' ? (
+        replyText ? (
+          <div {...stylex.props(styles.replySection)}>
+            {isIncoming ? (
+              <span {...stylex.props(styles.replyLabel)}>
+                {t('bot.collab.sentReplyLabel', 'Reply sent on your behalf')}
+              </span>
+            ) : null}
+            <div {...stylex.props(styles.replyBody)}>
+              <MarkdownRenderer text={replyText} />
+            </div>
+          </div>
+        ) : null
       ) : visibleStatus === 'rejected' ? (
         <div {...stylex.props(styles.statusNote)}>
-          {liveRequest?.rejectionReason
-            ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
-                name: targetName,
-                reason: liveRequest.rejectionReason,
-              })
-            : t(
-                'bot.collab.rejectedDefault',
-                '{{name}} declined this request. Their assistant did not run or read any private data.',
-                { name: targetName }
-              )}
+          {isIncoming
+            ? rejectionReason
+              ? t('bot.collab.incomingRejectedWithReason', 'You declined: {{reason}}', {
+                  reason: rejectionReason,
+                })
+              : t('bot.collab.incomingRejectedDefault', 'You declined this request.')
+            : rejectionReason
+              ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
+                  name: targetName,
+                  reason: rejectionReason,
+                })
+              : t(
+                  'bot.collab.rejectedDefault',
+                  '{{name}} declined this request. Their assistant did not run or read any private data.',
+                  { name: targetName }
+                )}
         </div>
       ) : visibleStatus === 'failed' ? (
         <div {...stylex.props(styles.statusNote)}>
-          {liveRequest?.error ||
-            t('bot.collab.failedDefault', 'The request could not be completed.')}
+          {errorText || t('bot.collab.failedDefault', 'The request could not be completed.')}
         </div>
       ) : visibleStatus === 'cancelled' ? (
         <div {...stylex.props(styles.statusNote)}>
           {t('bot.collab.cancelledDefault', 'You cancelled this request before approval.')}
         </div>
-      ) : (
+      ) : !isIncoming ? (
         <>
           <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div>
           <div {...stylex.props(styles.footerRow)}>
@@ -303,7 +357,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
             ) : null}
           </div>
         </>
-      )}
+      ) : null}
     </div>
   );
 }

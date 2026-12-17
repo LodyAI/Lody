@@ -25,6 +25,7 @@ import {
   getProjectMcpKey,
   workspaceFlockKeys,
   listWorkspaceAgentRoles,
+  readWorkspaceBotRequestsFromFlock,
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
@@ -5209,6 +5210,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       toOwnerUserId: 'other-member',
       toOwnerName: 'Zixuan Chen',
     });
+    const collabFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    expect(
+      readWorkspaceBotRequestsFromFlock(collabFlock.flock, colleaguePrimaryId)[
+        sendReqParsed.requestId
+      ]?.wakeOnSettle
+    ).toBe(true);
 
     const statusReqRes = await runWithDaemonWorkspace(daemonWithNames, () =>
       executeDaemonSessionTool({ ...context(), sessionId: primarySessionId }, 'lody_bot_request', {

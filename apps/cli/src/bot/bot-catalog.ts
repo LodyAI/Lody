@@ -15,6 +15,7 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   readSessionBotKind,
+  readAllWorkspaceBotRequestsFromFlock,
   readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
@@ -339,6 +340,20 @@ export async function deleteBotConnectionInRepo(
     return deleteWorkspaceBotConnectionFromFlock(handle.flock, botId, connectionId);
   } catch {
     return false;
+  }
+}
+
+/** Reads all collaboration requests across every Bot from Workspace Flock (`['botRequest', ...]`). */
+export async function readAllBotCollabRequestsFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined
+): Promise<BotCollabRequestDoc[]> {
+  if (!workspaceId || typeof repo?.openFlockDoc !== 'function') return [];
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    return readAllWorkspaceBotRequestsFromFlock(handle.flock);
+  } catch {
+    return [];
   }
 }
 

@@ -8004,6 +8004,7 @@ export function buildSessionToolServer(
               ...(fromBotId ? { fromBotId } : {}),
               prompt: args.prompt,
               status: 'pending',
+              wakeOnSettle: true,
               createdAt: now,
               updatedAt: now,
             };

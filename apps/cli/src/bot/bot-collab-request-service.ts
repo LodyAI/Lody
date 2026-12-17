@@ -4,9 +4,12 @@ import {
   BOT_COLLAB_REQUEST_REPLY_MAX_CHARS,
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   SessionStatusFactory,
+  buildBotCollabResultWakePrompt,
   createSessionBotMarker,
+  findWorkspaceBotBySessionId,
   getServerNow,
   getSessionRoomId,
+  getWorkspaceFlockDocId,
   isLoroRepoDocDeleted,
   normalizeSessionTurnInputConfig,
   readSessionBotContextKind,
@@ -14,6 +17,7 @@ import {
   verifyWorkspaceBotOwnership,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
+  type BotCollabResultWakeStatus,
   type BotId,
   type BotWorkItemDoc,
   type MachineId,
@@ -31,14 +35,33 @@ import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import {
   pruneSettledCollabRequestsInRepo,
+  readAllBotCollabRequestsFromRepo,
   readBotCollabRequestByIdFromRepo,
   readBotWorkItemsFromRepo,
   readWorkspaceBotByIdFromRepo,
+  readWorkspaceBotsFromRepo,
   writeBotCollabRequestInRepo,
 } from './bot-catalog';
 
 const COLLAB_REQUEST_CONTEXT_KEY_PREFIX = 'request:';
+const COLLAB_RESULT_WAKE_TURN_PREFIX = 'bot_collab_result:';
+const COLLAB_RECEIPT_TURN_PREFIX = 'bot_collab_receipt:';
+const COLLAB_RESULT_WAKE_MAX_AGE_MS = 24 * 60 * 60_000;
+const MAX_REMEMBERED_WAKE_IDS = 1_000;
 const MAX_WORK_ITEMS_CONTEXT = 24;
+
+type SubscribableFlockLike = {
+  subscribe?: (
+    listener: (batch?: {
+      readonly events?: ReadonlyArray<{ readonly key?: readonly unknown[] }>;
+    }) => void
+  ) => () => void;
+};
+
+const isSettledWakeStatus = (
+  status: BotCollabRequestDoc['status']
+): status is BotCollabResultWakeStatus =>
+  status === 'completed' || status === 'rejected' || status === 'failed';
 
 export interface BotCollabRequestServiceDeps {
   readonly workspaceId: WorkspaceId;
@@ -124,6 +147,14 @@ export class BotCollabRequestService {
   private readonly now: () => number;
   private readonly inFlightApprovals = new Set<string>();
   private readonly privateDrafts = new Map<string, string>();
+  private readonly wokenResultIds = new Set<string>();
+  private readonly inFlightWakes = new Set<string>();
+  private unsubscribeFlock: (() => void) | null = null;
+  private startPromise: Promise<void> | null = null;
+  private activeScanPromise: Promise<void> | null = null;
+  private scanScheduled = false;
+  private scanPending = false;
+  private started = false;
   private disposed = false;
 
   constructor(deps: BotCollabRequestServiceDeps) {
@@ -131,10 +162,72 @@ export class BotCollabRequestService {
     this.now = deps.now ?? getServerNow;
   }
 
+  /**
+   * Starts observing Workspace Flock for settled outgoing requests marked
+   * `wakeOnSettle: true` so the requester's Primary Bot wakes automatically once.
+   */
+  start(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.started && this.startPromise) return this.startPromise;
+    this.started = true;
+    const promise = this.attachFlockWatcher().catch((error) => {
+      if (!this.disposed) {
+        this.started = false;
+        this.startPromise = null;
+      }
+      this.deps.logger.debug(
+        `[bot-collab-request] Failed starting Workspace Flock watcher: ${formatErrorMessage(error)}`
+      );
+    });
+    this.startPromise = promise;
+    return promise;
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.started = false;
+    this.startPromise = null;
+    this.scanScheduled = false;
+    this.scanPending = false;
+    try {
+      this.unsubscribeFlock?.();
+    } catch {
+      // Ignore teardown errors from an already-closed Flock handle.
+    }
+    this.unsubscribeFlock = null;
     this.inFlightApprovals.clear();
     this.privateDrafts.clear();
+    this.wokenResultIds.clear();
+    this.inFlightWakes.clear();
+  }
+
+  /**
+   * Scans Workspace Flock for recently settled outgoing requests initiated with
+   * `wakeOnSettle: true` and enqueues at most one idempotent factual wake turn on
+   * this daemon's Primary Bot session per request.
+   */
+  scanSettledOutgoingRequests(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.activeScanPromise) {
+      this.scanPending = true;
+      return this.activeScanPromise;
+    }
+    const run = (async () => {
+      try {
+        do {
+          this.scanPending = false;
+          await this.runSettledOutgoingScanOnce();
+        } while (this.scanPending && !this.disposed);
+      } catch (error) {
+        this.deps.logger.debug(
+          `[bot-collab-request] Settled-request scan failed: ${formatErrorMessage(error)}`
+        );
+      } finally {
+        this.activeScanPromise = null;
+      }
+    })();
+    this.activeScanPromise = run;
+    return run;
   }
 
   async handleAction(
@@ -205,7 +298,7 @@ export class BotCollabRequestService {
 
       switch (action.kind) {
         case 'reject':
-          return await this.handleReject(sessionId, existing, action.reason);
+          return await this.handleReject(sessionId, targetBot, existing, action.reason);
         case 'approve':
           return await this.handleApprove(
             sessionId,
@@ -216,9 +309,9 @@ export class BotCollabRequestService {
         case 'read_draft':
           return await this.handleReadDraft(sessionId, existing);
         case 'send_draft':
-          return await this.handleSendDraft(sessionId, existing, action.replyText);
+          return await this.handleSendDraft(sessionId, targetBot, existing, action.replyText);
         case 'cancel_draft':
-          return await this.handleCancelDraft(sessionId, existing, action.reason);
+          return await this.handleCancelDraft(sessionId, targetBot, existing, action.reason);
       }
     } catch (error) {
       return {
@@ -233,6 +326,7 @@ export class BotCollabRequestService {
 
   private async handleReject(
     sessionId: SessionId,
+    targetBot: WorkspaceBot,
     existing: BotCollabRequestDoc,
     reason?: string
   ): Promise<SessionBotRequestsResponse> {
@@ -264,6 +358,7 @@ export class BotCollabRequestService {
       existing.toBotId,
       updated
     );
+    await this.appendOwnerAuditReceipt(targetBot, updated);
     await pruneSettledCollabRequestsInRepo(
       this.deps.manager.repo,
       this.deps.workspaceId,
@@ -522,6 +617,7 @@ export class BotCollabRequestService {
 
   private async handleSendDraft(
     sessionId: SessionId,
+    targetBot: WorkspaceBot,
     existing: BotCollabRequestDoc,
     replyText: string
   ): Promise<SessionBotRequestsResponse> {
@@ -561,6 +657,7 @@ export class BotCollabRequestService {
       completed
     );
     this.privateDrafts.delete(existing.id);
+    await this.appendOwnerAuditReceipt(targetBot, completed);
     if (existing.executionSessionId) {
       await this.archiveExecutionSession(existing.executionSessionId);
     }
@@ -581,6 +678,7 @@ export class BotCollabRequestService {
 
   private async handleCancelDraft(
     sessionId: SessionId,
+    targetBot: WorkspaceBot,
     existing: BotCollabRequestDoc,
     reason?: string
   ): Promise<SessionBotRequestsResponse> {
@@ -612,6 +710,7 @@ export class BotCollabRequestService {
       rejected
     );
     this.privateDrafts.delete(existing.id);
+    await this.appendOwnerAuditReceipt(targetBot, rejected);
     if (existing.executionSessionId) {
       await this.archiveExecutionSession(existing.executionSessionId);
     }
@@ -684,13 +783,27 @@ export class BotCollabRequestService {
         : isFailure
           ? 'Bot failed to generate a reply'
           : 'Bot produced an empty reply';
-      await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
+      const failed: BotCollabRequestDoc = {
         ...existing,
         status: 'failed',
         error: errorMsg,
         completedAt: now,
         updatedAt: now,
-      });
+      };
+      await writeBotCollabRequestInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        toBotId,
+        failed
+      );
+      const targetBot = await readWorkspaceBotByIdFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        toBotId
+      );
+      if (targetBot) {
+        await this.appendOwnerAuditReceipt(targetBot, failed);
+      }
       await this.archiveExecutionSession(input.sessionId);
       await pruneSettledCollabRequestsInRepo(
         this.deps.manager.repo,
@@ -715,13 +828,27 @@ export class BotCollabRequestService {
       return true;
     }
 
-    await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
+    const completed: BotCollabRequestDoc = {
       ...existing,
       status: 'completed',
       replyText: boundedReply,
       completedAt: now,
       updatedAt: now,
-    });
+    };
+    await writeBotCollabRequestInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      toBotId,
+      completed
+    );
+    const targetBot = await readWorkspaceBotByIdFromRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      toBotId
+    );
+    if (targetBot) {
+      await this.appendOwnerAuditReceipt(targetBot, completed);
+    }
     await this.archiveExecutionSession(input.sessionId);
     await pruneSettledCollabRequestsInRepo(
       this.deps.manager.repo,
@@ -789,6 +916,312 @@ export class BotCollabRequestService {
       return '';
     } catch {
       return '';
+    }
+  }
+
+  private async attachFlockWatcher(): Promise<void> {
+    const repo = this.deps.manager.repo;
+    if (typeof repo?.openFlockDoc !== 'function') return;
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(this.deps.workspaceId));
+    if (this.disposed) return;
+
+    const flock = handle.flock as unknown as SubscribableFlockLike | undefined;
+    if (typeof flock?.subscribe === 'function' && !this.unsubscribeFlock) {
+      const unsubscribe = flock.subscribe((batch) => {
+        if (this.disposed) return;
+        const events = batch?.events;
+        if (
+          Array.isArray(events) &&
+          events.length > 0 &&
+          events.every((event) => Array.isArray(event?.key) && event.key[0] !== 'botRequest')
+        ) {
+          return;
+        }
+        this.scheduleSettledScan();
+      });
+      if (this.disposed) {
+        if (typeof unsubscribe === 'function') unsubscribe();
+        return;
+      }
+      if (typeof unsubscribe === 'function') {
+        this.unsubscribeFlock = unsubscribe;
+      }
+    }
+
+    await this.scanSettledOutgoingRequests();
+  }
+
+  private scheduleSettledScan(): void {
+    if (this.disposed || this.scanScheduled) return;
+    this.scanScheduled = true;
+    queueMicrotask(() => {
+      this.scanScheduled = false;
+      if (this.disposed) return;
+      void this.scanSettledOutgoingRequests();
+    });
+  }
+
+  private rememberWokenResult(requestId: string): void {
+    if (this.wokenResultIds.has(requestId)) return;
+    if (this.wokenResultIds.size >= MAX_REMEMBERED_WAKE_IDS) {
+      const oldest = this.wokenResultIds.values().next().value;
+      if (oldest !== undefined) this.wokenResultIds.delete(oldest);
+    }
+    this.wokenResultIds.add(requestId);
+  }
+
+  private async runSettledOutgoingScanOnce(): Promise<void> {
+    if (this.disposed) return;
+    const allRequests = await readAllBotCollabRequestsFromRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId
+    );
+    if (this.disposed || allRequests.length === 0) return;
+
+    const now = this.now();
+    const candidates = allRequests.filter((req) => {
+      if (req.wakeOnSettle !== true) return false;
+      if (req.fromUserId !== this.deps.userId) return false;
+      if (!isSettledWakeStatus(req.status)) return false;
+      if (this.wokenResultIds.has(req.id) || this.inFlightWakes.has(req.id)) return false;
+      const settledAt = req.completedAt ?? req.updatedAt;
+      if (!settledAt || now - settledAt > COLLAB_RESULT_WAKE_MAX_AGE_MS) {
+        return false;
+      }
+      return true;
+    });
+    if (candidates.length === 0) return;
+
+    candidates.sort(
+      (a, b) =>
+        (a.completedAt ?? a.updatedAt) - (b.completedAt ?? b.updatedAt) || a.id.localeCompare(b.id)
+    );
+
+    const bots = await readWorkspaceBotsFromRepo(this.deps.manager.repo, this.deps.workspaceId);
+    if (this.disposed || bots.length === 0) return;
+
+    for (const req of candidates) {
+      if (this.disposed) return;
+      if (!isSettledWakeStatus(req.status)) continue;
+      if (this.wokenResultIds.has(req.id) || this.inFlightWakes.has(req.id)) continue;
+      const callerBot =
+        (req.fromBotId ? bots.find((candidate) => candidate.id === req.fromBotId) : undefined) ??
+        findWorkspaceBotBySessionId(bots, req.fromSessionId);
+      if (
+        !callerBot ||
+        callerBot.isArchived ||
+        callerBot.kind !== 'primary' ||
+        callerBot.ownerUserId !== this.deps.userId ||
+        callerBot.machineId !== this.deps.machineId ||
+        callerBot.activeSessionId !== req.fromSessionId ||
+        !verifyWorkspaceBotOwnership(callerBot, this.deps.workspaceId)
+      ) {
+        continue;
+      }
+      await this.enqueueSettledResultWake(req, req.status);
+    }
+  }
+
+  private async enqueueSettledResultWake(
+    req: BotCollabRequestDoc,
+    status: BotCollabResultWakeStatus
+  ): Promise<void> {
+    this.inFlightWakes.add(req.id);
+    try {
+      const record = await this.deps.manager.repo
+        .getDocMeta(getSessionRoomId(req.fromSessionId))
+        .catch(() => undefined);
+      const primaryMeta =
+        record && !isLoroRepoDocDeleted(record)
+          ? (record.meta as SessionMeta | undefined)
+          : undefined;
+      const cliType = primaryMeta?.cliType;
+      const agentType = primaryMeta?.agentType;
+      if (!primaryMeta || primaryMeta.machineId !== this.deps.machineId || !cliType || !agentType) {
+        return;
+      }
+
+      const wakeUserTurnId = `${COLLAB_RESULT_WAKE_TURN_PREFIX}${req.id}`;
+      const operationId = wakeUserTurnId;
+      const doc = await this.deps.manager.getOrCreateSessionDoc(req.fromSessionId);
+      if (this.disposed) return;
+
+      const queued = (await doc.getDocState())?.mq ?? [];
+      if (
+        queued.some(
+          (entry) => entry.userTurnId === wakeUserTurnId || entry.operationId === operationId
+        )
+      ) {
+        this.rememberWokenResult(req.id);
+        return;
+      }
+
+      const backend = await createSessionBackend(doc, primaryMeta);
+      const existingTurn = await backend.readTurn(wakeUserTurnId);
+      if (existingTurn.state === 'ready' || existingTurn.state === 'invalid') {
+        this.rememberWokenResult(req.id);
+        return;
+      }
+      if (existingTurn.state !== 'missing') {
+        // Leave `wokenResultIds` clear while storage is unavailable so a later scan can retry.
+        return;
+      }
+
+      const historyCount = await backend.readHistoryCount();
+      const recentRows = await backend.readHistoryDirectory(
+        Math.max(0, historyCount - 12),
+        historyCount
+      );
+      const defaults = resolveTurnDispatchDefaultsFromHistory(
+        recentRows.flatMap((entry) =>
+          entry.scalars?.role === 'user'
+            ? [
+                {
+                  role: 'user' as const,
+                  inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+                },
+              ]
+            : []
+        ),
+        primaryMeta
+      );
+
+      const toOwnerName =
+        req.toOwnerName?.trim() ||
+        (this.deps.resolveUserDisplayName
+          ? await this.deps.resolveUserDisplayName(req.toOwnerUserId).catch(() => undefined)
+          : undefined);
+      const prompt = buildBotCollabResultWakePrompt({
+        requestId: req.id,
+        toBotId: req.toBotId,
+        toBotName: req.toBotName,
+        toOwnerUserId: req.toOwnerUserId,
+        ...(toOwnerName?.trim() ? { toOwnerName: toOwnerName.trim() } : {}),
+        status,
+        prompt: req.prompt,
+        ...(req.replyText ? { replyText: req.replyText } : {}),
+        ...(req.rejectionReason ? { rejectionReason: req.rejectionReason } : {}),
+        ...(req.error ? { error: req.error } : {}),
+      });
+
+      const acpSessionConfig = {
+        ...normalizeSessionTurnInputConfig(defaults),
+        prompt,
+        inputBlocks: [{ type: 'text' as const, text: prompt }],
+        cliType,
+        agentType,
+        ...(primaryMeta.acpSessionId ? { resume: primaryMeta.acpSessionId } : {}),
+      };
+      const e2eeIntent = this.deps.manager.isEncryptedWorkspace()
+        ? await this.deps.manager.signMachineInput({
+            sessionId: req.fromSessionId,
+            targetMachineId: this.deps.machineId,
+            userTurnId: wakeUserTurnId,
+            inputConfig: acpSessionConfig,
+          })
+        : undefined;
+      if (this.disposed) return;
+
+      const now = this.now();
+      await doc.pushMessageQueue({
+        task: prompt,
+        userId: this.deps.userId,
+        userTurnId: wakeUserTurnId,
+        operationId,
+        timestamp: new Date(now).toISOString(),
+        isEditing: false,
+        editingStartedAt: undefined,
+        project: primaryMeta.project,
+        acpSessionConfig,
+        e2eeIntent,
+      });
+      this.rememberWokenResult(req.id);
+
+      if (doc.handle) {
+        const updatedAt = Math.max(now, (primaryMeta.messageQueueUpdatedAt ?? 0) + 1);
+        await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(req.fromSessionId), {
+          messageQueueUpdatedAt: updatedAt,
+        } as Partial<SessionMeta>);
+      }
+      this.deps.enqueueSessionCheck?.(req.fromSessionId);
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-collab-request] Failed enqueueing result wake for ${req.id}: ${formatErrorMessage(error)}`
+      );
+    } finally {
+      this.inFlightWakes.delete(req.id);
+    }
+  }
+
+  /**
+   * Appends a read-only audit receipt card into the target Bot's home session so
+   * the owner can always inspect the exact prompt and outcome (without waking
+   * the owner's model or pushing to `mq`).
+   */
+  private async appendOwnerAuditReceipt(
+    targetBot: WorkspaceBot,
+    settled: BotCollabRequestDoc
+  ): Promise<void> {
+    if (
+      targetBot.id !== settled.toBotId ||
+      targetBot.ownerUserId !== settled.toOwnerUserId ||
+      targetBot.ownerUserId !== this.deps.userId
+    ) {
+      return;
+    }
+    try {
+      const record = await this.deps.manager.repo
+        .getDocMeta(getSessionRoomId(targetBot.activeSessionId))
+        .catch(() => undefined);
+      const primaryMeta =
+        record && !isLoroRepoDocDeleted(record)
+          ? (record.meta as SessionMeta | undefined)
+          : undefined;
+      if (!primaryMeta) return;
+
+      const fromUserName =
+        settled.fromUserName?.trim() ||
+        (this.deps.resolveUserDisplayName
+          ? await this.deps.resolveUserDisplayName(settled.fromUserId).catch(() => undefined)
+          : undefined);
+      const settledAt = settled.completedAt ?? settled.updatedAt;
+      const doc = await this.deps.manager.getOrCreateSessionDoc(targetBot.activeSessionId);
+      const backend = await createSessionBackend(doc, primaryMeta);
+      await backend.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: `${COLLAB_RECEIPT_TURN_PREFIX}${settled.id}`,
+          role: 'assistant',
+          timestamp: new Date(settledAt).toISOString(),
+          fileDiff: [],
+          items: [
+            {
+              type: 'system_notice',
+              name: 'bot_collab_request',
+              meta: {
+                direction: 'incoming',
+                requestId: settled.id,
+                toBotId: settled.toBotId,
+                toBotName: settled.toBotName,
+                toOwnerUserId: settled.toOwnerUserId,
+                ...(settled.toOwnerName ? { toOwnerName: settled.toOwnerName } : {}),
+                fromUserId: settled.fromUserId,
+                ...(fromUserName?.trim() ? { fromUserName: fromUserName.trim() } : {}),
+                prompt: settled.prompt,
+                status: settled.status,
+                ...(settled.replyText ? { replyText: settled.replyText } : {}),
+                ...(settled.rejectionReason ? { rejectionReason: settled.rejectionReason } : {}),
+                ...(settled.error ? { error: settled.error } : {}),
+                createdAt: settledAt,
+              },
+            },
+          ],
+        },
+      });
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-collab-request] Failed writing owner audit receipt for ${settled.id}: ${formatErrorMessage(error)}`
+      );
     }
   }
 

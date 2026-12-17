@@ -1591,6 +1591,7 @@ export class LodyFleet {
       let stopSchedules: (() => Promise<void>) | undefined;
       let stopAutomations: (() => Promise<void>) | undefined;
       let stopCoordinatorTriggers: (() => void) | undefined;
+      let stopBotCollabRequests: (() => void) | undefined;
       let partialPoller: PrPollerWorkspaceHandle | undefined;
       const workspaceStartAt = Date.now();
       try {
@@ -1901,6 +1902,7 @@ export class LodyFleet {
             userId: this.userId,
             manager: startedLody.documentManager,
             logger: workspaceLogger,
+            enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
             resolveUserDisplayName: async (targetUserId) => {
               const profile = await this.cloudPort.access
                 .resolveWorkspaceUser({
@@ -1912,6 +1914,8 @@ export class LodyFleet {
             },
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
+          void botCollabRequests.start();
+          stopBotCollabRequests = () => botCollabRequests?.dispose();
         } catch (collabInitErr) {
           workspaceLogger.warn(
             `Bot collaboration request service failed to initialize: ${formatErrorMessage(collabInitErr)}`
@@ -1962,6 +1966,7 @@ export class LodyFleet {
           const owner = workspaceCleanupOwnerLegacy([
             async () => {
               stopCoordinatorTriggers?.();
+              stopBotCollabRequests?.();
               await stopAutomations?.();
             },
             async () => {
