@@ -72,6 +72,7 @@ vi.mock('@loro-dev/streams-client', async (importOriginal) => {
 
 import {
   DS_WS_SUBPROTOCOL_V1_1,
+  WS_LEFT_REASON,
   acquireDurableWsMultiplexer,
   decodeClientFrame,
   deriveWsAuthPoolKey,
@@ -3909,6 +3910,294 @@ describe('machine RPC response live transport fallback', () => {
     }
   );
 
+  it('uses one HTTP attempt per response retry and resumes at the last handled WS catch-up page', async () => {
+    useRealStreamsClient = true;
+    const reads: string[] = [];
+    const offset = (n: number) => n.toString().padStart(20, '0');
+    const webSocketFactory: DsWebSocketFactory = () => {
+      const socket: DsWebSocketLike = {
+        protocol: DS_WS_SUBPROTOCOL_V1_1,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data) {
+          const frame = decodeClientFrame(data, true);
+          if (frame.type !== 'auth' && frame.type !== 'join') return;
+          const reply = encodeServerFrame(
+            frame.type === 'auth'
+              ? {
+                  type: 'auth_ok',
+                  reqId: frame.reqId,
+                  expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+                }
+              : {
+                  type: 'left',
+                  alias: frame.alias,
+                  serverInitiated: true,
+                  reason: WS_LEFT_REASON.CATCHUP_REQUIRED,
+                },
+            true
+          );
+          queueMicrotask(() => socket.onmessage?.({ data: reply }));
+        },
+        close() {},
+      };
+      queueMicrotask(() => socket.onopen?.({}));
+      return socket;
+    };
+    const streamClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+      webSocket: {
+        enabled: true,
+        probe: false,
+        authPoolKey: 'response-http-retry',
+        webSocketFactory,
+      },
+      timeout: { connectTimeoutMs: 100 },
+      fetchImpl: async (url) => {
+        reads.push(new URL(url).searchParams.get('offset')!);
+        if (reads.length === 2)
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('['));
+              },
+            }),
+            { headers: { 'content-type': 'application/json', 'stream-next-offset': offset(200) } }
+          );
+        if (reads.length === 3)
+          return new Response(null, { status: 429, headers: { 'Retry-After': '5' } });
+        if (reads.length === 5)
+          return new Response('[]', {
+            headers: { 'content-type': 'application/json', 'stream-next-offset': offset(200) },
+          });
+        if (reads.length >= 6)
+          return new Response(null, { status: 503, headers: { 'Retry-After': '8' } });
+        const first = reads.length === 1;
+        return new Response(
+          JSON.stringify([machineStatusResponse(first ? 'one' : 'two', 'machine-1')]),
+          {
+            headers: {
+              'content-type': 'application/json',
+              'stream-next-offset': offset(first ? 100 : 200),
+            },
+          }
+        );
+      },
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:retry',
+    });
+    const register = (id: string) =>
+      dispatcher.registerPending(id, {
+        machineId: 'machine-1',
+        method: 'machine/status',
+        timeoutMs: 30_000,
+        startedAtMs: Date.now(),
+      });
+    const one = register('one');
+    const two = register('two');
+    try {
+      await dispatcher.start();
+      await vi.advanceTimersByTimeAsync(1099);
+      expect(reads).toEqual(['-1', offset(100)]);
+      await expect(one).resolves.toMatchObject({ success: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads).toEqual(['-1', offset(100), offset(100)]);
+      dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(reads).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads.slice(3)).toEqual([offset(100), offset(200)]);
+      await expect(two).resolves.toMatchObject({ success: true });
+      // A completed second page resets the backoff, even if the next page fails.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reads.slice(5)).toEqual([offset(200)]);
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(reads).toHaveLength(6);
+      dispatcher.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(reads).toHaveLength(6);
+    } finally {
+      dispatcher.stop();
+      useRealStreamsClient = false;
+    }
+  });
+
+  it('paces repeated empty reads and stops waiting without blocking another stream or an append', async () => {
+    const starts: number[] = [];
+    const start = Date.now();
+    const other = signal();
+    streamsClientMockFns.live.mockImplementation(async function* (input: {
+      offset: string;
+      signal: AbortSignal;
+    }) {
+      if (input.offset === 'other') {
+        yield {
+          type: 'data',
+          mode: 'sse',
+          nextOffset: 'done',
+          payload: createMockStreamPart({ ok: true }),
+        };
+        return;
+      }
+      starts.push(Date.now() - start);
+      yield { type: 'up_to_date', mode: 'sse', nextOffset: input.offset };
+      yield { type: 'eof', mode: 'sse', nextOffset: input.offset };
+    });
+    const streamClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:empty',
+    });
+    try {
+      await dispatcher.start();
+      await vi.advanceTimersByTimeAsync(183_000);
+      expect(starts).toEqual([0, 1000, 3000, 7000, 15000, 31000, 63000, 123000, 183000]);
+      const state = { nextOffset: 'other' };
+      await streamClient.readJsonLive('workspace-1:rpc:req:other', state, (batch) => {
+        expect(batch.messages).toEqual([{ ok: true }]);
+        other.resolve();
+      });
+      await other.promise;
+      expect(state.nextOffset).toBe('done');
+      await expect(
+        streamClient.appendJson('workspace-1:rpc:res:empty', { ok: true })
+      ).resolves.toBe('1');
+      expect(vi.getTimerCount()).toBe(1);
+    } finally {
+      dispatcher.stop();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('replays only the undelivered suffix across a split page and isolates throwing notifications', async () => {
+    const sessionId = 'session-1' as SessionId;
+    const subscriptionId = '00000000-0000-4000-8000-000000000001';
+    const publication = {
+      ...machineStatusResponse('watch', 'machine-1'),
+      method: 'session/history-subscribe',
+      result: await encryptCodeCollabV2RpcPayload(sessionId, {
+        type: 'session/history-subscription_response',
+        sessionId,
+        subscriptionId,
+        event: 'publication',
+        publication: { checkpoint: 'checkpoint', revision: 7 },
+      }),
+    };
+    const progress = {
+      ...machineStatusResponse('refresh', 'machine-1'),
+      method: 'machine/acp-capabilities-refresh',
+      result: {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'kimi',
+        status: 'downloading',
+        percent: 42,
+      },
+    };
+    const final = machineStatusResponse('last', 'machine-1');
+    const offsets: string[] = [];
+    const seen: string[] = [];
+    const failed = signal();
+    const replayed = signal();
+    streamsClientMockFns.live.mockImplementation(async function* (input: {
+      offset: string;
+      signal: AbortSignal;
+    }) {
+      offsets.push(input.offset);
+      const data = (payload: unknown, nextOffset: string) => ({
+        type: 'data',
+        mode: 'ws',
+        nextOffset,
+        payload: createMockStreamPart(payload),
+      });
+      if (offsets.length === 1) {
+        yield data(publication, '-1');
+        yield data(progress, '-1');
+        yield {
+          type: 'data',
+          mode: 'ws',
+          nextOffset: '90',
+          payload: {
+            json() {
+              throw new Error('truncated');
+            },
+          },
+        };
+      } else if (offsets.length === 2) {
+        yield data([publication, progress, final], '90');
+        yield { type: 'error', mode: 'ws', error: { code: 'timeout', message: 'offline' } };
+      } else {
+        await untilAborted(input.signal);
+      }
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      responseStreamId: 'workspace-1:rpc:res:partial',
+      streamClient: createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+      }),
+      logger: {
+        warn: (message) => {
+          if (message.includes('truncated')) failed.resolve();
+          if (message.includes('offline')) replayed.resolve();
+        },
+      },
+    });
+    const registration = { machineId: 'machine-1', timeoutMs: 30_000, startedAtMs: Date.now() };
+    const watch = dispatcher.registerPending('watch', {
+      ...registration,
+      method: 'session/history-subscribe',
+      codeCollabOwnerSessionId: sessionId,
+      historySubscription: {
+        sessionId,
+        id: subscriptionId,
+        onPublication: (value) => {
+          seen.push(value.checkpoint);
+          throw new Error('observer failed');
+        },
+      },
+    });
+    const refresh = dispatcher.registerPending('refresh', {
+      ...registration,
+      method: 'machine/acp-capabilities-refresh',
+      onAcpBinaryProgress: (value) => {
+        seen.push(String(value.percent));
+        throw new Error('observer failed');
+      },
+    });
+    const last = dispatcher.registerPending('last', { ...registration, method: 'machine/status' });
+    try {
+      await dispatcher.start();
+      await failed.promise;
+      expect(seen).toEqual(['checkpoint', '42']);
+      await vi.advanceTimersByTimeAsync(1000);
+      await replayed.promise;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(offsets).toEqual(['-1', '-1', '90']);
+      await expect(last).resolves.toMatchObject({ success: true });
+      expect(seen).toEqual(['checkpoint', '42']);
+    } finally {
+      dispatcher.stop();
+    }
+    await expect(watch).resolves.toBeNull();
+    await expect(refresh).resolves.toBeNull();
+  });
+
   it('falls back to long-poll when SSE reads keep failing, and still answers pending calls', async () => {
     const transport = mockBrokenSseTransport();
     const traced: Array<{ event: string; details: Record<string, unknown> }> = [];
@@ -3933,20 +4222,20 @@ describe('machine RPC response live transport fallback', () => {
 
     const first = client.requestMachineStatus({ timeoutMs: 60_000 });
     const second = client.requestMachineStatus({ timeoutMs: 60_000 });
-    await flushMicrotasks();
-    await vi.waitFor(() => expect(streamsClientMockFns.append).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(0);
 
     const requestIds = streamsClientMockFns.append.mock.calls.map(
       (call) => (JSON.parse((call[0] as { part: { body: string } }).part.body) as { id: string }).id
     );
 
-    // Three SSE reads fail (each separated by the loop's 1s backoff) before the
-    // policy gives up on SSE; the read loop keeps retrying SSE until then.
-    await vi.advanceTimersByTimeAsync(1000);
+    // Switching transports must not refresh the failed offset's budget.
+    await vi.advanceTimersByTimeAsync(2999);
     expect(dispatcher.getLiveModeDiagnostics()).toMatchObject({ transport: 'sse' });
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1);
     expect(dispatcher.getLiveModeDiagnostics()).toMatchObject({ transport: 'long-poll' });
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(transport.calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(dispatcher.getLiveModeDiagnostics()).toMatchObject({
       transport: 'long-poll',

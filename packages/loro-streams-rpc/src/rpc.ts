@@ -1210,7 +1210,8 @@ export class LoroStreamsGatewayError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly detail?: string
+    readonly detail?: string,
+    readonly retryAfterMs?: number
   ) {
     super(message);
     this.name = 'LoroStreamsGatewayError';
@@ -1237,6 +1238,8 @@ export type LoroJsonLiveAutoCreateOptions = {
 };
 
 export type LoroJsonLiveReadOptions = {
+  /** The response loop owns retries across SDK subscriptions and transport changes. */
+  retryOwner?: 'response-dispatcher';
   signal?: AbortSignal;
   /**
    * SSE-first transport policy for this live stream. When provided it picks the
@@ -1326,6 +1329,19 @@ const formatStreamErrorContext = (
   return parts.length > 0 ? ` (${parts.join(', ')})` : '';
 };
 
+function streamRetryAfterMs(error: StreamError): number | undefined {
+  if (error.code === 'rate_limited') return error.retryAfterMs;
+  if (error.code !== 'unknown') return undefined;
+  const headers = error.headers;
+  const ms = headers?.['stream-retry-after-ms'];
+  if (ms && /^\d+$/.test(ms)) return Number(ms);
+  const after = headers?.['retry-after'];
+  if (!after) return undefined;
+  if (/^\d+$/.test(after)) return Number(after) * 1000;
+  const until = Date.parse(after);
+  return Number.isFinite(until) ? until - Date.now() : undefined;
+}
+
 const toLoroGatewayError = (
   action: string,
   streamId: string,
@@ -1338,7 +1354,8 @@ const toLoroGatewayError = (
     return new LoroStreamsGatewayError(
       `Failed to ${action} ${streamId}${contextSuffix}: ${error.message}`,
       error.status,
-      detail
+      detail,
+      streamRetryAfterMs(error)
     );
   }
 
@@ -1428,17 +1445,7 @@ export function createLoroStreamsJsonStreamClient(options: {
   baseUrl?: string;
   fetchImpl?: FetchLike;
   liveMode?: JsonStreamLiveMode;
-  /**
-   * Idle watchdog for live reads. The underlying streams client (0.5.0) applies
-   * `connectTimeoutMs` only to the initial SSE fetch — once the `text/event-stream`
-   * body is open there is NO read timeout, so a server that holds the connection
-   * open but sends nothing (silent stall) hangs the read forever. When a live read
-   * yields no event (data / up_to_date / reconnect) for this many ms we abort the
-   * current iteration; the caller's read loop then reconnects from the saved offset.
-   * A protocol-compliant server closes ~every 60s and sends `up_to_date` on connect,
-   * so the default leaves >=2x margin and never fires on a healthy connection.
-   * Pass `0` to disable. Defaults to {@link DEFAULT_LIVE_IDLE_TIMEOUT_MS}.
-   */
+  /** Abort after this many ms without a live event. Defaults to 120s, 0 disables. */
   liveIdleTimeoutMs?: number;
   webSocket?:
     | StreamsClientWebSocketOptions
@@ -1454,7 +1461,27 @@ export function createLoroStreamsJsonStreamClient(options: {
     readonly other?: readonly string[];
   };
 }): LoroStreamsJsonStreamClient {
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const rawFetch = options.fetchImpl ?? fetch;
+  const fetchResponse: FetchLike = async (input, init) => {
+    const response = await rawFetch(input, init);
+    // A non-final page with no movement would spin *inside* SDK pagination
+    // even with maxAttempts=0. Never deliver it as a new response page.
+    if (init?.method === 'GET' && response.status === 200) {
+      const query = new URL(input).searchParams;
+      const offset = query.get('offset');
+      if (
+        offset !== null &&
+        !query.has('live') &&
+        response.headers.get('Stream-Next-Offset') === offset &&
+        response.headers.get('Stream-Up-To-Date') !== 'true' &&
+        response.headers.get('Stream-Closed') !== 'true'
+      ) {
+        void response.body?.cancel().catch(() => {});
+        throw new Error('RPC catch-up page did not advance');
+      }
+    }
+    return response;
+  };
   const wsEnabled = options.webSocket?.enabled === true;
   const STREAM_CLIENT_CACHE_LIMIT = 128;
   const ENSURED_STREAM_CACHE_LIMIT = 256;
@@ -1489,7 +1516,8 @@ export function createLoroStreamsJsonStreamClient(options: {
 
   const getStreamClient = (
     streamId: string,
-    operation: JsonStreamOperation = 'ensure'
+    operation: JsonStreamOperation = 'ensure',
+    retryOwner?: LoroJsonLiveReadOptions['retryOwner']
   ): JsonStreamClientBinding & { webSocket?: StreamsClientWebSocketOptions } => {
     const baseUrl = normalizeLoroGatewayBaseUrl(options.getBaseUrl?.() ?? options.baseUrl);
     const url = getStreamUrl(streamId, operation);
@@ -1500,7 +1528,7 @@ export function createLoroStreamsJsonStreamClient(options: {
           url: options.webSocket?.url ?? baseUrl,
         } as StreamsClientWebSocketOptions)
       : undefined;
-    const cacheKey = `${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
+    const cacheKey = `${retryOwner ?? 'sdk'}\0${operation}\0${url}\0${resolvedWebSocket?.url ?? ''}`;
     let client = streamClientCache.get(cacheKey);
     if (client) {
       streamClientCache.delete(cacheKey);
@@ -1512,8 +1540,10 @@ export function createLoroStreamsJsonStreamClient(options: {
         ...options.timeout,
         connectTimeoutMs,
       };
+      const fetchImpl = retryOwner === 'response-dispatcher' ? fetchResponse : rawFetch;
       client = new StreamsClient({
         url,
+        ...(retryOwner === 'response-dispatcher' ? { retry: { maxAttempts: 0 } } : {}),
         auth: options.auth
           ? async (context) => {
               const token = await options.auth!(context);
@@ -1644,7 +1674,11 @@ export function createLoroStreamsJsonStreamClient(options: {
       onBatch: LoroJsonLiveBatchHandler,
       liveOptions?: LoroJsonLiveReadOptions
     ): Promise<void> => {
-      const { client: streamClient, context, webSocket } = getStreamClient(streamId, 'live');
+      const {
+        client: streamClient,
+        context,
+        webSocket,
+      } = getStreamClient(streamId, 'live', liveOptions?.retryOwner);
 
       const modePolicy = liveOptions?.modePolicy;
       const requestedMode = modePolicy?.selectRequestMode() ?? options.liveMode ?? 'sse';
@@ -1653,17 +1687,10 @@ export function createLoroStreamsJsonStreamClient(options: {
           ? 'long-poll'
           : 'auto'
         : requestedMode;
-      // Reported back to the policy so it can distinguish "SSE worked" from
-      // "SSE failed" and from "the server downgraded us to long-poll".
       let observedTransport: LoroStreamsLiveTransport | undefined;
       let deliveredBatch = false;
       let readError: unknown;
 
-      // Guard the live read with an idle watchdog (see `liveIdleTimeoutMs`). We
-      // abort with a plain AbortError so the streams client treats it as a clean
-      // "done" and this function returns normally; the caller's `while (!stopped)`
-      // read loop then reconnects from `state.nextOffset`. The watchdog is linked
-      // to the caller's stop signal so a real stop still propagates.
       const watchdog = createLiveIdleWatchdog(
         options.liveIdleTimeoutMs ?? DEFAULT_LIVE_IDLE_TIMEOUT_MS,
         liveOptions?.signal,
@@ -1686,39 +1713,29 @@ export function createLoroStreamsJsonStreamClient(options: {
           modePolicy?.noteObservedTransport?.(event.mode);
           switch (event.type) {
             case 'data':
-              deliveredBatch = true;
-              state.nextOffset = event.nextOffset;
-              state.cursor = event.cursor;
-              await onBatch({
-                messages: parseJsonLivePayload(event.payload, streamId, 'live read'),
-                nextOffset: event.nextOffset,
-                cursor: event.cursor,
-                upToDate: false,
-              });
-              break;
-            case 'up_to_date': {
-              deliveredBatch = true;
-              state.nextOffset = event.nextOffset;
-              state.cursor = event.cursor;
-              await onBatch({
-                messages: [],
-                nextOffset: event.nextOffset,
-                cursor: event.cursor,
-                upToDate: true,
-              });
-              break;
-            }
+            case 'up_to_date':
             case 'eof': {
-              deliveredBatch = true;
-              state.nextOffset = event.nextOffset;
-              state.cursor = undefined;
+              const cursor = event.type === 'eof' ? undefined : event.cursor;
+              // Other readers retain their existing intake semantics. A request
+              // reader in particular must not replay partially dispatched writes.
+              const commit = () => {
+                deliveredBatch = true;
+                state.nextOffset = event.nextOffset;
+                state.cursor = cursor;
+              };
+              if (!liveOptions?.retryOwner) commit();
               await onBatch({
-                messages: [],
+                messages:
+                  event.type === 'data'
+                    ? parseJsonLivePayload(event.payload, streamId, 'live read')
+                    : [],
                 nextOffset: event.nextOffset,
-                cursor: undefined,
-                upToDate: true,
+                cursor,
+                upToDate: event.type !== 'data',
               });
-              return;
+              if (liveOptions?.retryOwner) commit();
+              if (event.type === 'eof') return;
+              break;
             }
             case 'reconnecting':
             case 'reconnected':
@@ -1873,9 +1890,18 @@ export type LoggerLike = {
 
 export type LoroStreamsMachineRpcTrace = (event: string, details: Record<string, unknown>) => void;
 
-const delay = async (ms: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-};
+function waitForResponseRetry(ms: number, stop: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (stop.aborted) return resolve();
+    const timer = setTimeout(finish, ms);
+    function finish(): void {
+      clearTimeout(timer);
+      stop.removeEventListener('abort', finish);
+      resolve();
+    }
+    stop.addEventListener('abort', finish, { once: true });
+  });
+}
 
 const CODE_COLLAB_V2_RPC_PAYLOAD_AAD_LABEL = 'lody-code-collab-v2-machine-rpc-payload-v1';
 
@@ -2895,7 +2921,7 @@ export class LoroStreamsRpcResponseDispatcher {
     return setTimeout(() => {
       const pending = this.takePending(requestId);
       const now = Date.now();
-      this.options.trace?.('machine rpc transport response timeout', {
+      this.traceResponse('machine rpc transport response timeout', {
         workspaceId: this.options.workspaceId,
         machineId: registration.machineId,
         method: registration.method,
@@ -3101,19 +3127,42 @@ export class LoroStreamsRpcResponseDispatcher {
     }
     this.lastReportedTransport = diagnostics.transport;
     const label = this.options.logLabel ?? this.options.workspaceId;
-    this.options.trace?.('machine rpc live transport changed', {
+    this.traceResponse('machine rpc live transport changed', {
       workspaceId: this.options.workspaceId,
       responseStreamId: this.responseStreamId,
       ...diagnostics,
     });
-    this.options.logger?.warn?.(
+    this.warn(
       `[rpc-client:${label}] live transport -> ${diagnostics.transport} (${diagnostics.reason})`
     );
     return true;
   }
 
+  private traceResponse(event: string, details: Record<string, unknown>): void {
+    try {
+      this.options.trace?.(event, details);
+    } catch {
+      // Diagnostic sinks cannot own completion of the shared read or its calls.
+    }
+  }
+
+  private warn(message: string): void {
+    try {
+      this.options.logger?.warn?.(message);
+    } catch {
+      return;
+    }
+  }
+
   private async runResponseLoop(): Promise<void> {
+    let retryMs = 1_000;
+    let committedPosition = 0;
+    let notifications = new WeakMap<LoroStreamsRpcPendingRequest, number>();
+    let resetAttempted = false;
     while (!this.stopped) {
+      const startOffset = this.responseState.nextOffset;
+      let position = committedPosition;
+      let retryAfterMs = 0;
       // One controller per read iteration: `stop()` ends the loop, while a
       // transport switch only aborts the read in flight.
       const readController = new AbortController();
@@ -3135,16 +3184,27 @@ export class LoroStreamsRpcResponseDispatcher {
         }
         await this.options.streamClient.readJsonLive(
           this.responseStreamId,
-          this.responseState,
+          { ...this.responseState },
           async (batch) => {
-            this.responseState.nextOffset = batch.nextOffset ?? this.responseState.nextOffset;
-            this.responseState.cursor = batch.cursor;
-
+            // The SDK splits JSON pages into events at the starting offset
+            // until the last item. A retry may group that same prefix differently.
             for (const raw of batch.messages) {
-              await this.handleRawResponse(raw);
+              if (this.stopped) return;
+              await this.handleRawResponse(raw, { notifications, position: ++position });
+            }
+            if (
+              batch.nextOffset !== undefined &&
+              batch.nextOffset !== this.responseState.nextOffset
+            ) {
+              this.responseState.nextOffset = batch.nextOffset;
+              this.responseState.cursor = batch.cursor;
+              committedPosition = position;
+              retryMs = 1_000;
+              resetAttempted = false;
             }
           },
           {
+            retryOwner: 'response-dispatcher',
             signal: readController.signal,
             modePolicy: this.liveModePolicy,
             ...(useWsAutoCreate
@@ -3157,44 +3217,62 @@ export class LoroStreamsRpcResponseDispatcher {
               : {}),
           }
         );
+        if (readController.signal.aborted || this.responseState.nextOffset !== startOffset)
+          continue;
       } catch (error) {
-        if (this.stopped) {
-          return;
-        }
+        if (this.stopped) return;
         if (readController.signal.aborted) continue;
 
         let failure: unknown = error;
-        if (error instanceof LoroStreamsGatewayError) {
-          if (error.status === 404) {
-            try {
+        if (
+          error instanceof LoroStreamsGatewayError &&
+          (error.status === 404 || error.status === 410)
+        ) {
+          try {
+            if (error.status === 404) {
               await this.options.streamClient.ensureJsonStream(
                 this.responseStreamId,
                 this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
               );
-              this.responseState.nextOffset = '-1';
-              this.responseState.cursor = undefined;
-              continue;
-            } catch (ensureError) {
-              // Retry like any other loop error; never let it end the loop.
-              failure = ensureError;
             }
-          } else if (error.status === 410) {
             this.responseState.nextOffset = '-1';
             this.responseState.cursor = undefined;
-            continue;
+            committedPosition = 0;
+            notifications = new WeakMap();
+            if (!resetAttempted) {
+              resetAttempted = true;
+              continue;
+            }
+          } catch (ensureError) {
+            failure = ensureError;
           }
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);
-        this.options.logger?.warn?.(
+        this.warn(
           `[rpc-client:${this.options.logLabel ?? this.options.workspaceId}] response loop error: ${message}`
         );
-        await delay(1000);
+        if (failure instanceof LoroStreamsGatewayError && failure.retryAfterMs !== undefined) {
+          retryAfterMs = Math.min(3_600_000, failure.retryAfterMs);
+        }
       } finally {
         this.stopController.signal.removeEventListener('abort', onStop);
         this.currentReadController = null;
         this.reportLiveModeChange();
       }
+      await waitForResponseRetry(Math.max(retryMs, retryAfterMs), this.stopController.signal);
+      retryMs = Math.min(60_000, retryMs * 2);
+    }
+  }
+
+  private notify<T>(observer: ((value: T) => void) | undefined, value: T): void {
+    if (!observer) return;
+    const failed = () => this.warn('[rpc-client] response observer failed');
+    try {
+      const result: unknown = observer(value);
+      if (result !== undefined) void Promise.resolve(result).catch(failed);
+    } catch {
+      failed();
     }
   }
 
@@ -3203,10 +3281,16 @@ export class LoroStreamsRpcResponseDispatcher {
     await this.handleRawResponse(raw);
   }
 
-  private async handleRawResponse(raw: unknown): Promise<void> {
+  private async handleRawResponse(
+    raw: unknown,
+    delivery?: {
+      notifications: WeakMap<LoroStreamsRpcPendingRequest, number>;
+      position: number;
+    }
+  ): Promise<void> {
     const parsed = LoroStreamsRpcResponseSchema.safeParse(raw);
     if (!parsed.success) {
-      this.options.logger?.warn?.(
+      this.warn(
         `[rpc-client:${this.options.logLabel ?? this.options.workspaceId}] ignored invalid RPC response`
       );
       return;
@@ -3226,7 +3310,7 @@ export class LoroStreamsRpcResponseDispatcher {
     this.liveModePolicy?.noteResponseReceived();
 
     const receivedAtMs = Date.now();
-    this.options.trace?.('machine rpc transport response received', {
+    this.traceResponse('machine rpc transport response received', {
       workspaceId: this.options.workspaceId,
       machineId: parsed.data.machineId,
       method: parsed.data.method,
@@ -3238,6 +3322,13 @@ export class LoroStreamsRpcResponseDispatcher {
           : receivedAtMs - pending.appendFinishedAtMs,
       responseStreamId: this.responseStreamId,
     });
+
+    const alreadyNotified = (): boolean => {
+      if (!delivery) return false;
+      if ((delivery.notifications.get(pending) ?? 0) >= delivery.position) return true;
+      delivery.notifications.set(pending, delivery.position);
+      return false;
+    };
 
     if (pending.historySubscription) {
       const subscription = pending.historySubscription;
@@ -3262,7 +3353,8 @@ export class LoroStreamsRpcResponseDispatcher {
       )
         return;
       if (result.event === 'publication') {
-        subscription.onPublication?.(result.publication);
+        if (alreadyNotified()) return;
+        this.notify(subscription.onPublication, result.publication);
       } else {
         this.takePending(parsed.data.id)?.resolve(result);
       }
@@ -3275,16 +3367,19 @@ export class LoroStreamsRpcResponseDispatcher {
         // The machine is alive and working. Restart the silence deadline
         // before handing the frame on, so a long runtime download cannot
         // expire the call that is reporting it.
+        if (alreadyNotified()) return;
         this.renewPending(parsed.data.id, pending);
-        pending.onAcpBinaryProgress?.(progress.data as MachineAcpBinaryProgressMessage);
+        this.notify(pending.onAcpBinaryProgress, progress.data as MachineAcpBinaryProgressMessage);
         return;
       }
       const authenticationProgress = MachineAcpAuthenticationProgressMessageSchema.safeParse(
         parsed.data.result
       );
       if (authenticationProgress.success) {
+        if (alreadyNotified()) return;
         this.renewPending(parsed.data.id, pending);
-        pending.onAcpAuthenticationProgress?.(
+        this.notify(
+          pending.onAcpAuthenticationProgress,
           authenticationProgress.data as MachineAcpAuthenticationProgressMessage
         );
         return;
@@ -3298,14 +3393,14 @@ export class LoroStreamsRpcResponseDispatcher {
 
     if (finalPending.onRawResponse) {
       if (parsed.data.error) {
-        finalPending.onRawResponse({
+        this.notify(finalPending.onRawResponse, {
           ok: false,
           error: parsed.data.error.message,
           code: parsed.data.error.code,
           ...(parsed.data.error.data !== undefined ? { data: parsed.data.error.data } : {}),
         });
       } else {
-        finalPending.onRawResponse({ ok: true, result: parsed.data.result });
+        this.notify(finalPending.onRawResponse, { ok: true, result: parsed.data.result });
       }
       finalPending.resolve(null);
       return;

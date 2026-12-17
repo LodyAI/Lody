@@ -195,13 +195,18 @@ See the [draft ACK contract](../../specs/machine-lifecycle-ack.md).
 
 ## Why the live-read watchdog exists
 
-The streams client (0.5.0) applies `connectTimeoutMs` only to the initial SSE
-fetch and has no read timeout, so a server that holds the connection open
-silently would hang forever — the documented "SSE stall, no watchdog" failure
-class. A compliant server closes about every 60s and emits `up_to_date` on
-connect, so the 120s default never fires on a healthy connection. The watchdog
-aborts with a plain `AbortError` because any custom reason is read downstream as
-a real error rather than a clean end of read.
+The SDK connect deadline covers the initial SSE fetch. An open body can
+stall later. The SDK has its own idle checks, and the JSON adapter also watches
+for delivered events. Its default 120-second watchdog uses a plain `AbortError`
+so a silent stream can end cleanly. A caller stop or transport switch cancels
+the current read independently.
+
+Web readers pass `LoroStreamsLiveModePolicy` as `liveModePolicy` to the
+dispatcher. It picks the mode per read and falls back to long-poll on unsupported
+SSE, read failures or response starvation. A new subscription retains the
+[response retry delay](../notes/implemented/bug-fix/2026-12-17-rpc-response-retries.md)
+and the last processed position. An existing wait can therefore delay a
+foreground renewal.
 
 Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a
