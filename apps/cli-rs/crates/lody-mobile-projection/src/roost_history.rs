@@ -692,11 +692,45 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
     if let Some(uid) = author_user_id {
         user_map.insert("userId".to_string(), json!(uid));
     }
-    user_map.insert("inputConfig".to_string(), json!({ "prompt": user_prompt }));
-    user_map.insert(
-        "items".to_string(),
-        json!([{ "type": "text", "text": user_prompt }]),
+    // Attachments and quote spans travel as the turn's input blocks; the prompt alone
+    // would silently drop them.
+    let input_blocks: Vec<Value> = obj
+        .get("userInputBlocks")
+        .or_else(|| obj.get("inputBlocks"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut input_config = json!({ "prompt": user_prompt });
+    let mut user_items = Vec::new();
+    let mut text_item = json!({ "type": "text", "text": user_prompt });
+    if let Some(spans) = input_blocks
+        .iter()
+        .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .and_then(|b| b.get("spans"))
+        .or_else(|| obj.get("userSpans"))
+        .filter(|s| s.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        text_item["spans"] = spans.clone();
+    }
+    if !user_prompt.is_empty() || input_blocks.is_empty() {
+        user_items.push(text_item);
+    }
+    user_items.extend(
+        input_blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("image" | "file" | "audio" | "resource_link" | "resource")
+                )
+            })
+            .cloned(),
     );
+    if !input_blocks.is_empty() {
+        input_config["inputBlocks"] = Value::Array(input_blocks);
+    }
+    user_map.insert("inputConfig".to_string(), input_config);
+    user_map.insert("items".to_string(), Value::Array(user_items));
     out.push(Value::Object(user_map));
 
     if let Some(blocks) = obj.get("assistantBlocks").and_then(Value::as_array)
@@ -795,6 +829,15 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
                     pending_permissions.push((req_id, tc_id, resolved));
+                }
+                // Every other transcript item kind is kept as written, so a reader never
+                // loses plans, sub-agent tasks, notices, errors or media.
+                "plan" | "subagent_task" | "system_notice" | "error" | "image" | "file"
+                | "audio" | "resource_link" | "resource" => {
+                    let mut item = block.as_object().cloned().unwrap_or_default();
+                    item.remove("kind");
+                    item.insert("type".to_string(), json!(kind));
+                    items.push(Value::Object(item));
                 }
                 _ => {}
             }
@@ -975,4 +1018,41 @@ pub fn merge_loro_and_roost_entries(loro_history: &[Value], roost_entries: &[Val
         }
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A Roost record carrying content beyond text and tool calls must reach readers
+    // intact: the transcript is the only place a plan, a notice or an image lives.
+    #[test]
+    fn normalized_record_keeps_every_transcript_item_and_user_attachment() {
+        let image = json!({ "type": "image", "mimeType": "image/png", "uri": "r2://a" });
+        let entries = normalize_history_entry_records(json!({
+            "lodyTurnId": "t1",
+            "userPrompt": "look",
+            "userInputBlocks": [
+                { "type": "text", "text": "look", "spans": [{ "start": 0, "end": 4 }] },
+                image,
+            ],
+            "assistantBlocks": [
+                { "kind": "plan", "entries": [{ "content": "step", "status": "pending" }] },
+                { "kind": "system_notice", "name": "agent_switched" },
+                { "kind": "text", "text": "done" },
+            ],
+            "outcome": "finished",
+        }));
+        let user_items = entries[0]["items"].as_array().unwrap();
+        assert_eq!(user_items[0]["spans"][0]["end"], 4);
+        assert_eq!(user_items[1], image);
+        let kinds: Vec<_> = entries[1]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["plan", "system_notice", "text"]);
+        assert_eq!(entries[1]["items"][0]["entries"][0]["content"], "step");
+    }
 }

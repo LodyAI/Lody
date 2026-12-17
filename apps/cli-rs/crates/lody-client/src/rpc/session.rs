@@ -34,7 +34,7 @@ use super::{
     upsert_meta_fields_cas, validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
-use crate::rooms::{flock_delete, session_doc, session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::util::random_uuid_v4;
@@ -694,22 +694,26 @@ pub(super) async fn handle_set_parent_conversation(
         let current_fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
             .into_iter()
             .collect();
-        let current_parent = trimmed_str(current_fields.get("parentConversationId"));
-        if current_parent == target_parent {
+        // `null` detaches explicitly; an absent field falls back to `openedBySessionId`,
+        // so only a stored `null` already satisfies a detach.
+        let current = current_fields.get("parentConversationId");
+        let unchanged = match &target_parent {
+            Some(parent_id) => trimmed_str(current).as_deref() == Some(parent_id.as_str()),
+            None => current.is_some_and(Value::is_null),
+        };
+        if unchanged {
             return encode_result(
                 "setParentConversation",
                 StatusViewCommandResult { writes: 0 },
             );
         }
 
-        let op = match target_parent {
-            Some(ref parent_id) => set_doc_meta_field(
-                &doc_id,
-                "parentConversationId",
-                wire_value_from_json(&Value::String(parent_id.clone()))?,
-            ),
-            None => flock_delete(&["m", &doc_id, "parentConversationId"]),
-        };
+        let next = target_parent.map_or(Value::Null, Value::String);
+        let op = set_doc_meta_field(
+            &doc_id,
+            "parentConversationId",
+            wire_value_from_json(&next)?,
+        );
         if (batch_session_meta_cas(&ns, scan.room_tx_id, vec![op]).await?).is_ok() {
             writes = 1;
             break;

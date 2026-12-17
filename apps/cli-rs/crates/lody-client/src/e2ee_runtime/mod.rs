@@ -6,6 +6,7 @@
 //! - [`ops`]: S5 RPC dispatch, workspace status/refresh/create, member invites, machine sharing
 //! - [`pins`]: persistent `WorkspaceModePins` quarantine (`R46`)
 //! - [`projection`]: single-oracle `status_snapshot()`, notification keys, `rpc-secret v2`, device notes
+//! - [`intent`]: member-signed `ExecutionIntentV2` records and the per-installation Roost writer seed
 //!
 //! Hard invariants (`apps/cli-rs/AGENTS.md`):
 //! - Credential non-leakage & AAD binding: never expose 32B device credentials to Streams/`RepoClient`/logs;
@@ -15,6 +16,7 @@
 
 mod at_rest;
 mod custody;
+mod intent;
 mod lifecycle;
 mod ops;
 mod pairing;
@@ -24,6 +26,7 @@ mod recovery;
 
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
+pub(crate) use intent::{ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE};
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
 use crate::e2ee::{
@@ -493,6 +496,11 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     }
 
     async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
+        // Product RPC reaches this engine only for listed `e2ee*` names; the closed
+        // internal signing methods are host-only.
+        if let Some(reply) = self.handle_internal_intent(method, &params).await {
+            return reply;
+        }
         Box::pin(self.handle_s5_rpc(method, params)).await
     }
 
