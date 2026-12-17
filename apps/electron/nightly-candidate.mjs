@@ -176,30 +176,77 @@ export function nightlyCandidateEnvironment(candidate) {
   }
 }
 
-export function githubApi(token, fetchImpl = fetch) {
+const RETRYABLE_GITHUB_STATUSES = new Set([429, 500, 502, 503, 504, 520, 521, 522, 523, 524])
+const RETRYABLE_NETWORK_CODES = new Set([
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'ECONNREFUSED'
+])
+
+function isRetryableGithubFetchError(error) {
+  if (!error || typeof error !== 'object') return false
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true
+  const causeCode = error.cause && typeof error.cause === 'object' ? error.cause.code : undefined
+  if (RETRYABLE_NETWORK_CODES.has(error.code) || RETRYABLE_NETWORK_CODES.has(causeCode)) {
+    return true
+  }
+  return error instanceof TypeError && /fetch failed/i.test(error.message)
+}
+
+export function githubApi(
+  token,
+  fetchImpl = fetch,
+  { maxRetries = 2, baseDelayMs = 250, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}
+) {
   if (!token) throw new Error('GitHub read token is required')
   return async (path, { method = 'GET', body, allowMissing = false } = {}) => {
     if (!path.startsWith(`repos/${REPOSITORY}/`))
       throw new Error('Unexpected GitHub API repository')
-    const response = await fetchImpl(`https://api.github.com/${path}`, {
-      method,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(30_000),
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'Content-Type': 'application/json',
-        'X-GitHub-Api-Version': '2022-11-28'
+    const canRetry = method === 'GET' || method === 'HEAD'
+    let attempt = 0
+    while (true) {
+      let response
+      try {
+        response = await fetchImpl(`https://api.github.com/${path}`, {
+          method,
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(30_000),
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'Content-Type': 'application/json',
+            'X-GitHub-Api-Version': '2022-11-28'
+          }
+        })
+      } catch (error) {
+        if (canRetry && attempt < maxRetries && isRetryableGithubFetchError(error)) {
+          attempt += 1
+          await sleep(baseDelayMs * attempt)
+          continue
+        }
+        throw error
       }
-    })
-    if (allowMissing && response.status === 404) return null
-    if (!response.ok) {
-      const error = new Error(`GitHub request failed (HTTP ${response.status})`)
-      error.status = response.status
-      throw error
+      if (allowMissing && response.status === 404) return null
+      if (!response.ok) {
+        if (canRetry && attempt < maxRetries && RETRYABLE_GITHUB_STATUSES.has(response.status)) {
+          attempt += 1
+          await sleep(baseDelayMs * attempt)
+          continue
+        }
+        const error = new Error(`GitHub request failed (HTTP ${response.status})`)
+        error.status = response.status
+        throw error
+      }
+      return response.json()
     }
-    return response.json()
   }
 }
 
