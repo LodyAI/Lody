@@ -1635,7 +1635,11 @@ export class CliService {
   }
 
   attachCliStateSender(sender: WebContents | undefined): void {
-    if (!sender || isWebContentsUnavailable(sender)) return
+    if (!sender) return
+    if (isWebContentsUnavailable(sender)) {
+      this.detachCliStateSender(sender)
+      return
+    }
 
     if (!this.cliStateSenders.has(sender)) {
       this.cliStateSenders.add(sender)

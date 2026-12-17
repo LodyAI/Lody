@@ -110,8 +110,11 @@ export class LoroDataPlaneRelay {
 
   attachSender(sender: WebContents | undefined): boolean {
     if (this.destroyed || !sender) return false
+    if (isWebContentsUnavailable(sender)) {
+      this.detachSender(sender)
+      return false
+    }
     if (!this.senders.has(sender)) {
-      if (isWebContentsUnavailable(sender)) return false
       this.senders.add(sender)
       const releasePeers = (): void => this.releaseSenderPeers(sender)
       const onDestroyed = (): void => this.detachSender(sender)

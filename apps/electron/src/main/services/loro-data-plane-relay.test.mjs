@@ -436,7 +436,8 @@ void test('contains renderer disposal during loro.status disconnect broadcast, k
   sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
   assert.equal(relay.isConnected(), true)
 
-  const errorSpy = t.mock.method(console, 'error', () => {})
+  const errors = []
+  t.mock.method(console, 'error', (...args) => errors.push(args))
   sockets[0].emit('close')
 
   assert.equal(relay.isConnected(), false)
@@ -445,7 +446,7 @@ void test('contains renderer disposal during loro.status disconnect broadcast, k
   assert.equal(disposing.listenerCount('did-navigate'), 0)
   assert.equal(disposing.listenerCount('render-process-gone'), 0)
   assert.equal(frameDisposing.listenerCount('destroyed'), 0)
-  assert.equal(errorSpy.mock.callCount(), 0)
+  assert.deepEqual(errors, [])
 
   const disposingCallsAfterClose = disposing.sendCalls
   const frameCallsAfterClose = frameDisposing.sendCalls
@@ -656,6 +657,37 @@ void test('handles attachSender disposal, render-process-gone peer cleanup, relo
   assert.equal(flaky.listenerCount('destroyed'), 1)
   assert.equal(flaky.listenerCount('did-navigate'), 1)
   assert.equal(flaky.listenerCount('render-process-gone'), 1)
+
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-flaky-before-destroy'
+    },
+    flaky
+  )
+  await settle()
+  flaky.setDestroyed(true)
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-flaky-after-destroy'
+    },
+    flaky
+  )
+  await settle()
+  assert.equal(flaky.listenerCount('destroyed'), 0)
+  assert.equal(sockets[0].writes.at(-1)?.type, 'detach')
+  assert.equal(sockets[0].writes.at(-1)?.peerId, 'peer-flaky-before-destroy')
+  assert.equal(
+    sockets[0].writes.some(
+      (frame) => frame.type === 'subscribe' && frame.peerId === 'peer-flaky-after-destroy'
+    ),
+    false
+  )
 
   relay.destroy()
   assert.equal(healthy.listenerCount('destroyed'), 0)

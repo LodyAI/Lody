@@ -23,7 +23,7 @@ export type WebContentsSendResult =
   | { readonly status: 'failed'; readonly error: unknown }
 
 const DISPOSED_WEB_CONTENTS_ERROR =
-  /object has been destroyed|render frame was disposed|webframemain|webcontents.*destroyed/i
+  /object has been destroyed|render frame was disposed|(?:webframemain|webcontents).*(?:disposed|destroyed|accessed)|(?:disposed|destroyed).*webframemain/i
 
 export function isWebContentsUnavailable(sender: WebContents): boolean {
   try {

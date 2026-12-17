@@ -54,7 +54,11 @@ export class TerminalRelay {
   }
 
   attachSender(sender: WebContents | undefined): void {
-    if (!sender || isWebContentsUnavailable(sender)) return
+    if (!sender) return
+    if (isWebContentsUnavailable(sender)) {
+      this.detachSender(sender)
+      return
+    }
     if (!this.senders.has(sender)) {
       this.senders.add(sender)
       const onDestroyed = (): void => this.detachSender(sender)
