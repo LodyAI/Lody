@@ -461,6 +461,7 @@ import {
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { MemoryRepoService } from '@/memory';
 import { readBotWorkItemsForSession } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
@@ -1154,6 +1155,7 @@ export class MessageHandler {
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
   private botRuntime: BotRuntimeService;
+  private memoryRepos: MemoryRepoService;
   private turnPostProcessingService: TurnPostProcessingService;
   private localProjectControlService: LocalProjectControlService;
   /** The session's own workspace (its worktree), shared by `file/preview` and `file/list-dir`. */
@@ -4863,6 +4865,8 @@ export class MessageHandler {
             }),
           memoryProvider: (request) =>
             handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),
+          memoryRepo: (request, options) =>
+            this.memoryRepos.handleRpc(request, this.userId, options?.signal),
           listMachinePiExtensions: async ({ configId }) =>
             await this.executionService.listMachinePiExtensions(configId),
           installMachineAcpBinary: async ({ agentType, onAcpBinaryProgress }) =>
@@ -5315,6 +5319,14 @@ export class MessageHandler {
       },
       resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
     });
+    this.memoryRepos = new MemoryRepoService({
+      repo: this.workspaceDocument.repo,
+      workspaceId: this.workspaceId,
+      machineId: this.machineId,
+      userId: this.userId,
+      cloudMemory: this.cloudPort.memoryStorage,
+      logger: this.logger,
+    });
 
     this.setupSessionEventHandlers();
     // Machine registration is triggered by the runtime only after SessionManager is initialized.
@@ -5323,6 +5335,10 @@ export class MessageHandler {
     this.startWorktreeGc();
     void this.machineFlockCommandWatcher.start();
     void this.discardLegacySessionCommands();
+  }
+
+  getMemoryRepos(): MemoryRepoService {
+    return this.memoryRepos;
   }
 
   /**
@@ -9014,6 +9030,9 @@ export class MessageHandler {
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          memoryRepos: this.memoryRepos,
+          readSessionMemoryBinding: (sessionId) =>
+            this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
           host: localSessionHost,
           wakeOperations: () => {
             void this.operationCoordinator.wake('mcp-handoff');
@@ -9057,6 +9076,9 @@ export class MessageHandler {
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          memoryRepos: this.memoryRepos,
+          readSessionMemoryBinding: (sessionId) =>
+            this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
           withdrawQueuedInput: async (args) => await this.withdrawQueuedInput(args),
           ...localSessionHost,
         },
@@ -10381,6 +10403,15 @@ export class MessageHandler {
           undefined,
           this.memoryProviderHost()
         );
+      case 'machine/memory-repo':
+        if (
+          request.ownerSessionId ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId ||
+          request.params.workspaceId !== this.workspaceId
+        )
+          throw new Error('Memory repository scope mismatch');
+        return await this.memoryRepos.handleRpc(request.params, this.userId, signal);
       case 'machine/git-host-control':
         return await handleMachineGitHostControl(request.params, undefined, {
           listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),

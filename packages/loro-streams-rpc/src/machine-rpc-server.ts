@@ -58,6 +58,8 @@ import type {
 import { remoteAutomationSecretEnvelopeSchema } from '@lody/shared/automations';
 import type {
   BugReportClientLog,
+  MachineMemoryRepoRequest,
+  MachineMemoryRepoResponse,
   MemoryProviderRequest,
   MemoryProviderResponse,
 } from '@lody/shared';
@@ -294,6 +296,9 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   }
   if (request.method === 'machine/agent-config') {
     return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
+  }
+  if (request.method === 'machine/memory-repo') {
+    return { method: request.method, params: '[REDACTED MEMORY REPO]' };
   }
   if (
     (request.method !== 'machine/acp-authenticate' &&
@@ -534,6 +539,10 @@ type RpcServerDeps = {
     onAcpBinaryProgress?: (message: MachineAcpBinaryProgressMessage) => void;
   }) => Promise<MachineAcpBinaryInstallResponse>;
   memoryProvider?: (request: MemoryProviderRequest) => Promise<MemoryProviderResponse>;
+  memoryRepo?: (
+    request: MachineMemoryRepoRequest,
+    options?: { readonly signal?: AbortSignal }
+  ) => Promise<MachineMemoryRepoResponse>;
   listMachinePiExtensions?: (args: {
     configId?: AgentConfigId;
   }) => Promise<MachinePiExtensionsResponse>;
@@ -1852,6 +1861,26 @@ export class LoroStreamsMachineRpcServer {
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
+        case 'machine/memory-repo': {
+          const response: MachineMemoryRepoResponse =
+            request.params.workspaceId !== this.deps.workspaceId
+              ? {
+                  type: 'machine/memory-repo',
+                  ok: false,
+                  errorCode: 'access_denied',
+                  error: 'Memory repository workspace mismatch',
+                }
+              : this.deps.memoryRepo
+                ? await this.deps.memoryRepo(request.params, { signal })
+                : {
+                    type: 'machine/memory-repo',
+                    ok: false,
+                    errorCode: 'unavailable',
+                    error: 'Memory repository handler unavailable',
+                  };
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
         case 'machine/pi-extensions': {
           if (!this.deps.listMachinePiExtensions) {
             await appendErrorResponse(request.replyTo, request.id, request.method, {
@@ -3008,6 +3037,7 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpBinaryProgressMessage
       | MachineBugReportResponse
       | MemoryProviderResponse
+      | MachineMemoryRepoResponse
       | MachinePiExtensionsResponse
       | SessionCancelResponse
       | LoroSessionLiveStatusRpcResponse

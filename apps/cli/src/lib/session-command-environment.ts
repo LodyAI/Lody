@@ -4,6 +4,7 @@ import {
   isLoroRepoDocDeleted,
   type MachineId,
   type MachineMeta,
+  type MemoryBinding,
   type WorkspaceId,
   type SessionId,
   type SessionActiveInvocationContextResult,
@@ -32,6 +33,8 @@ export interface SessionCommandHost {
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
   resolveUserDisplayName?(userId: string): Promise<string | undefined>;
   botTriggers?: import('@/automations/connectors/service').BotTriggerService;
+  memoryRepos?: import('@/memory').MemoryRepoService;
+  readSessionMemoryBinding?: (sessionId: SessionId) => MemoryBinding | undefined;
   /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
   markTurnSettleOnCompletion?(sessionId: SessionId): void;
   steerSession(input: {
@@ -109,6 +112,8 @@ export interface DaemonWorkspace {
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
   resolveUserDisplayName?(userId: string): Promise<string | undefined>;
   botTriggers?: import('@/automations/connectors/service').BotTriggerService;
+  memoryRepos?: import('@/memory').MemoryRepoService;
+  readSessionMemoryBinding?: (sessionId: SessionId) => MemoryBinding | undefined;
   readAccess?(): DaemonWorkspaceAccess;
   host?: DaemonLocalSessionHost;
   wakeOperations?(): void;
@@ -305,6 +310,13 @@ export const getDaemonWorkspace = (): DaemonWorkspace | undefined => {
         }
       : {}),
     ...(environment.host.botTriggers ? { botTriggers: environment.host.botTriggers } : {}),
+    ...(environment.host.memoryRepos ? { memoryRepos: environment.host.memoryRepos } : {}),
+    ...(environment.host.readSessionMemoryBinding
+      ? {
+          readSessionMemoryBinding: (sessionId: SessionId) =>
+            environment.host.readSessionMemoryBinding?.(sessionId),
+        }
+      : {}),
   };
 };
 

@@ -59,7 +59,9 @@ export class MachineRuntime {
     // Sorbet's credential/Provider stores and machine Git host stores are the
     // owner's: every method, read or write, needs the verified signer context.
     if (
-      (request.method.startsWith('sorbet/') || request.method === 'machine/git-host-control') &&
+      (request.method.startsWith('sorbet/') ||
+        request.method === 'machine/git-host-control' ||
+        request.method === 'machine/memory-repo') &&
       !context
     )
       throw new Error('e2ee_feature_unavailable');

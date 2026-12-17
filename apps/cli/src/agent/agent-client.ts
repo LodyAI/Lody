@@ -62,6 +62,7 @@ import { getLodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-server';
 import {
   buildLodyMcpHttpHeaders,
   encodeBotToolsHeaderValue,
+  encodeMemoryToolsHeaderValue,
   type BotToolsExposure,
   type LodyMcpHttpEndpoint,
 } from '@/mcp/lody-mcp-http-protocol';
@@ -567,6 +568,8 @@ export interface AgentClientOptions {
   systemPrompt?: string;
   /** Controls Bot-only MCP tool exposure (`true` = full interactive chat, `'trigger'` = lean headless trigger). */
   botTools?: BotToolsExposure;
+  /** Exposes built-in `lody_memory_*` MCP tools when the session is bound to a Lody Memory repository. */
+  memoryTools?: boolean;
   /**
    * Overrides terminal capability advertisement. Builtin Grok defaults to false so its
    * adapter uses the native local runner; other agents default to true.
@@ -832,6 +835,7 @@ export class AgentClient {
               machineId: this.options.machineId,
               workdir,
               botTools: this.options.botTools,
+              memoryTools: this.options.memoryTools,
             }),
           },
         ];
@@ -843,12 +847,14 @@ export class AgentClient {
       return [];
     }
     const botToolsEnvValue = encodeBotToolsHeaderValue(this.options.botTools);
+    const memoryToolsEnvValue = encodeMemoryToolsHeaderValue(this.options.memoryTools);
     const env = [
       { name: 'LODY_MCP_SESSION_ID', value: this.options.sessionId },
       { name: 'LODY_MCP_WORKSPACE_ID', value: this.options.workspaceId },
       { name: 'LODY_MCP_MACHINE_ID', value: this.options.machineId },
       { name: 'LODY_MCP_WORKDIR', value: workdir },
       ...(botToolsEnvValue ? [{ name: 'LODY_MCP_BOT', value: botToolsEnvValue }] : []),
+      ...(memoryToolsEnvValue ? [{ name: 'LODY_MCP_MEMORY', value: memoryToolsEnvValue }] : []),
     ];
 
     // ACP MCP config is an explicit environment allowlist. The MCP subprocess

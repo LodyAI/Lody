@@ -14,6 +14,7 @@ import {
   type AgentConfigId,
   type AgentType,
   getServerNow,
+  isLodyMemoryBinding,
   MachineId,
   SessionId,
 } from '@lody/shared';
@@ -885,6 +886,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           configOptionValues: this.config.configOptionValues,
           systemPrompt: this.config.systemPrompt,
           botTools: this.config.exposeBotTools,
+          memoryTools:
+            this.config.exposeBotTools !== 'collab_request' &&
+            isLodyMemoryBinding(this.config.memory),
           launcher,
           workspaceId: this.config.workspaceId,
           machineId: this.config.machineId as MachineId,

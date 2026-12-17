@@ -67,6 +67,15 @@ import {
   type DaemonWorkspaceAccess,
 } from '@/lib/session-command-environment';
 import type { Logger } from '@/utils/logger';
+import {
+  MEMORY_DELETE_TOOL_NAME,
+  MEMORY_LIST_TOOL_NAME,
+  MEMORY_MOVE_TOOL_NAME,
+  MEMORY_READ_TOOL_NAME,
+  MEMORY_SEARCH_TOOL_NAME,
+  MEMORY_WRITE_TOOL_NAME,
+} from '@/bot/bot-tools-policy';
+import { MemoryRepoService } from '@/memory';
 import { executeDaemonSessionTool } from './daemon-session-tools';
 import { buildLodyMcpServer, runWithMcpSessionContext } from './lody-mcp-server';
 
@@ -5044,5 +5053,324 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         triggerSessionId
       )
     ).rejects.toThrow('Tool "lody_bot_request" is not permitted in this session context (trigger)');
+  });
+
+  describe('Lody Memory MCP tools', () => {
+    const ALL_MEMORY_TOOLS = [
+      MEMORY_LIST_TOOL_NAME,
+      MEMORY_READ_TOOL_NAME,
+      MEMORY_SEARCH_TOOL_NAME,
+      MEMORY_WRITE_TOOL_NAME,
+      MEMORY_MOVE_TOOL_NAME,
+      MEMORY_DELETE_TOOL_NAME,
+    ] as const;
+
+    const listToolsWithOptions = async (options?: Parameters<typeof buildLodyMcpServer>[0]) => {
+      const server = buildLodyMcpServer(options);
+      const client = new Client({ name: 'mcp-memory-test', version: '1' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await server.connect(serverTransport);
+        await client.connect(clientTransport);
+        return (await client.listTools()).tools;
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    };
+
+    const createMemoryRepoService = () =>
+      new MemoryRepoService({
+        repo: manager.repo,
+        workspaceId,
+        machineId,
+        userId: ownerUserId,
+        cloudMemory: null,
+        logger: createSilentLogger(),
+      });
+
+    const withMemoryDaemon = (
+      memoryRepos: MemoryRepoService,
+      requesterUserId: string,
+      binding?: { providerId: string; memoryId: string }
+    ): DaemonWorkspace => ({
+      ...daemon,
+      memoryRepos,
+      readSessionMemoryBinding: () => binding,
+      readInvocation: (id) => ({
+        type: 'session/active-invocation-context',
+        active: true,
+        sessionId: id,
+        requesterUserId,
+        sourceTurnId: 'synthetic-memory-turn',
+        inputConfig: { cliType: 'custom', agentType: 'claude' },
+      }),
+    });
+
+    it('exposes all 6 lody_memory_* tools only when enabled outside collab_request and without repo selectors', async () => {
+      const enabledTools = await listToolsWithOptions({
+        botTools: 'owner_primary',
+        memoryTools: true,
+      });
+      const enabledNames = enabledTools.map((tool) => tool.name);
+      for (const name of ALL_MEMORY_TOOLS) {
+        expect(enabledNames).toContain(name);
+        const tool = enabledTools.find((entry) => entry.name === name);
+        const properties = (tool?.inputSchema.properties ?? {}) as Record<string, unknown>;
+        expect(properties).not.toHaveProperty('memory');
+        expect(properties).not.toHaveProperty('repo');
+        expect(properties).not.toHaveProperty('memoryId');
+      }
+      for (const name of [MEMORY_LIST_TOOL_NAME, MEMORY_READ_TOOL_NAME, MEMORY_SEARCH_TOOL_NAME]) {
+        expect(enabledTools.find((entry) => entry.name === name)?.annotations?.readOnlyHint).toBe(
+          true
+        );
+      }
+
+      const disabledNames = (
+        await listToolsWithOptions({ botTools: 'owner_primary', memoryTools: false })
+      ).map((tool) => tool.name);
+      const collabNames = (
+        await listToolsWithOptions({ botTools: 'collab_request', memoryTools: true })
+      ).map((tool) => tool.name);
+      for (const name of ALL_MEMORY_TOOLS) {
+        expect(disabledNames).not.toContain(name);
+        expect(collabNames).not.toContain(name);
+      }
+      expect(collabNames.sort()).toEqual([
+        'lody_catalog',
+        'lody_help',
+        'lody_session_history',
+        'lody_session_list',
+        'lody_session_status_many',
+        'lody_today',
+      ]);
+    });
+
+    it('rejects lody_memory_* in collab_request even when a Lody Memory binding is returned', async () => {
+      const memoryRepos = createMemoryRepoService();
+      const created = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'collab-check',
+          name: 'Collab Check',
+          visibility: 'workspace',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(created.ok).toBe(true);
+
+      const collabSessionId = 'sess-memory-collab' as SessionId;
+      await manager.repo.upsertDocMeta(getSessionRoomId(collabSessionId), {
+        id: collabSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, contextKind: 'collab_request', contextKey: 'collab:memory-1' },
+      });
+      const boundDaemon = withMemoryDaemon(memoryRepos, ownerUserId, {
+        providerId: 'lody-memory',
+        memoryId: 'collab-check',
+      });
+
+      await expect(
+        call(MEMORY_READ_TOOL_NAME, { path: 'MEMORY.md' }, boundDaemon, collabSessionId)
+      ).rejects.toThrow(
+        'Tool "lody_memory_read" is not permitted in an isolated collaboration request context'
+      );
+      await expect(
+        call(
+          MEMORY_WRITE_TOOL_NAME,
+          { path: 'notes.md', content: 'blocked' },
+          boundDaemon,
+          collabSessionId
+        )
+      ).rejects.toThrow(
+        'Tool "lody_memory_write" is not permitted in an isolated collaboration request context'
+      );
+    });
+
+    it('returns an error when no Lody Memory repository is bound to the session', async () => {
+      const memoryRepos = createMemoryRepoService();
+      const unbound = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'MEMORY.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined)
+      );
+      expect(unbound.isError).toBe(true);
+      expect(parseToolJson(unbound)).toMatchObject({
+        ok: false,
+        error: {
+          code: 'not_found',
+          message: 'No Lody Memory repository is bound to this session',
+        },
+      });
+
+      const external = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'MEMORY.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, {
+          providerId: 'nowledge-mem',
+          memoryId: 'external-id',
+        })
+      );
+      expect(external.isError).toBe(true);
+      expect(parseToolJson(external)).toMatchObject({
+        ok: false,
+        error: {
+          code: 'not_found',
+          message: 'No Lody Memory repository is bound to this session',
+        },
+      });
+    });
+
+    it('executes full CRUD and enforces private vs workspace visibility against a real MemoryRepoService', async () => {
+      const memoryRepos = createMemoryRepoService();
+      const privateCreated = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'owner-private',
+          name: 'Owner Private',
+          visibility: 'private',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(privateCreated.ok).toBe(true);
+
+      const privateBinding = { providerId: 'lody-memory', memoryId: 'owner-private' };
+      const ownerDaemon = withMemoryDaemon(memoryRepos, ownerUserId, privateBinding);
+
+      const writeRes = await call(
+        MEMORY_WRITE_TOOL_NAME,
+        { path: 'notes/plan.md', content: 'Lody memory alpha token', mode: 'create' },
+        ownerDaemon
+      );
+      expect(writeRes.isError).not.toBe(true);
+      expect(parseToolJson(writeRes)).toMatchObject({
+        memoryId: 'owner-private',
+        result: { path: 'notes/plan.md', changed: true },
+      });
+
+      const readRes = await call(MEMORY_READ_TOOL_NAME, { path: 'notes/plan.md' }, ownerDaemon);
+      expect(readRes.isError).not.toBe(true);
+      expect(parseToolJson(readRes)).toMatchObject({
+        memoryId: 'owner-private',
+        file: { path: 'notes/plan.md', content: 'Lody memory alpha token' },
+      });
+
+      const searchRes = await call(
+        MEMORY_SEARCH_TOOL_NAME,
+        { query: 'alpha token', prefix: 'notes', limit: 10 },
+        ownerDaemon
+      );
+      expect(searchRes.isError).not.toBe(true);
+      expect(parseToolJson(searchRes)).toMatchObject({
+        memoryId: 'owner-private',
+        hits: expect.arrayContaining([expect.objectContaining({ path: 'notes/plan.md' })]),
+      });
+
+      const listRes = await call(MEMORY_LIST_TOOL_NAME, { prefix: 'notes' }, ownerDaemon);
+      expect(listRes.isError).not.toBe(true);
+      expect(parseToolJson(listRes)).toMatchObject({
+        memoryId: 'owner-private',
+        entries: expect.arrayContaining([expect.objectContaining({ path: 'notes/plan.md' })]),
+      });
+
+      const memberPrivateDaemon = withMemoryDaemon(memoryRepos, 'synthetic-member', privateBinding);
+      const memberPrivateRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes/plan.md' },
+        memberPrivateDaemon
+      );
+      expect(memberPrivateRead.isError).toBe(true);
+      expect(parseToolJson(memberPrivateRead)).toMatchObject({
+        ok: false,
+        error: { code: 'access_denied' },
+      });
+
+      const memberPrivateWrite = await call(
+        MEMORY_WRITE_TOOL_NAME,
+        { path: 'notes/denied.md', content: 'nope' },
+        memberPrivateDaemon
+      );
+      expect(memberPrivateWrite.isError).toBe(true);
+      expect(parseToolJson(memberPrivateWrite)).toMatchObject({
+        ok: false,
+        error: { code: 'access_denied' },
+      });
+
+      const moveRes = await call(
+        MEMORY_MOVE_TOOL_NAME,
+        { fromPath: 'notes/plan.md', toPath: 'notes/archive.md' },
+        ownerDaemon
+      );
+      expect(moveRes.isError).not.toBe(true);
+      expect(parseToolJson(moveRes)).toMatchObject({
+        memoryId: 'owner-private',
+        result: { path: 'notes/archive.md' },
+      });
+
+      const deleteRes = await call(
+        MEMORY_DELETE_TOOL_NAME,
+        { path: 'notes/archive.md' },
+        ownerDaemon
+      );
+      expect(deleteRes.isError).not.toBe(true);
+      expect(parseToolJson(deleteRes)).toEqual({
+        memoryId: 'owner-private',
+        deleted: true,
+      });
+
+      const afterDelete = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes/archive.md' },
+        ownerDaemon
+      );
+      expect(afterDelete.isError).toBe(true);
+      expect(parseToolJson(afterDelete)).toMatchObject({
+        ok: false,
+        error: { code: 'not_found' },
+      });
+
+      const sharedCreated = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'team-shared',
+          name: 'Team Shared',
+          visibility: 'workspace',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(sharedCreated.ok).toBe(true);
+
+      const memberSharedDaemon = withMemoryDaemon(memoryRepos, 'synthetic-member', {
+        providerId: 'lody-memory',
+        memoryId: 'team-shared',
+      });
+      const sharedWrite = await call(
+        MEMORY_WRITE_TOOL_NAME,
+        { path: 'shared.md', content: 'team note' },
+        memberSharedDaemon
+      );
+      expect(sharedWrite.isError).not.toBe(true);
+      const sharedRead = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'shared.md' },
+        memberSharedDaemon
+      );
+      expect(sharedRead.isError).not.toBe(true);
+      expect(parseToolJson(sharedRead)).toMatchObject({
+        memoryId: 'team-shared',
+        file: { path: 'shared.md', content: 'team note' },
+      });
+    });
   });
 });

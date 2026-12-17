@@ -19,6 +19,7 @@ export const MCP_HTTP_MACHINE_ID_HEADER = 'x-lody-mcp-machine-id';
 // Base64url-encoded: workdir paths are arbitrary UTF-8, HTTP headers are not.
 export const MCP_HTTP_WORKDIR_B64_HEADER = 'x-lody-mcp-workdir-b64';
 export const MCP_HTTP_BOT_HEADER = 'x-lody-mcp-bot';
+export const MCP_HTTP_MEMORY_HEADER = 'x-lody-mcp-memory';
 
 /**
  * Controls which Bot-specific MCP tools are exposed to a session:
@@ -58,6 +59,14 @@ export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotTo
   }
 }
 
+export function encodeMemoryToolsHeaderValue(enabled?: boolean): string | undefined {
+  return enabled ? '1' : undefined;
+}
+
+export function decodeMemoryToolsHeaderValue(raw: string | null | undefined): boolean {
+  return raw === '1';
+}
+
 /** Env vars the supervisor passes to the host subprocess. The token lives in
  * the child environment (owner-readable only), never on its command line. */
 export const MCP_HTTP_TOKEN_ENV = 'LODY_MCP_HTTP_TOKEN';
@@ -79,9 +88,11 @@ export const buildLodyMcpHttpHeaders = (
     machineId: string;
     workdir: string;
     botTools?: BotToolsExposure;
+    memoryTools?: boolean;
   }
 ): Array<{ name: string; value: string }> => {
   const botHeaderValue = encodeBotToolsHeaderValue(context.botTools);
+  const memoryHeaderValue = encodeMemoryToolsHeaderValue(context.memoryTools);
   return [
     { name: 'Authorization', value: `Bearer ${endpoint.token}` },
     { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
@@ -92,5 +103,6 @@ export const buildLodyMcpHttpHeaders = (
       value: Buffer.from(context.workdir, 'utf8').toString('base64url'),
     },
     ...(botHeaderValue ? [{ name: MCP_HTTP_BOT_HEADER, value: botHeaderValue }] : []),
+    ...(memoryHeaderValue ? [{ name: MCP_HTTP_MEMORY_HEADER, value: memoryHeaderValue }] : []),
   ];
 };

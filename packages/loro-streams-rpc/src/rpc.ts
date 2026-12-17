@@ -48,8 +48,12 @@ import {
 } from '@lody/shared';
 import { BugReportClientLogSchema, type BugReportClientLog } from '@lody/shared';
 import {
+  MachineMemoryRepoRequestSchema,
+  MachineMemoryRepoResponseSchema,
   MemoryProviderRequestSchema,
   MemoryProviderResponseSchema,
+  type MachineMemoryRepoRequest,
+  type MachineMemoryRepoResponse,
   type MemoryProviderRequest,
   type MemoryProviderResponse,
 } from '@lody/shared';
@@ -347,6 +351,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'machine/acp-binary-status',
   'machine/acp-binary-install',
   'machine/memory',
+  'machine/memory-repo',
   'machine/pi-extensions',
   'machine/bug-report',
   'code-collab/open-text',
@@ -619,6 +624,11 @@ export const LoroMachineAcpBinaryInstallRpcRequestSchema = BaseRpcRequestSchema.
 export const LoroMemoryProviderRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/memory'),
   params: MemoryProviderRequestSchema,
+}).strict();
+
+export const LoroMemoryRepoRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('machine/memory-repo'),
+  params: MachineMemoryRepoRequestSchema,
 }).strict();
 
 export const LoroMachinePiExtensionsRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -1034,6 +1044,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroMachineAcpBinaryStatusRpcRequestSchema,
   LoroMachineAcpBinaryInstallRpcRequestSchema,
   LoroMemoryProviderRpcRequestSchema,
+  LoroMemoryRepoRpcRequestSchema,
   LoroMachinePiExtensionsRpcRequestSchema,
   LoroMachineBugReportRpcRequestSchema,
   LoroCodeCollabV2OpenTextRpcRequestSchema,
@@ -2076,6 +2087,7 @@ export type LoroMachineRpcResult =
   | MachineAcpBinaryInstallResponse
   | MachineAcpBinaryProgressMessage
   | MemoryProviderResponse
+  | MachineMemoryRepoResponse
   | MachinePiExtensionsResponse
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
@@ -2266,6 +2278,15 @@ const toLegacyRpcErrorResponse = (
 
   if (method === 'machine/memory')
     return { type: 'machine/memory', status: 'error', memories: [], error: error.message };
+
+  if (method === 'machine/memory-repo') {
+    return {
+      type: 'machine/memory-repo',
+      ok: false,
+      errorCode: 'unavailable',
+      error: error.message,
+    };
+  }
 
   if (method === 'machine/pi-extensions') {
     return { success: false, error: error.message };
@@ -2578,6 +2599,10 @@ const parseRpcSuccessResult = async (
   }
   if (response.method === 'machine/memory') {
     const parsed = MemoryProviderResponseSchema.safeParse(response.result);
+    return parsed.success ? parsed.data : null;
+  }
+  if (response.method === 'machine/memory-repo') {
+    const parsed = MachineMemoryRepoResponseSchema.safeParse(response.result);
     return parsed.success ? parsed.data : null;
   }
   if (response.method === 'machine/pi-extensions') {
@@ -3988,6 +4013,17 @@ export class LoroStreamsMachineRpcClient {
     })) as MemoryProviderResponse | null;
   }
 
+  async requestMemoryRepo(
+    params: MachineMemoryRepoRequest,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<MachineMemoryRepoResponse | null> {
+    return (await this.sendRequest({
+      method: 'machine/memory-repo',
+      timeoutMs: options?.timeoutMs ?? 60_000,
+      params,
+    })) as MachineMemoryRepoResponse | null;
+  }
+
   async requestMachinePiExtensions(options: {
     configId?: AgentConfigId;
     timeoutMs: number;
@@ -4870,6 +4906,7 @@ export class LoroStreamsMachineRpcClient {
           };
         }
       | { method: 'machine/memory'; timeoutMs: number; params: MemoryProviderRequest }
+      | { method: 'machine/memory-repo'; timeoutMs: number; params: MachineMemoryRepoRequest }
       | {
           method: 'machine/pi-extensions';
           timeoutMs: number;
@@ -5437,6 +5474,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/memory':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'machine/memory-repo':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'machine/pi-extensions':

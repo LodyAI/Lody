@@ -236,6 +236,7 @@ export * from './ios-simulator';
 export * from './session-acp-identity';
 
 export * from './memory-provider';
+export * from './memory-repo';
 export * from './message-author';
 
 export * from './magpie-import';

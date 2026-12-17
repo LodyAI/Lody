@@ -16,6 +16,17 @@ export const BOT_REQUEST_TOOL_NAME = 'lody_bot_request';
 
 const BOT_TOOL_PREFIX = 'lody_bot_';
 
+export const MEMORY_LIST_TOOL_NAME = 'lody_memory_list';
+export const MEMORY_READ_TOOL_NAME = 'lody_memory_read';
+export const MEMORY_SEARCH_TOOL_NAME = 'lody_memory_search';
+export const MEMORY_WRITE_TOOL_NAME = 'lody_memory_write';
+export const MEMORY_MOVE_TOOL_NAME = 'lody_memory_move';
+export const MEMORY_DELETE_TOOL_NAME = 'lody_memory_delete';
+export const MEMORY_TOOL_PREFIX = 'lody_memory_';
+
+export const isMemoryToolName = (toolName: string): boolean =>
+  toolName.startsWith(MEMORY_TOOL_PREFIX);
+
 /**
  * Strict read-only MCP tool allowlist for isolated cross-member collaboration
  * contexts (`contextKind: 'collab_request'`). Enforced at both MCP tool

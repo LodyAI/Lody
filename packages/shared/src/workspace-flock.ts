@@ -19,6 +19,12 @@ import {
   type BotCollabRequestDoc,
 } from './bot-requests';
 import {
+  isValidMemoryRepoId,
+  normalizeMemoryRepoDoc,
+  type MemoryRepoDoc,
+  type MemoryRepoId,
+} from './memory-repo';
+import {
   isWorkspaceMcpServerMeta,
   isProjectMcpKey,
   normalizeProjectMcpDefault,
@@ -50,6 +56,7 @@ export type WorkspaceFlockBotWorkItemKey = ['botWorkItem', BotId, string];
 export type WorkspaceFlockBotTriggerKey = ['botTrigger', BotId, string];
 export type WorkspaceFlockBotConnectionKey = ['botConnection', BotId, string];
 export type WorkspaceFlockBotRequestKey = ['botRequest', BotId, string];
+export type WorkspaceFlockMemoryRepoKey = ['memoryRepo', MemoryRepoId];
 export type WorkspaceFlockKey =
   | WorkspaceFlockPinSectionKey
   | WorkspaceFlockProjectKey
@@ -61,7 +68,8 @@ export type WorkspaceFlockKey =
   | WorkspaceFlockBotWorkItemKey
   | WorkspaceFlockBotTriggerKey
   | WorkspaceFlockBotConnectionKey
-  | WorkspaceFlockBotRequestKey;
+  | WorkspaceFlockBotRequestKey
+  | WorkspaceFlockMemoryRepoKey;
 
 /**
  * Every family stored in the one workspace document.
@@ -84,6 +92,7 @@ export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'botTrigger',
   'botConnection',
   'botRequest',
+  'memoryRepo',
 ] as const;
 
 export const workspaceFlockKeys = {
@@ -117,6 +126,7 @@ export const workspaceFlockKeys = {
     botId,
     requestId,
   ],
+  memoryRepo: (id: MemoryRepoId): WorkspaceFlockMemoryRepoKey => ['memoryRepo', id],
 } as const;
 
 export type ParsedWorkspaceFlockKey =
@@ -166,6 +176,11 @@ export type ParsedWorkspaceFlockKey =
       key: WorkspaceFlockBotRequestKey;
       botId: BotId;
       requestId: string;
+    }
+  | {
+      kind: 'memoryRepo';
+      key: WorkspaceFlockMemoryRepoKey;
+      memoryRepoId: MemoryRepoId;
     };
 
 export const parseWorkspaceFlockKey = (
@@ -250,6 +265,9 @@ export const parseWorkspaceFlockKey = (
     const botId = id as BotId;
     return { kind: 'bot', key: workspaceFlockKeys.bot(botId), botId };
   }
+  if (key[0] === 'memoryRepo' && isValidMemoryRepoId(id)) {
+    return { kind: 'memoryRepo', key: workspaceFlockKeys.memoryRepo(id), memoryRepoId: id };
+  }
   return undefined;
 };
 
@@ -291,6 +309,10 @@ export type WorkspaceFlockBotRequestRow = {
   key: WorkspaceFlockBotRequestKey;
   value: BotCollabRequestDoc;
 };
+export type WorkspaceFlockMemoryRepoRow = {
+  key: WorkspaceFlockMemoryRepoKey;
+  value: MemoryRepoDoc;
+};
 export type WorkspaceFlockRow =
   | WorkspaceFlockPinSectionRow
   | WorkspaceFlockProjectRow
@@ -302,7 +324,8 @@ export type WorkspaceFlockRow =
   | WorkspaceFlockBotWorkItemRow
   | WorkspaceFlockBotTriggerRow
   | WorkspaceFlockBotConnectionRow
-  | WorkspaceFlockBotRequestRow;
+  | WorkspaceFlockBotRequestRow
+  | WorkspaceFlockMemoryRepoRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
 
@@ -380,6 +403,10 @@ export const parseWorkspaceFlockRow = (
       ? { key: parsedKey.key, value: request }
       : undefined;
   }
+  if (parsedKey.kind === 'memoryRepo') {
+    const repo = normalizeMemoryRepoDoc(value);
+    return repo?.id === parsedKey.memoryRepoId ? { key: parsedKey.key, value: repo } : undefined;
+  }
   // Normalized rather than merely validated: an option key an older client
   // should never have written must not survive into a Session config just
   // because it is already in the document.
@@ -403,6 +430,9 @@ const isBotRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRow => row.ke
 
 const isBotRequestRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRequestRow =>
   row.key[0] === 'botRequest';
+
+const isMemoryRepoRow = (row: WorkspaceFlockRow): row is WorkspaceFlockMemoryRepoRow =>
+  row.key[0] === 'memoryRepo';
 
 export const readWorkspaceFlockRowsFromFlock = (
   flock: WorkspaceFlockReadableFlock
@@ -771,3 +801,39 @@ export const readWorkspaceBotRequestsFromFlock = botRequestAccessors.readForBot;
 export const readWorkspaceBotRequestFromFlock = botRequestAccessors.readOne;
 export const writeWorkspaceBotRequestToFlock = botRequestAccessors.write;
 export const deleteWorkspaceBotRequestFromFlock = botRequestAccessors.remove;
+
+export const readMemoryReposFromFlock = (flock: WorkspaceFlockReadableFlock): MemoryRepoDoc[] => {
+  const out: MemoryRepoDoc[] = [];
+  for (const candidate of flock.scan({ prefix: ['memoryRepo'] })) {
+    const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
+    if (row && isMemoryRepoRow(row)) {
+      out.push(row.value);
+    }
+  }
+  return out.sort(
+    (left, right) => left.createdAt - right.createdAt || left.name.localeCompare(right.name)
+  );
+};
+
+export const readMemoryRepoFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  memoryId: MemoryRepoId
+): MemoryRepoDoc | undefined => {
+  if (!isValidMemoryRepoId(memoryId)) return undefined;
+  const key = workspaceFlockKeys.memoryRepo(memoryId);
+  const row = readSingleRow(flock, key)[serializeWorkspaceFlockKey(key)];
+  return row && isMemoryRepoRow(row) ? row.value : undefined;
+};
+
+export const writeMemoryRepoToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  repo: MemoryRepoDoc
+): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.memoryRepo(repo.id), repo);
+
+export const deleteMemoryRepoFromFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  memoryId: MemoryRepoId
+): boolean =>
+  isValidMemoryRepoId(memoryId)
+    ? deleteWorkspaceFlockRow(flock, workspaceFlockKeys.memoryRepo(memoryId))
+    : false;

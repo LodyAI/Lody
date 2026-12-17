@@ -528,7 +528,7 @@ export function MemoryEmptyState({
           {...stylex.props(styles.emptyProviders)}
           aria-label={t('settings.memory.supportedProviders')}
         >
-          {MEMORY_PROVIDERS.map((provider) => (
+          {EXTERNAL_MEMORY_PROVIDERS.map((provider) => (
             <button
               key={provider.id}
               type="button"
@@ -753,6 +753,22 @@ export function MemoryConfiguredList({
   );
 }
 
+const EXTERNAL_MEMORY_PROVIDERS: readonly MemoryProviderDescriptor[] = MEMORY_PROVIDERS.filter(
+  (provider: MemoryProviderDescriptor) => !provider.supportsContentBrowse
+);
+
+const getRequiredExternalMemoryProvider = (id: string): MemoryProviderDescriptor => {
+  const provider = EXTERNAL_MEMORY_PROVIDERS.find((entry) => entry.id === id);
+  if (!provider) {
+    throw new Error(`Missing memory provider descriptor: ${id}`);
+  }
+  return provider;
+};
+
+const NOWLEDGE_PROVIDER = getRequiredExternalMemoryProvider('nowledge-mem');
+const EVERME_PROVIDER = getRequiredExternalMemoryProvider('everme');
+const POWERCONTEXT_PROVIDER = getRequiredExternalMemoryProvider('powercontext');
+
 /**
  * Mounts one controller per registered provider in a fixed hook order so every
  * provider shares the same runtime interface.
@@ -766,16 +782,14 @@ function useRegisteredMemoryProviderControllers(options: {
   isLocalMachine: boolean;
   refreshToken: number;
 }): readonly MemoryProviderController[] {
-  const [nowledge, everme, powercontext]: readonly [
-    MemoryProviderDescriptor,
-    MemoryProviderDescriptor,
-    MemoryProviderDescriptor,
-  ] = MEMORY_PROVIDERS;
-  const nowledgeController = useMemoryProviderController({ ...options, provider: nowledge });
-  const evermeController = useMemoryProviderController({ ...options, provider: everme });
+  const nowledgeController = useMemoryProviderController({
+    ...options,
+    provider: NOWLEDGE_PROVIDER,
+  });
+  const evermeController = useMemoryProviderController({ ...options, provider: EVERME_PROVIDER });
   const powercontextController = useMemoryProviderController({
     ...options,
-    provider: powercontext,
+    provider: POWERCONTEXT_PROVIDER,
   });
   return [nowledgeController, evermeController, powercontextController];
 }
@@ -1114,7 +1128,7 @@ export function RoleMemoryPicker({
           ) : null}
         </div>
       ) : (
-        MEMORY_PROVIDERS.filter((provider) => isRoleScopedMemoryProvider(provider.id)).map(
+        EXTERNAL_MEMORY_PROVIDERS.filter((provider) => isRoleScopedMemoryProvider(provider.id)).map(
           (provider) => (
             <RoleProviderMemories
               key={provider.id}

@@ -29,7 +29,7 @@ let handlers: SessionToolHandlers | undefined;
 const getHandlers = () => {
   if (!handlers) {
     handlers = new Map();
-    void buildSessionToolServer(handlers, { botTools: 'owner_primary' });
+    void buildSessionToolServer(handlers, { botTools: 'owner_primary', memoryTools: true });
   }
   return handlers;
 };

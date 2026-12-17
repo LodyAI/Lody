@@ -1,6 +1,9 @@
 import { Command } from 'commander';
 import { buildLodyMcpServer } from '@/mcp/lody-mcp-server';
-import { decodeBotToolsHeaderValue } from '@/mcp/lody-mcp-http-protocol';
+import {
+  decodeBotToolsHeaderValue,
+  decodeMemoryToolsHeaderValue,
+} from '@/mcp/lody-mcp-http-protocol';
 import { serveStdioMcp, stdioMcpConnectionLayer } from '@/mcp/stdio/lifecycle';
 import { Effect, Exit } from 'effect';
 import { runLodyMcpHttpHost } from '@/mcp/lody-mcp-http-host';
@@ -18,6 +21,7 @@ export const internalCommand = new Command('__internal')
                 createServer: () =>
                   buildLodyMcpServer({
                     botTools: decodeBotToolsHeaderValue(process.env.LODY_MCP_BOT),
+                    memoryTools: decodeMemoryToolsHeaderValue(process.env.LODY_MCP_MEMORY),
                   }),
                 stdin: process.stdin,
                 stdout: process.stdout,

@@ -125,6 +125,7 @@ export type CreateAcpClientOptions = {
   configOptionValues?: AgentClientOptions['configOptionValues'];
   systemPrompt?: AgentClientOptions['systemPrompt'];
   botTools?: AgentClientOptions['botTools'];
+  memoryTools?: AgentClientOptions['memoryTools'];
   /** Launcher family (npx/uvx/local) for ACP startup analytics; non-PII. */
   launcher?: AcpLauncher;
   resumeSessionId?: ACPSessionId;
@@ -185,6 +186,7 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     configOptionValues: options.configOptionValues,
     systemPrompt: options.systemPrompt,
     botTools: options.botTools,
+    memoryTools: options.memoryTools,
     resolveWorktreeProject: options.resolveWorktreeProject,
     resolveAdditionalDirectories: options.resolveAdditionalDirectories,
     launcher: options.launcher,

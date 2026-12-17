@@ -124,9 +124,12 @@ export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
 /**
  * v1 serves identity providers (Nowledge Mem). v2 adds account providers
  * (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall; v4 lets
- * an explicit refresh ask a provider that caches its probe for a fresh read.
+ * an explicit refresh ask a provider that caches its probe for a fresh read;
+ * v5 adds first-party Lody Memory repositories (`machine/memory-repo`).
  */
-export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 4;
+export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 5;
+export const MEMORY_REPOS_PROTOCOL_VERSION = 5;
+const MEMORY_PROVIDER_FRESH_READ_PROTOCOL_VERSION = 4;
 const MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
@@ -312,7 +315,18 @@ export function machineSupportsFreshMemoryRead(
   return machineSupportsProtocolCapability(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
-    MEMORY_PROVIDERS_PROTOCOL_VERSION
+    MEMORY_PROVIDER_FRESH_READ_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon serves first-party Lody Memory repository RPC (`machine/memory-repo`). */
+export function machineSupportsMemoryRepos(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
+    MEMORY_REPOS_PROTOCOL_VERSION
   );
 }
 

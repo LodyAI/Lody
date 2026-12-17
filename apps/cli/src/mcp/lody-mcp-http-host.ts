@@ -14,8 +14,10 @@ import {
 import { canReadProcNetTcp, lookupLoopbackPeerUid } from './loopback-peer-uid';
 import {
   decodeBotToolsHeaderValue,
+  decodeMemoryToolsHeaderValue,
   MCP_HTTP_BOT_HEADER,
   MCP_HTTP_MACHINE_ID_HEADER,
+  MCP_HTTP_MEMORY_HEADER,
   MCP_HTTP_PREFERRED_PORT_ENV,
   MCP_HTTP_SESSION_ID_HEADER,
   MCP_HTTP_TOKEN_ENV,
@@ -214,7 +216,7 @@ const singleHeader = (req: http.IncomingMessage, name: string): string | null =>
 
 const parseSessionContextHeaders = (
   req: http.IncomingMessage
-): (McpSessionContext & { botTools: BotToolsExposure }) | null => {
+): (McpSessionContext & { botTools: BotToolsExposure; memoryTools: boolean }) | null => {
   const rawSessionId = singleHeader(req, MCP_HTTP_SESSION_ID_HEADER);
   const workspaceId = singleHeader(req, MCP_HTTP_WORKSPACE_ID_HEADER);
   const machineId = singleHeader(req, MCP_HTTP_MACHINE_ID_HEADER);
@@ -242,6 +244,7 @@ const parseSessionContextHeaders = (
     workdir,
     localControlSocketPath: process.env.LODY_MCP_SOCKET_PATH?.trim() || undefined,
     botTools: decodeBotToolsHeaderValue(singleHeader(req, MCP_HTTP_BOT_HEADER)),
+    memoryTools: decodeMemoryToolsHeaderValue(singleHeader(req, MCP_HTTP_MEMORY_HEADER)),
   };
 };
 
@@ -323,7 +326,9 @@ async function handleRequest(
   }
 
   if (req.headers['mcp-protocol-version'] === '2026-07-28') {
-    const handler = createMcpHandler(() => buildLodyMcpServer({ botTools: context.botTools }));
+    const handler = createMcpHandler(() =>
+      buildLodyMcpServer({ botTools: context.botTools, memoryTools: context.memoryTools })
+    );
     res.on('close', () => void handler.close());
     await runWithMcpSessionContext(context, () => toNodeHandler(handler)(req, res));
     return;
@@ -333,7 +338,10 @@ async function handleRequest(
   // down when the response closes. The MCP client re-initializes per
   // connection, and every tool call carries its full context in headers, so no
   // cross-request state is needed and concurrent sessions cannot interleave.
-  const server = buildLodyMcpServer({ botTools: context.botTools });
+  const server = buildLodyMcpServer({
+    botTools: context.botTools,
+    memoryTools: context.memoryTools,
+  });
   const transport = new NodeStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

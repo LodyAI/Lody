@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  LODY_MEMORY_PROVIDER_ID,
   MemoryBindingSchema,
   MemoryProviderRequestSchema,
   isLocalOnlyMemoryProvider,
@@ -155,10 +156,26 @@ export function createNowledgeMemoryProvider(run: MemoryCommandRunner = runNmem)
   };
 }
 
+/** First-party repository provider whose repositories are managed through `machine/memory-repo`. */
+export function createLodyMemoryProvider(): MemoryProvider {
+  const unsupportedMutation = async (): Promise<never> => {
+    throw new Error('Lody Memory repositories are managed through repository management.');
+  };
+  return {
+    id: LODY_MEMORY_PROVIDER_ID,
+    probe: async () => 'ready',
+    list: async () => [],
+    create: unsupportedMutation,
+    update: unsupportedMutation,
+    environment: () => ({}),
+  };
+}
+
 const providers: readonly MemoryProvider[] = [
   createNowledgeMemoryProvider(),
   createEverMeMemoryProvider(),
   createPowerContextMemoryProvider(),
+  createLodyMemoryProvider(),
 ];
 /** Environment variables owned by memory provider bindings and stripped before applying a session's binding. */
 export const MEMORY_ENV_KEYS = ['NMEM_AGENT_ID'] as const;

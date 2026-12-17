@@ -220,6 +220,7 @@ import {
   OperationListQuerySchema,
 } from '@/orchestration/operation-store';
 import { botCatalogAction, registerBotTools } from './bot-tools';
+import { registerMemoryTools } from './memory-tools';
 import { registerScheduleTool, scheduleCatalogAction } from './schedule-tools';
 import {
   createTodayEditActions,
@@ -6428,6 +6429,7 @@ const OPERATION_SNAPSHOT_GUIDANCE = [
 
 export interface LodyMcpServerOptions {
   botTools?: BotToolsExposure;
+  memoryTools?: boolean;
 }
 
 /**
@@ -6622,6 +6624,14 @@ export function buildSessionToolServer(
     tryCreateCommandAttachmentTransfer,
     readCallerAttachmentHistory,
     readDelegatedAttachmentTurn,
+  });
+
+  registerMemoryTools({
+    registerSessionTool,
+    enabled: options?.memoryTools === true && !isCollabRequestReadOnly,
+    getSessionContext,
+    jsonTextResult,
+    mcpErrorResult,
   });
 
   const withMcpWorkspace = async <T>(

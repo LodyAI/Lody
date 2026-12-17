@@ -256,6 +256,9 @@ export type MemoryProviderCapabilities = {
    * disconnecting removes it, with its stored credential, outside Lody too.
    */
   readonly confirmsEveryChange: boolean;
+  readonly supportsContentBrowse?: boolean;
+  readonly supportsBotBinding?: boolean;
+  readonly supportsCloudSync?: boolean;
 };
 
 /** Unified UI descriptor for a memory provider; daemon adapters own commands and env mapping. */
@@ -301,6 +304,19 @@ export const MEMORY_PROVIDERS = [
     installs: false,
     confirmsEveryChange: true,
   },
+  {
+    id: 'lody-memory',
+    name: 'Lody Memory',
+    scope: 'role',
+    createFields: ['name', 'id', 'description'],
+    connectsAgents: false,
+    signsIn: false,
+    installs: false,
+    confirmsEveryChange: false,
+    supportsContentBrowse: true,
+    supportsBotBinding: true,
+    supportsCloudSync: true,
+  },
 ] as const satisfies readonly MemoryProviderDescriptor[];
 
 export const getMemoryProvider = (providerId: string): MemoryProviderDescriptor | undefined =>
@@ -327,6 +343,8 @@ export const providerInstalls = (providerId: string): boolean =>
   hasCapability(providerId, 'installs');
 export const providerConfirmsEveryChange = (providerId: string): boolean =>
   hasCapability(providerId, 'confirmsEveryChange');
+export const isContentMemoryProvider = (providerId: string): boolean =>
+  Boolean(getMemoryProvider(providerId)?.supportsContentBrowse);
 
 /**
  * Providers set up only from the machine itself. Each reaches one person's

@@ -12,6 +12,7 @@ import type {
 } from '../src/ids';
 import {
   applyWorkspaceFlockRowEvents,
+  deleteMemoryRepoFromFlock,
   deleteWorkspaceBotConnectionFromFlock,
   deleteWorkspaceBotRequestFromFlock,
   deleteWorkspaceBotTriggerFromFlock,
@@ -41,8 +42,11 @@ import {
   writeWorkspaceBotWorkItemToFlock,
   writeWorkspaceMemberGitIdentityToFlock,
   listWorkspaceMcpServers,
+  readMemoryRepoFromFlock,
+  readMemoryReposFromFlock,
   readWorkspaceFlockRowsFromFlock,
   workspaceFlockKeys,
+  writeMemoryRepoToFlock,
   writeWorkspaceMcpServerToFlock,
   type WorkspaceFlockKey,
   type WorkspaceFlockWritableFlock,
@@ -1053,5 +1057,47 @@ describe('WorkspaceBot first-class catalog rows', () => {
       verifiedOwner: true,
     });
     expect(formatted.endsWith('\n帮我处理第二个 PR 的 CI 问题')).toBe(true);
+  });
+
+  it('stores, reads, lists, and deletes memoryRepo rows while ignoring invalid or mismatched entries', () => {
+    const flock = new FakeWorkspaceFlock();
+    const repoA = {
+      v: 1 as const,
+      id: 'ops-runbook',
+      name: 'Ops Runbook',
+      ownerUserId: 'user-1',
+      visibility: 'workspace' as const,
+      storage: { kind: 'local' as const, machineId: 'machine-1' as MachineId },
+      createdAt: 200,
+      updatedAt: 200,
+      revision: 1,
+    };
+    const repoB = {
+      v: 1 as const,
+      id: 'alpha-notes',
+      name: 'Alpha Notes',
+      ownerUserId: 'user-2',
+      visibility: 'private' as const,
+      storage: { kind: 'cloud' as const },
+      createdAt: 100,
+      updatedAt: 150,
+      revision: 2,
+    };
+
+    expect(writeMemoryRepoToFlock(flock, repoA)).toBe(true);
+    expect(writeMemoryRepoToFlock(flock, repoA)).toBe(false);
+    expect(writeMemoryRepoToFlock(flock, repoB)).toBe(true);
+    flock.set(workspaceFlockKeys.memoryRepo('wrong-key'), { ...repoA, id: 'ops-runbook' });
+    flock.set(['memoryRepo', '../bad'] as unknown as WorkspaceFlockKey, repoA);
+
+    expect(readMemoryRepoFromFlock(flock, 'ops-runbook')).toEqual(repoA);
+    expect(readMemoryRepoFromFlock(flock, 'wrong-key')).toBeUndefined();
+    expect(readMemoryRepoFromFlock(flock, '../bad')).toBeUndefined();
+    expect(readMemoryReposFromFlock(flock)).toEqual([repoB, repoA]);
+
+    expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(true);
+    expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(false);
+    expect(deleteMemoryRepoFromFlock(flock, '../bad')).toBe(false);
+    expect(readMemoryReposFromFlock(flock)).toEqual([repoB]);
   });
 });

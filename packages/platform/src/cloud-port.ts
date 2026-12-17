@@ -5,6 +5,18 @@ import type {
   E2eeContentToken,
   E2eeMailboxRequests,
   E2eeMailboxReplies,
+  MemoryStorageDeleteOptions,
+  MemoryStorageEntry,
+  MemoryStorageFindOptions,
+  MemoryStorageMoveOptions,
+  MemoryStorageReadResult,
+  MemoryStorageSearchHit,
+  MemoryStorageSearchOptions,
+  MemoryStorageStat,
+  MemoryStorageStatus,
+  MemoryStorageTransactionOp,
+  MemoryStorageWriteOptions,
+  MemoryStorageWriteResult,
 } from '@lody/cloud-api';
 import type { NotificationPresentation } from '@lody/shared/notifications';
 import type { Effect, Scope } from 'effect';
@@ -168,6 +180,8 @@ export interface CloudPort {
   attachmentUpload: CloudAttachmentUploadPort | null;
   /** `null` ⇒ remote preview tunnels do not exist; only the local proxy is available. */
   remotePreview: CloudRemotePreviewPort | null;
+  /** `null` ⇒ Lody Memory stays strictly local; cloud storage requests reject. */
+  readonly memoryStorage: CloudMemoryStoragePort | null;
   runtimeArtifacts: RuntimeArtifactsPort;
   /** Releases process-wide clients/timers owned by the platform assembly. */
   dispose(): Promise<void>;
@@ -378,6 +392,47 @@ export interface CloudRemotePreviewPort {
   verifyControl(
     input: import('@lody/shared').VerifyPreviewControlInput
   ): Promise<{ requesterUserId: string; expiresAt: number }>;
+}
+
+export interface CloudMemoryRepoBackend {
+  stat(path: string, signal?: AbortSignal): Promise<MemoryStorageStat | null>;
+  list(prefix?: string, signal?: AbortSignal): Promise<readonly MemoryStorageEntry[]>;
+  read(path: string, signal?: AbortSignal): Promise<MemoryStorageReadResult>;
+  write(
+    path: string,
+    content: string,
+    options?: MemoryStorageWriteOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageWriteResult>;
+  move(
+    fromPath: string,
+    toPath: string,
+    options?: MemoryStorageMoveOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageWriteResult>;
+  delete(
+    path: string,
+    options?: MemoryStorageDeleteOptions,
+    signal?: AbortSignal
+  ): Promise<{ readonly deleted: boolean }>;
+  search(
+    options: MemoryStorageSearchOptions,
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageSearchHit[]>;
+  find(
+    options?: MemoryStorageFindOptions,
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageEntry[]>;
+  transaction?(ops: readonly MemoryStorageTransactionOp[], signal?: AbortSignal): Promise<void>;
+}
+
+export interface CloudMemoryStoragePort {
+  getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
+  ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
+  openRepo(input: {
+    readonly workspaceId: WorkspaceId;
+    readonly memoryId: string;
+  }): CloudMemoryRepoBackend;
 }
 
 export interface RuntimeArtifactsPort {

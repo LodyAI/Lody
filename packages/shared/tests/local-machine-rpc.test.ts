@@ -191,6 +191,39 @@ it('accepts typed memory operations and rejects caller-provided commands', () =>
   ).toBe(false);
 });
 
+it('accepts machine/memory-repo requests and marks them ownerOnly in E2EE policy', () => {
+  const request = {
+    machineId: 'machine',
+    workspaceId: 'workspace',
+    method: 'machine/memory-repo',
+    params: {
+      action: 'readFile',
+      workspaceId: 'workspace',
+      memoryId: 'release-bot',
+      path: 'MEMORY.md',
+    },
+  };
+  expect(LocalMachineRpcRequestSchema.safeParse(request).success).toBe(true);
+  expect(
+    LocalMachineRpcRequestSchema.safeParse({
+      ...request,
+      params: { ...request.params, extra: true },
+    }).success
+  ).toBe(false);
+  expect(
+    LocalMachineRpcResponseSchema.safeParse({
+      ok: true,
+      result: { type: 'machine/memory-repo', ok: false, errorCode: 'unavailable', error: 'none' },
+    }).success
+  ).toBe(true);
+  expect(e2eeRpcPolicy('machine/memory-repo')).toEqual({
+    lane: 'write',
+    scope: 'machine',
+    remoteControl: true,
+    ownerOnly: true,
+  });
+});
+
 it.each(['ios-simulator', 'android-emulator'] as const)(
   'admits signed %s controls while keeping agent-control local',
   (platform) => {
