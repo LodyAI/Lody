@@ -144,6 +144,7 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
 
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
+import { registerActiveStatusViewStateSource } from '../src/atoms/status-view-state';
 import {
   SessionSubConversationConfirmationDialog,
   useArchiveSessionWithConfirmation,
@@ -1719,13 +1720,8 @@ describe('useSessionActions', () => {
   });
 
   describe('settle confirmation for opened sub-conversations', () => {
-    it('asks, then settles every opened sub-conversation on "all"', async () => {
+    it('asks, then settles only visible same-tier sub-conversations on "all"', async () => {
       const tree = createOpenedSubTree('settle-all');
-      // A snoozed sub-conversation wakes by settling, not by keeping its timer.
-      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
-        ...tree.openedSession,
-        snoozedUntil: Date.now() + 60_000,
-      });
       const runtime = createRuntime({ repo: tree.metaRepo.repo });
       // Work in an opened Session's own Tab makes that sub-conversation working.
       const settle = await renderConfirmedAction('settle', runtime, [tree.openedTab.id]);
@@ -1740,7 +1736,7 @@ describe('useSessionActions', () => {
 
       await answerConfirmation('Mark all as completed');
       await expect(result).resolves.toBe(true);
-      // Opened Sessions settle; contained Tabs keep no status fields of their own.
+      // Opened Sessions in Focus settle; contained Tabs keep no status fields of their own.
       for (const session of [tree.rootSession, tree.openedSession, tree.openedFromTabSession]) {
         expect(tree.metaRepo.getSession(session.id)?.settledAt).toBeGreaterThan(0);
         expect(tree.metaRepo.getSession(session.id)?.snoozedUntil).toBeUndefined();
@@ -1749,6 +1745,116 @@ describe('useSessionActions', () => {
         expect(tree.metaRepo.getSession(session.id)?.settledAt).toBeUndefined();
       }
       expect(confirmationDialog()).toBeNull();
+    });
+
+    it('skips sub-conversations in other tiers when settling or snoozing, and skips the modal when none are in the same tier', async () => {
+      const tree = createOpenedSubTree('settle-same-tier');
+      const futureSnooze = Date.now() + 60_000;
+      const settledBefore = Date.now() - 10_000;
+      // Put one child in Later and the other in Settled: neither is visible under Focus root.
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
+        ...tree.openedSession,
+        snoozedUntil: futureSnooze,
+      });
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedFromTabSession.id), {
+        ...tree.openedFromTabSession,
+        settledAt: settledBefore,
+        lastMessageAt: settledBefore - 1_000,
+      });
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const settle = await renderConfirmedAction('settle', runtime, [tree.openedTab.id]);
+
+      // No children in Focus -> settles directly with no modal and leaves other-tier children untouched.
+      await act(async () => {
+        await expect(settle(tree.rootSession.id)).resolves.toBe(true);
+      });
+      expect(confirmationDialog()).toBeNull();
+      expect(tree.metaRepo.getSession(tree.rootSession.id)?.settledAt).toBeGreaterThan(0);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBe(futureSnooze);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.settledAt).toBeUndefined();
+      expect(tree.metaRepo.getSession(tree.openedFromTabSession.id)?.settledAt).toBe(settledBefore);
+    });
+
+    it('counts and settles only the Focus child when another child is snoozed in Later', async () => {
+      const tree = createOpenedSubTree('settle-partial-tier');
+      const futureSnooze = Date.now() + 60_000;
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
+        ...tree.openedSession,
+        snoozedUntil: futureSnooze,
+      });
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const settle = await renderConfirmedAction('settle', runtime, [tree.openedTab.id]);
+
+      const { result } = await startConfirmation(settle, tree.rootSession.id);
+      expect(confirmationDialog()?.textContent).toContain(
+        'This conversation opened 1 active sub-conversation.'
+      );
+      expect(confirmationDialog()?.textContent).toContain('None of them is working right now.');
+
+      await answerConfirmation('Mark all as completed');
+      await expect(result).resolves.toBe(true);
+      expect(tree.metaRepo.getSession(tree.rootSession.id)?.settledAt).toBeGreaterThan(0);
+      expect(tree.metaRepo.getSession(tree.openedFromTabSession.id)?.settledAt).toBeGreaterThan(0);
+      // Snoozed child in Later stays untouched.
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBe(futureSnooze);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.settledAt).toBeUndefined();
+    });
+
+    it('snoozes directly without a modal when all sub-conversations are settled or hidden by the active status view scope', async () => {
+      const tree = createOpenedSubTree('snooze-visible-scope');
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const jotaiStore = createStore();
+      // Active status view lists only the root (both children hidden by scope filter).
+      const unregister = registerActiveStatusViewStateSource(jotaiStore, {
+        workspaceId: runtime.workspaceId,
+        getState: () => ({
+          sessions: [statusViewSessionFromMeta(tree.rootSession, null)],
+          sections: [],
+          sectionsLoaded: true,
+          canManageSections: true,
+          nowMs: Date.now(),
+        }),
+      });
+      try {
+        const snooze = await renderConfirmedAction('snooze', runtime, [], { store: jotaiStore });
+        await act(async () => {
+          await expect(snooze(tree.rootSession.id)).resolves.toBe(true);
+        });
+        expect(confirmationDialog()).toBeNull();
+        expect(tree.metaRepo.getSession(tree.rootSession.id)?.snoozedUntil).toBe(SNOOZE_UNTIL);
+        expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBeUndefined();
+        expect(
+          tree.metaRepo.getSession(tree.openedFromTabSession.id)?.snoozedUntil
+        ).toBeUndefined();
+      } finally {
+        unregister();
+      }
+    });
+
+    it('snoozes only Later children when snoozing a Later parent', async () => {
+      const tree = createOpenedSubTree('snooze-later-parent');
+      const existingSnooze = Date.now() + 30_000;
+      tree.metaRepo.setMeta(getSessionRoomId(tree.rootSession.id), {
+        ...tree.rootSession,
+        snoozedUntil: existingSnooze,
+      });
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
+        ...tree.openedSession,
+        snoozedUntil: existingSnooze,
+      });
+      // openedFromTabSession remains in Focus and must not be counted or snoozed.
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const snooze = await renderConfirmedAction('snooze', runtime, []);
+
+      const { result } = await startConfirmation(snooze, tree.rootSession.id);
+      expect(confirmationDialog()?.textContent).toContain(
+        'This conversation opened 1 active sub-conversation.'
+      );
+      await answerConfirmation('Snooze all');
+      await expect(result).resolves.toBe(true);
+      expect(tree.metaRepo.getSession(tree.rootSession.id)?.snoozedUntil).toBe(SNOOZE_UNTIL);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBe(SNOOZE_UNTIL);
+      expect(tree.metaRepo.getSession(tree.openedFromTabSession.id)?.snoozedUntil).toBeUndefined();
     });
 
     it('settles only the conversation, or nothing on cancel', async () => {

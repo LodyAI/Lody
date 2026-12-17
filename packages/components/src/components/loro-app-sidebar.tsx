@@ -47,7 +47,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { useSidebarKeyboardNav } from '@/hooks/use-sidebar-keyboard-nav';
 import { useLocation, useRouter } from '@tanstack/react-router';
-import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
@@ -430,6 +430,7 @@ import {
 import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
 import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
+import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
 import {
   useArchiveSessionWithConfirmation,
   useMoveToFocusWithConfirmation,
@@ -3553,8 +3554,16 @@ export function LoroAppSidebar({
     return previous && next && jsonValueEqual(previous, next) ? previous : next;
   }, [statusLayout]);
   previousPinnedHiddenCountsRef.current = pinnedHiddenCounts;
+  const store = useStore();
   const statusViewInputRef = useRef(statusViewInput);
   statusViewInputRef.current = statusViewInput;
+  useEffect(() => {
+    if (!runtime) return undefined;
+    return registerActiveStatusViewStateSource(store, {
+      workspaceId: runtime.workspaceId,
+      getState: () => statusViewInputRef.current,
+    });
+  }, [runtime, store]);
   const statusLayoutRef = useRef(statusLayout);
   statusLayoutRef.current = statusLayout;
   const reportStatusViewError = useCallback((error: unknown) => {

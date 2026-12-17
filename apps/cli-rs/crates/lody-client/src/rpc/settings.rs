@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lody_mobile_projection::s5::ops::plan_status_view_writes_with_sections;
+use lody_mobile_projection::s5::ops::plan_status_view_writes_with_scope;
 use lody_mobile_projection::{
     CatalogLabels, FlockRow, MachineSettingsParams, PlannedStatusViewWrite, ProjectSettingsParams,
     RemoteSetting, RemoteSettingKind, RemoteSettingsParams, RemoteSettingsResult,
@@ -1096,6 +1096,7 @@ pub(super) async fn handle_status_view_command(
     drop(runtime.enforce_workspace_gate(&ws).await?);
 
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+    let current_user_id = runtime.resolved_user_id().await;
     let now_ms = i64::try_from(now_epoch_ms(runtime)).unwrap_or(i64::MAX);
     let writes = coord
         .mutate_catalog_cas("statusViewCommand", |meta_rows| {
@@ -1106,11 +1107,13 @@ pub(super) async fn handle_status_view_command(
                 &[],
                 &CatalogLabels::default(),
             );
-            let planned = plan_status_view_writes_with_sections(
+            let planned = plan_status_view_writes_with_scope(
                 &catalog.sessions,
                 catalog.pin_sections.as_deref().unwrap_or(&[]),
                 &p.command,
                 now_ms,
+                p.scope,
+                current_user_id.as_deref(),
             );
             let mut meta_ops = Vec::new();
             let mut ws_ops = Vec::new();

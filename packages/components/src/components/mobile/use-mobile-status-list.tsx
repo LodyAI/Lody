@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
   Archive,
@@ -46,6 +47,8 @@ import {
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
 import type { SessionId } from '@lody/shared';
 
 type MoveCommand = Extract<StatusViewCommand, { type: 'move' }>;
@@ -131,6 +134,17 @@ export function useMobileStatusList({
       }),
     [chats, clock, preferable, scopeHiddenCounts, sections, sectionsLoaded, writable]
   );
+  const store = useStore();
+  const activeWorkspaceId = useAtomValue(activeWorkspaceRuntimeAtom)?.workspaceId ?? null;
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  useEffect(() => {
+    if (!activeWorkspaceId) return undefined;
+    return registerActiveStatusViewStateSource(store, {
+      workspaceId: activeWorkspaceId,
+      getState: () => inputRef.current,
+    });
+  }, [activeWorkspaceId, store]);
   const liveLayout = useMemo(() => buildStatusViewLayout(input), [input]);
 
   useEffect(() => {

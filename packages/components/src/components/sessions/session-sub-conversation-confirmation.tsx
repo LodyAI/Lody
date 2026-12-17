@@ -3,6 +3,7 @@ import { atom, useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
   findFreshSessionPresenceState,
+  getServerNow,
   type LodyPresenceStateMap,
   type SessionId,
   type SessionMeta,
@@ -13,6 +14,10 @@ import {
   type RepoArchiveTreeTargets,
 } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import {
+  readActiveStatusViewState,
+  summarizeVisibleOpenedSubConversations,
+} from '@/atoms/status-view-state';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { Button } from '@lody/ui/button';
@@ -126,19 +131,38 @@ function useConfirmedSessionAction<Args extends unknown[]>(
       const runtime = store.get(activeWorkspaceRuntimeAtom);
       // A held creation has no metadata yet, so nothing can have been opened from it.
       const hasPending = !runtime || runtime.pendingSends?.hasPendingCreation(sessionId);
+      const presenceStates = store.get(lodyPresenceStatesAtom);
+      const presenceNowMs = store.get(lodyPresenceNowMsAtom);
+      const isVisiblePartitionAction = action === 'settle' || action === 'snooze';
+      const visibleState =
+        !hasPending && isVisiblePartitionAction
+          ? readActiveStatusViewState(store, runtime.workspaceId)
+          : null;
+      const hasVisibleStateForSession =
+        visibleState !== null && visibleState.sessions.some((session) => session.id === sessionId);
       const repoTargets =
         hasPending || action !== 'archive'
           ? undefined
           : await readRepoArchiveTreeTargets(runtime, sessionId);
-      const targets = hasPending
-        ? undefined
-        : (repoTargets?.targets ?? (await readWarmArchiveTreeTargets(store, runtime, sessionId)));
-      const summary = targets
-        ? summarizeOpenedSubConversations(
-            targets,
-            isSessionWorking(store.get(lodyPresenceStatesAtom), store.get(lodyPresenceNowMsAtom))
-          )
-        : NO_SUB_CONVERSATIONS;
+      const targets =
+        hasPending || hasVisibleStateForSession
+          ? undefined
+          : (repoTargets?.targets ?? (await readWarmArchiveTreeTargets(store, runtime, sessionId)));
+      const summary = isVisiblePartitionAction
+        ? hasPending
+          ? NO_SUB_CONVERSATIONS
+          : summarizeVisibleOpenedSubConversations(sessionId, getServerNow(), {
+              visibleState: hasVisibleStateForSession ? visibleState : null,
+              targets,
+              presenceStates,
+              presenceNowMs,
+            })
+        : targets
+          ? summarizeOpenedSubConversations(
+              targets,
+              isSessionWorking(presenceStates, presenceNowMs)
+            )
+          : NO_SUB_CONVERSATIONS;
       if (summary.count === 0 && !confirm) {
         await runRef.current(sessionId, false, repoTargets, ...args);
         return true;
