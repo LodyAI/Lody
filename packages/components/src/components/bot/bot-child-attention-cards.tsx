@@ -1,8 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  buildSessionTurnInputConfig,
   createAskUserQuestionPermissionOutcome,
-  getServerNow,
   isAskUserQuestionPermissionMeta,
   parseAskUserQuestionPermissionMeta,
   type AskUserQuestionAnswers,
@@ -30,7 +28,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -54,8 +52,8 @@ import {
 } from '@/lib/permission-request-presentation';
 import { toast } from '@/lib/toast';
 import { useBotConversation } from './bot-conversation';
-import { formatTaskNumber } from './bot-task-board';
-import type { BotTaskBoardRow } from './bot-task-board-model';
+import { formatTaskNumber, type BotTaskBoardRow } from './bot-task-board-model';
+import { dispatchTextToChildSession } from './use-bot-action-executor';
 
 type ToolCallContent = Extract<MessageContent, { type: 'tool_call' }>;
 
@@ -479,6 +477,66 @@ function findLatestChildAssistantQuestion(
   return null;
 }
 
+function AttentionCardHeader({
+  badgeIcon,
+  badgeLabel,
+  taskNumber,
+  taskTitle,
+  onOpenTask,
+  onDismiss,
+}: {
+  badgeIcon: ReactNode;
+  badgeLabel: string;
+  taskNumber: number | null;
+  taskTitle: string;
+  onOpenTask?: () => void;
+  onDismiss?: () => void;
+}) {
+  const { t } = useTranslation();
+  const taskTag = formatTaskNumber(taskNumber);
+  return (
+    <div {...stylex.props(styles.topBar)}>
+      <div {...stylex.props(styles.topLeft)}>
+        <span {...stylex.props(styles.badge)}>
+          {badgeIcon}
+          <span>{badgeLabel}</span>
+        </span>
+        <button
+          type="button"
+          title={taskTitle}
+          onClick={onOpenTask}
+          {...stylex.props(styles.taskBtn)}
+        >
+          {taskTag ? <span {...stylex.props(styles.taskNum)}>{taskTag}</span> : null}
+          <span {...stylex.props(styles.taskTitle)}>{taskTitle}</span>
+        </button>
+      </div>
+      {onOpenTask || onDismiss ? (
+        <div {...stylex.props(styles.topRight)}>
+          {onOpenTask ? (
+            <button type="button" onClick={onOpenTask} {...stylex.props(styles.openLinkBtn)}>
+              <span>{t('bot.childAttention.openChild', 'Open task')}</span>
+              <ExternalLink size={11} aria-hidden="true" />
+            </button>
+          ) : null}
+          {onDismiss ? (
+            <button
+              type="button"
+              onClick={onDismiss}
+              title={t('bot.card.dismiss', 'Dismiss')}
+              aria-label={t('bot.card.dismiss', 'Dismiss')}
+              data-coordinator-card-dismiss=""
+              {...stylex.props(styles.dismissIconBtn)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function PermissionCardContent({
   taskNumber,
   taskTitle,
@@ -519,7 +577,6 @@ function PermissionCardContent({
     []
   );
 
-  const taskTag = formatTaskNumber(taskNumber);
   const questionKind = resolvePermissionQuestionKind(toolCall.kind);
   const [fallbackKey, fallbackText] = KIND_FALLBACK_LABELS[questionKind];
   const heading = resolvePermissionHeading(permission) ?? t(fallbackKey, fallbackText);
@@ -577,45 +634,14 @@ function PermissionCardContent({
 
   return (
     <div {...stylex.props(styles.card)} data-coordinator-child-permission-card="">
-      <div {...stylex.props(styles.topBar)}>
-        <div {...stylex.props(styles.topLeft)}>
-          <span {...stylex.props(styles.badge)}>
-            <ShieldAlert size={12} aria-hidden="true" />
-            <span>{t('bot.childAttention.permissionBadge', 'Permission request')}</span>
-          </span>
-          <button
-            type="button"
-            title={taskTitle}
-            onClick={onOpenTask}
-            {...stylex.props(styles.taskBtn)}
-          >
-            {taskTag ? <span {...stylex.props(styles.taskNum)}>{taskTag}</span> : null}
-            <span {...stylex.props(styles.taskTitle)}>{taskTitle}</span>
-          </button>
-        </div>
-        {onOpenTask || onDismiss ? (
-          <div {...stylex.props(styles.topRight)}>
-            {onOpenTask ? (
-              <button type="button" onClick={onOpenTask} {...stylex.props(styles.openLinkBtn)}>
-                <span>{t('bot.childAttention.openChild', 'Open task')}</span>
-                <ExternalLink size={11} aria-hidden="true" />
-              </button>
-            ) : null}
-            {onDismiss ? (
-              <button
-                type="button"
-                onClick={onDismiss}
-                title={t('bot.card.dismiss', 'Dismiss')}
-                aria-label={t('bot.card.dismiss', 'Dismiss')}
-                data-coordinator-card-dismiss=""
-                {...stylex.props(styles.dismissIconBtn)}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+      <AttentionCardHeader
+        badgeIcon={<ShieldAlert size={12} aria-hidden="true" />}
+        badgeLabel={t('bot.childAttention.permissionBadge', 'Permission request')}
+        taskNumber={taskNumber}
+        taskTitle={taskTitle}
+        onOpenTask={onOpenTask}
+        onDismiss={onDismiss}
+      />
 
       <div {...stylex.props(styles.headingBlock)}>
         <h4 {...stylex.props(styles.heading)}>{heading}</h4>
@@ -810,39 +836,22 @@ function LiveChildAttentionCard({
   }
 
   const taskTitle = session.title?.trim() || t('sessions.untitled', 'Untitled session');
-  const taskTag = formatTaskNumber(taskNumber);
+  const openChildTask = () => onOpenTask(childSessionId);
+  const dismissAttention = () => setDismissedKey(activeAttentionKey);
 
   const dispatchMessageToChild = async (prompt: string) => {
     const trimmed = prompt.trim();
     const userId = currentUserId ?? session.userId;
     if (!trimmed || !userId) return;
-    const inputConfig = buildSessionTurnInputConfig({
+    await dispatchTextToChildSession({
+      sessionId: childSessionId,
+      targetMeta: session,
+      userId,
       prompt: trimmed,
-      inputBlocks: [{ type: 'text', text: trimmed }],
-      cliType: session.cliType,
-      agentType: session.agentType,
-      ...(session.acpSessionId ? { resume: session.acpSessionId } : {}),
-    });
-    const { entry } = await addHistory(
-      {
-        role: 'user',
-        userId,
-        timestamp: new Date(getServerNow()).toISOString(),
-        status: 'pending',
-        read: false,
-        finished: true,
-        items: [{ type: 'text', text: trimmed }],
-        fileDiff: [],
-        inputConfig,
-      },
-      { delivery: { kind: 'dispatch' } }
-    );
-    void touchSessionActivity(childSessionId).catch(() => {});
-    await requestSessionDispatch(childSessionId, entry.id, {
-      entry,
-      inputConfig,
-      machineId: session.machineId,
-      receiptPersisted: true,
+      appendHistory: async (historyEntry) =>
+        (await addHistory(historyEntry, { delivery: { kind: 'dispatch' } })).entry,
+      touchSessionActivity,
+      requestSessionDispatch,
     });
   };
 
@@ -866,43 +875,14 @@ function LiveChildAttentionCard({
 
     return (
       <div {...stylex.props(styles.card)} data-coordinator-child-question-card="">
-        <div {...stylex.props(styles.topBar)}>
-          <div {...stylex.props(styles.topLeft)}>
-            <span {...stylex.props(styles.badge)}>
-              <MessageSquareWarning size={12} aria-hidden="true" />
-              <span>{t('bot.childAttention.questionBadge', 'Question from task')}</span>
-            </span>
-            <button
-              type="button"
-              title={taskTitle}
-              onClick={() => onOpenTask(childSessionId)}
-              {...stylex.props(styles.taskBtn)}
-            >
-              {taskTag ? <span {...stylex.props(styles.taskNum)}>{taskTag}</span> : null}
-              <span {...stylex.props(styles.taskTitle)}>{taskTitle}</span>
-            </button>
-          </div>
-          <div {...stylex.props(styles.topRight)}>
-            <button
-              type="button"
-              onClick={() => onOpenTask(childSessionId)}
-              {...stylex.props(styles.openLinkBtn)}
-            >
-              <span>{t('bot.childAttention.openChild', 'Open task')}</span>
-              <ExternalLink size={11} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setDismissedKey(activeAttentionKey)}
-              title={t('bot.card.dismiss', 'Dismiss')}
-              aria-label={t('bot.card.dismiss', 'Dismiss')}
-              data-coordinator-card-dismiss=""
-              {...stylex.props(styles.dismissIconBtn)}
-            >
-              <X size={14} aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+        <AttentionCardHeader
+          badgeIcon={<MessageSquareWarning size={12} aria-hidden="true" />}
+          badgeLabel={t('bot.childAttention.questionBadge', 'Question from task')}
+          taskNumber={taskNumber}
+          taskTitle={taskTitle}
+          onOpenTask={openChildTask}
+          onDismiss={dismissAttention}
+        />
         <AskUserQuestionCard
           meta={meta}
           mode={{
@@ -984,45 +964,27 @@ function LiveChildAttentionCard({
   }
 
   if (awaitingTextExcerpt) {
+    const handleSubmitReply = () => {
+      if (!replyText.trim() || sendingReply) return;
+      setSendingReply(true);
+      void dispatchMessageToChild(replyText)
+        .then(() => setReplyText(''))
+        .catch((err: unknown) => {
+          toast.error(err instanceof Error ? err.message : t('sessions.sendError'));
+        })
+        .finally(() => setSendingReply(false));
+    };
+
     return (
       <div {...stylex.props(styles.card)} data-coordinator-child-question-card="">
-        <div {...stylex.props(styles.topBar)}>
-          <div {...stylex.props(styles.topLeft)}>
-            <span {...stylex.props(styles.badge)}>
-              <MessageSquareWarning size={12} aria-hidden="true" />
-              <span>{t('bot.childAttention.awaitingReplyBadge', 'Waiting for reply')}</span>
-            </span>
-            <button
-              type="button"
-              title={taskTitle}
-              onClick={() => onOpenTask(childSessionId)}
-              {...stylex.props(styles.taskBtn)}
-            >
-              {taskTag ? <span {...stylex.props(styles.taskNum)}>{taskTag}</span> : null}
-              <span {...stylex.props(styles.taskTitle)}>{taskTitle}</span>
-            </button>
-          </div>
-          <div {...stylex.props(styles.topRight)}>
-            <button
-              type="button"
-              onClick={() => onOpenTask(childSessionId)}
-              {...stylex.props(styles.openLinkBtn)}
-            >
-              <span>{t('bot.childAttention.openChild', 'Open task')}</span>
-              <ExternalLink size={11} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setDismissedKey(activeAttentionKey)}
-              title={t('bot.card.dismiss', 'Dismiss')}
-              aria-label={t('bot.card.dismiss', 'Dismiss')}
-              data-coordinator-card-dismiss=""
-              {...stylex.props(styles.dismissIconBtn)}
-            >
-              <X size={14} aria-hidden="true" />
-            </button>
-          </div>
-        </div>
+        <AttentionCardHeader
+          badgeIcon={<MessageSquareWarning size={12} aria-hidden="true" />}
+          badgeLabel={t('bot.childAttention.awaitingReplyBadge', 'Waiting for reply')}
+          taskNumber={taskNumber}
+          taskTitle={taskTitle}
+          onOpenTask={openChildTask}
+          onDismiss={dismissAttention}
+        />
         <p {...stylex.props(styles.questionExcerpt)}>{awaitingTextExcerpt}</p>
         <div {...stylex.props(styles.composerRow)}>
           <input
@@ -1035,14 +997,7 @@ function LiveChildAttentionCard({
               if (isImeComposingKeyboardEvent(event)) return;
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault();
-                if (!replyText.trim() || sendingReply) return;
-                setSendingReply(true);
-                void dispatchMessageToChild(replyText)
-                  .then(() => setReplyText(''))
-                  .catch((err: unknown) => {
-                    toast.error(err instanceof Error ? err.message : t('sessions.sendError'));
-                  })
-                  .finally(() => setSendingReply(false));
+                handleSubmitReply();
               }
             }}
             {...stylex.props(styles.composerInput)}
@@ -1050,16 +1005,7 @@ function LiveChildAttentionCard({
           <button
             type="button"
             disabled={!replyText.trim() || sendingReply}
-            onClick={() => {
-              if (!replyText.trim() || sendingReply) return;
-              setSendingReply(true);
-              void dispatchMessageToChild(replyText)
-                .then(() => setReplyText(''))
-                .catch((err: unknown) => {
-                  toast.error(err instanceof Error ? err.message : t('sessions.sendError'));
-                })
-                .finally(() => setSendingReply(false));
-            }}
+            onClick={handleSubmitReply}
             aria-label={t('bot.card.sendFeedback', 'Send feedback')}
             {...stylex.props(
               styles.composerSendBtn,

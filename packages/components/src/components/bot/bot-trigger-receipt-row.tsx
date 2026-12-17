@@ -8,7 +8,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl } from '@/lib/native-browser';
 import { useBotConversation } from './bot-conversation';
-import { ConnectorBrandLogo } from './bot-triggers-panel';
+import { ConnectorBrandLogo } from './connector-brand-logo';
 
 const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 14%)`;
 const WARNING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 45%)`;

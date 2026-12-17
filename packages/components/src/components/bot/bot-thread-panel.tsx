@@ -30,8 +30,8 @@ import {
   DEFAULT_CONVERSATION_FONT_SIZE,
   type ConversationFontSize,
 } from '@/atoms/settings';
-import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
 import type { AgentActivityTone, ChatStreamItem } from '@/components/ai-gui/view';
+import { streamItemsFromBotHistory } from './bot-action-engine';
 import { BotMessageStream } from './bot-message-stream';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import {
@@ -40,7 +40,7 @@ import {
 } from '@/components/sessions/session-conversation-page';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { useConversationVersion } from '@/hooks/use-conversation-view';
-import type { ConversationView } from '@/lib/conversation-view';
+import { loadedStart, type ConversationView, type TurnIndexRow } from '@/lib/conversation-view';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { useResolvedTheme } from '@/theme-provider';
@@ -54,8 +54,9 @@ import {
   resolveAssistantCausalTurnId,
   type BotThreadDirectoryIndex,
 } from './bot-thread-model';
-import { formatTaskNumber, useBotTasksData } from './bot-task-board';
+import { useBotTasksData } from './bot-task-board';
 import {
+  formatTaskNumber,
   hasMultiplePullRequestRepos,
   resolveOrderedSessionPullRequests,
   resolveOwnerSessionForPullRequest,
@@ -246,6 +247,22 @@ function readMessagePlainText(message: SessionHistoryParsed): string {
   return prompt ?? '';
 }
 
+function matchesThreadDirectoryRow(
+  row: TurnIndexRow | undefined,
+  canonicalRootId: string,
+  rootAnchor: ReturnType<typeof parseBotAnchorId>
+): boolean {
+  if (!row?.id) return false;
+  if (
+    rootAnchor?.kind === 'user_turn' &&
+    row.role === 'assistant' &&
+    resolveAssistantCausalTurnId(row.id, row.userTurnId) === rootAnchor.turnId
+  ) {
+    return true;
+  }
+  return parseThreadRootsScalar(row.threadRoots).includes(canonicalRootId);
+}
+
 export interface BotThreadPanelProps {
   coordinatorSessionId: SessionId;
   threadRootId: string;
@@ -307,7 +324,73 @@ export function BotThreadPanel({
 
   const viewVersion = useConversationVersion(conversationView);
   const structureVersion = conversationView?.structureVersion ?? 0;
+  const turnCount = conversationView?.turnCount ?? 0;
+  const [directoryMatchVersion, setDirectoryMatchVersion] = useState(0);
 
+  const { scannedTurnIds, scannedTurnIdSet, scannedRootCausalId } = useMemo(() => {
+    const ids: string[] = [];
+    const idSet = new Set<string>();
+    let rootCausalId: string | undefined;
+    if (conversationView) {
+      if (rootAnchor?.kind === 'bot_bubble') {
+        const rootIdx = conversationView.indexOf(rootAnchor.turnId);
+        const rootRow = rootIdx >= 0 ? conversationView.index(rootIdx) : undefined;
+        rootCausalId = resolveAssistantCausalTurnId(rootAnchor.turnId, rootRow?.userTurnId);
+      }
+      for (let i = loadedStart(conversationView); i < conversationView.turnCount; i += 1) {
+        const row = conversationView.index(i);
+        if (row?.id && matchesThreadDirectoryRow(row, canonicalRootId, rootAnchor)) {
+          ids.push(row.id);
+          idSet.add(row.id);
+        }
+      }
+    }
+    return { scannedTurnIds: ids, scannedTurnIdSet: idSet, scannedRootCausalId: rootCausalId };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    canonicalRootId,
+    conversationView,
+    directoryMatchVersion,
+    rootAnchor,
+    structureVersion,
+    turnCount,
+  ]);
+
+  const scannedMatchRef = useRef({ ids: scannedTurnIdSet, rootCausalId: scannedRootCausalId });
+  useEffect(() => {
+    scannedMatchRef.current = { ids: scannedTurnIdSet, rootCausalId: scannedRootCausalId };
+  }, [scannedRootCausalId, scannedTurnIdSet]);
+
+  useEffect(() => {
+    if (!conversationView) return undefined;
+    return conversationView.subscribe((change) => {
+      if (change.kind !== 'changed') return;
+      const changedIds =
+        change.indexIds && change.indexIds.length > 0
+          ? [...change.ids, ...change.indexIds]
+          : change.ids;
+      if (changedIds.length === 0) return;
+      const { ids: currentIds, rootCausalId: currentCausalId } = scannedMatchRef.current;
+      for (const id of changedIds) {
+        const idx = conversationView.indexOf(id);
+        const row = idx >= 0 ? conversationView.index(idx) : undefined;
+        if (
+          rootAnchor?.kind === 'bot_bubble' &&
+          id === rootAnchor.turnId &&
+          resolveAssistantCausalTurnId(rootAnchor.turnId, row?.userTurnId) !== currentCausalId
+        ) {
+          setDirectoryMatchVersion((v) => v + 1);
+          return;
+        }
+        if (matchesThreadDirectoryRow(row, canonicalRootId, rootAnchor) !== currentIds.has(id)) {
+          setDirectoryMatchVersion((v) => v + 1);
+          return;
+        }
+      }
+    });
+  }, [canonicalRootId, conversationView, rootAnchor]);
+
+  const indexedTurnIds = threadIndex?.turnIdsByRootId.get(canonicalRootId);
   const targetTurnIds = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
@@ -318,9 +401,8 @@ export function BotThreadPanel({
     };
     if (rootAnchor) {
       if (rootAnchor.kind === 'bot_bubble') {
-        const rootIdx = conversationView?.indexOf(rootAnchor.turnId) ?? -1;
-        const rootRow = rootIdx >= 0 ? conversationView?.index(rootIdx) : undefined;
-        const causalId = resolveAssistantCausalTurnId(rootAnchor.turnId, rootRow?.userTurnId);
+        const causalId =
+          scannedRootCausalId ?? resolveAssistantCausalTurnId(rootAnchor.turnId, undefined);
         if (causalId) push(causalId);
         push(rootAnchor.turnId);
       } else {
@@ -328,28 +410,14 @@ export function BotThreadPanel({
         push(`assistant:${rootAnchor.turnId}`);
       }
     }
-    for (const id of threadIndex?.turnIdsByRootId.get(canonicalRootId) ?? []) {
+    for (const id of indexedTurnIds ?? []) {
       push(id);
     }
-    if (conversationView) {
-      for (let i = 0; i < conversationView.turnCount; i += 1) {
-        const row = conversationView.index(i);
-        if (!row?.id) continue;
-        if (
-          rootAnchor?.kind === 'user_turn' &&
-          row.role === 'assistant' &&
-          resolveAssistantCausalTurnId(row.id, row.userTurnId) === rootAnchor.turnId
-        ) {
-          push(row.id);
-        }
-        if (parseThreadRootsScalar(row.threadRoots).includes(canonicalRootId)) {
-          push(row.id);
-        }
-      }
+    for (const id of scannedTurnIds) {
+      push(id);
     }
     return list;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canonicalRootId, conversationView, rootAnchor, structureVersion, threadIndex, viewVersion]);
+  }, [indexedTurnIds, rootAnchor, scannedRootCausalId, scannedTurnIds]);
 
   const targetTurnIdsKey = targetTurnIds.join('\n');
 
@@ -390,22 +458,10 @@ export function BotThreadPanel({
     }
     indices.sort((a, b) => a - b);
 
-    const rawItems: ChatStreamItem[] = [];
-    for (const idx of indices) {
-      const entry = conversationView.turn(idx);
-      if (!entry) continue;
-      const message: SessionHistoryParsed = {
-        ...entry,
-        items: parseHistoryItemsForRender(entry.items),
-        read: entry.read ?? false,
-      };
-      rawItems.push({
-        type: 'message',
-        sessionId: coordinatorSessionId,
-        message,
-        turnIndex: idx,
-      });
-    }
+    const hydratedEntries = indices
+      .map((idx) => conversationView.turn(idx))
+      .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+    const rawItems = streamItemsFromBotHistory(coordinatorSessionId, hydratedEntries);
 
     return filterThreadStreamItems(rawItems, canonicalRootId).map((item, idx) => ({
       ...item,
@@ -487,27 +543,54 @@ export function BotThreadPanel({
   }
   const [submitting, setSubmitting] = useState(false);
   const promptRef = useRef<ComposerInputElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
+  const latestDraftRef = useRef({ prompt: promptValue, subReplyTarget });
+
+  useEffect(() => {
+    latestDraftRef.current = { prompt: promptValue, subReplyTarget };
+  }, [promptValue, subReplyTarget]);
+
+  const schedulePromptFocus = useCallback(() => {
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      promptRef.current?.focus();
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
+    },
+    []
+  );
 
   const setPromptValue = useCallback(
     (nextPrompt: string) => {
-      setPromptValueState(nextPrompt);
-      writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, {
+      const nextDraft = {
         prompt: nextPrompt,
-        subReplyTarget,
-      });
+        subReplyTarget: latestDraftRef.current.subReplyTarget,
+      };
+      latestDraftRef.current = nextDraft;
+      setPromptValueState(nextPrompt);
+      writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, nextDraft);
     },
-    [canonicalRootId, coordinatorSessionId, subReplyTarget, workspaceId]
+    [canonicalRootId, coordinatorSessionId, workspaceId]
   );
 
   const setSubReplyTarget = useCallback(
     (nextTarget: BotReplyRef | null) => {
+      const nextDraft = { prompt: latestDraftRef.current.prompt, subReplyTarget: nextTarget };
+      latestDraftRef.current = nextDraft;
       setSubReplyTargetState(nextTarget);
-      writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, {
-        prompt: promptValue,
-        subReplyTarget: nextTarget,
-      });
+      writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, nextDraft);
     },
-    [canonicalRootId, coordinatorSessionId, promptValue, workspaceId]
+    [canonicalRootId, coordinatorSessionId, workspaceId]
   );
 
   const handleReplyInsideThread = useCallback(
@@ -516,11 +599,9 @@ export function BotThreadPanel({
         ...reply,
         threadRootId: canonicalRootId,
       });
-      requestAnimationFrame(() => {
-        promptRef.current?.focus();
-      });
+      schedulePromptFocus();
     },
-    [canonicalRootId, setSubReplyTarget]
+    [canonicalRootId, schedulePromptFocus, setSubReplyTarget]
   );
 
   useEffect(() => {
@@ -530,20 +611,17 @@ export function BotThreadPanel({
         ...reply,
         threadRootId: canonicalRootId,
       };
+      const nextDraft = { prompt, subReplyTarget: nextTarget };
+      latestDraftRef.current = nextDraft;
       setSubReplyTargetState(nextTarget);
       setPromptValueState(prompt);
-      writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, {
-        prompt,
-        subReplyTarget: nextTarget,
-      });
-      requestAnimationFrame(() => {
-        promptRef.current?.focus();
-      });
+      writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, nextDraft);
+      schedulePromptFocus();
     };
     return () => {
       prefillBridgeRef.current = null;
     };
-  }, [canonicalRootId, coordinatorSessionId, prefillBridgeRef, workspaceId]);
+  }, [canonicalRootId, coordinatorSessionId, prefillBridgeRef, schedulePromptFocus, workspaceId]);
 
   const effectiveReplyRef = subReplyTarget ?? defaultRootReplyRef;
   const canSend = Boolean(
@@ -557,12 +635,11 @@ export function BotThreadPanel({
     try {
       const ok = await onSendReply(trimmed, effectiveReplyRef);
       if (ok !== false) {
+        const emptyDraft = { prompt: '', subReplyTarget: null };
+        latestDraftRef.current = emptyDraft;
         setPromptValueState('');
         setSubReplyTargetState(null);
-        writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, {
-          prompt: '',
-          subReplyTarget: null,
-        });
+        writeBotThreadDraft(workspaceId, coordinatorSessionId, canonicalRootId, emptyDraft);
       }
     } finally {
       setSubmitting(false);
@@ -770,7 +847,7 @@ const noopThreadVoid = () => {};
 
 /**
  * Leaf wrapper that subscribes to bot-task-board presence & font-size atoms locally
- * so presence ticks never re-render `SessionDetail`.
+ * so presence ticks never re-render `BotDetail`.
  */
 export function ConnectedBotThreadPanel({
   coordinatorSessionId,

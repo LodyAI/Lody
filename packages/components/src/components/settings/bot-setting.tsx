@@ -3,100 +3,32 @@ import { DEFAULT_BOT_NAME, DEFAULT_BOT_TONE } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
-import { Textarea } from '@lody/ui/textarea';
-import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { ArrowUpRight, Camera, Laptop, RotateCcw, Sparkles, SquarePen } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { ArrowUpRight, Laptop, Sparkles, SquarePen } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceSlugAtom, getAllAgentConfigAtom, settingsDialogOpenAtom } from '@/atoms';
+import { BotAvatarPicker, BotBehaviorFields } from '@/components/bot/bot-form-primitives';
+import {
+  saveBotProfileAndTitle,
+  useResetBotConversation,
+} from '@/components/bot/bot-session-lifecycle';
+import { LodyBotMascot } from '@/components/bot/lody-bot-icon';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import {
   useWorkspaceBotActions,
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
-import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { toast } from '@/lib/toast';
-import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
-import { useResetBotConversation } from '@/components/bot/bot-onboarding';
-import { LodyBotMascot, readLocalBotAvatarDataUrl } from '@/components/bot/lody-bot-icon';
 import { settingContainerClass } from '.';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
 
 const styles = stylex.create({
-  avatarRowControls: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[3],
-    flexWrap: 'wrap',
-  },
-  avatarButton: {
-    position: 'relative',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 60,
-    height: 60,
-    padding: 0,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.full,
-    backgroundColor: colors.wellBackground,
-    cursor: 'pointer',
-    flexShrink: 0,
-    overflow: 'visible',
-  },
-  avatarImg: {
-    display: 'block',
-    width: 58,
-    height: 58,
-    borderRadius: radius.full,
-    objectFit: 'cover',
-    userSelect: 'none',
-  },
-  avatarDefaultImg: {
-    display: 'block',
-    width: 44,
-    height: 44,
-    objectFit: 'contain',
-    userSelect: 'none',
-  },
-  avatarBadge: {
-    position: 'absolute',
-    right: -2,
-    bottom: -2,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 22,
-    height: 22,
-    borderRadius: radius.full,
-    borderWidth: 2,
-    borderStyle: 'solid',
-    borderColor: colors.elevatedBackground,
-    backgroundColor: {
-      default: colors.raisedBackground,
-      [stylex.when.ancestor(':hover')]: colors.accent,
-    },
-    color: {
-      default: colors.secondaryLabel,
-      [stylex.when.ancestor(':hover')]: colors.background,
-    },
-    boxShadow: shadow.card,
-  },
-  avatarActions: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
-    flexWrap: 'wrap',
-  },
-  hiddenInput: {
-    display: 'none',
-  },
   nameInputWrap: {
     width: 'min(280px, 100%)',
   },
@@ -113,20 +45,6 @@ const styles = stylex.create({
   resetFieldRow: {
     display: 'flex',
     justifyContent: 'flex-end',
-  },
-  resetFieldBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 4,
-    paddingBlock: 2,
-    paddingInline: 6,
-    borderWidth: 0,
-    borderRadius: radius.small,
-    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
-    color: { default: colors.tertiaryLabel, ':hover': colors.label },
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    cursor: 'pointer',
   },
   footerRow: {
     display: 'flex',
@@ -167,6 +85,21 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
 });
+
+const AVATAR_DATA_ATTRS = {
+  input: 'data-bot-settings-avatar-input',
+  button: 'data-bot-settings-avatar-btn',
+  preview: 'data-bot-settings-avatar-preview',
+  defaultImg: 'data-bot-settings-avatar-default',
+  upload: 'data-bot-settings-upload-btn',
+  reset: 'data-bot-settings-reset-avatar',
+} as const;
+
+const BEHAVIOR_DATA_ATTRS = {
+  tone: 'data-bot-settings-tone-input',
+  toneReset: 'data-bot-settings-tone-reset',
+  instructions: 'data-bot-settings-instructions-input',
+} as const;
 
 interface BotSettingViewProps {
   readonly hasBot: boolean;
@@ -212,7 +145,6 @@ export function BotSettingView({
   const [tone, setTone] = useState(resolvedInitialTone);
   const [instructions, setInstructions] = useState(initialInstructions);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(initialAvatarUrl);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setName(initialName);
@@ -231,19 +163,6 @@ export function BotSettingView({
     normalizedTone !== resolvedInitialTone.trim() ||
     normalizedInstructions !== initialInstructions.trim() ||
     normalizedAvatar !== (initialAvatarUrl?.trim() || null);
-
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    void readLocalBotAvatarDataUrl(file)
-      .then((dataUrl) => {
-        setAvatarUrl(dataUrl);
-      })
-      .catch(() => {
-        toast.error(t('bot.onboarding.avatarLoadFailed', 'Could not load that image.'));
-      });
-  };
 
   const handleSubmit = () => {
     if (saving || !isDirty) return;
@@ -313,66 +232,15 @@ export function BotSettingView({
             'Shown in the sidebar, header, and conversation bubbles with a circular frame.'
           )}
         >
-          <div {...stylex.props(styles.avatarRowControls)}>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*"
-              data-bot-settings-avatar-input=""
-              onChange={handleFileChange}
-              {...stylex.props(styles.hiddenInput)}
-            />
-            <button
-              type="button"
-              data-bot-settings-avatar-btn=""
-              onClick={() => fileInputRef.current?.click()}
-              aria-label={t('bot.onboarding.uploadAvatar', 'Click to upload avatar')}
-              title={t('bot.onboarding.uploadAvatar', 'Click to upload avatar')}
-              {...stylex.props(stylex.defaultMarker(), styles.avatarButton)}
-            >
-              {normalizedAvatar ? (
-                <img
-                  src={normalizedAvatar}
-                  alt={normalizedName}
-                  draggable={false}
-                  data-bot-settings-avatar-preview=""
-                  {...stylex.props(styles.avatarImg)}
-                />
-              ) : (
-                <img
-                  src={coordinatorIdleAvatarUrl}
-                  alt={normalizedName}
-                  draggable={false}
-                  data-bot-settings-avatar-default=""
-                  {...stylex.props(styles.avatarDefaultImg)}
-                />
-              )}
-              <span {...stylex.props(styles.avatarBadge)} aria-hidden="true">
-                <Camera size={11} />
-              </span>
-            </button>
-            <div {...stylex.props(styles.avatarActions)}>
-              <Button
-                variant="secondary"
-                size="small"
-                onClick={() => fileInputRef.current?.click()}
-                data-bot-settings-upload-btn=""
-              >
-                {t('settings.bot.changeAvatar', 'Change avatar')}
-              </Button>
-              {normalizedAvatar ? (
-                <Button
-                  variant="ghost"
-                  size="small"
-                  onClick={() => setAvatarUrl(null)}
-                  data-bot-settings-reset-avatar=""
-                >
-                  <RotateCcw size={13} aria-hidden="true" />
-                  {t('bot.onboarding.resetAvatar', 'Default')}
-                </Button>
-              ) : null}
-            </div>
-          </div>
+          <BotAvatarPicker
+            avatarUrl={normalizedAvatar}
+            alt={normalizedName}
+            onChange={setAvatarUrl}
+            size="small"
+            layout="row"
+            defaultVariant="idle"
+            dataAttrs={AVATAR_DATA_ATTRS}
+          />
         </CompactRow>
 
         <CompactRow
@@ -391,60 +259,25 @@ export function BotSettingView({
           </div>
         </CompactRow>
 
-        <CompactRow
-          alignTop
-          label={t('bot.tone.label', 'Tone & Voice')}
-          helper={t(
-            'bot.tone.hint',
-            'Controls how your Bot talks to you. Pre-filled with a natural default—edit or replace freely.'
-          )}
-        >
-          <div {...stylex.props(styles.promptWrap)}>
-            <Textarea
-              value={tone}
-              aria-label={t('bot.tone.label', 'Tone & Voice')}
-              data-bot-settings-tone-input=""
-              xstyle={styles.promptTextarea}
-              onChange={(event) => setTone(event.target.value)}
-            />
-            {tone.trim() !== defaultToneText.trim() ? (
-              <div {...stylex.props(styles.resetFieldRow)}>
-                <button
-                  type="button"
-                  data-bot-settings-tone-reset=""
-                  onClick={() => setTone(defaultToneText)}
-                  {...stylex.props(styles.resetFieldBtn)}
-                >
-                  <RotateCcw size={11} aria-hidden="true" />
-                  {t('bot.tone.resetDefault', 'Reset to default')}
-                </button>
+        <BotBehaviorFields
+          tone={tone}
+          onToneChange={setTone}
+          instructions={instructions}
+          onInstructionsChange={setInstructions}
+          defaultToneText={defaultToneText}
+          textareaXstyle={styles.promptTextarea}
+          dataAttrs={BEHAVIOR_DATA_ATTRS}
+          renderField={({ key, label, hint, resetButton, control }) => (
+            <CompactRow key={key} alignTop label={label} helper={hint}>
+              <div {...stylex.props(styles.promptWrap)}>
+                {control}
+                {resetButton ? (
+                  <div {...stylex.props(styles.resetFieldRow)}>{resetButton}</div>
+                ) : null}
               </div>
-            ) : null}
-          </div>
-        </CompactRow>
-
-        <CompactRow
-          alignTop
-          label={t('bot.instructions.label', 'Working instructions (optional)')}
-          helper={t(
-            'bot.instructions.hint',
-            'Optional working rules and preferences your Bot follows across tasks.'
+            </CompactRow>
           )}
-        >
-          <div {...stylex.props(styles.promptWrap)}>
-            <Textarea
-              value={instructions}
-              placeholder={t(
-                'bot.instructions.placeholder',
-                'Guide how your Bot handles tasks—for example: keep updates concise, highlight decisions that need my input, or always run tests before reporting done.'
-              )}
-              aria-label={t('bot.instructions.label', 'Working instructions (optional)')}
-              data-bot-settings-instructions-input=""
-              xstyle={styles.promptTextarea}
-              onChange={(event) => setInstructions(event.target.value)}
-            />
-          </div>
-        </CompactRow>
+        />
 
         <div {...stylex.props(styles.footerRow)}>
           <Button
@@ -471,7 +304,7 @@ export function BotSettingView({
             </CompactRow>
           ) : null}
           {agentName ? (
-            <CompactRow label={t('bot.onboarding.agentLabel', 'Lody Agent configuration')}>
+            <CompactRow label={t('bot.onboarding.agentLabel', 'Agent (Lody Agent / Pi)')}>
               <span {...stylex.props(styles.metaValue)}>{agentName}</span>
             </CompactRow>
           ) : null}
@@ -541,16 +374,17 @@ export function BotSetting() {
     if (!primaryBot || saving) return;
     setSaving(true);
     try {
-      await upsertBot({
-        ...primaryBot,
-        name,
-        avatarUrl: avatarUrl ?? undefined,
-        tone: tone.trim() || undefined,
-        instructions: instructions.trim() || undefined,
-        updatedAt: Date.now(),
-        revision: primaryBot.revision + 1,
+      await saveBotProfileAndTitle({
+        bot: primaryBot,
+        patch: {
+          name,
+          avatarUrl: avatarUrl ?? undefined,
+          tone: tone.trim() || undefined,
+          instructions: instructions.trim() || undefined,
+        },
+        upsertBot,
+        updateSessionMetadata,
       });
-      void updateSessionMetadata(primaryBot.activeSessionId, { title: name }).catch(() => {});
       toast.success(t('settings.bot.saved', 'Assistant settings saved'));
     } catch (error) {
       toast.error(

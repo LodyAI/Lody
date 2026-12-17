@@ -48,6 +48,7 @@ export interface ChannelRuntimeContext {
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
   readonly getHandle: (connectionId: string) => ConnectorConnectionHandle | undefined;
   readonly getLiveStatus: (connectionId: string) => BotConnectionRuntimeStatus | undefined;
+  readonly trackInflight: <T>(promise: Promise<T>) => Promise<T>;
 }
 
 export interface ConnectionStatusSnapshot {

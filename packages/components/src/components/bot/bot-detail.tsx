@@ -31,7 +31,7 @@ import {
   ShieldCheck,
   SquareArrowOutUpRight,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   currentWorkspaceIdAtom,
@@ -77,7 +77,8 @@ import {
   type BotChatSurfaceHandle,
   type BotThreadHostState,
 } from './bot-chat-surface';
-import { useResetBotConversation } from './bot-onboarding';
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import { useResetBotConversation } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
 import {
@@ -327,6 +328,35 @@ const styles = stylex.create({
   },
 });
 
+function BotAccessGate({
+  testId,
+  icon,
+  title,
+  description,
+  actionLabel,
+  onAction,
+}: {
+  testId?: string;
+  icon?: ReactNode;
+  title: string;
+  description: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <div {...stylex.props(styles.centerState)} data-testid={testId}>
+      {icon ? <span {...stylex.props(styles.revokedIconTile)}>{icon}</span> : null}
+      <div {...stylex.props(styles.centerTitle)}>{title}</div>
+      <div>{description}</div>
+      {actionLabel && onAction ? (
+        <Button variant="primary" size="small" onClick={onAction}>
+          {actionLabel}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 interface BotDetailProps {
   /** First-class `BotId` from `/$workspaceName/bots/$botId` (also falls back to `activeSessionId`). */
   botId: BotId | string;
@@ -358,11 +388,13 @@ export function BotDetail({ botId }: BotDetailProps) {
       bot && !isOwner ? findBotMemberChatSession(allActiveSessions, bot, currentUserId) : null,
     [allActiveSessions, bot, currentUserId, isOwner]
   );
-  const ownerDisplayName = useMemo(() => {
-    if (!bot || isOwner) return null;
-    const matched = members.find((m) => m.userId === bot.ownerUserId);
-    return matched?.displayName?.trim() || matched?.name.trim() || null;
-  }, [bot, isOwner, members]);
+  const ownerDisplayName = useMemo(
+    () =>
+      bot && !isOwner
+        ? (resolveWorkspaceMemberDisplayName(members, bot.ownerUserId) ?? null)
+        : null,
+    [bot, isOwner, members]
+  );
   const [creatingMemberSession, setCreatingMemberSession] = useState(false);
 
   const botSessionId = (
@@ -874,34 +906,28 @@ export function BotDetail({ botId }: BotDetailProps) {
   // Immediate UI revocation gate when the Bot owner switches a shared Bot back to private or archives it.
   if (bot && (!canDiscoverBot || isSessionAccessDenied)) {
     return (
-      <div {...stylex.props(styles.centerState)} data-testid="bot-access-revoked">
-        <span {...stylex.props(styles.revokedIconTile)}>
-          <Lock size={20} aria-hidden="true" />
-        </span>
-        <div {...stylex.props(styles.centerTitle)}>
-          {t('bot.shared.revokedTitle', 'This Bot is no longer available')}
-        </div>
-        <div>
-          {t(
-            'bot.shared.revokedDescription',
-            'The owner changed this Bot back to private or archived it.'
-          )}
-        </div>
-        {workspaceSlug ? (
-          <Button
-            variant="primary"
-            size="small"
-            onClick={() => {
-              void router.navigate({
-                to: '/$workspaceName/chat',
-                params: { workspaceName: workspaceSlug },
-              });
-            }}
-          >
-            {t('bot.shared.backToWorkspace', 'Back to workspace')}
-          </Button>
-        ) : null}
-      </div>
+      <BotAccessGate
+        testId="bot-access-revoked"
+        icon={<Lock size={20} aria-hidden="true" />}
+        title={t('bot.shared.revokedTitle', 'This Bot is no longer available')}
+        description={t(
+          'bot.shared.revokedDescription',
+          'The owner changed this Bot back to private or archived it.'
+        )}
+        actionLabel={
+          workspaceSlug ? t('bot.shared.backToWorkspace', 'Back to workspace') : undefined
+        }
+        onAction={
+          workspaceSlug
+            ? () => {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            : undefined
+        }
+      />
     );
   }
 
@@ -909,46 +935,42 @@ export function BotDetail({ botId }: BotDetailProps) {
   if (bot && canDiscoverBot && !canDirectChatBot) {
     const colleagueName = ownerDisplayName ?? bot.name;
     return (
-      <div {...stylex.props(styles.centerState)} data-testid="bot-primary-direct-chat-blocked">
-        <span {...stylex.props(styles.revokedIconTile)}>
-          <ShieldCheck size={20} aria-hidden="true" />
-        </span>
-        <div {...stylex.props(styles.centerTitle)}>
-          {t('bot.collab.primaryGuardTitle', "{{name}}'s personal assistant", {
-            name: colleagueName,
-          })}
-        </div>
-        <div>
-          {t(
-            'bot.collab.primaryGuardDescription',
-            'Direct chat with another member’s personal Bot is not available. Mention @{{name}} from your own conversation to send a request — their Bot only runs after they approve.',
-            { name: colleagueName }
-          )}
-        </div>
-        {workspaceSlug ? (
-          <Button
-            variant="primary"
-            size="small"
-            onClick={() => {
-              if (ownPrimaryBot) {
-                void router.navigate({
-                  to: '/$workspaceName/bots/$botId',
-                  params: { workspaceName: workspaceSlug, botId: ownPrimaryBot.id },
-                });
-              } else {
-                void router.navigate({
-                  to: '/$workspaceName/chat',
-                  params: { workspaceName: workspaceSlug },
-                });
-              }
-            }}
-          >
-            {ownPrimaryBot
+      <BotAccessGate
+        testId="bot-primary-direct-chat-blocked"
+        icon={<ShieldCheck size={20} aria-hidden="true" />}
+        title={t('bot.collab.primaryGuardTitle', "{{name}}'s personal assistant", {
+          name: colleagueName,
+        })}
+        description={t(
+          'bot.collab.primaryGuardDescription',
+          'Direct chat with another member’s personal Bot is not available. Mention @{{name}} from your own conversation to send a request — their Bot only runs after they approve.',
+          { name: colleagueName }
+        )}
+        actionLabel={
+          workspaceSlug
+            ? ownPrimaryBot
               ? t('bot.collab.primaryGuardGoToOwnBot', 'Go to my assistant to @mention')
-              : t('bot.shared.backToWorkspace', 'Back to workspace')}
-          </Button>
-        ) : null}
-      </div>
+              : t('bot.shared.backToWorkspace', 'Back to workspace')
+            : undefined
+        }
+        onAction={
+          workspaceSlug
+            ? () => {
+                if (ownPrimaryBot) {
+                  void router.navigate({
+                    to: '/$workspaceName/bots/$botId',
+                    params: { workspaceName: workspaceSlug, botId: ownPrimaryBot.id },
+                  });
+                } else {
+                  void router.navigate({
+                    to: '/$workspaceName/chat',
+                    params: { workspaceName: workspaceSlug },
+                  });
+                }
+              }
+            : undefined
+        }
+      />
     );
   }
 
@@ -1021,31 +1043,24 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   if (!bot || !activeSession || bot.isArchived) {
     return (
-      <div {...stylex.props(styles.centerState)}>
-        <div {...stylex.props(styles.centerTitle)}>
-          {t('sessions.notFound.title', "This session isn't here")}
-        </div>
-        <div>
-          {t(
-            'sessions.notFound.description',
-            'It may have been deleted, or the link that opened it is out of date.'
-          )}
-        </div>
-        {workspaceSlug ? (
-          <Button
-            variant="primary"
-            size="small"
-            onClick={() => {
-              void router.navigate({
-                to: '/$workspaceName/bots/new',
-                params: { workspaceName: workspaceSlug },
-              });
-            }}
-          >
-            {t('settings.bot.startSetup', 'Set up assistant')}
-          </Button>
-        ) : null}
-      </div>
+      <BotAccessGate
+        title={t('sessions.notFound.title', "This session isn't here")}
+        description={t(
+          'sessions.notFound.description',
+          'It may have been deleted, or the link that opened it is out of date.'
+        )}
+        actionLabel={workspaceSlug ? t('settings.bot.startSetup', 'Set up assistant') : undefined}
+        onAction={
+          workspaceSlug
+            ? () => {
+                void router.navigate({
+                  to: '/$workspaceName/bots/new',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            : undefined
+        }
+      />
     );
   }
 

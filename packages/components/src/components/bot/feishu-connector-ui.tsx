@@ -34,6 +34,12 @@ import { useState, type ComponentType } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { toast } from '@/lib/toast';
+import {
+  connectorStyles,
+  getStatusPillToneStyle,
+  resolveConnectionStatus,
+  runWithSaving,
+} from './bot-connector-shared';
 
 export interface ConnectionConnectFormProps {
   readonly botName: string;
@@ -80,71 +86,9 @@ export interface ConnectionPluginUiDefinition {
   readonly DetailView: ComponentType<ConnectionDetailViewProps>;
 }
 
-const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
-const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 40%)`;
-const SUCCESS_SOFT = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
-const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 15%)`;
-const DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 14%)`;
-const SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4.5%)`;
-const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 8%)`;
-
 const styles = stylex.create({
-  bodyScroll: {
-    display: 'flex',
-    flexDirection: 'column',
+  formStackCompact: {
     gap: space[3],
-    padding: space[3],
-    overflowY: 'auto',
-    flex: 1,
-    minHeight: 0,
-  },
-  formStack: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
-  },
-  fieldBlock: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 5,
-  },
-  fieldLabel: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 600,
-    color: colors.label,
-  },
-  fieldHint: {
-    fontSize: 11,
-    lineHeight: '1.45',
-    color: colors.secondaryLabel,
-  },
-  chipRow: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  selectChip: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    paddingBlock: 5,
-    paddingInline: 10,
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
-    color: colors.secondaryLabel,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 500,
-    cursor: 'pointer',
-  },
-  selectChipActive: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
   },
   guideBox: {
     display: 'flex',
@@ -155,7 +99,6 @@ const styles = stylex.create({
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: SUBTLE_FILL,
     fontSize: 11.5,
     lineHeight: '1.5',
     color: colors.secondaryLabel,
@@ -166,30 +109,19 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
   },
   guideCode: {
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
     fontSize: 11,
-    paddingInline: 4,
+    paddingInline: space[1],
     paddingBlock: 1,
     borderRadius: 4,
     backgroundColor: colors.elevatedBackground,
     color: colors.label,
   },
-  sectionCard: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 10,
-    padding: 12,
-    borderRadius: radius.large,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
-  },
   sectionHeader: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: space[2],
   },
   sectionTitle: {
     display: 'inline-flex',
@@ -203,7 +135,7 @@ const styles = stylex.create({
   metaGrid: {
     display: 'grid',
     gridTemplateColumns: 'auto 1fr',
-    columnGap: 12,
+    columnGap: space[3],
     rowGap: 6,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
@@ -230,45 +162,12 @@ const styles = stylex.create({
     gap: 2,
     minWidth: 0,
   },
-  statusPill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    paddingBlock: 2,
-    paddingInline: 8,
-    borderRadius: 999,
-    fontSize: 11,
-    lineHeight: '1.35',
-    fontWeight: 600,
-    backgroundColor: SUBTLE_FILL,
-    color: colors.secondaryLabel,
-  },
-  statusSuccess: {
-    backgroundColor: SUCCESS_SOFT,
-    color: colors.success,
-  },
-  statusWarn: {
-    backgroundColor: WARNING_SOFT,
-    color: colors.warning,
-  },
-  statusDanger: {
-    backgroundColor: DANGER_SOFT,
-    color: colors.destructive,
-  },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 999,
-    backgroundColor: 'currentColor',
-  },
   errorBanner: {
     display: 'flex',
     alignItems: 'flex-start',
     gap: 6,
-    padding: 8,
+    padding: space[2],
     borderRadius: radius.medium,
-    backgroundColor: DANGER_SOFT,
-    color: colors.destructive,
     fontSize: 11.5,
     lineHeight: '1.45',
   },
@@ -276,19 +175,17 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: space[2],
     paddingBlock: 7,
     paddingInline: 10,
     borderRadius: radius.medium,
-    backgroundColor: WARNING_SOFT,
-    color: colors.warning,
     fontSize: 11.5,
     fontWeight: 500,
   },
   pairRow: {
     display: 'flex',
     alignItems: 'center',
-    gap: 8,
+    gap: space[2],
   },
   pairInput: {
     flex: 1,
@@ -303,11 +200,10 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: space[2],
     paddingBlock: 7,
     paddingInline: 9,
     borderRadius: radius.medium,
-    backgroundColor: SUBTLE_FILL,
   },
   identityInfo: {
     display: 'flex',
@@ -327,16 +223,6 @@ const styles = stylex.create({
     fontSize: 11,
     color: colors.secondaryLabel,
   },
-  contextRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingBlock: 7,
-    paddingInline: 9,
-    borderRadius: radius.medium,
-    backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
-  },
   contextBtn: {
     display: 'flex',
     flexDirection: 'column',
@@ -349,43 +235,6 @@ const styles = stylex.create({
     minWidth: 0,
     flex: 1,
     textAlign: 'left',
-  },
-  iconBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 26,
-    height: 26,
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
-    color: colors.secondaryLabel,
-    cursor: 'pointer',
-    flexShrink: 0,
-  },
-  iconBtnDanger: {
-    color: { default: colors.secondaryLabel, ':hover': colors.destructive },
-  },
-  footerBar: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingBlock: 10,
-    paddingInline: space[3],
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
-    flexShrink: 0,
-  },
-  footerRight: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 8,
-    marginLeft: 'auto',
   },
 });
 
@@ -414,49 +263,22 @@ export function ChannelConnectionDetailView({
   const [pairingCode, setPairingCode] = useState('');
   const [refreshing, setRefreshing] = useState(false);
 
-  const effectiveState = !connection.enabled
-    ? 'paused'
-    : (runtimeStatus?.state ?? (connection.lastError ? 'error' : 'disconnected'));
-  const effectiveError = runtimeStatus?.lastError ?? connection.lastError;
+  const status = resolveConnectionStatus(connection, runtimeStatus, t);
+  const statusTone = getStatusPillToneStyle(status.tone);
+  const effectiveError = status.detail ?? runtimeStatus?.lastError ?? connection.lastError;
 
-  const statusTone =
-    effectiveState === 'connected'
-      ? styles.statusSuccess
-      : effectiveState === 'connecting' || effectiveState === 'reconnecting'
-        ? styles.statusWarn
-        : effectiveState === 'error'
-          ? styles.statusDanger
-          : undefined;
-  const statusLabel =
-    effectiveState === 'connected'
-      ? t('bot.triggers.status.connected', 'Connected')
-      : effectiveState === 'connecting'
-        ? t('bot.triggers.feishu.stateConnecting', 'Connecting…')
-        : effectiveState === 'reconnecting'
-          ? t('bot.triggers.feishu.stateReconnecting', 'Reconnecting…')
-          : effectiveState === 'error'
-            ? t('bot.triggers.status.error', 'Error')
-            : effectiveState === 'paused'
-              ? t('bot.triggers.status.paused', 'Paused')
-              : t('bot.triggers.feishu.stateDisconnected', 'Disconnected');
-
-  const handleToggleEnabled = async (enabled: boolean) => {
-    onSavingChange(true);
-    try {
-      await onDispatchAction({
+  const handleToggleEnabled = (enabled: boolean) =>
+    runWithSaving(onSavingChange, () =>
+      onDispatchAction({
         kind: 'connection_toggle',
         connectionId: connection.id,
         enabled,
-      });
-    } finally {
-      onSavingChange(false);
-    }
-  };
+      })
+    );
 
-  const handleUpdateChannelSetting = async (patch: Partial<BotChannelSettings>) => {
-    onSavingChange(true);
-    try {
-      await onDispatchAction({
+  const handleUpdateChannelSetting = (patch: Partial<BotChannelSettings>) =>
+    runWithSaving(onSavingChange, () =>
+      onDispatchAction({
         kind: 'connection_upsert',
         payload: {
           connectionId: connection.id,
@@ -467,11 +289,8 @@ export function ChannelConnectionDetailView({
             channel: { ...connection.config.channel, ...patch },
           },
         },
-      });
-    } finally {
-      onSavingChange(false);
-    }
-  };
+      })
+    );
 
   const allowedGroupIds = connection.config.channel.allowedGroupIds ?? [];
 
@@ -490,8 +309,7 @@ export function ChannelConnectionDetailView({
       );
       return;
     }
-    onSavingChange(true);
-    try {
+    await runWithSaving(onSavingChange, async () => {
       const reply = await onDispatchAction({
         kind: 'connection_pair_confirm',
         connectionId: connection.id,
@@ -508,14 +326,11 @@ export function ChannelConnectionDetailView({
       } else {
         void onRefreshStatus();
       }
-    } finally {
-      onSavingChange(false);
-    }
+    });
   };
 
-  const handleUnbind = async (externalUserId: string) => {
-    onSavingChange(true);
-    try {
+  const handleUnbind = (externalUserId: string) =>
+    runWithSaving(onSavingChange, async () => {
       const reply = await onDispatchAction({
         kind: 'connection_unbind_identity',
         connectionId: connection.id,
@@ -524,14 +339,10 @@ export function ChannelConnectionDetailView({
       if (reply) {
         toast.success(t('bot.triggers.feishu.unboundToast', 'Feishu identity unbound'));
       }
-    } finally {
-      onSavingChange(false);
-    }
-  };
+    });
 
-  const handleDisconnect = async () => {
-    onSavingChange(true);
-    try {
+  const handleDisconnect = () =>
+    runWithSaving(onSavingChange, async () => {
       const reply = await onDispatchAction({
         kind: 'connection_delete',
         connectionId: connection.id,
@@ -540,50 +351,37 @@ export function ChannelConnectionDetailView({
         toast.success(t('bot.triggers.feishu.disconnectedToast', 'Feishu disconnected'));
         onDeleted();
       }
-    } finally {
-      onSavingChange(false);
-    }
-  };
+    });
 
   const handleResetContext = async (conversationKey: string) => {
     if (saving) return;
-    onSavingChange(true);
-    try {
-      await onDispatchAction({
+    await runWithSaving(onSavingChange, () =>
+      onDispatchAction({
         kind: 'connection_reset_context',
         connectionId: connection.id,
         conversationKey,
-      });
-    } finally {
-      onSavingChange(false);
-    }
+      })
+    );
   };
 
-  const handleRefresh = async () => {
-    setRefreshing(true);
-    try {
-      await onRefreshStatus();
-    } finally {
-      setRefreshing(false);
-    }
-  };
+  const handleRefresh = () => runWithSaving(setRefreshing, onRefreshStatus);
 
   return (
     <>
-      <div {...stylex.props(styles.bodyScroll)} data-testid="channel-connection-detail">
-        <div {...stylex.props(styles.sectionCard)}>
+      <div {...stylex.props(connectorStyles.bodyScroll)} data-testid="channel-connection-detail">
+        <div {...stylex.props(connectorStyles.sectionCard)}>
           <div {...stylex.props(styles.sectionHeader)}>
-            <span {...stylex.props(styles.statusPill, statusTone)}>
-              <span {...stylex.props(styles.statusDot)} aria-hidden="true" />
-              {statusLabel}
+            <span {...stylex.props(connectorStyles.statusPill, statusTone)}>
+              <span {...stylex.props(connectorStyles.statusDot)} aria-hidden="true" />
+              {status.label}
             </span>
-            <div {...stylex.props(styles.chipRow)}>
+            <div {...stylex.props(connectorStyles.chipRow)}>
               <button
                 type="button"
                 disabled={refreshing || saving}
                 onClick={() => void handleRefresh()}
                 title={t('common.refresh', 'Refresh')}
-                {...stylex.props(styles.iconBtn)}
+                {...stylex.props(connectorStyles.iconActionBtn, connectorStyles.iconActionBordered)}
               >
                 <RefreshCw size={13} />
               </button>
@@ -626,21 +424,23 @@ export function ChannelConnectionDetailView({
           </div>
 
           {effectiveError ? (
-            <div {...stylex.props(styles.errorBanner)}>
+            <div {...stylex.props(styles.errorBanner, connectorStyles.dangerSurface)}>
               <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
               <span>{effectiveError}</span>
             </div>
           ) : null}
         </div>
 
-        <div {...stylex.props(styles.sectionCard)}>
+        <div {...stylex.props(connectorStyles.sectionCard)}>
           <div {...stylex.props(styles.sectionHeader)}>
             <span {...stylex.props(styles.sectionTitle)}>
               <KeyRound size={13} />
               {t('bot.triggers.feishu.pairingTitle', 'Owner Identity Binding')}
             </span>
             {connection.boundIdentities.length > 0 ? (
-              <span {...stylex.props(styles.statusPill, styles.statusSuccess)}>
+              <span
+                {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillSuccess)}
+              >
                 <UserCheck size={11} />
                 {t('bot.triggers.feishu.pairedCount', '{{count}} bound', {
                   count: connection.boundIdentities.length,
@@ -650,7 +450,10 @@ export function ChannelConnectionDetailView({
           </div>
 
           {pendingPairings.map((pending) => (
-            <div key={pending.pairingId} {...stylex.props(styles.pendingNotice)}>
+            <div
+              key={pending.pairingId}
+              {...stylex.props(styles.pendingNotice, connectorStyles.warningSurface)}
+            >
               <span>
                 {t(
                   'bot.triggers.feishu.pendingPairingNotice',
@@ -662,7 +465,7 @@ export function ChannelConnectionDetailView({
           ))}
 
           {connection.boundIdentities.length === 0 ? (
-            <span {...stylex.props(styles.fieldHint)}>
+            <span {...stylex.props(connectorStyles.fieldHint)}>
               {t(
                 'bot.triggers.feishu.pairingHint',
                 'Send any message to your bot in Feishu to receive a 6-digit pairing code, then enter it here to bind your owner account.'
@@ -694,7 +497,10 @@ export function ChannelConnectionDetailView({
           {connection.boundIdentities.length > 0 ? (
             <div {...stylex.props(styles.identityList)}>
               {connection.boundIdentities.map((binding) => (
-                <div key={binding.externalUserId} {...stylex.props(styles.identityRow)}>
+                <div
+                  key={binding.externalUserId}
+                  {...stylex.props(styles.identityRow, connectorStyles.subtleFill)}
+                >
                   <div {...stylex.props(styles.identityInfo)}>
                     <span {...stylex.props(styles.identityPrimary)}>
                       {binding.displayName || maskExternalId(binding.externalUserId)}
@@ -710,7 +516,11 @@ export function ChannelConnectionDetailView({
                     disabled={saving}
                     onClick={() => void handleUnbind(binding.externalUserId)}
                     title={t('bot.triggers.feishu.unbind', 'Unbind')}
-                    {...stylex.props(styles.iconBtn, styles.iconBtnDanger)}
+                    {...stylex.props(
+                      connectorStyles.iconActionBtn,
+                      connectorStyles.iconActionBordered,
+                      connectorStyles.iconActionDanger
+                    )}
                   >
                     <UserMinus size={13} />
                   </button>
@@ -720,7 +530,7 @@ export function ChannelConnectionDetailView({
           ) : null}
         </div>
 
-        <div {...stylex.props(styles.sectionCard)}>
+        <div {...stylex.props(connectorStyles.sectionCard)}>
           <span {...stylex.props(styles.sectionTitle)}>
             <ShieldCheck size={13} />
             {t('bot.triggers.feishu.channelSettingsTitle', 'Channel Settings')}
@@ -728,10 +538,10 @@ export function ChannelConnectionDetailView({
 
           <div {...stylex.props(styles.switchRow)}>
             <div {...stylex.props(styles.switchText)}>
-              <span {...stylex.props(styles.fieldLabel)}>
+              <span {...stylex.props(connectorStyles.fieldLabel)}>
                 {t('bot.triggers.feishu.enableDm', 'Receive Direct Messages')}
               </span>
-              <span {...stylex.props(styles.fieldHint)}>
+              <span {...stylex.props(connectorStyles.fieldHint)}>
                 {t(
                   'bot.triggers.feishu.enableDmHint',
                   'Chat continuously with this Bot via Feishu 1:1 DM.'
@@ -747,10 +557,10 @@ export function ChannelConnectionDetailView({
 
           <div {...stylex.props(styles.switchRow)}>
             <div {...stylex.props(styles.switchText)}>
-              <span {...stylex.props(styles.fieldLabel)}>
+              <span {...stylex.props(connectorStyles.fieldLabel)}>
                 {t('bot.triggers.feishu.enableGroupAt', 'Receive Group @Mentions')}
               </span>
-              <span {...stylex.props(styles.fieldHint)}>
+              <span {...stylex.props(connectorStyles.fieldHint)}>
                 {t(
                   'bot.triggers.feishu.enableGroupAtHint',
                   'Respond when the DM-paired owner @mentions this Bot in group chats, keeping one continuous conversation per group.'
@@ -768,10 +578,10 @@ export function ChannelConnectionDetailView({
 
           <div {...stylex.props(styles.switchRow)}>
             <div {...stylex.props(styles.switchText)}>
-              <span {...stylex.props(styles.fieldLabel)}>
+              <span {...stylex.props(connectorStyles.fieldLabel)}>
                 {t('bot.triggers.feishu.replyInOriginal', 'Reply to Original Message')}
               </span>
-              <span {...stylex.props(styles.fieldHint)}>
+              <span {...stylex.props(connectorStyles.fieldHint)}>
                 {t(
                   'bot.triggers.feishu.replyInOriginalHint',
                   'Quote-reply to your latest Feishu message when answering directly.'
@@ -789,15 +599,17 @@ export function ChannelConnectionDetailView({
         </div>
 
         {connection.config.channel.enableGroupAt ? (
-          <div {...stylex.props(styles.sectionCard)}>
+          <div {...stylex.props(connectorStyles.sectionCard)}>
             <div {...stylex.props(styles.sectionHeader)}>
               <span {...stylex.props(styles.sectionTitle)}>
                 <Users size={13} />
                 {t('bot.triggers.feishu.groupAuthTitle', 'Group Member Access')}
               </span>
-              <div {...stylex.props(styles.chipRow)}>
+              <div {...stylex.props(connectorStyles.chipRow)}>
                 {allowedGroupIds.length > 0 ? (
-                  <span {...stylex.props(styles.statusPill, styles.statusSuccess)}>
+                  <span
+                    {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillSuccess)}
+                  >
                     {t('bot.triggers.feishu.groupAuthCount', '{{count}} allowed', {
                       count: allowedGroupIds.length,
                     })}
@@ -808,14 +620,17 @@ export function ChannelConnectionDetailView({
                   disabled={refreshing || saving}
                   onClick={() => void handleRefresh()}
                   title={t('common.refresh', 'Refresh')}
-                  {...stylex.props(styles.iconBtn)}
+                  {...stylex.props(
+                    connectorStyles.iconActionBtn,
+                    connectorStyles.iconActionBordered
+                  )}
                 >
                   <RefreshCw size={13} />
                 </button>
               </div>
             </div>
 
-            <span {...stylex.props(styles.fieldHint)}>
+            <span {...stylex.props(connectorStyles.fieldHint)}>
               {t(
                 'bot.triggers.feishu.groupAuthHint',
                 'You can always @mention this Bot in any group. Turn on a group below to let all members of that group @mention it too. Groups appear here automatically once @mentioned.'
@@ -823,7 +638,7 @@ export function ChannelConnectionDetailView({
             </span>
 
             {knownGroups.length === 0 ? (
-              <span {...stylex.props(styles.fieldHint)}>
+              <span {...stylex.props(connectorStyles.fieldHint)}>
                 {t(
                   'bot.triggers.feishu.groupAuthEmpty',
                   'No groups detected yet — add this bot to a Feishu group, @mention it once, then click Refresh.'
@@ -834,7 +649,10 @@ export function ChannelConnectionDetailView({
                 {knownGroups.map((group) => {
                   const isAllowed = allowedGroupIds.includes(group.chatId);
                   return (
-                    <div key={group.chatId} {...stylex.props(styles.identityRow)}>
+                    <div
+                      key={group.chatId}
+                      {...stylex.props(styles.identityRow, connectorStyles.subtleFill)}
+                    >
                       <div {...stylex.props(styles.identityInfo)}>
                         <span {...stylex.props(styles.identityPrimary)}>
                           {group.title || maskExternalId(group.chatId)}
@@ -864,14 +682,17 @@ export function ChannelConnectionDetailView({
         ) : null}
 
         {channelContexts.length > 0 ? (
-          <div {...stylex.props(styles.sectionCard)}>
+          <div {...stylex.props(connectorStyles.sectionCard)}>
             <span {...stylex.props(styles.sectionTitle)}>
               <MessageSquare size={13} />
               {t('bot.triggers.feishu.activeConversations', 'Feishu Conversations')}
             </span>
             <div {...stylex.props(styles.identityList)}>
               {channelContexts.map((ctx) => (
-                <div key={ctx.contextSessionId} {...stylex.props(styles.contextRow)}>
+                <div
+                  key={ctx.contextSessionId}
+                  {...stylex.props(styles.identityRow, connectorStyles.subtleInteractive)}
+                >
                   <button
                     type="button"
                     onClick={() => onOpenSession?.(ctx.contextSessionId)}
@@ -890,7 +711,10 @@ export function ChannelConnectionDetailView({
                     disabled={saving}
                     onClick={() => void handleResetContext(ctx.conversationKey)}
                     title={t('bot.triggers.feishu.resetContext', 'Start fresh conversation')}
-                    {...stylex.props(styles.iconBtn)}
+                    {...stylex.props(
+                      connectorStyles.iconActionBtn,
+                      connectorStyles.iconActionBordered
+                    )}
                   >
                     <RotateCcw size={13} />
                   </button>
@@ -901,7 +725,7 @@ export function ChannelConnectionDetailView({
         ) : null}
       </div>
 
-      <div {...stylex.props(styles.footerBar)}>
+      <div {...stylex.props(connectorStyles.footerBar, connectorStyles.footerBarBetween)}>
         <Button
           variant="ghost"
           disabled={saving}
@@ -954,8 +778,7 @@ export function FeishuConnectForm({
       return;
     }
 
-    onSavingChange(true);
-    try {
+    await runWithSaving(onSavingChange, async () => {
       const reply = await onDispatchAction({
         kind: 'connection_upsert',
         payload: {
@@ -987,24 +810,25 @@ export function FeishuConnectForm({
         );
         onConnected(reply.connectionId);
       }
-    } finally {
-      onSavingChange(false);
-    }
+    });
   };
 
   return (
     <>
-      <div {...stylex.props(styles.bodyScroll)}>
-        <div {...stylex.props(styles.formStack)}>
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
+      <div {...stylex.props(connectorStyles.bodyScroll)}>
+        <div {...stylex.props(connectorStyles.formStack, styles.formStackCompact)}>
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>
               {t('bot.triggers.feishu.regionLabel', 'Platform Region')}
             </span>
-            <div {...stylex.props(styles.chipRow)}>
+            <div {...stylex.props(connectorStyles.chipRow)}>
               <button
                 type="button"
                 onClick={() => setDomain('feishu')}
-                {...stylex.props(styles.selectChip, domain === 'feishu' && styles.selectChipActive)}
+                {...stylex.props(
+                  connectorStyles.selectChip,
+                  domain === 'feishu' && connectorStyles.selectChipActive
+                )}
               >
                 {domain === 'feishu' ? <Check size={12} /> : null}
                 {t('bot.triggers.feishu.regionFeishu', 'Feishu (open.feishu.cn)')}
@@ -1012,7 +836,10 @@ export function FeishuConnectForm({
               <button
                 type="button"
                 onClick={() => setDomain('lark')}
-                {...stylex.props(styles.selectChip, domain === 'lark' && styles.selectChipActive)}
+                {...stylex.props(
+                  connectorStyles.selectChip,
+                  domain === 'lark' && connectorStyles.selectChipActive
+                )}
               >
                 {domain === 'lark' ? <Check size={12} /> : null}
                 {t('bot.triggers.feishu.regionLark', 'Lark (open.larksuite.com)')}
@@ -1020,8 +847,8 @@ export function FeishuConnectForm({
             </div>
           </div>
 
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>App ID</span>
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>App ID</span>
             <Input
               value={appId}
               onChange={(event) => setAppId(event.target.value)}
@@ -1031,8 +858,8 @@ export function FeishuConnectForm({
             />
           </div>
 
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>App Secret</span>
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>App Secret</span>
             <Input
               type="password"
               value={appSecret}
@@ -1048,7 +875,7 @@ export function FeishuConnectForm({
               autoComplete="new-password"
               data-testid="feishu-app-secret-input"
             />
-            <span {...stylex.props(styles.fieldHint)}>
+            <span {...stylex.props(connectorStyles.fieldHint)}>
               {t(
                 'bot.triggers.feishu.secretLocalHint',
                 'Stored only in this machine’s local credential vault; never synced to workspace storage.'
@@ -1056,7 +883,7 @@ export function FeishuConnectForm({
             </span>
           </div>
 
-          <div {...stylex.props(styles.guideBox)}>
+          <div {...stylex.props(styles.guideBox, connectorStyles.subtleFill)}>
             <span {...stylex.props(styles.guideTitle)}>
               {t('bot.triggers.feishu.setupTitle', 'Feishu Open Platform Checklist')}
             </span>
@@ -1092,22 +919,20 @@ export function FeishuConnectForm({
         </div>
       </div>
 
-      <div {...stylex.props(styles.footerBar)}>
-        <div {...stylex.props(styles.footerRight)}>
-          <Button variant="ghost" onClick={onCancel} disabled={saving}>
-            {t('common.cancel', 'Cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={saving}
-            onClick={() => void handleConnect()}
-            data-testid="feishu-connect-submit"
-          >
-            {saving
-              ? t('bot.triggers.feishu.connecting', 'Connecting…')
-              : t('bot.triggers.feishu.testAndConnect', 'Test & Connect')}
-          </Button>
-        </div>
+      <div {...stylex.props(connectorStyles.footerBar)}>
+        <Button variant="ghost" onClick={onCancel} disabled={saving}>
+          {t('common.cancel', 'Cancel')}
+        </Button>
+        <Button
+          variant="primary"
+          disabled={saving}
+          onClick={() => void handleConnect()}
+          data-testid="feishu-connect-submit"
+        >
+          {saving
+            ? t('bot.triggers.feishu.connecting', 'Connecting…')
+            : t('bot.triggers.feishu.testAndConnect', 'Test & Connect')}
+        </Button>
       </div>
     </>
   );

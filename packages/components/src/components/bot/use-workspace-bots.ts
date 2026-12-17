@@ -9,6 +9,7 @@ import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { SessionSendState } from '@/lib/session-send-status';
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
   advanceBotUnreadTracker,
   advanceBotUnreadTrackers,
@@ -62,7 +63,7 @@ export function useWorkspaceBots({
   const memberNameByUserId = useMemo(() => {
     const map = new Map<string, string>();
     for (const member of members) {
-      const label = member.displayName?.trim() || member.name.trim();
+      const label = resolveWorkspaceMemberDisplayName([member], member.userId);
       if (label) map.set(member.userId, label);
     }
     return map;

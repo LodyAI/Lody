@@ -1,35 +1,22 @@
 import * as stylex from '@stylexjs/stylex';
-import type { BotActionSpec, SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
+import type { SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
-import { field } from '@lody/ui/field/field.tokens.stylex';
-import { Spinner } from '@lody/ui/spinner';
-import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import {
-  ArrowUp,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Clock,
-  CornerDownRight,
-  Hand,
-  X,
-} from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, Hand, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
-import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { ActiveBotDecisionDetailView } from '../../inbox/sources/bot-decision-detail-view';
+import { firstMarkdownLine } from '../../inbox/sources/shared';
 import {
   buildSupersededBotCardKeys,
   collectPendingBotDecisions,
   streamItemsFromBotHistory,
   type PendingBotDecisionItem,
 } from './bot-action-engine';
-import { BotDecisionOptionsList } from './bot-action-bar';
 import { useBotConversation } from './bot-conversation';
-import { formatTaskNumber } from './bot-task-board';
+import { formatTaskNumber } from './bot-task-board-model';
 
 /** How long a newly arrived decision stays expanded in the capsule before it settles. */
 export const NEEDS_YOU_PEEK_MS = 6000;
@@ -38,7 +25,6 @@ const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 const SPRING = 'cubic-bezier(0.34, 1.56, 0.64, 1)';
 const INK_HOVER = `color-mix(in oklab, ${colors.label}, ${colors.background} 10%)`;
 const INK_MUTED = `color-mix(in oklab, ${colors.background} 62%, ${colors.label})`;
-const FIELD_FOCUS_RING = `inset 0 0 0 ${field.ringWidth} ${field.ring}`;
 const INSET_FOCUS_RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
 
 const islandPop = stylex.keyframes({
@@ -301,97 +287,6 @@ const styles = stylex.create({
     gap: 2,
     flexShrink: 0,
   },
-  panelBody: {
-    flex: 1,
-    minHeight: 0,
-    minWidth: 0,
-    overflowY: 'auto',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
-    paddingBlock: 14,
-    paddingInline: space[4],
-  },
-  bubbleQuoteBox: {
-    boxSizing: 'border-box',
-    maxHeight: 152,
-    overflowY: 'auto',
-    paddingInlineStart: space[3],
-    borderInlineStartWidth: 2,
-    borderInlineStartStyle: 'solid',
-    borderInlineStartColor: colors.separator,
-    color: colors.label,
-    minWidth: 0,
-  },
-  composerSection: {
-    flexShrink: 0,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[1.5],
-    paddingTop: space[3],
-    paddingBottom: 10,
-    paddingInline: space[4],
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
-  },
-  composerShell: {
-    boxSizing: 'border-box',
-    display: 'flex',
-    alignItems: 'flex-end',
-    gap: space[2],
-    width: '100%',
-    minWidth: 0,
-    paddingBlock: 4,
-    paddingInlineStart: space[3],
-    paddingInlineEnd: 4,
-    borderRadius: radius.medium,
-    cornerShape: corner.round,
-    backgroundColor: field.background,
-    boxShadow: {
-      default: field.well,
-      ':focus-within': FIELD_FOCUS_RING,
-    },
-    cursor: 'text',
-    transitionProperty: 'box-shadow',
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-  },
-  composerField: {
-    flex: 1,
-    minWidth: 0,
-    minHeight: 28,
-    maxHeight: 96,
-    paddingBlock: 4,
-    paddingInline: 0,
-    color: colors.label,
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    fontWeight: 400,
-    letterSpacing: 'normal',
-  },
-  footerBar: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-    minHeight: 24,
-  },
-  dismissButton: {
-    marginInlineStart: -8,
-    color: { default: colors.secondaryLabel, ':hover': colors.label },
-  },
-  footerHint: {
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    color: colors.tertiaryLabel,
-    userSelect: 'none',
-  },
-  spinner: {
-    width: 14,
-    height: 14,
-  },
   waitingSection: {
     display: 'flex',
     flexDirection: 'column',
@@ -485,23 +380,20 @@ export type BotNeedsYouController = {
   readonly goNext: () => void;
 };
 
-export function useBotNeedsYouController(options: {
+const EMPTY_PENDING_DECISIONS: readonly PendingBotDecisionItem[] = [];
+
+export function usePendingBotDecisions(options: {
   enabled: boolean;
   sessionId: SessionId;
   history: readonly (SessionHistory | SessionHistoryParsed)[];
   hasPendingLocalUserMessage?: boolean;
-}): BotNeedsYouController {
+}): readonly PendingBotDecisionItem[] {
   const { enabled, sessionId, history, hasPendingLocalUserMessage = false } = options;
   const { t } = useTranslation();
   const coordinator = useBotConversation();
-  const [isOpen, setIsOpen] = useState(false);
-  const [activeKey, setActiveKey] = useState<string | null>(null);
-  const [peekKey, setPeekKey] = useState<string | null>(null);
-  const prevCountRef = useRef(0);
-  const seenKeysRef = useRef<Set<string> | null>(null);
 
-  const pendingItems = useMemo<PendingBotDecisionItem[]>(() => {
-    if (!enabled || !coordinator) return [];
+  return useMemo<readonly PendingBotDecisionItem[]>(() => {
+    if (!enabled || !coordinator) return EMPTY_PENDING_DECISIONS;
     const streamItems = streamItemsFromBotHistory(sessionId, history);
     const superseded = buildSupersededBotCardKeys({
       items: streamItems,
@@ -518,6 +410,39 @@ export function useBotNeedsYouController(options: {
         String(t(key as never, { defaultValue: fallback, ...opts } as never)),
     });
   }, [coordinator, enabled, hasPendingLocalUserMessage, history, sessionId, t]);
+}
+
+export function useBotNeedsYouController(options: {
+  enabled: boolean;
+  sessionId: SessionId;
+  history: readonly (SessionHistory | SessionHistoryParsed)[];
+  pendingItems?: readonly PendingBotDecisionItem[];
+  hasPendingLocalUserMessage?: boolean;
+}): BotNeedsYouController {
+  const {
+    enabled,
+    sessionId,
+    history,
+    pendingItems: providedPendingItems,
+    hasPendingLocalUserMessage = false,
+  } = options;
+  const { t } = useTranslation();
+  const coordinator = useBotConversation();
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [peekKey, setPeekKey] = useState<string | null>(null);
+  const prevCountRef = useRef(0);
+  const seenKeysRef = useRef<Set<string> | null>(null);
+
+  const computedPendingItems = usePendingBotDecisions({
+    enabled: enabled && providedPendingItems === undefined,
+    sessionId,
+    history,
+    hasPendingLocalUserMessage,
+  });
+  const pendingItems = enabled
+    ? (providedPendingItems ?? computedPendingItems)
+    : EMPTY_PENDING_DECISIONS;
 
   const waitingChildren = useMemo<BotWaitingChild[]>(() => {
     if (!enabled || !coordinator) return [];
@@ -560,7 +485,11 @@ export function useBotNeedsYouController(options: {
   // Announce only decisions that arrive while the conversation is open: the
   // first computed set is what was already waiting, so it stays in the capsule.
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setIsOpen(false);
+      setPeekKey(null);
+      return;
+    }
     const keys = [
       ...waitingChildren.map((child) => child.key),
       ...pendingItems.map((item) => item.key),
@@ -581,10 +510,10 @@ export function useBotNeedsYouController(options: {
   }, [enabled, pendingItems, waitingChildren]);
 
   useEffect(() => {
-    if (!peekKey) return undefined;
+    if (!enabled || !peekKey) return undefined;
     const timer = setTimeout(() => setPeekKey(null), NEEDS_YOU_PEEK_MS);
     return () => clearTimeout(timer);
-  }, [peekKey]);
+  }, [enabled, peekKey]);
 
   const activeIndex = useMemo(() => {
     if (pendingItems.length === 0) return 0;
@@ -661,12 +590,6 @@ function resolveItemTask(item: PendingBotDecisionItem | null) {
   };
 }
 
-const firstLine = (body: string): string =>
-  body
-    .split('\n')
-    .map((line) => line.replace(/[*_`#>]/g, '').trim())
-    .find(Boolean) ?? '';
-
 /**
  * The Needs-You Dynamic Island, floating centred over the top of the
  * coordinator conversation. It rests as a small ink capsule with the count,
@@ -682,11 +605,7 @@ export function BotNeedsYouIslandBanner({
 }) {
   const { t } = useTranslation();
   const coordinator = useBotConversation();
-  const [inFlightActionId, setInFlightActionId] = useState<string | null>(null);
-  const [draftByKey, setDraftByKey] = useState<Record<string, string>>({});
-  const [isSubmittingReply, setIsSubmittingReply] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const {
     isOpen,
@@ -725,17 +644,6 @@ export function BotNeedsYouIslandBanner({
     };
   }, [close, isOpen]);
 
-  const currentDraft = activeItem ? (draftByKey[activeItem.key] ?? '') : '';
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    if (el.scrollHeight > 0) {
-      el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
-    }
-  }, [activeItem?.key, currentDraft, isOpen]);
-
   if (!isOpen && totalCount === 0) return null;
 
   const countLabel = t('bot.needsYouIsland.count', {
@@ -751,7 +659,7 @@ export function BotNeedsYouIslandBanner({
           : formatTaskNumber(peek.child.taskNumber);
       const peekText =
         peek.kind === 'decision'
-          ? firstLine(peek.item.bubbleBody) || peek.item.card.title
+          ? firstMarkdownLine(peek.item.bubbleBody) || peek.item.card.title
           : peek.child.title;
       const peekEyebrow =
         peek.kind === 'decision'
@@ -823,73 +731,6 @@ export function BotNeedsYouIslandBanner({
     if (nextCandidate) {
       if (nextIdx > activeIndex) goNext();
       else goPrev();
-    }
-  };
-
-  const handleSelectAction = (action: BotActionSpec) => {
-    if (!activeItem || !coordinator?.onExecuteBubbleAction) return;
-    setInFlightActionId(action.id);
-    Promise.resolve(
-      coordinator.onExecuteBubbleAction({
-        turnId: activeItem.turnId,
-        bubbleId: activeItem.bubbleId,
-        bubbleBody: activeItem.bubbleBody,
-        bubbleReplyTo: activeItem.bubbleReplyTo,
-        activeThreadRootId: coordinator.activeThreadRootId,
-        cardKind: activeItem.card.kind,
-        action,
-      })
-    )
-      .then(() => {
-        advanceBeforeResolve();
-      })
-      .finally(() => {
-        setInFlightActionId((prev) => (prev === action.id ? null : prev));
-      });
-  };
-
-  const handleSkipForNow = () => {
-    if (!activeItem || !coordinator?.onDismissBubbleCard) return;
-    setInFlightActionId('__dismiss__');
-    Promise.resolve(
-      coordinator.onDismissBubbleCard({
-        turnId: activeItem.turnId,
-        bubbleId: activeItem.bubbleId,
-      })
-    )
-      .then(() => {
-        advanceBeforeResolve();
-      })
-      .finally(() => {
-        setInFlightActionId((prev) => (prev === '__dismiss__' ? null : prev));
-      });
-  };
-
-  const handleSubmitCustomReply = async () => {
-    if (!activeItem || !coordinator?.onSubmitCardFeedback) return;
-    const trimmed = currentDraft.trim();
-    if (!trimmed || isSubmittingReply) return;
-    setIsSubmittingReply(true);
-    try {
-      const ok = await coordinator.onSubmitCardFeedback({
-        turnId: activeItem.turnId,
-        bubbleId: activeItem.bubbleId,
-        cardTitle: activeItem.card.title,
-        bubbleBody: activeItem.bubbleBody,
-        bubbleReplyTo: activeItem.bubbleReplyTo,
-        activeThreadRootId: coordinator.activeThreadRootId,
-        feedback: trimmed,
-      });
-      if (ok) {
-        setDraftByKey((prev) => {
-          const next = { ...prev };
-          delete next[activeItem.key];
-          return next;
-        });
-        advanceBeforeResolve();
-      }
-    } finally {
-      setIsSubmittingReply(false);
     }
   };
 
@@ -1002,27 +843,48 @@ export function BotNeedsYouIslandBanner({
           </div>
         </div>
 
-        <div {...stylex.props(styles.panelBody)}>
-          {activeItem ? (
-            <>
-              <div {...stylex.props(styles.bubbleQuoteBox)} data-coordinator-island-quote="">
-                <MarkdownRenderer
-                  text={activeItem.bubbleBody}
-                  size="sm"
-                  isStreaming={false}
-                  flush
-                />
-              </div>
-
-              <BotDecisionOptionsList
-                layout="list"
-                actions={activeItem.card.actions}
-                inFlightId={inFlightActionId}
-                onSelectAction={coordinator?.onExecuteBubbleAction ? handleSelectAction : undefined}
-              />
-            </>
-          ) : null}
-
+        <ActiveBotDecisionDetailView
+          item={activeItem}
+          preserveDraftsByKey
+          onSelectAction={
+            activeItem && coordinator?.onExecuteBubbleAction
+              ? (action) =>
+                  coordinator.onExecuteBubbleAction!({
+                    turnId: activeItem.turnId,
+                    bubbleId: activeItem.bubbleId,
+                    bubbleBody: activeItem.bubbleBody,
+                    bubbleReplyTo: activeItem.bubbleReplyTo,
+                    activeThreadRootId: coordinator.activeThreadRootId,
+                    cardKind: activeItem.card.kind,
+                    action,
+                  })
+              : undefined
+          }
+          onDismiss={
+            activeItem && coordinator?.onDismissBubbleCard
+              ? () =>
+                  coordinator.onDismissBubbleCard!({
+                    turnId: activeItem.turnId,
+                    bubbleId: activeItem.bubbleId,
+                  })
+              : undefined
+          }
+          onSubmitFeedback={
+            activeItem && coordinator?.onSubmitCardFeedback
+              ? (feedback) =>
+                  coordinator.onSubmitCardFeedback!({
+                    turnId: activeItem.turnId,
+                    bubbleId: activeItem.bubbleId,
+                    cardTitle: activeItem.card.title,
+                    bubbleBody: activeItem.bubbleBody,
+                    bubbleReplyTo: activeItem.bubbleReplyTo,
+                    activeThreadRootId: coordinator.activeThreadRootId,
+                    feedback,
+                  })
+              : undefined
+          }
+          onResolved={advanceBeforeResolve}
+        >
           {waitingChildren.length > 0 ? (
             <div {...stylex.props(styles.waitingSection)} data-coordinator-island-waiting="">
               <span {...stylex.props(styles.waitingHeading)}>
@@ -1056,87 +918,7 @@ export function BotNeedsYouIslandBanner({
               </div>
             </div>
           ) : null}
-        </div>
-
-        {activeItem ? (
-          <div {...stylex.props(styles.composerSection)}>
-            <div
-              onClick={() => textareaRef.current?.focus()}
-              {...stylex.props(styles.composerShell)}
-            >
-              <Textarea
-                ref={textareaRef}
-                appearance="bare"
-                resize="none"
-                focusRing={false}
-                rows={1}
-                value={currentDraft}
-                disabled={isSubmittingReply || Boolean(inFlightActionId)}
-                placeholder={t(
-                  'bot.needsYouIsland.inputPlaceholder',
-                  'None of these? Type your own reply to this message…'
-                )}
-                onChange={(event) => {
-                  const val = event.target.value;
-                  setDraftByKey((prev) => ({ ...prev, [activeItem.key]: val }));
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    event.key === 'Enter' &&
-                    !event.shiftKey &&
-                    !isImeComposingKeyboardEvent(event)
-                  ) {
-                    event.preventDefault();
-                    void handleSubmitCustomReply();
-                  }
-                }}
-                xstyle={styles.composerField}
-              />
-              <Button
-                icon
-                size="small"
-                shape="pill"
-                variant="primary"
-                disabled={!currentDraft.trim() || isSubmittingReply || Boolean(inFlightActionId)}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void handleSubmitCustomReply();
-                }}
-                title={t('bot.needsYouIsland.sendReply', 'Send reply')}
-                aria-label={t('bot.needsYouIsland.sendReply', 'Send reply')}
-              >
-                {isSubmittingReply ? (
-                  <Spinner label={null} {...stylex.props(styles.spinner)} />
-                ) : (
-                  <ArrowUp size={14} aria-hidden="true" />
-                )}
-              </Button>
-            </div>
-            <div {...stylex.props(styles.footerBar)}>
-              {coordinator?.onDismissBubbleCard ? (
-                <Button
-                  size="small"
-                  variant="ghost"
-                  disabled={Boolean(inFlightActionId) || isSubmittingReply}
-                  data-coordinator-card-dismiss=""
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    handleSkipForNow();
-                  }}
-                  xstyle={styles.dismissButton}
-                >
-                  <Clock size={13} aria-hidden="true" />
-                  {t('bot.card.skipForNow', 'Not now')}
-                </Button>
-              ) : (
-                <span />
-              )}
-              <span {...stylex.props(styles.footerHint)}>
-                {t('bot.needsYouIsland.enterToSend', 'Enter to send')}
-              </span>
-            </div>
-          </div>
-        ) : null}
+        </ActiveBotDecisionDetailView>
       </div>
     </div>
   );

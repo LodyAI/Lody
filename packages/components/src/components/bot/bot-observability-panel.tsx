@@ -1,7 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
-  findFreshSessionPresenceState,
   type MachineId,
   type SessionBotDiagnosticsResponse,
   type SessionHistory,
@@ -39,13 +38,19 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
-import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
+import {
+  lodyPresenceNowMsAtom,
+  lodyPresenceStatesAtom,
+  sessionLiveStatusesAtom,
+} from '@/atoms/presence';
+import { usePoll } from '@/hooks/use-poll';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useWorkspaceBotById, useWorkspaceBotWorkItems } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { openExternalUrl } from '@/lib/native-browser';
-import { buildSupersededBotCardKeys } from './bot-action-engine';
+import { buildSupersededBotCardKeys, streamItemsFromBotHistory } from './bot-action-engine';
+import { sendBotSessionControl } from './bot-collab-shared';
 import { useBotConversation } from './bot-conversation';
 import {
   buildBotObservabilitySnapshot,
@@ -55,8 +60,12 @@ import {
   type ObservabilityTopologyEdgeId,
   type ObservabilityTopologyNodeId,
 } from './bot-observability-model';
-import { formatTaskNumber } from './bot-task-board';
-import { resolveOwnerSessionForPullRequest, type BotTaskBoardRow } from './bot-task-board-model';
+import { botSurface } from './bot-surface';
+import {
+  formatTaskNumber,
+  resolveOwnerSessionForPullRequest,
+  type BotTaskBoardRow,
+} from './bot-task-board-model';
 
 const pulseDot = stylex.keyframes({
   '0%, 100%': { opacity: 1, transform: 'scale(1)' },
@@ -74,15 +83,6 @@ const cardGlow = stylex.keyframes({
     boxShadow: `0 0 18px -2px color-mix(in oklab, transparent, ${colors.accent} 32%), 0 0 0 1.5px ${colors.accent}`,
   },
 });
-
-const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
-const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 38%)`;
-const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 14%)`;
-const WARNING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 40%)`;
-const SUCCESS_SOFT = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
-const DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 14%)`;
-const SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4%)`;
-const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 7.5%)`;
 
 const styles = stylex.create({
   triggerBtn: {
@@ -104,10 +104,6 @@ const styles = stylex.create({
     flexShrink: 0,
     transitionProperty: 'background-color, border-color, color',
     transitionDuration: '140ms',
-  },
-  triggerBtnActive: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
   },
   triggerDot: {
     width: 7,
@@ -131,7 +127,6 @@ const styles = stylex.create({
   triggerCount: {
     paddingInline: 5,
     borderRadius: radius.full,
-    backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     fontSize: 11,
@@ -174,8 +169,6 @@ const styles = stylex.create({
     width: 30,
     height: 30,
     borderRadius: radius.medium,
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
     flexShrink: 0,
   },
   titleStack: {
@@ -213,19 +206,11 @@ const styles = stylex.create({
     height: 24,
     paddingInline: 8,
     borderRadius: radius.full,
-    backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
     fontSize: 11,
     fontVariantNumeric: 'tabular-nums',
   },
-  metricPillAccent: {
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-    fontWeight: 600,
-  },
-  metricPillWarn: {
-    backgroundColor: WARNING_SOFT,
-    color: colors.warning,
+  semibold: {
     fontWeight: 600,
   },
   replayGroup: {
@@ -253,11 +238,6 @@ const styles = stylex.create({
     fontSize: 11,
     fontWeight: 500,
     cursor: 'pointer',
-  },
-  iconBtnActive: {
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-    fontWeight: 600,
   },
 
   topologySection: {
@@ -296,6 +276,12 @@ const styles = stylex.create({
   },
   edgeWarn: {
     stroke: colors.warning,
+  },
+  edgePulseAccent: {
+    fill: colors.accent,
+  },
+  edgePulseWarn: {
+    fill: colors.warning,
   },
   topologyGrid: {
     position: 'relative',
@@ -360,9 +346,6 @@ const styles = stylex.create({
     animationDuration: '2.2s',
     animationIterationCount: 'infinite',
   },
-  topoNodeWarn: {
-    borderColor: WARNING_BORDER,
-  },
   nodeHeader: {
     display: 'flex',
     alignItems: 'center',
@@ -395,26 +378,9 @@ const styles = stylex.create({
     paddingBlock: 1,
     paddingInline: 6,
     borderRadius: radius.small,
-    backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
     fontSize: 10,
     fontWeight: 500,
-  },
-  miniTagAccent: {
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-  },
-  miniTagWarn: {
-    backgroundColor: WARNING_SOFT,
-    color: colors.warning,
-  },
-  miniTagSuccess: {
-    backgroundColor: SUCCESS_SOFT,
-    color: colors.success,
-  },
-  miniTagDanger: {
-    backgroundColor: DANGER_SOFT,
-    color: colors.destructive,
   },
 
   activeBanner: {
@@ -432,7 +398,6 @@ const styles = stylex.create({
     borderRadius: radius.full,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: ACCENT_BORDER,
     backgroundColor: colors.elevatedBackground,
     fontSize: 11,
     color: colors.label,
@@ -482,16 +447,10 @@ const styles = stylex.create({
     paddingInline: 8,
     borderWidth: 0,
     borderRadius: radius.full,
-    backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
     fontSize: 11,
     fontWeight: 500,
     cursor: 'pointer',
-  },
-  filterBtnActive: {
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-    fontWeight: 600,
   },
   scrollList: {
     flex: 1,
@@ -511,14 +470,11 @@ const styles = stylex.create({
     borderRadius: radius.medium,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: 'transparent',
-    backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
     textAlign: 'left',
     cursor: 'pointer',
   },
-  eventCardSelected: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: ACCENT_SOFT,
+  eventCardIdle: {
+    borderColor: 'transparent',
   },
   eventHead: {
     display: 'flex',
@@ -631,7 +587,6 @@ const styles = stylex.create({
     paddingBlock: 6,
     paddingInline: 8,
     borderRadius: radius.small,
-    backgroundColor: SUBTLE_FILL,
     fontSize: 11,
   },
   monoText: {
@@ -669,14 +624,6 @@ function formatClockTime(epochMs: number): string {
     minute: '2-digit',
     second: '2-digit',
   });
-}
-
-function formatDurationShort(ms: number): string {
-  if (ms <= 0) return '0s';
-  if (ms < 1000) return `${Math.ceil(ms)}ms`;
-  const secs = Math.ceil(ms / 1000);
-  if (secs < 60) return `${secs}s`;
-  return `${Math.floor(secs / 60)}m ${secs % 60}s`;
 }
 
 function AnimatedTopologyCanvas({
@@ -723,7 +670,7 @@ function AnimatedTopologyCanvas({
                     />
                     <circle
                       r="4.2"
-                      fill={isWarnEvent ? 'var(--warning, #f59e0b)' : 'var(--accent, #3b82f6)'}
+                      {...stylex.props(isWarnEvent ? styles.edgePulseWarn : styles.edgePulseAccent)}
                     >
                       <animateMotion dur="1.35s" repeatCount="indefinite" path={pathD} />
                     </circle>
@@ -748,7 +695,7 @@ function AnimatedTopologyCanvas({
                 {t('bot.observability.nodeHuman', 'User & UI Projection')}
               </span>
               {snapshot.viewedChildSessionIds.size > 0 ? (
-                <span {...stylex.props(styles.miniTag, styles.miniTagWarn)}>
+                <span {...stylex.props(styles.miniTag, botSurface.toneWarning)}>
                   {t('bot.observability.viewingChild', 'Viewing child')}
                 </span>
               ) : null}
@@ -776,7 +723,7 @@ function AnimatedTopologyCanvas({
                 {t('bot.observability.nodeWorkers', 'Worker Squads (1..N)')}
               </span>
               {snapshot.metrics.activeWorkerCount > 0 ? (
-                <span {...stylex.props(styles.miniTag, styles.miniTagAccent)}>
+                <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
                   {snapshot.metrics.activeWorkerCount} {t('bot.observability.running', 'running')}
                 </span>
               ) : null}
@@ -806,7 +753,9 @@ function AnimatedTopologyCanvas({
                 <GitPullRequest size={13} />
                 {t('bot.observability.nodeConnectors', 'Git & External Connectors')}
               </span>
-              <span {...stylex.props(styles.miniTag)}>{snapshot.metrics.pullRequestCount} PR</span>
+              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                {snapshot.metrics.pullRequestCount} PR
+              </span>
             </div>
             <span {...stylex.props(styles.nodeSub)}>
               {t('bot.observability.nodeConnectorsSub', 'Multi-repo PRs · CI · External refs')}
@@ -822,7 +771,7 @@ function AnimatedTopologyCanvas({
               styles.topoNode,
               styles.topoNodeStore,
               activeNodes.has('store') && styles.topoNodeActive,
-              snapshot.metrics.pendingDeltaCount > 0 && styles.topoNodeWarn
+              snapshot.metrics.pendingDeltaCount > 0 && botSurface.borderWarning
             )}
           >
             <div {...stylex.props(styles.nodeHeader)}>
@@ -831,11 +780,11 @@ function AnimatedTopologyCanvas({
                 {t('bot.observability.nodeStore', 'Project Store (Narrow Waist)')}
               </span>
               {snapshot.metrics.pendingDeltaCount > 0 ? (
-                <span {...stylex.props(styles.miniTag, styles.miniTagWarn)}>
+                <span {...stylex.props(styles.miniTag, botSurface.toneWarning)}>
                   +{snapshot.metrics.pendingDeltaCount} Δ
                 </span>
               ) : (
-                <span {...stylex.props(styles.miniTag, styles.miniTagSuccess)}>
+                <span {...stylex.props(styles.miniTag, botSurface.toneSuccess)}>
                   {t('bot.observability.synced', 'Synced')}
                 </span>
               )}
@@ -848,9 +797,9 @@ function AnimatedTopologyCanvas({
               )}
             </span>
             <div {...stylex.props(styles.nodeStorageTags)}>
-              <span {...stylex.props(styles.miniTag)}>SessionDoc.workItems</span>
-              <span {...stylex.props(styles.miniTag)}>SessionMeta</span>
-              <span {...stylex.props(styles.miniTag)}>
+              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>Workspace Flock</span>
+              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>SessionMeta</span>
+              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
                 {snapshot.diagnosticsConnected ? 'SQLite WAL ✓' : 'Loro Replica'}
               </span>
             </div>
@@ -864,7 +813,7 @@ function AnimatedTopologyCanvas({
             {...stylex.props(
               styles.topoNode,
               activeNodes.has('reconciler') && styles.topoNodeActive,
-              snapshot.metrics.suppressedWatchCount > 0 && styles.topoNodeWarn
+              snapshot.metrics.suppressedWatchCount > 0 && botSurface.borderWarning
             )}
           >
             <div {...stylex.props(styles.nodeHeader)}>
@@ -873,11 +822,11 @@ function AnimatedTopologyCanvas({
                 {t('bot.observability.nodeGate', 'Stateless Wake Gate')}
               </span>
               {snapshot.metrics.suppressedWatchCount > 0 ? (
-                <span {...stylex.props(styles.miniTag, styles.miniTagWarn)}>
+                <span {...stylex.props(styles.miniTag, botSurface.toneWarning)}>
                   {t('bot.observability.suppressed', 'Suppressed')}
                 </span>
               ) : (
-                <span {...stylex.props(styles.miniTag, styles.miniTagAccent)}>
+                <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
                   {snapshot.metrics.activeWatchCount} {t('bot.observability.watches', 'watch(es)')}
                 </span>
               )}
@@ -903,7 +852,9 @@ function AnimatedTopologyCanvas({
                 <Zap size={13} />
                 {t('bot.observability.nodeCoord', 'Coordinator Reconciler')}
               </span>
-              <span {...stylex.props(styles.miniTag)}>diff(cursor..head)</span>
+              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                diff(cursor..head)
+              </span>
             </div>
             <span {...stylex.props(styles.nodeSub)}>
               {snapshot.lastTurnDelta?.deltaText
@@ -915,7 +866,7 @@ function AnimatedTopologyCanvas({
       </div>
 
       {highlightedEvent ? (
-        <div {...stylex.props(styles.activeBanner)}>
+        <div {...stylex.props(styles.activeBanner, botSurface.borderAccent)}>
           <Sparkles size={12} />
           <strong>{highlightedEvent.badge}</strong>
           <span>{highlightedEvent.title}</span>
@@ -949,6 +900,8 @@ export function BotObservabilityDialog({
   const currentUserId = useWorkspaceLocalAccountId();
   const presenceStates = useAtomValue(lodyPresenceStatesAtom);
   const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
+  const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
+  const durationUnits = useMemo(() => getDurationUnitLabels(t), [t]);
   const owningBot = useWorkspaceBotById(coordinatorSessionId);
   const isOwnerOfBot = Boolean(owningBot && canManageWorkspaceBot(owningBot, currentUserId));
   const botWorkItems = useWorkspaceBotWorkItems(isOwnerOfBot ? owningBot?.id : null);
@@ -988,36 +941,22 @@ export function BotObservabilityDialog({
 
   const fetchDiagnostics = useCallback(async () => {
     if (!workspaceId || !machineId || !coordinatorSessionId) return;
-    try {
-      const res = await sendLocalSessionControl({
+    const result = await sendBotSessionControl(
+      {
         type: 'session/bot-diagnostics',
         machineId: machineId as MachineId,
         workspaceId: workspaceId as WorkspaceId,
         sessionId: coordinatorSessionId as SessionId,
-      });
-      if (res.ok && Array.isArray(res.responses)) {
-        const found = res.responses.find(
-          (item): item is SessionBotDiagnosticsResponse =>
-            item.type === 'session/bot-diagnostics_response'
-        );
-        if (found) setDiagnostics(found);
-      }
-    } catch {
-      return;
-    }
+      },
+      'session/bot-diagnostics_response'
+    );
+    if (result.ok) setDiagnostics(result.response);
   }, [coordinatorSessionId, machineId, workspaceId]);
 
+  usePoll(open, 2200, fetchDiagnostics, undefined, true);
   useEffect(() => {
-    if (!open) {
-      setIsReplaying(false);
-      return undefined;
-    }
-    void fetchDiagnostics();
-    const timer = setInterval(() => {
-      void fetchDiagnostics();
-    }, 2200);
-    return () => clearInterval(timer);
-  }, [fetchDiagnostics, open]);
+    if (!open) setIsReplaying(false);
+  }, [open]);
 
   const tasksById = useMemo<ReadonlyMap<string, BotTaskBoardRow>>(
     () => coordinator?.tasks ?? new Map<string, BotTaskBoardRow>(),
@@ -1027,15 +966,7 @@ export function BotObservabilityDialog({
   const supersededCardKeys = useMemo(
     () =>
       buildSupersededBotCardKeys({
-        items: effectiveHistory.map((message, turnIndex) => ({
-          type: 'message' as const,
-          sessionId: coordinatorSessionId as SessionId,
-          message: {
-            ...message,
-            items: message.items ?? [],
-          } as SessionHistoryParsed,
-          turnIndex,
-        })),
+        items: streamItemsFromBotHistory(coordinatorSessionId as SessionId, effectiveHistory),
         tasksById,
       }),
     [coordinatorSessionId, effectiveHistory, tasksById]
@@ -1052,6 +983,7 @@ export function BotObservabilityDialog({
         tasksById,
         rawWorkItems: effectiveWorkItems,
         presenceStates,
+        liveSessionStatuses,
         supersededCardKeys,
         diagnostics,
         nowMs: presenceNowMs || Date.now(),
@@ -1062,6 +994,7 @@ export function BotObservabilityDialog({
       diagnostics,
       effectiveHistory,
       effectiveWorkItems,
+      liveSessionStatuses,
       presenceNowMs,
       presenceStates,
       supersededCardKeys,
@@ -1157,7 +1090,7 @@ export function BotObservabilityDialog({
         <div {...stylex.props(styles.shell)}>
           <div {...stylex.props(styles.topBar)}>
             <div {...stylex.props(styles.topTitleGroup)}>
-              <span {...stylex.props(styles.radarBadge)}>
+              <span {...stylex.props(styles.radarBadge, botSurface.toneAccent)}>
                 <Radar size={16} />
               </span>
               <div {...stylex.props(styles.titleStack)}>
@@ -1175,17 +1108,21 @@ export function BotObservabilityDialog({
 
             <div {...stylex.props(styles.topControls)}>
               <div {...stylex.props(styles.metricPills)}>
-                <span {...stylex.props(styles.metricPill)}>
+                <span {...stylex.props(styles.metricPill, botSurface.subtleFill)}>
                   <Layers size={11} />
                   {snapshot.metrics.workItemCount} WorkItems
                 </span>
                 {snapshot.metrics.pendingDeltaCount > 0 ? (
-                  <span {...stylex.props(styles.metricPill, styles.metricPillWarn)}>
+                  <span
+                    {...stylex.props(styles.metricPill, botSurface.toneWarning, styles.semibold)}
+                  >
                     +{snapshot.metrics.pendingDeltaCount} Unseen Δ
                   </span>
                 ) : null}
                 {snapshot.metrics.suppressedWatchCount > 0 ? (
-                  <span {...stylex.props(styles.metricPill, styles.metricPillWarn)}>
+                  <span
+                    {...stylex.props(styles.metricPill, botSurface.toneWarning, styles.semibold)}
+                  >
                     Gate Suppressed ({snapshot.metrics.suppressedWatchCount})
                   </span>
                 ) : null}
@@ -1203,7 +1140,10 @@ export function BotObservabilityDialog({
                 <button
                   type="button"
                   onClick={handleToggleAutoReplay}
-                  {...stylex.props(styles.iconBtn, isReplaying && styles.iconBtnActive)}
+                  {...stylex.props(
+                    styles.iconBtn,
+                    isReplaying && [botSurface.toneAccent, styles.semibold]
+                  )}
                 >
                   {isReplaying ? <Pause size={12} /> : <Play size={12} />}
                   <span>
@@ -1263,7 +1203,9 @@ export function BotObservabilityDialog({
                       onClick={() => setLayerFilter(key)}
                       {...stylex.props(
                         styles.filterBtn,
-                        layerFilter === key && styles.filterBtnActive
+                        layerFilter === key
+                          ? [botSurface.toneAccent, styles.semibold]
+                          : botSurface.subtleHover
                       )}
                     >
                       {label}
@@ -1291,22 +1233,33 @@ export function BotObservabilityDialog({
                           setSelectedEventId(evt.id);
                           setActiveTab('event');
                         }}
-                        {...stylex.props(styles.eventCard, isSelected && styles.eventCardSelected)}
+                        {...stylex.props(
+                          styles.eventCard,
+                          isSelected
+                            ? [botSurface.borderAccent, botSurface.accentFill]
+                            : [styles.eventCardIdle, botSurface.subtleFillHover]
+                        )}
                       >
                         <div {...stylex.props(styles.eventHead)}>
                           <div {...stylex.props(styles.linkRow)}>
                             <span
                               {...stylex.props(
                                 styles.miniTag,
-                                evt.severity === 'highlight' && styles.miniTagAccent,
-                                evt.severity === 'warning' && styles.miniTagWarn,
-                                evt.severity === 'error' && styles.miniTagDanger
+                                evt.severity === 'highlight'
+                                  ? botSurface.toneAccent
+                                  : evt.severity === 'warning'
+                                    ? botSurface.toneWarning
+                                    : evt.severity === 'error'
+                                      ? botSurface.toneDanger
+                                      : botSurface.subtleFill
                               )}
                             >
                               {evt.badge}
                             </span>
                             {taskTag ? (
-                              <span {...stylex.props(styles.miniTag)}>{taskTag}</span>
+                              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                {taskTag}
+                              </span>
                             ) : null}
                           </div>
                           <span {...stylex.props(styles.eventTime)}>
@@ -1348,7 +1301,9 @@ export function BotObservabilityDialog({
                       onClick={() => setActiveTab(key)}
                       {...stylex.props(
                         styles.filterBtn,
-                        activeTab === key && styles.filterBtnActive
+                        activeTab === key
+                          ? [botSurface.toneAccent, styles.semibold]
+                          : botSurface.subtleHover
                       )}
                     >
                       {label}
@@ -1370,11 +1325,11 @@ export function BotObservabilityDialog({
                       <span {...stylex.props(styles.nodeSub)}>{selectedEvent.summary}</span>
 
                       <div {...stylex.props(styles.linkRow)}>
-                        <span {...stylex.props(styles.miniTag, styles.miniTagAccent)}>
+                        <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
                           Path: {selectedEvent.activeNodes.join(' → ')}
                         </span>
                         {selectedEvent.turnId ? (
-                          <span {...stylex.props(styles.miniTag)}>
+                          <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
                             Turn: {selectedEvent.turnId.slice(0, 14)}
                           </span>
                         ) : null}
@@ -1385,7 +1340,7 @@ export function BotObservabilityDialog({
                           {selectedEvent.linkedSessionIds.map((sid) => {
                             const row = tasksById.get(sid);
                             const label =
-                              row?.members?.find((m) => m.session.id === sid)?.session.title ||
+                              row?.members.find((m) => m.session.id === sid)?.session.title ||
                               row?.session?.title ||
                               row?.workItemTitle ||
                               sid.slice(0, 12);
@@ -1429,13 +1384,14 @@ export function BotObservabilityDialog({
                   ) : (
                     snapshot.workItems.map((wi) => {
                       const ownerRow = tasksById.get(wi.workItemId);
+                      const taskTag = formatTaskNumber(wi.taskNumber);
                       return (
                         <div key={wi.workItemId} {...stylex.props(styles.sectionCard)}>
                           <div {...stylex.props(styles.sectionTitle)}>
                             <div {...stylex.props(styles.linkRow)}>
-                              {wi.taskNumber !== null ? (
-                                <span {...stylex.props(styles.miniTag, styles.miniTagAccent)}>
-                                  T{wi.taskNumber}
+                              {taskTag ? (
+                                <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
+                                  {taskTag}
                                 </span>
                               ) : null}
                               <span>{wi.title}</span>
@@ -1444,21 +1400,28 @@ export function BotObservabilityDialog({
                               <span
                                 {...stylex.props(
                                   styles.miniTag,
-                                  wi.mode === 'direct' ? styles.miniTagAccent : undefined
+                                  wi.mode === 'direct'
+                                    ? botSurface.toneAccent
+                                    : botSurface.subtleFill
                                 )}
                               >
                                 mode: {wi.mode}
                               </span>
-                              <span {...stylex.props(styles.miniTag)}>bucket: {wi.bucket}</span>
+                              <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                bucket: {wi.bucket}
+                              </span>
                             </div>
                           </div>
 
                           <div {...stylex.props(styles.auditTable)}>
                             {wi.members.map((m) => (
-                              <div key={m.sessionId} {...stylex.props(styles.auditRow)}>
+                              <div
+                                key={m.sessionId}
+                                {...stylex.props(styles.auditRow, botSurface.subtleFill)}
+                              >
                                 <div {...stylex.props(styles.linkRow)}>
                                   {m.role ? (
-                                    <span {...stylex.props(styles.miniTag, styles.miniTagAccent)}>
+                                    <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
                                       {m.role}
                                     </span>
                                   ) : null}
@@ -1473,18 +1436,22 @@ export function BotObservabilityDialog({
                                 </div>
                                 <div {...stylex.props(styles.linkRow)}>
                                   {m.userViewing ? (
-                                    <span {...stylex.props(styles.miniTag, styles.miniTagWarn)}>
+                                    <span {...stylex.props(styles.miniTag, botSurface.toneWarning)}>
                                       viewing
                                     </span>
                                   ) : null}
                                   {m.liveStatus ? (
-                                    <span {...stylex.props(styles.miniTag, styles.miniTagAccent)}>
+                                    <span {...stylex.props(styles.miniTag, botSurface.toneAccent)}>
                                       {m.liveStatus}
                                     </span>
                                   ) : null}
                                   {m.quietForMs !== null ? (
-                                    <span {...stylex.props(styles.miniTag)}>
-                                      quiet {formatDurationShort(m.quietForMs)}
+                                    <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                      quiet{' '}
+                                      {formatDurationCompact(
+                                        Math.max(0, m.quietForMs),
+                                        durationUnits
+                                      )}
                                     </span>
                                   ) : null}
                                 </div>
@@ -1544,7 +1511,7 @@ export function BotObservabilityDialog({
                             'SQLite Read Cursor vs. Live SessionMeta'
                           )}
                         </span>
-                        <span {...stylex.props(styles.miniTag)}>
+                        <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
                           {snapshot.diagnosticsConnected
                             ? 'operations.sqlite3 live'
                             : 'Waiting for local daemon'}
@@ -1556,33 +1523,43 @@ export function BotObservabilityDialog({
                         </div>
                       ) : (
                         <div {...stylex.props(styles.auditTable)}>
-                          {snapshot.cursorAudits.map((row) => (
-                            <div key={row.sessionId} {...stylex.props(styles.auditRow)}>
-                              <div {...stylex.props(styles.linkRow)}>
-                                {row.taskNumber !== null ? (
-                                  <span {...stylex.props(styles.miniTag)}>T{row.taskNumber}</span>
-                                ) : null}
-                                <strong>{row.sessionTitle}</strong>
-                                <span {...stylex.props(styles.miniTag)}>{row.mode}</span>
+                          {snapshot.cursorAudits.map((row) => {
+                            const taskTag = formatTaskNumber(row.taskNumber);
+                            return (
+                              <div
+                                key={row.sessionId}
+                                {...stylex.props(styles.auditRow, botSurface.subtleFill)}
+                              >
+                                <div {...stylex.props(styles.linkRow)}>
+                                  {taskTag ? (
+                                    <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                      {taskTag}
+                                    </span>
+                                  ) : null}
+                                  <strong>{row.sessionTitle}</strong>
+                                  <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                    {row.mode}
+                                  </span>
+                                </div>
+                                <div {...stylex.props(styles.linkRow)}>
+                                  <span {...stylex.props(styles.monoText)}>
+                                    cursor:{row.cursorTurnId?.slice(0, 8) ?? '∅'} → live:
+                                    {row.liveTurnId?.slice(0, 8) ?? '∅'}
+                                  </span>
+                                  <span
+                                    {...stylex.props(
+                                      styles.miniTag,
+                                      row.status === 'synced'
+                                        ? botSurface.toneSuccess
+                                        : botSurface.toneWarning
+                                    )}
+                                  >
+                                    {row.status}
+                                  </span>
+                                </div>
                               </div>
-                              <div {...stylex.props(styles.linkRow)}>
-                                <span {...stylex.props(styles.monoText)}>
-                                  cursor:{row.cursorTurnId?.slice(0, 8) ?? '∅'} → live:
-                                  {row.liveTurnId?.slice(0, 8) ?? '∅'}
-                                </span>
-                                <span
-                                  {...stylex.props(
-                                    styles.miniTag,
-                                    row.status === 'synced'
-                                      ? styles.miniTagSuccess
-                                      : styles.miniTagWarn
-                                  )}
-                                >
-                                  {row.status}
-                                </span>
-                              </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -1628,7 +1605,9 @@ export function BotObservabilityDialog({
                             'CodeMode Watches & Physical Wake Gate'
                           )}
                         </span>
-                        <span {...stylex.props(styles.miniTag)}>automations/ledger.sqlite</span>
+                        <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                          automations/ledger.sqlite
+                        </span>
                       </div>
                       {snapshot.watches.length === 0 ? (
                         <span {...stylex.props(styles.nodeSub)}>
@@ -1640,16 +1619,16 @@ export function BotObservabilityDialog({
                       ) : (
                         snapshot.watches.map((w) => (
                           <div key={w.id} {...stylex.props(styles.auditTable)}>
-                            <div {...stylex.props(styles.auditRow)}>
+                            <div {...stylex.props(styles.auditRow, botSurface.subtleFill)}>
                               <div {...stylex.props(styles.linkRow)}>
                                 <span
                                   {...stylex.props(
                                     styles.miniTag,
                                     w.gateVerdict === 'pass_ready' || w.gateVerdict === 'matched'
-                                      ? styles.miniTagSuccess
+                                      ? botSurface.toneSuccess
                                       : w.gateVerdict === 'failed'
-                                        ? styles.miniTagDanger
-                                        : styles.miniTagWarn
+                                        ? botSurface.toneDanger
+                                        : botSurface.toneWarning
                                   )}
                                 >
                                   {w.gateVerdict}
@@ -1657,9 +1636,15 @@ export function BotObservabilityDialog({
                                 <strong>{w.reason}</strong>
                               </div>
                               <div {...stylex.props(styles.linkRow)}>
-                                <span {...stylex.props(styles.miniTag)}>checks: {w.checks}</span>
-                                <span {...stylex.props(styles.miniTag)}>
-                                  next: {formatDurationShort(w.nextCheckInMs)}
+                                <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                  checks: {w.checks}
+                                </span>
+                                <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                  next:{' '}
+                                  {formatDurationCompact(
+                                    Math.max(0, w.nextCheckInMs),
+                                    durationUnits
+                                  )}
                                 </span>
                               </div>
                             </div>
@@ -1682,7 +1667,9 @@ export function BotObservabilityDialog({
                             'Proactive Cards & Causal snapshotTurnBySession'
                           )}
                         </span>
-                        <span {...stylex.props(styles.miniTag)}>{snapshot.cards.length} total</span>
+                        <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                          {snapshot.cards.length} total
+                        </span>
                       </div>
                       {snapshot.cards.length === 0 ? (
                         <span {...stylex.props(styles.nodeSub)}>
@@ -1691,9 +1678,14 @@ export function BotObservabilityDialog({
                       ) : (
                         <div {...stylex.props(styles.auditTable)}>
                           {snapshot.cards.map((card) => (
-                            <div key={card.key} {...stylex.props(styles.auditRow)}>
+                            <div
+                              key={card.key}
+                              {...stylex.props(styles.auditRow, botSurface.subtleFill)}
+                            >
                               <div {...stylex.props(styles.linkRow)}>
-                                <span {...stylex.props(styles.miniTag)}>{card.kind}</span>
+                                <span {...stylex.props(styles.miniTag, botSurface.subtleFill)}>
+                                  {card.kind}
+                                </span>
                                 <strong>{card.title}</strong>
                               </div>
                               <div {...stylex.props(styles.linkRow)}>
@@ -1702,7 +1694,7 @@ export function BotObservabilityDialog({
                                     key={chk.sessionId}
                                     {...stylex.props(
                                       styles.miniTag,
-                                      chk.diverged ? styles.miniTagWarn : styles.miniTagSuccess
+                                      chk.diverged ? botSurface.toneWarning : botSurface.toneSuccess
                                     )}
                                   >
                                     {chk.diverged ? (
@@ -1720,10 +1712,10 @@ export function BotObservabilityDialog({
                                   {...stylex.props(
                                     styles.miniTag,
                                     card.verdict === 'open'
-                                      ? styles.miniTagAccent
+                                      ? botSurface.toneAccent
                                       : card.verdict === 'chosen'
-                                        ? styles.miniTagSuccess
-                                        : styles.miniTagWarn
+                                        ? botSurface.toneSuccess
+                                        : botSurface.toneWarning
                                   )}
                                 >
                                   {card.verdict}
@@ -1763,8 +1755,7 @@ export function BotObservabilityHeaderButton({
 }) {
   const { t } = useTranslation();
   const coordinator = useBotConversation();
-  const presenceStates = useAtomValue(lodyPresenceStatesAtom);
-  const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
+  const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
   const [open, setOpen] = useState(false);
 
   const { taskCount, hasRunningChild, hasNeedsYou } = useMemo(() => {
@@ -1774,25 +1765,17 @@ export function BotObservabilityHeaderButton({
     const seen = new Set<string>();
     let running = false;
     let needsYou = false;
-    const now = presenceNowMs || Date.now();
     for (const row of coordinator.tasks.values()) {
       const wid = row.workItemId || row.session?.id || '';
       if (!wid || seen.has(wid)) continue;
       seen.add(wid);
       if (row.bucket === 'needsYou') needsYou = true;
-      const members =
-        row.members && row.members.length > 0
-          ? row.members
-          : row.session
-            ? [{ session: row.session }]
-            : [];
-      for (const m of members) {
-        const live = findFreshSessionPresenceState(presenceStates, m.session.id, now);
-        if (live?.status.type === 'running') running = true;
+      for (const m of row.members) {
+        if (liveSessionStatuses.get(m.session.id)?.type === 'running') running = true;
       }
     }
     return { taskCount: seen.size, hasRunningChild: running, hasNeedsYou: needsYou };
-  }, [coordinator, presenceNowMs, presenceStates]);
+  }, [coordinator, liveSessionStatuses]);
 
   return (
     <>
@@ -1804,7 +1787,10 @@ export function BotObservabilityHeaderButton({
           'bot.observability.triggerTooltip',
           'Inspect coordinator architecture, WorkItems, cursors, and live dataflow'
         )}
-        {...stylex.props(styles.triggerBtn, open && styles.triggerBtnActive)}
+        {...stylex.props(
+          styles.triggerBtn,
+          open && [botSurface.borderAccent, botSurface.accentFillSolid]
+        )}
       >
         <span
           {...stylex.props(
@@ -1815,7 +1801,9 @@ export function BotObservabilityHeaderButton({
         />
         <Activity size={13} aria-hidden="true" />
         <span>{t('bot.observability.triggerLabel', 'Observability')}</span>
-        {taskCount > 0 ? <span {...stylex.props(styles.triggerCount)}>{taskCount}</span> : null}
+        {taskCount > 0 ? (
+          <span {...stylex.props(styles.triggerCount, botSurface.subtleFill)}>{taskCount}</span>
+        ) : null}
       </button>
 
       {open ? (

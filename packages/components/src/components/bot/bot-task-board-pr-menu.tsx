@@ -6,12 +6,10 @@ import { Spinner } from '@lody/ui/spinner';
 import {
   getSessionPullRequestLegacyFields,
   type GitHubMergeMethod,
-  type GitHubPullRequestDetails,
   type PrStatus,
   type SessionPullRequestView,
 } from '@lody/shared';
 import { usePlatformCapability } from '@lody/platform/react';
-import { usePostHog } from '@posthog/react';
 import { useAtomValue } from 'jotai';
 import {
   ChevronDown,
@@ -28,14 +26,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
-import {
-  capturePrMergeFailed,
-  capturePrMergeRequested,
-  capturePrMergeSucceeded,
-  classifyMergeError,
-  resolveCiAnalyticsStatus,
-  resolvePrAnalyticsStatus,
-} from '@/components/sessions/diff-pr-analytics';
+import { PR_MERGE_METHODS } from '@/components/sessions/pr-merge-button';
 import {
   setPreferredPrMergeMethod,
   usePreferredPrMergeMethod,
@@ -43,16 +34,17 @@ import {
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { resolveConflictsActionAtomFamily } from '@/components/sessions/session-pr-agent-action';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
-import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
+import { useGitHubPrDetails } from '@/hooks/use-github-pr-details';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { isDraftPr, isPullRequestMergeabilityPending } from '@/lib/github-pr-details-state';
 import {
-  isGitHubOperationTokenConnectionLostError,
-  isGitHubUnauthorizedTokenError,
-} from '@/lib/github-token';
+  runPullRequestDeleteBranchAction,
+  runPullRequestMarkReadyAction,
+  runPullRequestMergeAction,
+  runPullRequestSetStateAction,
+} from '@/lib/github-pr-actions';
+import { derivePrStatusFromDetails, resolveMergeKind } from '@/lib/github-pr-details-state';
 import { openExternalUrl } from '@/lib/native-browser';
-import { getDurationSinceMs, getPerformanceNowMs } from '@/lib/posthog-analytics';
-import { toast } from '@/lib/toast';
+import { usePostHog } from '@/lib/posthog-context';
 import { Menu } from '@/ui/menu';
 import { themeColors } from '../../style/theme-colors.stylex';
 
@@ -86,47 +78,6 @@ const styles = stylex.create({
   chevron: { flexShrink: 0, color: colors.tertiaryLabel },
   spinner: { width: '14px', height: '14px', flexShrink: 0 },
 });
-
-const MERGE_METHOD_SPECS: ReadonlyArray<{
-  method: GitHubMergeMethod;
-  labelKey: string;
-  labelFallback: string;
-}> = [
-  {
-    method: 'squash',
-    labelKey: 'sessions.prTab.mergeSquash',
-    labelFallback: 'Squash and merge',
-  },
-  {
-    method: 'merge',
-    labelKey: 'sessions.prTab.mergeMerge',
-    labelFallback: 'Create a merge commit',
-  },
-  {
-    method: 'rebase',
-    labelKey: 'sessions.prTab.mergeRebase',
-    labelFallback: 'Rebase and merge',
-  },
-];
-
-const NOT_AUTHENTICATED_ERROR_MESSAGE = 'Not authenticated. Please sign in.';
-
-function isRecoverableReadyForReviewAuthError(error: unknown): boolean {
-  if (isGitHubUnauthorizedTokenError(error)) return true;
-  return error instanceof Error && error.message === NOT_AUTHENTICATED_ERROR_MESSAGE;
-}
-
-type MergeKind = 'ready' | 'conflict' | 'checking' | 'blocked' | 'draft' | 'merged' | 'closed';
-
-function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
-  if (pr.merged) return 'merged';
-  if (pr.state === 'closed') return 'closed';
-  if (isDraftPr(pr)) return 'draft';
-  if (isPullRequestMergeabilityPending(pr)) return 'checking';
-  if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
-  if (pr.mergeableState === 'blocked' || pr.mergeableState === 'behind') return 'blocked';
-  return 'ready';
-}
 
 export function BotTaskBoardPrMenu({
   sessionId,
@@ -171,15 +122,9 @@ export function BotTaskBoardPrMenu({
     details.isMarkingReady ||
     details.isDeletingBranch;
 
-  const effectiveStatus: PrStatus = livePr
-    ? livePr.merged
-      ? 'merged'
-      : livePr.state === 'closed'
-        ? 'closed'
-        : isDraftPr(livePr)
-          ? 'draft'
-          : 'open'
-    : pr.status;
+  const effectiveStatus: PrStatus = livePr ? derivePrStatusFromDetails(livePr) : pr.status;
+  const ciState = pr.ci ?? pr.state?.s ?? null;
+  const mergeState = pr.merge ?? pr.state?.m ?? null;
 
   const mergeKind = livePr ? resolveMergeKind(livePr) : null;
   const isMergeable = livePr
@@ -188,9 +133,9 @@ export function BotTaskBoardPrMenu({
 
   const statusMeta = resolveGitHostPresentationFromUrl(pr.url).getStatusVisual(effectiveStatus);
   const isLiveOpen = effectiveStatus === 'open' || effectiveStatus === 'draft';
-  const hasConflict = isLiveOpen && (mergeKind === 'conflict' || pr.state?.m === 'd');
-  const ciFailing = isLiveOpen && (pr.state?.s === 'f' || pr.state?.s === 'e');
-  const ciPending = isLiveOpen && pr.state?.s === 'p';
+  const hasConflict = isLiveOpen && (mergeKind === 'conflict' || mergeState === 'd');
+  const ciFailing = isLiveOpen && (ciState === 'f' || ciState === 'e');
+  const ciPending = isLiveOpen && ciState === 'p';
   const statusText = hasConflict
     ? t('bot.board.prConflictShort', 'Conflict')
     : ciFailing
@@ -221,8 +166,8 @@ export function BotTaskBoardPrMenu({
 
   const orderedMergeMethods = useMemo(
     () => [
-      ...MERGE_METHOD_SPECS.filter((entry) => entry.method === preferredMergeMethod),
-      ...MERGE_METHOD_SPECS.filter((entry) => entry.method !== preferredMergeMethod),
+      ...PR_MERGE_METHODS.filter((entry) => entry.value === preferredMergeMethod),
+      ...PR_MERGE_METHODS.filter((entry) => entry.value !== preferredMergeMethod),
     ],
     [preferredMergeMethod]
   );
@@ -240,89 +185,38 @@ export function BotTaskBoardPrMenu({
   const handleMerge = useCallback(
     async (method: GitHubMergeMethod) => {
       setPreferredPrMergeMethod(method);
-      const currentPr = details.data?.pullRequest ?? null;
-      capturePrMergeRequested(postHog, analyticsBase, {
-        mergeMethod: method,
-        prStatus: resolvePrAnalyticsStatus(currentPr),
-        ciStatus: resolveCiAnalyticsStatus(details.data?.checkRuns),
+      await runPullRequestMergeAction({
+        provider: 'github',
+        prNumber,
+        method,
+        details,
+        postHog,
+        analyticsBase,
+        t,
       });
-      const startedAt = getPerformanceNowMs();
-      try {
-        await details.mergePullRequest(method);
-        capturePrMergeSucceeded(postHog, analyticsBase, {
-          mergeMethod: method,
-          durationMs: getDurationSinceMs(startedAt),
-        });
-      } catch (err) {
-        capturePrMergeFailed(postHog, analyticsBase, {
-          mergeMethod: method,
-          errorKind: classifyMergeError(err, currentPr),
-          durationMs: getDurationSinceMs(startedAt),
-        });
-        if (isGitHubOperationTokenConnectionLostError(err)) return;
-        const message = err instanceof Error ? err.message : String(err);
-        toast.error(t('sessions.prTab.mergeError', 'Failed to merge'), { description: message });
-      }
     },
-    [analyticsBase, details, postHog, t]
+    [analyticsBase, details, postHog, prNumber, t]
   );
 
   const handleSetState = useCallback(
     async (nextState: 'open' | 'closed') => {
-      try {
-        await details.setPullRequestState(nextState);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        toast.error(
-          nextState === 'closed'
-            ? t('sessions.prTab.closeError', 'Failed to close pull request')
-            : t('sessions.prTab.reopenError', 'Failed to reopen pull request'),
-          { description: message }
-        );
-      }
+      await runPullRequestSetStateAction({
+        provider: 'github',
+        nextState,
+        setPullRequestState: details.setPullRequestState,
+        t,
+      });
     },
-    [details, t]
+    [details.setPullRequestState, t]
   );
 
   const handleMarkReadyForReview = useCallback(async () => {
-    try {
-      await details.markReadyForReview();
-    } catch (err) {
-      let errorForToast: unknown = err;
-      if (isRecoverableReadyForReviewAuthError(err)) {
-        try {
-          await details.refresh();
-          await details.markReadyForReview();
-          return;
-        } catch (retryErr) {
-          errorForToast = retryErr;
-        }
-      }
-      const message =
-        errorForToast instanceof ReadyForReviewStillDraftError
-          ? t(
-              'sessions.prTab.readyForReviewStillDraft',
-              'GitHub is still reporting this pull request as a draft. Try again in a moment.'
-            )
-          : errorForToast instanceof Error
-            ? errorForToast.message
-            : String(errorForToast);
-      toast.error(t('sessions.prTab.readyForReviewError', 'Failed to mark as ready for review'), {
-        description: message,
-      });
-    }
+    await runPullRequestMarkReadyAction({ provider: 'github', details, t });
   }, [details, t]);
 
   const handleDeleteBranch = useCallback(async () => {
-    try {
-      await details.deleteBranch();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      toast.error(t('sessions.prTab.deleteBranchError', 'Failed to delete branch'), {
-        description: message,
-      });
-    }
-  }, [details, t]);
+    await runPullRequestDeleteBranchAction({ deleteBranch: details.deleteBranch, t });
+  }, [details.deleteBranch, t]);
 
   const canResolveConflicts = Boolean(
     resolveConflictsAction?.available && !resolveConflictsAction.pending
@@ -393,7 +287,7 @@ export function BotTaskBoardPrMenu({
         {busy ? (
           <Spinner {...stylex.props(styles.spinner)} />
         ) : (
-          <SessionPrIcon prStatus={effectiveStatus} prCiState={pr.ci} />
+          <SessionPrIcon prStatus={effectiveStatus} prCiState={ciState} />
         )}
         <span {...stylex.props(styles.prNumber)}>{numberLabel}</span>
         <span {...stylex.props(styles.prStatus, statusTone)}>{statusText}</span>
@@ -415,10 +309,10 @@ export function BotTaskBoardPrMenu({
         {canMerge
           ? orderedMergeMethods.map((entry) => (
               <Menu.Item
-                key={entry.method}
+                key={entry.value}
                 icon={GitMerge}
                 disabled={busy}
-                onClick={() => void handleMerge(entry.method)}
+                onClick={() => void handleMerge(entry.value)}
               >
                 {t(entry.labelKey, entry.labelFallback)}
               </Menu.Item>

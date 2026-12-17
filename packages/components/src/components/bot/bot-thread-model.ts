@@ -1,6 +1,5 @@
 import {
   BOT_LINKED_SESSIONS_MAX_COUNT,
-  extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   formatBotAnchorId,
   normalizeSessionTurnInputConfig,
@@ -13,6 +12,7 @@ import {
 } from '@lody/shared';
 import type { ChatStreamItem } from '@/components/ai-gui/view';
 import type { TurnIndexRow } from '@/lib/conversation-view';
+import { extractBubbleLinkedSessionIds } from './bot-action-engine';
 
 export const BOT_THREAD_PANEL_TAB_PREFIX = 'bot-thread:';
 
@@ -341,12 +341,7 @@ export function collectThreadLinkedSessionIds(
   for (const msg of threadMessages) {
     for (const item of msg.items) {
       if (item.type === 'bot_message') {
-        for (const id of item.linkedSessionIds ?? []) push(id);
-        for (const id of extractLinkedSessionIdsFromText(item.body)) push(id);
-        if (item.card?.summary) {
-          for (const id of extractLinkedSessionIdsFromText(item.card.summary)) push(id);
-        }
-        for (const id of extractActionLinkedSessionIds(item.card?.actions)) push(id);
+        for (const id of extractBubbleLinkedSessionIds(item)) push(id);
       } else if (item.type === 'operation_progress') {
         for (const entry of item.items) {
           push(entry.target.sessionId);

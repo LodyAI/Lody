@@ -31,6 +31,30 @@ export function isPullRequestMergeabilityPending(
   return pullRequest.mergeable === null || pullRequest.mergeableState === 'unknown';
 }
 
+export type MergeKind =
+  | 'ready'
+  | 'queued'
+  | 'auto-merge'
+  | 'conflict'
+  | 'checking'
+  | 'blocked'
+  | 'draft'
+  | 'merged'
+  | 'closed';
+
+export function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
+  if (pr.merged) return 'merged';
+  if (pr.state === 'closed') return 'closed';
+  if (isDraftPr(pr)) return 'draft';
+  if (pr.mergeQueue?.inQueue) return 'queued';
+  if (pr.autoMerge?.enabled) return 'auto-merge';
+  if (isPullRequestMergeabilityPending(pr)) return 'checking';
+  if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
+  if (pr.mergeableState === 'blocked') return 'blocked';
+  if (pr.mergeableState === 'behind') return pr.mergeQueue?.enabled ? 'ready' : 'blocked';
+  return 'ready';
+}
+
 export function isPullRequestReadyForReviewTransitionPending(
   pullRequest: GitHubPullRequestDetails | null | undefined
 ): boolean {

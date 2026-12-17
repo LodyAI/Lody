@@ -376,18 +376,20 @@ export function BotBubbleSideActions({
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    []
-  );
+    };
+  }, []);
 
   const handleCopy = useCallback(async () => {
     if (!copyText.trim()) return;
     const ok = await writeTextToClipboard(copyText);
-    if (!ok) return;
+    if (!ok || !mountedRef.current) return;
     setCopied(true);
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => setCopied(false), 1600);
@@ -462,10 +464,10 @@ export function BotBubbleSideActions({
       )}
       data-coordinator-bubble-actions=""
     >
-      {items.map((item, idx) => (
-        <Fragment key={item.key}>
-          {idx > 0 ? <span {...stylex.props(styles.sideDivider)} aria-hidden="true" /> : null}
-          <Tooltip.Provider>
+      <Tooltip.Provider>
+        {items.map((item, idx) => (
+          <Fragment key={item.key}>
+            {idx > 0 ? <span {...stylex.props(styles.sideDivider)} aria-hidden="true" /> : null}
             <Tooltip.Root>
               <Tooltip.Trigger
                 delay={300}
@@ -491,9 +493,9 @@ export function BotBubbleSideActions({
               />
               <Tooltip.Content>{item.label}</Tooltip.Content>
             </Tooltip.Root>
-          </Tooltip.Provider>
-        </Fragment>
-      ))}
+          </Fragment>
+        ))}
+      </Tooltip.Provider>
     </div>
   );
 }

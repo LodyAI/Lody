@@ -12,7 +12,13 @@ import {
 import { INBOX_PEEK_DURATION_MS, InboxSourceStore, summarizeInboxItems } from './model';
 import type { InboxController, InboxFilter, InboxItem, InboxOpenOptions } from './types';
 
+export type InboxActions = Pick<
+  InboxController,
+  'open' | 'close' | 'toggle' | 'setFilter' | 'focusItem' | 'dismissPeek' | 'setPeekHovered'
+>;
+
 const InboxStoreContext = createContext<InboxSourceStore | null>(null);
+const InboxActionsContext = createContext<InboxActions | null>(null);
 const InboxControllerContext = createContext<InboxController | null>(null);
 
 /**
@@ -34,6 +40,7 @@ export function useInboxController(options: {
   const [peekItemId, setPeekItemId] = useState<string | null>(null);
   const [peekHovered, setPeekHovered] = useState(false);
 
+  const isOpenRef = useRef(false);
   const seenBySourceRef = useRef<Map<string, Set<string>>>(new Map());
   const seenScopeRef = useRef<string | null>(scopeKey);
 
@@ -41,6 +48,7 @@ export function useInboxController(options: {
     if (seenScopeRef.current !== scopeKey) {
       seenScopeRef.current = scopeKey;
       seenBySourceRef.current = new Map();
+      isOpenRef.current = false;
       setIsOpen(false);
       setActiveFilter('all');
       setFocusedItemId(null);
@@ -130,10 +138,12 @@ export function useInboxController(options: {
     if (opts && 'itemId' in opts) {
       setFocusedItemId(opts.itemId ?? null);
     }
+    isOpenRef.current = true;
     setIsOpen(true);
   }, []);
 
   const close = useCallback(() => {
+    isOpenRef.current = false;
     setIsOpen(false);
     setFocusedItemId(null);
   }, []);
@@ -141,11 +151,13 @@ export function useInboxController(options: {
   const toggle = useCallback(() => {
     setPeekItemId(null);
     setPeekHovered(false);
-    if (isOpen) {
+    const nextOpen = !isOpenRef.current;
+    isOpenRef.current = nextOpen;
+    if (!nextOpen) {
       setFocusedItemId(null);
     }
-    setIsOpen(!isOpen);
-  }, [isOpen]);
+    setIsOpen(nextOpen);
+  }, []);
 
   const dismissPeek = useCallback(() => {
     setPeekItemId(null);
@@ -216,13 +228,48 @@ export function InboxProvider({
     peekDurationMs,
   });
 
+  const actions = useMemo<InboxActions>(
+    () => ({
+      open: controller.open,
+      close: controller.close,
+      toggle: controller.toggle,
+      setFilter: controller.setFilter,
+      focusItem: controller.focusItem,
+      dismissPeek: controller.dismissPeek,
+      setPeekHovered: controller.setPeekHovered,
+    }),
+    [
+      controller.close,
+      controller.dismissPeek,
+      controller.focusItem,
+      controller.open,
+      controller.setFilter,
+      controller.setPeekHovered,
+      controller.toggle,
+    ]
+  );
+
   return (
     <InboxStoreContext.Provider value={store}>
-      <InboxControllerContext.Provider value={controller}>
-        {children}
-      </InboxControllerContext.Provider>
+      <InboxActionsContext.Provider value={actions}>
+        <InboxControllerContext.Provider value={controller}>
+          {children}
+        </InboxControllerContext.Provider>
+      </InboxActionsContext.Provider>
     </InboxStoreContext.Provider>
   );
+}
+
+/**
+ * Returns the referentially stable Inbox action callbacks without subscribing
+ * to Inbox item or UI-state updates.
+ */
+export function useInboxActions(): InboxActions {
+  const actions = useContext(InboxActionsContext);
+  if (!actions) {
+    throw new Error('useInboxActions must be used within an InboxProvider');
+  }
+  return actions;
 }
 
 /** Returns the active Inbox controller, or null outside an InboxProvider. */

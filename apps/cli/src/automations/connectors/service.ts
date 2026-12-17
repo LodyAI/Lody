@@ -408,6 +408,10 @@ export class BotTriggerService {
     return this.connectionRuntime;
   }
 
+  awaitPendingWork(): Promise<void> {
+    return this.connectionRuntime.awaitPendingWork();
+  }
+
   private pruneSettledTriggerTurns(): void {
     pruneRowsByLimit(
       this.connection.raw,

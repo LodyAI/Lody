@@ -20,6 +20,7 @@ import {
   type SessionHistory,
   type SessionHistoryParsed,
   type SessionId,
+  type SessionPullRequestView,
 } from '@lody/shared';
 import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
 import type { ChatStreamItem } from '@/components/ai-gui/view';
@@ -136,7 +137,7 @@ export function extractBubbleLinkedSessionIds(
   return out;
 }
 
-function readParamString(
+export function readParamString(
   params: Record<string, unknown> | undefined,
   key: string
 ): string | undefined {
@@ -148,6 +149,15 @@ function readParamString(
     return extractLinkedSessionIdsFromText(trimmed)[0] ?? trimmed;
   }
   return trimmed;
+}
+
+export function findMatchedPr(
+  task: BotTaskBoardRow | undefined,
+  explicitUrl: string | undefined
+): SessionPullRequestView | undefined {
+  if (!explicitUrl) return undefined;
+  const target = explicitUrl.toLowerCase();
+  return task?.pullRequests?.find((candidate) => candidate.url.trim().toLowerCase() === target);
 }
 
 function resolveSingleActionLiveStatus(args: {
@@ -169,11 +179,7 @@ function resolveSingleActionLiveStatus(args: {
     const explicitUrl =
       readParamString(intent.params, 'prUrl') ?? readParamString(intent.params, 'url');
     const task = sid ? tasksById.get(sid) : undefined;
-    const matchedPr = explicitUrl
-      ? task?.pullRequests?.find(
-          (candidate) => candidate.url.trim().toLowerCase() === explicitUrl.toLowerCase()
-        )
-      : undefined;
+    const matchedPr = findMatchedPr(task, explicitUrl);
     const pr = matchedPr ?? task?.pullRequest ?? null;
     const prLabel = pr && pr.number !== null ? `#${pr.number}` : 'PR';
 

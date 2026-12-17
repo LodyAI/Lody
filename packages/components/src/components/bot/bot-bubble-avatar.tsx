@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
   claimBotBubbleAvatarPlayback,
@@ -56,6 +56,89 @@ const prefersReducedMotion = (): boolean => {
   }
 };
 
+const alwaysClaim = (): boolean => true;
+
+/**
+ * Plays a one-shot Bot Lottie animation for `playbackKey`, preserving playback
+ * across React StrictMode's double-effect mount via `lastPlaybackKeyRef` and
+ * hiding the SVG overlay immediately if `size` changes or the effect cleans up.
+ */
+export function useOneShotBotLottie({
+  mood,
+  size,
+  playbackKey,
+  claim = alwaysClaim,
+}: {
+  mood: BotAvatarMood;
+  size: number;
+  playbackKey: string | null;
+  claim?: () => boolean;
+}): {
+  hostRef: RefObject<HTMLDivElement | null>;
+  shouldAnimate: boolean;
+  svgVisible: boolean;
+} {
+  const [shouldAnimate, setShouldAnimate] = useState(false);
+  const [svgVisible, setSvgVisible] = useState(false);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const lastPlaybackKeyRef = useRef<string | null>(playbackKey);
+
+  useEffect(() => {
+    if (lastPlaybackKeyRef.current !== playbackKey) {
+      lastPlaybackKeyRef.current = playbackKey;
+      setShouldAnimate(false);
+    }
+    if (!playbackKey || prefersReducedMotion()) {
+      return;
+    }
+    if (claim()) {
+      setShouldAnimate(true);
+    }
+  }, [claim, playbackKey]);
+
+  useEffect(() => {
+    if (!playbackKey || !shouldAnimate) {
+      setSvgVisible(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let teardownPlayer: (() => void) | undefined;
+
+    void loadBotAvatarMoodData(mood)
+      .then((data) => {
+        if (cancelled || !hostRef.current) {
+          return;
+        }
+        teardownPlayer = mountBotLottieOnce({
+          container: hostRef.current,
+          data,
+          size,
+          onComplete: () => {
+            if (!cancelled) {
+              setSvgVisible(false);
+              setShouldAnimate(false);
+            }
+          },
+        });
+        setSvgVisible(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSvgVisible(false);
+          setShouldAnimate(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      teardownPlayer?.();
+      setSvgVisible(false);
+    };
+  }, [mood, playbackKey, shouldAnimate, size]);
+
+  return { hostRef, shouldAnimate, svgVisible };
+}
+
 export interface BotBubbleAvatarProps {
   readonly scopeKey: string;
   readonly bubbleKey: string;
@@ -80,63 +163,21 @@ export const BotBubbleAvatar = memo(function BotBubbleAvatar({
 }: BotBubbleAvatarProps) {
   const customAvatarUrl = avatarUrl?.trim() || null;
   const mood = useMemo(() => inferBotBubbleMood(entry), [entry]);
-  const [shouldAnimate, setShouldAnimate] = useState(false);
-  const [svgVisible, setSvgVisible] = useState(false);
-  const lottieHostRef = useRef<HTMLDivElement | null>(null);
   const playbackKey = customAvatarUrl ? null : `${scopeKey}\0${bubbleKey}`;
-  const lastPlaybackKeyRef = useRef<string | null>(playbackKey);
-
-  useEffect(() => {
-    if (lastPlaybackKeyRef.current !== playbackKey) {
-      lastPlaybackKeyRef.current = playbackKey;
-      setShouldAnimate(false);
-    }
-    if (!playbackKey || prefersReducedMotion()) {
-      return;
-    }
-    if (claimBotBubbleAvatarPlayback(scopeKey, bubbleKey, createdAt)) {
-      setShouldAnimate(true);
-    }
-  }, [bubbleKey, createdAt, playbackKey, scopeKey]);
-
-  useEffect(() => {
-    if (customAvatarUrl || !shouldAnimate) {
-      setSvgVisible(false);
-      return undefined;
-    }
-    let cancelled = false;
-    let teardownPlayer: (() => void) | undefined;
-
-    void loadBotAvatarMoodData(mood)
-      .then((data) => {
-        if (cancelled || !lottieHostRef.current) {
-          return;
-        }
-        teardownPlayer = mountBotLottieOnce({
-          container: lottieHostRef.current,
-          data,
-          size: AVATAR_SIZE_PX,
-          onComplete: () => {
-            if (!cancelled) {
-              setSvgVisible(false);
-              setShouldAnimate(false);
-            }
-          },
-        });
-        setSvgVisible(true);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSvgVisible(false);
-          setShouldAnimate(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-      teardownPlayer?.();
-    };
-  }, [customAvatarUrl, mood, shouldAnimate]);
+  const claimPlayback = useCallback(
+    () => claimBotBubbleAvatarPlayback(scopeKey, bubbleKey, createdAt),
+    [bubbleKey, createdAt, scopeKey]
+  );
+  const {
+    hostRef: lottieHostRef,
+    shouldAnimate,
+    svgVisible,
+  } = useOneShotBotLottie({
+    mood,
+    size: AVATAR_SIZE_PX,
+    playbackKey,
+    claim: claimPlayback,
+  });
 
   if (customAvatarUrl) {
     return (

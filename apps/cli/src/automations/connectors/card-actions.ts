@@ -5,6 +5,7 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   type BotActionSpec,
+  type BotConnectionConfig,
   type BotId,
   type BotProactiveCardSpec,
   type ConnectorPluginId,
@@ -32,7 +33,7 @@ import {
   stageChannelInboundTurn,
   type ChannelRuntimeContext,
 } from './pairing';
-import type { StoredCardActionRow, StoredChannelContextRow } from './schema';
+import type { StoredCardActionRow, StoredChannelContextRow, StoredConnectionRow } from './schema';
 import type {
   ConnectorOutboundCallbackButton,
   ConnectorOutboundCardTone,
@@ -130,143 +131,203 @@ export function registerInteractiveCardActions(
   return buttons.length === 0 ? built.baseCard : { ...built.baseCard, buttons };
 }
 
-export async function handleChannelCardAction(
-  ctx: ChannelRuntimeContext,
-  connectionId: string,
-  action: ExternalCardActionEvent
-): Promise<ExternalCardActionResponse> {
-  const connRow = getConnectionRow(ctx.connection, connectionId);
-  if (!connRow || !connRow.enabled) {
-    return { toast: { type: 'warning', content: '当前连接已暂停，无法执行该操作。' } };
+function revertClaimedCardAction(
+  ctx: Pick<ChannelRuntimeContext, 'connection' | 'logger'>,
+  args: {
+    readonly cardGroupId: string;
+    readonly resolvedAt: number;
+    readonly operatorId: string;
+    readonly contextSessionId?: SessionId;
+    readonly stagedInboundTurnId?: string | null;
   }
-  const config = parseConnectionConfig(connRow.config_json, connectionId, ctx.logger);
-  if (!config) {
-    return { toast: { type: 'error', content: '连接配置无效。' } };
+): void {
+  if (!ctx.connection.raw.open) return;
+  try {
+    ctx.connection.withImmediate(() => {
+      ctx.connection.raw
+        .prepare(
+          `UPDATE bot_channel_card_actions
+           SET resolved_at = NULL,
+               resolved_by_external_user_id = NULL,
+               resolved_action_label = NULL
+           WHERE card_group_id = ? AND resolved_at = ? AND resolved_by_external_user_id = ?`
+        )
+        .run(args.cardGroupId, args.resolvedAt, args.operatorId);
+      if (args.contextSessionId && args.stagedInboundTurnId) {
+        ctx.connection.raw
+          .prepare(
+            `DELETE FROM bot_channel_inbound_turns
+             WHERE context_session_id = ? AND user_turn_id = ?`
+          )
+          .run(args.contextSessionId, args.stagedInboundTurnId);
+      }
+    });
+  } catch (revertError) {
+    ctx.logger.debug(
+      `[bot-connections] Failed to revert card action ${args.cardGroupId}: ${formatErrorMessage(revertError)}`
+    );
   }
+}
 
-  const actionRow = ctx.connection.raw
-    .prepare(`SELECT * FROM bot_channel_card_actions WHERE connection_id = ? AND token = ? LIMIT 1`)
-    .get(connectionId, action.actionToken) as StoredCardActionRow | undefined;
-  if (!actionRow) {
-    return { toast: { type: 'warning', content: '该卡片按钮已失效，请重新发消息。' } };
+async function notifyCardActionUnavailable(
+  ctx: Pick<ChannelRuntimeContext, 'getHandle' | 'logger'>,
+  args: {
+    readonly connectionId: string;
+    readonly ctxRow: StoredChannelContextRow;
+    readonly replyTargetMessageId?: string;
+    readonly preferQuoteReply: boolean;
+    readonly text: string;
+    readonly idempotencyKey: string;
   }
+): Promise<void> {
+  const messenger = ctx.getHandle(args.connectionId)?.messenger;
+  if (!messenger) return;
+  try {
+    if (args.preferQuoteReply && args.replyTargetMessageId) {
+      await messenger.replyMessage({
+        messageId: args.replyTargetMessageId,
+        text: args.text,
+        ...(args.ctxRow.thread_id ? { replyInThread: true } : {}),
+        idempotencyKey: args.idempotencyKey,
+      });
+      return;
+    }
+    await messenger.sendMessage({
+      chatId: args.ctxRow.chat_id,
+      text: args.text,
+      idempotencyKey: args.idempotencyKey,
+    });
+  } catch (error) {
+    ctx.logger.debug(
+      `[bot-connections] Failed to send card action reply on ${args.connectionId}: ${formatErrorMessage(error)}`
+    );
+  }
+}
 
-  const identity = findBoundIdentity(
-    ctx.connection,
+async function dispatchClaimedCardAction(args: {
+  readonly ctx: ChannelRuntimeContext;
+  readonly connectionId: string;
+  readonly connRow: StoredConnectionRow;
+  readonly config: BotConnectionConfig;
+  readonly actionRow: StoredCardActionRow;
+  readonly ctxRow: StoredChannelContextRow;
+  readonly action: ExternalCardActionEvent;
+  readonly intent: Exclude<BotActionSpec['intent'], { kind: 'client_command' }>;
+  readonly ownerUserId: string;
+  readonly isOwner: boolean;
+  readonly now: number;
+}): Promise<void> {
+  const {
+    ctx,
     connectionId,
-    action.operatorId,
-    action.tenantKey
-  );
-  const ownerUserId = connRow.owner_user_id || ctx.userId;
-  const isOwner = Boolean(identity && identity.lody_user_id === ownerUserId);
-  const isAuthorizedGroup =
-    actionRow.chat_type === 'group' && config.channel.allowedGroupIds.includes(actionRow.chat_id);
-  if (!isOwner && !isAuthorizedGroup) {
-    return { toast: { type: 'warning', content: '当前没有操作该卡片的权限。' } };
-  }
-
-  const resolvedRow = ctx.connection.raw
-    .prepare(
-      `SELECT resolved_action_label FROM bot_channel_card_actions
-       WHERE card_group_id = ? AND resolved_at IS NOT NULL
-       LIMIT 1`
-    )
-    .get(actionRow.card_group_id) as { resolved_action_label: string | null } | undefined;
-  if (resolvedRow) {
-    return {
-      toast: {
-        type: 'info',
-        content: resolvedRow.resolved_action_label
-          ? `已完成操作：${resolvedRow.resolved_action_label}`
-          : '该卡片已完成操作。',
-      },
-    };
-  }
-
-  let parseFailed = false;
-  const rawIntent = parseJsonSafely<unknown>(actionRow.intent_json, () => {
-    parseFailed = true;
-  });
-  if (parseFailed || rawIntent === null) {
-    return { toast: { type: 'error', content: '卡片操作数据异常。' } };
-  }
-  const intentParsed = BotActionIntentSchema.safeParse(rawIntent);
-  if (!intentParsed.success) {
-    return { toast: { type: 'error', content: '卡片操作格式不支持。' } };
-  }
-  const intent = intentParsed.data;
-  if (intent.kind === 'client_command') {
-    return {
-      toast: {
-        type: 'info',
-        content: '该操作需要桌面端确认，请在 Lody 中打开卡片完成。',
-      },
-    };
-  }
-
-  const ctxRow = findChannelContextBySession(ctx.connection, actionRow.context_session_id);
-  if (!ctxRow) {
-    return { toast: { type: 'warning', content: '关联的 Bot 对话已不存在。' } };
-  }
-
-  const botId = (connRow.bot_id as BotId | null) ?? (ctxRow.bot_id as BotId | null) ?? null;
-  const botDoc = botId
-    ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, botId)
-    : null;
-  if (botDoc?.isArchived) {
-    return { toast: { type: 'warning', content: '当前 Bot 已归档，无法执行该操作。' } };
-  }
-  const primarySessionId =
-    botDoc?.activeSessionId ??
-    (ctxRow.primary_session_id as SessionId) ??
-    (connRow.bot_session_id as SessionId);
-  const primary = await resolveActivePrimaryBotSession(ctx.manager, primarySessionId);
-  if (!primary.ok) {
-    const content =
-      primary.reason === 'archived'
-        ? '当前 Bot 主对话已归档，请先在 Lody 中开启对话。'
-        : primary.reason === 'stopped'
-          ? '当前 Bot 已暂停执行，请在 Lody 中恢复后再试。'
-          : 'Bot 尚未配置可用的 Agent 运行时。';
-    return { toast: { type: 'warning', content } };
-  }
-
+    connRow,
+    config,
+    actionRow,
+    ctxRow,
+    action,
+    intent,
+    ownerUserId,
+    isOwner,
+    now,
+  } = args;
   const contextSessionId = ctxRow.context_session_id as SessionId;
-  const contextRecord = await ctx.manager.repo
-    .getDocMeta(getSessionRoomId(contextSessionId))
-    .catch(() => undefined);
-  const contextMeta = contextRecord?.meta as SessionMeta | undefined;
-  if (!contextRecord || !contextMeta || isLoroRepoDocDeleted(contextRecord)) {
-    return { toast: { type: 'warning', content: '关联的渠道对话上下文已不存在。' } };
-  }
-
-  const now = ctx.now();
-  const claimed = ctx.connection.withImmediate(() => {
-    const res = ctx.connection.raw
-      .prepare(
-        `UPDATE bot_channel_card_actions
-         SET resolved_at = ?, resolved_by_external_user_id = ?, resolved_action_label = ?
-         WHERE card_group_id = ? AND resolved_at IS NULL`
-      )
-      .run(now, action.operatorId, actionRow.label, actionRow.card_group_id);
-    return res.changes > 0;
-  });
-  if (!claimed) {
-    return { toast: { type: 'info', content: '该卡片已处理。' } };
-  }
+  const replyTargetMessageId =
+    action.messageId?.trim() ||
+    actionRow.anchor_message_id?.trim() ||
+    ctxRow.last_inbound_message_id?.trim() ||
+    undefined;
+  const anchorMessageId = replyTargetMessageId ?? `card_${actionRow.token}`;
+  const preferQuoteReply =
+    (config.channel.replyToMessage || ctxRow.chat_type === 'group') &&
+    Boolean(replyTargetMessageId);
+  const unavailableIdempotencyKey = `${connectionId}:${action.eventId ?? `${actionRow.token}:${now}`}:unavailable`;
 
   let stagedInboundTurnId: string | null = null;
   let enqueued = false;
   try {
+    const botId = (connRow.bot_id as BotId | null) ?? (ctxRow.bot_id as BotId | null) ?? null;
+    const botDoc = botId
+      ? await readWorkspaceBotByIdFromRepo(ctx.manager.repo, ctx.workspaceId, botId)
+      : null;
+    if (botDoc?.isArchived) {
+      revertClaimedCardAction(ctx, {
+        cardGroupId: actionRow.card_group_id,
+        resolvedAt: now,
+        operatorId: action.operatorId,
+      });
+      await notifyCardActionUnavailable(ctx, {
+        connectionId,
+        ctxRow,
+        replyTargetMessageId,
+        preferQuoteReply,
+        text: '当前 Bot 已归档，无法执行该操作。',
+        idempotencyKey: unavailableIdempotencyKey,
+      });
+      return;
+    }
+    const primarySessionId =
+      botDoc?.activeSessionId ??
+      (ctxRow.primary_session_id as SessionId) ??
+      (connRow.bot_session_id as SessionId);
+    const primary = await resolveActivePrimaryBotSession(ctx.manager, primarySessionId);
+    if (!primary.ok) {
+      const content =
+        primary.reason === 'archived'
+          ? '当前 Bot 主对话已归档，请先在 Lody 中开启对话。'
+          : primary.reason === 'stopped'
+            ? '当前 Bot 已暂停执行，请在 Lody 中恢复后再试。'
+            : 'Bot 尚未配置可用的 Agent 运行时。';
+      revertClaimedCardAction(ctx, {
+        cardGroupId: actionRow.card_group_id,
+        resolvedAt: now,
+        operatorId: action.operatorId,
+      });
+      await notifyCardActionUnavailable(ctx, {
+        connectionId,
+        ctxRow,
+        replyTargetMessageId,
+        preferQuoteReply,
+        text: content,
+        idempotencyKey: unavailableIdempotencyKey,
+      });
+      return;
+    }
+
+    const contextRecord = await ctx.manager.repo
+      .getDocMeta(getSessionRoomId(contextSessionId))
+      .catch(() => undefined);
+    const contextMeta = contextRecord?.meta as SessionMeta | undefined;
+    if (!contextRecord || !contextMeta || isLoroRepoDocDeleted(contextRecord)) {
+      revertClaimedCardAction(ctx, {
+        cardGroupId: actionRow.card_group_id,
+        resolvedAt: now,
+        operatorId: action.operatorId,
+      });
+      await notifyCardActionUnavailable(ctx, {
+        connectionId,
+        ctxRow,
+        replyTargetMessageId,
+        preferQuoteReply,
+        text: '关联的渠道对话上下文已不存在。',
+        idempotencyKey: unavailableIdempotencyKey,
+      });
+      return;
+    }
+
+    const latestConnRow = getConnectionRow(ctx.connection, connectionId);
+    if (!latestConnRow || !latestConnRow.enabled) {
+      revertClaimedCardAction(ctx, {
+        cardGroupId: actionRow.card_group_id,
+        resolvedAt: now,
+        operatorId: action.operatorId,
+      });
+      return;
+    }
+
     const actionPromptText =
       intent.kind === 'bot_prompt'
         ? `[用户点击了卡片按钮「${actionRow.label}」]\n${intent.prompt}`
         : `[用户点击了卡片按钮「${actionRow.label}」，请向会话 ${intent.sessionId} 发送以下指令]\n${intent.prompt}`;
-    const anchorMessageId =
-      action.messageId?.trim() ||
-      actionRow.anchor_message_id?.trim() ||
-      ctxRow.last_inbound_message_id?.trim() ||
-      `card_${actionRow.token}`;
 
     const syntheticMessage: ExternalConversationMessage = {
       ref: {
@@ -353,35 +414,132 @@ export async function handleChannelCardAction(
       enqueueSessionCheck: ctx.enqueueSessionCheck,
     });
   } catch (error) {
-    if (!enqueued && ctx.connection.raw.open) {
-      try {
-        ctx.connection.withImmediate(() => {
-          ctx.connection.raw
-            .prepare(
-              `UPDATE bot_channel_card_actions
-               SET resolved_at = NULL,
-                   resolved_by_external_user_id = NULL,
-                   resolved_action_label = NULL
-               WHERE card_group_id = ? AND resolved_at = ? AND resolved_by_external_user_id = ?`
-            )
-            .run(actionRow.card_group_id, now, action.operatorId);
-          if (stagedInboundTurnId) {
-            ctx.connection.raw
-              .prepare(
-                `DELETE FROM bot_channel_inbound_turns
-                 WHERE context_session_id = ? AND user_turn_id = ?`
-              )
-              .run(contextSessionId, stagedInboundTurnId);
-          }
-        });
-      } catch (revertError) {
-        ctx.logger.debug(
-          `[bot-connections] Failed to revert card action ${actionRow.card_group_id}: ${formatErrorMessage(revertError)}`
-        );
-      }
+    if (!enqueued) {
+      revertClaimedCardAction(ctx, {
+        cardGroupId: actionRow.card_group_id,
+        resolvedAt: now,
+        operatorId: action.operatorId,
+        contextSessionId,
+        stagedInboundTurnId,
+      });
     }
     throw error;
   }
+}
+
+export function handleChannelCardAction(
+  ctx: ChannelRuntimeContext,
+  connectionId: string,
+  action: ExternalCardActionEvent
+): ExternalCardActionResponse {
+  const connRow = getConnectionRow(ctx.connection, connectionId);
+  if (!connRow || !connRow.enabled) {
+    return { toast: { type: 'warning', content: '当前连接已暂停，无法执行该操作。' } };
+  }
+  const config = parseConnectionConfig(connRow.config_json, connectionId, ctx.logger);
+  if (!config) {
+    return { toast: { type: 'error', content: '连接配置无效。' } };
+  }
+
+  const actionRow = ctx.connection.raw
+    .prepare(`SELECT * FROM bot_channel_card_actions WHERE connection_id = ? AND token = ? LIMIT 1`)
+    .get(connectionId, action.actionToken) as StoredCardActionRow | undefined;
+  if (!actionRow) {
+    return { toast: { type: 'warning', content: '该卡片按钮已失效，请重新发消息。' } };
+  }
+
+  const identity = findBoundIdentity(
+    ctx.connection,
+    connectionId,
+    action.operatorId,
+    action.tenantKey
+  );
+  const ownerUserId = connRow.owner_user_id || ctx.userId;
+  const isOwner = Boolean(identity && identity.lody_user_id === ownerUserId);
+  const isAuthorizedGroup =
+    actionRow.chat_type === 'group' && config.channel.allowedGroupIds.includes(actionRow.chat_id);
+  if (!isOwner && !isAuthorizedGroup) {
+    return { toast: { type: 'warning', content: '当前没有操作该卡片的权限。' } };
+  }
+
+  const resolvedRow = ctx.connection.raw
+    .prepare(
+      `SELECT resolved_action_label FROM bot_channel_card_actions
+       WHERE card_group_id = ? AND resolved_at IS NOT NULL
+       LIMIT 1`
+    )
+    .get(actionRow.card_group_id) as { resolved_action_label: string | null } | undefined;
+  if (resolvedRow) {
+    return {
+      toast: {
+        type: 'info',
+        content: resolvedRow.resolved_action_label
+          ? `已完成操作：${resolvedRow.resolved_action_label}`
+          : '该卡片已完成操作。',
+      },
+    };
+  }
+
+  let parseFailed = false;
+  const rawIntent = parseJsonSafely<unknown>(actionRow.intent_json, () => {
+    parseFailed = true;
+  });
+  if (parseFailed || rawIntent === null) {
+    return { toast: { type: 'error', content: '卡片操作数据异常。' } };
+  }
+  const intentParsed = BotActionIntentSchema.safeParse(rawIntent);
+  if (!intentParsed.success) {
+    return { toast: { type: 'error', content: '卡片操作格式不支持。' } };
+  }
+  const intent = intentParsed.data;
+  if (intent.kind === 'client_command') {
+    return {
+      toast: {
+        type: 'info',
+        content: '该操作需要桌面端确认，请在 Lody 中打开卡片完成。',
+      },
+    };
+  }
+
+  const ctxRow = findChannelContextBySession(ctx.connection, actionRow.context_session_id);
+  if (!ctxRow) {
+    return { toast: { type: 'warning', content: '关联的 Bot 对话已不存在。' } };
+  }
+
+  const now = ctx.now();
+  const claimed = ctx.connection.withImmediate(() => {
+    const res = ctx.connection.raw
+      .prepare(
+        `UPDATE bot_channel_card_actions
+         SET resolved_at = ?, resolved_by_external_user_id = ?, resolved_action_label = ?
+         WHERE card_group_id = ? AND resolved_at IS NULL`
+      )
+      .run(now, action.operatorId, actionRow.label, actionRow.card_group_id);
+    return res.changes > 0;
+  });
+  if (!claimed) {
+    return { toast: { type: 'info', content: '该卡片已处理。' } };
+  }
+
+  ctx.trackInflight(
+    dispatchClaimedCardAction({
+      ctx,
+      connectionId,
+      connRow,
+      config,
+      actionRow,
+      ctxRow,
+      action,
+      intent,
+      ownerUserId,
+      isOwner,
+      now,
+    }).catch((error) => {
+      ctx.logger.debug(
+        `[bot-connections] Failed to process card action ${actionRow.token} on ${connectionId}: ${formatErrorMessage(error)}`
+      );
+    })
+  );
 
   const storedCard = parseJsonSafely<ConnectorOutboundRichCard>(actionRow.card_json);
   const updatedCard: ConnectorOutboundRichCard | undefined = storedCard

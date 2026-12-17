@@ -3,9 +3,10 @@ import { Popover } from '@lody/ui/popover';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionPullRequestView } from '@lody/shared';
-import { AlertTriangle, CheckCircle2, Clock, GitMerge } from 'lucide-react';
+import { CheckCircle2, Clock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
+import { botSurface } from './bot-surface';
 import {
   hasMultiplePullRequestRepos,
   resolveOwnerSessionForPullRequest,
@@ -16,11 +17,6 @@ import { BotTaskBoardPrMenu } from './bot-task-board-pr-menu';
 import { themeColors } from '../../style/theme-colors.stylex';
 
 const MAX_STACKED_PR_AVATARS = 4;
-
-const OPEN_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${themeColors.githubOpen} 16%)`;
-const MERGED_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${themeColors.githubMerged} 16%)`;
-const WARNING_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.warning} 18%)`;
-const DESTRUCTIVE_SOFT = `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.destructive} 16%)`;
 
 const styles = stylex.create({
   clusterTrigger: {
@@ -65,19 +61,6 @@ const styles = stylex.create({
   avatarOverlap: {
     marginInlineStart: -6,
   },
-  avatarOpen: {
-    backgroundColor: OPEN_SOFT,
-  },
-  avatarMerged: {
-    backgroundColor: MERGED_SOFT,
-  },
-  avatarWarning: {
-    backgroundColor: WARNING_SOFT,
-  },
-  avatarDanger: {
-    backgroundColor: DESTRUCTIVE_SOFT,
-  },
-
   avatarOverflow: {
     fontSize: 10,
     fontWeight: 600,
@@ -153,18 +136,21 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   ciPass: { color: themeColors.githubOpen },
-  ciMerged: { color: themeColors.githubMerged },
-  ciFail: { color: colors.destructive },
   ciPending: { color: colors.warning },
 });
+
+const resolvePrCiState = (pr: SessionPullRequestView) => pr.ci ?? pr.state?.s ?? null;
+const resolvePrMergeState = (pr: SessionPullRequestView) => pr.merge ?? pr.state?.m ?? null;
 
 function resolvePrAvatarTone(
   pr: SessionPullRequestView
 ): 'open' | 'merged' | 'danger' | 'warning' | 'default' {
+  const ci = resolvePrCiState(pr);
+  const merge = resolvePrMergeState(pr);
   if (pr.status === 'merged') return 'merged';
   if (pr.status === 'closed') return 'danger';
-  if (pr.state?.m === 'd' || pr.state?.s === 'f' || pr.state?.s === 'e') return 'danger';
-  if (pr.state?.s === 'p') return 'warning';
+  if (merge === 'd' || ci === 'f' || ci === 'e') return 'danger';
+  if (ci === 'p') return 'warning';
   if (pr.status === 'open') return 'open';
   return 'default';
 }
@@ -172,45 +158,28 @@ function resolvePrAvatarTone(
 function formatPrTooltip(pr: SessionPullRequestView): string {
   const repo = pr.repoFullName?.trim() || '';
   const num = pr.number !== null ? `#${pr.number}` : 'PR';
+  const ciState = resolvePrCiState(pr);
   const ci =
-    pr.state?.s === 's'
+    ciState === 's'
       ? ' · CI:pass'
-      : pr.state?.s === 'f' || pr.state?.s === 'e'
+      : ciState === 'f' || ciState === 'e'
         ? ' · CI:fail'
-        : pr.state?.s === 'p'
+        : ciState === 'p'
           ? ' · CI:pending'
           : '';
-  const conflict = pr.state?.m === 'd' ? ' · conflict' : '';
+  const conflict = resolvePrMergeState(pr) === 'd' ? ' · conflict' : '';
   return `${repo ? `${repo} ` : ''}${num} (${pr.status}${ci}${conflict})`;
 }
 
+/** Shows only CI status not already printed on the adjacent `<BotTaskBoardPrMenu>` pill. */
 function PrCiStatusChip({ pr }: { pr: SessionPullRequestView }) {
   const { t } = useTranslation();
-  if (pr.status === 'merged') {
-    return (
-      <span {...stylex.props(styles.popoverCiChip, styles.ciMerged)}>
-        <GitMerge size={11} aria-hidden="true" />
-        {t('bot.board.prMergedShort', 'Merged')}
-      </span>
-    );
+  const isLiveOpen = pr.status === 'open' || pr.status === 'draft';
+  const ci = resolvePrCiState(pr);
+  if (!isLiveOpen || resolvePrMergeState(pr) === 'd' || ci === 'f' || ci === 'e') {
+    return null;
   }
-  if (pr.state?.m === 'd') {
-    return (
-      <span {...stylex.props(styles.popoverCiChip, styles.ciFail)}>
-        <AlertTriangle size={11} aria-hidden="true" />
-        {t('bot.board.prConflictShort', 'Conflict')}
-      </span>
-    );
-  }
-  if (pr.state?.s === 'f' || pr.state?.s === 'e') {
-    return (
-      <span {...stylex.props(styles.popoverCiChip, styles.ciFail)}>
-        <AlertTriangle size={11} aria-hidden="true" />
-        {t('bot.board.ciFailShort', 'CI failed')}
-      </span>
-    );
-  }
-  if (pr.state?.s === 'p') {
+  if (ci === 'p' && pr.readiness === 'y') {
     return (
       <span {...stylex.props(styles.popoverCiChip, styles.ciPending)}>
         <Clock size={11} aria-hidden="true" />
@@ -218,7 +187,7 @@ function PrCiStatusChip({ pr }: { pr: SessionPullRequestView }) {
       </span>
     );
   }
-  if (pr.state?.s === 's') {
+  if (ci === 's') {
     return (
       <span {...stylex.props(styles.popoverCiChip, styles.ciPass)}>
         <CheckCircle2 size={11} aria-hidden="true" />
@@ -326,13 +295,13 @@ export function BotTaskBoardPrStack({
                     {...stylex.props(
                       styles.avatarCircle,
                       index > 0 && styles.avatarOverlap,
-                      tone === 'open' && styles.avatarOpen,
-                      tone === 'merged' && styles.avatarMerged,
-                      tone === 'warning' && styles.avatarWarning,
-                      tone === 'danger' && styles.avatarDanger
+                      tone === 'open' && botSurface.prAvatarOpen,
+                      tone === 'merged' && botSurface.prAvatarMerged,
+                      tone === 'warning' && botSurface.prAvatarWarning,
+                      tone === 'danger' && botSurface.prAvatarDanger
                     )}
                   >
-                    <SessionPrIcon prStatus={pr.status} prCiState={pr.state?.s} compact />
+                    <SessionPrIcon prStatus={pr.status} prCiState={resolvePrCiState(pr)} compact />
                   </span>
                 );
               })}

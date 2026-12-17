@@ -137,6 +137,7 @@ export class BotConnectionRuntime {
   private readonly liveStatuses = new Map<string, BotConnectionRuntimeStatus>();
   private readonly upsertQueues = new Map<string, Promise<void>>();
   private readonly connectionLocks = new Map<string, Promise<void>>();
+  private readonly conversationLocks = new Map<string, Promise<void>>();
   private readonly lifecycle = new LifecycleController();
   private readonly runtimeCtx: ChannelRuntimeContext;
 
@@ -154,6 +155,7 @@ export class BotConnectionRuntime {
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
       getHandle: (connectionId) => this.activeHandles.get(connectionId),
       getLiveStatus: (connectionId) => this.liveStatuses.get(connectionId),
+      trackInflight: (promise) => this.lifecycle.track(promise),
     };
   }
 
@@ -240,6 +242,10 @@ export class BotConnectionRuntime {
         );
       })
     );
+  }
+
+  awaitPendingWork(): Promise<void> {
+    return this.lifecycle.drainInflight();
   }
 
   dispose(): Promise<void> {
@@ -947,348 +953,375 @@ export class BotConnectionRuntime {
     connectionId: string,
     input: ConnectorInput
   ): Promise<ExternalCardActionResponse | void> {
-    if (this.lifecycle.isDisposingOrDisposed) return;
-    return await this.lifecycle.track(
-      (async (): Promise<ExternalCardActionResponse | void> => {
-        if (input.kind === 'card_action') {
-          return await handleChannelCardAction(this.runtimeCtx, connectionId, input.action);
-        }
-        await this.handleConversationMessage(connectionId, input.message);
-        return undefined;
-      })()
-    );
+    if (!this.lifecycle.isRunning) return;
+    if (input.kind === 'card_action') {
+      return handleChannelCardAction(this.runtimeCtx, connectionId, input.action);
+    }
+    await this.handleConversationMessage(connectionId, input.message);
+    return undefined;
   }
 
   /**
    * Inbound bidirectional IM conversation intake.
    *
-   * Fails closed before waking any model or creating any session: unbound users receive
-   * a 6-digit pairing code in DM, unauthorized users receive a denial, and only verified
-   * Bot owners (or owner-authorized groups) drive execution in isolated `channel` contexts.
+   * Synchronously verifies the active connection and claims SQLite event dedup so the
+   * transport (e.g. Feishu's 3-second WebSocket ACK deadline) acknowledges immediately,
+   * then runs async lookup, pairing/auth gating, context creation, and turn enqueue as
+   * lifecycle-tracked work that drains before `dispose()` closes SQLite.
    */
   async handleConversationMessage(
     connectionId: string,
     message: ExternalConversationMessage
   ): Promise<void> {
-    if (this.lifecycle.isDisposingOrDisposed) return;
-    await this.lifecycle.track(
-      (async () => {
-        const row = this.getRow(connectionId);
-        if (!row || !row.enabled) return;
+    if (!this.lifecycle.isRunning) return;
+    const row = this.getRow(connectionId);
+    if (!row || !row.enabled) return;
 
-        const config = parseConnectionConfig(row.config_json, connectionId, this.deps.logger);
-        if (!config) return;
+    const config = parseConnectionConfig(row.config_json, connectionId, this.deps.logger);
+    if (!config) return;
 
-        const { ref } = message;
-        const dedupKeys = [
-          `msg:${ref.messageId}`,
-          ...(message.eventId ? [`evt:${message.eventId}`] : []),
-        ];
-        if (
-          !claimInboundEventDedup(this.deps.connection, connectionId, dedupKeys, this.deps.now())
-        ) {
-          return;
-        }
+    const { ref } = message;
+    const dedupKeys = [
+      `msg:${ref.messageId}`,
+      ...(message.eventId ? [`evt:${message.eventId}`] : []),
+    ];
+    const now = this.deps.now();
+    if (!claimInboundEventDedup(this.deps.connection, connectionId, dedupKeys, now)) {
+      return;
+    }
 
-        const handle = this.activeHandles.get(connectionId);
-        const providerLabel = pluginDisplayName(this.deps.registry, ref.pluginId);
-        const preferQuoteReply =
-          (config.channel.replyToMessage || ref.chatType === 'group') && Boolean(ref.messageId);
-        const sendDirectReply = (text: string, idempotencySuffix: string) =>
-          sendDirectChannelReply(this.runtimeCtx, handle?.messenger, {
-            connectionId,
-            chatId: ref.chatId,
-            messageId: ref.messageId,
-            threadId: ref.threadId,
-            preferQuoteReply,
-            text,
-            idempotencySuffix,
-          });
-
-        const identity = findBoundIdentity(
-          this.deps.connection,
-          connectionId,
-          ref.senderId,
-          ref.tenantKey
+    this.lifecycle.track(
+      this.processConversationMessage({
+        connectionId,
+        row,
+        config,
+        message,
+        dedupKeys,
+        now,
+      }).catch((error) => {
+        this.deps.logger.debug(
+          `[bot-connections] Failed to process inbound message ${ref.messageId} on ${connectionId}: ${formatErrorMessage(error)}`
         );
-        const now = this.deps.now();
-        if (identity && ref.chatType === 'p2p') {
-          updateBoundIdentityDmChat(this.deps.connection, identity, ref.chatId);
-        }
-
-        let recordedGroupTitle: string | undefined;
-        if (ref.chatType === 'group') {
-          recordedGroupTitle = await recordKnownGroup(this.deps.connection, handle, {
-            connectionId,
-            chatId: ref.chatId,
-            tenantKey: ref.tenantKey,
-            now,
-          });
-        }
-
-        const hasBoundOwner =
-          listConnectionIdentities(this.deps.connection, connectionId).length > 0;
-        const isAuthorizedGroup =
-          ref.chatType === 'group' &&
-          hasBoundOwner &&
-          config.channel.allowedGroupIds.includes(ref.chatId);
-
-        if (!identity && !isAuthorizedGroup) {
-          if (ref.chatType === 'group') {
-            await sendDirectReply(
-              hasBoundOwner
-                ? `当前群聊尚未向群成员开放使用权限，请 Bot 管理员在 Lody → 连接器 → ${providerLabel} 中开启该群授权。`
-                : `请先在 ${providerLabel} 私聊中向我发送任意消息完成管理员身份绑定，绑定后即可在群聊中 @我 使用。`,
-              hasBoundOwner ? 'group-unauthorized' : 'group-pair-dm-only'
-            );
-            return;
-          }
-
-          const pairing = issueOrReusePairingCode(this.deps.connection, {
-            connectionId,
-            pluginId: ref.pluginId,
-            tenantKey: ref.tenantKey,
-            externalUserId: ref.senderId,
-            chatId: ref.chatId,
-            now,
-          });
-          await sendDirectReply(
-            [
-              '请先在 Lody 中完成身份绑定才能使用此 Bot。',
-              `配对码：${pairing.code}（10 分钟内有效）`,
-              `路径：打开 Lody → 当前 Bot → 右侧「连接器」→ ${providerLabel} → 输入配对码确认。`,
-            ].join('\n'),
-            'pair'
-          );
-          return;
-        }
-
-        let primarySessionId = row.bot_session_id as SessionId;
-        const botId = (row.bot_id as BotId | null) ?? null;
-        let ownerUserId = row.owner_user_id;
-        let botName = row.remote_bot_name || 'Bot';
-        if (botId) {
-          const bot = await readWorkspaceBotByIdFromRepo(
-            this.deps.manager.repo,
-            this.deps.workspaceId,
-            botId
-          );
-          if (!bot || bot.isArchived) {
-            await sendDirectReply('当前 Bot 已归档或不可用，请在 Lody 中检查状态。', 'archived');
-            return;
-          }
-          primarySessionId = bot.activeSessionId;
-          ownerUserId = bot.ownerUserId;
-          botName = bot.name || botName;
-        }
-
-        const isOwner = Boolean(
-          identity &&
-          identity.lody_user_id === ownerUserId &&
-          identity.lody_user_id === this.deps.userId
-        );
-        if (config.channel.accessPolicy === 'owner_only' && !isOwner && !isAuthorizedGroup) {
-          await sendDirectReply(
-            ref.chatType === 'group'
-              ? `当前群聊尚未向群成员开放使用权限，请 Bot 管理员在 Lody → 连接器 → ${providerLabel} 中开启该群授权。`
-              : `当前 ${providerLabel} 连接仅限 Bot 主人使用，未向其他成员开放执行权限。`,
-            'denied'
-          );
-          return;
-        }
-
-        if (message.messageType !== 'text') {
-          await sendDirectReply('当前渠道暂仅支持文字消息，请直接发送文字内容。', 'unsupported');
-          return;
-        }
-        const quoteMessageId =
-          ref.parentMessageId && ref.parentMessageId !== ref.messageId
-            ? ref.parentMessageId
-            : ref.rootMessageId && ref.rootMessageId !== ref.messageId
-              ? ref.rootMessageId
-              : undefined;
-        const hasUserText = Boolean(message.text.trim());
-        const emptyTextPrompt =
-          ref.chatType === 'group'
-            ? '请在 @我 时附带具体问题或指令。'
-            : '当前渠道暂仅支持文字消息，请直接发送文字内容。';
-        if (!hasUserText && !message.quotedMessage && !quoteMessageId) {
-          await sendDirectReply(emptyTextPrompt, 'empty-text');
-          return;
-        }
-
-        const primary = await resolveActivePrimaryBotSession(this.deps.manager, primarySessionId);
-        if (!primary.ok) {
-          if (primary.reason === 'archived') {
-            await sendDirectReply('当前 Bot 主对话已归档，请先在 Lody 中开启对话。', 'no-primary');
-          } else if (primary.reason === 'stopped') {
-            await sendDirectReply('当前 Bot 已暂停执行，请在 Lody 中恢复后再试。', 'stopped');
-          } else {
-            await sendDirectReply(
-              'Bot 尚未配置可用的 Agent 运行时，请先在 Lody 中完成配置。',
-              'no-agent'
-            );
-          }
-          return;
-        }
-
-        const fireAckReaction = () => {
-          const ackEmoji = this.deps.registry.get(ref.pluginId)?.ackReactionEmoji;
-          if (!ackEmoji || !handle?.messenger?.addReaction || !ref.messageId) return;
-          void handle.messenger
-            .addReaction({ messageId: ref.messageId, emoji: ackEmoji })
-            .catch((error) => {
-              this.deps.logger.debug(
-                `[bot-connections] Failed to add inbound reaction on ${connectionId}: ${formatErrorMessage(error)}`
-              );
-            });
-        };
-
-        if (hasUserText || message.quotedMessage) {
-          fireAckReaction();
-        }
-
-        let effectiveMessage = message;
-        if (!message.quotedMessage && quoteMessageId && handle?.messenger?.getMessage) {
-          const quoted = await handle.messenger.getMessage(quoteMessageId).catch((error) => {
-            this.deps.logger.debug(
-              `[bot-connections] Failed to fetch quoted message ${quoteMessageId} on ${connectionId}: ${formatErrorMessage(error)}`
-            );
-            return undefined;
-          });
-          if (quoted) {
-            effectiveMessage = { ...message, quotedMessage: quoted };
-          }
-        }
-
-        if (!hasUserText && !effectiveMessage.quotedMessage) {
-          await sendDirectReply(emptyTextPrompt, 'empty-text');
-          return;
-        }
-        if (!hasUserText && !message.quotedMessage) {
-          fireAckReaction();
-        }
-
-        const effectiveBotId =
-          botId ??
-          (await resolveBotIdForSession(
-            this.deps.manager,
-            this.deps.workspaceId,
-            primarySessionId
-          ));
-        const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
-          connectionRow: row,
-          primaryMeta: primary.meta,
-          botId: effectiveBotId,
-          botName,
-          identity,
-          resolvedGroupTitle: recordedGroupTitle,
-          message: effectiveMessage,
-        });
-
-        const prompt = formatBotChannelMessagePrompt({
-          message: effectiveMessage,
-          verifiedOwner: isOwner,
-        });
-        const turnNow = this.deps.now();
-        const userTurnId = randomUUID();
-        const contextSessionId = ctxRow.context_session_id as SessionId;
-        const workItemId =
-          ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
-
-        let stagedInboundTurn = false;
-        let enqueued = false;
-        try {
-          if (effectiveBotId) {
-            await upsertBotWorkItemBestEffort({
-              manager: this.deps.manager,
-              workspaceId: this.deps.workspaceId,
-              botId: effectiveBotId,
-              workItemId,
-              logger: this.deps.logger,
-              tag: 'bot-connections',
-              updater: (existing) => ({
-                id: workItemId,
-                ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-                title: ctxRow.title,
-                stage: 'working',
-                origin: 'channel',
-                pluginId: ref.pluginId,
-                contextSessionId,
-                summary: summarizeSingleLine(
-                  effectiveMessage.text.trim() || effectiveMessage.quotedMessage?.text || '',
-                  240
-                ),
-                progressNote: `Processing ${providerLabel} message…`,
-                mode: existing?.mode ?? 'delegated',
-                createdAt: existing?.createdAt ?? turnNow,
-                updatedAt: turnNow,
-              }),
-            });
-          }
-
-          stageChannelInboundTurn(this.deps.connection, {
-            connectionId,
-            conversationKey: ref.conversationKey,
-            contextSessionId,
-            primarySessionId,
-            messageId: ref.messageId,
-            threadId: ref.threadId ?? null,
-            updateContextThreadId: true,
-            userTurnId,
-            workItemId,
-            now: turnNow,
-          });
-          stagedInboundTurn = true;
-
-          await enqueueBotSessionTurn({
-            manager: this.deps.manager,
-            sessionId: contextSessionId,
-            machineId: this.deps.machineId,
-            meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },
-            userId: ownerUserId,
-            prompt,
-            operationId: `channel:${connectionId}:${ref.messageId}`,
-            userTurnId,
-            now: turnNow,
-            historySource: { sessionId: primarySessionId, meta: primary.meta },
-            onEnqueued: () => {
-              enqueued = true;
-            },
-            enqueueSessionCheck: this.deps.enqueueSessionCheck,
-          });
-        } catch (error) {
-          if (!enqueued) {
-            releaseInboundEventDedup(
-              this.deps.connection,
-              connectionId,
-              dedupKeys,
-              this.deps.logger
-            );
-            if (stagedInboundTurn && this.deps.connection.raw.open) {
-              try {
-                this.deps.connection.withImmediate(() => {
-                  this.deps.connection.raw
-                    .prepare(
-                      `DELETE FROM bot_channel_inbound_turns
-                       WHERE context_session_id = ? AND user_turn_id = ?`
-                    )
-                    .run(contextSessionId, userTurnId);
-                });
-              } catch (cleanupError) {
-                this.deps.logger.debug(
-                  `[bot-connections] Failed to clean up staged inbound turn ${userTurnId}: ${formatErrorMessage(cleanupError)}`
-                );
-              }
-            }
-          }
-          throw error;
-        }
-      })()
+      })
     );
   }
 
-  private async ensureChannelContextSession(args: {
+  private async processConversationMessage(args: {
+    readonly connectionId: string;
+    readonly row: StoredConnectionRow;
+    readonly config: BotConnectionConfig;
+    readonly message: ExternalConversationMessage;
+    readonly dedupKeys: readonly string[];
+    readonly now: number;
+  }): Promise<void> {
+    const { connectionId, row, config, message, dedupKeys, now } = args;
+    const { ref } = message;
+    let stagedTurn: { contextSessionId: SessionId; userTurnId: string } | null = null;
+    let enqueued = false;
+    try {
+      const handle = this.activeHandles.get(connectionId);
+      const providerLabel = pluginDisplayName(this.deps.registry, ref.pluginId);
+      const preferQuoteReply =
+        (config.channel.replyToMessage || ref.chatType === 'group') && Boolean(ref.messageId);
+      const sendDirectReply = (text: string, idempotencySuffix: string) =>
+        sendDirectChannelReply(this.runtimeCtx, handle?.messenger, {
+          connectionId,
+          chatId: ref.chatId,
+          messageId: ref.messageId,
+          threadId: ref.threadId,
+          preferQuoteReply,
+          text,
+          idempotencySuffix,
+        });
+
+      const identity = findBoundIdentity(
+        this.deps.connection,
+        connectionId,
+        ref.senderId,
+        ref.tenantKey
+      );
+      if (identity && ref.chatType === 'p2p') {
+        updateBoundIdentityDmChat(this.deps.connection, identity, ref.chatId);
+      }
+
+      let recordedGroupTitle: string | undefined;
+      if (ref.chatType === 'group') {
+        recordedGroupTitle = await recordKnownGroup(this.deps.connection, handle, {
+          connectionId,
+          chatId: ref.chatId,
+          tenantKey: ref.tenantKey,
+          now,
+        });
+      }
+
+      const hasBoundOwner = listConnectionIdentities(this.deps.connection, connectionId).length > 0;
+      const isAuthorizedGroup =
+        ref.chatType === 'group' &&
+        hasBoundOwner &&
+        config.channel.allowedGroupIds.includes(ref.chatId);
+
+      if (!identity && !isAuthorizedGroup) {
+        if (ref.chatType === 'group') {
+          await sendDirectReply(
+            hasBoundOwner
+              ? `当前群聊尚未向群成员开放使用权限，请 Bot 管理员在 Lody → 连接器 → ${providerLabel} 中开启该群授权。`
+              : `请先在 ${providerLabel} 私聊中向我发送任意消息完成管理员身份绑定，绑定后即可在群聊中 @我 使用。`,
+            hasBoundOwner ? 'group-unauthorized' : 'group-pair-dm-only'
+          );
+          return;
+        }
+
+        const pairing = issueOrReusePairingCode(this.deps.connection, {
+          connectionId,
+          pluginId: ref.pluginId,
+          tenantKey: ref.tenantKey,
+          externalUserId: ref.senderId,
+          chatId: ref.chatId,
+          now,
+        });
+        await sendDirectReply(
+          [
+            '请先在 Lody 中完成身份绑定才能使用此 Bot。',
+            `配对码：${pairing.code}（10 分钟内有效）`,
+            `路径：打开 Lody → 当前 Bot → 右侧「连接器」→ ${providerLabel} → 输入配对码确认。`,
+          ].join('\n'),
+          'pair'
+        );
+        return;
+      }
+
+      let primarySessionId = row.bot_session_id as SessionId;
+      const botId = (row.bot_id as BotId | null) ?? null;
+      let ownerUserId = row.owner_user_id;
+      let botName = row.remote_bot_name || 'Bot';
+      if (botId) {
+        const bot = await readWorkspaceBotByIdFromRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          botId
+        );
+        if (!bot || bot.isArchived) {
+          await sendDirectReply('当前 Bot 已归档或不可用，请在 Lody 中检查状态。', 'archived');
+          return;
+        }
+        primarySessionId = bot.activeSessionId;
+        ownerUserId = bot.ownerUserId;
+        botName = bot.name || botName;
+      }
+
+      const isOwner = Boolean(
+        identity &&
+        identity.lody_user_id === ownerUserId &&
+        identity.lody_user_id === this.deps.userId
+      );
+      if (config.channel.accessPolicy === 'owner_only' && !isOwner && !isAuthorizedGroup) {
+        await sendDirectReply(
+          ref.chatType === 'group'
+            ? `当前群聊尚未向群成员开放使用权限，请 Bot 管理员在 Lody → 连接器 → ${providerLabel} 中开启该群授权。`
+            : `当前 ${providerLabel} 连接仅限 Bot 主人使用，未向其他成员开放执行权限。`,
+          'denied'
+        );
+        return;
+      }
+
+      if (message.messageType !== 'text') {
+        await sendDirectReply('当前渠道暂仅支持文字消息，请直接发送文字内容。', 'unsupported');
+        return;
+      }
+      const quoteMessageId =
+        ref.parentMessageId && ref.parentMessageId !== ref.messageId
+          ? ref.parentMessageId
+          : ref.rootMessageId && ref.rootMessageId !== ref.messageId
+            ? ref.rootMessageId
+            : undefined;
+      const hasUserText = Boolean(message.text.trim());
+      const emptyTextPrompt =
+        ref.chatType === 'group'
+          ? '请在 @我 时附带具体问题或指令。'
+          : '当前渠道暂仅支持文字消息，请直接发送文字内容。';
+      if (!hasUserText && !message.quotedMessage && !quoteMessageId) {
+        await sendDirectReply(emptyTextPrompt, 'empty-text');
+        return;
+      }
+
+      const primary = await resolveActivePrimaryBotSession(this.deps.manager, primarySessionId);
+      if (!primary.ok) {
+        if (primary.reason === 'archived') {
+          await sendDirectReply('当前 Bot 主对话已归档，请先在 Lody 中开启对话。', 'no-primary');
+        } else if (primary.reason === 'stopped') {
+          await sendDirectReply('当前 Bot 已暂停执行，请在 Lody 中恢复后再试。', 'stopped');
+        } else {
+          await sendDirectReply(
+            'Bot 尚未配置可用的 Agent 运行时，请先在 Lody 中完成配置。',
+            'no-agent'
+          );
+        }
+        return;
+      }
+
+      const fireAckReaction = () => {
+        const ackEmoji = this.deps.registry.get(ref.pluginId)?.ackReactionEmoji;
+        if (!ackEmoji || !handle?.messenger?.addReaction || !ref.messageId) return;
+        void handle.messenger
+          .addReaction({ messageId: ref.messageId, emoji: ackEmoji })
+          .catch((error) => {
+            this.deps.logger.debug(
+              `[bot-connections] Failed to add inbound reaction on ${connectionId}: ${formatErrorMessage(error)}`
+            );
+          });
+      };
+
+      if (hasUserText || message.quotedMessage) {
+        fireAckReaction();
+      }
+
+      let effectiveMessage = message;
+      if (!message.quotedMessage && quoteMessageId && handle?.messenger?.getMessage) {
+        const quoted = await handle.messenger.getMessage(quoteMessageId).catch((error) => {
+          this.deps.logger.debug(
+            `[bot-connections] Failed to fetch quoted message ${quoteMessageId} on ${connectionId}: ${formatErrorMessage(error)}`
+          );
+          return undefined;
+        });
+        if (quoted) {
+          effectiveMessage = { ...message, quotedMessage: quoted };
+        }
+      }
+
+      if (!hasUserText && !effectiveMessage.quotedMessage) {
+        await sendDirectReply(emptyTextPrompt, 'empty-text');
+        return;
+      }
+      if (!hasUserText && !message.quotedMessage) {
+        fireAckReaction();
+      }
+
+      const latestRow = this.getRow(connectionId);
+      if (!latestRow || !latestRow.enabled) return;
+
+      const effectiveBotId =
+        botId ??
+        (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
+      const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
+        connectionRow: latestRow,
+        primaryMeta: primary.meta,
+        botId: effectiveBotId,
+        botName,
+        identity,
+        resolvedGroupTitle: recordedGroupTitle,
+        message: effectiveMessage,
+      });
+
+      const prompt = formatBotChannelMessagePrompt({
+        message: effectiveMessage,
+        verifiedOwner: isOwner,
+      });
+      const turnNow = this.deps.now();
+      const userTurnId = randomUUID();
+      const contextSessionId = ctxRow.context_session_id as SessionId;
+      const workItemId =
+        ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
+
+      if (effectiveBotId) {
+        await upsertBotWorkItemBestEffort({
+          manager: this.deps.manager,
+          workspaceId: this.deps.workspaceId,
+          botId: effectiveBotId,
+          workItemId,
+          logger: this.deps.logger,
+          tag: 'bot-connections',
+          updater: (existing) => ({
+            id: workItemId,
+            ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+            title: ctxRow.title,
+            stage: 'working',
+            origin: 'channel',
+            pluginId: ref.pluginId,
+            contextSessionId,
+            summary: summarizeSingleLine(
+              effectiveMessage.text.trim() || effectiveMessage.quotedMessage?.text || '',
+              240
+            ),
+            progressNote: `Processing ${providerLabel} message…`,
+            mode: existing?.mode ?? 'delegated',
+            createdAt: existing?.createdAt ?? turnNow,
+            updatedAt: turnNow,
+          }),
+        });
+      }
+
+      stageChannelInboundTurn(this.deps.connection, {
+        connectionId,
+        conversationKey: ref.conversationKey,
+        contextSessionId,
+        primarySessionId,
+        messageId: ref.messageId,
+        threadId: ref.threadId ?? null,
+        updateContextThreadId: true,
+        userTurnId,
+        workItemId,
+        now: turnNow,
+      });
+      stagedTurn = { contextSessionId, userTurnId };
+
+      await enqueueBotSessionTurn({
+        manager: this.deps.manager,
+        sessionId: contextSessionId,
+        machineId: this.deps.machineId,
+        meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },
+        userId: ownerUserId,
+        prompt,
+        operationId: `channel:${connectionId}:${ref.messageId}`,
+        userTurnId,
+        now: turnNow,
+        historySource: { sessionId: primarySessionId, meta: primary.meta },
+        onEnqueued: () => {
+          enqueued = true;
+        },
+        enqueueSessionCheck: this.deps.enqueueSessionCheck,
+      });
+    } catch (error) {
+      if (!enqueued) {
+        releaseInboundEventDedup(this.deps.connection, connectionId, dedupKeys, this.deps.logger);
+        if (stagedTurn && this.deps.connection.raw.open) {
+          const turnToDelete = stagedTurn;
+          try {
+            this.deps.connection.withImmediate(() => {
+              this.deps.connection.raw
+                .prepare(
+                  `DELETE FROM bot_channel_inbound_turns
+                   WHERE context_session_id = ? AND user_turn_id = ?`
+                )
+                .run(turnToDelete.contextSessionId, turnToDelete.userTurnId);
+            });
+          } catch (cleanupError) {
+            this.deps.logger.debug(
+              `[bot-connections] Failed to clean up staged inbound turn ${turnToDelete.userTurnId}: ${formatErrorMessage(cleanupError)}`
+            );
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
+  private ensureChannelContextSession(args: {
+    connectionRow: StoredConnectionRow;
+    primaryMeta: SessionMeta;
+    botId: BotId | null;
+    botName: string;
+    identity?: StoredIdentityRow;
+    resolvedGroupTitle?: string;
+    message: ExternalConversationMessage;
+  }): Promise<{ ctxRow: StoredChannelContextRow; contextMeta: SessionMeta }> {
+    return withKeyedLock(
+      this.conversationLocks,
+      `${args.connectionRow.id}:${args.message.ref.conversationKey}`,
+      () => this.ensureChannelContextSessionUnlocked(args)
+    );
+  }
+
+  private async ensureChannelContextSessionUnlocked(args: {
     connectionRow: StoredConnectionRow;
     primaryMeta: SessionMeta;
     botId: BotId | null;

@@ -1,30 +1,28 @@
 import * as stylex from '@stylexjs/stylex';
-import type { BotCollabRequestDoc, BotCollabRequestNoticeMeta } from '@lody/shared';
+import {
+  findPrimaryWorkspaceBot,
+  toRequesterVisibleCollabStatus,
+  type BotCollabRequestNoticeMeta,
+} from '@lody/shared';
 import { Button } from '@lody/ui/button';
-import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
-import { useAtomValue } from 'jotai';
-import { AlertCircle, CheckCircle2, Clock, XCircle } from 'lucide-react';
-import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import {
   useWorkspaceBotById,
   useWorkspaceBotCollabRequest,
+  useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { toast } from '@/lib/toast';
-import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
-
-const PENDING_BG = `color-mix(in oklab, transparent, ${colors.warning} 12%)`;
-const SUCCESS_BG = `color-mix(in oklab, transparent, ${colors.success} 12%)`;
-const DANGER_BG = `color-mix(in oklab, transparent, ${colors.destructive} 12%)`;
-const RUNNING_BG = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import {
+  BotCollabStatusBadge,
+  formatCollabOutcomeCopy,
+  useCancelBotCollabRequest,
+} from './bot-collab-shared';
 
 const styles = stylex.create({
   card: {
@@ -74,38 +72,6 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
-  },
-  statusBadge: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 4,
-    paddingBlock: 2,
-    paddingInline: 8,
-    borderRadius: radius.full,
-    fontSize: textScale.captionSize,
-    lineHeight: textScale.captionLeading,
-    fontWeight: 600,
-    flexShrink: 0,
-  },
-  badgePending: {
-    backgroundColor: PENDING_BG,
-    color: colors.warning,
-  },
-  badgeRunning: {
-    backgroundColor: RUNNING_BG,
-    color: colors.accent,
-  },
-  badgeCompleted: {
-    backgroundColor: SUCCESS_BG,
-    color: colors.success,
-  },
-  badgeRejected: {
-    backgroundColor: DANGER_BG,
-    color: colors.destructive,
-  },
-  badgeMuted: {
-    backgroundColor: colors.secondaryBackground,
-    color: colors.secondaryLabel,
   },
   promptSnippet: {
     fontSize: textScale.footnoteSize,
@@ -164,12 +130,12 @@ interface BotCollabRequestCardProps {
  */
 export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   const { t } = useTranslation();
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const { members } = useWorkspaceMembers();
+  const { allBots } = useWorkspaceBotsCatalog();
   const liveRequest = useWorkspaceBotCollabRequest(meta.toBotId, meta.requestId);
   const targetBot = useWorkspaceBotById(meta.toBotId);
-  const [cancelling, setCancelling] = useState(false);
+  const { cancelRequest, cancellingId, canCancel: runtimeCanCancel } = useCancelBotCollabRequest();
 
   const isIncoming =
     meta.direction === 'incoming' ||
@@ -193,9 +159,13 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     senderUserId ||
     targetName;
 
-  // Never expose `draft_ready` to the requester — treat it as still processing until owner confirms send.
-  const rawStatus = liveRequest?.status ?? meta.status ?? 'pending';
-  const visibleStatus = rawStatus === 'draft_ready' ? 'running' : rawStatus;
+  const requesterBot =
+    isIncoming && senderUserId ? findPrimaryWorkspaceBot(allBots, senderUserId) : null;
+  const avatarUrl = isIncoming ? requesterBot?.avatarUrl : targetBot?.avatarUrl;
+
+  const visibleStatus = toRequesterVisibleCollabStatus(
+    liveRequest?.status ?? meta.status ?? 'pending'
+  );
   const replyText =
     (liveRequest?.status === 'completed' ? liveRequest.replyText : undefined) ?? meta.replyText;
   const rejectionReason =
@@ -204,33 +174,25 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
       : undefined) ?? meta.rejectionReason;
   const errorText =
     (liveRequest?.status === 'failed' ? liveRequest.error : undefined) ?? meta.error;
+  const outcomeCopy =
+    visibleStatus === 'rejected' || visibleStatus === 'failed' || visibleStatus === 'cancelled'
+      ? formatCollabOutcomeCopy({
+          status: visibleStatus,
+          isIncoming,
+          targetName,
+          rejectionReason,
+          errorText,
+          t,
+        })
+      : null;
 
   const canCancel =
     !isIncoming &&
     visibleStatus === 'pending' &&
-    Boolean(liveRequest && runtime && currentUserId && liveRequest.fromUserId === currentUserId);
-
-  const handleCancel = async () => {
-    if (!liveRequest || liveRequest.status !== 'pending' || !runtime || cancelling) return;
-    setCancelling(true);
-    try {
-      const now = Date.now();
-      const cancelled: BotCollabRequestDoc = {
-        ...liveRequest,
-        status: 'cancelled',
-        completedAt: now,
-        updatedAt: now,
-      };
-      await writeWorkspaceBotCollabRequest(runtime, cancelled);
-    } catch (error) {
-      toast.error(
-        t('bot.collab.cancelFailed', 'Failed to cancel request'),
-        error instanceof Error ? { description: error.message } : undefined
-      );
-    } finally {
-      setCancelling(false);
-    }
-  };
+    Boolean(
+      liveRequest && runtimeCanCancel && currentUserId && liveRequest.fromUserId === currentUserId
+    );
+  const cancelling = cancellingId === liveRequest?.id;
 
   return (
     <div
@@ -243,12 +205,12 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.titleRow)}>
           <img
-            src={targetBot?.avatarUrl || coordinatorIdleAvatarUrl}
+            src={avatarUrl || coordinatorIdleAvatarUrl}
             alt=""
             width={22}
             height={22}
             draggable={false}
-            {...stylex.props(styles.avatar, Boolean(targetBot?.avatarUrl) && styles.avatarCover)}
+            {...stylex.props(styles.avatar, Boolean(avatarUrl) && styles.avatarCover)}
           />
           <span {...stylex.props(styles.title)}>
             {isIncoming
@@ -259,36 +221,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           </span>
         </div>
 
-        {visibleStatus === 'pending' ? (
-          <span {...stylex.props(styles.statusBadge, styles.badgePending)}>
-            <Clock size={11} aria-hidden="true" />
-            {t('bot.collab.statusPending', 'Waiting for approval')}
-          </span>
-        ) : visibleStatus === 'running' ? (
-          <span {...stylex.props(styles.statusBadge, styles.badgeRunning)}>
-            <Spinner size="small" />
-            {t('bot.collab.statusRunning', 'Approved · Processing')}
-          </span>
-        ) : visibleStatus === 'completed' ? (
-          <span {...stylex.props(styles.statusBadge, styles.badgeCompleted)}>
-            <CheckCircle2 size={11} aria-hidden="true" />
-            {t('bot.collab.statusCompleted', 'Replied')}
-          </span>
-        ) : visibleStatus === 'rejected' ? (
-          <span {...stylex.props(styles.statusBadge, styles.badgeRejected)}>
-            <XCircle size={11} aria-hidden="true" />
-            {t('bot.collab.statusRejected', 'Declined')}
-          </span>
-        ) : visibleStatus === 'failed' ? (
-          <span {...stylex.props(styles.statusBadge, styles.badgeRejected)}>
-            <AlertCircle size={11} aria-hidden="true" />
-            {t('bot.collab.statusFailed', 'Failed')}
-          </span>
-        ) : (
-          <span {...stylex.props(styles.statusBadge, styles.badgeMuted)}>
-            {t('bot.collab.statusCancelled', 'Cancelled')}
-          </span>
-        )}
+        <BotCollabStatusBadge status={visibleStatus} />
       </div>
 
       {isIncoming ? <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div> : null}
@@ -306,33 +239,8 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
             </div>
           </div>
         ) : null
-      ) : visibleStatus === 'rejected' ? (
-        <div {...stylex.props(styles.statusNote)}>
-          {isIncoming
-            ? rejectionReason
-              ? t('bot.collab.incomingRejectedWithReason', 'You declined: {{reason}}', {
-                  reason: rejectionReason,
-                })
-              : t('bot.collab.incomingRejectedDefault', 'You declined this request.')
-            : rejectionReason
-              ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
-                  name: targetName,
-                  reason: rejectionReason,
-                })
-              : t(
-                  'bot.collab.rejectedDefault',
-                  '{{name}} declined this request. Their assistant did not run or read any private data.',
-                  { name: targetName }
-                )}
-        </div>
-      ) : visibleStatus === 'failed' ? (
-        <div {...stylex.props(styles.statusNote)}>
-          {errorText || t('bot.collab.failedDefault', 'The request could not be completed.')}
-        </div>
-      ) : visibleStatus === 'cancelled' ? (
-        <div {...stylex.props(styles.statusNote)}>
-          {t('bot.collab.cancelledDefault', 'You cancelled this request before approval.')}
-        </div>
+      ) : outcomeCopy !== null ? (
+        <div {...stylex.props(styles.statusNote)}>{outcomeCopy}</div>
       ) : !isIncoming ? (
         <>
           <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div>
@@ -350,12 +258,12 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
                     { name: targetName }
                   )}
             </span>
-            {canCancel ? (
+            {canCancel && liveRequest ? (
               <Button
                 size="small"
                 variant="ghost"
                 disabled={cancelling}
-                onClick={() => void handleCancel()}
+                onClick={() => void cancelRequest(liveRequest)}
               >
                 {t('bot.collab.cancelAction', 'Cancel')}
               </Button>

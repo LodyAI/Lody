@@ -1,8 +1,8 @@
 import {
   canManageWorkspaceBot,
+  toRequesterVisibleCollabStatus,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
-  type SessionBotRequestsResponse,
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
@@ -15,25 +15,17 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-request-send';
+import {
+  cancelBotCollabRequest,
+  sendBotCollabRequestAction,
+} from '@/components/bot/bot-collab-shared';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
-import { toast } from '@/lib/toast';
-import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxAction, InboxItem } from '../types';
-import { extractActiveSessionIdFromPathname } from './shared';
-
-const firstLineSnippet = (raw: string, maxChars = 120): string => {
-  const first =
-    raw
-      .split('\n')
-      .map((line) => line.replace(/[*_`#>]/g, '').trim())
-      .find(Boolean) ?? raw.trim();
-  return first.length > maxChars ? `${first.slice(0, maxChars).trimEnd()}…` : first;
-};
+import { extractActiveSessionIdFromPathname, firstMarkdownLine } from './shared';
 
 /**
  * Workspace-level Inbox source for cross-member Bot `@` collaboration requests:
@@ -68,48 +60,15 @@ export function BotCollabInboxSource() {
   const sendCollabAction = useCallback(
     async (bot: WorkspaceBot, action: BotCollabRequestAction) => {
       if (!workspaceId) return;
-      const res = await sendLocalSessionControl({
-        type: 'session/bot-requests',
-        machineId: bot.machineId,
-        workspaceId,
-        sessionId: bot.activeSessionId,
-        action,
-      });
-      if (!res.ok) {
-        toast.error(t('bot.collab.actionFailed', 'Action failed'), {
-          description: res.error,
-        });
-        return;
-      }
-      const reply = res.responses.find(
-        (item): item is SessionBotRequestsResponse => item.type === 'session/bot-requests_response'
-      );
-      if (!reply?.ok) {
-        toast.error(t('bot.collab.actionFailed', 'Action failed'), {
-          description: reply?.error,
-        });
-      }
+      await sendBotCollabRequestAction({ bot, workspaceId, action, t });
     },
     [t, workspaceId]
   );
 
   const cancelOutgoingRequest = useCallback(
     async (req: BotCollabRequestDoc) => {
-      if (!runtime || req.status !== 'pending') return;
-      try {
-        const now = Date.now();
-        await writeWorkspaceBotCollabRequest(runtime, {
-          ...req,
-          status: 'cancelled',
-          completedAt: now,
-          updatedAt: now,
-        });
-      } catch (error) {
-        toast.error(
-          t('bot.collab.cancelFailed', 'Failed to cancel request'),
-          error instanceof Error ? { description: error.message } : undefined
-        );
-      }
+      if (!runtime) return;
+      await cancelBotCollabRequest(runtime, req, t);
     },
     [runtime, t]
   );
@@ -262,7 +221,7 @@ export function BotCollabInboxSource() {
         if (req.fromUserId !== currentUserId) continue;
         if (req.status === 'cancelled') continue;
         // Never leak owner-private `draft_ready` to the requester.
-        const visibleStatus = req.status === 'draft_ready' ? 'running' : req.status;
+        const visibleStatus = toRequesterVisibleCollabStatus(req.status);
 
         const targetOwnerName =
           resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
@@ -326,7 +285,7 @@ export function BotCollabInboxSource() {
               : t('bot.collab.statusFailed', 'Failed');
         const outcomeTitle =
           req.status === 'completed'
-            ? firstLineSnippet(req.replyText)
+            ? firstMarkdownLine(req.replyText, 120) || req.replyText.trim()
             : req.status === 'rejected'
               ? req.rejectionReason
                 ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {

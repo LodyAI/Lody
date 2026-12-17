@@ -49,8 +49,8 @@ type DirectColleagueBotRequestMatch = {
 };
 
 /**
- * Detects a direct `@ColleaguePrimaryBot <question>` message sent from any chat
- * composer (Bot or ordinary session).
+ * Detects a direct `@ColleaguePrimaryBot <question>` message sent from the
+ * user's own Primary Bot composer.
  *
  * Matches ONLY when:
  * - There are no attachments (so file-heavy multi-step prompts keep their normal agent path).

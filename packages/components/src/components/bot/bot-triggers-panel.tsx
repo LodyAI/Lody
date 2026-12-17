@@ -27,6 +27,7 @@ import {
   type BotTriggerDeliveryTarget,
   type BotTriggerDoc,
   type BotTriggerPolicyMode,
+  type BotTriggerUpsertPayload,
   type GitHubTriggerEventKind,
   type MachineId,
   type ScheduleRecurrence,
@@ -48,7 +49,6 @@ import {
   AlertCircle,
   ArrowLeft,
   Bell,
-  CalendarClock,
   Check,
   ChevronRight,
   KeyRound,
@@ -82,6 +82,7 @@ import {
   scheduleRowTimeZone,
 } from '@/components/schedules/schedule-format';
 import { ScheduleRecurrenceEditor } from '@/components/schedules/schedule-recurrence-editor';
+import { usePoll } from '@/hooks/use-poll';
 import { useSchedules } from '@/hooks/use-schedules';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
@@ -91,18 +92,21 @@ import {
   useWorkspaceBotTriggers,
 } from '@/hooks/use-workspace-bots-catalog';
 import { feishuConnectionUiPlugin, type ConnectionPluginUiDefinition } from './feishu-connector-ui';
+import {
+  connectorStyles,
+  getStatusPillToneStyle,
+  resolveConnectionStatus,
+  runWithBusy,
+  runWithSaving,
+  type ConnectorItemStatus,
+  type ConnectorItemStatusTone,
+} from './bot-connector-shared';
+import { ConnectorBrandLogo } from './connector-brand-logo';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
+import { openScheduleRepository } from '@/lib/schedule-repository-client';
 import { toast } from '@/lib/toast';
-
-const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
-const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 40%)`;
-const SUCCESS_SOFT = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
-const WARNING_SOFT = `color-mix(in oklab, transparent, ${colors.warning} 15%)`;
-const DANGER_SOFT = `color-mix(in oklab, transparent, ${colors.destructive} 14%)`;
-const SUBTLE_FILL = `color-mix(in oklab, transparent, ${colors.label} 4.5%)`;
-const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 8%)`;
 
 const styles = stylex.create({
   panel: {
@@ -146,7 +150,6 @@ const styles = stylex.create({
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
     color: colors.label,
     cursor: 'pointer',
     flexShrink: 0,
@@ -189,9 +192,6 @@ const styles = stylex.create({
     borderRadius: radius.medium,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
-    color: colors.accent,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 500,
@@ -200,32 +200,15 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
 
-  bodyScroll: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
-    padding: space[3],
-    overflowY: 'auto',
-    flex: 1,
-    minHeight: 0,
-  },
-
   mountedList: {
     display: 'flex',
     flexDirection: 'column',
     gap: 10,
   },
   connectorCard: {
-    display: 'flex',
-    flexDirection: 'column',
     gap: space[2],
     paddingBlock: 11,
     paddingInline: space[3],
-    borderRadius: radius.large,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
   },
   connectorCardPaused: {
     opacity: 0.72,
@@ -288,7 +271,7 @@ const styles = stylex.create({
   connectorError: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 4,
+    gap: space[1],
     fontSize: 11,
     lineHeight: '1.4',
     color: colors.destructive,
@@ -300,9 +283,6 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[2],
     paddingTop: space[1.5],
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: `color-mix(in oklab, transparent, ${colors.separator} 60%)`,
   },
   connectorActions: {
     display: 'flex',
@@ -315,38 +295,16 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 5,
     height: 24,
-    paddingInline: 8,
+    paddingInline: space[2],
     borderRadius: radius.full,
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
     fontSize: 11,
     fontWeight: 500,
     cursor: 'pointer',
     whiteSpace: 'nowrap',
-  },
-  policyChipDelegate: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
-    color: colors.accent,
-  },
-  iconActionBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 26,
-    height: 26,
-    borderRadius: radius.medium,
-    borderWidth: 0,
-    backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
-    color: colors.secondaryLabel,
-    cursor: 'pointer',
-  },
-  iconActionDanger: {
-    color: { default: colors.secondaryLabel, ':hover': colors.destructive },
-    backgroundColor: { default: 'transparent', ':hover': DANGER_SOFT },
   },
 
   emptyBox: {
@@ -371,7 +329,6 @@ const styles = stylex.create({
     width: 40,
     height: 40,
     borderRadius: radius.large,
-    backgroundColor: SUBTLE_FILL,
     color: colors.secondaryLabel,
   },
   emptyText: {
@@ -393,20 +350,16 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     justifyContent: 'space-between',
     gap: 10,
-    padding: 12,
+    padding: space[3],
     borderRadius: radius.large,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: { default: colors.separator, ':hover': ACCENT_BORDER },
-    backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_FILL },
     textAlign: 'left',
     cursor: 'pointer',
     transitionProperty: 'border-color, background-color',
     transitionDuration: '140ms',
   },
   pluginCardDisabled: {
-    borderColor: { default: colors.separator, ':hover': colors.separator },
-    backgroundColor: { default: colors.elevatedBackground, ':hover': colors.elevatedBackground },
     opacity: 0.68,
     cursor: 'default',
   },
@@ -424,7 +377,6 @@ const styles = stylex.create({
     width: 36,
     height: 36,
     borderRadius: radius.medium,
-    backgroundColor: SUBTLE_FILL,
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
@@ -433,44 +385,6 @@ const styles = stylex.create({
   logoTileSmall: {
     width: 32,
     height: 32,
-  },
-  statusPill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    height: 20,
-    paddingInline: 7,
-    borderRadius: radius.full,
-    backgroundColor: SUBTLE_FILL,
-    color: colors.secondaryLabel,
-    fontSize: 11,
-    lineHeight: '1',
-    fontWeight: 500,
-    whiteSpace: 'nowrap',
-    flexShrink: 0,
-  },
-  statusPillSuccess: {
-    backgroundColor: SUCCESS_SOFT,
-    color: colors.success,
-  },
-  statusPillAccent: {
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-  },
-  statusPillWarn: {
-    backgroundColor: WARNING_SOFT,
-    color: colors.warning,
-  },
-  statusPillDanger: {
-    backgroundColor: DANGER_SOFT,
-    color: colors.destructive,
-  },
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: radius.full,
-    backgroundColor: 'currentColor',
-    flexShrink: 0,
   },
   pluginCardBody: {
     display: 'flex',
@@ -497,32 +411,6 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
 
-  formStack: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 14,
-  },
-  fieldBlock: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[1.5],
-  },
-  fieldLabel: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    fontWeight: 600,
-    color: colors.label,
-  },
-  fieldHint: {
-    fontSize: 11,
-    lineHeight: '1.4',
-    color: colors.secondaryLabel,
-  },
-  chipRow: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
   manualTargetRow: {
     display: 'flex',
     alignItems: 'center',
@@ -533,38 +421,16 @@ const styles = stylex.create({
     flex: 1,
     minWidth: 0,
   },
-  selectChip: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 5,
-    height: 26,
-    paddingInline: 9,
-    borderRadius: radius.full,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_HOVER },
-    color: colors.secondaryLabel,
-    fontSize: 12,
-    cursor: 'pointer',
-  },
-  selectChipActive: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
-    color: colors.accent,
-    fontWeight: 500,
-  },
   templateChip: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 4,
-    paddingBlock: 4,
-    paddingInline: 8,
+    gap: space[1],
+    paddingBlock: space[1],
+    paddingInline: space[2],
     borderRadius: radius.medium,
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: { default: SUBTLE_FILL, ':hover': SUBTLE_HOVER },
     color: colors.secondaryLabel,
     fontSize: 11,
     cursor: 'pointer',
@@ -597,13 +463,8 @@ const styles = stylex.create({
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor: colors.separator,
-    backgroundColor: { default: colors.elevatedBackground, ':hover': SUBTLE_FILL },
     textAlign: 'left',
     cursor: 'pointer',
-  },
-  modeCardSelected: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
   },
   modeCardHeader: {
     display: 'flex',
@@ -627,112 +488,8 @@ const styles = stylex.create({
   },
   recurrenceBox: {
     padding: 10,
-    borderRadius: radius.large,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
-  },
-  footerBar: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: space[2],
-    paddingBlock: 10,
-    paddingInline: space[3],
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
-    flexShrink: 0,
   },
 });
-
-export function ConnectorBrandLogo({
-  pluginId,
-  size = 20,
-}: {
-  pluginId: ConnectorPluginId;
-  size?: number;
-}) {
-  switch (pluginId) {
-    case 'schedule':
-      return <CalendarClock size={size} style={{ color: '#6366F1' }} />;
-    case 'github':
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
-        </svg>
-      );
-    case 'linear':
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="9.5" stroke="#5E6AD2" strokeWidth="2" />
-          <path
-            d="M4.8 14.8 9.2 19.2M3.6 10.7 13.3 20.4M6.2 6.2 17.8 17.8"
-            stroke="#5E6AD2"
-            strokeWidth="1.9"
-            strokeLinecap="round"
-          />
-        </svg>
-      );
-    case 'slack':
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="13" y="3" width="3.6" height="8.5" rx="1.8" fill="#2EB67D" />
-          <circle cx="18.8" cy="9.7" r="1.8" fill="#2EB67D" />
-          <rect x="12.5" y="13" width="8.5" height="3.6" rx="1.8" fill="#ECB22E" />
-          <circle cx="14.3" cy="18.8" r="1.8" fill="#ECB22E" />
-          <rect x="7.4" y="12.5" width="3.6" height="8.5" rx="1.8" fill="#E01E5A" />
-          <circle cx="5.2" cy="14.3" r="1.8" fill="#E01E5A" />
-          <rect x="3" y="7.4" width="8.5" height="3.6" rx="1.8" fill="#36C5F0" />
-          <circle cx="9.7" cy="5.2" r="1.8" fill="#36C5F0" />
-        </svg>
-      );
-    case 'gmail':
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M3 7.2V18a1.8 1.8 0 0 0 1.8 1.8h2.2V10.6L12 14.3l5-3.7v9.2h2.2A1.8 1.8 0 0 0 21 18V7.2a2 2 0 0 0-3.2-1.6L12 9.9 6.2 5.6A2 2 0 0 0 3 7.2Z"
-            fill="#EA4335"
-          />
-          <path d="M3 7.2V18a1.8 1.8 0 0 0 1.8 1.8H7V10.6L3 7.6V7.2Z" fill="#4285F4" />
-          <path d="M21 7.2V18a1.8 1.8 0 0 1-1.8 1.8H17V10.6l4-3v-.4Z" fill="#34A853" />
-        </svg>
-      );
-    case 'feishu':
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M4.2 5.4c2.7 1.3 6.2 3.4 9.5 6.3l-4.2 3.2c-2.6-2.4-4.4-5.4-5.3-9.5Z"
-            fill="#00D6B9"
-          />
-          <path
-            d="M19.8 6.8c-2.8 1.5-5.9 3.6-8.7 6.4l3.5 3.6c2.6-2.8 4.4-6.1 5.2-10Z"
-            fill="#3370FF"
-          />
-          <path
-            d="M9.5 14.9 14.6 16.8c-1.8 1.5-4.3 2.5-7.4 2.8 1-1.6 1.8-3.1 2.3-4.7Z"
-            fill="#1456F0"
-          />
-        </svg>
-      );
-    case 'webhook':
-      return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="6.5" r="2.8" stroke="#F59E0B" strokeWidth="2" />
-          <circle cx="6.8" cy="16.5" r="2.8" stroke="#F59E0B" strokeWidth="2" />
-          <circle cx="17.2" cy="16.5" r="2.8" stroke="#F59E0B" strokeWidth="2" />
-          <path
-            d="M10.5 8.9 7.9 13.9M13.5 8.9l2.6 5M9.6 16.5h4.8"
-            stroke="#F59E0B"
-            strokeWidth="2"
-            strokeLinecap="round"
-          />
-        </svg>
-      );
-  }
-}
 
 type PanelView =
   | { kind: 'list' }
@@ -744,14 +501,6 @@ type PanelView =
       existingConnection?: BotConnectionDoc;
     }
   | { kind: 'connection_detail'; connectionId: string };
-
-type ConnectorItemStatusTone = 'success' | 'accent' | 'warning' | 'danger' | 'muted';
-
-type ConnectorItemStatus = {
-  readonly label: string;
-  readonly tone: ConnectorItemStatusTone;
-  readonly detail?: string;
-};
 
 type RoleOption = {
   readonly id: string;
@@ -772,10 +521,6 @@ interface ConnectorPluginFormProps {
   ) => Promise<SessionBotTriggersResponse | null>;
   readonly onSaved: () => void;
   readonly onCancel: () => void;
-  readonly renderPermissionModeCards: (
-    selected: BotTriggerPolicyMode,
-    onSelect: (next: BotTriggerPolicyMode) => void
-  ) => ReactNode;
 }
 
 interface ConnectorPluginUiDefinition {
@@ -805,14 +550,14 @@ function AllowedRolesField({
   const { t } = useTranslation();
   if (policyMode !== 'auto_delegate' || roles.length === 0) return null;
   return (
-    <div {...stylex.props(styles.fieldBlock)}>
-      <span {...stylex.props(styles.fieldLabel)}>
+    <div {...stylex.props(connectorStyles.fieldBlock)}>
+      <span {...stylex.props(connectorStyles.fieldLabel)}>
         {t(
           'bot.triggers.policy.allowedRolesLabel',
           'Restrict Auto-Delegated Agent Roles (Optional)'
         )}
       </span>
-      <div {...stylex.props(styles.chipRow)}>
+      <div {...stylex.props(connectorStyles.chipRow)}>
         {roles.map((role) => {
           const selected = selectedIds.includes(role.id);
           return (
@@ -824,7 +569,10 @@ function AllowedRolesField({
                   selected ? selectedIds.filter((id) => id !== role.id) : [...selectedIds, role.id]
                 )
               }
-              {...stylex.props(styles.selectChip, selected && styles.selectChipActive)}
+              {...stylex.props(
+                connectorStyles.selectChip,
+                selected && connectorStyles.selectChipActive
+              )}
             >
               {selected ? <Check size={12} /> : null}
               {role.name}
@@ -903,17 +651,17 @@ function DeliveryTargetsField({
   );
 
   return (
-    <div {...stylex.props(styles.fieldBlock)}>
-      <span {...stylex.props(styles.fieldLabel)}>
+    <div {...stylex.props(connectorStyles.fieldBlock)}>
+      <span {...stylex.props(connectorStyles.fieldLabel)}>
         {t('bot.triggers.delivery.label', 'Also Send Summary To (Optional)')}
       </span>
-      <span {...stylex.props(styles.fieldHint)}>
+      <span {...stylex.props(connectorStyles.fieldHint)}>
         {t(
           'bot.triggers.delivery.hint',
           'Forward the trigger summary directly to connected IM groups or your DM without interrupting your main chat.'
         )}
       </span>
-      <div {...stylex.props(styles.chipRow)}>
+      <div {...stylex.props(connectorStyles.chipRow)}>
         {connections.map((conn) => {
           const dmTarget: BotTriggerDeliveryTarget = {
             kind: 'connection_owner_dm',
@@ -926,7 +674,10 @@ function DeliveryTargetsField({
               <button
                 type="button"
                 onClick={() => toggleTarget(dmTarget)}
-                {...stylex.props(styles.selectChip, dmSelected && styles.selectChipActive)}
+                {...stylex.props(
+                  connectorStyles.selectChip,
+                  dmSelected && connectorStyles.selectChipActive
+                )}
               >
                 {dmSelected ? <Check size={12} /> : <MessageSquare size={12} />}
                 {`${conn.title} · ${t('bot.triggers.delivery.ownerDm', 'Owner DM')}`}
@@ -947,7 +698,10 @@ function DeliveryTargetsField({
                     key={`${conn.id}:${group.chatId}`}
                     type="button"
                     onClick={() => toggleTarget(groupTarget)}
-                    {...stylex.props(styles.selectChip, selected && styles.selectChipActive)}
+                    {...stylex.props(
+                      connectorStyles.selectChip,
+                      selected && connectorStyles.selectChipActive
+                    )}
                   >
                     {selected ? <Check size={12} /> : <MessageSquare size={12} />}
                     {showConnPrefix ? `${conn.title} · ${groupLabel}` : groupLabel}
@@ -962,7 +716,7 @@ function DeliveryTargetsField({
             key={`extra:${target.connectionId}:${target.chatId}`}
             type="button"
             onClick={() => toggleTarget(target)}
-            {...stylex.props(styles.selectChip, styles.selectChipActive)}
+            {...stylex.props(connectorStyles.selectChip, connectorStyles.selectChipActive)}
           >
             <Check size={12} />
             {target.label?.trim() || maskExternalId(target.chatId)}
@@ -1003,9 +757,80 @@ function DeliveryTargetsField({
   );
 }
 
-function GitHubConnectorForm({
+function PermissionModeCards({
+  selected,
+  onSelect,
+}: {
+  selected: BotTriggerPolicyMode;
+  onSelect: (next: BotTriggerPolicyMode) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(connectorStyles.fieldBlock)}>
+      <span {...stylex.props(connectorStyles.fieldLabel)}>
+        {t('bot.triggers.policy.label', 'Execution & Delegation Policy')}
+      </span>
+      <div {...stylex.props(styles.modeGrid)}>
+        <button
+          type="button"
+          onClick={() => onSelect('summarize_and_notify')}
+          {...stylex.props(
+            styles.modeCard,
+            connectorStyles.hoverSubtleFill,
+            selected === 'summarize_and_notify' && connectorStyles.accentSelected
+          )}
+        >
+          <div {...stylex.props(styles.modeCardHeader)}>
+            <span {...stylex.props(styles.modeCardTitle)}>
+              <Bell size={14} />
+              {t('bot.triggers.policy.notifyTitle', 'Summarize & Notify Only')}
+            </span>
+            {selected === 'summarize_and_notify' ? <Check size={14} /> : null}
+          </div>
+          <span {...stylex.props(styles.modeCardDesc)}>
+            {t(
+              'bot.triggers.policy.notifyDesc',
+              'Default. Your assistant summarizes the update without automatically creating child conversations; offers a 1-click card when action is needed.'
+            )}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onSelect('auto_delegate')}
+          {...stylex.props(
+            styles.modeCard,
+            connectorStyles.hoverSubtleFill,
+            selected === 'auto_delegate' && connectorStyles.accentSelected
+          )}
+        >
+          <div {...stylex.props(styles.modeCardHeader)}>
+            <span {...stylex.props(styles.modeCardTitle)}>
+              <Sparkles size={14} />
+              {t('bot.triggers.policy.delegateTitle', 'Allow Auto-Creating Child Tasks')}
+            </span>
+            {selected === 'auto_delegate' ? <Check size={14} /> : null}
+          </div>
+          <span {...stylex.props(styles.modeCardDesc)}>
+            {t(
+              'bot.triggers.policy.delegateDesc',
+              'Allows your assistant to automatically spawn child conversations (up to 2 per wake) when your instruction criteria are met.'
+            )}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface InstructionTemplate {
+  readonly id: string;
+  readonly label: string;
+  readonly text: string;
+}
+
+function ConnectorTriggerFormShell({
   editDoc,
-  pluginStatus,
   roles,
   connections,
   knownGroups,
@@ -1014,13 +839,253 @@ function GitHubConnectorForm({
   onDispatchTriggerAction,
   onSaved,
   onCancel,
-  renderPermissionModeCards,
-}: ConnectorPluginFormProps) {
+  titlePlaceholder,
+  defaultInstruction,
+  instructionTemplates,
+  beforeTitle,
+  afterTitle,
+  onBuildUpsert,
+}: {
+  editDoc?: BotTriggerDoc;
+  roles: readonly RoleOption[];
+  connections: readonly BotConnectionDoc[];
+  knownGroups: readonly BotConnectionGroupSummary[];
+  saving: boolean;
+  onSavingChange: (saving: boolean) => void;
+  onDispatchTriggerAction: (action: BotTriggerAction) => Promise<SessionBotTriggersResponse | null>;
+  onSaved: () => void;
+  onCancel: () => void;
+  titlePlaceholder: string;
+  defaultInstruction: string;
+  instructionTemplates?: readonly InstructionTemplate[];
+  beforeTitle?: ReactNode;
+  afterTitle?: ReactNode;
+  onBuildUpsert: (
+    trimmedTitle: string
+  ) => { title: string; config: BotTriggerUpsertPayload['config'] } | null;
+}) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState(() => editDoc?.title ?? '');
+  const [instruction, setInstruction] = useState(() =>
+    editDoc ? editDoc.instruction : defaultInstruction
+  );
+  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>(
+    () => editDoc?.policyMode ?? 'summarize_and_notify'
+  );
+  const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
+    editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
+  const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
+    editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
+  );
+
+  const handleSave = async () => {
+    const cleanInstruction = instruction.trim();
+    if (!cleanInstruction) {
+      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
+      return;
+    }
+    const built = onBuildUpsert(title.trim());
+    if (!built) return;
+
+    await runWithSaving(onSavingChange, async () => {
+      const reply = await onDispatchTriggerAction({
+        kind: 'upsert',
+        payload: {
+          ...(editDoc ? { triggerId: editDoc.id } : {}),
+          title: built.title,
+          enabled: editDoc ? editDoc.enabled : true,
+          config: built.config,
+          instruction: cleanInstruction,
+          policy: {
+            mode: policyMode,
+            ...(policyMode === 'auto_delegate' && allowedRoles.length > 0
+              ? { allowedRoleIds: allowedRoles }
+              : {}),
+            maxChildrenPerRun: 2,
+            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
+          },
+        },
+      });
+      if (reply) {
+        toast.success(
+          editDoc
+            ? t('common.saved', 'Saved')
+            : t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+                title: built.title,
+              })
+        );
+        onSaved();
+      }
+    });
+  };
+
+  return (
+    <>
+      <div {...stylex.props(connectorStyles.bodyScroll)}>
+        <div {...stylex.props(connectorStyles.formStack)}>
+          {beforeTitle}
+
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>
+              {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
+            </span>
+            <Input
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder={titlePlaceholder}
+            />
+          </div>
+
+          {afterTitle}
+
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>
+              {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
+            </span>
+            {instructionTemplates && instructionTemplates.length > 0 ? (
+              <div {...stylex.props(connectorStyles.chipRow)}>
+                {instructionTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => setInstruction(tpl.text)}
+                    {...stylex.props(styles.templateChip, connectorStyles.subtleInteractive)}
+                  >
+                    {tpl.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <Textarea
+              rows={3}
+              value={instruction}
+              onChange={(event) => setInstruction(event.target.value)}
+            />
+          </div>
+
+          <PermissionModeCards selected={policyMode} onSelect={setPolicyMode} />
+
+          <AllowedRolesField
+            policyMode={policyMode}
+            roles={roles}
+            selectedIds={allowedRoles}
+            onChange={setAllowedRoles}
+          />
+
+          <DeliveryTargetsField
+            connections={connections}
+            knownGroups={knownGroups}
+            selectedTargets={deliveryTargets}
+            onChange={setDeliveryTargets}
+          />
+        </div>
+      </div>
+
+      <div {...stylex.props(connectorStyles.footerBar)}>
+        <Button variant="ghost" onClick={onCancel} disabled={saving}>
+          {t('common.cancel', 'Cancel')}
+        </Button>
+        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
+          {saving
+            ? t('common.saving', 'Saving…')
+            : t('bot.triggers.saveAndEnable', 'Save & Enable')}
+        </Button>
+      </div>
+    </>
+  );
+}
+
+function StatusPill({ status, testAttr }: { status: ConnectorItemStatus; testAttr?: boolean }) {
+  return (
+    <span
+      {...(testAttr ? { 'data-connector-status-pill': '' } : undefined)}
+      {...stylex.props(connectorStyles.statusPill, getStatusPillToneStyle(status.tone))}
+    >
+      <span {...stylex.props(connectorStyles.statusDot)} aria-hidden="true" />
+      {status.label}
+    </span>
+  );
+}
+
+function MountedConnectorCard({
+  testId,
+  pluginId,
+  title,
+  status,
+  summary,
+  meta,
+  enabled,
+  busy,
+  onToggle,
+  footerLeft,
+  footerActions,
+}: {
+  testId: string;
+  pluginId: ConnectorPluginId;
+  title: string;
+  status: ConnectorItemStatus;
+  summary: string;
+  meta?: string;
+  enabled: boolean;
+  busy: boolean;
+  onToggle: (checked: boolean) => void;
+  footerLeft: ReactNode;
+  footerActions: ReactNode;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      {...stylex.props(
+        connectorStyles.sectionCard,
+        styles.connectorCard,
+        !enabled && styles.connectorCardPaused
+      )}
+    >
+      <div {...stylex.props(styles.connectorTopRow)}>
+        <div {...stylex.props(styles.connectorIdentity)}>
+          <span
+            {...stylex.props(styles.logoTile, connectorStyles.subtleFill, styles.logoTileSmall)}
+          >
+            <ConnectorBrandLogo pluginId={pluginId} size={17} />
+          </span>
+          <div {...stylex.props(styles.connectorText)}>
+            <div {...stylex.props(styles.connectorTitleRow)}>
+              <span {...stylex.props(styles.connectorTitle)}>{title}</span>
+              <StatusPill status={status} testAttr />
+            </div>
+            <span {...stylex.props(styles.connectorSummary)}>{summary}</span>
+            {meta ? (
+              <div {...stylex.props(styles.connectorMetaRow)}>
+                <span>{meta}</span>
+              </div>
+            ) : null}
+            {status.detail ? (
+              <span {...stylex.props(styles.connectorError)}>
+                <AlertCircle size={11} />
+                {status.detail}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <Switch checked={enabled} disabled={busy} onCheckedChange={onToggle} aria-label={title} />
+      </div>
+
+      <div {...stylex.props(styles.connectorFooter, connectorStyles.separatorSoftTop)}>
+        {footerLeft}
+        <div {...stylex.props(styles.connectorActions)}>{footerActions}</div>
+      </div>
+    </div>
+  );
+}
+
+function GitHubConnectorForm(props: ConnectorPluginFormProps) {
+  const { editDoc, pluginStatus } = props;
   const { t } = useTranslation();
   const parsed = editDoc?.config ?? null;
   const suggestedRepos = pluginStatus?.hints?.suggestedRepos ?? [];
 
-  const [title, setTitle] = useState(() => editDoc?.title ?? '');
   const [selectedRepos, setSelectedRepos] = useState<string[]>(() =>
     parsed?.pluginId === 'github'
       ? resolveGitHubTriggerRepos(parsed)
@@ -1037,23 +1102,6 @@ function GitHubConnectorForm({
   );
   const [excludeBots, setExcludeBots] = useState(() =>
     parsed?.pluginId === 'github' ? parsed.excludeBots : true
-  );
-  const [instruction, setInstruction] = useState(() =>
-    editDoc
-      ? editDoc.instruction
-      : t(
-          'bot.triggers.github.defaultInstruction',
-          'When new matching GitHub activity arrives, summarize the key points, impact, and suggested next step for me.'
-        )
-  );
-  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>(
-    () => editDoc?.policyMode ?? 'summarize_and_notify'
-  );
-  const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
-    editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
-  );
-  const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
-    editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
   );
 
   const eventLabels: Record<GitHubTriggerEventKind, string> = {
@@ -1117,12 +1165,12 @@ function GitHubConnectorForm({
     setRepoInput('');
   };
 
-  const handleSave = async () => {
+  const handleBuildUpsert = (trimmedTitle: string) => {
     const pendingTokens = parseRepoTokens(repoInput);
     const invalidPending = pendingTokens.find((token) => !isValidRepoFullName(token));
     if (invalidPending) {
       toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
-      return;
+      return null;
     }
     const seen = new Set<string>();
     const resolvedRepos: string[] = [];
@@ -1135,11 +1183,7 @@ function GitHubConnectorForm({
     }
     if (resolvedRepos.length === 0) {
       toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
-      return;
-    }
-    if (!instruction.trim()) {
-      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
-      return;
+      return null;
     }
     const labels = labelsInput
       .split(',')
@@ -1149,49 +1193,18 @@ function GitHubConnectorForm({
       resolvedRepos.length <= 2
         ? resolvedRepos.join(', ')
         : `${resolvedRepos[0]} +${resolvedRepos.length - 1}`;
-    const resolvedTitle =
-      title.trim() || `${t('bot.triggers.plugins.github.title', 'GitHub')} · ${repoTitleSummary}`;
-
-    onSavingChange(true);
-    try {
-      const reply = await onDispatchTriggerAction({
-        kind: 'upsert',
-        payload: {
-          ...(editDoc ? { triggerId: editDoc.id } : {}),
-          title: resolvedTitle,
-          enabled: editDoc ? editDoc.enabled : true,
-          config: {
-            pluginId: 'github',
-            repoFullNames: resolvedRepos,
-            events,
-            ...(labels.length > 0 ? { labels } : {}),
-            excludeBots,
-            pollIntervalSec: 60,
-          },
-          instruction: instruction.trim(),
-          policy: {
-            mode: policyMode,
-            ...(policyMode === 'auto_delegate' && allowedRoles.length > 0
-              ? { allowedRoleIds: allowedRoles }
-              : {}),
-            maxChildrenPerRun: 2,
-            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
-          },
-        },
-      });
-      if (reply) {
-        toast.success(
-          editDoc
-            ? t('common.saved', 'Saved')
-            : t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
-                title: resolvedTitle,
-              })
-        );
-        onSaved();
-      }
-    } finally {
-      onSavingChange(false);
-    }
+    return {
+      title:
+        trimmedTitle || `${t('bot.triggers.plugins.github.title', 'GitHub')} · ${repoTitleSummary}`,
+      config: {
+        pluginId: 'github' as const,
+        repoFullNames: resolvedRepos,
+        events,
+        ...(labels.length > 0 ? { labels } : {}),
+        excludeBots,
+        pollIntervalSec: 60,
+      },
+    };
   };
 
   const suggestedRepoKeys = useMemo(
@@ -1203,22 +1216,63 @@ function GitHubConnectorForm({
     [selectedRepos, suggestedRepoKeys]
   );
 
+  const instructionTemplates: InstructionTemplate[] = [
+    {
+      id: 'issue',
+      label: t('bot.triggers.github.tplChipIssue', 'Summarize new Issues'),
+      text: t(
+        'bot.triggers.github.tplSummarizeIssue',
+        'Summarize each new Issue concisely (problem, impact area, urgency) and ask if I want to spin up a child conversation.'
+      ),
+    },
+    {
+      id: 'ci',
+      label: t('bot.triggers.github.tplChipCi', 'Triage CI failures'),
+      text: t(
+        'bot.triggers.github.tplCiFail',
+        'When CI fails, summarize the failing workflow and likely cause, and offer a one-click action to investigate.'
+      ),
+    },
+    {
+      id: 'pr',
+      label: t('bot.triggers.github.tplChipPr', 'Summarize PR reviews'),
+      text: t(
+        'bot.triggers.github.tplPrReview',
+        'Summarize newly opened or review-requested Pull Requests with key changes and risk areas.'
+      ),
+    },
+  ];
+
   return (
-    <>
-      <div {...stylex.props(styles.bodyScroll)}>
-        <div {...stylex.props(styles.formStack)}>
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
+    <ConnectorTriggerFormShell
+      {...props}
+      titlePlaceholder={
+        selectedRepos.length === 1
+          ? `GitHub · ${selectedRepos[0]}`
+          : selectedRepos.length > 1
+            ? `GitHub · ${selectedRepos[0]} +${selectedRepos.length - 1}`
+            : 'GitHub Issue Monitor'
+      }
+      defaultInstruction={t(
+        'bot.triggers.github.defaultInstruction',
+        'When new matching GitHub activity arrives, summarize the key points, impact, and suggested next step for me.'
+      )}
+      instructionTemplates={instructionTemplates}
+      onBuildUpsert={handleBuildUpsert}
+      beforeTitle={
+        <>
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>
               {t('bot.triggers.github.reposLabel', 'GitHub Repositories')}
             </span>
-            <span {...stylex.props(styles.fieldHint)}>
+            <span {...stylex.props(connectorStyles.fieldHint)}>
               {t(
                 'bot.triggers.github.reposHint',
                 'Select one or more repositories to watch with the same instruction and forwarding targets.'
               )}
             </span>
             {suggestedRepos.length > 0 || customSelectedRepos.length > 0 ? (
-              <div {...stylex.props(styles.chipRow)}>
+              <div {...stylex.props(connectorStyles.chipRow)}>
                 {suggestedRepos.map((candidate) => {
                   const active = selectedRepos.some(
                     (entry) => entry.toLowerCase() === candidate.toLowerCase()
@@ -1228,7 +1282,10 @@ function GitHubConnectorForm({
                       key={candidate}
                       type="button"
                       onClick={() => toggleRepo(candidate)}
-                      {...stylex.props(styles.selectChip, active && styles.selectChipActive)}
+                      {...stylex.props(
+                        connectorStyles.selectChip,
+                        active && connectorStyles.selectChipActive
+                      )}
                     >
                       {active ? <Check size={12} /> : null}
                       {candidate}
@@ -1240,7 +1297,7 @@ function GitHubConnectorForm({
                     key={`custom:${candidate}`}
                     type="button"
                     onClick={() => toggleRepo(candidate)}
-                    {...stylex.props(styles.selectChip, styles.selectChipActive)}
+                    {...stylex.props(connectorStyles.selectChip, connectorStyles.selectChipActive)}
                   >
                     <Check size={12} />
                     {candidate}
@@ -1278,11 +1335,11 @@ function GitHubConnectorForm({
             </div>
           </div>
 
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>
               {t('bot.triggers.github.eventsLabel', 'Events to Monitor')}
             </span>
-            <div {...stylex.props(styles.chipRow)}>
+            <div {...stylex.props(connectorStyles.chipRow)}>
               {GITHUB_TRIGGER_EVENT_KINDS.map((kind) => {
                 const activeEvent = events.includes(kind);
                 return (
@@ -1290,7 +1347,10 @@ function GitHubConnectorForm({
                     key={kind}
                     type="button"
                     onClick={() => toggleEvent(kind)}
-                    {...stylex.props(styles.selectChip, activeEvent && styles.selectChipActive)}
+                    {...stylex.props(
+                      connectorStyles.selectChip,
+                      activeEvent && connectorStyles.selectChipActive
+                    )}
                   >
                     {activeEvent ? <Check size={12} /> : null}
                     {eventLabels[kind]}
@@ -1299,26 +1359,12 @@ function GitHubConnectorForm({
               })}
             </div>
           </div>
-
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
-              {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
-            </span>
-            <Input
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-              placeholder={
-                selectedRepos.length === 1
-                  ? `GitHub · ${selectedRepos[0]}`
-                  : selectedRepos.length > 1
-                    ? `GitHub · ${selectedRepos[0]} +${selectedRepos.length - 1}`
-                    : 'GitHub Issue Monitor'
-              }
-            />
-          </div>
-
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
+        </>
+      }
+      afterTitle={
+        <>
+          <div {...stylex.props(connectorStyles.fieldBlock)}>
+            <span {...stylex.props(connectorStyles.fieldLabel)}>
               {t('bot.triggers.github.labelsFilter', 'Filter by Labels (Optional)')}
             </span>
             <Input
@@ -1333,10 +1379,10 @@ function GitHubConnectorForm({
 
           <div {...stylex.props(styles.inlineSwitchRow)}>
             <div {...stylex.props(styles.titleStack)}>
-              <span {...stylex.props(styles.fieldLabel)}>
+              <span {...stylex.props(connectorStyles.fieldLabel)}>
                 {t('bot.triggers.github.excludeBots', 'Ignore Bot Accounts')}
               </span>
-              <span {...stylex.props(styles.fieldHint)}>
+              <span {...stylex.props(connectorStyles.fieldHint)}>
                 {t(
                   'bot.triggers.github.excludeBotsHint',
                   'Skips noisy automated comments and PRs from dependabot, github-actions, etc.'
@@ -1345,255 +1391,65 @@ function GitHubConnectorForm({
             </div>
             <Switch checked={excludeBots} onCheckedChange={(checked) => setExcludeBots(checked)} />
           </div>
-
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
-              {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
-            </span>
-            <div {...stylex.props(styles.chipRow)}>
-              <button
-                type="button"
-                onClick={() =>
-                  setInstruction(
-                    t(
-                      'bot.triggers.github.tplSummarizeIssue',
-                      'Summarize each new Issue concisely (problem, impact area, urgency) and ask if I want to spin up a child conversation.'
-                    )
-                  )
-                }
-                {...stylex.props(styles.templateChip)}
-              >
-                {t('bot.triggers.github.tplChipIssue', 'Summarize new Issues')}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setInstruction(
-                    t(
-                      'bot.triggers.github.tplCiFail',
-                      'When CI fails, summarize the failing workflow and likely cause, and offer a one-click action to investigate.'
-                    )
-                  )
-                }
-                {...stylex.props(styles.templateChip)}
-              >
-                {t('bot.triggers.github.tplChipCi', 'Triage CI failures')}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setInstruction(
-                    t(
-                      'bot.triggers.github.tplPrReview',
-                      'Summarize newly opened or review-requested Pull Requests with key changes and risk areas.'
-                    )
-                  )
-                }
-                {...stylex.props(styles.templateChip)}
-              >
-                {t('bot.triggers.github.tplChipPr', 'Summarize PR reviews')}
-              </button>
-            </div>
-            <Textarea
-              rows={3}
-              value={instruction}
-              onChange={(event) => setInstruction(event.target.value)}
-            />
-          </div>
-
-          {renderPermissionModeCards(policyMode, setPolicyMode)}
-
-          <AllowedRolesField
-            policyMode={policyMode}
-            roles={roles}
-            selectedIds={allowedRoles}
-            onChange={setAllowedRoles}
-          />
-
-          <DeliveryTargetsField
-            connections={connections}
-            knownGroups={knownGroups}
-            selectedTargets={deliveryTargets}
-            onChange={setDeliveryTargets}
-          />
-        </div>
-      </div>
-
-      <div {...stylex.props(styles.footerBar)}>
-        <Button variant="ghost" onClick={onCancel} disabled={saving}>
-          {t('common.cancel', 'Cancel')}
-        </Button>
-        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
-          {saving
-            ? t('common.saving', 'Saving…')
-            : t('bot.triggers.saveAndEnable', 'Save & Enable')}
-        </Button>
-      </div>
-    </>
+        </>
+      }
+    />
   );
 }
 
-function ScheduleConnectorForm({
-  editDoc,
-  roles,
-  connections,
-  knownGroups,
-  machineTimeZone,
-  saving,
-  onSavingChange,
-  onDispatchTriggerAction,
-  onSaved,
-  onCancel,
-  renderPermissionModeCards,
-}: ConnectorPluginFormProps) {
+function ScheduleConnectorForm(props: ConnectorPluginFormProps) {
+  const { editDoc, machineTimeZone } = props;
   const { t } = useTranslation();
   const stableNow = useStableNow();
   const parsed = editDoc?.config ?? null;
   const existingTrigger = parsed?.pluginId === 'schedule' ? parsed.trigger : undefined;
 
-  const [title, setTitle] = useState(() => editDoc?.title ?? '');
   const [recurrence, setRecurrence] = useState<ScheduleRecurrence>(() =>
     existingTrigger && isTimedScheduleTrigger(existingTrigger)
       ? triggerToRecurrence(existingTrigger)
       : defaultScheduleRecurrence(machineTimeZone)
   );
-  const [prompt, setPrompt] = useState(() =>
-    editDoc
-      ? editDoc.instruction
-      : t(
-          'bot.triggers.schedule.defaultPrompt',
-          'Review current project tasks and open pull requests, and send me a concise progress summary.'
-        )
-  );
-  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>(
-    () => editDoc?.policyMode ?? 'summarize_and_notify'
-  );
-  const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
-    editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
-  );
-  const [deliveryTargets, setDeliveryTargets] = useState<BotTriggerDeliveryTarget[]>(() =>
-    editDoc?.deliveryTargets ? [...editDoc.deliveryTargets] : []
-  );
 
-  const handleSave = async () => {
-    const cleanPrompt = prompt.trim();
-    if (!cleanPrompt) {
-      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
-      return;
-    }
-    const resolvedTitle =
-      title.trim() || t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in');
-    const now = getServerNow();
-    let trigger;
+  const handleBuildUpsert = (trimmedTitle: string) => {
     try {
-      trigger = applyScheduleRecurrence(
+      const trigger = applyScheduleRecurrence(
         withScheduleRecurrenceTimeZone(recurrence, machineTimeZone),
-        now,
+        getServerNow(),
         existingTrigger
       );
+      return {
+        title: trimmedTitle || t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in'),
+        config: {
+          pluginId: 'schedule' as const,
+          trigger,
+        },
+      };
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
-      return;
-    }
-
-    onSavingChange(true);
-    try {
-      const reply = await onDispatchTriggerAction({
-        kind: 'upsert',
-        payload: {
-          ...(editDoc ? { triggerId: editDoc.id } : {}),
-          title: resolvedTitle,
-          enabled: editDoc ? editDoc.enabled : true,
-          config: {
-            pluginId: 'schedule',
-            trigger,
-          },
-          instruction: cleanPrompt,
-          policy: {
-            mode: policyMode,
-            ...(policyMode === 'auto_delegate' && allowedRoles.length > 0
-              ? { allowedRoleIds: allowedRoles }
-              : {}),
-            maxChildrenPerRun: 2,
-            ...(deliveryTargets.length > 0 ? { deliveryTargets } : {}),
-          },
-        },
-      });
-      if (reply) {
-        toast.success(
-          editDoc
-            ? t('common.saved', 'Saved')
-            : t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
-                title: resolvedTitle,
-              })
-        );
-        onSaved();
-      }
-    } finally {
-      onSavingChange(false);
+      return null;
     }
   };
 
   return (
-    <>
-      <div {...stylex.props(styles.bodyScroll)}>
-        <div {...stylex.props(styles.formStack)}>
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
-              {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
-            </span>
-            <Input
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-              placeholder={t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in')}
-            />
-          </div>
-
-          <div {...stylex.props(styles.recurrenceBox)}>
-            <ScheduleRecurrenceEditor
-              value={recurrence}
-              onChange={setRecurrence}
-              now={stableNow.getTime()}
-              timeZone={machineTimeZone}
-            />
-          </div>
-
-          <div {...stylex.props(styles.fieldBlock)}>
-            <span {...stylex.props(styles.fieldLabel)}>
-              {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
-            </span>
-            <Textarea rows={3} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
-          </div>
-
-          {renderPermissionModeCards(policyMode, setPolicyMode)}
-
-          <AllowedRolesField
-            policyMode={policyMode}
-            roles={roles}
-            selectedIds={allowedRoles}
-            onChange={setAllowedRoles}
-          />
-
-          <DeliveryTargetsField
-            connections={connections}
-            knownGroups={knownGroups}
-            selectedTargets={deliveryTargets}
-            onChange={setDeliveryTargets}
+    <ConnectorTriggerFormShell
+      {...props}
+      titlePlaceholder={t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in')}
+      defaultInstruction={t(
+        'bot.triggers.schedule.defaultPrompt',
+        'Review current project tasks and open pull requests, and send me a concise progress summary.'
+      )}
+      onBuildUpsert={handleBuildUpsert}
+      afterTitle={
+        <div {...stylex.props(connectorStyles.sectionCard, styles.recurrenceBox)}>
+          <ScheduleRecurrenceEditor
+            value={recurrence}
+            onChange={setRecurrence}
+            now={stableNow.getTime()}
+            timeZone={machineTimeZone}
           />
         </div>
-      </div>
-
-      <div {...stylex.props(styles.footerBar)}>
-        <Button variant="ghost" onClick={onCancel} disabled={saving}>
-          {t('common.cancel', 'Cancel')}
-        </Button>
-        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
-          {saving
-            ? t('common.saving', 'Saving…')
-            : t('bot.triggers.saveAndEnable', 'Save & Enable')}
-        </Button>
-      </div>
-    </>
+      }
+    />
   );
 }
 
@@ -1805,6 +1661,25 @@ export function BotConnectorsPanel({
     t,
   ]);
 
+  const applyTriggerResponse = useCallback(
+    (reply: SessionBotTriggersResponse, mergeLastCheck: boolean) => {
+      if (reply.connectors) setConnectorsStatus(reply.connectors);
+      if (reply.lastCheckAtByTriggerId) {
+        setLastCheckAtByTriggerId(
+          mergeLastCheck
+            ? (prev) => ({ ...prev, ...reply.lastCheckAtByTriggerId })
+            : reply.lastCheckAtByTriggerId
+        );
+      }
+      if (reply.connections) setDaemonConnections(reply.connections);
+      if (reply.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
+      if (reply.pendingPairings) setPendingPairings(reply.pendingPairings);
+      if (reply.channelContexts) setChannelContexts(reply.channelContexts);
+      if (reply.knownGroups) setKnownGroups(reply.knownGroups);
+    },
+    []
+  );
+
   const dispatchTriggerAction = useCallback(
     async (action: BotTriggerAction): Promise<SessionBotTriggersResponse | null> => {
       if (!workspaceId || !effectiveMachineId) {
@@ -1837,30 +1712,10 @@ export function BotConnectorsPanel({
         });
         return null;
       }
-      if (reply.connectors) {
-        setConnectorsStatus(reply.connectors);
-      }
-      if (reply.lastCheckAtByTriggerId) {
-        setLastCheckAtByTriggerId((prev) => ({ ...prev, ...reply.lastCheckAtByTriggerId }));
-      }
-      if (reply.connections) {
-        setDaemonConnections(reply.connections);
-      }
-      if (reply.connectionRuntimeById) {
-        setConnectionRuntimeById(reply.connectionRuntimeById);
-      }
-      if (reply.pendingPairings) {
-        setPendingPairings(reply.pendingPairings);
-      }
-      if (reply.channelContexts) {
-        setChannelContexts(reply.channelContexts);
-      }
-      if (reply.knownGroups) {
-        setKnownGroups(reply.knownGroups);
-      }
+      applyTriggerResponse(reply, true);
       return reply;
     },
-    [coordinatorSessionId, effectiveMachineId, t, workspaceId]
+    [applyTriggerResponse, coordinatorSessionId, effectiveMachineId, t, workspaceId]
   );
 
   const refreshStatus = useCallback(async () => {
@@ -1877,17 +1732,11 @@ export function BotConnectorsPanel({
       const reply = res.responses.find(
         (item): item is SessionBotTriggersResponse => item.type === 'session/bot-triggers_response'
       );
-      if (reply?.connectors) setConnectorsStatus(reply.connectors);
-      if (reply?.lastCheckAtByTriggerId) setLastCheckAtByTriggerId(reply.lastCheckAtByTriggerId);
-      if (reply?.connections) setDaemonConnections(reply.connections);
-      if (reply?.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
-      if (reply?.pendingPairings) setPendingPairings(reply.pendingPairings);
-      if (reply?.channelContexts) setChannelContexts(reply.channelContexts);
-      if (reply?.knownGroups) setKnownGroups(reply.knownGroups);
+      if (reply) applyTriggerResponse(reply, false);
     } catch {
       // Ignore transient daemon status poll failures.
     }
-  }, [coordinatorSessionId, effectiveMachineId, workspaceId]);
+  }, [applyTriggerResponse, coordinatorSessionId, effectiveMachineId, workspaceId]);
 
   useEffect(() => {
     if (!active || !workspaceId || !effectiveMachineId) return;
@@ -1911,13 +1760,7 @@ export function BotConnectorsPanel({
       viewedConnectionState === 'connecting' ||
       viewedConnectionState === 'reconnecting');
 
-  useEffect(() => {
-    if (!shouldPollConnectionDetail) return;
-    const timer = setInterval(() => {
-      void refreshStatus();
-    }, 4_000);
-    return () => clearInterval(timer);
-  }, [refreshStatus, shouldPollConnectionDetail]);
+  usePoll(shouldPollConnectionDetail, 4_000, refreshStatus);
 
   const handleSelectPlugin = (plugin: ConnectorPluginManifest) => {
     if (plugin.status !== 'available') return;
@@ -1934,9 +1777,8 @@ export function BotConnectorsPanel({
     setView({ kind: 'plugin', pluginId: plugin.id });
   };
 
-  const handleToggleItem = async (item: UnifiedMountedItem) => {
-    setBusyId(item.id);
-    try {
+  const handleToggleItem = (item: UnifiedMountedItem) =>
+    runWithBusy(setBusyId, item.id, async () => {
       if (item.kind === 'connector') {
         await dispatchTriggerAction({
           kind: 'toggle',
@@ -1944,11 +1786,7 @@ export function BotConnectorsPanel({
           enabled: !item.enabled,
         });
       } else if (runtime && currentUserId) {
-        const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-          protectedContent: runtime.contentMode === 'e2ee',
-          signDeclaration: runtime.signScheduleDeclaration,
-        });
+        const repo = await openScheduleRepository(runtime);
         await runtime.withScheduleStore(item.scheduleId, () =>
           repo.setEnabled({
             scheduleId: item.scheduleId,
@@ -1960,17 +1798,13 @@ export function BotConnectorsPanel({
           })
         );
       }
-    } finally {
-      setBusyId(null);
-    }
-  };
+    });
 
-  const handleFlipPolicy = async (item: UnifiedMountedItem) => {
+  const handleFlipPolicy = (item: UnifiedMountedItem) => {
     const nextMode: BotTriggerPolicyMode =
       item.policyMode === 'auto_delegate' ? 'summarize_and_notify' : 'auto_delegate';
-    setBusyId(item.id);
-    try {
-      await dispatchTriggerAction({
+    return runWithBusy(setBusyId, item.id, () =>
+      dispatchTriggerAction({
         kind: 'set_policy',
         triggerId: item.id,
         ...(item.kind === 'schedule' ? { scheduleId: item.scheduleId, title: item.title } : {}),
@@ -1984,15 +1818,12 @@ export function BotConnectorsPanel({
             ? { deliveryTargets: item.doc.deliveryTargets }
             : {}),
         },
-      });
-    } finally {
-      setBusyId(null);
-    }
+      })
+    );
   };
 
-  const handleRunNow = async (item: UnifiedMountedItem) => {
-    setBusyId(item.id);
-    try {
+  const handleRunNow = (item: UnifiedMountedItem) =>
+    runWithBusy(setBusyId, item.id, async () => {
       if (item.kind === 'connector') {
         const reply = await dispatchTriggerAction({ kind: 'run_now', triggerId: item.id });
         if (reply) {
@@ -2005,11 +1836,7 @@ export function BotConnectorsPanel({
           );
         }
       } else if (runtime && currentUserId) {
-        const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-          protectedContent: runtime.contentMode === 'e2ee',
-          signDeclaration: runtime.signScheduleDeclaration,
-        });
+        const repo = await openScheduleRepository(runtime);
         await runtime.withScheduleStore(item.scheduleId, () =>
           repo.requestRun({
             scheduleId: item.scheduleId,
@@ -2022,31 +1849,20 @@ export function BotConnectorsPanel({
           t('schedules.runStarted', 'Run requested for “{{title}}”.', { title: item.title })
         );
       }
-    } finally {
-      setBusyId(null);
-    }
-  };
+    });
 
-  const handleDeleteItem = async (item: UnifiedMountedItem) => {
-    setBusyId(item.id);
-    try {
+  const handleDeleteItem = (item: UnifiedMountedItem) =>
+    runWithBusy(setBusyId, item.id, async () => {
       if (item.kind === 'connector') {
         await dispatchTriggerAction({ kind: 'delete', triggerId: item.id });
       } else if (runtime && currentUserId) {
-        const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-          protectedContent: runtime.contentMode === 'e2ee',
-          signDeclaration: runtime.signScheduleDeclaration,
-        });
+        const repo = await openScheduleRepository(runtime);
         await runtime.withScheduleStore(item.scheduleId, () =>
           repo.delete(item.scheduleId, currentUserId, getServerNow())
         );
         await dispatchTriggerAction({ kind: 'delete', triggerId: item.id });
       }
-    } finally {
-      setBusyId(null);
-    }
-  };
+    });
 
   const resolveItemStatus = useCallback(
     (item: UnifiedMountedItem): ConnectorItemStatus => {
@@ -2117,68 +1933,10 @@ export function BotConnectorsPanel({
     [connectorsStatus?.plugins, i18n.language, stableNow, t]
   );
 
-  const renderPermissionModeCards = useCallback(
-    (selected: BotTriggerPolicyMode, onSelect: (next: BotTriggerPolicyMode) => void) => (
-      <div {...stylex.props(styles.fieldBlock)}>
-        <span {...stylex.props(styles.fieldLabel)}>
-          {t('bot.triggers.policy.label', 'Execution & Delegation Policy')}
-        </span>
-        <div {...stylex.props(styles.modeGrid)}>
-          <button
-            type="button"
-            onClick={() => onSelect('summarize_and_notify')}
-            {...stylex.props(
-              styles.modeCard,
-              selected === 'summarize_and_notify' && styles.modeCardSelected
-            )}
-          >
-            <div {...stylex.props(styles.modeCardHeader)}>
-              <span {...stylex.props(styles.modeCardTitle)}>
-                <Bell size={14} />
-                {t('bot.triggers.policy.notifyTitle', 'Summarize & Notify Only')}
-              </span>
-              {selected === 'summarize_and_notify' ? <Check size={14} /> : null}
-            </div>
-            <span {...stylex.props(styles.modeCardDesc)}>
-              {t(
-                'bot.triggers.policy.notifyDesc',
-                'Default. Your assistant summarizes the update without automatically creating child conversations; offers a 1-click card when action is needed.'
-              )}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelect('auto_delegate')}
-            {...stylex.props(
-              styles.modeCard,
-              selected === 'auto_delegate' && styles.modeCardSelected
-            )}
-          >
-            <div {...stylex.props(styles.modeCardHeader)}>
-              <span {...stylex.props(styles.modeCardTitle)}>
-                <Sparkles size={14} />
-                {t('bot.triggers.policy.delegateTitle', 'Allow Auto-Creating Child Tasks')}
-              </span>
-              {selected === 'auto_delegate' ? <Check size={14} /> : null}
-            </div>
-            <span {...stylex.props(styles.modeCardDesc)}>
-              {t(
-                'bot.triggers.policy.delegateDesc',
-                'Allows your assistant to automatically spawn child conversations (up to 2 per wake) when your instruction criteria are met.'
-              )}
-            </span>
-          </button>
-        </div>
-      </div>
-    ),
-    [t]
-  );
-
   const renderPluginStatusBadge = (plugin: ConnectorPluginManifest) => {
     if (plugin.status === 'coming_soon') {
       return (
-        <span {...stylex.props(styles.statusPill)}>
+        <span {...stylex.props(connectorStyles.statusPill)}>
           {t('bot.triggers.status.comingSoon', 'Coming soon')}
         </span>
       );
@@ -2187,32 +1945,28 @@ export function BotConnectorsPanel({
     if (CONNECTION_PLUGIN_UI_REGISTRY[plugin.id]) {
       const existingConn = mountedConnections.find((c) => c.pluginId === plugin.id);
       if (existingConn) {
-        const liveState = connectionRuntimeById[existingConn.id]?.state;
-        const isLive = existingConn.enabled && liveState === 'connected';
+        const connStatus = resolveConnectionStatus(
+          existingConn,
+          connectionRuntimeById[existingConn.id],
+          t
+        );
         return (
           <span
-            {...stylex.props(
-              styles.statusPill,
-              isLive ? styles.statusPillSuccess : styles.statusPillWarn
-            )}
+            {...stylex.props(connectorStyles.statusPill, getStatusPillToneStyle(connStatus.tone))}
           >
-            {isLive
-              ? t('bot.triggers.status.connected', 'Connected')
-              : existingConn.enabled
-                ? t('bot.triggers.feishu.stateConnecting', 'Connecting…')
-                : t('bot.triggers.status.paused', 'Paused')}
+            {connStatus.label}
           </span>
         );
       }
       return (
-        <span {...stylex.props(styles.statusPill, styles.statusPillAccent)}>
+        <span {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillAccent)}>
           {t('bot.triggers.feishu.channelBadge', 'IM Channel')}
         </span>
       );
     }
     if (status?.status === 'builtin' || (!status && plugin.authKind === 'none')) {
       return (
-        <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
+        <span {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillSuccess)}>
           {t('bot.triggers.status.builtin', 'Built-in')}
         </span>
       );
@@ -2220,7 +1974,7 @@ export function BotConnectorsPanel({
     if (!status) return null;
     if (status.status === 'connected' || status.status === 'local_cli') {
       return (
-        <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
+        <span {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillSuccess)}>
           {status.source === 'gh'
             ? t('bot.triggers.status.ghCli', 'GitHub CLI')
             : t('bot.triggers.status.connected', 'Connected')}
@@ -2228,61 +1982,10 @@ export function BotConnectorsPanel({
       );
     }
     return (
-      <span {...stylex.props(styles.statusPill, styles.statusPillWarn)}>
+      <span {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillWarn)}>
         {t('bot.triggers.status.needsAuth', 'Sign in required')}
       </span>
     );
-  };
-
-  const renderStatusPill = (status: ConnectorItemStatus) => {
-    const toneStyle =
-      status.tone === 'success'
-        ? styles.statusPillSuccess
-        : status.tone === 'accent'
-          ? styles.statusPillAccent
-          : status.tone === 'warning'
-            ? styles.statusPillWarn
-            : status.tone === 'danger'
-              ? styles.statusPillDanger
-              : undefined;
-    return (
-      <span data-connector-status-pill="" {...stylex.props(styles.statusPill, toneStyle)}>
-        <span {...stylex.props(styles.statusDot)} aria-hidden="true" />
-        {status.label}
-      </span>
-    );
-  };
-
-  const resolveConnectionStatus = (conn: BotConnectionDoc): ConnectorItemStatus => {
-    if (!conn.enabled) {
-      return { label: t('bot.triggers.status.paused', 'Paused'), tone: 'muted' };
-    }
-    const rt = connectionRuntimeById[conn.id];
-    const effectiveError = rt?.lastError ?? conn.lastError;
-    if (rt?.state === 'connected') {
-      return { label: t('bot.triggers.status.connected', 'Connected'), tone: 'success' };
-    }
-    if (rt?.state === 'connecting') {
-      return { label: t('bot.triggers.feishu.stateConnecting', 'Connecting…'), tone: 'warning' };
-    }
-    if (rt?.state === 'reconnecting') {
-      return {
-        label: t('bot.triggers.feishu.stateReconnecting', 'Reconnecting…'),
-        tone: 'warning',
-        ...(effectiveError ? { detail: effectiveError } : {}),
-      };
-    }
-    if (rt?.state === 'error' || effectiveError) {
-      return {
-        label: t('bot.triggers.status.error', 'Error'),
-        tone: 'danger',
-        ...(effectiveError ? { detail: effectiveError } : {}),
-      };
-    }
-    return {
-      label: t('bot.triggers.feishu.stateDisconnected', 'Disconnected'),
-      tone: 'muted',
-    };
   };
 
   const activePluginUi =
@@ -2328,7 +2031,7 @@ export function BotConnectorsPanel({
                   ? t('bot.triggers.backToList', 'Back to connectors')
                   : t('bot.triggers.backToHub', 'Back to connector catalog')
               }
-              {...stylex.props(styles.backBtn)}
+              {...stylex.props(styles.backBtn, connectorStyles.hoverSubtle)}
             >
               <ArrowLeft size={14} />
             </button>
@@ -2397,7 +2100,11 @@ export function BotConnectorsPanel({
             type="button"
             onClick={() => setView({ kind: 'catalog' })}
             data-coordinator-add-connector=""
-            {...stylex.props(styles.addHeaderBtn)}
+            {...stylex.props(
+              styles.addHeaderBtn,
+              connectorStyles.accentSelected,
+              connectorStyles.accentText
+            )}
           >
             <Plus size={14} aria-hidden="true" />
             <span>{t('bot.triggers.addConnector', 'Add Connector')}</span>
@@ -2459,14 +2166,13 @@ export function BotConnectorsPanel({
           onDispatchTriggerAction={dispatchTriggerAction}
           onSaved={() => setView({ kind: 'list' })}
           onCancel={handleBack}
-          renderPermissionModeCards={renderPermissionModeCards}
         />
       ) : (
-        <div {...stylex.props(styles.bodyScroll)}>
+        <div {...stylex.props(connectorStyles.bodyScroll)}>
           {view.kind === 'list' ? (
             totalMountedCount === 0 ? (
               <div {...stylex.props(styles.emptyBox)}>
-                <span {...stylex.props(styles.emptyIconTile)}>
+                <span {...stylex.props(styles.emptyIconTile, connectorStyles.subtleFill)}>
                   <Plug size={18} />
                 </span>
                 <p {...stylex.props(styles.emptyText)}>
@@ -2488,89 +2194,53 @@ export function BotConnectorsPanel({
               <div {...stylex.props(styles.mountedList)}>
                 {mountedConnections.map((conn) => {
                   const isBusy = busyId === conn.id;
-                  const status = resolveConnectionStatus(conn);
+                  const status = resolveConnectionStatus(conn, connectionRuntimeById[conn.id], t);
                   const connPending = pendingPairings.filter((p) => p.connectionId === conn.id);
                   const connContexts = channelContexts.filter((c) => c.connectionId === conn.id);
                   const isPaired = conn.boundIdentities.length > 0;
+                  const metaBase = isPaired
+                    ? t('bot.triggers.feishu.pairedSummary', 'Owner bound ({{count}})', {
+                        count: conn.boundIdentities.length,
+                      })
+                    : connPending.length > 0
+                      ? t(
+                          'bot.triggers.feishu.pendingPairingSummary',
+                          'Pairing code waiting confirmation'
+                        )
+                      : t(
+                          'bot.triggers.feishu.unpairedSummary',
+                          'Not paired yet — click to bind owner'
+                        );
+                  const meta =
+                    connContexts.length > 0
+                      ? `${metaBase} · ${t('bot.triggers.feishu.chatCount', '{{count}} chat(s)', {
+                          count: connContexts.length,
+                        })}`
+                      : metaBase;
                   return (
-                    <div
+                    <MountedConnectorCard
                       key={conn.id}
-                      data-testid={`mounted-connection-${conn.id}`}
-                      {...stylex.props(
-                        styles.connectorCard,
-                        !conn.enabled && styles.connectorCardPaused
-                      )}
-                    >
-                      <div {...stylex.props(styles.connectorTopRow)}>
-                        <div {...stylex.props(styles.connectorIdentity)}>
-                          <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
-                            <ConnectorBrandLogo pluginId={conn.pluginId} size={17} />
-                          </span>
-                          <div {...stylex.props(styles.connectorText)}>
-                            <div {...stylex.props(styles.connectorTitleRow)}>
-                              <span {...stylex.props(styles.connectorTitle)}>{conn.title}</span>
-                              {renderStatusPill(status)}
-                            </div>
-                            <span {...stylex.props(styles.connectorSummary)}>
-                              {[conn.remoteBotName, conn.accountLabel]
-                                .filter(Boolean)
-                                .join(' · ') || conn.pluginId}
-                            </span>
-                            <div {...stylex.props(styles.connectorMetaRow)}>
-                              <span>
-                                {isPaired
-                                  ? t(
-                                      'bot.triggers.feishu.pairedSummary',
-                                      'Owner bound ({{count}})',
-                                      {
-                                        count: conn.boundIdentities.length,
-                                      }
-                                    )
-                                  : connPending.length > 0
-                                    ? t(
-                                        'bot.triggers.feishu.pendingPairingSummary',
-                                        'Pairing code waiting confirmation'
-                                      )
-                                    : t(
-                                        'bot.triggers.feishu.unpairedSummary',
-                                        'Not paired yet — click to bind owner'
-                                      )}
-                                {connContexts.length > 0
-                                  ? ` · ${t('bot.triggers.feishu.chatCount', '{{count}} chat(s)', {
-                                      count: connContexts.length,
-                                    })}`
-                                  : ''}
-                              </span>
-                            </div>
-                            {status.detail ? (
-                              <span {...stylex.props(styles.connectorError)}>
-                                <AlertCircle size={11} />
-                                {status.detail}
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        <Switch
-                          checked={conn.enabled}
-                          disabled={isBusy}
-                          onCheckedChange={async (checked) => {
-                            setBusyId(conn.id);
-                            try {
-                              await dispatchTriggerAction({
-                                kind: 'connection_toggle',
-                                connectionId: conn.id,
-                                enabled: checked,
-                              });
-                            } finally {
-                              setBusyId(null);
-                            }
-                          }}
-                          aria-label={conn.title}
-                        />
-                      </div>
-
-                      <div {...stylex.props(styles.connectorFooter)}>
+                      testId={`mounted-connection-${conn.id}`}
+                      pluginId={conn.pluginId}
+                      title={conn.title}
+                      status={status}
+                      summary={
+                        [conn.remoteBotName, conn.accountLabel].filter(Boolean).join(' · ') ||
+                        conn.pluginId
+                      }
+                      meta={meta}
+                      enabled={conn.enabled}
+                      busy={isBusy}
+                      onToggle={(checked) =>
+                        void runWithBusy(setBusyId, conn.id, () =>
+                          dispatchTriggerAction({
+                            kind: 'connection_toggle',
+                            connectionId: conn.id,
+                            enabled: checked,
+                          })
+                        )
+                      }
+                      footerLeft={
                         <button
                           type="button"
                           onClick={() =>
@@ -2579,7 +2249,9 @@ export function BotConnectorsPanel({
                           data-testid={`manage-connection-${conn.id}`}
                           {...stylex.props(
                             styles.policyChip,
-                            isPaired && styles.policyChipDelegate
+                            connectorStyles.subtleInteractive,
+                            isPaired && connectorStyles.accentSelected,
+                            isPaired && connectorStyles.accentText
                           )}
                         >
                           {isPaired ? <MessageSquare size={11} /> : <KeyRound size={11} />}
@@ -2587,8 +2259,9 @@ export function BotConnectorsPanel({
                             ? t('bot.triggers.feishu.manageChannel', 'Channel & Pairing')
                             : t('bot.triggers.feishu.pairNow', 'Bind Owner')}
                         </button>
-
-                        <div {...stylex.props(styles.connectorActions)}>
+                      }
+                      footerActions={
+                        <>
                           <button
                             type="button"
                             disabled={isBusy}
@@ -2596,7 +2269,7 @@ export function BotConnectorsPanel({
                               setView({ kind: 'connection_detail', connectionId: conn.id })
                             }
                             title={t('bot.triggers.feishu.manageChannel', 'Channel & Pairing')}
-                            {...stylex.props(styles.iconActionBtn)}
+                            {...stylex.props(connectorStyles.iconActionBtn)}
                           >
                             <Settings2 size={13} />
                           </button>
@@ -2604,25 +2277,25 @@ export function BotConnectorsPanel({
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={async () => {
-                              setBusyId(conn.id);
-                              try {
-                                await dispatchTriggerAction({
+                            onClick={() =>
+                              void runWithBusy(setBusyId, conn.id, () =>
+                                dispatchTriggerAction({
                                   kind: 'connection_delete',
                                   connectionId: conn.id,
-                                });
-                              } finally {
-                                setBusyId(null);
-                              }
-                            }}
+                                })
+                              )
+                            }
                             title={t('bot.triggers.feishu.disconnect', 'Disconnect')}
-                            {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
+                            {...stylex.props(
+                              connectorStyles.iconActionBtn,
+                              connectorStyles.iconActionDanger
+                            )}
                           >
                             <Trash2 size={13} />
                           </button>
-                        </div>
-                      </div>
-                    </div>
+                        </>
+                      }
+                    />
                   );
                 })}
 
@@ -2675,48 +2348,18 @@ export function BotConnectorsPanel({
                     }
                   }
                   return (
-                    <div
+                    <MountedConnectorCard
                       key={item.id}
-                      data-testid={`mounted-connector-${item.id}`}
-                      {...stylex.props(
-                        styles.connectorCard,
-                        !item.enabled && styles.connectorCardPaused
-                      )}
-                    >
-                      <div {...stylex.props(styles.connectorTopRow)}>
-                        <div {...stylex.props(styles.connectorIdentity)}>
-                          <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
-                            <ConnectorBrandLogo pluginId={item.pluginId} size={17} />
-                          </span>
-                          <div {...stylex.props(styles.connectorText)}>
-                            <div {...stylex.props(styles.connectorTitleRow)}>
-                              <span {...stylex.props(styles.connectorTitle)}>{item.title}</span>
-                              {renderStatusPill(status)}
-                            </div>
-                            <span {...stylex.props(styles.connectorSummary)}>{item.summary}</span>
-                            {metaParts.length > 0 ? (
-                              <div {...stylex.props(styles.connectorMetaRow)}>
-                                <span>{metaParts.join(' · ')}</span>
-                              </div>
-                            ) : null}
-                            {status.detail ? (
-                              <span {...stylex.props(styles.connectorError)}>
-                                <AlertCircle size={11} />
-                                {status.detail}
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        <Switch
-                          checked={item.enabled}
-                          disabled={isBusy}
-                          onCheckedChange={() => void handleToggleItem(item)}
-                          aria-label={item.title}
-                        />
-                      </div>
-
-                      <div {...stylex.props(styles.connectorFooter)}>
+                      testId={`mounted-connector-${item.id}`}
+                      pluginId={item.pluginId}
+                      title={item.title}
+                      status={status}
+                      summary={item.summary}
+                      meta={metaParts.length > 0 ? metaParts.join(' · ') : undefined}
+                      enabled={item.enabled}
+                      busy={isBusy}
+                      onToggle={() => void handleToggleItem(item)}
+                      footerLeft={
                         <button
                           type="button"
                           disabled={isBusy}
@@ -2727,7 +2370,9 @@ export function BotConnectorsPanel({
                           )}
                           {...stylex.props(
                             styles.policyChip,
-                            isDelegate && styles.policyChipDelegate
+                            connectorStyles.subtleInteractive,
+                            isDelegate && connectorStyles.accentSelected,
+                            isDelegate && connectorStyles.accentText
                           )}
                         >
                           {isDelegate ? <Sparkles size={11} /> : <Bell size={11} />}
@@ -2735,8 +2380,9 @@ export function BotConnectorsPanel({
                             ? t('bot.triggers.policy.badgeDelegate', 'Auto-delegate')
                             : t('bot.triggers.policy.badgeNotify', 'Notify only')}
                         </button>
-
-                        <div {...stylex.props(styles.connectorActions)}>
+                      }
+                      footerActions={
+                        <>
                           {canManualCheck ? (
                             <button
                               type="button"
@@ -2747,7 +2393,7 @@ export function BotConnectorsPanel({
                                   ? t('bot.triggers.runNow', 'Run now')
                                   : t('bot.triggers.checkNow', 'Check now')
                               }
-                              {...stylex.props(styles.iconActionBtn)}
+                              {...stylex.props(connectorStyles.iconActionBtn)}
                             >
                               {item.pluginId === 'schedule' ? (
                                 <Play size={13} />
@@ -2769,7 +2415,7 @@ export function BotConnectorsPanel({
                                 })
                               }
                               title={t('common.edit', 'Edit')}
-                              {...stylex.props(styles.iconActionBtn)}
+                              {...stylex.props(connectorStyles.iconActionBtn)}
                             >
                               <Pencil size={13} />
                             </button>
@@ -2780,13 +2426,16 @@ export function BotConnectorsPanel({
                             disabled={isBusy}
                             onClick={() => void handleDeleteItem(item)}
                             title={t('common.delete', 'Delete')}
-                            {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
+                            {...stylex.props(
+                              connectorStyles.iconActionBtn,
+                              connectorStyles.iconActionDanger
+                            )}
                           >
                             <Trash2 size={13} />
                           </button>
-                        </div>
-                      </div>
-                    </div>
+                        </>
+                      }
+                    />
                   );
                 })}
               </div>
@@ -2807,10 +2456,16 @@ export function BotConnectorsPanel({
                     disabled={!available}
                     data-connector-card={plugin.id}
                     onClick={() => handleSelectPlugin(plugin)}
-                    {...stylex.props(styles.pluginCard, !available && styles.pluginCardDisabled)}
+                    {...stylex.props(
+                      styles.pluginCard,
+                      connectorStyles.hoverAccentBorder,
+                      connectorStyles.hoverSubtleFill,
+                      !available && styles.pluginCardDisabled,
+                      !available && connectorStyles.cardDisabledSurface
+                    )}
                   >
                     <div {...stylex.props(styles.pluginCardTop)}>
-                      <span {...stylex.props(styles.logoTile)}>
+                      <span {...stylex.props(styles.logoTile, connectorStyles.subtleFill)}>
                         <ConnectorBrandLogo pluginId={plugin.id} size={20} />
                       </span>
                       {renderPluginStatusBadge(plugin)}

@@ -18,11 +18,6 @@ const EMPTY_COORDINATOR_THREAD_DRAFT: BotThreadDraft = {
 
 const MAX_DRAFT_CACHE_ENTRIES = 100;
 
-const replyDraftMemoryCache = new Map<SessionId, BotReplyRef | null>();
-const replyDraftStorageKeys = new Map<SessionId, string>();
-const threadDraftMemoryCache = new Map<string, BotThreadDraft>();
-const threadDraftStorageKeys = new Map<string, string>();
-
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (!map.has(key) && map.size >= MAX_DRAFT_CACHE_ENTRIES) {
     const oldest = map.keys().next();
@@ -32,6 +27,88 @@ function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
   }
   map.set(key, value);
 }
+
+type DraftSchema<V> = {
+  safeParse(input: unknown): { success: true; data: V } | { success: false };
+};
+
+function createScopedDraftStore<K extends string, V>(options: {
+  schema: DraftSchema<V>;
+  empty: V;
+  hasContent: (value: V) => boolean;
+}) {
+  const { schema, empty, hasContent } = options;
+  const memoryCache = new Map<K, V>();
+  const storageKeys = new Map<K, string>();
+
+  return {
+    read(memoryKey: K, storageKey: string | null): V {
+      if (memoryCache.has(memoryKey)) {
+        return memoryCache.get(memoryKey) ?? empty;
+      }
+      if (!storageKey || typeof localStorage === 'undefined') {
+        return empty;
+      }
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (!raw) return empty;
+        const parsed = schema.safeParse(JSON.parse(raw));
+        if (!parsed.success) return empty;
+        if (hasContent(parsed.data)) {
+          setBoundedMapEntry(storageKeys, memoryKey, storageKey);
+          setBoundedMapEntry(memoryCache, memoryKey, parsed.data);
+        }
+        return parsed.data;
+      } catch {
+        return empty;
+      }
+    },
+    write(memoryKey: K, storageKey: string | null, value: V): void {
+      const nonEmpty = hasContent(value);
+      if (nonEmpty) {
+        setBoundedMapEntry(memoryCache, memoryKey, value);
+      } else {
+        memoryCache.delete(memoryKey);
+      }
+      if (typeof localStorage === 'undefined') {
+        return;
+      }
+      const resolvedKey = storageKey ?? storageKeys.get(memoryKey);
+      if (!resolvedKey) {
+        return;
+      }
+      try {
+        if (nonEmpty) {
+          if (storageKey) {
+            setBoundedMapEntry(storageKeys, memoryKey, resolvedKey);
+          }
+          localStorage.setItem(resolvedKey, JSON.stringify(value));
+        } else {
+          localStorage.removeItem(resolvedKey);
+          storageKeys.delete(memoryKey);
+        }
+      } catch {
+        /** Ignore unavailable or quota-full storage while keeping in-memory state. */
+      }
+    },
+    clear(): void {
+      memoryCache.clear();
+      storageKeys.clear();
+    },
+  };
+}
+
+const replyDraftStore = createScopedDraftStore<SessionId, BotReplyRef | null>({
+  schema: BotReplyRefSchema,
+  empty: null,
+  hasContent: (reply) => reply !== null,
+});
+
+const threadDraftStore = createScopedDraftStore<string, BotThreadDraft>({
+  schema: coordinatorThreadDraftSchema,
+  empty: EMPTY_COORDINATOR_THREAD_DRAFT,
+  hasContent: (draft) => Boolean(draft.prompt || draft.subReplyTarget),
+});
 
 export const botReplyDraftKey = (workspaceId: string, sessionId: string): string =>
   `lody:coordinatorReplyDraft:v1:${workspaceId}:${sessionId}`;
@@ -54,28 +131,10 @@ export function readBotReplyDraft(
   workspaceId: string | null | undefined,
   sessionId: SessionId
 ): BotReplyRef | null {
-  if (replyDraftMemoryCache.has(sessionId)) {
-    return replyDraftMemoryCache.get(sessionId) ?? null;
-  }
-  if (!workspaceId || typeof localStorage === 'undefined') {
-    return null;
-  }
-  const key = botReplyDraftKey(workspaceId, sessionId);
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) {
-      return null;
-    }
-    const parsed = BotReplyRefSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) {
-      return null;
-    }
-    setBoundedMapEntry(replyDraftStorageKeys, sessionId, key);
-    setBoundedMapEntry(replyDraftMemoryCache, sessionId, parsed.data);
-    return parsed.data;
-  } catch {
-    return null;
-  }
+  return replyDraftStore.read(
+    sessionId,
+    workspaceId ? botReplyDraftKey(workspaceId, sessionId) : null
+  );
 }
 
 /**
@@ -86,33 +145,11 @@ export function writeBotReplyDraft(
   sessionId: SessionId,
   reply: BotReplyRef | null
 ): void {
-  if (reply) {
-    setBoundedMapEntry(replyDraftMemoryCache, sessionId, reply);
-  } else {
-    replyDraftMemoryCache.delete(sessionId);
-  }
-  if (typeof localStorage === 'undefined') {
-    return;
-  }
-  const key = workspaceId
-    ? botReplyDraftKey(workspaceId, sessionId)
-    : replyDraftStorageKeys.get(sessionId);
-  if (!key) {
-    return;
-  }
-  try {
-    if (reply) {
-      if (workspaceId) {
-        setBoundedMapEntry(replyDraftStorageKeys, sessionId, key);
-      }
-      localStorage.setItem(key, JSON.stringify(reply));
-    } else {
-      localStorage.removeItem(key);
-      replyDraftStorageKeys.delete(sessionId);
-    }
-  } catch {
-    /** Ignore unavailable or quota-full storage while keeping in-memory state. */
-  }
+  replyDraftStore.write(
+    sessionId,
+    workspaceId ? botReplyDraftKey(workspaceId, sessionId) : null,
+    reply
+  );
 }
 
 /**
@@ -123,36 +160,10 @@ export function readBotThreadDraft(
   coordinatorSessionId: SessionId,
   threadRootId: string
 ): BotThreadDraft {
-  const memoryKey = toThreadMemoryKey(coordinatorSessionId, threadRootId);
-  const cached = threadDraftMemoryCache.get(memoryKey);
-  if (cached) {
-    return cached;
-  }
-  if (!workspaceId || typeof localStorage === 'undefined') {
-    return EMPTY_COORDINATOR_THREAD_DRAFT;
-  }
-  const storageKey = botThreadDraftKey(workspaceId, coordinatorSessionId, threadRootId);
-  try {
-    const raw = localStorage.getItem(storageKey);
-    if (!raw) {
-      return EMPTY_COORDINATOR_THREAD_DRAFT;
-    }
-    const parsed = coordinatorThreadDraftSchema.safeParse(JSON.parse(raw));
-    if (!parsed.success) {
-      return EMPTY_COORDINATOR_THREAD_DRAFT;
-    }
-    const draft: BotThreadDraft = {
-      prompt: parsed.data.prompt,
-      subReplyTarget: parsed.data.subReplyTarget,
-    };
-    if (draft.prompt || draft.subReplyTarget) {
-      setBoundedMapEntry(threadDraftStorageKeys, memoryKey, storageKey);
-      setBoundedMapEntry(threadDraftMemoryCache, memoryKey, draft);
-    }
-    return draft;
-  } catch {
-    return EMPTY_COORDINATOR_THREAD_DRAFT;
-  }
+  return threadDraftStore.read(
+    toThreadMemoryKey(coordinatorSessionId, threadRootId),
+    workspaceId ? botThreadDraftKey(workspaceId, coordinatorSessionId, threadRootId) : null
+  );
 }
 
 /**
@@ -164,41 +175,15 @@ export function writeBotThreadDraft(
   threadRootId: string,
   draft: BotThreadDraft
 ): void {
-  const memoryKey = toThreadMemoryKey(coordinatorSessionId, threadRootId);
-  const hasContent = Boolean(draft.prompt || draft.subReplyTarget);
-  if (hasContent) {
-    setBoundedMapEntry(threadDraftMemoryCache, memoryKey, draft);
-  } else {
-    threadDraftMemoryCache.delete(memoryKey);
-  }
-  if (typeof localStorage === 'undefined') {
-    return;
-  }
-  const storageKey = workspaceId
-    ? botThreadDraftKey(workspaceId, coordinatorSessionId, threadRootId)
-    : threadDraftStorageKeys.get(memoryKey);
-  if (!storageKey) {
-    return;
-  }
-  try {
-    if (hasContent) {
-      if (workspaceId) {
-        setBoundedMapEntry(threadDraftStorageKeys, memoryKey, storageKey);
-      }
-      localStorage.setItem(storageKey, JSON.stringify(draft));
-    } else {
-      localStorage.removeItem(storageKey);
-      threadDraftStorageKeys.delete(memoryKey);
-    }
-  } catch {
-    /** Ignore unavailable or quota-full storage while keeping in-memory state. */
-  }
+  threadDraftStore.write(
+    toThreadMemoryKey(coordinatorSessionId, threadRootId),
+    workspaceId ? botThreadDraftKey(workspaceId, coordinatorSessionId, threadRootId) : null,
+    draft
+  );
 }
 
 /** Reset in-memory coordinator draft caches in tests to simulate a cold reload. */
 export function evictBotComposerMemoryDraftsForTest(): void {
-  replyDraftMemoryCache.clear();
-  replyDraftStorageKeys.clear();
-  threadDraftMemoryCache.clear();
-  threadDraftStorageKeys.clear();
+  replyDraftStore.clear();
+  threadDraftStore.clear();
 }

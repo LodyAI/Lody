@@ -4,7 +4,6 @@ import {
   BotTriggerUpsertPayloadSchema,
   buildSessionTurnInputConfig,
   createBotReplyRef,
-  extractLinkedSessionIdsFromText,
   getServerNow,
   getSessionRoomId,
   githubFetchPullRequestDetails,
@@ -20,9 +19,12 @@ import {
   type GitHubMergeMethod,
   type MachineId,
   type SessionBotTriggersResponse,
+  type SessionHistory,
+  type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
   type SessionPullRequestView,
+  type SessionTurnInputConfig,
   type WorkspaceId,
 } from '@lody/shared';
 import { useAtomValue, useStore } from 'jotai';
@@ -50,6 +52,8 @@ import {
   BOT_CARD_DISMISSED_ACTION_ID,
   BOT_CUSTOM_FEEDBACK_ACTION_ID,
   createBotActionCommandRegistry,
+  findMatchedPr,
+  readParamString,
   type BotActionCommandContext,
   type BotActionCommandRegistry,
 } from './bot-action-engine';
@@ -81,18 +85,59 @@ export type BotCardDismissRequest = {
   readonly bubbleId: string;
 };
 
-function readParamString(
-  params: Record<string, unknown> | undefined,
-  key: string
-): string | undefined {
-  const value = params?.[key];
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  if (key === 'sessionId') {
-    return extractLinkedSessionIdsFromText(trimmed)[0] ?? trimmed;
-  }
-  return trimmed;
+export async function dispatchTextToChildSession(options: {
+  sessionId: SessionId;
+  targetMeta: Pick<SessionMeta, 'cliType' | 'agentType' | 'acpSessionId' | 'machineId'>;
+  userId: string;
+  prompt: string;
+  appendHistory: (entry: Omit<SessionHistoryInput, 'id'>) => Promise<SessionHistory>;
+  touchSessionActivity: (sessionId: SessionId) => Promise<unknown>;
+  requestSessionDispatch: (
+    sessionId: SessionId,
+    userTurnId: string,
+    options: {
+      entry: SessionHistory;
+      inputConfig: SessionTurnInputConfig;
+      machineId?: MachineId | null;
+      receiptPersisted: true;
+    }
+  ) => Promise<void>;
+}): Promise<SessionHistory> {
+  const {
+    sessionId,
+    targetMeta,
+    userId,
+    prompt,
+    appendHistory,
+    touchSessionActivity,
+    requestSessionDispatch,
+  } = options;
+  const inputConfig = buildSessionTurnInputConfig({
+    prompt,
+    inputBlocks: [{ type: 'text', text: prompt }],
+    cliType: targetMeta.cliType,
+    agentType: targetMeta.agentType,
+    ...(targetMeta.acpSessionId ? { resume: targetMeta.acpSessionId } : {}),
+  });
+  const entry = await appendHistory({
+    role: 'user',
+    userId,
+    timestamp: new Date(getServerNow()).toISOString(),
+    status: 'pending',
+    read: false,
+    finished: true,
+    items: [{ type: 'text', text: prompt }],
+    fileDiff: [],
+    inputConfig,
+  });
+  void touchSessionActivity(sessionId).catch(() => {});
+  await requestSessionDispatch(sessionId, entry.id, {
+    entry,
+    inputConfig,
+    machineId: targetMeta.machineId,
+    receiptPersisted: true,
+  });
+  return entry;
 }
 
 function readMergeMethod(
@@ -171,11 +216,7 @@ export function useBotActionExecutor(options: {
             | SessionMeta
             | undefined)
         : undefined;
-      const matchedTaskPr = explicitUrl
-        ? task?.pullRequests?.find(
-            (candidate) => candidate.url.trim().toLowerCase() === explicitUrl.toLowerCase()
-          )
-        : undefined;
+      const matchedTaskPr = findMatchedPr(task, explicitUrl);
       const prView = matchedTaskPr ?? task?.pullRequest ?? resolveSessionPrimaryPullRequest(meta);
       const url = explicitUrl ?? prView?.url ?? '';
       const parsed = url ? parseGitHubReferenceUrl(url) : null;
@@ -590,44 +631,25 @@ export function useBotActionExecutor(options: {
           onOpenTask(targetSessionId);
           return;
         }
-        const inputConfig = buildSessionTurnInputConfig({
-          prompt: intent.prompt,
-          inputBlocks: [{ type: 'text', text: intent.prompt }],
-          cliType: targetMeta.cliType,
-          agentType: targetMeta.agentType,
-          ...(targetMeta.acpSessionId ? { resume: targetMeta.acpSessionId } : {}),
-        });
         let persistedOnAccept = false;
-        const entry = await addSessionHistory(
-          targetSessionId,
-          {
-            role: 'user',
-            userId,
-            timestamp: new Date(getServerNow()).toISOString(),
-            status: 'pending',
-            read: false,
-            finished: true,
-            items: [{ type: 'text', text: intent.prompt }],
-            fileDiff: [],
-            inputConfig,
-          },
-          {
-            dispatch: true,
-            onAccepted: () => {
-              persistedOnAccept = true;
-              void persistActionResolution(turnId, bubbleId, action.id, {
-                status: 'executed',
-                resolvedAt: getServerNow(),
-              });
-            },
-          }
-        );
-        void touchSessionActivity(targetSessionId).catch(() => {});
-        await requestSessionDispatch(targetSessionId, entry.id, {
-          entry,
-          inputConfig,
-          machineId: targetMeta.machineId,
-          receiptPersisted: true,
+        await dispatchTextToChildSession({
+          sessionId: targetSessionId,
+          targetMeta,
+          userId,
+          prompt: intent.prompt,
+          appendHistory: (historyEntry) =>
+            addSessionHistory(targetSessionId, historyEntry, {
+              dispatch: true,
+              onAccepted: () => {
+                persistedOnAccept = true;
+                void persistActionResolution(turnId, bubbleId, action.id, {
+                  status: 'executed',
+                  resolvedAt: getServerNow(),
+                });
+              },
+            }),
+          touchSessionActivity,
+          requestSessionDispatch,
         });
         if (!persistedOnAccept) {
           await persistActionResolution(turnId, bubbleId, action.id, {

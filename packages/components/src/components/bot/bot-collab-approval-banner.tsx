@@ -8,7 +8,9 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
+import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
@@ -18,15 +20,10 @@ import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { useWorkspaceBotCollabRequests } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
-import { toast } from '@/lib/toast';
-
-const WARNING_BG = `color-mix(in oklab, transparent, ${colors.warning} 10%)`;
-const WARNING_BORDER = `color-mix(in oklab, transparent, ${colors.warning} 45%)`;
-const ACCENT_BG = `color-mix(in oklab, transparent, ${colors.accent} 10%)`;
-const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 40%)`;
+import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import { sendBotCollabRequestAction } from './bot-collab-shared';
+import { botSurface } from './bot-surface';
 
 const styles = stylex.create({
   stack: {
@@ -49,12 +46,8 @@ const styles = stylex.create({
     cornerShape: corner.shape,
     borderWidth: 1,
     borderStyle: 'solid',
-    borderColor: WARNING_BORDER,
     backgroundColor: colors.raisedBackground,
     boxShadow: shadow.card,
-  },
-  cardDraft: {
-    borderColor: ACCENT_BORDER,
   },
   header: {
     display: 'flex',
@@ -76,13 +69,7 @@ const styles = stylex.create({
     width: 24,
     height: 24,
     borderRadius: radius.full,
-    backgroundColor: WARNING_BG,
-    color: colors.warning,
     flexShrink: 0,
-  },
-  badgeIconDraft: {
-    backgroundColor: ACCENT_BG,
-    color: colors.accent,
   },
   headerTitle: {
     fontSize: textScale.subheadlineSize,
@@ -118,40 +105,9 @@ const styles = stylex.create({
     lineHeight: textScale.captionLeading,
     color: colors.secondaryLabel,
   },
-  reasonInput: {
-    boxSizing: 'border-box',
-    width: '100%',
-    paddingBlock: 6,
-    paddingInline: 10,
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
-    color: colors.label,
-    fontFamily: 'inherit',
-    fontSize: textScale.footnoteSize,
-    lineHeight: textScale.footnoteLeading,
-    outline: 'none',
-  },
   draftTextarea: {
-    boxSizing: 'border-box',
-    width: '100%',
     minHeight: 88,
     maxHeight: 220,
-    resize: 'vertical',
-    paddingBlock: 8,
-    paddingInline: 10,
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.background,
-    color: colors.label,
-    fontFamily: 'inherit',
-    fontSize: textScale.subheadlineSize,
-    lineHeight: textScale.subheadlineLeading,
-    outline: 'none',
   },
   actions: {
     display: 'flex',
@@ -194,32 +150,9 @@ function IncomingRequestItem({
   const [draftError, setDraftError] = useState<string | null>(null);
 
   const sendAction = useCallback(
-    async (action: BotCollabRequestAction): Promise<SessionBotRequestsResponse | null> => {
-      const res = await sendLocalSessionControl({
-        type: 'session/bot-requests',
-        machineId: bot.machineId,
-        workspaceId,
-        sessionId: bot.activeSessionId,
-        action,
-      });
-      if (!res.ok) {
-        toast.error(t('bot.collab.actionFailed', 'Action failed'), {
-          description: res.error,
-        });
-        return null;
-      }
-      const reply = res.responses.find(
-        (item): item is SessionBotRequestsResponse => item.type === 'session/bot-requests_response'
-      );
-      if (!reply?.ok) {
-        toast.error(t('bot.collab.actionFailed', 'Action failed'), {
-          description: reply?.error,
-        });
-        return null;
-      }
-      return reply;
-    },
-    [bot.activeSessionId, bot.machineId, t, workspaceId]
+    (action: BotCollabRequestAction): Promise<SessionBotRequestsResponse | null> =>
+      sendBotCollabRequestAction({ bot, workspaceId, action, t }),
+    [bot, t, workspaceId]
   );
 
   const fetchDraft = useCallback(async () => {
@@ -245,82 +178,72 @@ function IncomingRequestItem({
     }
   }, [draftError, draftLoaded, fetchDraft, request.status]);
 
-  const handleApprove = async (reviewBeforeSend: boolean) => {
+  const runBusyAction = async (key: string, action: BotCollabRequestAction) => {
     if (busyAction) return;
-    setBusyAction(reviewBeforeSend ? 'draft' : 'approve');
+    setBusyAction(key);
     try {
-      await sendAction({
-        kind: 'approve',
-        toBotId: bot.id,
-        requestId: request.id,
-        reviewBeforeSend,
-      });
+      await sendAction(action);
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleReject = async () => {
-    if (busyAction) return;
-    setBusyAction('reject');
-    try {
-      await sendAction({
-        kind: 'reject',
-        toBotId: bot.id,
-        requestId: request.id,
-        ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}),
-      });
-    } finally {
-      setBusyAction(null);
-    }
+  const handleApprove = (reviewBeforeSend: boolean) =>
+    runBusyAction(reviewBeforeSend ? 'draft' : 'approve', {
+      kind: 'approve',
+      toBotId: bot.id,
+      requestId: request.id,
+      reviewBeforeSend,
+    });
+
+  const handleReject = () =>
+    runBusyAction('reject', {
+      kind: 'reject',
+      toBotId: bot.id,
+      requestId: request.id,
+      ...(rejectReason.trim() ? { reason: rejectReason.trim() } : {}),
+    });
+
+  const handleSendDraft = () => {
+    const replyText = draftText.trim();
+    if (!replyText) return;
+    return runBusyAction('send_draft', {
+      kind: 'send_draft',
+      toBotId: bot.id,
+      requestId: request.id,
+      replyText,
+    });
   };
 
-  const handleSendDraft = async () => {
-    if (busyAction || !draftText.trim()) return;
-    setBusyAction('send_draft');
-    try {
-      await sendAction({
-        kind: 'send_draft',
-        toBotId: bot.id,
-        requestId: request.id,
-        replyText: draftText.trim(),
-      });
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const handleCancelDraft = () =>
+    runBusyAction('cancel_draft', {
+      kind: 'cancel_draft',
+      toBotId: bot.id,
+      requestId: request.id,
+    });
 
-  const handleCancelDraft = async () => {
-    if (busyAction) return;
-    setBusyAction('cancel_draft');
-    try {
-      await sendAction({
-        kind: 'cancel_draft',
-        toBotId: bot.id,
-        requestId: request.id,
-      });
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const isDraftReady = request.status === 'draft_ready';
 
   return (
     <div
       data-testid="bot-collab-approval-card"
       data-request-id={request.id}
       data-request-status={request.status}
-      {...stylex.props(styles.card, request.status === 'draft_ready' && styles.cardDraft)}
+      {...stylex.props(
+        styles.card,
+        isDraftReady ? botSurface.borderAccent : botSurface.borderWarning
+      )}
     >
       <div {...stylex.props(styles.header)}>
         <div {...stylex.props(styles.titleGroup)}>
           <span
             {...stylex.props(
               styles.badgeIcon,
-              request.status === 'draft_ready' && styles.badgeIconDraft
+              isDraftReady ? botSurface.toneAccent : botSurface.toneWarning
             )}
             aria-hidden="true"
           >
-            {request.status === 'draft_ready' ? <Eye size={13} /> : <ShieldAlert size={13} />}
+            {isDraftReady ? <Eye size={13} /> : <ShieldAlert size={13} />}
           </span>
           <span {...stylex.props(styles.headerTitle)}>
             {request.status === 'draft_ready'
@@ -348,8 +271,9 @@ function IncomingRequestItem({
             )}
           </div>
           {showRejectNote ? (
-            <input
+            <Input
               type="text"
+              size="small"
               value={rejectReason}
               onChange={(e) => setRejectReason(e.target.value)}
               placeholder={t(
@@ -357,7 +281,6 @@ function IncomingRequestItem({
                 'Optional reason for declining…'
               )}
               maxLength={300}
-              {...stylex.props(styles.reasonInput)}
             />
           ) : null}
           <div {...stylex.props(styles.actions)}>
@@ -426,11 +349,12 @@ function IncomingRequestItem({
             </div>
           ) : (
             <>
-              <textarea
+              <Textarea
                 value={draftText}
                 onChange={(e) => setDraftText(e.target.value)}
                 aria-label={t('bot.collab.draftEditorLabel', 'Reply draft to send')}
-                {...stylex.props(styles.draftTextarea)}
+                resize="vertical"
+                xstyle={styles.draftTextarea}
               />
               <div {...stylex.props(styles.privacyHint)}>
                 {t(

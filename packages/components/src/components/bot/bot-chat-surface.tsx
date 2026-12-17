@@ -148,7 +148,11 @@ import { useWindowReadEngagement } from '@/lib/window-read-engagement';
 import { useResolvedTheme } from '@/theme-provider';
 import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
-import { BotNeedsYouIslandBanner, useBotNeedsYouController } from './bot-needs-you-island';
+import {
+  BotNeedsYouIslandBanner,
+  useBotNeedsYouController,
+  usePendingBotDecisions,
+} from './bot-needs-you-island';
 import { useRegisterActiveBotInboxDecisions } from '../../inbox';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
@@ -1318,7 +1322,7 @@ export const BotChatSurface = memo(
       [dispatchInputBlocks, handleScrollToMessage]
     );
 
-    const needsYouController = useBotNeedsYouController({
+    const pendingDecisions = usePendingBotDecisions({
       enabled: true,
       sessionId: session.id,
       history: sessionHistory,
@@ -1327,8 +1331,16 @@ export const BotChatSurface = memo(
 
     const registeredInGlobalInbox = useRegisterActiveBotInboxDecisions({
       bot,
-      pendingItems: needsYouController.pendingItems,
+      pendingItems: pendingDecisions,
       onJumpToTurn: handleScrollToMessage,
+    });
+
+    const needsYouController = useBotNeedsYouController({
+      enabled: !registeredInGlobalInbox,
+      sessionId: session.id,
+      history: sessionHistory,
+      pendingItems: pendingDecisions,
+      hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
     });
 
     const queueItems = useMemo(

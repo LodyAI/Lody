@@ -233,6 +233,10 @@ const createdTime = (session: SessionMeta): number => Date.parse(session.created
 
 export { resolveEffectiveWorkItemId };
 
+/** `T3` for a coordinator task; manual conversations have no number. */
+export const formatTaskNumber = (taskNumber: number | null): string | null =>
+  taskNumber === null ? null : `T${taskNumber}`;
+
 /**
  * Ordered pull requests associated with one conversation: primary PR first,
  * followed by remaining associated PRs across any repository (newest first).

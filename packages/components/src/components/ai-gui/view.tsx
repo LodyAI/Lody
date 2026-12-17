@@ -16,6 +16,7 @@ import {
 import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
 import { BotCollabRequestCard } from '@/components/bot/bot-collab-request-card';
+import { BotMessageBody } from '@/components/bot/bot-message-body';
 import type { AgentRoleProposalMeta, BotCollabRequestNoticeMeta } from '@lody/shared';
 import {
   ExternalMessageAuthorIdentity,
@@ -408,7 +409,6 @@ import {
   type SessionImageGalleryEntry,
 } from '@/lib/session-image-gallery';
 import {
-  getBotMessageSearchBlockId,
   getMessageItemPrefix,
   getProposedPlanSearchBlockId,
   getTextSearchBlockId,
@@ -516,11 +516,6 @@ const TRANSITION_COLORS = {
 } as const;
 
 const viewStyles = stylex.create({
-  botMessageBody: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 10,
-  },
   userBubbleReactionAnchor: {
     display: 'flex',
     flexDirection: 'column',
@@ -9620,29 +9615,14 @@ const renderAssistantContent = (
       return null;
     case 'bot_message':
       return (
-        <div {...stylex.props(viewStyles.botMessageBody)}>
-          {content.body.trim().length > 0 ? (
-            <MarkdownBlock
-              text={content.body}
-              size={conversationFontSize}
-              isStreaming={false}
-              onFilePathClick={options?.onFilePathClick}
-              searchBlockId={getBotMessageSearchBlockId(messageId, itemIndex)}
-            />
-          ) : null}
-          {content.images?.length ? (
-            <ImageGroupBubble
-              content={{ type: 'image_group', images: content.images }}
-              sessionId={sessionId}
-              messageId={messageId}
-              itemIndex={itemIndex}
-              align="start"
-            />
-          ) : null}
-          {content.files?.length ? (
-            <SessionFileGroup files={content.files} sessionId={sessionId} align="start" />
-          ) : null}
-        </div>
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={messageId}
+          itemIndex={itemIndex}
+          size={conversationFontSize}
+          onFilePathClick={options?.onFilePathClick}
+        />
       );
     // A warning/failure the stream folded back onto its emitting turn. Only the
     // agent's own notices arrive here; `buildChatStreamItems` leaves every other
@@ -10667,27 +10647,13 @@ const renderUserContent = (
       return null;
     case 'bot_message':
       return (
-        <div {...stylex.props(viewStyles.botMessageBody)}>
-          {content.body.trim().length > 0 ? (
-            <MarkdownBlock
-              text={content.body}
-              size={options.conversationFontSize}
-              searchBlockId={getBotMessageSearchBlockId(options.messageId, options.itemIndex)}
-            />
-          ) : null}
-          {content.images?.length ? (
-            <ImageGroupBubble
-              content={{ type: 'image_group', images: content.images }}
-              sessionId={sessionId}
-              messageId={options.messageId}
-              itemIndex={options.itemIndex}
-              align="start"
-            />
-          ) : null}
-          {content.files?.length ? (
-            <SessionFileGroup files={content.files} sessionId={sessionId} align="start" />
-          ) : null}
-        </div>
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={options.messageId}
+          itemIndex={options.itemIndex}
+          size={options.conversationFontSize}
+        />
       );
     default:
       return null;

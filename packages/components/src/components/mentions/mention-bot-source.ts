@@ -5,6 +5,7 @@ import {
   type TextRewrite,
   type WorkspaceBot,
 } from '@lody/shared';
+import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-request-send';
 import {
   hydrateSlugMentionsFromText,
   type HydratedMentions,
@@ -134,8 +135,7 @@ export function useBotMentionItems(
     if (!enabled) return EMPTY_BOT_MENTION_ITEMS;
     const memberNameByUserId = new Map<string, string>();
     for (const member of members) {
-      const display =
-        member.displayName?.trim() || member.name?.trim() || member.email?.split('@')[0]?.trim();
+      const display = resolveWorkspaceMemberDisplayName([member], member.userId);
       if (member.userId && display) {
         memberNameByUserId.set(member.userId, display);
       }

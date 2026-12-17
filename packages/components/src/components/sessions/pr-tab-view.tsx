@@ -45,8 +45,8 @@ import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
   derivePrStatusFromDetails,
-  isDraftPr,
-  isPullRequestMergeabilityPending,
+  resolveMergeKind,
+  type MergeKind,
 } from '@/lib/github-pr-details-state';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space } from '@lody/ui/tokens/scales.stylex';
@@ -2153,30 +2153,6 @@ function PrDetailsUnavailable({
       </div>
     </section>
   );
-}
-
-type MergeKind =
-  | 'ready'
-  | 'queued'
-  | 'auto-merge'
-  | 'conflict'
-  | 'checking'
-  | 'blocked'
-  | 'draft'
-  | 'merged'
-  | 'closed';
-
-function resolveMergeKind(pr: GitHubPullRequestDetails): MergeKind {
-  if (pr.merged) return 'merged';
-  if (pr.state === 'closed') return 'closed';
-  if (isDraftPr(pr)) return 'draft';
-  if (pr.mergeQueue?.inQueue) return 'queued';
-  if (pr.autoMerge?.enabled) return 'auto-merge';
-  if (isPullRequestMergeabilityPending(pr)) return 'checking';
-  if (pr.mergeable === false || pr.mergeableState === 'dirty') return 'conflict';
-  if (pr.mergeableState === 'blocked') return 'blocked';
-  if (pr.mergeableState === 'behind') return pr.mergeQueue?.enabled ? 'ready' : 'blocked';
-  return 'ready';
 }
 
 function PrStackLink({

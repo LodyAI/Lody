@@ -1,11 +1,9 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  createSessionBotMarker,
   createSpecialistBotId,
   DEFAULT_BOT_TONE,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
-  type AgentConfigMeta,
   type BotId,
   type BotVisibility,
   type MachineId,
@@ -17,15 +15,13 @@ import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
-import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
   Archive,
   ArrowLeft,
   ArrowRight,
-  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -33,12 +29,11 @@ import {
   Laptop,
   Lock,
   Plus,
-  RotateCcw,
   Sparkles,
   Wrench,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
@@ -49,8 +44,17 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
-import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
-import { LodyBotIcon, readLocalBotAvatarDataUrl } from './lody-bot-icon';
+import {
+  BotAvatarPicker,
+  BotBehaviorFields,
+  BotMachineAgentPicker,
+  BotPreviewBanner,
+  BotWizardProgress,
+  botFormStyles,
+  buildBotMachineOptions,
+  useBotMachineAgentOptions,
+} from './bot-form-primitives';
+import { createBotSession, saveBotProfileAndTitle } from './bot-session-lifecycle';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -81,39 +85,6 @@ const styles = stylex.create({
     borderBottomColor: colors.separator,
     backgroundColor: colors.elevatedBackground,
     flexShrink: 0,
-  },
-  stepBarRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-  },
-  stepPills: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 6,
-  },
-  stepDot: {
-    width: 24,
-    height: 4,
-    borderRadius: radius.full,
-    backgroundColor: colors.separator,
-    transitionProperty: 'background-color, width',
-    transitionDuration: duration.fast,
-    transitionTimingFunction: ease.standard,
-  },
-  stepDotDone: {
-    backgroundColor: ACCENT_BORDER,
-  },
-  stepDotActive: {
-    width: 34,
-    backgroundColor: colors.accent,
-  },
-  stepCounter: {
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
-    color: colors.tertiaryLabel,
-    fontVariantNumeric: 'tabular-nums',
   },
   stepNavRow: {
     display: 'flex',
@@ -234,59 +205,6 @@ const styles = stylex.create({
     flex: 1,
     minHeight: 0,
   },
-  previewBanner: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 10,
-    paddingBlock: 9,
-    paddingInline: 12,
-    borderRadius: radius.large,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: SUBTLE_FILL,
-  },
-  previewAvatar: {
-    width: 32,
-    height: 32,
-    borderRadius: radius.full,
-    objectFit: 'cover',
-    flexShrink: 0,
-  },
-  previewAvatarDefault: {
-    width: 28,
-    height: 28,
-    objectFit: 'contain',
-    flexShrink: 0,
-  },
-  previewTextCol: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 1,
-    minWidth: 0,
-    flex: 1,
-  },
-  previewTitleRow: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 6,
-    minWidth: 0,
-  },
-  previewName: {
-    fontSize: text.subheadlineSize,
-    fontWeight: 600,
-    color: colors.label,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  previewDesc: {
-    fontSize: text.footnoteSize,
-    color: colors.secondaryLabel,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
   visibilityTag: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -381,72 +299,6 @@ const styles = stylex.create({
     alignItems: 'flex-start',
     gap: 14,
   },
-  avatarCol: {
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 0,
-  },
-  avatarBtn: {
-    position: 'relative',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 68,
-    height: 68,
-    padding: 0,
-    borderRadius: radius.full,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.wellBackground,
-    cursor: 'pointer',
-    overflow: 'visible',
-  },
-  avatarImg: {
-    display: 'block',
-    width: 66,
-    height: 66,
-    borderRadius: radius.full,
-    objectFit: 'cover',
-  },
-  avatarDefaultImg: {
-    display: 'block',
-    width: 46,
-    height: 46,
-    objectFit: 'contain',
-  },
-  avatarCameraBadge: {
-    position: 'absolute',
-    right: -1,
-    bottom: -1,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 22,
-    height: 22,
-    borderRadius: radius.full,
-    borderWidth: 2,
-    borderStyle: 'solid',
-    borderColor: colors.elevatedBackground,
-    backgroundColor: colors.raisedBackground,
-    color: colors.secondaryLabel,
-  },
-  resetAvatarBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 3,
-    padding: 0,
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    color: colors.tertiaryLabel,
-    fontSize: 11,
-    cursor: 'pointer',
-  },
-  hiddenInput: {
-    display: 'none',
-  },
   fieldsCol: {
     display: 'flex',
     flexDirection: 'column',
@@ -459,30 +311,11 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[1.5],
   },
-  fieldLabelRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-  },
   fieldLabel: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 600,
     color: colors.label,
-  },
-  resetFieldBtn: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 4,
-    paddingBlock: 2,
-    paddingInline: 6,
-    borderWidth: 0,
-    borderRadius: radius.small,
-    backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
-    color: { default: colors.tertiaryLabel, ':hover': colors.label },
-    fontSize: 11,
-    cursor: 'pointer',
   },
 
   visibilityGrid: {
@@ -530,84 +363,6 @@ const styles = stylex.create({
     fontSize: 11.5,
     lineHeight: '1.45',
     color: colors.secondaryLabel,
-  },
-
-  choiceList: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 6,
-    minWidth: 0,
-  },
-  choiceRow: {
-    boxSizing: 'border-box',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-    width: '100%',
-    paddingBlock: 9,
-    paddingInline: 12,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
-    backgroundColor: { default: colors.background, ':hover': SUBTLE_FILL },
-    color: colors.label,
-    textAlign: 'left',
-    cursor: 'pointer',
-    transitionProperty: 'border-color, background-color',
-    transitionDuration: duration.fast,
-  },
-  choiceRowSelected: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
-  },
-  choiceMain: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
-    minWidth: 0,
-    flex: 1,
-  },
-  choiceTextCol: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 1,
-    minWidth: 0,
-    flex: 1,
-  },
-  choiceTitle: {
-    fontSize: text.footnoteSize,
-    fontWeight: 600,
-    color: colors.label,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  choiceMeta: {
-    fontSize: 11.5,
-    color: colors.secondaryLabel,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  statusDotOnline: {
-    width: 7,
-    height: 7,
-    borderRadius: radius.full,
-    backgroundColor: colors.success,
-    flexShrink: 0,
-  },
-  statusDotOffline: {
-    width: 7,
-    height: 7,
-    borderRadius: radius.full,
-    backgroundColor: colors.tertiaryLabel,
-    flexShrink: 0,
-  },
-  checkMark: {
-    color: colors.accent,
-    flexShrink: 0,
   },
 
   collapsibleToggle: {
@@ -660,52 +415,6 @@ const styles = stylex.create({
     backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
     color: colors.accent,
     fontWeight: 500,
-  },
-  optionList: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[1.5],
-  },
-  optionRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[3],
-    paddingBlock: 8,
-    paddingInline: 10,
-    borderRadius: radius.medium,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: { default: colors.background, ':hover': SUBTLE_FILL },
-    textAlign: 'left',
-    cursor: 'pointer',
-  },
-  optionRowActive: {
-    borderColor: ACCENT_BORDER,
-    backgroundColor: { default: ACCENT_SOFT, ':hover': ACCENT_SOFT },
-  },
-  optionText: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 2,
-    minWidth: 0,
-    flex: 1,
-  },
-  optionName: {
-    fontSize: text.footnoteSize,
-    fontWeight: 600,
-    color: colors.label,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-  },
-  optionDesc: {
-    fontSize: 11,
-    color: colors.secondaryLabel,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
   },
   addSkillRow: {
     display: 'flex',
@@ -790,6 +499,17 @@ const styles = stylex.create({
 
 type SpecialistBotTab = 'general' | 'tools';
 type CreateWizardStep = 1 | 2 | 3;
+
+const SPECIALIST_BEHAVIOR_DATA_ATTRS = {
+  tone: 'data-specialist-tone-input',
+  instructions: 'data-specialist-instructions-input',
+} as const;
+
+const SPECIALIST_PICKER_DATA_ATTRS = {
+  machineItem: 'data-specialist-machine-id',
+  agentList: 'data-specialist-agents',
+  agentItem: 'data-specialist-agent-id',
+} as const;
 
 interface SpecialistBotPreset {
   readonly id: string;
@@ -886,42 +606,29 @@ export function SpecialistBotDialog({
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
   const supportedBotAgentConfigs = useMemo(
     () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
     [allExecutorConfigs]
   );
-  const onlineIdSet = useMemo(() => new Set(onlineMachines.map((m) => m.id)), [onlineMachines]);
-  const machineCandidates = useMemo(() => {
-    const byMachine = new Map<
-      MachineId,
-      { id: MachineId; name: string; isOnline: boolean; agents: AgentConfigMeta[] }
-    >();
-    for (const cfg of supportedBotAgentConfigs) {
-      const existing = byMachine.get(cfg.machineId);
-      if (existing) {
-        existing.agents.push(cfg);
-      } else {
-        const meta = machines.get(cfg.machineId);
-        byMachine.set(cfg.machineId, {
-          id: cfg.machineId,
-          name: meta?.name?.trim() || cfg.machineId,
-          isOnline: onlineIdSet.has(cfg.machineId),
-          agents: [cfg],
-        });
-      }
-    }
-    for (const entry of byMachine.values()) {
-      entry.agents.sort((a, b) => {
-        const aRank = a.agentType === 'sorbet' ? 0 : 1;
-        const bRank = b.agentType === 'sorbet' ? 0 : 1;
-        if (aRank !== bRank) return aRank - bRank;
-        return a.name.localeCompare(b.name);
-      });
-    }
-    return Array.from(byMachine.values()).sort((a, b) => Number(b.isOnline) - Number(a.isOnline));
-  }, [machines, onlineIdSet, supportedBotAgentConfigs]);
+  const machineOptions = useMemo(
+    () => buildBotMachineOptions(machines, onlineMachines, supportedBotAgentConfigs),
+    [machines, onlineMachines, supportedBotAgentConfigs]
+  );
+  const {
+    sortedMachines: machineCandidates,
+    agentsByMachine,
+    selectedMachineId,
+    setSelectedMachineId,
+    selectedMachineAgents,
+    selectedAgentId,
+    setSelectedAgentId,
+  } = useBotMachineAgentOptions({
+    machines: machineOptions,
+    agentConfigs: supportedBotAgentConfigs,
+    requireAgents: true,
+    autoSelect: open && mode === 'create',
+    preferredMachineId,
+  });
 
   const [activeTab, setActiveTab] = useState<SpecialistBotTab>('general');
   const [createStep, setCreateStep] = useState<CreateWizardStep>(1);
@@ -934,8 +641,6 @@ export function SpecialistBotDialog({
   const [instructions, setInstructions] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [visibility, setVisibility] = useState<BotVisibility>('private');
-  const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
@@ -979,27 +684,25 @@ export function SpecialistBotDialog({
         machineCandidates[0] ||
         null;
       setSelectedMachineId(defaultMachineCandidate?.id ?? null);
-      setSelectedAgentId(defaultMachineCandidate?.agents[0]?.id ?? null);
+      setSelectedAgentId(
+        defaultMachineCandidate
+          ? (agentsByMachine.get(defaultMachineCandidate.id)?.[0]?.id ?? null)
+          : null
+      );
       setMcpServerIds([]);
       setSkillNames([]);
     }
-  }, [defaultToneText, editBot, machineCandidates, mode, open, preferredMachineId]);
-
-  const selectedMachineAgents = useMemo(
-    () => machineCandidates.find((m) => m.id === selectedMachineId)?.agents ?? [],
-    [machineCandidates, selectedMachineId]
-  );
-
-  useEffect(() => {
-    if (mode !== 'create') return;
-    if (selectedMachineAgents.length === 0) {
-      if (selectedAgentId !== null) setSelectedAgentId(null);
-      return;
-    }
-    if (!selectedAgentId || !selectedMachineAgents.some((a) => a.id === selectedAgentId)) {
-      setSelectedAgentId(selectedMachineAgents[0]!.id);
-    }
-  }, [mode, selectedAgentId, selectedMachineAgents]);
+  }, [
+    agentsByMachine,
+    defaultToneText,
+    editBot,
+    machineCandidates,
+    mode,
+    open,
+    preferredMachineId,
+    setSelectedAgentId,
+    setSelectedMachineId,
+  ]);
 
   const skillsSource = useMemo(
     () =>
@@ -1026,18 +729,6 @@ export function SpecialistBotDialog({
     }
     return out;
   }, [machineSkills.groups]);
-
-  const handleAvatarChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    try {
-      const encoded = await readLocalBotAvatarDataUrl(file);
-      setAvatarUrl(encoded);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
 
   const applyPreset = (preset: SpecialistBotPreset) => {
     setSelectedPresetId(preset.id);
@@ -1090,20 +781,21 @@ export function SpecialistBotDialog({
     setSaving(true);
     try {
       if (mode === 'edit' && editBot) {
-        await upsertBot({
-          ...editBot,
-          name: cleanName,
-          description: description.trim() || undefined,
-          avatarUrl: avatarUrl ?? undefined,
-          visibility,
-          tone: tone.trim() || undefined,
-          instructions: instructions.trim() || undefined,
-          mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
-          skillNames: skillNames.length > 0 ? skillNames : undefined,
-          updatedAt: Date.now(),
-          revision: editBot.revision + 1,
+        await saveBotProfileAndTitle({
+          bot: editBot,
+          patch: {
+            name: cleanName,
+            description: description.trim() || undefined,
+            avatarUrl: avatarUrl ?? undefined,
+            visibility,
+            tone: tone.trim() || undefined,
+            instructions: instructions.trim() || undefined,
+            mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
+            skillNames: skillNames.length > 0 ? skillNames : undefined,
+          },
+          upsertBot,
+          updateSessionMetadata,
         });
-        void updateSessionMetadata(editBot.activeSessionId, { title: cleanName }).catch(() => {});
         toast.success(
           t('bot.specialist.savedToast', 'Specialist Bot “{{name}}” updated', { name: cleanName })
         );
@@ -1114,9 +806,10 @@ export function SpecialistBotDialog({
       const candidate =
         (selectedMachineId && machineCandidates.find((m) => m.id === selectedMachineId)) ||
         machineCandidates[0];
+      const candidateAgents = candidate ? (agentsByMachine.get(candidate.id) ?? []) : [];
       const selectedAgent =
-        (selectedAgentId && candidate?.agents.find((a) => a.id === selectedAgentId)) ||
-        candidate?.agents[0];
+        (selectedAgentId && candidateAgents.find((a) => a.id === selectedAgentId)) ||
+        candidateAgents[0];
       if (!candidate || !selectedAgent) {
         toast.error(
           t(
@@ -1128,19 +821,12 @@ export function SpecialistBotDialog({
       }
 
       const botId = createSpecialistBotId(userId, uuid());
-      const created = await createSession({
+      const created = await createBotSession(createSession, {
         userId,
         machineId: candidate.id,
-        agentConfigId: selectedAgent.id,
-        cliType: selectedAgent.cliType,
-        agentType: selectedAgent.agentType,
-        ...(selectedAgent.customAcp ? { customAcp: selectedAgent.customAcp } : {}),
-        ...(selectedAgent.runtimeOverrides
-          ? { runtimeOverrides: selectedAgent.runtimeOverrides }
-          : {}),
-        ...(selectedAgent.env ? { env: selectedAgent.env } : {}),
+        botId,
         title: cleanName,
-        bot: createSessionBotMarker({ botId }),
+        agentConfig: selectedAgent,
       });
 
       const now = Date.now();
@@ -1234,7 +920,7 @@ export function SpecialistBotDialog({
               {t('bot.specialist.visibilityPrivateTitle', 'Private')}
             </span>
             {visibility === 'private' ? (
-              <Check size={14} {...stylex.props(styles.checkMark)} aria-hidden="true" />
+              <Check size={14} {...stylex.props(botFormStyles.checkMark)} aria-hidden="true" />
             ) : null}
           </div>
           <span {...stylex.props(styles.visibilityCardDesc)}>
@@ -1260,7 +946,7 @@ export function SpecialistBotDialog({
               {t('bot.specialist.visibilityWorkspaceTitle', 'Team Shared')}
             </span>
             {visibility === 'workspace' ? (
-              <Check size={14} {...stylex.props(styles.checkMark)} aria-hidden="true" />
+              <Check size={14} {...stylex.props(botFormStyles.checkMark)} aria-hidden="true" />
             ) : null}
           </div>
           <span {...stylex.props(styles.visibilityCardDesc)}>
@@ -1277,40 +963,13 @@ export function SpecialistBotDialog({
   const renderIdentityCard = () => (
     <div {...stylex.props(styles.sectionCard)}>
       <div {...stylex.props(styles.identityRow)}>
-        <div {...stylex.props(styles.avatarCol)}>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            aria-label={t('bot.onboarding.uploadAvatar', 'Upload avatar')}
-            {...stylex.props(styles.avatarBtn)}
-          >
-            <img
-              src={avatarUrl || coordinatorIdleAvatarUrl}
-              alt=""
-              {...stylex.props(avatarUrl ? styles.avatarImg : styles.avatarDefaultImg)}
-            />
-            <span {...stylex.props(styles.avatarCameraBadge)}>
-              <Camera size={12} />
-            </span>
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            onChange={(e) => void handleAvatarChange(e)}
-            {...stylex.props(styles.hiddenInput)}
-          />
-          {avatarUrl ? (
-            <button
-              type="button"
-              onClick={() => setAvatarUrl(null)}
-              {...stylex.props(styles.resetAvatarBtn)}
-            >
-              <RotateCcw size={10} />
-              {t('bot.onboarding.resetAvatar', 'Default')}
-            </button>
-          ) : null}
-        </div>
+        <BotAvatarPicker
+          avatarUrl={avatarUrl}
+          alt=""
+          onChange={setAvatarUrl}
+          size="medium"
+          defaultVariant="idle"
+        />
 
         <div {...stylex.props(styles.fieldsCol)}>
           <div {...stylex.props(styles.fieldBlock)}>
@@ -1319,6 +978,7 @@ export function SpecialistBotDialog({
             </span>
             <Input
               value={name}
+              maxLength={40}
               onChange={(event) => setName(event.target.value)}
               placeholder={t(
                 'bot.specialist.namePlaceholder',
@@ -1349,49 +1009,22 @@ export function SpecialistBotDialog({
 
   const renderBehaviorFields = () => (
     <div {...stylex.props(styles.sectionCard)}>
-      <div {...stylex.props(styles.fieldBlock)}>
-        <div {...stylex.props(styles.fieldLabelRow)}>
-          <span {...stylex.props(styles.fieldLabel)}>{t('bot.tone.label', 'Tone & Voice')}</span>
-          {tone.trim() !== defaultToneText.trim() ? (
-            <button
-              type="button"
-              onClick={() => setTone(defaultToneText)}
-              {...stylex.props(styles.resetFieldBtn)}
-            >
-              <RotateCcw size={10} aria-hidden="true" />
-              {t('bot.tone.resetDefault', 'Reset to default')}
-            </button>
-          ) : null}
-        </div>
-        <Textarea
-          rows={mode === 'create' ? 3 : 2}
-          value={tone}
-          data-specialist-tone-input=""
-          onChange={(event) => setTone(event.target.value)}
-        />
-        <span {...stylex.props(styles.sectionHint)}>
-          {t(
-            'bot.tone.hint',
-            'Controls how your Bot talks to you. Pre-filled with a natural default—edit or replace freely.'
-          )}
-        </span>
-      </div>
-
-      <div {...stylex.props(styles.fieldBlock)}>
-        <span {...stylex.props(styles.fieldLabel)}>
-          {t('bot.instructions.label', 'Working instructions (optional)')}
-        </span>
-        <Textarea
-          rows={mode === 'create' ? 5 : 3}
-          value={instructions}
-          data-specialist-instructions-input=""
-          onChange={(event) => setInstructions(event.target.value)}
-          placeholder={t(
-            'bot.specialist.promptPlaceholder',
-            'Describe workflow rules, reporting style, or guardrails for this Bot…'
-          )}
-        />
-      </div>
+      <BotBehaviorFields
+        tone={tone}
+        onToneChange={setTone}
+        instructions={instructions}
+        onInstructionsChange={setInstructions}
+        defaultToneText={defaultToneText}
+        density="compact"
+        toneRows={mode === 'create' ? 3 : 2}
+        instructionsRows={mode === 'create' ? 5 : 3}
+        instructionsPlaceholder={t(
+          'bot.specialist.promptPlaceholder',
+          'Describe workflow rules, reporting style, or guardrails for this Bot…'
+        )}
+        showInstructionsHint={false}
+        dataAttrs={SPECIALIST_BEHAVIOR_DATA_ATTRS}
+      />
     </div>
   );
 
@@ -1414,7 +1047,7 @@ export function SpecialistBotDialog({
             {t('bot.specialist.mcpEmpty', 'No MCP servers configured in this workspace yet.')}
           </span>
         ) : (
-          <div {...stylex.props(styles.optionList)}>
+          <div {...stylex.props(botFormStyles.choiceList)}>
             {workspaceMcpServers.map((server) => {
               const selected = mcpServerIds.includes(server.id);
               return (
@@ -1422,15 +1055,27 @@ export function SpecialistBotDialog({
                   key={server.id}
                   type="button"
                   onClick={() => toggleMcp(server.id)}
-                  {...stylex.props(styles.optionRow, selected && styles.optionRowActive)}
+                  {...stylex.props(
+                    botFormStyles.choiceRow,
+                    botFormStyles.choiceRowCompact,
+                    selected && botFormStyles.choiceRowSelected
+                  )}
                 >
-                  <div {...stylex.props(styles.optionText)}>
-                    <span {...stylex.props(styles.optionName)}>{server.name}</span>
+                  <div {...stylex.props(botFormStyles.choiceTextCol)}>
+                    <span
+                      {...stylex.props(botFormStyles.choiceTitle, botFormStyles.choiceTitleCompact)}
+                    >
+                      {server.name}
+                    </span>
                     {server.description ? (
-                      <span {...stylex.props(styles.optionDesc)}>{server.description}</span>
+                      <span
+                        {...stylex.props(botFormStyles.choiceMeta, botFormStyles.choiceMetaCompact)}
+                      >
+                        {server.description}
+                      </span>
                     ) : null}
                   </div>
-                  {selected ? <Check size={14} {...stylex.props(styles.checkMark)} /> : null}
+                  {selected ? <Check size={14} {...stylex.props(botFormStyles.checkMark)} /> : null}
                 </button>
               );
             })}
@@ -1514,39 +1159,29 @@ export function SpecialistBotDialog({
   );
 
   const renderPreviewBanner = () => (
-    <div {...stylex.props(styles.previewBanner)}>
-      <img
-        src={avatarUrl || coordinatorIdleAvatarUrl}
-        alt=""
-        draggable={false}
-        {...stylex.props(avatarUrl ? styles.previewAvatar : styles.previewAvatarDefault)}
-      />
-      <div {...stylex.props(styles.previewTextCol)}>
-        <div {...stylex.props(styles.previewTitleRow)}>
-          <span {...stylex.props(styles.previewName)}>
-            {name.trim() || t('bot.specialist.createTitle', 'New Specialist Bot')}
-          </span>
-          <span
-            {...stylex.props(
-              styles.visibilityTag,
-              visibility === 'workspace' && styles.visibilityTagShared
-            )}
-          >
-            {visibility === 'workspace' ? (
-              <Globe size={10} aria-hidden="true" />
-            ) : (
-              <Lock size={10} aria-hidden="true" />
-            )}
-            {visibility === 'workspace'
-              ? t('bot.specialist.visibilityWorkspaceTitle', 'Team Shared')
-              : t('bot.specialist.visibilityPrivateTitle', 'Private')}
-          </span>
-        </div>
-        {description.trim() ? (
-          <span {...stylex.props(styles.previewDesc)}>{description.trim()}</span>
-        ) : null}
-      </div>
-    </div>
+    <BotPreviewBanner
+      avatarUrl={avatarUrl}
+      title={name.trim() || t('bot.specialist.createTitle', 'New Specialist Bot')}
+      subtitle={description.trim() || undefined}
+      bordered
+      badge={
+        <span
+          {...stylex.props(
+            styles.visibilityTag,
+            visibility === 'workspace' && styles.visibilityTagShared
+          )}
+        >
+          {visibility === 'workspace' ? (
+            <Globe size={10} aria-hidden="true" />
+          ) : (
+            <Lock size={10} aria-hidden="true" />
+          )}
+          {visibility === 'workspace'
+            ? t('bot.specialist.visibilityWorkspaceTitle', 'Team Shared')
+            : t('bot.specialist.visibilityPrivateTitle', 'Private')}
+        </span>
+      }
+    />
   );
 
   const wizardSubtitle =
@@ -1583,23 +1218,11 @@ export function SpecialistBotDialog({
           <div {...stylex.props(styles.topBar)}>
             {mode === 'create' ? (
               <>
-                <div {...stylex.props(styles.stepBarRow)}>
-                  <div {...stylex.props(styles.stepPills)} aria-hidden="true">
-                    {([1, 2, 3] as const).map((stepNum) => (
-                      <span
-                        key={stepNum}
-                        {...stylex.props(
-                          styles.stepDot,
-                          createStep > stepNum && styles.stepDotDone,
-                          createStep === stepNum && styles.stepDotActive
-                        )}
-                      />
-                    ))}
-                  </div>
-                  <span {...stylex.props(styles.stepCounter)} data-specialist-step-counter="">
-                    {createStep} / 3
-                  </span>
-                </div>
+                <BotWizardProgress
+                  currentStep={createStep}
+                  totalSteps={3}
+                  counterDataAttr="data-specialist-step-counter"
+                />
 
                 <div {...stylex.props(styles.titleStack)}>
                   <Dialog.Title xstyle={styles.titleMain}>
@@ -1649,8 +1272,8 @@ export function SpecialistBotDialog({
                   </Dialog.Title>
                   <Dialog.Description xstyle={styles.titleSub}>
                     {t(
-                      'bot.specialist.dialogSubtitle',
-                      'Create a dedicated Bot with isolated context for a specific role. You can configure MCP and Skills anytime.'
+                      'settings.bot.description',
+                      'Customize your Bot’s avatar, name, tone, and working instructions.'
                     )}
                   </Dialog.Description>
                 </div>
@@ -1736,120 +1359,26 @@ export function SpecialistBotDialog({
                       </span>
                     </div>
 
-                    {machineCandidates.length === 0 ? (
-                      <span {...stylex.props(styles.emptyHint)}>
-                        {t(
-                          'bot.specialist.noLodyAgent',
-                          'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
-                        )}
-                      </span>
-                    ) : (
-                      <>
-                        <div {...stylex.props(styles.fieldBlock)}>
-                          <span {...stylex.props(styles.fieldLabel)}>
-                            {t('bot.onboarding.machineLabel', 'Machine')}
-                          </span>
-                          <div {...stylex.props(styles.choiceList)}>
-                            {machineCandidates.map((candidate) => {
-                              const selected = selectedMachineId === candidate.id;
-                              return (
-                                <button
-                                  key={candidate.id}
-                                  type="button"
-                                  data-specialist-machine-id={candidate.id}
-                                  onClick={() => setSelectedMachineId(candidate.id)}
-                                  {...stylex.props(
-                                    styles.choiceRow,
-                                    selected && styles.choiceRowSelected
-                                  )}
-                                >
-                                  <span {...stylex.props(styles.choiceMain)}>
-                                    <Laptop size={15} aria-hidden="true" />
-                                    <span {...stylex.props(styles.choiceTextCol)}>
-                                      <span {...stylex.props(styles.choiceTitle)}>
-                                        {candidate.name}
-                                      </span>
-                                      <span {...stylex.props(styles.choiceMeta)}>
-                                        {candidate.isOnline
-                                          ? t('bot.onboarding.machineOnline', 'Online')
-                                          : t('bot.onboarding.machineOffline', 'Offline')}
-                                        {' · '}
-                                        {t('bot.onboarding.lodyAgentCount', '{{count}} Agent', {
-                                          count: candidate.agents.length,
-                                        })}
-                                      </span>
-                                    </span>
-                                  </span>
-                                  <span
-                                    {...stylex.props(
-                                      candidate.isOnline
-                                        ? styles.statusDotOnline
-                                        : styles.statusDotOffline
-                                    )}
-                                    aria-hidden="true"
-                                  />
-                                  {selected ? (
-                                    <Check
-                                      size={15}
-                                      {...stylex.props(styles.checkMark)}
-                                      aria-hidden="true"
-                                    />
-                                  ) : null}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        {selectedMachineAgents.length > 0 ? (
-                          <div {...stylex.props(styles.fieldBlock)}>
-                            <span {...stylex.props(styles.fieldLabel)}>
-                              {t('bot.onboarding.agentLabel', 'Agent (Lody Agent / Pi)')}
-                            </span>
-                            <div {...stylex.props(styles.choiceList)} data-specialist-agents="">
-                              {selectedMachineAgents.map((agent) => {
-                                const selected = selectedAgentId === agent.id;
-                                const providerLabel = getBotAgentProviderLabel(agent);
-                                const defaultModel = agent.sessionDefaults?.modelId?.trim();
-                                return (
-                                  <button
-                                    key={agent.id}
-                                    type="button"
-                                    data-specialist-agent-id={agent.id}
-                                    onClick={() => setSelectedAgentId(agent.id)}
-                                    {...stylex.props(
-                                      styles.choiceRow,
-                                      selected && styles.choiceRowSelected
-                                    )}
-                                  >
-                                    <span {...stylex.props(styles.choiceMain)}>
-                                      <LodyBotIcon size={15} />
-                                      <span {...stylex.props(styles.choiceTextCol)}>
-                                        <span {...stylex.props(styles.choiceTitle)}>
-                                          {agent.name}
-                                        </span>
-                                        <span {...stylex.props(styles.choiceMeta)}>
-                                          {defaultModel
-                                            ? `${providerLabel} · ${defaultModel}`
-                                            : providerLabel}
-                                        </span>
-                                      </span>
-                                    </span>
-                                    {selected ? (
-                                      <Check
-                                        size={15}
-                                        {...stylex.props(styles.checkMark)}
-                                        aria-hidden="true"
-                                      />
-                                    ) : null}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        ) : null}
-                      </>
-                    )}
+                    <BotMachineAgentPicker
+                      machines={machineCandidates}
+                      agentsByMachine={agentsByMachine}
+                      selectedMachineId={selectedMachineId}
+                      onSelectMachine={setSelectedMachineId}
+                      selectedMachineAgents={selectedMachineAgents}
+                      selectedAgentId={selectedAgentId}
+                      onSelectAgent={setSelectedAgentId}
+                      density="compact"
+                      hideEmptyAgents
+                      dataAttrs={SPECIALIST_PICKER_DATA_ATTRS}
+                      emptyMachinesContent={
+                        <span {...stylex.props(styles.emptyHint)}>
+                          {t(
+                            'bot.specialist.noLodyAgent',
+                            'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
+                          )}
+                        </span>
+                      }
+                    />
                   </div>
 
                   <button

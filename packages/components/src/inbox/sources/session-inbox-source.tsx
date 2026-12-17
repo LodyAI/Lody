@@ -1,29 +1,13 @@
-import {
-  canManageWorkspaceBot,
-  canReadWorkspaceBot,
-  findBotMemberChatSession,
-  isSessionOwnedByBotWorkItems,
-  resolveProjectRepoLabel,
-  type SessionMeta,
-  type WorkspaceBot,
-} from '@lody/shared';
-import { useLocation, useRouter } from '@tanstack/react-router';
-import { useAtomValue } from 'jotai';
+import { resolveProjectRepoLabel, type SessionMeta } from '@lody/shared';
+import { useRouter } from '@tanstack/react-router';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceSlugAtom } from '@/atoms';
-import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
-import { sessionLiveStatusesAtom } from '@/atoms/presence';
-import { sessionSendStatesAtom } from '@/atoms/session-send-status';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
-import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
-import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
-import { extractActiveSessionIdFromPathname } from './shared';
+import { useWorkspaceBotSessionIndex } from './shared';
 
 const MAX_UNREAD_SESSION_NOTICES = 20;
 
@@ -37,73 +21,21 @@ const MAX_UNREAD_SESSION_NOTICES = 20;
 export function SessionInboxSource() {
   const { t } = useTranslation();
   const router = useRouter();
-  const pathname = useLocation({ select: (l) => l.pathname });
-  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const metaReady = useAtomValue(docMetaCacheReadyAtom);
-  const { allActiveSessions } = useVisibleSessionMetas();
-  const { botWorkItemsByBotId } = useWorkspaceCatalog();
-  const { bots } = useWorkspaceBotsCatalog();
-  const { currentUserId } = useMySessionScope();
-  const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
-  const sendStates = useAtomValue(sessionSendStatesAtom);
+  const {
+    allActiveSessions,
+    childSessionsByParent,
+    currentRouteTarget,
+    currentUserId,
+    isBotOwnedSession,
+    liveSessionStatuses,
+    metaReady,
+    sendStates,
+    workspaceSlug,
+  } = useWorkspaceBotSessionIndex();
   const { markSessionRead } = useSessionActions();
-
-  const currentRouteTarget = useMemo(
-    () => extractActiveSessionIdFromPathname(pathname),
-    [pathname]
-  );
-
-  const childSessionsByParent = useMemo(() => {
-    const map = new Map<string, SessionMeta[]>();
-    for (const session of allActiveSessions) {
-      if (!session.parentSessionId) continue;
-      const list = map.get(session.parentSessionId);
-      if (list) list.push(session);
-      else map.set(session.parentSessionId, [session]);
-    }
-    return map;
-  }, [allActiveSessions]);
 
   const items = useMemo<InboxItem[]>(() => {
     if (!currentUserId || !workspaceSlug) return [];
-
-    const sessionsById = new Map<string, SessionMeta>();
-    for (const session of allActiveSessions) {
-      sessionsById.set(session.id, session);
-    }
-
-    const botOwnedSessionIds = new Set<string>();
-    const botCandidates: Array<{ bot: WorkspaceBot; session: SessionMeta; isOwner: boolean }> = [];
-    for (const bot of bots) {
-      if (!canReadWorkspaceBot(bot, currentUserId)) continue;
-      const isOwner = canManageWorkspaceBot(bot, currentUserId);
-      const session = isOwner
-        ? (sessionsById.get(bot.activeSessionId) ?? null)
-        : findBotMemberChatSession(allActiveSessions, bot, currentUserId);
-      if (!session) continue;
-      botOwnedSessionIds.add(session.id);
-      botCandidates.push({ bot, session, isOwner });
-    }
-
-    const isBotOwnedSession = (session: SessionMeta): boolean => {
-      if (botOwnedSessionIds.has(session.id)) return true;
-      if (session.openedByBotId && bots.some((b) => b.id === session.openedByBotId)) return true;
-      const directOwnerId = session.openedBySessionId ?? session.parentSessionId;
-      if (directOwnerId && botOwnedSessionIds.has(directOwnerId)) return true;
-      for (const candidate of botCandidates) {
-        if (
-          isSessionOwnedByBotWorkItems(
-            session,
-            candidate.session.id,
-            candidate.isOwner ? botWorkItemsByBotId?.[candidate.bot.id] : undefined,
-            candidate.isOwner ? candidate.bot.id : null
-          )
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
 
     const actionOut: InboxItem[] = [];
     const unreadNotices: InboxItem[] = [];
@@ -214,11 +146,10 @@ export function SessionInboxSource() {
     return [...actionOut, ...unreadNotices.slice(0, MAX_UNREAD_SESSION_NOTICES)];
   }, [
     allActiveSessions,
-    botWorkItemsByBotId,
-    bots,
     childSessionsByParent,
     currentRouteTarget,
     currentUserId,
+    isBotOwnedSession,
     liveSessionStatuses,
     markSessionRead,
     router,

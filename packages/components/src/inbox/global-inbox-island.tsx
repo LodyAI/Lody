@@ -24,8 +24,9 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@lody/views/lib/cn';
+import { cn } from '@/lib/utils';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
+import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { useOptionalInbox } from './inbox-context';
 import { filterInboxItems } from './model';
@@ -690,25 +691,6 @@ function RowVisual({ visual }: { visual: InboxVisual }) {
   );
 }
 
-function formatRelativeTime(
-  timestamp: number,
-  t: ReturnType<typeof useTranslation>['t']
-): string | null {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
-  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-  if (diffSec < 45) return t('inbox.time.justNow', 'Just now');
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) {
-    return t('inbox.time.minutesAgo', { count: diffMin, defaultValue: '{{count}}m' });
-  }
-  const diffHours = Math.floor(diffMin / 60);
-  if (diffHours < 24) {
-    return t('inbox.time.hoursAgo', { count: diffHours, defaultValue: '{{count}}h' });
-  }
-  const diffDays = Math.floor(diffHours / 24);
-  return t('inbox.time.daysAgo', { count: diffDays, defaultValue: '{{count}}d' });
-}
-
 function InboxRowView({
   item,
   separated,
@@ -725,7 +707,10 @@ function InboxRowView({
   onDismiss?: (item: InboxItem) => void;
 }) {
   const { t } = useTranslation();
-  const timeLabel = formatRelativeTime(item.timestamp, t);
+  const timeLabel =
+    Number.isFinite(item.timestamp) && item.timestamp > 0
+      ? formatCompactRelativeTime(item.timestamp)
+      : null;
   const clickable = Boolean(item.renderDetail || item.onOpen);
 
   return (

@@ -2230,6 +2230,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(0);
     expect(sentReplies).toHaveLength(1);
     const codeMatch = sentReplies[0]!.text.match(/配对码：(\d{6})/);
@@ -2280,6 +2281,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(0);
     expect(sentReplies[2]!.text).toContain('配对码：');
 
@@ -2307,6 +2309,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     await emitFromFeishu!(dm1);
     // Duplicate redelivery of the exact same messageId is strictly deduplicated!
     await emitFromFeishu!(dm1);
+    await service.awaitPendingWork();
 
     expect(enqueuedSessions).toHaveLength(1);
     const channelSessionId = enqueuedSessions[0]!;
@@ -2424,6 +2427,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(2);
     expect(enqueuedSessions[1]).toBe(channelSessionId);
     expect((await channelDoc.getDocState()).mq).toHaveLength(2);
@@ -2452,6 +2456,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(2);
     expect(sentReplies[5]!.text).toContain('配对码：');
 
@@ -2951,6 +2956,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(0);
     expect(sentReplies).toHaveLength(1);
     expect(sentReplies[0]!.kind).toBe('reply');
@@ -2978,6 +2984,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     const code = sentReplies[1]!.text.match(/配对码：(\d{6})/)![1]!;
     const paired = await service.handleAction(primarySessionId, {
       kind: 'connection_pair_confirm',
@@ -3006,6 +3013,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(0);
     expect(addedReactions).toHaveLength(0);
     expect(sentReplies[3]!.text).toContain('尚未向群成员开放使用权限');
@@ -3045,6 +3053,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     now += 500;
     await emitFromFeishu!({
       kind: 'conversation',
@@ -3065,6 +3074,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(2);
     expect(enqueuedSessions[1]).toBe(enqueuedSessions[0]);
     // Both accepted group @mentions immediately received the `OnIt` processing emoji reaction!
@@ -3178,6 +3188,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(3);
     expect(enqueuedSessions[2]).not.toBe(groupSessionId);
     expect(metaMap.get(enqueuedSessions[2]!)?.title).toBe('Feishu Group · 产品群');
@@ -3228,6 +3239,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(4);
     expect(enqueuedSessions[3]).toBe(groupSessionId);
     const mqAfterCoworker = (await groupDoc.getDocState()).mq;
@@ -3268,6 +3280,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(5);
     const bareQuoteMq = (await groupDoc.getDocState()).mq;
     const bareQuoteParsed = parseChannelPrompt(
@@ -3300,6 +3313,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(5);
     expect(sentReplies[sentReplies.length - 1]?.text).toContain('附带具体问题或指令');
 
@@ -3353,6 +3367,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(5);
     expect(sentReplies[sentReplies.length - 1]!.text).toContain('尚未向群成员开放使用权限');
 
@@ -3396,6 +3411,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         mentionedBot: true,
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(5);
 
     service.dispose();
@@ -3638,6 +3654,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     const pairCode = sentReplies.find((m) => m.text.includes('配对码'))!.text.match(/(\d{6})/)![1]!;
     const confirmRes = await service.handleAction(primarySessionId, {
       kind: 'connection_pair_confirm',
@@ -4167,6 +4184,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     const pairCode = sentReplies[0]!.text.match(/(\d{6})/)![1]!;
     await service.handleAction(primarySessionId, {
       kind: 'connection_pair_confirm',
@@ -4193,6 +4211,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         messageType: 'text',
       },
     });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(1);
     const channelSessionId = enqueuedSessions[0]!;
 
@@ -4258,6 +4277,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(outsiderResp?.toast?.type).toBe('warning');
     expect(outsiderResp?.toast?.content).toContain('权限');
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(1);
 
     // 4. Desktop-only client_command returns info toast without consuming the card.
@@ -4276,6 +4296,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(desktopResp?.toast?.type).toBe('info');
     expect(desktopResp?.toast?.content).toContain('桌面端');
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(1);
 
     // 5. Authorized owner clicks `开始排查` -> resolves card in-place and enqueues turn in same channel session!
@@ -4296,6 +4317,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(okResp?.toast).toEqual({ type: 'success', content: '已选择：开始排查' });
     expect(okResp?.updatedCard?.buttons).toBeUndefined();
     expect(okResp?.updatedCard?.footer).toBe('✅ 已选择：开始排查');
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(2);
     const channelQueue = (await ensureDoc(channelSessionId).getDocState()).mq;
     expect(channelQueue).toHaveLength(2);
@@ -4316,8 +4338,326 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     });
     expect(repeatResp?.toast).toEqual({ type: 'info', content: '已完成操作：开始排查' });
+    await service.awaitPendingWork();
     expect(enqueuedSessions).toHaveLength(2);
 
     service.dispose();
+  });
+
+  it('ACKs inbound messages and card actions after SQLite staging before slow lookups/enqueue finish, and rolls back dedup on pre-enqueue failure', async () => {
+    const deferred = <T = void>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const sentReplies: Array<{ text: string; card?: ConnectorOutboundRichCard }> = [];
+    let emitFromFeishu:
+      | ((input: ConnectorInput) => Promise<ExternalCardActionResponse | void>)
+      | null = null;
+    let chatTitleCalls = 0;
+    const chatTitleEntered = deferred<void>();
+    const chatTitleGate = deferred<string | undefined>();
+    const quoteEntered = deferred<void>();
+    const quoteGate = deferred<string>();
+
+    const fakePlugin: AnyConnectorPluginRuntime = {
+      pluginId: 'feishu',
+      displayName: 'Feishu',
+      deliveryMode: 'push',
+      capabilities: ['channel'],
+      requiredSecretKeys: ['appSecret'],
+      checkAuth: async () => ({ status: 'needs_auth' }),
+      seedCursor: () => ({}),
+      testConnection: async () => ({ ok: true, remoteBotName: 'Chief', remoteBotId: 'ou_bot' }),
+      startConnection: async (args) => {
+        emitFromFeishu = args.onInput;
+        return {
+          remoteBotName: 'Chief',
+          remoteBotId: 'ou_bot',
+          getRuntimeStatus: () => ({ connectionId: args.connectionId, state: 'connected' }),
+          messenger: {
+            sendMessage: async (msg) => {
+              sentReplies.push({ text: msg.text, ...(msg.card ? { card: msg.card } : {}) });
+              return { messageId: `om_s_${sentReplies.length}` };
+            },
+            replyMessage: async (msg) => {
+              sentReplies.push({ text: msg.text, ...(msg.card ? { card: msg.card } : {}) });
+              return { messageId: `om_r_${sentReplies.length}` };
+            },
+            getChatTitle: async () => {
+              chatTitleCalls += 1;
+              chatTitleEntered.resolve();
+              return await chatTitleGate.promise;
+            },
+            getMessage: async (messageId) => {
+              quoteEntered.resolve();
+              const text = await quoteGate.promise;
+              return {
+                messageId,
+                messageType: 'text',
+                text,
+                senderId: 'ou_owner',
+                senderType: 'user',
+              };
+            },
+          },
+          dispose: () => {},
+        };
+      },
+    };
+
+    const h = await createTriggerHarness({
+      registry: createDefaultConnectorRegistry([fakePlugin]),
+    });
+    h.service.start();
+
+    const connRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: 'conn_async_ack',
+        enabled: true,
+        config: {
+          pluginId: 'feishu',
+          settings: { appId: 'cli_async_ack', domain: 'feishu' },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+            allowedGroupIds: ['oc_slow'],
+          },
+        },
+        secrets: { appSecret: 'sec_async_ack' },
+      },
+    });
+    expect(connRes.ok).toBe(true);
+
+    // Pair owner DM first.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_async_ack',
+          conversationKey: 'p2p:t1:ou_owner',
+          tenantKey: 't1',
+          chatId: 'oc_dm',
+          chatType: 'p2p',
+          senderId: 'ou_owner',
+          messageId: 'om_pair_ack',
+        },
+        occurredAt: h.now(),
+        text: 'pair',
+        messageType: 'text',
+      },
+    });
+    await h.service.awaitPendingWork();
+    const pairCode = sentReplies[0]!.text.match(/(\d{6})/)![1]!;
+    await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_pair_confirm',
+      connectionId: 'conn_async_ack',
+      code: pairCode,
+    });
+    sentReplies.length = 0;
+
+    const findGroupSession = () =>
+      [...h.metaMap.values()].find(
+        (m) =>
+          readSessionBotContextKind(m) === 'channel' &&
+          m.bot?.contextKey === 'channel:conn_async_ack:group:t1:oc_slow'
+      );
+
+    // 1. Group message ACK resolves before gated `getChatTitle`, and duplicates are deduped immediately.
+    const slowGroupMsg: ConnectorInput = {
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_async_ack',
+          conversationKey: 'group:t1:oc_slow',
+          tenantKey: 't1',
+          chatId: 'oc_slow',
+          chatType: 'group',
+          senderId: 'ou_owner',
+          messageId: 'om_slow_group_1',
+        },
+        eventId: 'evt_slow_group_1',
+        occurredAt: h.now() + 1_000,
+        text: 'hello slow group',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    };
+    const ackResult = await emitFromFeishu!(slowGroupMsg);
+    expect(ackResult).toBeUndefined();
+    await chatTitleEntered.promise;
+    expect(findGroupSession()).toBeUndefined();
+
+    // Retry while background work is still waiting on `getChatTitle` is dropped synchronously.
+    await emitFromFeishu!(slowGroupMsg);
+    expect(chatTitleCalls).toBe(1);
+
+    chatTitleGate.resolve('慢速群');
+    await h.service.awaitPendingWork();
+    const groupSession = findGroupSession();
+    expect(groupSession?.title).toBe('Feishu Group · 慢速群');
+    const groupDoc = await h.manager.getOrCreateSessionDoc(groupSession!.id);
+    expect((await groupDoc.getDocState()).mq).toHaveLength(1);
+
+    // 2. Quoted message ACK resolves before gated `getMessage`, then enqueues cleanly after release.
+    const quoteAck = await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_async_ack',
+          conversationKey: 'group:t1:oc_slow',
+          tenantKey: 't1',
+          chatId: 'oc_slow',
+          chatType: 'group',
+          senderId: 'ou_owner',
+          parentMessageId: 'om_quoted_slow',
+          messageId: 'om_slow_quote_2',
+        },
+        eventId: 'evt_slow_quote_2',
+        occurredAt: h.now() + 2_000,
+        text: 'check this quote',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(quoteAck).toBeUndefined();
+    await quoteEntered.promise;
+    expect((await groupDoc.getDocState()).mq).toHaveLength(1);
+
+    quoteGate.resolve('quoted slow payload');
+    await h.service.awaitPendingWork();
+    const mqAfterQuote = (await groupDoc.getDocState()).mq;
+    expect(mqAfterQuote).toHaveLength(2);
+    expect(parseChannelPrompt(mqAfterQuote[1]!.acpSessionConfig.prompt)?.quotedMessage?.text).toBe(
+      'quoted slow payload'
+    );
+
+    // 3. Failure before `pushMessageQueue` succeeds releases SQLite dedup so a retry queues cleanly.
+    const origPush = groupDoc.pushMessageQueue.bind(groupDoc);
+    let failOnce = true;
+    groupDoc.pushMessageQueue = (async (...args) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient queue write failure');
+      }
+      return await origPush(...args);
+    }) as typeof groupDoc.pushMessageQueue;
+
+    const retryableMsg: ConnectorInput = {
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_async_ack',
+          conversationKey: 'group:t1:oc_slow',
+          tenantKey: 't1',
+          chatId: 'oc_slow',
+          chatType: 'group',
+          senderId: 'ou_owner',
+          messageId: 'om_retryable_3',
+        },
+        eventId: 'evt_retryable_3',
+        occurredAt: h.now() + 3_000,
+        text: 'retry after transient failure',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    };
+    await emitFromFeishu!(retryableMsg);
+    await h.service.awaitPendingWork();
+    expect((await groupDoc.getDocState()).mq).toHaveLength(2);
+
+    await emitFromFeishu!(retryableMsg);
+    await h.service.awaitPendingWork();
+    expect((await groupDoc.getDocState()).mq).toHaveLength(3);
+    groupDoc.pushMessageQueue = origPush;
+
+    // 4. Card action returns toast + updatedCard synchronously before slow Loro lookup settles.
+    await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: groupSession!.id,
+      messageId: 'bm_slow_card',
+      body: 'confirm?',
+      card: {
+        kind: 'decision',
+        title: 'Async Card',
+        actions: [
+          {
+            id: 'go',
+            label: '立即执行',
+            tone: 'primary',
+            intent: { kind: 'bot_prompt', prompt: 'run async card action' },
+          },
+        ],
+      },
+    });
+    const token = sentReplies[0]!.card!.buttons![0]!.token;
+
+    const repoObj = h.manager.repo as unknown as {
+      getDocMeta: (room: string) => Promise<unknown>;
+    };
+    const origGetDocMeta = repoObj.getDocMeta.bind(repoObj);
+    const cardMetaEntered = deferred<void>();
+    const cardMetaGate = deferred<void>();
+    let gateCardMeta = true;
+    repoObj.getDocMeta = async (room) => {
+      if (gateCardMeta && room === getSessionRoomId(groupSession!.id)) {
+        gateCardMeta = false;
+        cardMetaEntered.resolve();
+        await cardMetaGate.promise;
+      }
+      return await origGetDocMeta(room);
+    };
+
+    const cardResp = await emitFromFeishu!({
+      kind: 'card_action',
+      action: {
+        pluginId: 'feishu',
+        connectionId: 'conn_async_ack',
+        tenantKey: 't1',
+        operatorId: 'ou_owner',
+        messageId: 'om_r_1',
+        chatId: 'oc_slow',
+        actionToken: token,
+        occurredAt: h.now() + 4_000,
+      },
+    });
+    expect(cardResp?.toast).toEqual({ type: 'success', content: '已选择：立即执行' });
+    expect(cardResp?.updatedCard?.footer).toBe('✅ 已选择：立即执行');
+    await cardMetaEntered.promise;
+    expect((await groupDoc.getDocState()).mq).toHaveLength(3);
+
+    // Duplicate click while async follow-up is paused is rejected immediately from SQLite claim.
+    const dupCardResp = await emitFromFeishu!({
+      kind: 'card_action',
+      action: {
+        pluginId: 'feishu',
+        connectionId: 'conn_async_ack',
+        tenantKey: 't1',
+        operatorId: 'ou_owner',
+        messageId: 'om_r_1',
+        chatId: 'oc_slow',
+        actionToken: token,
+        occurredAt: h.now() + 4_001,
+      },
+    });
+    expect(dupCardResp?.toast).toEqual({ type: 'info', content: '已完成操作：立即执行' });
+
+    cardMetaGate.resolve();
+    await h.service.awaitPendingWork();
+    repoObj.getDocMeta = origGetDocMeta;
+    const mqAfterCard = (await groupDoc.getDocState()).mq;
+    expect(mqAfterCard).toHaveLength(4);
+    expect(mqAfterCard[3]!.acpSessionConfig.prompt).toContain('run async card action');
+
+    await h.service.dispose();
   });
 });

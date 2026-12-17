@@ -1,8 +1,10 @@
 import {
   BOT_CARD_DISMISSED_ACTION_ID,
+  BOT_WAKE_DEBOUNCE_MS,
   LODY_PRESENCE_TTL_MS,
-  extractActionLinkedSessionIds,
+  buildBotPrSignature,
   extractLinkedSessionIdsFromText,
+  findFreshSessionPresenceState,
   isBotCardStaleFromChildActivity,
   normalizeBotActionResolutions,
   normalizeBotProactiveCard,
@@ -19,11 +21,18 @@ import {
   type SessionHistory,
   type SessionHistoryParsed,
   type SessionPullRequestView,
+  type SessionStatus,
 } from '@lody/shared';
-import { BOT_CUSTOM_FEEDBACK_ACTION_ID, formatBotBubbleKey } from './bot-action-engine';
-import type { BotTaskBoardBucket, BotTaskBoardRow } from './bot-task-board-model';
-
-const OBSERVABILITY_DEBOUNCE_WINDOW_MS = 4_000;
+import {
+  BOT_CUSTOM_FEEDBACK_ACTION_ID,
+  extractBubbleLinkedSessionIds,
+  formatBotBubbleKey,
+} from './bot-action-engine';
+import {
+  formatTaskNumber,
+  type BotTaskBoardBucket,
+  type BotTaskBoardRow,
+} from './bot-task-board-model';
 
 export type ObservabilityTopologyNodeId =
   | 'human'
@@ -259,21 +268,6 @@ function inferToolName(item: Extract<MessageContent, { type: 'tool_call' }>): st
   return match?.[0] ?? (title || 'tool_call');
 }
 
-function buildPrDigestSignature(prs: readonly SessionPullRequestView[]): string {
-  if (prs.length === 0) return '';
-  return JSON.stringify(
-    prs
-      .map((pr) => ({
-        url: pr.url.trim().toLowerCase(),
-        status: pr.status,
-        readiness: pr.readiness ?? '',
-        ci: pr.state?.s ?? '',
-        merge: pr.state?.m ?? '',
-      }))
-      .sort((a, b) => a.url.localeCompare(b.url))
-  );
-}
-
 /**
  * Pure projection assembling the full Coordinator Architecture & Dataflow
  * Observability state from live Loro `SessionHistory`, `WorkItem` board rows,
@@ -286,6 +280,7 @@ export function buildBotObservabilitySnapshot(args: {
   tasksById: ReadonlyMap<string, BotTaskBoardRow>;
   rawWorkItems?: unknown;
   presenceStates?: LodyPresenceStateMap | null;
+  liveSessionStatuses?: ReadonlyMap<string, SessionStatus>;
   supersededCardKeys?: ReadonlySet<string>;
   diagnostics?: SessionBotDiagnosticsResponse | null;
   nowMs?: number;
@@ -307,23 +302,7 @@ export function buildBotObservabilitySnapshot(args: {
       seenWorkItemIds.add(wid);
       uniqueWorkItemRows.push(row);
     }
-    const members =
-      row.members && row.members.length > 0
-        ? row.members
-        : row.session
-          ? [
-              {
-                session: row.session,
-                role: row.session.workItemRole,
-                bucket: row.bucket,
-                latestMessageAt: row.latestMessageAt,
-                hasUnreadMessages: row.hasUnreadMessages,
-                pullRequest: row.pullRequest,
-                pullRequests: row.pullRequests ?? (row.pullRequest ? [row.pullRequest] : []),
-              },
-            ]
-          : [];
-    for (const member of members) {
+    for (const member of row.members) {
       sessionRowById.set(member.session.id, row);
       sessionTitleById.set(
         member.session.id,
@@ -350,18 +329,6 @@ export function buildBotObservabilitySnapshot(args: {
     }
   }
 
-  const freshStatusBySessionId = new Map<string, string>();
-  const freshStatusUpdatedAt = new Map<string, number>();
-  for (const entry of Object.values(presence)) {
-    if (entry.kind === 'session' && nowMs - entry.updatedAt <= LODY_PRESENCE_TTL_MS) {
-      const prev = freshStatusUpdatedAt.get(entry.sessionId);
-      if (prev === undefined || entry.updatedAt > prev) {
-        freshStatusUpdatedAt.set(entry.sessionId, entry.updatedAt);
-        freshStatusBySessionId.set(entry.sessionId, entry.status.type);
-      }
-    }
-  }
-
   let activeWorkerCount = 0;
   let pullRequestCount = 0;
   let shortestChildQuietMs: number | null = null;
@@ -370,34 +337,15 @@ export function buildBotObservabilitySnapshot(args: {
     const wid = row.workItemId || row.session?.id || '';
     const doc = workItemsMap[wid];
     const prs =
-      row.pullRequests && row.pullRequests.length > 0
-        ? row.pullRequests
-        : row.pullRequest
-          ? [row.pullRequest]
-          : [];
+      row.pullRequests.length > 0 ? row.pullRequests : row.pullRequest ? [row.pullRequest] : [];
     pullRequestCount += prs.length;
 
-    const rawMembers =
-      row.members && row.members.length > 0
-        ? row.members
-        : row.session
-          ? [
-              {
-                session: row.session,
-                role: row.session.workItemRole,
-                bucket: row.bucket,
-                isWorking: row.isWorking,
-                latestMessageAt: row.latestMessageAt,
-                hasUnreadMessages: row.hasUnreadMessages,
-                pullRequest: row.pullRequest,
-                pullRequests: prs,
-              },
-            ]
-          : [];
-
-    const members = rawMembers.map((m) => {
+    const members = row.members.map((m) => {
       const liveStatus =
-        freshStatusBySessionId.get(m.session.id) ?? (m.isWorking ? 'running' : null);
+        (args.liveSessionStatuses
+          ? args.liveSessionStatuses.get(m.session.id)?.type
+          : findFreshSessionPresenceState(presence, m.session.id, nowMs)?.status.type) ??
+        (m.isWorking ? 'running' : null);
       if (liveStatus === 'running') activeWorkerCount += 1;
       const lastMsg =
         typeof m.session.lastMessageAt === 'number' && m.session.lastMessageAt > 0
@@ -445,10 +393,9 @@ export function buildBotObservabilitySnapshot(args: {
     for (const member of wi.members) {
       const storedCursor = cursorBySessionId.get(member.sessionId);
       const ownerRow = sessionRowById.get(member.sessionId);
-      const memberPrs =
-        ownerRow?.members?.find((m) => m.session.id === member.sessionId)?.pullRequests ??
-        (ownerRow?.session?.id === member.sessionId ? wi.pullRequests : []);
-      const livePrSig = buildPrDigestSignature(memberPrs);
+      const ownerMember = ownerRow?.members.find((m) => m.session.id === member.sessionId);
+      const memberPrs = ownerMember?.pullRequests ?? [];
+      const livePrSig = buildBotPrSignature(memberPrs);
 
       let status: BotObservabilityCursorStatus = 'synced';
       if (!args.diagnostics) {
@@ -474,10 +421,7 @@ export function buildBotObservabilitySnapshot(args: {
         cursorTurnId: storedCursor?.latestUserMsgId ?? null,
         liveTurnId: member.latestUserMsgId ?? null,
         cursorUpdatedAt: storedCursor?.updatedAt ?? null,
-        liveLastMessageAt:
-          ownerRow?.members?.find((m) => m.session.id === member.sessionId)?.latestMessageAt ??
-          ownerRow?.latestMessageAt ??
-          0,
+        liveLastMessageAt: ownerMember?.latestMessageAt ?? ownerRow?.latestMessageAt ?? 0,
         prCount: memberPrs.length,
         status,
       });
@@ -666,13 +610,12 @@ export function buildBotObservabilitySnapshot(args: {
           const msgTs = typeof item.createdAt === 'number' ? item.createdAt : stepTs;
           const normalizedCard = normalizeBotProactiveCard(item.card);
           const hasCard = Boolean(normalizedCard);
-          const linkedSet = new Set<string>([
-            ...(item.linkedSessionIds ?? []),
-            ...extractLinkedSessionIdsFromText(item.body),
-            ...(normalizedCard?.workItemId ? [normalizedCard.workItemId] : []),
-            ...extractActionLinkedSessionIds(normalizedCard?.actions),
-          ]);
-          const linked = [...linkedSet];
+          const linked = [
+            ...new Set<string>([
+              ...extractBubbleLinkedSessionIds(item),
+              ...(normalizedCard?.workItemId ? [normalizedCard.workItemId] : []),
+            ]),
+          ];
           const primaryRow = linked[0]
             ? (sessionRowById.get(linked[0]) ?? args.tasksById.get(linked[0]))
             : undefined;
@@ -904,7 +847,7 @@ export function buildBotObservabilitySnapshot(args: {
         severity: pr.state?.s === 'f' || pr.state?.s === 'e' ? 'warning' : 'normal',
         badge: `PR:${pr.status.toUpperCase()}`,
         title: `${prLabel} (${ciState})`,
-        summary: `WorkItem ${wi.taskNumber !== null ? `T${wi.taskNumber}` : wi.workItemId} · ${wi.title}`,
+        summary: `WorkItem ${formatTaskNumber(wi.taskNumber) ?? wi.workItemId} · ${wi.title}`,
         detailPayload: safePrettyJson(pr),
         workItemId: wi.workItemId,
         taskNumber: wi.taskNumber,
@@ -918,8 +861,8 @@ export function buildBotObservabilitySnapshot(args: {
   const rawWaits: readonly BotDiagnosticsWaitEntry[] = args.diagnostics?.waits ?? [];
 
   const remainingDebounceMs =
-    shortestChildQuietMs !== null && shortestChildQuietMs < OBSERVABILITY_DEBOUNCE_WINDOW_MS
-      ? Math.max(0, OBSERVABILITY_DEBOUNCE_WINDOW_MS - shortestChildQuietMs)
+    shortestChildQuietMs !== null && shortestChildQuietMs < BOT_WAKE_DEBOUNCE_MS
+      ? Math.max(0, BOT_WAKE_DEBOUNCE_MS - shortestChildQuietMs)
       : 0;
 
   const watches: BotObservabilityWatchAudit[] = rawWaits.map((w) => {

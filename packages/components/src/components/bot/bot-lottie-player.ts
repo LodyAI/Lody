@@ -178,26 +178,28 @@ const toVec = (value: unknown, fallback: readonly number[]): number[] => {
   return [...fallback];
 };
 
-function evalScalar(
-  prop: LottieAnimatedProp<number | number[]> | undefined,
+function evalAnimatedProperty<TRaw, TVal, TFallback>(
+  prop: LottieAnimatedProp<TRaw> | undefined,
   frame: number,
-  fallback: number
-): number {
-  if (!prop) return fallback;
+  fallback: TFallback,
+  coerce: (value: unknown, fb: TFallback | TVal) => TVal,
+  interpolate: (start: TVal, end: TVal, eased: number) => TVal
+): TVal {
+  if (!prop) return coerce(undefined, fallback);
   if (prop.a !== 1 || !Array.isArray(prop.k) || typeof prop.k[0] === 'number') {
-    return toNumber(prop.k, fallback);
+    return coerce(prop.k, fallback);
   }
-  const keyframes = prop.k as LottieKeyframe<number | number[]>[];
-  if (keyframes.length === 0) return fallback;
+  const keyframes = prop.k as LottieKeyframe<TRaw>[];
+  if (keyframes.length === 0) return coerce(undefined, fallback);
   const first = keyframes[0]!;
-  if (frame <= first.t) return toNumber(first.s, fallback);
+  if (frame <= first.t) return coerce(first.s, fallback);
   for (let i = 0; i < keyframes.length - 1; i += 1) {
     const cur = keyframes[i]!;
     const next = keyframes[i + 1]!;
     if (frame < next.t) {
-      const startVal = toNumber(cur.s, fallback);
+      const startVal = coerce(cur.s, fallback);
       if (cur.h === 1) return startVal;
-      const endVal = toNumber(cur.e ?? next.s, startVal);
+      const endVal = coerce(cur.e ?? next.s, startVal);
       const span = next.t - cur.t;
       if (span <= 0) return startVal;
       const rawProgress = clamp01((frame - cur.t) / span);
@@ -208,56 +210,40 @@ function evalScalar(
         readHandleCoord(cur.i?.y, 1),
         rawProgress
       );
-      return startVal + (endVal - startVal) * eased;
+      return interpolate(startVal, endVal, eased);
     }
   }
   const last = keyframes[keyframes.length - 1]!;
   const prev = keyframes.length >= 2 ? keyframes[keyframes.length - 2] : undefined;
-  return toNumber(last.s ?? prev?.e, fallback);
+  return coerce(last.s ?? prev?.e, fallback);
 }
 
-function evalVector(
+const evalScalar = (
+  prop: LottieAnimatedProp<number | number[]> | undefined,
+  frame: number,
+  fallback: number
+): number =>
+  evalAnimatedProperty(
+    prop,
+    frame,
+    fallback,
+    toNumber,
+    (start, end, t) => start + (end - start) * t
+  );
+
+const evalVector = (
   prop: LottieAnimatedProp<number[]> | undefined,
   frame: number,
   fallback: readonly number[]
-): number[] {
-  if (!prop) return [...fallback];
-  if (prop.a !== 1 || !Array.isArray(prop.k) || typeof prop.k[0] === 'number') {
-    return toVec(prop.k, fallback);
-  }
-  const keyframes = prop.k as LottieKeyframe<number[]>[];
-  if (keyframes.length === 0) return [...fallback];
-  const first = keyframes[0]!;
-  if (frame <= first.t) return toVec(first.s, fallback);
-  for (let i = 0; i < keyframes.length - 1; i += 1) {
-    const cur = keyframes[i]!;
-    const next = keyframes[i + 1]!;
-    if (frame < next.t) {
-      const startVec = toVec(cur.s, fallback);
-      if (cur.h === 1) return startVec;
-      const endVec = toVec(cur.e ?? next.s, startVec);
-      const span = next.t - cur.t;
-      if (span <= 0) return startVec;
-      const rawProgress = clamp01((frame - cur.t) / span);
-      const eased = solveCubicBezier(
-        clamp01(readHandleCoord(cur.o?.x, 0)),
-        readHandleCoord(cur.o?.y, 0),
-        clamp01(readHandleCoord(cur.i?.x, 1)),
-        readHandleCoord(cur.i?.y, 1),
-        rawProgress
-      );
-      const len = Math.min(startVec.length, endVec.length);
-      const result: number[] = [];
-      for (let d = 0; d < len; d += 1) {
-        result.push(startVec[d]! + (endVec[d]! - startVec[d]!) * eased);
-      }
-      return result;
+): number[] =>
+  evalAnimatedProperty(prop, frame, fallback, toVec, (startVec, endVec, t) => {
+    const len = Math.min(startVec.length, endVec.length);
+    const result: number[] = [];
+    for (let d = 0; d < len; d += 1) {
+      result.push(startVec[d]! + (endVec[d]! - startVec[d]!) * t);
     }
-  }
-  const last = keyframes[keyframes.length - 1]!;
-  const prev = keyframes.length >= 2 ? keyframes[keyframes.length - 2] : undefined;
-  return toVec(last.s ?? prev?.e, fallback);
-}
+    return result;
+  });
 
 const formatNumber = (n: number): string => {
   const rounded = Math.round(n * 1000) / 1000;

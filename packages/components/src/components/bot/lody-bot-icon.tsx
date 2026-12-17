@@ -4,12 +4,12 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { Laptop, SquarePen } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode, type SVGProps } from 'react';
+import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
-import { loadBotAvatarMoodData } from './bot-bubble-avatar';
-import { mountBotLottieOnce } from './bot-lottie-player';
+import { useOneShotBotLottie } from './bot-bubble-avatar';
+import { LodyBotIcon } from './bot-icon-svg';
 
 const AVATAR_EXPORT_SIZE_PX = 96;
 const AVATAR_EXPORT_JPEG_QUALITY = 0.78;
@@ -83,37 +83,6 @@ export async function readLocalBotAvatarDataUrl(file: File): Promise<string> {
   }
 }
 
-/**
- * Monochrome line-art icon traced from the official tilted Lody jellyfish logo,
- * styled to sit cleanly alongside Lucide `strokeWidth={1.5}` navigation icons.
- */
-export function LodyBotIcon({
-  size = 16,
-  strokeWidth = 1.5,
-  ...props
-}: SVGProps<SVGSVGElement> & { size?: number; strokeWidth?: number }) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      {...props}
-    >
-      <path d="M8.5 8.8C7.1 7.2 8.2 4.3 11.1 3.3C14.7 2.1 19 4.2 20.5 7.9C21.5 10.4 20.8 12.7 18.8 13.1C17.4 13.4 16.5 12.1 15 10.9C13.1 9.5 10.1 10.2 8.5 8.8Z" />
-      <path d="M10.8 9.6C9.5 12.2 6.8 11.4 4.6 13.4C3.7 14.2 3.5 15.2 4.1 15.8" />
-      <path d="M12.6 10.2C11.5 13.2 8.8 14.3 6.8 16.9C6 18 5.9 19 6.6 19.6" />
-      <path d="M14.5 10.8C13.6 14.4 11.7 16.8 8.9 19.6C8.1 20.4 8.2 21.1 8.8 21.4" />
-      <path d="M16.5 11.8C15.9 15.1 15.4 17.6 13.6 20.2C12.9 21.1 13.7 21.8 14.6 21.3" />
-    </svg>
-  );
-}
-
 const HALO_BG = `radial-gradient(circle at 50% 42%, color-mix(in oklab, transparent, ${colors.accent} 18%) 0%, color-mix(in oklab, transparent, ${colors.accent} 4%) 58%, transparent 100%)`;
 
 const mascotStyles = stylex.create({
@@ -151,41 +120,11 @@ const mascotStyles = stylex.create({
  * settles cleanly onto the crisp `idle.png` frame.
  */
 export function LodyBotMascot({ size = 84 }: { size?: number }) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const [svgVisible, setSvgVisible] = useState(false);
-
-  useEffect(() => {
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced) return;
-
-    let cancelled = false;
-    let dispose: (() => void) | undefined;
-
-    void loadBotAvatarMoodData('happy')
-      .then((data) => {
-        if (cancelled || !hostRef.current) return;
-        dispose = mountBotLottieOnce({
-          container: hostRef.current,
-          data,
-          size,
-          onComplete: () => {
-            if (!cancelled) setSvgVisible(false);
-          },
-        });
-        setSvgVisible(true);
-      })
-      .catch(() => {
-        if (!cancelled) setSvgVisible(false);
-      });
-
-    return () => {
-      cancelled = true;
-      dispose?.();
-    };
-  }, [size]);
+  const { hostRef, svgVisible } = useOneShotBotLottie({
+    mood: 'happy',
+    size,
+    playbackKey: 'mascot',
+  });
 
   return (
     <div
