@@ -147,8 +147,21 @@ pub(super) async fn handle_send_turn(
     .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
 
     let quotes = parsed.quotes.as_deref().unwrap_or(&[]);
-    let expanded =
-        super::collab::expand_turn_references(runtime, &ws, &ns, parsed.text.trim()).await?;
+    let session_machine = trimmed_str(Some(&Value::String(parsed.machine_id.clone())))
+        .or_else(|| trimmed_str(meta_fields.get("machineId")));
+    let session_project = meta_fields
+        .get("project")
+        .filter(|p| p["kind"] == "local")
+        .and_then(|p| trimmed_str(p.get("localProjectId")));
+    let expanded = super::collab::expand_turn_references(
+        runtime,
+        &ws,
+        &ns,
+        parsed.text.trim(),
+        session_machine.as_deref(),
+        session_project.as_deref(),
+    )
+    .await?;
     let (composed_text, spans) = append_message_quotes(expanded.trim(), Vec::new(), quotes);
     if composed_text.is_empty() && attachments.is_empty() {
         return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
@@ -164,6 +177,24 @@ pub(super) async fn handle_send_turn(
     let now_ms = now_epoch_ms(runtime);
     let iso = now_iso(now_ms);
 
+    let mut parsed = parsed;
+    let session_root = match session_coord
+        .session_doc_and_roost_snapshot(&sid)
+        .and_then(|(_, root, _)| root)
+    {
+        Some(root) => root,
+        None => read_session_doc_root(&doc, mode)
+            .await
+            .map_or(Value::Null, |(_, root)| root),
+    };
+    parsed.mcp_server_ids = super::collab::session_mcp_selection(
+        runtime,
+        &ws,
+        &meta_fields,
+        &session_root,
+        parsed.mcp_server_ids.take(),
+    )
+    .await?;
     let input_config =
         build_turn_input_config(&meta_fields, &parsed, &composed_text, &spans, &attachments);
     let target_machine_id = trimmed_str(Some(&Value::String(parsed.machine_id.clone())))
@@ -1639,8 +1670,19 @@ pub(super) async fn handle_create_session(
     .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
 
     let quotes = parsed.quotes.clone().unwrap_or_default();
-    let expanded_prompt =
-        super::collab::expand_turn_references(runtime, &ws, &ns, &raw_prompt).await?;
+    let local_project = project_obj
+        .as_ref()
+        .filter(|p| p["kind"] == "local")
+        .and_then(|p| trimmed_str(p.get("localProjectId")));
+    let expanded_prompt = super::collab::expand_turn_references(
+        runtime,
+        &ws,
+        &ns,
+        &raw_prompt,
+        Some(machine_id.as_str()),
+        local_project.as_deref(),
+    )
+    .await?;
     let (composed_text, spans) = append_message_quotes(expanded_prompt.trim(), Vec::new(), &quotes);
     let has_initial_turn = !composed_text.is_empty() || !attachments.is_empty();
 
@@ -1743,6 +1785,19 @@ pub(super) async fn handle_create_session(
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
+    let initial_mcp_ids = match initial_turn_id {
+        Some(_) => {
+            super::collab::session_mcp_selection(
+                runtime,
+                &ws,
+                &meta_kv,
+                &Value::Null,
+                parsed.mcp_server_ids.clone(),
+            )
+            .await?
+        }
+        None => parsed.mcp_server_ids.clone(),
+    };
 
     // 1. Initialize session-{sid} Loro doc with meta, history, mq, control (+ optional initial prompt).
     let doc = session_doc(&ns, &sid);
@@ -1782,7 +1837,7 @@ pub(super) async fn handle_create_session(
                 .map(|r| lody_mobile_projection::ClearableString {
                     value: Some(r.to_string()),
                 }),
-            mcp_server_ids: parsed.mcp_server_ids.clone(),
+            mcp_server_ids: initial_mcp_ids.clone(),
             billing_entitlement: None,
         };
         let input_cfg =

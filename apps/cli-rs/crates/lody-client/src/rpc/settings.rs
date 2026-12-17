@@ -11,9 +11,10 @@ use lody_mobile_projection::{
     merge_workspace_catalog,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::ReadMode;
+use loro_repo_client::loro_repo_types::DocRootContainerKind;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, WireValue, WritePrecondition};
+use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
 use super::{S3_S4_CAS_RETRIES, best_effort_feature_rpc, now_epoch_ms, read_mode, resolve_s1_ctx};
@@ -306,20 +307,30 @@ pub(super) async fn handle_schedule_command(
     if !is_schedule_identifier(&p.schedule_id) || !is_schedule_identifier(&p.request_id) {
         return Err(invalid());
     }
+    super::require_writable(runtime)?;
+    let actor = super::require_user_id(runtime, None).await?;
     let run = match p.action {
         ScheduleCommandAction::Delete => false,
         ScheduleCommandAction::Run => true,
-        // A definition change rewrites the per-schedule Loro document and its
-        // fingerprinted registry row; that repository is not ported to this client.
-        other => {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                format!("schedule_document_write_unavailable: {other:?}"),
-            ));
+        ScheduleCommandAction::Create | ScheduleCommandAction::Edit => {
+            save_schedule_from_draft(runtime, &ws, &p, &actor).await?;
+            return encode_result("scheduleCommand", json!({ "scheduleId": p.schedule_id }));
+        }
+        ScheduleCommandAction::Pause | ScheduleCommandAction::Resume => {
+            let ns = runtime.open_namespace(&ws).await?;
+            set_schedule_enabled(
+                &ns,
+                &ws,
+                &p.schedule_id,
+                matches!(p.action, ScheduleCommandAction::Resume),
+                &actor,
+                now_epoch_ms(runtime),
+                &p.request_id,
+            )
+            .await?;
+            return encode_result("scheduleCommand", json!({ "scheduleId": p.schedule_id }));
         }
     };
-    super::require_writable(runtime)?;
-    let actor = super::require_user_id(runtime, None).await?;
     let ns = runtime.open_namespace(&ws).await?;
     let registry = ns.flock(schedule_registry_flock_id(&ws));
     let not_owner = || PortError::new(PortErrorKind::Forbidden, "schedule_not_owner");
@@ -370,7 +381,7 @@ pub(super) async fn handle_schedule_command(
     encode_result("scheduleCommand", json!({ "scheduleId": p.schedule_id }))
 }
 
-async fn registry_get(
+pub(super) async fn registry_get(
     registry: &loro_repo_client::FlockHandle,
     key: &[&str],
 ) -> PortResult<Option<Value>> {
@@ -811,6 +822,7 @@ pub(super) async fn handle_project_settings(
                 .await
                 .map_err(map_client_err)?;
             drop(coord.flush_after_mutation().await);
+            coord.emit_workspace_event("mcpCatalogChanged", json!({}));
             let ws_rows = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::flock(&wf_id))
                 .await
                 .map(|s| map_to_flock_rows(&s.rows))
@@ -1434,4 +1446,654 @@ fn build_history_sync_summary(raw: Option<&Value>) -> Value {
         "failed": failed,
         "failures": failures,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Schedule repository (`runtime/schedules.ts` `scheduleRepository` +
+// `runtime/handlers/schedules.ts` `draftInput`/`triggerOf`). The per-schedule
+// document is written first, then its fingerprinted `{ws}:sr` row.
+// ---------------------------------------------------------------------------
+
+pub(super) fn schedule_error(code: &str) -> PortError {
+    let kind = match code {
+        "schedule_not_owner" | "schedule_message_read_only" => PortErrorKind::Forbidden,
+        "schedule_not_found" => PortErrorKind::NotFound,
+        "schedule_conflict" | "schedule_deleted" => PortErrorKind::Conflict,
+        "schedule_machine_unsupported" | "schedule_write_unknown" => PortErrorKind::Unavailable,
+        _ => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, code)
+}
+
+pub(super) fn text_of(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+fn schedule_doc_roots() -> BTreeMap<String, DocRootContainerKind> {
+    BTreeMap::from([
+        ("definition".to_string(), DocRootContainerKind::Map),
+        ("prompt".to_string(), DocRootContainerKind::Text),
+        ("message".to_string(), DocRootContainerKind::Map),
+        ("timeline".to_string(), DocRootContainerKind::List),
+    ])
+}
+
+fn schedule_doc(ns: &Namespace, schedule_id: &str) -> loro_repo_client::DocHandle {
+    ns.doc(schedule_doc_id(schedule_id), None)
+        .with_root_containers(schedule_doc_roots())
+}
+
+/// Canonical JSON as `canonicalScheduleJson`: keys in UTF-16 order, nulls dropped.
+fn canonical_schedule_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_schedule_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<_> = map.iter().filter(|(_, v)| !v.is_null()).collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canonical_schedule_json(v, out);
+            }
+            out.push('}');
+        }
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => {
+                out.push_str(&format!("{}", f as i64));
+            }
+            _ => out.push_str(&n.to_string()),
+        },
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+pub(super) fn canonical_schedule(value: &Value) -> String {
+    let mut out = String::new();
+    canonical_schedule_json(value, &mut out);
+    out
+}
+
+/// `scheduleDefinitionFingerprint`: what the machine executes, without display fields.
+fn schedule_fingerprint(definition: &Value, prompt: &str) -> String {
+    use sha2::Digest;
+    let mut execution = definition.as_object().cloned().unwrap_or_default();
+    for key in ["title", "createdAt", "updatedAt", "createdBy"] {
+        execution.remove(key);
+    }
+    execution
+        .entry("destination")
+        .or_insert_with(|| json!({ "kind": "new_session" }));
+    let digest = canonical_schedule(&json!({ "definition": execution, "prompt": prompt }));
+    hex::encode(sha2::Sha256::digest(digest.as_bytes()))
+}
+
+fn is_elevated_permission(value: &str) -> bool {
+    matches!(
+        value,
+        "agent-full-access"
+            | "danger-full-access"
+            | "dontAsk"
+            | "bypassPermissions"
+            | "yolo"
+            | "always-approve"
+    )
+}
+
+/// `buildScheduleRegistryRow`: the `{ws}:sr` row that publishes a document.
+fn schedule_registry_row(definition: &Value, prompt: &str) -> Value {
+    let agent = &definition["agent"];
+    let elevated = agent["modeId"].as_str().is_some_and(is_elevated_permission)
+        || agent["configOptionValues"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, v)| v.as_str())
+            .any(is_elevated_permission);
+    let mut row = json!({
+        "scheduleId": definition["scheduleId"], "title": definition["title"],
+        "ownerId": definition["ownerId"], "machineId": definition["machineId"],
+        "enabled": definition["enabled"], "activationId": definition["activationId"],
+        "activeFrom": definition["activeFrom"], "trigger": definition["trigger"],
+        "destination": definition["destination"], "agentConfigId": agent["agentConfigId"],
+        "createdAt": definition["createdAt"], "updatedAt": definition["updatedAt"],
+        "elevatedPermissions": elevated,
+        "definitionFingerprint": schedule_fingerprint(definition, prompt),
+    });
+    let project = &definition["project"];
+    match project["kind"].as_str() {
+        Some("github") => {
+            row["projectKind"] = json!("github");
+            row["projectKey"] = project["repoFullName"].clone();
+        }
+        Some("local") => {
+            row["projectKind"] = json!("local");
+            row["projectKey"] = project["localProjectId"].clone();
+        }
+        _ => {}
+    }
+    row
+}
+
+/// A schedule document as read back: definition, prompt and timeline.
+pub(super) struct ScheduleDocument {
+    pub(super) definition: Value,
+    pub(super) prompt: String,
+    pub(super) timeline: Vec<Value>,
+    pub(super) message: bool,
+}
+
+pub(super) async fn read_schedule_document(
+    ns: &Namespace,
+    schedule_id: &str,
+) -> PortResult<Option<ScheduleDocument>> {
+    let root = match super::read_session_doc_root(
+        &schedule_doc(ns, schedule_id),
+        ReadMode::PullOnce,
+    )
+    .await
+    {
+        Ok((_, root)) => root,
+        Err(err) if err.kind == PortErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !root["definition"].is_object() || root["definition"]["scheduleId"] != schedule_id {
+        return Ok(None);
+    }
+    Ok(Some(ScheduleDocument {
+        definition: root["definition"].clone(),
+        prompt: root["prompt"].as_str().unwrap_or_default().to_string(),
+        timeline: root["timeline"].as_array().cloned().unwrap_or_default(),
+        message: root["message"]["payload"].is_object(),
+    }))
+}
+
+/// `owned`: the caller's own, editable schedule.
+async fn owned_schedule(
+    ns: &Namespace,
+    registry: &loro_repo_client::FlockHandle,
+    schedule_id: &str,
+    actor: &str,
+) -> PortResult<ScheduleDocument> {
+    let row = registry_get(registry, &["schedule", schedule_id]).await?;
+    let document = read_schedule_document(ns, schedule_id).await?;
+    if document.as_ref().is_some_and(|d| d.message) {
+        return Err(schedule_error("schedule_message_read_only"));
+    }
+    let (Some(row), Some(document)) = (row, document) else {
+        return Err(schedule_error("schedule_not_found"));
+    };
+    if row["ownerId"] != actor || document.definition["ownerId"] != actor {
+        return Err(schedule_error("schedule_not_owner"));
+    }
+    Ok(document)
+}
+
+/// `write`: rewrites the document, then republishes its registry row unless deleted.
+async fn write_schedule_document(
+    ns: &Namespace,
+    registry: &loro_repo_client::FlockHandle,
+    document: &ScheduleDocument,
+    previous_timeline_len: Option<usize>,
+) -> PortResult<()> {
+    let schedule_id = text_of(&document.definition["scheduleId"]).to_string();
+    let appended: Vec<&Value> = document
+        .timeline
+        .iter()
+        .skip(previous_timeline_len.unwrap_or(0))
+        .collect();
+    let mut ops = vec![
+        json!({ "op": "set", "path": ["definition"], "value": document.definition }),
+        json!({ "op": "set", "path": ["prompt"], "value": document.prompt }),
+    ];
+    if !appended.is_empty() {
+        ops.push(json!({ "op": "arr_splice", "path": ["timeline"],
+            "at": previous_timeline_len.unwrap_or(0), "del": 0, "items": appended }));
+    }
+    let patch = crate::rooms::wire_patch_from_ops(Value::Array(ops))?;
+    schedule_doc(ns, &schedule_id)
+        .apply_patch(patch.0, None)
+        .await
+        .map_err(map_client_err)?;
+    if registry_get(registry, &["tombstone", &schedule_id])
+        .await?
+        .is_some()
+    {
+        return Err(schedule_error("schedule_deleted"));
+    }
+    let row = schedule_registry_row(&document.definition, &document.prompt);
+    registry
+        .batch(vec![flock_put(&["schedule", &schedule_id], &row)?], None)
+        .await
+        .map_err(map_client_err)?;
+    Ok(())
+}
+
+/// What a save writes: the editor's draft after `draftInput`.
+pub(super) struct ScheduleSave<'a> {
+    pub(super) schedule_id: &'a str,
+    pub(super) input: Value,
+    pub(super) actor: &'a str,
+    pub(super) now: u64,
+    pub(super) activity_id: &'a str,
+    pub(super) create: bool,
+}
+
+/// `save`: creates or edits a schedule; retrying the same request completes it.
+pub(super) async fn save_schedule(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    args: ScheduleSave<'_>,
+) -> PortResult<()> {
+    if !is_schedule_identifier(args.schedule_id) || !is_schedule_identifier(args.activity_id) {
+        return Err(schedule_error("schedule_invalid"));
+    }
+    let title = text_of(&args.input["title"]).trim().to_string();
+    if title.is_empty() || title.encode_utf16().count() > 200 {
+        return Err(schedule_error("schedule_title_invalid"));
+    }
+    let registry = ns.flock(schedule_registry_flock_id(ws));
+    let previous = if args.create {
+        let read = read_schedule_document(ns, args.schedule_id).await?;
+        if read.as_ref().is_some_and(|d| d.message) {
+            return Err(schedule_error("schedule_conflict"));
+        }
+        read
+    } else {
+        Some(owned_schedule(ns, &registry, args.schedule_id, args.actor).await?)
+    };
+    let incoming = json!({
+        "title": title, "machineId": args.input["machineId"], "trigger": args.input["trigger"],
+        "agent": args.input["agent"], "project": args.input["project"],
+        "destination": args.input["destination"],
+    });
+    let prompt = text_of(&args.input["prompt"]).to_string();
+    if let Some(previous) = &previous
+        && let Some(prior) = previous
+            .timeline
+            .iter()
+            .find(|e| e["id"] == args.activity_id)
+    {
+        let d = &previous.definition;
+        let stored = json!({ "title": d["title"], "machineId": d["machineId"],
+            "trigger": d["trigger"], "agent": d["agent"], "project": d["project"],
+            "destination": d["destination"], "prompt": previous.prompt });
+        let mut asked = incoming.clone();
+        asked["prompt"] = json!(prompt);
+        if prior["actorId"] != args.actor
+            || d["ownerId"] != args.actor
+            || prior["kind"] != if args.create { "created" } else { "edited" }
+            || canonical_schedule(&stored) != canonical_schedule(&asked)
+        {
+            return Err(schedule_error("schedule_conflict"));
+        }
+        return write_schedule_document(ns, &registry, previous, Some(previous.timeline.len()))
+            .await;
+    }
+    if args.create && previous.is_some() {
+        return Err(schedule_error("schedule_conflict"));
+    }
+    let prior = previous.as_ref().map(|p| &p.definition);
+    let policy = |key: &str, default: Value| {
+        prior
+            .map(|d| d[key].clone())
+            .filter(|v| !v.is_null())
+            .unwrap_or(default)
+    };
+    let mut definition = json!({
+        "scheduleId": args.schedule_id,
+        "title": title,
+        "ownerId": args.actor,
+        "machineId": incoming["machineId"],
+        "enabled": prior.map_or(Value::Bool(true), |d| d["enabled"].clone()),
+        "activationId": crate::util::random_uuid_v4()?,
+        "activeFrom": args.now,
+        "trigger": incoming["trigger"],
+        "misfirePolicy": policy("misfirePolicy", json!({ "kind": "run_once" })),
+        "overlapPolicy": policy("overlapPolicy", json!("queue_one")),
+        "agent": incoming["agent"],
+        "destination": incoming["destination"],
+        "retryPolicy": policy("retryPolicy",
+            json!({ "dispatchMaxAttempts": 5, "dispatchMaxAgeMs": 86_400_000 })),
+        "createdAt": prior.map_or(json!(args.now), |d| d["createdAt"].clone()),
+        "updatedAt": args.now,
+        "createdBy": prior.map_or(json!(args.actor), |d| d["createdBy"].clone()),
+    });
+    if !incoming["project"].is_null() {
+        definition["project"] = incoming["project"].clone();
+    }
+    let previous_len = previous.as_ref().map(|p| p.timeline.len());
+    let mut timeline = previous.map(|p| p.timeline).unwrap_or_default();
+    timeline.push(json!({
+        "id": args.activity_id,
+        "kind": if previous_len.is_some() { "edited" } else { "created" },
+        "actorId": args.actor,
+        "createdAt": args.now,
+    }));
+    let document = ScheduleDocument {
+        definition,
+        prompt,
+        timeline,
+        message: false,
+    };
+    write_schedule_document(ns, &registry, &document, previous_len).await
+}
+
+/// `setEnabled`: pause keeps the activation; resume starts a new one.
+async fn set_schedule_enabled(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    schedule_id: &str,
+    enabled: bool,
+    actor: &str,
+    now: u64,
+    request_id: &str,
+) -> PortResult<()> {
+    let registry = ns.flock(schedule_registry_flock_id(ws));
+    let mut document = owned_schedule(ns, &registry, schedule_id, actor).await?;
+    let kind = if enabled { "resumed" } else { "paused" };
+    let len = document.timeline.len();
+    if let Some(prior) = document.timeline.iter().find(|e| e["id"] == request_id) {
+        if prior["kind"] != kind || prior["actorId"] != actor {
+            return Err(schedule_error("schedule_conflict"));
+        }
+        return write_schedule_document(ns, &registry, &document, Some(len)).await;
+    }
+    document.definition["enabled"] = json!(enabled);
+    document.definition["updatedAt"] = json!(now);
+    if enabled {
+        document.definition["activationId"] = json!(crate::util::random_uuid_v4()?);
+        document.definition["activeFrom"] = json!(now);
+    }
+    document.timeline.push(json!({
+        "id": request_id, "kind": kind, "actorId": actor, "createdAt": now,
+    }));
+    write_schedule_document(ns, &registry, &document, Some(len)).await
+}
+
+fn rule_number(rule: &Value, key: &str) -> PortResult<i64> {
+    rule[key]
+        .as_f64()
+        .filter(|n| n.fract() == 0.0)
+        .map(|n| n as i64)
+        .ok_or_else(|| schedule_error("schedule_trigger_invalid"))
+}
+
+fn iso_from_ms(ms: f64) -> PortResult<String> {
+    if !ms.is_finite() {
+        return Err(schedule_error("schedule_trigger_invalid"));
+    }
+    Ok(super::now_iso(ms as u64))
+}
+
+/// `triggerOf`: the editor's rule as a trigger; an unchanged rule keeps `previous`.
+pub(super) fn schedule_trigger_of(
+    rule: &Value,
+    zone: &str,
+    now: u64,
+    previous: Option<&Value>,
+) -> PortResult<Value> {
+    let time_zone = rule["timeZone"]
+        .as_str()
+        .filter(|z| !z.is_empty())
+        .unwrap_or(zone);
+    let kind = text_of(&rule["kind"]);
+    let cron = |expression: String| json!({ "kind": "cron", "expression": expression, "timeZone": time_zone });
+    let time = || -> PortResult<(i64, i64)> {
+        let (hour, minute) = (rule_number(rule, "hour")?, rule_number(rule, "minute")?);
+        if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+            return Err(schedule_error("schedule_trigger_invalid"));
+        }
+        Ok((hour, minute))
+    };
+    let list = |key: &str, range: std::ops::RangeInclusive<i64>| -> PortResult<String> {
+        let mut values: Vec<i64> = rule[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .filter(|v| range.contains(v))
+            .collect();
+        values.sort_unstable();
+        values.dedup();
+        if values.is_empty() {
+            return Err(schedule_error("schedule_trigger_invalid"));
+        }
+        Ok(values
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(","))
+    };
+    let next = match kind {
+        "manual" => json!({ "kind": "manual" }),
+        "once" => json!({ "kind": "once",
+            "at": iso_from_ms(rule["at"].as_f64().unwrap_or(f64::NAN))? }),
+        "unsupported" => {
+            return previous
+                .filter(|p| p["kind"] != "manual")
+                .cloned()
+                .ok_or_else(|| schedule_error("schedule_trigger_invalid"));
+        }
+        "minutes" | "hours" => {
+            let every = rule_number(rule, "every")?;
+            if every < 1 {
+                return Err(schedule_error("schedule_trigger_invalid"));
+            }
+            let (per, unit_ms, expression) = if kind == "minutes" {
+                (60, 60_000, format!("*/{every} * * * *"))
+            } else {
+                (24, 3_600_000, format!("0 */{every} * * *"))
+            };
+            if per % every == 0 {
+                cron(expression)
+            } else {
+                let every_ms = every * unit_ms;
+                if previous.is_some_and(|p| p["kind"] == "interval" && p["everyMs"] == every_ms) {
+                    return previous
+                        .cloned()
+                        .ok_or_else(|| schedule_error("schedule_trigger_invalid"));
+                }
+                json!({ "kind": "interval", "everyMs": every_ms, "anchorAt": super::now_iso(now) })
+            }
+        }
+        "daily" | "weekdays" | "weekly" | "monthly" => {
+            let (hour, minute) = time()?;
+            let weekday = match kind {
+                "weekdays" => "1-5".to_string(),
+                "weekly" => list("weekdays", 0..=6)?,
+                _ => "*".to_string(),
+            };
+            let day = if kind == "monthly" {
+                list("days", 1..=31)?
+            } else {
+                "*".to_string()
+            };
+            cron(format!("{minute} {hour} {day} * {weekday}"))
+        }
+        _ => return Err(schedule_error("schedule_trigger_invalid")),
+    };
+    if let Some(previous) = previous
+        && previous["kind"] == next["kind"]
+        && previous["kind"] != "manual"
+        && previous["expression"] == next["expression"]
+        && previous["timeZone"] == next["timeZone"]
+        && previous["at"] == next["at"]
+    {
+        return Ok(previous.clone());
+    }
+    Ok(next)
+}
+
+pub(super) fn schedule_project_ref(project: &Value) -> PortResult<Value> {
+    let invalid = || schedule_error("schedule_invalid");
+    if project.is_null() {
+        return Ok(Value::Null);
+    }
+    if project["kind"] == "github" {
+        let repo = text_of(&project["repoFullName"]).trim();
+        let branch = text_of(&project["branch"]).trim();
+        let parts: Vec<&str> = repo.split('/').collect();
+        if parts.len() != 2
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+            || branch.is_empty()
+        {
+            return Err(invalid());
+        }
+        return Ok(json!({ "kind": "github", "repoFullName": repo, "branch": branch }));
+    }
+    let local = text_of(&project["localProjectId"]).trim();
+    if local.is_empty() {
+        return Err(invalid());
+    }
+    let mut out = json!({ "kind": "local", "localProjectId": local });
+    if let Some(branch) = project["branch"]
+        .as_str()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        out["branch"] = json!(branch);
+    }
+    if let Some(worktree) = project["useWorktree"].as_bool() {
+        out["useWorktree"] = json!(worktree);
+    }
+    Ok(out)
+}
+
+/// `draftInput`: an edit keeps Agent options and memory (same Agent), a picked chat
+/// destination and the owned chat's epoch.
+pub(super) fn schedule_draft_input(
+    draft: &Value,
+    prior: Option<&Value>,
+    zone: &str,
+    now: u64,
+) -> PortResult<Value> {
+    if text_of(&draft["prompt"]).is_empty() {
+        return Err(schedule_error("schedule_prompt_invalid"));
+    }
+    let agent_config_id = text_of(&draft["agentConfigId"]);
+    let same_agent = prior.is_some_and(|p| p["agent"]["agentConfigId"] == agent_config_id);
+    let mut agent = json!({ "agentConfigId": agent_config_id });
+    if same_agent && let Some(p) = prior {
+        for key in ["memory", "configOptionValues"] {
+            if !p["agent"][key].is_null() {
+                agent[key] = p["agent"][key].clone();
+            }
+        }
+    }
+    for key in ["modeId", "modelId"] {
+        if let Some(v) = draft[key].as_str().filter(|v| !v.is_empty()) {
+            agent[key] = json!(v);
+        }
+    }
+    let prior_destination = prior.map(|p| &p["destination"]);
+    let destination = match prior_destination {
+        Some(d) if d["kind"] == "existing_session" => d.clone(),
+        Some(d) if draft["destination"] == "own_session" && d["kind"] == "own_session" => d.clone(),
+        _ if draft["destination"] == "own_session" => json!({ "kind": "own_session", "epoch": 0 }),
+        _ => json!({ "kind": "new_session" }),
+    };
+    let project = if destination["kind"] == "new_session" {
+        schedule_project_ref(&draft["project"])?
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "title": draft["title"], "prompt": draft["prompt"], "machineId": draft["machineId"],
+        "agent": agent, "project": project, "destination": destination,
+        "trigger": schedule_trigger_of(&draft["rule"], zone, now, prior.map(|p| &p["trigger"]))?,
+    }))
+}
+
+/// `scheduleMachine`: owner, clock and schedule protocol support from Meta.
+pub(super) fn schedule_machine(
+    meta_rows: &[FlockRow],
+    machine_id: &str,
+) -> (String, Option<String>) {
+    let fields = doc_fields_from_meta(meta_rows, &format!("machine-{machine_id}"));
+    let text = |k: &str| {
+        fields
+            .get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    (text("ownerUserId").unwrap_or_default(), text("timeZone"))
+}
+
+/// `create` and `edit` from the mobile editor.
+async fn save_schedule_from_draft(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    p: &ScheduleCommandParams,
+    actor: &str,
+) -> PortResult<()> {
+    let draft = p
+        .draft
+        .as_ref()
+        .ok_or_else(|| schedule_error("schedule_invalid"))?;
+    let machine_id = text_of(&draft["machineId"]);
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
+    let meta_rows = map_to_flock_rows(&scan.rows);
+    let (owner, zone) = schedule_machine(&meta_rows, machine_id);
+    if owner != actor && owner != format!("svc_ws_{}", ws.0) {
+        return Err(schedule_error("schedule_not_owner"));
+    }
+    let agent_listed = super::read_machine_rows(runtime, ws, machine_id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| {
+            r.key.len() == 2
+                && r.key[0] == "agentConfig"
+                && r.key[1] == text_of(&draft["agentConfigId"])
+                && r.value
+                    .as_ref()
+                    .is_some_and(|v| v["machineId"] == machine_id)
+        });
+    if !agent_listed {
+        return Err(schedule_error("schedule_invalid"));
+    }
+    let ns = runtime.open_namespace(ws).await?;
+    let create = matches!(p.action, ScheduleCommandAction::Create);
+    let prior = if create {
+        None
+    } else {
+        let registry = ns.flock(schedule_registry_flock_id(ws));
+        Some(owned_schedule(&ns, &registry, &p.schedule_id, actor).await?)
+    };
+    let now = now_epoch_ms(runtime);
+    let input = schedule_draft_input(
+        draft,
+        prior.as_ref().map(|d| &d.definition),
+        zone.as_deref().unwrap_or("UTC"),
+        now,
+    )?;
+    save_schedule(
+        &ns,
+        ws,
+        ScheduleSave {
+            schedule_id: &p.schedule_id,
+            input,
+            actor,
+            now,
+            activity_id: &p.request_id,
+            create,
+        },
+    )
+    .await
 }
