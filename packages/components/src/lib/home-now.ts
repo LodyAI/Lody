@@ -4,8 +4,9 @@
  * `components/chat/home/now-board.tsx` and the rows come from `atoms/home-now.ts`.
  *
  * Every session lands in exactly one list, under the first reason that applies, in this order:
- * waiting on the person, running, CI failed, finished but unread, a draft pull request, a pull
- * request ready to merge, an open pull request, recently active. A running agent is never asked
+ * waiting on the person, running, CI failed, finished but unread, a settled session whose pull
+ * request is still open (awaiting merge), a draft pull request, a pull request ready to merge, an
+ * open pull request, recently active. A running agent is never asked
  * of the person, even when its CI is red: it may be fixing exactly that.
  */
 
@@ -31,6 +32,11 @@ export type HomeNowRow = {
   working: boolean;
   waiting: boolean;
   unread: boolean;
+  /**
+   * The person settled it in the Status view and nothing happened since. A settled session
+   * whose pull request is still open was left before it landed, so it stays on the page.
+   */
+  settled: boolean;
   pr: HomeNowPr | null;
 };
 
@@ -41,6 +47,7 @@ export type HomeNowReason =
   | 'working'
   | 'ciFailed'
   | 'finished'
+  | 'awaitingMerge'
   | 'draft'
   | 'readyToMerge'
   | 'openPr'
@@ -60,7 +67,7 @@ export type HomeNowItem = {
 export type HomeNowList = { items: HomeNowItem[]; total: number };
 
 export type HomeNowModel = {
-  /** Waiting on the person, CI failed, drafts. */
+  /** Waiting on the person, CI failed, settled sessions awaiting merge, drafts. */
   attention: HomeNowList;
   running: HomeNowList;
   /** Finished since the person last looked. */
@@ -74,6 +81,7 @@ const REASON_ORDER: readonly HomeNowReason[] = [
   'working',
   'ciFailed',
   'finished',
+  'awaitingMerge',
   'draft',
   'readyToMerge',
   'openPr',
@@ -82,6 +90,23 @@ const REASON_ORDER: readonly HomeNowReason[] = [
 
 /** A quiet session counts as worth continuing only this long after it was last active. */
 export const HOME_NOW_RECENT_MS = 3 * 24 * 60 * 60_000;
+
+/**
+ * Quiet sessions older than this cannot be on the page, so the row builder does not carry them;
+ * a settled session whose pull request is still open is the exception, since it stays until it
+ * lands.
+ */
+export const HOME_NOW_ROW_HORIZON_MS = 14 * 24 * 60 * 60_000;
+
+/** Whether the row builder keeps a session at all; `homeNowReason` decides where it goes. */
+export function homeNowCarriesRow(
+  row: Pick<HomeNowRow, 'lastAt' | 'working' | 'waiting' | 'settled' | 'pr'>,
+  nowMs: number
+): boolean {
+  if (row.working || row.waiting) return true;
+  if (row.settled && (row.pr?.status === 'open' || row.pr?.status === 'queued')) return true;
+  return row.lastAt >= nowMs - HOME_NOW_ROW_HORIZON_MS;
+}
 
 export const EMPTY_HOME_NOW_INPUT: HomeNowInput = { rows: [] };
 
@@ -95,6 +120,7 @@ export function homeNowReason(row: HomeNowRow, nowMs: number): HomeNowReason | n
       : null;
   if (pr?.ci === 'fail') return 'ciFailed';
   if (row.unread) return 'finished';
+  if (row.settled && (pr?.status === 'open' || pr?.status === 'queued')) return 'awaitingMerge';
   if (pr?.status === 'draft') return 'draft';
   if (pr?.ready && pr.status !== 'queued') return 'readyToMerge';
   if (pr) return 'openPr';
@@ -129,7 +155,13 @@ export function buildHomeNow(input: HomeNowInput, nowMs: number): HomeNowModel {
       reason,
       prNumber: row.pr?.number ?? null,
     };
-    if (reason === 'waiting' || reason === 'ciFailed' || reason === 'draft') attention.push(item);
+    if (
+      reason === 'waiting' ||
+      reason === 'ciFailed' ||
+      reason === 'awaitingMerge' ||
+      reason === 'draft'
+    )
+      attention.push(item);
     else if (reason === 'working') running.push(item);
     else if (reason === 'finished') finished.push(item);
     else next.push(item);
@@ -167,6 +199,7 @@ export function homeNowInputEqual(left: HomeNowInput, right: HomeNowInput): bool
       row.working === other.working &&
       row.waiting === other.waiting &&
       row.unread === other.unread &&
+      row.settled === other.settled &&
       prEqual(row.pr, other.pr)
     );
   });
