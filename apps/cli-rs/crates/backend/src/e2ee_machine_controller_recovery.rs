@@ -349,7 +349,27 @@ impl E2eeMachineLifecycleController {
             Arc::clone(&custody),
         )?;
 
+        if let Err(err) = self
+            .install_workspace_at_rest_key(
+                ws_id,
+                &genesis_hash,
+                &container.device_id,
+                &unsealed.encryption_seed,
+            )
+            .await
+        {
+            self.record_incompatible_workspace(
+                ws_id,
+                acc_prefix,
+                "local_data_incompatible",
+                format!("at-rest key install failed: {err}"),
+                false,
+            )
+            .await;
+            return Ok(false);
+        }
         if let Err(err) = runtime.unlock().await {
+            self.forget_workspace_at_rest_key(ws_id);
             self.record_incompatible_workspace(
                 ws_id,
                 acc_prefix,
@@ -424,6 +444,7 @@ impl E2eeMachineLifecycleController {
                 return Ok(false);
             }
             Err(err) => {
+                self.forget_workspace_at_rest_key(ws_id);
                 self.record_incompatible_workspace(
                     ws_id,
                     acc_prefix,
