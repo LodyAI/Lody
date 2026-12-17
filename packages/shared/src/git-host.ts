@@ -636,98 +636,108 @@ const GitHostMrActionResultSchema = z
   .strict();
 export type GitHostMrActionResult = z.infer<typeof GitHostMrActionResultSchema>;
 
+const gitHostControlOp = <T extends z.ZodRawShape>(shape: T) =>
+  z
+    .object({
+      ...shape,
+      authToken: z.string().min(1).max(4096).optional(),
+    })
+    .strict();
+
 export const MachineGitHostControlOperationSchema = z.union([
-  z
-    .object({
-      action: z.literal('list'),
-      probe: z.boolean().optional(),
-      forceRefresh: z.boolean().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('discover'),
-      probe: z.boolean().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('upsert'),
-      input: GitHostUpsertInputSchema,
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('remove'),
-      instanceId: z.string().trim().min(1).max(256),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('test'),
-      instanceId: z.string().trim().min(1).max(256),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('test'),
-      input: GitHostUpsertInputSchema,
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('list-repos'),
-      instanceId: z.string().trim().min(1).max(256).optional(),
-      query: z.string().trim().max(256).optional(),
-      page: z.number().int().positive().max(100).optional(),
-      perPage: z.number().int().positive().max(100).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('list-branches'),
-      remoteRepo: GitLabRepoRefSchema,
-      query: z.string().trim().max(256).optional(),
-      page: z.number().int().positive().max(100).optional(),
-      perPage: z.number().int().positive().max(100).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('mr-get-details'),
-      remoteRepo: GitLabRepoRefSchema,
-      mrNumber: z.number().int().positive(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('mr-get-changes'),
-      remoteRepo: GitLabRepoRefSchema,
-      mrNumber: z.number().int().positive(),
-      selection: GitHostMrCommitSelectionSchema.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('mr-get-file-content'),
-      remoteRepo: GitLabRepoRefSchema,
-      path: z.string().trim().min(1).max(1024),
-      previousPath: z.string().trim().min(1).max(1024).nullable().optional(),
-      baseSha: z.string().trim().min(1).max(128),
-      headSha: z.string().trim().min(1).max(128),
-      status: z.enum(['added', 'modified', 'removed', 'renamed', 'copied', 'changed']),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('mr-action'),
-      remoteRepo: GitLabRepoRefSchema,
-      mrNumber: z.number().int().positive(),
-      mrAction: GitHostMrActionInputSchema,
-    })
-    .strict(),
+  gitHostControlOp({
+    action: z.literal('list'),
+    probe: z.boolean().optional(),
+    forceRefresh: z.boolean().optional(),
+  }),
+  gitHostControlOp({
+    action: z.literal('discover'),
+    probe: z.boolean().optional(),
+  }),
+  gitHostControlOp({
+    action: z.literal('upsert'),
+    input: GitHostUpsertInputSchema,
+  }),
+  gitHostControlOp({
+    action: z.literal('remove'),
+    instanceId: z.string().trim().min(1).max(256),
+  }),
+  gitHostControlOp({
+    action: z.literal('test'),
+    instanceId: z.string().trim().min(1).max(256),
+  }),
+  gitHostControlOp({
+    action: z.literal('test'),
+    input: GitHostUpsertInputSchema,
+  }),
+  gitHostControlOp({
+    action: z.literal('list-repos'),
+    instanceId: z.string().trim().min(1).max(256).optional(),
+    query: z.string().trim().max(256).optional(),
+    page: z.number().int().positive().max(100).optional(),
+    perPage: z.number().int().positive().max(100).optional(),
+  }),
+  gitHostControlOp({
+    action: z.literal('list-branches'),
+    remoteRepo: GitLabRepoRefSchema,
+    query: z.string().trim().max(256).optional(),
+    page: z.number().int().positive().max(100).optional(),
+    perPage: z.number().int().positive().max(100).optional(),
+  }),
+  gitHostControlOp({
+    action: z.literal('mr-get-details'),
+    remoteRepo: GitLabRepoRefSchema,
+    mrNumber: z.number().int().positive(),
+  }),
+  gitHostControlOp({
+    action: z.literal('mr-get-changes'),
+    remoteRepo: GitLabRepoRefSchema,
+    mrNumber: z.number().int().positive(),
+    selection: GitHostMrCommitSelectionSchema.optional(),
+  }),
+  gitHostControlOp({
+    action: z.literal('mr-get-file-content'),
+    remoteRepo: GitLabRepoRefSchema,
+    path: z.string().trim().min(1).max(1024),
+    previousPath: z.string().trim().min(1).max(1024).nullable().optional(),
+    baseSha: z.string().trim().min(1).max(128),
+    headSha: z.string().trim().min(1).max(128),
+    status: z.enum(['added', 'modified', 'removed', 'renamed', 'copied', 'changed']),
+  }),
+  gitHostControlOp({
+    action: z.literal('mr-action'),
+    remoteRepo: GitLabRepoRefSchema,
+    mrNumber: z.number().int().positive(),
+    mrAction: GitHostMrActionInputSchema,
+  }),
 ]);
 export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostControlOperationSchema>;
+
+export type GitHostControlScope = { scope: 'manage' } | { scope: 'repo'; repoKey: string };
+
+export function classifyGitHostControlScope(
+  operation: MachineGitHostControlOperation
+): GitHostControlScope {
+  switch (operation.action) {
+    case 'list':
+    case 'discover':
+    case 'upsert':
+    case 'remove':
+    case 'test':
+    case 'list-repos':
+      return { scope: 'manage' };
+    case 'list-branches':
+    case 'mr-get-details':
+    case 'mr-get-changes':
+    case 'mr-get-file-content':
+    case 'mr-action':
+      return { scope: 'repo', repoKey: remoteRepoKey(operation.remoteRepo) };
+    default: {
+      const exhaustive: never = operation;
+      return exhaustive;
+    }
+  }
+}
 
 export function requiredGitHostControlVersion(
   action: MachineGitHostControlOperation['action']

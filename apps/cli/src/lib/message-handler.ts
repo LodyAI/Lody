@@ -23,6 +23,13 @@ import {
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import {
+  classifyGitHostControlScope,
+  isWorkspaceServicePrincipalForWorkspace,
+  remoteRepoKey,
+  type MachineGitHostControlOperation,
+  type MachineGitHostControlResult,
+} from '@lody/shared';
 import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 
 export function resolveEffectiveAcpAgentConfigId(args: {
@@ -3552,6 +3559,7 @@ export class MessageHandler {
     requesterUserId: string;
     sessionId: SessionId;
     localProjectId?: string;
+    gitlabRepoKey?: string;
     forceBackendVerification?: boolean;
   }): Promise<MachineAccessVerification> {
     // The daemon owner's token already authorizes their own machine. Other
@@ -3563,12 +3571,17 @@ export class MessageHandler {
     ) {
       return { outcome: 'allowed' };
     }
+    const isCloudMachine = isWorkspaceServicePrincipalForWorkspace(this.userId, this.workspaceId);
+    if (args.gitlabRepoKey && !isCloudMachine && args.requesterUserId !== this.userId) {
+      return { outcome: 'denied', reason: 'project_not_shared' };
+    }
     try {
       const access = await this.verifyRequesterMachineAccess({
         workspaceId: this.workspaceId,
         machineId: this.machineId,
         requesterUserId: args.requesterUserId,
         localProjectId: args.localProjectId,
+        gitlabRepoKey: args.gitlabRepoKey,
       });
       return access.allowed ? { outcome: 'allowed' } : { outcome: 'denied', reason: access.reason };
     } catch (error) {
@@ -3581,23 +3594,33 @@ export class MessageHandler {
     }
   }
 
+  private extractProjectAccessScope(project: SessionMeta['project'] | undefined): {
+    localProjectId?: string;
+    gitlabRepoKey?: string;
+  } {
+    if (!project) return {};
+    if (project.kind === 'local') return { localProjectId: project.localProjectId };
+    if (project.kind === 'gitlab') return { gitlabRepoKey: remoteRepoKey(project.remoteRepo) };
+    return {};
+  }
+
   private async verifyAutomationEditAccess(
     sessionId: SessionId,
     userId: string
   ): Promise<'yes' | 'no' | 'unknown'> {
     if (userId === this.userId) return 'yes';
-    let localProjectId: string | undefined;
+    let projectScope: { localProjectId?: string; gitlabRepoKey?: string };
     try {
       const meta = (await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId)))
         ?.meta as SessionMeta | undefined;
-      if (meta?.project?.kind === 'local') localProjectId = meta.project.localProjectId;
+      projectScope = this.extractProjectAccessScope(meta?.project);
     } catch {
       return 'unknown';
     }
     const access = await this.verifyMachineAccess({
       sessionId,
       requesterUserId: userId,
-      ...(localProjectId ? { localProjectId } : {}),
+      ...projectScope,
     });
     return access.outcome === 'allowed' ? 'yes' : access.outcome === 'denied' ? 'no' : 'unknown';
   }
@@ -3611,7 +3634,45 @@ export class MessageHandler {
     return await this.verifyMachineAccess({
       sessionId,
       requesterUserId,
-      ...(meta?.project?.kind === 'local' ? { localProjectId: meta.project.localProjectId } : {}),
+      ...this.extractProjectAccessScope(meta?.project),
+    });
+  }
+
+  private async executeGitHostControl(
+    operation: MachineGitHostControlOperation,
+    options: { requireCloudAuth: boolean }
+  ): Promise<MachineGitHostControlResult> {
+    const verifyGitHostControl = options.requireCloudAuth
+      ? this.cloudPort.access.verifyGitHostControl
+      : undefined;
+    if (verifyGitHostControl) {
+      const scopeInfo = classifyGitHostControlScope(operation);
+      let allowed = false;
+      if (operation.authToken) {
+        try {
+          allowed = await verifyGitHostControl({
+            workspaceId: this.workspaceId,
+            machineId: this.machineId,
+            ...scopeInfo,
+            requestToken: operation.authToken,
+          });
+        } catch (error) {
+          this.logger.warn(
+            `[git-host-control] Failed to verify control token for action=${operation.action}: ${formatErrorMessage(error)}`
+          );
+          allowed = false;
+        }
+      }
+      if (!allowed) {
+        return {
+          type: 'machine/git-host-control',
+          ok: false,
+          error: 'Not authorized to access GitLab on this machine.',
+        };
+      }
+    }
+    return await handleMachineGitHostControl(operation, undefined, {
+      listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
     });
   }
 
@@ -4468,8 +4529,12 @@ export class MessageHandler {
       remotePreview: this.cloudPort.remotePreview,
       verifySessionAccess: async ({ sessionId, requesterUserId, localProjectId }) => {
         let scope: readonly string[] = [];
+        let gitlabRepoKey: string | undefined;
         try {
           scope = await this.resolveSessionExecutionScope(sessionId);
+          const meta = (await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId)))
+            ?.meta as SessionMeta | undefined;
+          gitlabRepoKey = this.extractProjectAccessScope(meta?.project).gitlabRepoKey;
         } catch {
           return {
             allowed: false,
@@ -4485,6 +4550,7 @@ export class MessageHandler {
             sessionId,
             requesterUserId,
             ...(targetProjectId ? { localProjectId: targetProjectId } : {}),
+            ...(gitlabRepoKey ? { gitlabRepoKey } : {}),
           });
           if (access.outcome !== 'allowed') {
             return {
@@ -4687,9 +4753,7 @@ export class MessageHandler {
           controlGitHost: this.encryptedAttachments
             ? undefined
             : async (operation) =>
-                await handleMachineGitHostControl(operation, undefined, {
-                  listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
-                }),
+                await this.executeGitHostControl(operation, { requireCloudAuth: true }),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
             : async (operation) => this.controlMachineAgents(operation),
@@ -10368,9 +10432,7 @@ export class MessageHandler {
           this.memoryProviderHost()
         );
       case 'machine/git-host-control':
-        return await handleMachineGitHostControl(request.params, undefined, {
-          listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
-        });
+        return await this.executeGitHostControl(request.params, { requireCloudAuth: false });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined

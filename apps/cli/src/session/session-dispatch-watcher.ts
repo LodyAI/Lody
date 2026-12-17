@@ -1,4 +1,4 @@
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import { isMissingHistoryUserTurn, remoteRepoKey } from '@lody/shared';
 import { createDaemonLossTasks } from '@/lib/e2ee/client-loss-observer';
 import { turnNotificationAudience } from '@/lib/notifications/turn-notification-audience';
 import { MemoryBindingSchema } from '@lody/shared';
@@ -117,6 +117,7 @@ type SessionDispatchWatcherDeps = {
     // Provided when the session targets a local project, so the backend can
     // additionally enforce per-project sharing for non-owner requesters.
     localProjectId?: string;
+    gitlabRepoKey?: string;
     // Set by the background owner re-verification (P5/D11): implementations
     // must skip any local owner fast-path and consult the real backend, so an
     // online revocation is actually observed (and the optimistic-allow snapshot
@@ -1554,6 +1555,10 @@ export class SessionDispatchWatcher {
       const requesterUserId = nextUserTurn.userId ?? freshMeta.userId;
       const localProjectId =
         freshMeta.project?.kind === 'local' ? freshMeta.project.localProjectId : undefined;
+      const gitlabRepoKey =
+        freshMeta.project?.kind === 'gitlab'
+          ? remoteRepoKey(freshMeta.project.remoteRepo)
+          : undefined;
       const encryptedRequester = await this.deps.resolveEncryptedRequester?.({
         workspaceId: this.deps.workspaceId,
         sessionId,
@@ -1608,6 +1613,7 @@ export class SessionDispatchWatcher {
         nextUserTurn,
         requesterUserId,
         localProjectId,
+        gitlabRepoKey,
       });
       const launchConfigPromise = dispatchTurnPromise.then((turn) =>
         traceAsync(
@@ -1693,6 +1699,7 @@ export class SessionDispatchWatcher {
               sessionId,
               requesterUserId: turn.requesterUserId,
               localProjectId: turn.localProjectId,
+              gitlabRepoKey: turn.gitlabRepoKey,
             })
         );
         ensureActive();
@@ -1702,7 +1709,9 @@ export class SessionDispatchWatcher {
       let ownerRecheckStarted = false;
       // A member's dispatch-path verification is always a real backend call, so
       // its verdict maintains the member cache whether or not dispatch waits on it.
-      this.recordMemberAccessVerdict(sessionId, requesterUserId, localProjectId, accessPromise);
+      if (!gitlabRepoKey) {
+        this.recordMemberAccessVerdict(sessionId, requesterUserId, localProjectId, accessPromise);
+      }
       // Local-first access gate (P5/R1): the catalog policy is offline-authoritative
       // for owner-cached allow and for remote_missing workspaces; only a `remote`
       // outcome falls through to the pre-started backend verify DAG node, so the
@@ -1718,6 +1727,7 @@ export class SessionDispatchWatcher {
                 requesterUserId,
                 machineId: this.deps.machineId,
                 ...(localProjectId ? { localProjectId } : {}),
+                ...(gitlabRepoKey ? { gitlabRepoKey } : {}),
               })
             )
           : ({ outcome: 'remote' } as const);
@@ -1820,6 +1830,7 @@ export class SessionDispatchWatcher {
               this.forkAccessRetry(sessionId, sessionDoc, nextUserTurn.id, {
                 requesterUserId,
                 localProjectId,
+                gitlabRepoKey,
               });
             },
           })
@@ -1981,7 +1992,7 @@ export class SessionDispatchWatcher {
     sessionId: SessionId,
     sessionDoc: SessionDocumentHandle,
     turnId: string,
-    verifyArgs: { requesterUserId: string; localProjectId?: string }
+    verifyArgs: { requesterUserId: string; localProjectId?: string; gitlabRepoKey?: string }
   ): void {
     // A newer turn supersedes any stale retry for this session.
     this.interruptAccessRetry(sessionId);
@@ -1992,6 +2003,7 @@ export class SessionDispatchWatcher {
           sessionId,
           requesterUserId: verifyArgs.requesterUserId,
           localProjectId: verifyArgs.localProjectId,
+          gitlabRepoKey: verifyArgs.gitlabRepoKey,
         }),
       onAuthEscalation: () => {
         this.deps.logger.error(

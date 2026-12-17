@@ -172,6 +172,8 @@ import {
   useRealOnlineMachineIds,
 } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import { useMachineAccess } from '@/hooks/use-machine-access';
+import { resolveMachineGitLabPolicy } from '@/lib/machine-access';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
   buildDesktopMachineOptions,
@@ -4283,10 +4285,26 @@ function WorkspaceChatLanding({
     [localProjectMachineId, selectedMachineId, isSelectedMachineValid]
   );
   const gitlabMachineMeta = scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null;
+  const scopedMachineAccess = useMachineAccess({
+    machineId: scopedMachineId,
+    machineOwnerUserId: gitlabMachineMeta?.ownerUserId,
+    workspaceId,
+    shareEvidence: {
+      kind: 'visibility_row',
+      access: scopedMachineId ? accessByMachineId.get(scopedMachineId) : null,
+    },
+  });
+  const scopedMachineGitLabPolicy = resolveMachineGitLabPolicy(scopedMachineAccess);
   const scopedMachineOnlineStatus = useMachineOnlineStatus(scopedMachineId);
-  const gitlabSupported =
-    machineSupportsGitHostControl(gitlabMachineMeta, 2) && scopedMachineOnlineStatus !== 'offline';
   const gitlabProjects = useSelectedGitLabProjects(scopedMachineId);
+  const isCloudGitLabMachine =
+    scopedMachineGitLabPolicy === 'cloud_admin' ||
+    scopedMachineGitLabPolicy === 'cloud_member_readonly';
+  const gitlabSupported =
+    scopedMachineGitLabPolicy !== 'denied' &&
+    ((machineSupportsGitHostControl(gitlabMachineMeta, 2) &&
+      scopedMachineOnlineStatus !== 'offline') ||
+      (isCloudGitLabMachine && gitlabProjects.length > 0));
   const addGitLabProject = () =>
     openSettings('github', { machineId: scopedMachineId ?? undefined, projectKey: 'gitlab:' });
   useEffect(() => {
@@ -4313,7 +4331,7 @@ function WorkspaceChatLanding({
     machineId: activeGitLabRepo?.machineId ?? null,
     remoteRepo: activeGitLabRepo?.remoteRepo ?? null,
     query: gitlabBranchQuery,
-    enabled: Boolean(activeGitLabRepo),
+    enabled: Boolean(activeGitLabRepo && realOnlineMachineIds.has(activeGitLabRepo.machineId)),
   });
   const desktopGitLabRestoredWorkspaceRef = useRef<string | null>(null);
   useEffect(() => {
@@ -4462,7 +4480,6 @@ function WorkspaceChatLanding({
         disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
         onReachEnd={onBranchListEnd}
         footer={branchListFooter}
-
         disabled={isBranchDisabled}
       />
     </span>

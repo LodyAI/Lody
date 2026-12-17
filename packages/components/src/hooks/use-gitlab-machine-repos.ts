@@ -12,7 +12,19 @@ import {
   type MachineViewMeta,
 } from '@lody/shared';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import {
+  useLegacyWorkspaceMutation,
+  useLegacyWorkspaceQuery,
+} from '@/hooks/use-legacy-workspace-query';
+import { useIsWorkspaceAdmin, useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
+import { cloudOperations } from '@/lib/cloud-api-operations';
+import { isWorkspaceServicePrincipalForWorkspace } from '@/lib/cloud-machines';
+import { resolveMachineAccess, resolveMachineGitLabPolicy } from '@/lib/machine-access';
+import { toast } from '@/lib/toast';
 
 const REPOS_CACHE_TTL_MS = 60_000;
 const BRANCHES_CACHE_TTL_MS = 30_000;
@@ -212,14 +224,91 @@ const projectsAtom = atomWithStorage<Record<string, Project[]>>(
 export function useGitLabProjects() {
   const workspace = useAtomValue(currentWorkspaceIdAtom);
   const user = useAtomValue(userAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const rawMachines = useAtomValue(getMachineMetaMapAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const security = useWorkspaceSecurityContext(workspace);
+  const isWorkspaceAdmin = useIsWorkspaceAdmin(workspace);
+  const hasCloudMachine = useMemo(() => {
+    if (cloudMachinesById.size > 0) return true;
+    for (const meta of rawMachines.values()) {
+      if (
+        meta.hostType === 'cloud' ||
+        isWorkspaceServicePrincipalForWorkspace(meta.ownerUserId, workspace)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [cloudMachinesById, rawMachines, workspace]);
+  const cloudRows = useLegacyWorkspaceQuery(
+    cloudOperations.machines.listCloudMachineGitLabProjects,
+    workspace && hasCloudMachine ? { workspaceId: workspace } : 'skip'
+  );
+  const setCloudProjectEnabled = useLegacyWorkspaceMutation(
+    cloudOperations.machines.setCloudMachineGitLabProjectEnabled
+  );
+  const removeCloudInstanceProjects = useLegacyWorkspaceMutation(
+    cloudOperations.machines.removeCloudMachineGitLabInstanceProjects
+  );
   const [stored, setStored] = useAtom(projectsAtom);
   const scope = useCallback(
     (machineId: MachineId) => JSON.stringify([user?.id, workspace, machineId]),
     [user?.id, workspace]
   );
+  const policyForMachine = useCallback(
+    (machineId: MachineId) => {
+      const meta = rawMachines.get(machineId);
+      const ownerUserId =
+        meta?.ownerUserId ??
+        (cloudMachinesById.has(machineId) && workspace ? `svc_ws_${workspace}` : null);
+      return resolveMachineGitLabPolicy(
+        resolveMachineAccess({
+          machineId,
+          machineOwnerUserId: ownerUserId,
+          currentUserId: user?.id ?? null,
+          localMachineId,
+          security,
+          shareEvidence: { kind: 'meta_only' },
+          isWorkspaceAdmin,
+        })
+      );
+    },
+    [
+      cloudMachinesById,
+      isWorkspaceAdmin,
+      localMachineId,
+      rawMachines,
+      security,
+      user?.id,
+      workspace,
+    ]
+  );
   const forMachine = useCallback(
     (machineId: MachineId | null | undefined): GitHostRepositorySummary[] => {
       if (!machineId) return [];
+      const policy = policyForMachine(machineId);
+      if (policy === 'cloud_admin' || policy === 'cloud_member_readonly') {
+        return (cloudRows ?? [])
+          .filter((row) => row.machineId === machineId)
+          .flatMap((row) => {
+            const parsed = GitLabRepoRefSchema.safeParse({
+              provider: 'gitlab',
+              baseUrl: row.baseUrl,
+              repoPath: row.repoPath,
+            });
+            if (!parsed.success) return [];
+            return [
+              {
+                instanceId: row.instanceId,
+                remoteRepo: parsed.data,
+                name: parsed.data.repoPath,
+                defaultBranch: row.defaultBranch ?? null,
+              },
+            ];
+          });
+      }
+      if (policy !== 'personal_owner') return [];
       const projects = stored?.[scope(machineId)];
       if (!Array.isArray(projects)) return [];
       return projects.flatMap((project) => {
@@ -235,13 +324,38 @@ export function useGitLabProjects() {
         ];
       });
     },
-    [scope, stored]
+    [cloudRows, policyForMachine, scope, stored]
   );
   const update = useCallback(
     (
       machineId: MachineId,
       change: { project: Project; enabled: boolean } | { removeInstance: string }
     ) => {
+      const policy = policyForMachine(machineId);
+      if (policy === 'cloud_admin') {
+        if (!workspace) return;
+        const run =
+          'removeInstance' in change
+            ? removeCloudInstanceProjects({
+                workspaceId: workspace,
+                machineId,
+                instanceId: change.removeInstance,
+              })
+            : setCloudProjectEnabled({
+                workspaceId: workspace,
+                machineId,
+                instanceId: change.project.instanceId,
+                baseUrl: change.project.remoteRepo.baseUrl,
+                repoPath: change.project.remoteRepo.repoPath,
+                defaultBranch: change.project.defaultBranch,
+                enabled: change.enabled,
+              });
+        void run.catch((err: unknown) => {
+          toast.error(err instanceof Error ? err.message : 'Failed to update GitLab project.');
+        });
+        return;
+      }
+      if (policy !== 'personal_owner') return;
       const key = scope(machineId);
       setStored((previous) => {
         const items = previous?.[key];
@@ -259,7 +373,14 @@ export function useGitLabProjects() {
         return { ...previous, [key]: next };
       });
     },
-    [scope, setStored]
+    [
+      policyForMachine,
+      removeCloudInstanceProjects,
+      scope,
+      setCloudProjectEnabled,
+      setStored,
+      workspace,
+    ]
   );
   return { forMachine, update };
 }

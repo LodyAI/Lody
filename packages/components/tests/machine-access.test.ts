@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { MachineId, WorkspaceId } from '@lody/shared';
 import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import {
+  isWorkspaceAdminRole,
   resolveMachineAccess,
+  resolveMachineGitLabPolicy,
   workspaceSecurityContextFromLegacyStatus,
   workspaceSecurityContextFromRuntime,
   type MachineAccess,
@@ -480,5 +482,90 @@ describe('resolveMachineAccess matrix', () => {
       isLocal: false,
       ...expected,
     });
+  });
+});
+
+describe('resolveMachineGitLabPolicy & isWorkspaceAdminRole', () => {
+  it('recognizes single and comma-separated owner/admin roles', () => {
+    expect(isWorkspaceAdminRole('owner')).toBe(true);
+    expect(isWorkspaceAdminRole('member, admin')).toBe(true);
+    expect(isWorkspaceAdminRole('member')).toBe(false);
+    expect(isWorkspaceAdminRole(undefined)).toBe(false);
+  });
+
+  it.each([
+    [
+      'own personal machine -> personal_owner',
+      {
+        machineId: remoteMachineId,
+        machineOwnerUserId: 'user-1',
+        currentUserId: 'user-1',
+        security: plaintext,
+        shareEvidence: { kind: 'meta_only' as const },
+      },
+      'personal_owner',
+    ],
+    [
+      'teammate shared personal machine -> denied even for admin',
+      {
+        machineId: remoteMachineId,
+        machineOwnerUserId: 'user-2',
+        currentUserId: 'user-1',
+        security: plaintext,
+        shareEvidence: {
+          kind: 'visibility_row' as const,
+          access: { ownerUserId: 'user-2', sharedWithTeam: true, updatedAt: 10 },
+        },
+        isWorkspaceAdmin: true,
+      },
+      'denied',
+    ],
+    [
+      'shared Cloud Machine for admin -> cloud_admin',
+      {
+        machineId: remoteMachineId,
+        machineOwnerUserId: 'svc_ws_ws-1',
+        currentUserId: 'admin-1',
+        security: plaintext,
+        shareEvidence: {
+          kind: 'visibility_row' as const,
+          access: { ownerUserId: 'svc_ws_ws-1', sharedWithTeam: true, updatedAt: 10 },
+        },
+        isWorkspaceAdmin: true,
+      },
+      'cloud_admin',
+    ],
+    [
+      'shared Cloud Machine for member -> cloud_member_readonly',
+      {
+        machineId: remoteMachineId,
+        machineOwnerUserId: 'svc_ws_ws-1',
+        currentUserId: 'member-1',
+        security: plaintext,
+        shareEvidence: {
+          kind: 'visibility_row' as const,
+          access: { ownerUserId: 'svc_ws_ws-1', sharedWithTeam: true, updatedAt: 10 },
+        },
+        isWorkspaceAdmin: false,
+      },
+      'cloud_member_readonly',
+    ],
+    [
+      'Cloud Machine in E2EE or unverified workspace -> denied',
+      {
+        machineId: remoteMachineId,
+        machineOwnerUserId: 'svc_ws_ws-1',
+        currentUserId: 'admin-1',
+        security: e2ee,
+        shareEvidence: {
+          kind: 'visibility_row' as const,
+          access: { ownerUserId: 'svc_ws_ws-1', sharedWithTeam: true, updatedAt: 10 },
+        },
+        isWorkspaceAdmin: true,
+      },
+      'denied',
+    ],
+  ] as const)('%s', (_name, input, expected) => {
+    expect(resolveMachineGitLabPolicy(resolveMachineAccess(input))).toBe(expected);
   });
 });

@@ -24,9 +24,11 @@ and `gitlab-transport.ts`.
   `writePrivateCredentialFile`. Never write tokens into Loro documents, log
   output, product-cloud requests, or `machine/git-host-control` responses.
   `listDescriptors()` must never read `git-host-credentials.json`.
-- **No product-cloud coupling.** GitLab and self-hosted Git hosts execute
-  directly from the machine daemon and never depend on `CloudPort` or hosted
-  GitHub webhook association; local-only and cloud builds behave identically.
+- **No product-cloud coupling for local execution; fail-closed Cloud auth on remote RPC.**
+  GitLab and self-hosted Git hosts execute directly from the machine daemon and never depend
+  on hosted GitHub webhook association; local-only builds run without `CloudPort`. When
+  connected to Cloud, remote `machine/git-host-control` RPCs verify a signed
+  `GitHostControlScope` token (`manage` vs `repo`) before executing.
 - **Per-instance TLS isolation, proxy preservation, and Effect Scope disposal.**
   Isolate custom `caFile` bundles and `insecureSkipVerify` to per-instance undici
   `Agent` / `ProxyAgent` dispatchers (honoring `resolveProxyUrl` so custom TLS
@@ -61,13 +63,15 @@ and `gitlab-transport.ts`.
   timeout and an overall `AbortSignal` deadline well under the 35 s machine RPC
   timeout, and classify TLS failures via structured error codes before message
   heuristics.
-- **Secret-free managed worktree remotes.** `resolveGitLabGitTransport` must keep
-  the Git `origin` clone URL free of embedded credentials and return host-scoped
-  `(key, value)` config entries applied via `appendGitConfigEnvOverlay` (never
-  clobbering existing `GIT_CONFIG_*` env vars, never stored on globally cached
-  `WorktreeManager` instances or in `.git/config`). Managed GitLab repo IDs must
-  match `GITLAB_REPO_ID_RE` (`assertSafeRepoId` rejects traversal/control chars).
-  Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
+- **Secret-free managed worktree remotes and broker-isolated PATs.**
+  `resolveGitLabGitTransport` is synchronous and secret-free: it keeps the Git `origin`
+  clone URL free of embedded credentials and returns only host-scoped TLS config entries
+  (`tlsConfigEntries`). GitLab authentication for both host worktrees and Agent shells
+  routes exclusively through the local credential broker (`/gitlab-credential` with
+  `kind: 'gitlab'` context token, exact repo matching, and post-await revocation fence)
+  so PAT bytes never enter `SessionConfig`, `.git/config`, or Agent `GIT_CONFIG_*` env vars.
+  Managed GitLab repo IDs must match `GITLAB_REPO_ID_RE` (`assertSafeRepoId` rejects
+  traversal/control chars). Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
 - **Capability-gated v2 RPC payloads.** M2 MR review and M3 repository/branch
   actions require `gitHostControl >= 2` and use the wider sealed RPC envelope
   schemas (`MachineGitHostRequestSecretEnvelopeSchema` /

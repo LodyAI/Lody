@@ -180,7 +180,11 @@ vi.mock('@/lib/desktop-window', async (importOriginal) => ({
 vi.mock('@lody/platform/react', () => ({
   usePlatformSession: () =>
     React.useSyncExternalStore(environment.session.subscribe, environment.session.get),
+  usePlatformWorkspaces: () =>
+    React.useSyncExternalStore(environment.workspaces.subscribe, environment.workspaces.get),
   useCloudQuery: () => undefined,
+  useCloudMutation: () => vi.fn(),
+  useCloudAction: () => vi.fn(),
   usePlatform: () => ({
     identity: { session: environment.session },
     sync: { mode: environment.mode },

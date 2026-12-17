@@ -16,6 +16,8 @@ const LODY_CREDENTIAL_ENV_KEYS = [
   'LODY_CLI_TOKEN',
   'LODY_API_KEY',
   'LODY_CONFIG_DIR',
+  'GITLAB_TOKEN',
+  'GL_TOKEN',
 ] as const;
 
 /** Keep shell startup from restoring credentials scrubbed at the Session boundary. */

@@ -8562,6 +8562,8 @@
   "settings.gitHosts.caFileLabel": "Custom CA certificate file (PEM)",
   "settings.gitHosts.choose": "Выбрать проекты",
   "settings.gitHosts.clearToken": "Clear stored token",
+  "settings.gitHosts.cloudAdminOnlyHint": "Настраивать экземпляры и репозитории GitLab на облачных машинах могут только владельцы и администраторы рабочего пространства.",
+  "settings.gitHosts.cloudProjectHint": "Включите проекты, чтобы сделать их доступными участникам рабочего пространства на этой облачной машине.",
   "settings.gitHosts.configure": "Настроить",
   "settings.gitHosts.connect": "Подключить",
   "settings.gitHosts.customCa": "Custom CA",

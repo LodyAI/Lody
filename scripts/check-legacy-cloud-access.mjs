@@ -125,6 +125,7 @@ const exceptions = new Map([
         'machines:canUseMachineFromCliToken',
         'machines:canDelegateMachineUseFromCliToken',
         'machines:canRequestMachineFromCliToken',
+        'machines:verifyGitHostControlToken',
         'deviceAuth:getWorkspaceBillingEntitlementForCliToken',
       ].map((name) => [
         name,

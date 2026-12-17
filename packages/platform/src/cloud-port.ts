@@ -12,6 +12,7 @@ export type { LoroStreamsTokenProvider } from '@lody/shared';
 import type { TerminalOutcome } from '@lody/shared/notifications';
 import type {
   BugReportClientLog,
+  GitHostControlScope,
   LiveActivityConversationItem,
   LiveActivityPermissionAlert,
   LiveActivityStatusCounts,
@@ -184,6 +185,7 @@ export interface MachineAccessRequest {
   requesterUserId: string;
   machineId?: MachineId;
   localProjectId?: string;
+  gitlabRepoKey?: string;
 }
 
 export interface MachineAccessRegistration {
@@ -243,6 +245,13 @@ export interface CloudAccessPort {
     localProjectId?: string;
     requestToken: string;
   }) => Promise<{ expiresAt: number } | null>;
+  verifyGitHostControl?: (
+    request: {
+      workspaceId: string;
+      machineId: string;
+      requestToken: string;
+    } & GitHostControlScope
+  ) => Promise<boolean>;
   /**
    * Emits the current workspace set immediately and on every change.
    */

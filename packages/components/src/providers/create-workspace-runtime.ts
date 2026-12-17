@@ -237,6 +237,7 @@ import { META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX } from '@/lib/clear-local-
 import { runStartupAcpCapabilitiesRefresh } from './startup-acp-capabilities-refresh';
 import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-connection';
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
+import type { GitHostControlTokenMinter } from '@/lib/git-host-control-token';
 import {
   applyRefreshedCapability,
   hasActiveJoinedMachineFlockRoom,
@@ -373,6 +374,7 @@ type RuntimeDeps = {
   e2eeLocalIdentity?: E2eeLocalDataIdentity;
   /** Cancels an initialization retired by the provider before publication. */
   signal?: AbortSignal;
+  mintGitHostControlToken?: GitHostControlTokenMinter;
   accountId?: string | null;
   /**
    * Used for caching the (slug, id) mapping in localStorage.
@@ -2701,6 +2703,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
+    ...(deps.mintGitHostControlToken
+      ? { mintGitHostControlToken: deps.mintGitHostControlToken }
+      : {}),
     ...(protectedContent
       ? { isLocalControlMachine: (machineId: MachineId) => machineId === sendLocalMachineId }
       : {}),

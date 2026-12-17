@@ -13,8 +13,11 @@ import type {
   WorkspaceId,
 } from '@lody/shared';
 
-import { currentWorkspaceIdAtom } from '../src/atoms';
+import { PlatformContext } from '@lody/platform/react';
+import { currentWorkspaceIdAtom, userAtom } from '../src/atoms';
+import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { getLocalPlatformProvider } from '../src/providers/local-platform-provider';
 import {
   sessionPrMergeStatusesAtom,
   setSessionPrMerging,
@@ -44,12 +47,22 @@ import type { UseGitHubPrDiffResult } from '../src/hooks/use-github-pr-diff';
 vi.mock('../src/hooks/use-machine-online-status', () => ({
   useMachineOnlineStatus: () => 'online',
   useOnlineMachineIds: () => new Set(['m-1']),
+  useRealOnlineMachineIds: () => new Set(['m-1']),
 }));
 vi.mock('../src/hooks/use-visible-machine-metas', () => ({
   useVisibleMachineMetas: () => ({
     machines: new Map([
-      ['m-1', { id: 'm-1', name: 'Laptop', protocolCapabilities: { gitHostControl: 2 } }],
+      [
+        'm-1',
+        {
+          id: 'm-1',
+          name: 'Laptop',
+          ownerUserId: 'user-1',
+          protocolCapabilities: { gitHostControl: 2 },
+        },
+      ],
     ]),
+    accessByMachineId: new Map(),
   }),
 }));
 
@@ -126,6 +139,8 @@ function makeStore(
     requestMachineGitHostControl: handler,
   } as unknown as WorkspaceRuntime);
   store.set(currentWorkspaceIdAtom, workspaceId);
+  store.set(userAtom, { id: 'user-1' } as never);
+  store.set(localProbeResultAtom, { ok: true, machineId: 'm-1' });
   return store;
 }
 
@@ -145,7 +160,13 @@ async function mountHook<P, R>(
   activeMounts.push({ root, container });
   const render = async (props: P) => {
     await act(async () => {
-      root.render(createElement(Provider, { store }, createElement(Harness, { props })));
+      root.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: getLocalPlatformProvider() },
+          createElement(Provider, { store }, createElement(Harness, { props }))
+        )
+      );
     });
   };
   await render(initialProps);
@@ -533,11 +554,13 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <I18nextProvider i18n={i18n}>
-            <GitLabIntegrationPanel />
-          </I18nextProvider>
-        </Provider>
+        <PlatformContext.Provider value={getLocalPlatformProvider()}>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </PlatformContext.Provider>
       )
     );
     const rows = () => Array.from(container.querySelectorAll<HTMLElement>('[role="group"]'));
@@ -621,11 +644,13 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <I18nextProvider i18n={i18n}>
-            <GitLabIntegrationPanel />
-          </I18nextProvider>
-        </Provider>
+        <PlatformContext.Provider value={getLocalPlatformProvider()}>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </PlatformContext.Provider>
       )
     );
     const click = async (selector: string) =>

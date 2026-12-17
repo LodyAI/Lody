@@ -59,6 +59,29 @@ const main = async () => {
     const index = line.indexOf('=');
     if (index > 0) request[line.slice(0, index)] = line.slice(index + 1);
   }
+  const gitlabBase = process.env.LODY_GITLAB_CRED_BASE_URL;
+  if (gitlabBase && request.protocol && request.host) {
+    let target;
+    try { target = new URL(gitlabBase); } catch { target = null; }
+    if (
+      target &&
+      request.protocol + ':' === target.protocol &&
+      request.host.toLowerCase() === target.host.toLowerCase()
+    ) {
+      if (action !== 'get') return;
+      const res = await requestBroker('/gitlab-credential', {
+        protocol: request.protocol,
+        host: request.host,
+        path: request.path || '',
+        contextToken: getContext().contextToken,
+      }, 5000);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.password || /[\r\n]/.test(data.password)) throw new Error('Invalid GitLab credential.');
+      process.stdout.write('username=' + (data.username || 'oauth2') + '\npassword=' + data.password + '\n\n');
+      return;
+    }
+  }
   if (request.protocol !== 'https' || !['github.com', 'github.com:443', 'www.github.com'].includes(request.host)) return;
   const repo = String(request.path || '').replace(/^\/+|\/+$/g, '').split('/').slice(0, 2).join('/').replace(/\.git$/i, '');
   if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) return;

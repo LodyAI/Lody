@@ -186,3 +186,39 @@ export function resolveMachineAccess(input: ResolveMachineAccessInput): MachineA
     sharePolicy,
   };
 }
+
+/** Supports comma-separated Better Auth role lists (e.g. `'member,admin'`). */
+export function isWorkspaceAdminRole(role: string | null | undefined): boolean {
+  if (!role) return false;
+  return role.split(',').some((part) => {
+    const normalized = part.trim().toLowerCase();
+    return normalized === 'owner' || normalized === 'admin';
+  });
+}
+
+/**
+ * Unified GitLab permission classification derived from `MachineAccess`:
+ * - `'personal_owner'`: personal machine owner — full GitLab config & local project selection.
+ * - `'cloud_admin'`: shared Cloud Machine + workspace owner/admin — full GitLab config & shared allowlist writes.
+ * - `'cloud_member_readonly'`: shared Cloud Machine + non-admin member — read-only shared allowlist, no manage RPCs.
+ * - `'denied'`: teammate personal machine, unshared Cloud Machine, unassigned, or E2EE/unverified workspace.
+ */
+export type MachineGitLabPolicy =
+  | 'personal_owner'
+  | 'cloud_admin'
+  | 'cloud_member_readonly'
+  | 'denied';
+
+export function resolveMachineGitLabPolicy(
+  access:
+    | Pick<MachineAccess, 'isOwn' | 'isWorkspaceCloudShared' | 'canManageCloudCompute'>
+    | null
+    | undefined
+): MachineGitLabPolicy {
+  if (!access) return 'denied';
+  if (access.isOwn) return 'personal_owner';
+  if (access.isWorkspaceCloudShared) {
+    return access.canManageCloudCompute ? 'cloud_admin' : 'cloud_member_readonly';
+  }
+  return 'denied';
+}

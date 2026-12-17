@@ -104,6 +104,9 @@ import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
 import { personalHostFailureCode } from '@/lib/e2ee-control-failure';
 import { E2eeWebAssemblyUnavailableError } from './cloud-e2ee-workspaces';
 import { usePlatform } from '@lody/platform/react';
+import { cloudOperations } from '@/lib/cloud-api-operations';
+import { useLegacyWorkspaceAction } from '@/hooks/use-legacy-workspace-query';
+import type { GitHostControlTokenMintArgs } from '@/lib/git-host-control-token';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { subscribeLocalAuthStateCleared } from '@/lib/auth';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
@@ -241,6 +244,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const router = useRouter({ warn: false });
   const startup = router?.options?.context?.startupAssets;
   const platform = usePlatform();
+  const mintGitHostControlTokenAction = useLegacyWorkspaceAction(
+    cloudOperations.machines.mintGitHostControlToken
+  );
+  const mintGitHostControlTokenRef = useRef(mintGitHostControlTokenAction);
+  mintGitHostControlTokenRef.current = mintGitHostControlTokenAction;
   const [keyUpdateWorkspace, setKeyUpdateWorkspace] = useState<string | null>(null);
   const [keyReceptionWait, setKeyReceptionWait] = useState<RuntimeKeyReceptionWait | null>(null);
   // Non-terminal: the workspace stays open and unclassified while the host is re-asked.
@@ -1554,6 +1562,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         markTodayWindowBoot('runtime-module');
         workspaceRuntime = await createWorkspaceRuntime({
           content: encryptedAccess?.content ?? { mode: 'plaintext' },
+          ...(!isLocalPlatform && !encryptedAccess
+            ? {
+                mintGitHostControlToken: (args: GitHostControlTokenMintArgs) =>
+                  mintGitHostControlTokenRef.current(args),
+              }
+            : {}),
           ...(!isLocalPlatform && !encryptedAccess && !storedDescriptor
             ? { waitForContentAdmission }
             : {}),

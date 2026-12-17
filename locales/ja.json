@@ -8422,6 +8422,8 @@
   "settings.gitHosts.caFileLabel": "Custom CA certificate file (PEM)",
   "settings.gitHosts.choose": "プロジェクトを選択",
   "settings.gitHosts.clearToken": "Clear stored token",
+  "settings.gitHosts.cloudAdminOnlyHint": "クラウドマシン上の GitLab インスタンスとリポジトリを設定できるのは、ワークスペースのオーナーと管理者のみです。",
+  "settings.gitHosts.cloudProjectHint": "プロジェクトを有効にすると、このクラウドマシン上でワークスペースメンバーが利用できるようになります。",
   "settings.gitHosts.configure": "設定",
   "settings.gitHosts.connect": "接続",
   "settings.gitHosts.customCa": "Custom CA",

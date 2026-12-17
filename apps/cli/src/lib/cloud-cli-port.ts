@@ -63,6 +63,7 @@ import {
   getWorkspaceBillingEntitlementForCliToken,
   parseMachineWorkspaceEntitlement,
   registerMachineAccessForCliToken,
+  verifyGitHostControlTokenForCli,
 } from './workspace';
 import { NotificationService } from './notifications';
 import { UsageTrackingService, type RecordSessionUsageInput } from './usage/usage-tracking-service';
@@ -986,8 +987,14 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
           machineId: request.machineId,
           requesterUserId: request.requesterUserId,
           localProjectId: request.localProjectId,
+          gitlabRepoKey: request.gitlabRepoKey,
         });
       },
+      verifyGitHostControl: async (request) =>
+        await verifyGitHostControlTokenForCli({
+          token: options.token,
+          ...request,
+        }),
       registerMachineAccess: async (request) => {
         await registerMachineAccessForCliToken({
           token: options.token,

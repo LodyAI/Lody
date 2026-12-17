@@ -14,8 +14,9 @@ Index and rationale: [README.md](README.md).
   recent if empty, first matches from all options if searching). Scope order:
   machine → project → worktree/branch. Direct local sessions neither render nor
   pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
-  are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
-  incompatible local projects without replacement. Keep mobile pickers independent.
+  are machine-independent. Machine changes filter local/GitLab projects (`resolveMachineGitLabPolicy`;
+  branch RPCs require `realOnlineMachineIds`) and clear incompatible local projects. Mobile
+  pickers stay independent.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team
   and unresolved states. Effective access is `machine.sharedWithTeam &&

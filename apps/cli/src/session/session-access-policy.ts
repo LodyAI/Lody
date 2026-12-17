@@ -23,6 +23,9 @@ export type SessionAccessPolicyInput = {
   // The Machine dispatching; member grants are bound to it.
   machineId?: string;
   localProjectId?: string;
+  // When set, non-owner requesters always verify the GitLab allowlist remotely
+  // (after offline `remote_missing` workspace denial).
+  gitlabRepoKey?: string;
 };
 
 export type SessionAccessPolicyService = {
@@ -65,6 +68,9 @@ export function decideSessionAccessFromCatalog(
   // `indeterminate` → the turn stays pending (and retries) instead of being
   // permanently failed by a possibly-stale cached verdict.
   if (input.requesterUserId !== input.currentUserId) {
+    if (input.gitlabRepoKey) {
+      return { outcome: 'remote' };
+    }
     const member = workspace.memberAccessSnapshots?.find(
       (entry) =>
         entry.requesterUserId === input.requesterUserId &&

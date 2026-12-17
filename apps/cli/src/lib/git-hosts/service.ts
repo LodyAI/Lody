@@ -318,10 +318,24 @@ export class GitHostService {
    * GitLab bare repo / worktree. Keeps `origin` URL secret-free and scopes
    * auth + TLS overrides strictly to `instance.baseUrl`.
    */
-  async resolveGitLabGitTransport(remoteRepo: GitLabRepoRef): Promise<{
+  async resolveGitLabRawToken(remoteRepo: GitLabRepoRef): Promise<{ token: string } | null> {
+    const instance = this.resolveGitLabInstance(remoteRepo.baseUrl);
+    if (!instance) return null;
+    const credential = await this.store.resolveRawToken(instance).catch(() => null);
+    return credential?.token ? { token: credential.token } : null;
+  }
+
+  /**
+   * Build secret-free Git clone URL and scoped TLS Git config entries for a
+   * managed GitLab bare repo / worktree. Authentication is always served on
+   * demand via the local credential broker so PAT bytes never enter Git config
+   * or Agent process environments.
+   */
+  resolveGitLabGitTransport(remoteRepo: GitLabRepoRef): {
+    baseUrl: string;
     cloneUrl: string;
-    configEntries: ReadonlyArray<readonly [string, string]>;
-  }> {
+    tlsConfigEntries: ReadonlyArray<readonly [string, string]>;
+  } {
     const instance = this.resolveGitLabInstance(remoteRepo.baseUrl);
     if (!instance) {
       throw new Error(`Invalid GitLab host URL: ${remoteRepo.baseUrl}`);
@@ -331,21 +345,16 @@ export class GitHostService {
       throw new Error(`Invalid GitLab repository path: ${remoteRepo.repoPath}`);
     }
     const cloneUrl = `${instance.baseUrl}/${segments.join('/')}.git`;
-    const credential = await this.store.resolveRawToken(instance).catch(() => null);
 
-    const configEntries: Array<readonly [string, string]> = [];
-    if (credential?.token) {
-      const basic = Buffer.from(`oauth2:${credential.token}`, 'utf8').toString('base64');
-      configEntries.push([`http.${instance.baseUrl}.extraHeader`, `Authorization: Basic ${basic}`]);
-      configEntries.push([`credential.${instance.baseUrl}.helper`, '']);
-    }
+    const tlsConfigEntries: Array<readonly [string, string]> = [];
     if (instance.tls?.caFile) {
-      configEntries.push([`http.${instance.baseUrl}.sslCAInfo`, instance.tls.caFile]);
+      tlsConfigEntries.push([`http.${instance.baseUrl}.sslCAInfo`, instance.tls.caFile]);
     }
     if (instance.tls?.insecureSkipVerify === true) {
-      configEntries.push([`http.${instance.baseUrl}.sslVerify`, 'false']);
+      tlsConfigEntries.push([`http.${instance.baseUrl}.sslVerify`, 'false']);
     }
-    return { cloneUrl, configEntries };
+
+    return { baseUrl: instance.baseUrl, cloneUrl, tlsConfigEntries };
   }
 
   async listRepos(options?: {

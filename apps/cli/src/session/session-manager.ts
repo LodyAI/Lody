@@ -17,12 +17,15 @@ import {
 import { inspectMachineGitIdentityAsync, type MachineGitIdentity } from './git-identity';
 import { readWorkspaceMemberGitIdentity } from '@/lib/workspace-git-identity-store';
 import {
-  acquireSessionCredentialsLegacy,
+  acquirePreparedSessionCredentialsLegacy,
   createOwnerNativeSessionCredentials,
   nativeSessionCredentials,
   type SessionCredentials,
 } from './session-credentials';
-import { GitCredentialContextError } from '@/lib/git-credential-broker';
+import {
+  GitCredentialContextError,
+  type GitCredentialBrokerSessionContext,
+} from '@/lib/git-credential-broker';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import path from 'node:path';
 import {
@@ -121,7 +124,7 @@ import {
   clearWorktreeArtifactsCleaned,
   hasWorktreeArtifactsCleaned,
 } from './worktree/worktree-artifact-cleaner';
-import { getWorktreeManager, type WorktreeGitAuth } from './worktree/worktree-manager';
+import { getWorktreeManager } from './worktree/worktree-manager';
 import type {
   GitCredentialBrokerAuth,
   WorktreeManager,
@@ -1566,20 +1569,40 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             : undefined;
       if (effectiveGitLabProject) {
         config.repoId ??= deriveRepoIdFromGitLabRepo(effectiveGitLabProject.remoteRepo);
-        const transport = await getDefaultGitHostService().resolveGitLabGitTransport(
+        const transport = getDefaultGitHostService().resolveGitLabGitTransport(
           effectiveGitLabProject.remoteRepo
         );
         config.gitlabTransport = transport;
-        const overlay = appendGitConfigEnvOverlay(
-          { ...process.env, ...config.env },
-          transport.configEntries
+        if (!config.sessionId) {
+          throw new Error('SessionId is required for GitLab credentials');
+        }
+        const credentialOwner = await this.resolveGitHubOwner(
+          config.sessionId,
+          config.resume ? undefined : config.requesterUserId
         );
-        config.env = {
-          ...config.env,
-          ...overlay,
-          GIT_TERMINAL_PROMPT: '0',
-        };
-        return nativeSessionCredentials;
+        const brokerEnv = await this.ensureGitCredentialBrokerEnv('gitlab');
+        const broker = this.gitCredentialBroker;
+        if (!brokerEnv || !broker) {
+          throw new Error('Git credential broker is required for GitLab sessions');
+        }
+        return this.enrollBrokeredSessionCredentials(config, broker, brokerEnv, {
+          context: {
+            kind: 'gitlab',
+            sessionId: config.sessionId,
+            requesterUserId: credentialOwner,
+            machineId: this.machineId,
+            gitlabRepo: effectiveGitLabProject.remoteRepo,
+          },
+          buildGitConfigEntries: (helperValue) => [
+            ...transport.tlsConfigEntries,
+            [`credential.${transport.baseUrl}.helper`, ''],
+            [`credential.${transport.baseUrl}.helper`, helperValue],
+            [`credential.${transport.baseUrl}.useHttpPath`, 'true'],
+          ],
+          extraEnv: {
+            LODY_GITLAB_CRED_BASE_URL: transport.baseUrl,
+          },
+        });
       }
     }
 
@@ -1616,36 +1639,73 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     ) {
       return createOwnerNativeSessionCredentials(credentialOwner);
     }
-    const brokerEnv = await this.ensureGitCredentialBrokerEnv();
+    const brokerEnv = await this.ensureGitCredentialBrokerEnv('github');
     if (!brokerEnv) return nativeSessionCredentials;
     const broker = this.gitCredentialBroker;
     if (!broker) throw new Error('GitHub credential broker is required');
-    const credentials = acquireSessionCredentialsLegacy(broker, {
-      sessionId: config.sessionId,
-      requesterUserId: credentialOwner,
-      machineId: this.machineId,
-      nativeRepositories: Object.values(config.projectRun?.members ?? {}).flatMap((member) =>
-        member.repositoryCheckout?.kind === 'local' && member.src.kind === 'github'
-          ? [member.src.repoFullName]
-          : member.src.kind === 'local' && member.repoFullName
-            ? [member.repoFullName]
-            : []
-      ),
+    return this.enrollBrokeredSessionCredentials(config, broker, brokerEnv, {
+      context: {
+        kind: 'github',
+        sessionId: config.sessionId,
+        requesterUserId: credentialOwner,
+        machineId: this.machineId,
+        nativeRepositories: Object.values(config.projectRun?.members ?? {}).flatMap((member) =>
+          member.repositoryCheckout?.kind === 'local' && member.src.kind === 'github'
+            ? [member.src.repoFullName]
+            : member.src.kind === 'local' && member.repoFullName
+              ? [member.repoFullName]
+              : []
+        ),
+      },
+      configureGitHubShim: true,
+      buildGitConfigEntries: (helperValue) => [
+        ['url.https://github.com/.insteadOf', 'git@github.com:'],
+        ['url.https://github.com/.insteadOf', 'ssh://git@github.com/'],
+        ['url.https://github.com/.insteadOf', 'ssh://git@github.com:22/'],
+        ['url.https://github.com:443/.insteadOf', 'ssh://git@ssh.github.com:443/'],
+        ['credential.https://github.com.helper', ''],
+        ['credential.https://github.com.helper', helperValue],
+        ['credential.https://github.com.useHttpPath', 'true'],
+        ['credential.https://www.github.com.helper', ''],
+        ['credential.https://www.github.com.helper', helperValue],
+        ['credential.https://www.github.com.useHttpPath', 'true'],
+      ],
+      extraEnv: githubRepo ? { LODY_GITHUB_REPO_FULL_NAME: githubRepo } : {},
     });
-    if (credentials.mode !== 'managed') throw new Error('Managed credentials are required');
-    try {
-      const brokerStateFilePath = credentials.lease.stateFilePath;
-      if (!brokerStateFilePath) throw new Error('Workspace-scoped GitHub broker is required');
+  }
+
+  private enrollBrokeredSessionCredentials(
+    config: SessionConfig,
+    broker: GitCredentialBroker,
+    brokerEnv: { url: string; port: number; token: string },
+    spec: {
+      context: GitCredentialBrokerSessionContext;
+      configureGitHubShim?: boolean;
+      buildGitConfigEntries: (helperValue: string) => ReadonlyArray<readonly [string, string]>;
+      extraEnv: Record<string, string>;
+    }
+  ): SessionCredentials {
+    return acquirePreparedSessionCredentialsLegacy(broker, spec.context, (lease) => {
+      const brokerStateFilePath = lease.stateFilePath;
+      if (!brokerStateFilePath) {
+        throw new Error('Workspace-scoped credential broker is required');
+      }
       const sessionEnv: Record<string, string> = { ...config.env };
-      clearManagedGhTokenEnv(sessionEnv);
-      sessionEnv[LODY_GIT_CRED_CONTEXT_TOKEN_ENV] = credentials.lease.contextToken;
-      if (credentials.lease.contextFilePath)
-        sessionEnv[LODY_GIT_CRED_CONTEXT_FILE_ENV] = credentials.lease.contextFilePath;
-      this.ensureGhShimSessionEnv(sessionEnv);
-      if (!credentials.lease.allowLocalAuth)
+      if (spec.configureGitHubShim) {
+        clearManagedGhTokenEnv(sessionEnv);
+      }
+      sessionEnv[LODY_GIT_CRED_CONTEXT_TOKEN_ENV] = lease.contextToken;
+      if (lease.contextFilePath) {
+        sessionEnv[LODY_GIT_CRED_CONTEXT_FILE_ENV] = lease.contextFilePath;
+      }
+      if (spec.configureGitHubShim) {
+        this.ensureGhShimSessionEnv(sessionEnv);
+      }
+      if (!lease.allowLocalAuth) {
         applyNonOwnerShellEnv(sessionEnv, brokerStateFilePath, this.logger);
-      // Native Git helper adapters keep remote URLs and wire protocols unchanged.
-      // Save only caller config; each native attempt removes our SSH normalization.
+      }
+      // Save caller GIT_CONFIG_* once so re-enrolling a session stays idempotent
+      // without stacking duplicate overlays or mutating caller entries.
       sessionEnv.LODY_GIT_LOCAL_CONFIG ??= JSON.stringify(
         Object.fromEntries(
           Object.entries({ ...process.env, ...sessionEnv }).filter(([key]) =>
@@ -1667,38 +1727,20 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const helperValue = buildCredentialHelperValueForPath(helperPath);
       Object.assign(
         sessionEnv,
-        appendGitConfigEnvOverlay(sessionEnv, [
-          ['url.https://github.com/.insteadOf', 'git@github.com:'],
-          ['url.https://github.com/.insteadOf', 'ssh://git@github.com/'],
-          ['url.https://github.com/.insteadOf', 'ssh://git@github.com:22/'],
-          ['url.https://github.com:443/.insteadOf', 'ssh://git@ssh.github.com:443/'],
-          ['credential.https://github.com.helper', ''],
-          ['credential.https://github.com.helper', helperValue],
-          ['credential.https://github.com.useHttpPath', 'true'],
-          ['credential.https://www.github.com.helper', ''],
-          ['credential.https://www.github.com.helper', helperValue],
-          ['credential.https://www.github.com.useHttpPath', 'true'],
-        ])
+        appendGitConfigEnvOverlay(sessionEnv, spec.buildGitConfigEntries(helperValue))
       );
-      sessionEnv.GIT_EXEC_PATH = getGhShimHostBinDir(brokerStateFilePath);
+      if (spec.configureGitHubShim) {
+        sessionEnv.GIT_EXEC_PATH = getGhShimHostBinDir(brokerStateFilePath);
+      }
       config.env = {
         ...sessionEnv,
         LODY_GIT_CRED_BROKER_URL: brokerEnv.url,
         LODY_GIT_CRED_BROKER_TOKEN: brokerEnv.token,
         [LODY_GIT_CRED_BROKER_STATE_FILE_ENV]: brokerStateFilePath,
-        ...(githubRepo ? { LODY_GITHUB_REPO_FULL_NAME: githubRepo } : {}),
+        ...spec.extraEnv,
         GIT_TERMINAL_PROMPT: '0',
       };
-      return credentials;
-    } catch (error) {
-      await credentials.release().catch((releaseError: unknown) => {
-        recordIncompleteStartCleanup(error);
-        this.logger.error(
-          `[${config.sessionId}] Failed to release credentials after preparation failure: ${formatErrorWithCauses(releaseError)}`
-        );
-      });
-      throw error;
-    }
+    });
   }
 
   private async resolveGitHubOwner(sessionId: SessionId, initialOwner?: string): Promise<string> {
@@ -1793,13 +1835,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return this.githubTokenManager;
   }
 
-  private async ensureGitCredentialBrokerEnv(): Promise<{
+  private async ensureGitCredentialBrokerEnv(mode: 'github' | 'gitlab' = 'github'): Promise<{
     url: string;
     port: number;
     token: string;
   } | null> {
     const tokenManager = this.getGitHubTokenManager();
-    if (!tokenManager) {
+    if (!tokenManager && mode === 'github') {
       return null;
     }
     if (!this.gitCredentialBroker) {
@@ -1808,7 +1850,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         machineId: this.machineId,
       });
       this.gitCredentialBroker = new GitCredentialBroker({
-        tokenManager,
+        ...(tokenManager ? { tokenManager } : {}),
+        resolveGitLabCredential: (repo) => getDefaultGitHostService().resolveGitLabRawToken(repo),
         workspaceId: this.workspaceId,
         logger: this.logger,
         ownerUserId: this.cloudPort.identity.userId ?? undefined,
@@ -1828,6 +1871,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     try {
       return await this.gitCredentialBroker.ensureStarted();
     } catch (error) {
+      if (mode === 'gitlab') {
+        throw error;
+      }
       const code =
         error instanceof Error && 'code' in error ? String(error.code) : 'broker_start_failed';
       this.logger.warn(
@@ -1846,27 +1892,28 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
    * process runs one broker per workspace, so the ambient value belongs to whichever
    * workspace started or recovered its broker last — not to this session.
    *
-   * Only GitHub sources need it; local worktree sources never authenticate to a
-   * remote, and asking for it would start a broker they do not use.
+   * Only remote sources (`github` / `gitlab`) need it; local worktree sources never
+   * authenticate to a remote, and asking for it would start a broker they do not use.
    */
   private async resolveHostGitBrokerAuth(
     source: WorktreeManagerSource | undefined,
     config: SessionConfig,
     credentials: SessionCredentials
   ): Promise<GitCredentialBrokerAuth | undefined> {
-    if (source && source.kind !== 'github') {
+    if (source && source.kind !== 'github' && source.kind !== 'gitlab') {
       return undefined;
     }
     if (credentials.mode === 'native') return undefined;
     if (!credentials.lease.active)
       throw new GitCredentialContextError({ message: 'github_runtime_context_released' });
-    const brokerEnv = await this.ensureGitCredentialBrokerEnv();
+    const brokerMode = source?.kind === 'gitlab' ? 'gitlab' : 'github';
+    const brokerEnv = await this.ensureGitCredentialBrokerEnv(brokerMode);
     if (!brokerEnv)
       throw new GitCredentialContextError({ message: 'github_runtime_broker_missing' });
     const contextToken = credentials.lease.contextToken;
     if (!contextToken) {
       throw new Error(
-        'GitHub worktree preparation is missing its requester credential context; no GitHub operation was attempted.'
+        'Remote worktree preparation is missing its requester credential context; no git operation was attempted.'
       );
     }
     return {
@@ -1884,6 +1931,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             key === 'BASH_ENV' ||
             key === 'ZDOTDIR' ||
             key === 'LODY_GIT_LOCAL_CONFIG' ||
+            key === 'LODY_GITLAB_CRED_BASE_URL' ||
             /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/.test(key)
         )
       ),
@@ -1990,38 +2038,31 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
     let targetRepoId: RepoId | undefined;
     let worktreeManager: ReturnType<typeof getWorktreeManager>;
-    let resolveAuth: () => Promise<WorktreeGitAuth | undefined>;
+    let worktreeSource: WorktreeManagerSource;
 
     if (parentProject.kind === 'gitlab') {
       targetRepoId = repoId ?? deriveRepoIdFromGitLabRepo(parentProject.remoteRepo);
       const transport =
         config.gitlabTransport ??
-        (await getDefaultGitHostService().resolveGitLabGitTransport(parentProject.remoteRepo));
+        getDefaultGitHostService().resolveGitLabGitTransport(parentProject.remoteRepo);
+      worktreeSource = { kind: 'gitlab', repoUrl: transport.cloneUrl };
       worktreeManager = getWorktreeManager({
         repoId: targetRepoId,
-        source: { kind: 'gitlab', repoUrl: transport.cloneUrl },
+        source: worktreeSource,
         logger: this.logger,
       });
-      resolveAuth = async () => ({ kind: 'gitlab-config', configEntries: transport.configEntries });
     } else {
       if (!repoId || !config.githubRepoUrl) {
         return undefined;
       }
       const githubRepoUrl = config.githubRepoUrl;
       targetRepoId = repoId;
+      worktreeSource = { kind: 'github', repoUrl: githubRepoUrl };
       worktreeManager = getWorktreeManager({
         repoId: targetRepoId,
         repoUrl: githubRepoUrl,
         logger: this.logger,
       });
-      resolveAuth = async () => {
-        const brokerAuth = await this.resolveHostGitBrokerAuth(
-          { kind: 'github', repoUrl: githubRepoUrl },
-          config,
-          credentials
-        );
-        return brokerAuth ? { kind: 'github-broker', broker: brokerAuth } : undefined;
-      };
     }
 
     if (!worktreeManager.hasWorktree(config.parentSessionId)) {
@@ -2029,12 +2070,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
       );
+      const brokerAuth = await this.resolveHostGitBrokerAuth(worktreeSource, config, credentials);
       const sharedWorktree = await worktreeManager.createWorktree(
         config.parentSessionId,
         parentMeta?.baseBranch?.trim() || config.branch,
         parentMeta?.branchName?.trim() || undefined,
         undefined,
-        await resolveAuth()
+        brokerAuth
       );
       await parentSessionDoc.setBranchName(sharedWorktree.branch);
       await parentSessionDoc.setIsWorktree(true);
@@ -2294,25 +2336,17 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             : 'Preparing worktree'
         );
       }
-      const worktreeAuth =
-        worktreeTarget.managerConfig.source?.kind === 'gitlab'
-          ? config.gitlabTransport
-            ? ({
-                kind: 'gitlab-config',
-                configEntries: config.gitlabTransport.configEntries,
-              } as const)
-            : undefined
-          : await this.resolveHostGitBrokerAuth(
-              worktreeTarget.managerConfig.source,
-              config,
-              credentials
-            ).then((broker) => (broker ? ({ kind: 'github-broker', broker } as const) : undefined));
+      const brokerAuth = await this.resolveHostGitBrokerAuth(
+        worktreeTarget.managerConfig.source,
+        config,
+        credentials
+      );
       const worktreeInfo = await worktreeManager.createWorktree(
         config.sessionId!,
         config.branch,
         config.restoreBranchName,
         config.worktreeStartPoint,
-        worktreeAuth
+        brokerAuth
       );
       branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {
