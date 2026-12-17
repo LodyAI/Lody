@@ -526,6 +526,15 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     NormalizedDirKey,
     readonly SessionFileProviderEntry[]
   >();
+  private readonly v2DirPages = new Map<
+    NormalizedDirKey,
+    {
+      cursor?: string;
+      truncated: boolean;
+      loading: boolean;
+      error?: string;
+    }
+  >();
   private readonly v3DirStates = new Map<NormalizedDirKey, V3DirState>();
   private readonly v3DirInflights = new Map<NormalizedDirKey, Promise<void>>();
   private readonly v3CurrentDiffStates = new Map<CodeCollabAllChangesScope, V3DiffScopeState>();
@@ -593,7 +602,9 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   resetV3Caches(options?: { readonly clearOpenContent?: boolean }): void {
-    const hadDirs = this.v3DirStates.size > 0;
+    const hadDirs = this.v3DirStates.size > 0 || this.v2DirPages.size > 0;
+    for (const dirKey of this.v2DirPages.keys()) this.onDemandDirEntries.delete(dirKey);
+    this.v2DirPages.clear();
     const hadDiffs = this.v3CurrentDiffStates.size > 0 || this.v3BranchSignature !== undefined;
     for (const dirKey of this.v3DirStates.keys()) {
       this.onDemandDirEntries.delete(dirKey);
@@ -690,6 +701,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           [...removedDirs].some((removedDir) => dirKey.startsWith(`${removedDir}/`)))
       ) {
         this.onDemandDirEntries.delete(dirKey);
+        this.v2DirPages.delete(dirKey);
         continue;
       }
       const entries = this.onDemandDirEntries.get(dirKey);
@@ -1188,23 +1200,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       return;
     }
     if (this.runtime.onDemandQueries) {
-      const response = await this.runtime.onDemandQueries.listDir(dirPath);
-      if (!response) {
-        throw new Error('Code Collab directory request timed out.');
-      }
-      if (isCodeCollabV2Error(response)) {
-        throw new Error(response.message ?? response.code);
-      }
-      const dirKey = normalizeDirectoryKey(dirPath);
-      const mapped = response.entries.map((entry) =>
-        listDirEntryToSessionFileEntry(dirKey, entry, this.sourceState)
-      );
-      this.onDemandDirEntries.set(dirKey, mapped);
-      this.rebuildEffectiveFiles();
-      for (const subscriber of this.fileSubscribers) {
-        subscriber(this.effectiveFiles);
-      }
-      return;
+      return this.loadV2DirectoryPage(dirPath, false);
     }
     const response = await this.runtime.initDirectory(dirPath);
     if (!response) {
@@ -1215,15 +1211,87 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     }
   }
 
+  private async loadV2DirectoryPage(
+    dirPath: string,
+    append: boolean,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const queries = this.runtime?.onDemandQueries;
+    if (!queries || signal?.aborted || this.supportsV3Browse) return;
+    const key = normalizeDirectoryKey(dirPath);
+    const previous = this.v2DirPages.get(key);
+    const cursor = append ? previous?.cursor : undefined;
+    if (previous?.loading || (append && !cursor)) return;
+    const pending = {
+      truncated: previous?.truncated ?? false,
+      cursor: previous?.cursor,
+      loading: true,
+    };
+    this.v2DirPages.set(key, pending);
+    const current = () =>
+      this.v2DirPages.get(key) === pending && !this.supportsV3Browse && !signal?.aborted;
+    try {
+      const result = await queries.listDir(dirPath || '.', {
+        limit: 128,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!current()) return;
+      if (!result) throw new Error('Code Collab directory request timed out.');
+      if (isCodeCollabV2Error(result)) throw new Error(result.message ?? result.code);
+      if (cursor && result.nextCursor === cursor)
+        throw new Error('Directory cursor did not advance.');
+      const entries = new Map<string, SessionFileProviderEntry>();
+      const old = this.onDemandDirEntries.get(key) ?? [];
+      if (append) for (const item of old) entries.set(item.path, item);
+      for (const entry of result.entries) {
+        const item = listDirEntryToSessionFileEntry(key, entry, this.sourceState);
+        entries.set(item.path, item);
+      }
+      const next = [...entries.values()];
+      if (!append) this.pruneDeletedOnDemandEntries(old, next);
+      this.onDemandDirEntries.set(key, next);
+      this.v2DirPages.set(key, {
+        cursor: result.nextCursor,
+        truncated: result.truncated,
+        loading: false,
+      });
+      this.rebuildEffectiveFiles();
+    } catch (error) {
+      if (!current()) return;
+      if (!append || !previous) throw error;
+      this.v2DirPages.set(key, {
+        ...previous,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (this.v2DirPages.get(key) === pending) {
+        if (previous) this.v2DirPages.set(key, previous);
+        else this.v2DirPages.delete(key);
+      } else if (this.v2DirPages.has(key) && !this.supportsV3Browse) {
+        for (const subscriber of this.fileSubscribers) subscriber(this.effectiveFiles);
+      }
+    }
+  }
+
   async loadMoreDirectory(directoryId: string): Promise<void> {
-    if (!this.supportsV3Browse || !this.v3Runtime) return;
     const dirPath = this.resolvePath(directoryId);
+    if (!this.supportsV3Browse) return this.loadV2DirectoryPage(dirPath, true);
     await this.loadV3DirectoryPage(dirPath, { mode: 'load_more' });
   }
 
   getDirectoryPagingState(directoryId: string): FileWorkspaceDirectoryPagingState | null {
-    if (!this.supportsV3Browse) return null;
     const dirKey = normalizeDirectoryKey(this.resolvePath(directoryId));
+    if (!this.supportsV3Browse) {
+      const page = this.v2DirPages.get(dirKey);
+      return page
+        ? {
+            hasMore: !!page.cursor,
+            loadingMore: page.loading,
+            coverage: page.cursor ? 'partial' : page.truncated ? 'limited' : 'complete',
+            ...(page.error ? { error: page.error } : {}),
+          }
+        : null;
+    }
     const state = this.v3DirStates.get(dirKey);
     if (!state) return null;
     return {
@@ -1239,14 +1307,16 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     expandedDirectoryIds: readonly string[],
     signal?: AbortSignal
   ): Promise<void> {
-    if (!this.supportsV3Browse || !this.v3Runtime || signal?.aborted) return;
+    if (signal?.aborted) return;
+    const useV3 = this.supportsV3Browse;
+    const pages = useV3 ? this.v3DirStates : this.v2DirPages;
     const keysToRefresh = new Set<string>();
-    if (this.v3DirStates.has(normalizeDirectoryKey(''))) {
+    if (pages.has(normalizeDirectoryKey(''))) {
       keysToRefresh.add('');
     }
     for (const dirId of expandedDirectoryIds) {
       const dirKey = normalizeDirectoryKey(this.resolvePath(dirId));
-      if (this.v3DirStates.has(dirKey)) {
+      if (pages.has(dirKey)) {
         keysToRefresh.add(dirKey);
       }
     }
@@ -1255,7 +1325,9 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       [...keysToRefresh],
       CODE_COLLAB_V3_MAX_CONCURRENT_RPCS,
       async (dirPath) => {
-        await this.loadV3DirectoryPage(dirPath, { mode: 'revalidate', signal });
+        if (useV3) await this.loadV3DirectoryPage(dirPath, { mode: 'revalidate', signal });
+        else if (pages.has(normalizeDirectoryKey(dirPath)))
+          await this.loadV2DirectoryPage(dirPath, false, signal);
       },
       signal
     );

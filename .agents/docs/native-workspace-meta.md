@@ -437,11 +437,9 @@ A Session's file index `<ws>:fi:<session>` and historical signal room `<ws>:fis:
 remain under the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
 on 2026-12-05 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
 
-- **Daemon writes.** The TS daemon publishes FI through `repo.openFlockDoc`.
-  FI row and generation events update readers directly. Legacy FIS rooms keep their
-  routes and expiry rules for older writers. Current publication never creates or renews them.
-  Its replica (at most the file index budget) commits to the engine room through
-  the external Flock owner.
+- **Historical rooms.** Both daemons keep current indexes local. Code Collab
+  never opens these rooms to publish, repair, delete or renew rows. The following
+  routing and projection rules cover existing rooms and older daemon versions.
 - **Renderer reads without a replica.** A renderer never opens or commits these
   rooms as Flock replicas; main refuses both. It reads through
   `observeFileIndex`: main pulls the room once, bounded, and sends its rows and

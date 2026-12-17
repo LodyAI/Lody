@@ -67,9 +67,9 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 - Electron negotiates local Browse and DiffList independently. Each v3 surface
   skips FI and watches. Only explicit incompatibility permits legacy fallback.
   Failed handshakes block indexing and cloud fallback.
-- Legacy local indexing seeds from `code-collab/get-file-index` before subscribing
-  to Flock events. Delayed joins never block IPC. Remote indexing reads the owning
-  session's Flock. Machine RPC also provides exact content, save, LSP and diffs.
+- Prefer on-demand queries and Diff manifests together over FI and `init-directory`.
+  Legacy readers subscribe to owner FI. Local `get-file-index` seeds before
+  subscription without waiting for joins.
 - `openFile` uses File Preview v3 without watching, recomputing All Changes or publishing Flocks.
   Only active viewers pass `previewSignal` for paid ranges. Electron verifies disk machine
   identity and reads via IPC independently of daemon/index readiness. Unknown targets

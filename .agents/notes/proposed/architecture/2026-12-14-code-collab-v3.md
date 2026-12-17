@@ -25,7 +25,7 @@ E2EE reuses the [RPC frame signer](../../../../packages/loro-streams-rpc/src/e2e
 
 At `ff2f401f366ec56d51ad4779bb6e2eb125b3e626`, [the TS provider](../../../../packages/components/src/hooks/use-code-collab-session-file-provider.ts) consumes FI rows and opaque generations. The separate FIS revision contains no path data. Removing its writer saves two explicit sync operations and one flush per successful signal publication. These are calls into the repository, not measured network requests. Opening a named Flock handle does not itself join a live room.
 
-Keep FI for legacy and read-only clients. [Rust capability advertisement](../../../../apps/cli-rs/crates/engine/src/data_plane.rs) includes codeCollabDiffBlobs but lacks codeCollabOnDemandQueries. A local snapshot cannot substitute for a remote FI subscription. Test the replacement tree, Changes, stats, refresh and authorization together before enabling a Host without FI. Never claim the v3 wire bound for intermediate v1 reads.
+The 2026-12-18 decision stops both daemons writing FI and FIS to remove synchronization costs from saves, watches and Turn completion. TS uses existing on-demand queries and Diff manifests. Local snapshots remain available, but FI-only clients lose live updates. Verify restricted views before rollout and keep authorization unchanged. Legacy reads remain outside the v3 wire guarantee.
 
 ## Sizing evidence
 

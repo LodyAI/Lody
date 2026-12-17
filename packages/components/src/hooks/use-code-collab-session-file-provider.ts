@@ -19,6 +19,8 @@ import {
   getCodeCollabFileIndexFlockDocId,
   codeCollabFileIndexToSharedState,
   machineSupportsCodeCollabOnDemandQueries,
+  machineSupportsProtocolCapability,
+  MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsCodeCollabV3Feature,
   machineSupportsCodeCollabV3LocalBrowse,
   machineSupportsCodeCollabV3LocalDiffList,
@@ -466,6 +468,21 @@ export function useCodeCollabSessionFileProvider(
     runtime?.requestCodeCollabListDir &&
     runtime?.requestCodeCollabCheckPaths
   );
+  const machineHasDiffBlobs = useAtomValue(
+    useMemo(
+      () =>
+        selectAtom(
+          machineMetaAtomFamily(machineId ? getMachineRoomId(machineId as MachineId) : '__none__'),
+          (meta) =>
+            machineSupportsProtocolCapability(
+              meta,
+              MACHINE_PROTOCOL_CAPABILITIES.codeCollabDiffBlobs
+            )
+        ),
+      [machineId]
+    )
+  );
+  const v2RpcListsReady = onDemandQueriesReady && machineHasDiffBlobs;
   const textStateRef = useRef<ProviderTextStateRef | null>(null);
   const sharedStateRef = useRef<ProviderSharedStateRef | null>(null);
   const providerInstanceRef = useRef<{
@@ -739,7 +756,8 @@ export function useCodeCollabSessionFileProvider(
       : options.acquireBrowseIndex !== false);
   const needsFileIndexForDiff =
     (options.acquireDiffIndex ?? options.acquireFileIndex !== false) && !v3DiffListReady;
-  const shouldAcquireFileIndex = needsFileIndexForBrowse || needsFileIndexForDiff;
+  const shouldAcquireFileIndex =
+    !v2RpcListsReady && (needsFileIndexForBrowse || needsFileIndexForDiff);
 
   const v3ClientRef = useRef<{
     readonly key: object;
@@ -956,6 +974,7 @@ export function useCodeCollabSessionFileProvider(
       diffBlobTransportOptions: () => runtime.getDiffBlobTransportOptions(machineId),
       openDiffManifest: async (request) => {
         if (
+          !v2RpcListsReady &&
           request.turnId === undefined &&
           !request.cursor &&
           !(
@@ -1209,6 +1228,7 @@ export function useCodeCollabSessionFileProvider(
     machineId,
     mounts,
     onDemandQueriesReady,
+    v2RpcListsReady,
     options.enabled,
     options.requestedByUserId,
     role,

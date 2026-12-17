@@ -35,8 +35,8 @@ and the current role. Owners can request file pages. Eligible members can read
 retained Turn comparisons and current diffs on session-exclusive roots. The host
 rechecks the signed identity and access before returning data. Remote v3 Save is
 disabled. A complete editable file can still use an authorized legacy conditional
-save. The TS daemon can publish FI after this save or a watch update. The Rust
-daemon keeps the same conditional save independent of FI and FIS.
+save. Neither daemon writes FI or FIS. Full changes statistics remain in Session
+Meta and opaque per-path Diff generations stay in memory.
 
 Conversation Markdown treats relative paths as candidates until the owning Session
 confirms an exact file; absolute paths need no index. When local v3 Browse is unavailable and the target daemon advertises
@@ -56,7 +56,12 @@ Multi-root on-demand search and path checks use `Promise.allSettled` and wire-li
 A historical Turn uses the retained manifest even when the current workspace changes.
 When on-demand queries are available, opening that viewer alone skips FI acquisition.
 Historical manifest requests never renew the writer's `init-directory` watch.
-Legacy Files and live Changes retain their own index demand and observe FI directly.
+A TS Host advertising both on-demand queries and Diff blobs serves Files and
+Changes through RPC even when both panels are open. The client requests up to
+128 directory entries per page, refreshes visible directories on focus and loads
+Changes through the paged manifest without renewing an index watch. Older Hosts
+can still supply FI. Clients limited to FI subscriptions cannot receive updates
+from current daemons. Restricted readers retain their existing RPC permissions.
 In `SessionConversationDiffPanel`, `isPathExpanded` is the single source of truth for both
 `useDiffViewport` loading and controlled `DiffFileBlock` open state, preventing desync when
 focus/mode changes reset overrides. `diff-blob-client.ts` binds verified memory-cache skips

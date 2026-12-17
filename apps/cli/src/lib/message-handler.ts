@@ -298,7 +298,6 @@ import {
   isSessionActiveWithHeartbeat,
   type LiveActivityConversationItem,
   type LiveActivityStatusCounts,
-  getCodeCollabFileIndexFlockDocId,
   shouldBypassSessionQuota,
   normalizeSessionTurnInputConfig,
   hasAgentRunConfigSelection,
@@ -324,7 +323,6 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
 } from '@/agent/drivers/protocol-driver';
-import { publishCodeCollabFileIndexFlock } from './code-collab/code-collab-flock-publish';
 import type { ModelInfo, SessionActiveInvocationContextResult } from '@lody/shared';
 import type {
   CloudNotificationsPort,
@@ -4114,18 +4112,6 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       workspaceWatchCoordinator: config.workspaceWatchCoordinator,
       publishFileIndex: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const pathCount = Object.keys(state.fileIndex).length;
-        const result = await publishCodeCollabFileIndexFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexFlockDocId(this.workspaceId, state.ownerSessionId),
-          fileIndex: state.fileIndex,
-          updatedAtMs: state.updatedAtMs,
-          reconcileRemote: state.reconcileRemote,
-          resetDiffGenerations: state.resetDiffGenerations,
-          bumpDiffPaths: state.bumpDiffPaths,
-        });
         state.signal?.throwIfAborted();
         if (state.persistAllChangesDiffStats) {
           try {
@@ -4138,14 +4124,6 @@ export class MessageHandler {
             );
           }
         }
-        this.logger.info(
-          `[code-collab-v2] file-index flock publish completed ownerSessionId=${
-            state.ownerSessionId
-          } paths=${pathCount} changed=${result.changed} reconcileRemote=${
-            state.reconcileRemote
-          } durationMs=${Date.now() - publishStartedAtMs}`
-        );
-        return result;
       },
     });
     this.filePreviewService = new FilePreviewService({

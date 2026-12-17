@@ -25,7 +25,7 @@ E2EE 复用 [RPC 帧签名者](../../../../packages/loro-streams-rpc/src/e2ee-cl
 
 在 `ff2f401f366ec56d51ad4779bb6e2eb125b3e626`，[TS 文件提供器](../../../../packages/components/src/hooks/use-code-collab-session-file-provider.ts)直接读取 FI 行和不透明代次。单独的 FIS 版本号不含路径数据。停发后，每次原本成功的信号发布少两次显式同步和一次落盘调用。这里统计的是仓库接口调用，实际网络请求量仍待测。打开具名 Flock 句柄本身不会加入实时房间。
 
-旧端和只读用户仍需 FI。[Rust 能力声明](../../../../apps/cli-rs/crates/engine/src/data_plane.rs)包含 codeCollabDiffBlobs，尚未声明 codeCollabOnDemandQueries。本地快照无法替代远端 FI 订阅。切换到不提供 FI 的 Host 前，需要一起验证文件树、Changes、统计、刷新与授权。过渡期间沿用的 v1 读取不计入 v3 线缆上限覆盖。
+2026-12-18 决定同时关闭 TS 和 Rust 的 FI/FIS 写入，避免保存、监听和 Turn 结算继续产生同步成本。TS 沿用按需查询和 Diff 清单。本机旧快照仍可读，但只订阅 FI 的客户端将失去实时更新。上线前需验证受限视图，不得放宽授权。v1 读取不计入 v3 线缆上限覆盖。
 
 ## 大小推导
 

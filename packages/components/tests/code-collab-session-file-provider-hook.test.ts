@@ -195,6 +195,121 @@ describe('native file-index reader', () => {
 });
 
 describe('useCodeCollabSessionFileProvider', () => {
+  it.each(['local', 'cloud'] as const)(
+    'reads %s TS lists and refreshes visible directories without FI',
+    async (plane) => {
+      const store = createStore();
+      const sessionId = 'ts-rpc' as SessionId;
+      const machineId = 'ts-machine' as MachineId;
+      const unexpected: string[] = [];
+      const reject = (op: string) => async () => {
+        unexpected.push(op);
+        throw new Error(op);
+      };
+      let refreshed = false;
+      const pages: string[] = [];
+      store.set(
+        runtimeAtom,
+        createRuntime({
+          prepareSessionTarget: async () => plane,
+          requestLocalCodeCollabV3Context: async () => null,
+          repo: { openFlockDoc: reject('FI') },
+          requestCodeCollabInitDirectory: reject('init'),
+          requestLocalCodeCollabFileIndex: reject('snapshot'),
+          requestCodeCollabCheckPaths: reject('check'),
+          requestCodeCollabSearchFiles: reject('search'),
+          requestCodeCollabListDir: async (
+            _machine: MachineId,
+            req: { path: string; cursor?: string }
+          ) => {
+            pages.push(req.cursor ?? req.path);
+            const more = !refreshed && !req.cursor;
+            return {
+              status: 'ok',
+              path: req.path,
+              truncated: more,
+              ...(more ? { nextCursor: 'next' } : {}),
+              entries: [
+                { kind: 'file', name: refreshed ? 'new.ts' : req.cursor ? 'b.ts' : 'a.ts' },
+              ],
+            };
+          },
+          getDiffBlobTransportOptions: async () => ({
+            supported: true,
+            scope: plane,
+            persist: false,
+          }),
+          requestCodeCollabOpenDiffManifest: async () => ({
+            status: 'ok',
+            base: 'base',
+            nextCursor: null,
+            entries: [
+              {
+                path: 'a.ts',
+                status: 'ok',
+                base: null,
+                head: {
+                  key: `sha256:${'1'.repeat(64)}`,
+                  rawBytes: 6,
+                  format: { encoding: 'utf8' },
+                },
+                add: 1,
+                del: 0,
+              },
+            ],
+          }),
+          requestCodeCollabReadBlob: reject('body'),
+        })
+      );
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          id: machineId,
+          protocolCapabilities: { codeCollabOnDemandQueries: 1, codeCollabDiffBlobs: 1 },
+        } as unknown as MachineMeta,
+      });
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(sessionId)]: {
+          id: sessionId,
+          machineId,
+          userId: 'user-1',
+        } as SessionMeta,
+      });
+      const updates: UseCodeCollabSessionFileProviderResult[] = [];
+      render(
+        createElement(
+          Provider,
+          { store },
+          createElement(ProviderHarness, {
+            sessionId,
+            machineId,
+            acquireFileIndex: true,
+            onUpdate: (result) => updates.push(result),
+          })
+        )
+      );
+      await flushMicrotasks();
+      expect(updates.at(-1)?.status).toBe('ready');
+      const provider = updates.at(-1)?.provider;
+      if (!provider) throw new Error('Missing provider');
+      const paths = async () => (await provider.listFiles()).map((entry) => entry.path);
+      await provider.initializeDirectory?.('.');
+      expect(await paths()).toEqual(['a.ts']);
+      expect(provider.getDirectoryPagingState?.('.')?.hasMore).toBe(true);
+      await provider.loadMoreDirectory?.('.');
+      expect(await paths()).toEqual(['a.ts', 'b.ts']);
+      expect(provider.getDirectoryPagingState?.('.')?.hasMore).toBe(false);
+      refreshed = true;
+      await provider.refreshVisibleDirectories?.([]);
+      expect(await paths()).toEqual(['new.ts']);
+      expect(pages).toEqual(['.', 'next', '.']);
+      expect(await provider.refreshChangedFiles?.()).toMatchObject({
+        status: 'ready',
+        files: [{ path: 'a.ts', add: 1, del: 0 }],
+      });
+      expect(unexpected).toEqual([]);
+    }
+  );
+
   it.each([
     ['local', true],
     ['cloud', true],
