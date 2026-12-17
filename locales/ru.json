@@ -6354,6 +6354,8 @@
   "sessions.messageAuthor.fast": "Быстрый режим: {{value}}",
   "sessions.messageAuthor.plan": "Режим планирования: {{value}}",
   "sessions.messageAuthor.source": "Открыть исходную переписку",
+  "sessions.messageAuthor.externalMessage": "Внешнее сообщение",
+  "sessions.messageAuthor.externalDefaultDetails": "Показать сведения о внешнем сообщении",
   "sessions.messageAuthor.fromExternal": "От {{source}}",
   "sessions.messageAuthor.externalDetails": "Показать внешний источник: {{source}}",
   "sessions.messageAuthor.externalArtifact": "Артефакт: {{artifact}}",

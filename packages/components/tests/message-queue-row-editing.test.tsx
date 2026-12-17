@@ -418,26 +418,46 @@ describe('queued message editing commits', () => {
     });
     expect(started).toEqual(['cid-0']);
 
-    const ryugiItem = {
+    const unlabeledExternalItem = {
       ...makeItem(),
-      $cid: 'cid-ryugi',
+      $cid: 'cid-external-default',
       userName: 'Ada',
       author: {
         v: 1,
         kind: 'external',
-        source: 'ryugi',
-        label: 'Ryugi',
+        source: 'artideck',
         artifact: 'document/spec',
       },
     } as unknown as MessageQueueItem;
-    const ryugiView = await renderQueue({ items: [ryugiItem] });
-    expect(ryugiView.textContent).toContain('[From Ryugi]');
+    const unlabeledView = await renderQueue({ items: [unlabeledExternalItem] });
+    expect(unlabeledView.textContent).toContain('[External message]');
     await act(async () => {
-      ryugiView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+      unlabeledView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
     });
-    const ryugiDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
-    expect(ryugiDetails?.textContent).toContain('Ryugi · document/spec');
-    expect(ryugiDetails?.textContent).not.toContain('Ada');
+    const unlabeledDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(unlabeledDetails?.textContent).toContain('External message · document/spec');
+    expect(unlabeledDetails?.textContent).not.toContain('Ada');
+
+    const labeledExternalItem = {
+      ...makeItem(),
+      $cid: 'cid-external-labeled',
+      userName: 'Ada',
+      author: {
+        v: 1,
+        kind: 'external',
+        source: 'artideck',
+        label: 'Artideck',
+        artifact: 'document/spec',
+      },
+    } as unknown as MessageQueueItem;
+    const labeledView = await renderQueue({ items: [labeledExternalItem] });
+    expect(labeledView.textContent).toContain('[From Artideck]');
+    await act(async () => {
+      labeledView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+    });
+    const labeledDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(labeledDetails?.textContent).toContain('Artideck · document/spec');
+    expect(labeledDetails?.textContent).not.toContain('Ada');
   });
 
   it('marks a row that runs differently, and leaves the hint out on phones', async () => {

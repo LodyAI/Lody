@@ -7,7 +7,7 @@ Translation: current
 
 ## 场景
 
-Lody 会话里的 agent 打开了一个 [Ryugi](https://github.com/Innei/ryugi) 产物：画板、
+Lody 会话里的 agent 打开了一个 [Artideck](https://github.com/Innei/artideck)（原 Ryugi）产物：画板、
 文档、白板、幻灯片或验收报告。用户本人——或用户信任并分享了该产物的协作者——在页面
 上选一个方案、钉一条评论，或者判定通过。无论会话由哪个 provider 运行，这条反馈都应
 该回到同一个会话，出现在会话历史里，并像其他输入一样交给 agent 处理。
@@ -38,20 +38,26 @@ Ryugi page ── event ──> ryugi-hook (host lody) ──> Lody delivery com
    `RYUGI_HOSTS_CONFIG`，指向 Lody 数据目录下一个由 Lody 自己管理的文件。禁用了本机
    所有者凭证的非所有者会话不注入该覆盖。
 2. **宿主文件。** 这个文件声明一个以 `LODY_SESSION_ID` 识别的 `lody` 宿主，命令调用
-   `lody session inbox deliver --source ryugi` 并绑定当前本机 daemon 的 control Unix
+   `lody session inbox deliver --source artideck` 并绑定当前本机 daemon 的 control Unix
    socket（兼容 Node、SEA 以及桌面内嵌 Electron `ELECTRON_RUN_AS_NODE=1` 运行时路径）。
-   Lody 只读地读取用户自己的 Ryugi 配置，把其中的其他宿主一并带过来，从不写用户的文件。
-   如果用户已经定义了 `lody` 宿主，或已有自定义宿主以会话环境中已存在的某个变量识别，
-   Lody 就不注入，避免 Ryugi 同时匹配到两个宿主。
-3. **订阅。** Ryugi 先匹配自定义宿主，再匹配内置宿主。所以无论哪个 provider，
-   从会话里打开的产物都会订阅为 `lody/<sessionId>`。Ryugi 的 Claude 和 Codex watcher
+   Lody 只读地读取用户自己的 Artideck/Ryugi 配置（`~/.config/ryugi/config.json`，不存在
+   时回退读取 `~/.config/artideck/config.json`），把其中的其他宿主一并带过来，从不写用户
+   的文件。如果用户已经定义了 `lody` 宿主，或已有自定义宿主以会话环境中已存在的某个变量
+   识别，Lody 就不注入，避免同时匹配到两个宿主。
+3. **订阅。** Artideck 先匹配自定义宿主，再匹配内置宿主。所以无论哪个 provider，
+   从会话里打开的产物都会订阅为 `lody/<sessionId>`。Claude 和 Codex watcher
    遇到自定义宿主会让路，Pi 和 DeepSeek Harness 的 watcher 收不到事件。
-4. **投递。** 命令读取 Ryugi 的 stdin 数据，将 Ryugi 的 wake message 原样经本机
-   control Unix socket 提交为会话排队输入，附带外部来源标识（`kind: "external"`、
-   `source: "ryugi"`）。daemon 继承会话当前运行配置，按规范化事件标识对至少一次重试做
-   幂等去重，在加密工作区通过 `signMachineInput` 进行机器签名，并唤醒 Session Inbox。
-   输入排在正在运行的回合之后，从不 steer，也从不在 Lody 提交的 prompt 之外让 provider
-   开始工作。
+4. **投递。** 接收命令（`lody session inbox deliver`）完全与具体第三方产品解耦：
+   支持任意小写 slug 形式的 `--source`（默认 `external`）、可选 `--label` 或
+   `payload.label`，仅从 CLI 参数、stdin JSON 与 `LODY_SESSION_ID` 读取输入，不读取
+   任何第三方环境变量。命令将 wake message 原样经本机 control Unix socket 提交为会话
+   排队输入，附带外部来源标识（`kind: "external"`）。调用方未显式传入 `label` 时，Lody
+   不绑定具体产品名，默认展示为通用「外部消息」（`External message`）；显式传入
+   `--label` 或 `payload.label` 时，展示为「来自 `<label>`」。仅宿主文件注入侧
+   （`RYUGI_HOSTS_CONFIG`）作为上游原生支持 Lody 前的过渡兼容层保留。daemon 继承会话
+   当前运行配置，按规范化事件标识对至少一次重试做幂等去重，在加密工作区通过
+   `signMachineInput` 进行机器签名，并唤醒 Session Inbox。输入排在正在运行的回合之后，
+   从不 steer，也从不在 Lody 提交的 prompt 之外让 provider 开始工作。
 5. **回执。** 输入被接受（包括去重命中）时退出码为 0，输出 `{"status":"queued",…}`。
    暂时失败时（例如 daemon 连不上、启动同步未完成、权限未确认或加密签名暂不可用）退出
    码为 1，输出 `{"status":"retry","reason":…}`，由 Ryugi 重试。会话已归档、已删除、
@@ -65,11 +71,11 @@ Ryugi page ── event ──> ryugi-hook (host lody) ──> Lody delivery com
   进入目标会话，并在来源上标为 Ryugi 而非冒充当前 Lody 人类用户。
 - Ryugi 反馈只会以 Inbox 输入的形式、经过常规准入进入会话，由 Lody 的队列与用户自己的
   消息统一排序。
-- 历史记录和排队行都把这条输入标为来自 Ryugi（附带可选的制品元数据），而不是用户输入
-  的。如果用户在输入框里编辑了排队中的 Ryugi 消息并保存实质修改，按照
-  [排队消息契约](message-queue.zh.md)，该行的作者转为编辑者本人。投递以
-  [自动化规则](../apps/cli/src/automations/AGENTS.md)为 CLI 命令规定的机器所有者身份
-  执行，并在投递时重新检查对该会话的编辑权限。
+- 历史记录和排队行默认把这条输入标为「外部消息」（若调用方显式传入 `label`，则标为
+  「来自 `<label>`」，并附带可选的制品元数据），而不是用户输入的。如果用户在输入框里编辑
+  了排队中的外部消息并保存实质修改，按照 [排队消息契约](message-queue.zh.md)，该行的作者
+  转为编辑者本人。投递以 [自动化规则](../apps/cli/src/automations/AGENTS.md)为 CLI 命令规定
+  的机器所有者身份执行，并在投递时重新检查对该会话的编辑权限。
 - Lody 只加来源元数据，按照根规则中关于发给 agent 的文本的要求，不往 Ryugi 的文本里
   加任何指令。
 - 没装 Ryugi 的会话行为不变。用户的 Ryugi 配置从不被修改。

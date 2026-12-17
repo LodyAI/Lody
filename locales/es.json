@@ -6352,6 +6352,8 @@
   "sessions.messageAuthor.fast": "Modo rápido: {{value}}",
   "sessions.messageAuthor.plan": "Modo de plan: {{value}}",
   "sessions.messageAuthor.source": "Abrir conversación de origen",
+  "sessions.messageAuthor.externalMessage": "Mensaje externo",
+  "sessions.messageAuthor.externalDefaultDetails": "Ver detalles del mensaje externo",
   "sessions.messageAuthor.fromExternal": "De {{source}}",
   "sessions.messageAuthor.externalDetails": "Ver fuente externa: {{source}}",
   "sessions.messageAuthor.externalArtifact": "Artefacto: {{artifact}}",

@@ -6351,6 +6351,8 @@
   "sessions.messageAuthor.fast": "빠른 모드: {{value}}",
   "sessions.messageAuthor.plan": "계획 모드: {{value}}",
   "sessions.messageAuthor.source": "원본 대화 열기",
+  "sessions.messageAuthor.externalMessage": "외부 메시지",
+  "sessions.messageAuthor.externalDefaultDetails": "외부 메시지 세부 정보 보기",
   "sessions.messageAuthor.fromExternal": "{{source}}에서 보냄",
   "sessions.messageAuthor.externalDetails": "외부 출처 보기: {{source}}",
   "sessions.messageAuthor.externalArtifact": "아티팩트: {{artifact}}",
