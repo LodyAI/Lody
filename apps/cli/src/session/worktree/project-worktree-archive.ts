@@ -230,8 +230,8 @@ export async function archiveProjectGroup(
       throw new Error('Project group was restored during archive');
     if (!fresh.deleted)
       await options.workspaceDocument.repo.upsertDocMeta(room, projectRunMetaPatch(run));
-    for (const [, member] of entries) {
-      if (member.placement.kind !== 'root' || !existsSync(path.join(root, member.path))) continue;
+    for (const [id, member] of entries) {
+      if (unmaterializedSubmodules.has(id) || !existsSync(path.join(root, member.path))) continue;
       await worktreeGitLegacy.run({
         cwd: path.join(root, member.path),
         args: ['submodule', 'deinit', '--all'],

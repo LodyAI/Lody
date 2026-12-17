@@ -18,6 +18,14 @@ unknown content. This is a source change; it does not deploy or restart the app.
 
 ## Responsibility and evidence
 
+This note is partially superseded by the
+[lazy unselected-submodule decision](../simplification/2026-12-17-lazy-project-unselected-submodules.md):
+`initializeMissingProjectSubmodules`, `findProjectSubmoduleReference`, and eager
+initialization/object-borrowing for unselected descendants have since been removed in
+favor of on-demand agent initialization. The `canReferenceProjectRepository` guards for
+partial clones, shallow copies, and linked worktrees, as well as unmaterialized-submodule
+archive and restore guarantees, remain active for configured submodule Members.
+
 The owning design is the [Project group decision](../../proposed/architecture/2026-10-16-multi-repo-projects.md).
 Source was inspected at `274d74a724de7bfb42c6ff0685c52c0abce7d487` and the
 installed desktop implementation was checked for the same command construction.
@@ -113,7 +121,11 @@ setup and GC still have unfinished Promise dependencies in the migration ledger,
 so this fix keeps their existing owner and registered Legacy Git boundary. It does
 not claim a broader lifecycle migration or change its dependency ledger.
 
-## Object reuse for unselected descendants
+## Object reuse for unselected descendants (removed)
+
+> Superseded by [lazy unselected-submodule decision](../simplification/2026-12-17-lazy-project-unselected-submodules.md):
+> unselected submodules are no longer initialized during Project materialization. The
+> historical rationale below records how object borrowing worked before removal.
 
 Unselected submodules used ordinary recursive clone even when the local parent
 already contained complete copies. The same `--reference` / `--dissociate`

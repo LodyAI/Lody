@@ -139,8 +139,8 @@ and file responsibilities: [../README.md](../README.md).
 
 - Project roots use registrations. Repair links, never removing a correct one (tabs share
   it); archive unlinks without following targets.
-  Submodule init uses actual gitlinks; backup requires its own checkout. Only complete,
-  standalone, non-shallow repositories may lend objects. Unselected references must
-  match the effective submodule URL, stay inside the local source tree without
-  symlinks, and have no alternates. Always dissociate borrowed objects before
-  descending; selected Members retain their own initialization owner.
+  Materialization initializes only configured submodule Members non-recursively against
+  actual gitlinks, leaving unselected submodules for on-demand agent fetching. Only
+  complete, standalone, non-shallow repositories may lend objects to selected local
+  Members (`--dissociate`). Backup requires an independent checkout; archive deinitializes
+  materialized members deepest-first and preserves unsaved commits in unselected submodules.
