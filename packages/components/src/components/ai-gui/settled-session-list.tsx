@@ -19,8 +19,8 @@ import {
 import { AgentIcon } from '@/components/icons/agent-icon';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { withClassName } from '@/lib/stylex';
-import { themeColors } from '@/style/theme-colors.stylex';
-import { themeFontSize, themeFontWeight, themeSpace } from '@/style/theme-scale.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
+import { themeFontSize, themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
 import {
   useCreatedSessionIdentity,
   useOperationTargetTitle,
