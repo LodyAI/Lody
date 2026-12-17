@@ -21,7 +21,6 @@ import {
   space,
   text,
 } from '@lody/ui/tokens/scales.stylex';
-import { useAtomValue } from 'jotai';
 import {
   ArrowUp,
   Check,
@@ -31,15 +30,15 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { userAtom } from '@/atoms';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { usePermissionResponse } from '@/hooks/use-permission-response';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail } from '@/hooks/use-conversation-view';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import {
   resolveDismissOptionId,
@@ -53,6 +52,7 @@ import {
   type PermissionQuestionKind,
   type PermissionRequest,
 } from '@/lib/permission-request-presentation';
+import { toast } from '@/lib/toast';
 import { useBotConversation } from './bot-conversation';
 import { formatTaskNumber } from './bot-task-board';
 import type { BotTaskBoardRow } from './bot-task-board-model';
@@ -508,6 +508,16 @@ function PermissionCardContent({
   const [resolvedSummary, setResolvedSummary] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const focusRafRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+      }
+    },
+    []
+  );
 
   const taskTag = formatTaskNumber(taskNumber);
   const questionKind = resolvePermissionQuestionKind(toolCall.kind);
@@ -675,7 +685,13 @@ function PermissionCardContent({
                 disabled={busy}
                 onClick={() => {
                   setFeedbackOpen(true);
-                  requestAnimationFrame(() => inputRef.current?.focus());
+                  if (focusRafRef.current !== null) {
+                    cancelAnimationFrame(focusRafRef.current);
+                  }
+                  focusRafRef.current = requestAnimationFrame(() => {
+                    focusRafRef.current = null;
+                    inputRef.current?.focus();
+                  });
                 }}
                 data-coordinator-permission-feedback-toggle=""
                 {...stylex.props(styles.feedbackToggleBtn)}
@@ -759,7 +775,7 @@ function LiveChildAttentionCard({
   onOpenTask: (sessionId: string) => void;
 }) {
   const { t } = useTranslation();
-  const currentUser = useAtomValue(userAtom);
+  const currentUserId = useWorkspaceLocalAccountId();
   const childSessionId = session.id;
   const { history, addHistory } = useSessionDoc(childSessionId);
   const { requestSessionDispatch, touchSessionActivity } = useSessionActions();
@@ -798,7 +814,7 @@ function LiveChildAttentionCard({
 
   const dispatchMessageToChild = async (prompt: string) => {
     const trimmed = prompt.trim();
-    const userId = currentUser?.id ?? session.userId;
+    const userId = currentUserId ?? session.userId;
     if (!trimmed || !userId) return;
     const inputConfig = buildSessionTurnInputConfig({
       prompt: trimmed,
@@ -1023,6 +1039,9 @@ function LiveChildAttentionCard({
                 setSendingReply(true);
                 void dispatchMessageToChild(replyText)
                   .then(() => setReplyText(''))
+                  .catch((err: unknown) => {
+                    toast.error(err instanceof Error ? err.message : t('sessions.sendError'));
+                  })
                   .finally(() => setSendingReply(false));
               }
             }}
@@ -1036,6 +1055,9 @@ function LiveChildAttentionCard({
               setSendingReply(true);
               void dispatchMessageToChild(replyText)
                 .then(() => setReplyText(''))
+                .catch((err: unknown) => {
+                  toast.error(err instanceof Error ? err.message : t('sessions.sendError'));
+                })
                 .finally(() => setSendingReply(false));
             }}
             aria-label={t('bot.card.sendFeedback', 'Send feedback')}

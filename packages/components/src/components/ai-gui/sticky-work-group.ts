@@ -27,10 +27,6 @@ export type StickyWorkGroupRow =
         | { kind: 'footer' }
         | { kind: 'plan' }
         | { kind: 'subagent_tasks' }
-        | { kind: 'bot_bubble' }
-        | { kind: 'bot_read_group_header' }
-        | { kind: 'bot_card' }
-        | { kind: 'bot_notice' }
         | { kind: 'content' };
     }
   | {

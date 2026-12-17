@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { SessionId } from './ids';
+import { SESSION_LINK_SCHEMES } from './session-link-schemes.mjs';
 
 const botSessionIdSchema = z
   .string()
@@ -153,7 +154,13 @@ export function mergeThreadRootsScalar(
   return merged.length > 0 ? merged.join('\n') : undefined;
 }
 
-const SESSION_LINK_REGEX = /(?:lody:\/\/session\/|session:\/\/)([A-Za-z0-9_-]{1,128})/g;
+const SESSION_LINK_SCHEME_PATTERN = SESSION_LINK_SCHEMES.map((scheme) =>
+  scheme.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+).join('|');
+const SESSION_LINK_REGEX = new RegExp(
+  `(?:(?:${SESSION_LINK_SCHEME_PATTERN}):\\/\\/session\\/|session:\\/\\/)([A-Za-z0-9_-]{1,128})`,
+  'g'
+);
 
 export function extractLinkedSessionIdsFromText(text: string): SessionId[] {
   if (!text) return [];
@@ -171,6 +178,11 @@ export function extractLinkedSessionIdsFromText(text: string): SessionId[] {
   return found;
 }
 
+const REPLY_CONTEXT_TAG_RE = /<(\/?)(reply_context)\b/gi;
+
+const escapeReplyContextAttr = (value: string): string =>
+  value.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 export function formatBotReplyContextBlock(args: {
   threadRootId: string;
   repliedAuthor: BotReplyAuthor;
@@ -181,10 +193,13 @@ export function formatBotReplyContextBlock(args: {
     `thread_id="${args.threadRootId.replace(/"/g, '')}"`,
     `replied_author="${args.repliedAuthor}"`,
     ...(args.relatedSessionLinks?.length
-      ? [`related_sessions="${args.relatedSessionLinks.join(',')}"`]
+      ? [`related_sessions="${escapeReplyContextAttr(args.relatedSessionLinks.join(','))}"`]
       : []),
   ].join(' ');
-  const body = Array.from(args.quotedText.trim()).slice(0, 2000).join('');
+  const body = Array.from(args.quotedText.trim())
+    .slice(0, 2000)
+    .join('')
+    .replace(REPLY_CONTEXT_TAG_RE, '&lt;$1$2');
   const quotedLines = (body || '(attachment)')
     .split('\n')
     .map((line) => `> ${line}`)

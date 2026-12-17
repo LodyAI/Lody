@@ -74,7 +74,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
-import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
@@ -94,6 +94,7 @@ import {
   useWorkspaceBotTriggers,
 } from '@/hooks/use-workspace-bots-catalog';
 import { feishuConnectionUiPlugin, type ConnectionPluginUiDefinition } from './feishu-connector-ui';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { toast } from '@/lib/toast';
@@ -1189,7 +1190,11 @@ function GitHubConnectorForm({
       });
       if (reply) {
         toast.success(
-          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', { title: resolvedTitle })
+          editDoc
+            ? t('common.saved', 'Saved')
+            : t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+                title: resolvedTitle,
+              })
         );
         onSaved();
       }
@@ -1522,7 +1527,11 @@ function WebhookConnectorForm({
       });
       if (reply) {
         toast.success(
-          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', { title: resolvedTitle })
+          editDoc
+            ? t('common.saved', 'Saved')
+            : t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+                title: resolvedTitle,
+              })
         );
         onSaved();
       }
@@ -1640,6 +1649,7 @@ function ScheduleConnectorForm({
   renderPermissionModeCards,
 }: ConnectorPluginFormProps) {
   const { t } = useTranslation();
+  const stableNow = useStableNow();
   const parsed = useMemo(
     () => (editDoc ? parseConnectorTriggerConfig(editDoc.configJson) : null),
     [editDoc]
@@ -1716,9 +1726,11 @@ function ScheduleConnectorForm({
       });
       if (reply) {
         toast.success(
-          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
-            title: resolvedTitle,
-          })
+          editDoc
+            ? t('common.saved', 'Saved')
+            : t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+                title: resolvedTitle,
+              })
         );
         onSaved();
       }
@@ -1746,7 +1758,7 @@ function ScheduleConnectorForm({
             <ScheduleRecurrenceEditor
               value={recurrence}
               onChange={setRecurrence}
-              now={getServerNow()}
+              now={stableNow.getTime()}
               timeZone={machineTimeZone}
             />
           </div>
@@ -1877,7 +1889,7 @@ export function BotConnectorsPanel({
   const { t, i18n } = useTranslation();
   const stableNow = useStableNow();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const currentUser = useAtomValue(userAtom);
+  const currentUserId = useWorkspaceLocalAccountId();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const resolvedBot = useWorkspaceBotById(botId ?? coordinatorSessionId);
   const effectiveBotId = botId ?? resolvedBot?.id;
@@ -2153,7 +2165,7 @@ export function BotConnectorsPanel({
           triggerId: item.id,
           enabled: !item.enabled,
         });
-      } else if (runtime && currentUser) {
+      } else if (runtime && currentUserId) {
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
         const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
           protectedContent: runtime.contentMode === 'e2ee',
@@ -2163,7 +2175,7 @@ export function BotConnectorsPanel({
           repo.setEnabled({
             scheduleId: item.scheduleId,
             enabled: !item.enabled,
-            actorId: currentUser.id,
+            actorId: currentUserId,
             now: getServerNow(),
             activationId: uuid(),
             requestId: uuid(),
@@ -2214,7 +2226,7 @@ export function BotConnectorsPanel({
                 })
           );
         }
-      } else if (runtime && currentUser) {
+      } else if (runtime && currentUserId) {
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
         const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
           protectedContent: runtime.contentMode === 'e2ee',
@@ -2223,7 +2235,7 @@ export function BotConnectorsPanel({
         await runtime.withScheduleStore(item.scheduleId, () =>
           repo.requestRun({
             scheduleId: item.scheduleId,
-            actorId: currentUser.id,
+            actorId: currentUserId,
             manualRunId: uuid(),
             now: getServerNow(),
           })
@@ -2242,14 +2254,14 @@ export function BotConnectorsPanel({
     try {
       if (item.kind === 'connector') {
         await dispatchTriggerAction({ kind: 'delete', triggerId: item.id });
-      } else if (runtime && currentUser) {
+      } else if (runtime && currentUserId) {
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
         const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
           protectedContent: runtime.contentMode === 'e2ee',
           signDeclaration: runtime.signScheduleDeclaration,
         });
         await runtime.withScheduleStore(item.scheduleId, () =>
-          repo.delete(item.scheduleId, currentUser.id, getServerNow())
+          repo.delete(item.scheduleId, currentUserId, getServerNow())
         );
         await dispatchTriggerAction({ kind: 'delete', triggerId: item.id });
       }

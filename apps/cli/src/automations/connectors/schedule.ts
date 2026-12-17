@@ -2,6 +2,7 @@ import {
   SCHEDULE_MISFIRE_GRACE_MS,
   formatConnectorTriggerSummary,
   isTimedScheduleTrigger,
+  latestScheduleSlot,
   nextScheduleSlot,
   validateScheduleTrigger,
   type NormalizedTriggerEvent,
@@ -86,20 +87,13 @@ export const scheduleConnectorPlugin: ConnectorPluginRuntime<
       return { events: [], nextCursor: cursor };
     }
 
-    // Advance through any due slots up to `now`. If multiple slots elapsed while
-    // offline, catch up to the latest slot and fire it at most once if it is
-    // within `SCHEDULE_MISFIRE_GRACE_MS` (matches Schedule's `run_once` policy).
-    let latestDueSlot: number | undefined;
-    let probeAfter = cursor.lastSlotMs;
-    const MAX_CATCHUP_STEPS = 512;
-    for (let step = 0; step < MAX_CATCHUP_STEPS; step += 1) {
-      const candidate = nextScheduleSlot(config.trigger, cursor.activeFrom, probeAfter);
-      if (candidate === undefined || candidate > now) break;
-      latestDueSlot = candidate;
-      probeAfter = candidate;
-    }
+    // Jump directly to the latest due slot at or before `now` without stepping
+    // through every missed occurrence. If multiple slots elapsed while offline,
+    // advance the cursor and fire it only if the latest slot is within
+    // `SCHEDULE_MISFIRE_GRACE_MS` (matches Schedule's `skip` misfire policy).
+    const latestDueSlot = latestScheduleSlot(config.trigger, cursor.activeFrom, now);
 
-    if (latestDueSlot === undefined) {
+    if (latestDueSlot === undefined || latestDueSlot <= cursor.lastSlotMs) {
       return { events: [], nextCursor: cursor };
     }
 

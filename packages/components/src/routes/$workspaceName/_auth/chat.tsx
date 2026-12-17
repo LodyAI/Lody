@@ -33,10 +33,10 @@ function ChatRoute() {
   const handleSelectionUrlSync = useCallback(
     (selectionSearch: ChatLandingSearch) => {
       void navigate({
-        search: (previous) => ({
-          ...selectionSearch,
-          ...(previous.pinSection ? { pinSection: previous.pinSection } : {}),
-        }),
+        search: (previous) =>
+          previous.pinSection
+            ? { ...selectionSearch, pinSection: previous.pinSection }
+            : selectionSearch,
         replace: true,
       });
     },
@@ -69,22 +69,19 @@ function ChatRoute() {
     return null;
   }
 
-  const landing = (
-    <ChatLanding
-      workspaceSlug={workspaceName}
-      preSelectedContext={search.context}
-      preSelectedMachine={search.machine}
-      preSelectedProject={search.project}
-      preSelectedRepo={search.repo}
-      preSelectedGroup={search.group}
-      pinSectionId={search.pinSection}
-      onClearPinSection={handleClearPinSection}
-      onSelectionUrlSync={handleSelectionUrlSync}
-    />
-  );
   return (
     <div {...stylex.props(styles.root)} data-window-workspace-ready={workspaceName}>
-      {landing}
+      <ChatLanding
+        workspaceSlug={workspaceName}
+        preSelectedContext={search.context}
+        preSelectedMachine={search.machine}
+        preSelectedProject={search.project}
+        preSelectedRepo={search.repo}
+        preSelectedGroup={search.group}
+        pinSectionId={search.pinSection}
+        onClearPinSection={handleClearPinSection}
+        onSelectionUrlSync={handleSelectionUrlSync}
+      />
     </div>
   );
 }

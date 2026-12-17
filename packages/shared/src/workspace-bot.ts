@@ -1,5 +1,6 @@
 import type { AgentConfigId, BotId, MachineId, McpServerId, SessionId } from './ids';
 import type { SessionMeta } from './schema';
+import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
   BOT_PENDING_DECISION_TITLE_MAX_CHARS,
   isBotBackgroundContextSession,
@@ -160,7 +161,7 @@ const normalizeRevision = (raw: unknown): number =>
 export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
-  if (r.v !== 1) return undefined;
+  if (r.v !== WORKSPACE_BOT_VERSION) return undefined;
 
   const id = typeof r.id === 'string' ? r.id.trim() : '';
   const ownerUserId = typeof r.ownerUserId === 'string' ? r.ownerUserId.trim() : '';
@@ -186,7 +187,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
       : undefined;
   const tone = normalizeBoundedText(r.tone, BOT_PROMPT_MAX_CHARS);
   const instructions = normalizeBoundedText(r.instructions, BOT_PROMPT_MAX_CHARS);
-  const mcpServerIds = normalizeStringList(r.mcpServerIds) as McpServerId[] | undefined;
+  const mcpServerIds = normalizeMcpServerIdSelection(r.mcpServerIds);
   const skillNames = normalizeStringList(r.skillNames);
   const isArchived = r.isArchived === true ? true : undefined;
   const createdAt = normalizeFiniteTimestamp(r.createdAt, 0);
@@ -194,7 +195,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
   const revision = normalizeRevision(r.revision);
 
   return {
-    v: 1,
+    v: WORKSPACE_BOT_VERSION,
     id: id as BotId,
     kind,
     ownerUserId,
@@ -207,7 +208,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     ...(agentConfigId ? { agentConfigId } : {}),
     ...(tone ? { tone } : {}),
     ...(instructions ? { instructions } : {}),
-    ...(mcpServerIds ? { mcpServerIds } : {}),
+    ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
     ...(isArchived ? { isArchived } : {}),
     createdAt,
@@ -386,7 +387,7 @@ export const canAccessBotSessionForUser = (
 ): BotSessionAccessVerdict => {
   if (!meta || !isBotSession(meta)) return { allowed: true };
   if (!bot) {
-    if (meta.userId && requesterUserId && meta.userId !== requesterUserId) {
+    if (meta.userId && (!requesterUserId || meta.userId !== requesterUserId)) {
       return { allowed: false, reason: 'bot_private' };
     }
     return { allowed: true };

@@ -20,7 +20,8 @@ export function createSessionToolRegistrar(
     execute: () => Promise<CallToolResult>
   ) => Promise<CallToolResult>,
   handlers?: SessionToolHandlers,
-  afterExecute?: (name: string, result: CallToolResult) => Promise<CallToolResult>
+  afterExecute?: (name: string, result: CallToolResult) => Promise<CallToolResult>,
+  isAllowed?: (name: string) => boolean
 ) {
   return <T extends z.ZodObject>(
     name: string,
@@ -34,6 +35,9 @@ export function createSessionToolRegistrar(
     },
     callback: (args: z.output<T>, extra?: LodyToolExtra) => Promise<CallToolResult>
   ) => {
+    if (isAllowed && !isAllowed(name)) {
+      return undefined as never;
+    }
     const { executeLocally, ...toolConfig } = config;
     const invoke = async (parsed: z.output<T>, extra?: LodyToolExtra): Promise<CallToolResult> => {
       const result = await callback(parsed, extra);

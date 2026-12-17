@@ -362,12 +362,21 @@ export async function createAutomationWorkspaceLegacy(options: {
             .getOrCreateSessionDoc(coordinatorId as SessionId)
             .catch(() => undefined);
           const state = await doc?.getDocState().catch(() => undefined);
-          const mergedWorkItems = await readMergedBotWorkItems({
-            repo: lody.documentManager.repo,
-            workspaceId: ledger.workspaceId as WorkspaceId,
-            meta: coordMeta,
-            sessionWorkItems: state?.workItems,
-          });
+          let mergedWorkItems: Awaited<ReturnType<typeof readMergedBotWorkItems>>;
+          try {
+            mergedWorkItems = await readMergedBotWorkItems({
+              repo: lody.documentManager.repo,
+              workspaceId: ledger.workspaceId as WorkspaceId,
+              meta: coordMeta,
+              sessionWorkItems: state?.workItems,
+            });
+          } catch (cause) {
+            logger.debug(
+              `[automations] Failed to read merged bot work items for coordinator ${coordinatorId}`,
+              cause
+            );
+            continue;
+          }
           if (explicitWid in mergedWorkItems) {
             ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
           }

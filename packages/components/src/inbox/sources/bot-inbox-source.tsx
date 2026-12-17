@@ -170,6 +170,11 @@ function ActiveBotDecisionDetailView({
   const { t } = useTranslation();
   const [inFlightActionId, setInFlightActionId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  const [prevItemKey, setPrevItemKey] = useState(item.key);
+  if (prevItemKey !== item.key) {
+    setPrevItemKey(item.key);
+    setDraft('');
+  }
   const [isSubmittingReply, setIsSubmittingReply] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -189,6 +194,9 @@ function ActiveBotDecisionDetailView({
       .then(() => {
         onResolved();
       })
+      .catch((error: unknown) => {
+        console.error('Failed to execute inbox bot action', error);
+      })
       .finally(() => {
         setInFlightActionId((prev) => (prev === action.id ? null : prev));
       });
@@ -200,6 +208,9 @@ function ActiveBotDecisionDetailView({
     Promise.resolve(onDismiss())
       .then(() => {
         onResolved();
+      })
+      .catch((error: unknown) => {
+        console.error('Failed to dismiss inbox bot decision', error);
       })
       .finally(() => {
         setInFlightActionId((prev) => (prev === '__dismiss__' ? null : prev));

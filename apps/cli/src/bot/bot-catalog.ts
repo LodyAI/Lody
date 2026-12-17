@@ -17,6 +17,7 @@ import {
   readSessionBotKind,
   readAllWorkspaceBotRequestsFromFlock,
   readWorkspaceBotConnectionsFromFlock,
+  readWorkspaceBotFromFlock,
   readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
@@ -24,6 +25,7 @@ import {
   selectPrunableCollabRequestIds,
   selectPrunableTriggerWorkItemIds,
   toBotProfile,
+  verifyWorkspaceBotOwnership,
   writeWorkspaceBotConnectionToFlock,
   writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotTriggerToFlock,
@@ -41,8 +43,10 @@ import {
   type WorkspaceFlockWritableFlock,
   type WorkspaceId,
 } from '@lody/shared';
+import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 import { resolveBotSystemPrompt } from './bot-system-prompt';
+import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
 export type WorkspaceFlockRepoLike = {
   openFlockDoc?: (docId: string) => Promise<{ flock: WorkspaceFlockReadableFlock }>;
@@ -62,11 +66,15 @@ export interface BotSessionBootstrap {
 
 const ORDINARY_SESSION_BOOTSTRAP: BotSessionBootstrap = Object.freeze({
   systemPrompt: undefined,
-  exposeBotTools: false,
+  exposeBotTools: 'none',
   defaultMcpServerIds: [],
   bot: null,
   profile: null,
 });
+
+export type StrictWorkspaceBotReadResult =
+  | { readonly ok: true; readonly bot: WorkspaceBot | null }
+  | { readonly ok: false; readonly error: unknown };
 
 /** Reads every `WorkspaceBot` entity from the workspace Flock catalog (`['bot', BotId]`). */
 export async function readWorkspaceBotsFromRepo(
@@ -77,8 +85,30 @@ export async function readWorkspaceBotsFromRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return listWorkspaceBots(readWorkspaceFlockRowsFromFlock(handle.flock));
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return [];
+  }
+}
+
+/**
+ * Fail-closed read of a single `WorkspaceBot` entity by `botId` from Workspace
+ * Flock. Distinguishes an absent row from a repository or Flock read error.
+ */
+export async function readWorkspaceBotByIdStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  botId: BotId
+): Promise<StrictWorkspaceBotReadResult> {
+  if (!workspaceId || typeof repo?.openFlockDoc !== 'function') {
+    return { ok: false, error: new Error('Workspace Flock repository unavailable') };
+  }
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    return { ok: true, bot: readWorkspaceBotFromFlock(handle.flock, botId) ?? null };
+  } catch (error) {
+    reportIfWasmFault(error);
+    return { ok: false, error };
   }
 }
 
@@ -89,8 +119,8 @@ export async function readWorkspaceBotByIdFromRepo(
   botId: BotId | null | undefined
 ): Promise<WorkspaceBot | null> {
   if (!botId) return null;
-  const bots = await readWorkspaceBotsFromRepo(repo, workspaceId);
-  return bots.find((candidate) => candidate.id === botId) ?? null;
+  const result = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
+  return result.ok ? result.bot : null;
 }
 
 /** Resolves the first-class `WorkspaceBot` backing `meta` (by `botId` pointer or `activeSessionId`). */
@@ -100,13 +130,13 @@ export async function readWorkspaceBotForSession(
   meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
 ): Promise<WorkspaceBot | null> {
   if (!meta) return null;
-  const bots = await readWorkspaceBotsFromRepo(repo, workspaceId);
-  if (bots.length === 0) return null;
   const botId = readSessionBotId(meta);
   if (botId) {
-    const direct = bots.find((candidate) => candidate.id === botId);
+    const direct = await readWorkspaceBotByIdFromRepo(repo, workspaceId, botId);
     if (direct) return direct;
   }
+  const bots = await readWorkspaceBotsFromRepo(repo, workspaceId);
+  if (bots.length === 0) return null;
   return findWorkspaceBotBySessionId(bots, meta.id);
 }
 
@@ -132,7 +162,8 @@ export async function readBotWorkItemsFromRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return readWorkspaceBotWorkItemsFromFlock(handle.flock, botId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return {};
   }
 }
@@ -177,7 +208,28 @@ export async function assertBotSessionExecutionAccess(
   requesterUserId: string | null | undefined
 ): Promise<void> {
   if (!meta || !isBotSession(meta)) return;
-  const bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+  const botId = readSessionBotId(meta);
+  let bot: WorkspaceBot | null;
+  if (botId) {
+    const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
+    if (!read.ok) {
+      throw new Error(
+        '[BOT_ACCESS_REVOKED] Unable to verify Bot access from the workspace catalog.'
+      );
+    }
+    bot = read.bot;
+    if (!bot) {
+      throw new Error('[BOT_ACCESS_REVOKED] This Bot is no longer present in the workspace.');
+    }
+    if (!verifyWorkspaceBotOwnership(bot, workspaceId)) {
+      throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
+    }
+  } else {
+    bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+    if (bot && !verifyWorkspaceBotOwnership(bot, workspaceId)) {
+      throw new Error('[BOT_ACCESS_REVOKED] Bot ownership verification failed.');
+    }
+  }
   const verdict = canAccessBotSessionForUser(bot, meta, requesterUserId);
   if (verdict.allowed) return;
   switch (verdict.reason) {
@@ -223,7 +275,8 @@ export async function deleteBotWorkItemInRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return deleteWorkspaceBotWorkItemFromFlock(handle.flock, botId, workItemId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return false;
   }
 }
@@ -252,7 +305,8 @@ export async function pruneCompletedTriggerWorkItemsInRepo(
       }
     }
     return deleted;
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return [];
   }
 }
@@ -267,7 +321,8 @@ export async function readBotTriggersFromRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return readWorkspaceBotTriggersFromFlock(handle.flock, botId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return {};
   }
 }
@@ -295,7 +350,8 @@ export async function deleteBotTriggerInRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return deleteWorkspaceBotTriggerFromFlock(handle.flock, botId, triggerId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return false;
   }
 }
@@ -310,7 +366,8 @@ export async function readBotConnectionsFromRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return readWorkspaceBotConnectionsFromFlock(handle.flock, botId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return {};
   }
 }
@@ -338,7 +395,8 @@ export async function deleteBotConnectionInRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return deleteWorkspaceBotConnectionFromFlock(handle.flock, botId, connectionId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return false;
   }
 }
@@ -352,7 +410,8 @@ export async function readAllBotCollabRequestsFromRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return readAllWorkspaceBotRequestsFromFlock(handle.flock);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return [];
   }
 }
@@ -367,7 +426,8 @@ export async function readBotCollabRequestsFromRepo(
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     return readWorkspaceBotRequestsFromFlock(handle.flock, botId);
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return {};
   }
 }
@@ -416,7 +476,8 @@ export async function pruneSettledCollabRequestsInRepo(
       }
     }
     return deleted;
-  } catch {
+  } catch (error) {
+    reportIfWasmFault(error);
     return [];
   }
 }
@@ -441,11 +502,21 @@ export async function resolveBotSessionBootstrap(
     // Throws the canonical `[BOT_SESSION_UNSUPPORTED]` error.
     resolveBotSystemPrompt('unsupported', null);
   }
-  const bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
+  const botId = readSessionBotId(meta);
+  let bot: WorkspaceBot | null = null;
+  if (botId) {
+    const read = await readWorkspaceBotByIdStrict(repo, workspaceId, botId);
+    if (read.ok && read.bot && verifyWorkspaceBotOwnership(read.bot, workspaceId)) {
+      bot = read.bot;
+    }
+  } else {
+    const candidate = await readWorkspaceBotForSession(repo, workspaceId, meta);
+    if (candidate && verifyWorkspaceBotOwnership(candidate, workspaceId)) {
+      bot = candidate;
+    }
+  }
   const profile = bot ? toBotProfile(bot) : null;
   const contextKind = readSessionBotContextKind(meta);
-  const isSharedMemberChat =
-    contextKind === 'chat' && Boolean(bot && meta?.userId && bot.ownerUserId !== meta.userId);
   const botConnections = bot ? await readBotConnectionsFromRepo(repo, workspaceId, bot.id) : {};
   const connectedChannels = [
     ...new Set(
@@ -462,16 +533,7 @@ export async function resolveBotSessionBootstrap(
       contextKind,
       ...(connectedChannels.length > 0 ? { connectedChannels } : {}),
     }),
-    exposeBotTools:
-      contextKind === 'collab_request'
-        ? 'collab_request'
-        : contextKind === 'trigger'
-          ? 'trigger'
-          : contextKind === 'channel'
-            ? 'channel'
-            : isSharedMemberChat
-              ? 'member'
-              : true,
+    exposeBotTools: resolveBotToolsExposureForSession(meta, bot, meta?.userId),
     // Isolated cross-member requests never auto-mount arbitrary owner write MCP servers.
     defaultMcpServerIds:
       contextKind === 'collab_request'

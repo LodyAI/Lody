@@ -37,10 +37,11 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useWorkspaceBotById, useWorkspaceBotWorkItems } from '@/hooks/use-workspace-bots-catalog';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { openExternalUrl } from '@/lib/native-browser';
 import { buildSupersededBotCardKeys } from './bot-action-engine';
@@ -944,7 +945,7 @@ export function BotObservabilityDialog({
   const { t } = useTranslation();
   const coordinator = useBotConversation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const currentUser = useAtomValue(userAtom);
+  const currentUserId = useWorkspaceLocalAccountId();
   const presenceStates = useAtomValue(lodyPresenceStatesAtom);
   const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
   const { doc: coordinatorDoc } = useSessionDoc(coordinatorSessionId as SessionId, {
@@ -1050,7 +1051,7 @@ export function BotObservabilityDialog({
     () =>
       buildBotObservabilitySnapshot({
         coordinatorSessionId,
-        currentUserId: currentUser?.id ?? null,
+        currentUserId,
         history: effectiveHistory,
         tasksById,
         rawWorkItems: mergedWorkItems,
@@ -1061,7 +1062,7 @@ export function BotObservabilityDialog({
       }),
     [
       coordinatorSessionId,
-      currentUser?.id,
+      currentUserId,
       diagnostics,
       effectiveHistory,
       mergedWorkItems,
@@ -1085,15 +1086,13 @@ export function BotObservabilityDialog({
   useEffect(() => {
     if (!isReplaying || chronologicalEvents.length === 0) return undefined;
     const timer = setInterval(() => {
-      setReplayIndex((prev) => {
-        const next = (prev + 1) % chronologicalEvents.length;
-        const target = chronologicalEvents[next];
-        if (target) setSelectedEventId(target.id);
-        return next;
-      });
+      const next = (replayIndex + 1) % chronologicalEvents.length;
+      setReplayIndex(next);
+      const target = chronologicalEvents[next];
+      if (target) setSelectedEventId(target.id);
     }, 1500);
     return () => clearInterval(timer);
-  }, [chronologicalEvents, isReplaying]);
+  }, [chronologicalEvents, isReplaying, replayIndex]);
 
   const selectedEvent = useMemo(() => {
     if (selectedEventId) {

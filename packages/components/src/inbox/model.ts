@@ -123,7 +123,8 @@ export class InboxSourceStore {
     const prev = this.sources.get(registration.sourceId);
     if (
       prev &&
-      prev.items === registration.items &&
+      (prev.items === registration.items ||
+        (prev.items.length === 0 && registration.items.length === 0)) &&
       (prev.ready ?? true) === (registration.ready ?? true) &&
       sameStringArrays(prev.replacesDedupeKeys, registration.replacesDedupeKeys)
     ) {

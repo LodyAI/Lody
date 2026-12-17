@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  canAccessBotSessionForUser,
   canDirectChatWorkspaceBot,
   canManageWorkspaceBot,
   canReadWorkspaceBot,
@@ -349,9 +350,9 @@ export function BotDetail({ botId }: BotDetailProps) {
   const metaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const { loaded: botsCatalogLoaded, primaryBot: ownPrimaryBot } = useWorkspaceBotsCatalog();
   const bot = useWorkspaceBotById(botId);
-  const isOwner = bot ? canManageWorkspaceBot(bot, currentUserId) : true;
-  const canDiscoverBot = bot ? canReadWorkspaceBot(bot, currentUserId) : true;
-  const canDirectChatBot = bot ? canDirectChatWorkspaceBot(bot, currentUserId) : true;
+  const isOwner = bot ? canManageWorkspaceBot(bot, currentUserId) : false;
+  const canDiscoverBot = bot ? canReadWorkspaceBot(bot, currentUserId) : false;
+  const canDirectChatBot = bot ? canDirectChatWorkspaceBot(bot, currentUserId) : false;
   const sharedMemberSession = useMemo(
     () =>
       bot && !isOwner ? findBotMemberChatSession(allActiveSessions, bot, currentUserId) : null,
@@ -365,12 +366,16 @@ export function BotDetail({ botId }: BotDetailProps) {
   const [creatingMemberSession, setCreatingMemberSession] = useState(false);
 
   const botSessionId = (
-    bot ? (isOwner ? bot.activeSessionId : (sharedMemberSession?.id ?? '')) : botId
+    bot ? (isOwner ? bot.activeSessionId : (sharedMemberSession?.id ?? '')) : ''
   ) as SessionId;
   const ownerSession = useAtomValue(
     sessionMetaAtomFamily(botSessionId ? getSessionRoomId(botSessionId) : '')
   );
-  const activeSession = isOwner ? ownerSession : (sharedMemberSession ?? ownerSession);
+  const activeSession = !bot
+    ? undefined
+    : isOwner
+      ? ownerSession
+      : (sharedMemberSession ?? ownerSession);
   const { machine: sessionMachine } = useResolvedMachineMeta(
     bot?.machineId ?? activeSession?.machineId
   );
@@ -410,9 +415,10 @@ export function BotDetail({ botId }: BotDetailProps) {
   const [viewerTabs, setViewerTabs] = useState<BotViewerTab[]>([]);
 
   // Reply draft + thread host state
-  const replyScope = currentWorkspaceId ? `${currentWorkspaceId}:${botSessionId}` : null;
+  const replyScope =
+    currentWorkspaceId && botSessionId ? `${currentWorkspaceId}:${botSessionId}` : null;
   const [replyDraft, setReplyDraft] = useState<BotReplyRef | null>(() =>
-    readBotReplyDraft(currentWorkspaceId, botSessionId)
+    botSessionId ? readBotReplyDraft(currentWorkspaceId, botSessionId) : null
   );
   const [hydratedReplyScope, setHydratedReplyScope] = useState<string | null>(replyScope);
   const [threadHostState, setThreadHostState] = useState<BotThreadHostState | null>(null);
@@ -427,19 +433,22 @@ export function BotDetail({ botId }: BotDetailProps) {
     setViewerTabs([]);
     setThreadHostState(null);
     setHydratedReplyScope(replyScope);
-    setReplyDraft(readBotReplyDraft(currentWorkspaceId, botSessionId));
-    pendingChildPrefillRef.current.clear();
+    setReplyDraft(botSessionId ? readBotReplyDraft(currentWorkspaceId, botSessionId) : null);
     if (!isMobile && !isPanelOpen) {
       setIsPanelOpen(true);
       setPanelRestoreSeq((seq) => seq + 1);
     }
   } else if (replyScope && hydratedReplyScope !== replyScope) {
     setHydratedReplyScope(replyScope);
-    if (!replyDraft) {
+    if (!replyDraft && botSessionId) {
       const restored = readBotReplyDraft(currentWorkspaceId, botSessionId);
       if (restored) setReplyDraft(restored);
     }
   }
+
+  useEffect(() => {
+    pendingChildPrefillRef.current.clear();
+  }, [botSessionId]);
 
   const panelSessions = usePanelSessionMetas(panelSessionIds);
   const activePanelSessionId = parsePanelSessionTabId(activePanelTabId);
@@ -847,8 +856,23 @@ export function BotDetail({ botId }: BotDetailProps) {
     <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
   ) : null;
 
+  if (!botsCatalogLoaded || !metaCacheReady) {
+    return (
+      <div {...stylex.props(styles.centerState)}>
+        <Spinner />
+      </div>
+    );
+  }
+
+  const isSessionAccessDenied = Boolean(
+    bot &&
+    canDirectChatBot &&
+    activeSession &&
+    !canAccessBotSessionForUser(bot, activeSession, currentUserId).allowed
+  );
+
   // Immediate UI revocation gate when the Bot owner switches a shared Bot back to private or archives it.
-  if (botsCatalogLoaded && bot && !canDiscoverBot) {
+  if (bot && (!canDiscoverBot || isSessionAccessDenied)) {
     return (
       <div {...stylex.props(styles.centerState)} data-testid="bot-access-revoked">
         <span {...stylex.props(styles.revokedIconTile)}>
@@ -882,7 +906,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   }
 
   // Colleague Primary Bot guard: discoverable and @-mentionable, but direct chat is strictly forbidden.
-  if (botsCatalogLoaded && bot && canDiscoverBot && !canDirectChatBot) {
+  if (bot && canDiscoverBot && !canDirectChatBot) {
     const colleagueName = ownerDisplayName ?? bot.name;
     return (
       <div {...stylex.props(styles.centerState)} data-testid="bot-primary-direct-chat-blocked">
@@ -929,7 +953,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   }
 
   // First visit to a colleague's workspace-shared Specialist Bot before starting a private chat session.
-  if (botsCatalogLoaded && metaCacheReady && bot && !isOwner && !activeSession) {
+  if (bot && !isOwner && !activeSession) {
     return (
       <div {...stylex.props(styles.sharedIntroShell)} data-testid="shared-bot-intro">
         <BotSessionTopBar
@@ -995,14 +1019,7 @@ export function BotDetail({ botId }: BotDetailProps) {
     );
   }
 
-  if (!activeSession || (botsCatalogLoaded && bot?.isArchived)) {
-    if (!metaCacheReady || !botsCatalogLoaded) {
-      return (
-        <div {...stylex.props(styles.centerState)}>
-          <Spinner />
-        </div>
-      );
-    }
+  if (!bot || !activeSession || bot.isArchived) {
     return (
       <div {...stylex.props(styles.centerState)}>
         <div {...stylex.props(styles.centerTitle)}>

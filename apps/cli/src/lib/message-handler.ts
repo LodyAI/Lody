@@ -19,6 +19,7 @@ import {
   type SessionHistoryPublication,
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
+  isBotBackgroundContextSession,
   isContainedSession,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
@@ -4326,17 +4327,28 @@ export class MessageHandler {
             }
             return;
           }
-          await this.botRuntime.onTurnOutcome({
-            sessionId: fact.sessionId,
-            turnId: fact.turnId,
-            assistantTurnId: fact.assistantTurnId,
-            originTurnIds: fact.originTurnIds,
-            outcomeKind: fact.outcome.kind,
-            errorMessage:
-              'message' in fact.outcome && typeof fact.outcome.message === 'string'
-                ? fact.outcome.message
-                : undefined,
-          });
+          if (this.botRuntime.getTriggers() || this.botRuntime.getCollabRequests()) {
+            const outcomeMetaRow = await this.workspaceDocument.repo
+              .getDocMeta(getSessionRoomId(fact.sessionId))
+              .catch(() => undefined);
+            const outcomeMeta =
+              outcomeMetaRow && !isLoroRepoDocDeleted(outcomeMetaRow)
+                ? (outcomeMetaRow.meta as SessionMeta | undefined)
+                : undefined;
+            if (isBotBackgroundContextSession(outcomeMeta)) {
+              await this.botRuntime.onTurnOutcome({
+                sessionId: fact.sessionId,
+                turnId: fact.turnId,
+                assistantTurnId: fact.assistantTurnId,
+                originTurnIds: fact.originTurnIds,
+                outcomeKind: fact.outcome.kind,
+                errorMessage:
+                  'message' in fact.outcome && typeof fact.outcome.message === 'string'
+                    ? fact.outcome.message
+                    : undefined,
+              });
+            }
+          }
           const attention = projectTurnAttention(fact);
           if (!attention) {
             if (fact.scope.recipientId) {
@@ -5312,6 +5324,7 @@ export class MessageHandler {
       hasLocalActiveTurn: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).hasActiveTurn,
       enqueueSessionCheck: (sessionId) => {
+        if (this.cleanedUp) return;
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
       resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
@@ -14795,7 +14808,11 @@ export class MessageHandler {
   stopNewIdentityRestoreDispatch(): void {
     this.executionService.stopNewIdentityRestoreExecutions();
     this.sessionDispatchWatcher.stop();
-    void this.botRuntime.stop();
+    void this.botRuntime
+      .stop()
+      .catch((cause) =>
+        this.logger.warn('Identity restore retains Bot runtime shutdown for cleanup', cause)
+      );
     void this.operationCoordinator
       .stop()
       .catch((cause) =>

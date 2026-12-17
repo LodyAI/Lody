@@ -24,6 +24,7 @@ import {
 import type { SessionHistoryReader, SessionTurn } from '@lody/shared/session-data';
 
 const MAX_RELATED_THREAD_TURN_READS = 16;
+const MAX_REPLY_CONTEXT_HISTORY_SCAN = 200;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -410,7 +411,10 @@ export async function resolveBotPromptReplyHeader(args: {
   const rootAnchor = parseBotAnchorId(replyTo.threadRootId);
 
   const total = await args.history.count();
-  const directory = await args.history.readDirectory(0, total);
+  const directory = await args.history.readDirectory(
+    Math.max(0, total - MAX_REPLY_CONTEXT_HISTORY_SCAN),
+    total
+  );
   const matchingTurnIds: string[] = [];
   if (rootAnchor) matchingTurnIds.push(rootAnchor.turnId);
   for (let i = directory.length - 1; i >= 0; i -= 1) {
@@ -475,13 +479,19 @@ export async function resolveBotOperationOriginThreadId(args: {
   }
   if (args.targetSessionId) {
     const total = await args.history.count();
-    const directory = await args.history.readDirectory(0, total);
+    const directory = await args.history.readDirectory(
+      Math.max(0, total - MAX_REPLY_CONTEXT_HISTORY_SCAN),
+      total
+    );
     const candidateRoots = new Set<string>();
+    let progressReads = 0;
     for (let i = directory.length - 1; i >= 0; i -= 1) {
       const row = directory[i];
       if (row?.scalars?.role !== 'system' || !row.scalars.threadRoots) continue;
       const turnId = row.turnId ?? row.scalars.id;
       if (!turnId.startsWith('operation-progress:')) continue;
+      if (progressReads >= MAX_RELATED_THREAD_TURN_READS) break;
+      progressReads += 1;
       const read = await args.history.readTurn(turnId);
       if (read.state !== 'ready') continue;
       for (const item of read.turn.items ?? []) {

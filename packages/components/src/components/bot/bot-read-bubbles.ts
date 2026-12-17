@@ -1,10 +1,21 @@
 import { useCallback, useSyncExternalStore } from 'react';
 
 const MAX_PERSISTED_READ_BUBBLE_KEYS = 1000;
+const MAX_MEMORY_CACHE_ENTRIES = 100;
 const EMPTY_READ_KEYS: ReadonlySet<string> = new Set();
 
 const memoryCache = new Map<string, ReadonlySet<string>>();
 const listenersBySession = new Map<string, Set<() => void>>();
+
+function setMemoryCacheEntry(sessionId: string, keys: ReadonlySet<string>): void {
+  if (!memoryCache.has(sessionId) && memoryCache.size >= MAX_MEMORY_CACHE_ENTRIES) {
+    const oldest = memoryCache.keys().next();
+    if (!oldest.done) {
+      memoryCache.delete(oldest.value);
+    }
+  }
+  memoryCache.set(sessionId, keys);
+}
 
 export const botReadBubblesStorageKey = (sessionId: string): string =>
   `lody:coordinatorReadBubbles:v1:${sessionId}`;
@@ -59,7 +70,9 @@ export function readBotReadBubbleKeys(sessionId: string): ReadonlySet<string> {
   const cached = memoryCache.get(sessionId);
   if (cached) return cached;
   const hydrated = hydrateFromStorage(sessionId);
-  memoryCache.set(sessionId, hydrated);
+  if (hydrated !== EMPTY_READ_KEYS || listenersBySession.has(sessionId)) {
+    setMemoryCacheEntry(sessionId, hydrated);
+  }
   return hydrated;
 }
 
@@ -77,7 +90,11 @@ export function writeBotReadBubbleKeys(
       : keys.size === 0
         ? EMPTY_READ_KEYS
         : new Set(keys);
-  memoryCache.set(sessionId, trimmed);
+  if (trimmed === EMPTY_READ_KEYS && !listenersBySession.has(sessionId)) {
+    memoryCache.delete(sessionId);
+  } else {
+    setMemoryCacheEntry(sessionId, trimmed);
+  }
   persistToStorage(sessionId, trimmed);
   notifySessionListeners(sessionId);
   return trimmed;
@@ -116,6 +133,9 @@ export function subscribeBotReadBubbles(sessionId: string, listener: () => void)
     listeners?.delete(listener);
     if (listeners && listeners.size === 0) {
       listenersBySession.delete(sessionId);
+      if (memoryCache.get(sessionId) === EMPTY_READ_KEYS) {
+        memoryCache.delete(sessionId);
+      }
     }
   };
 }

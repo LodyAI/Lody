@@ -1071,7 +1071,7 @@ describe('AgentClient session startup', () => {
     const flockHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(wsId));
     writeWorkspaceBotToFlock(flockHandle.flock, {
       v: WORKSPACE_BOT_VERSION,
-      id: 'bot:spec:user-1:rel' as BotId,
+      id: 'bot:specialist:user-1:rel' as BotId,
       ownerUserId: 'user-1',
       kind: 'specialist',
       visibility: 'private',
@@ -1088,9 +1088,9 @@ describe('AgentClient session startup', () => {
     });
     const bootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-coordinator' as SessionId,
-      bot: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+      bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
     });
-    expect(bootstrap.exposeBotTools).toBe(true);
+    expect(bootstrap.exposeBotTools).toBe('owner_specialist');
     expect(bootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
     expect(bootstrap.systemPrompt).toContain('Your name is "Release Bot"');
     expect(bootstrap.systemPrompt).toContain('Confirm tag versions before dispatching.');
@@ -1099,7 +1099,7 @@ describe('AgentClient session startup', () => {
       id: 'session-trigger-ctx' as SessionId,
       bot: {
         version: 1,
-        botId: 'bot:spec:user-1:rel' as BotId,
+        botId: 'bot:specialist:user-1:rel' as BotId,
         contextKind: 'trigger',
         contextKey: 'trigger:trg_rel',
       },
@@ -1113,7 +1113,7 @@ describe('AgentClient session startup', () => {
     expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(bootstrap.systemPrompt!.length / 3);
 
     // Shared Specialist Bot: member chat gets 'member' tools, isolated WorkItems, and live revocation enforcement.
-    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, 'bot:spec:user-1:rel' as BotId, {
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, 'bot:specialist:user-1:rel' as BotId, {
       id: 'owner-private-wi',
       title: 'Owner private release checklist',
       stage: 'working',
@@ -1125,7 +1125,7 @@ describe('AgentClient session startup', () => {
       userId: 'user-2',
       bot: {
         version: 1 as const,
-        botId: 'bot:spec:user-1:rel' as BotId,
+        botId: 'bot:specialist:user-1:rel' as BotId,
         contextKey: 'member:user-2',
       },
     };
@@ -1135,7 +1135,7 @@ describe('AgentClient session startup', () => {
 
     writeWorkspaceBotToFlock(flockHandle.flock, {
       v: WORKSPACE_BOT_VERSION,
-      id: 'bot:spec:user-1:rel' as BotId,
+      id: 'bot:specialist:user-1:rel' as BotId,
       ownerUserId: 'user-1',
       kind: 'specialist',
       visibility: 'workspace',
@@ -1175,7 +1175,7 @@ describe('AgentClient session startup', () => {
       meta: {
         id: 'session-coordinator' as SessionId,
         userId: 'user-1',
-        bot: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+        bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
       },
     });
     expect(Object.keys(ownerWorkItems)).toContain('owner-private-wi');
@@ -1187,7 +1187,7 @@ describe('AgentClient session startup', () => {
         {
           id: 'session-coordinator' as SessionId,
           userId: 'user-1',
-          bot: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+          bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
         },
         'user-2'
       )
@@ -1196,7 +1196,7 @@ describe('AgentClient session startup', () => {
     const ordinaryBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-plain' as SessionId,
     });
-    expect(ordinaryBootstrap.exposeBotTools).toBe(false);
+    expect(ordinaryBootstrap.exposeBotTools).toBe('none');
     expect(ordinaryBootstrap.systemPrompt).toBeUndefined();
     expect(ordinaryBootstrap.defaultMcpServerIds).toEqual([]);
     const expected = {

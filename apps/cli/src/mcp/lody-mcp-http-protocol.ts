@@ -22,31 +22,40 @@ export const MCP_HTTP_BOT_HEADER = 'x-lody-mcp-bot';
 
 /**
  * Controls which Bot-specific MCP tools are exposed to a session:
- * - `false` / `undefined`: ordinary session (no `lody_bot_*` tools)
- * - `true`: interactive owner Bot chat (all `lody_bot_*` tools)
- * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger`)
+ * - `'none'` / `undefined`: ordinary session (no `lody_bot_*` tools)
+ * - `'owner_primary'`: interactive owner Primary Bot chat (all `lody_bot_*` tools, including `lody_bot_request`)
+ * - `'owner_specialist'`: interactive owner Specialist Bot chat (all `lody_bot_*` tools except `lody_bot_request`)
+ * - `'member'`: teammate's independent chat with a shared Specialist Bot (omits owner-only `lody_bot_trigger` and `lody_bot_request`)
  * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
  * - `'channel'`: persistent external IM channel context (`lody_bot_send_message` + `lody_bot_work_item` + standard delegation/session tools)
  * - `'collab_request'`: isolated read-only context for an owner-approved cross-member request (read-only lookup tools only; zero delegation/mutation tools)
  */
-export type BotToolsExposure = boolean | 'trigger' | 'channel' | 'member' | 'collab_request';
+export type BotToolsExposure =
+  | 'none'
+  | 'owner_primary'
+  | 'owner_specialist'
+  | 'member'
+  | 'trigger'
+  | 'channel'
+  | 'collab_request';
 
 export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string | undefined {
-  if (botTools === 'trigger') return 'trigger';
-  if (botTools === 'channel') return 'channel';
-  if (botTools === 'member') return 'member';
-  if (botTools === 'collab_request') return 'collab_request';
-  if (botTools === true) return '1';
-  return undefined;
+  if (!botTools || botTools === 'none') return undefined;
+  return botTools;
 }
 
 export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotToolsExposure {
-  if (raw === 'trigger') return 'trigger';
-  if (raw === 'channel') return 'channel';
-  if (raw === 'member') return 'member';
-  if (raw === 'collab_request') return 'collab_request';
-  if (raw === '1') return true;
-  return false;
+  switch (raw) {
+    case 'owner_primary':
+    case 'owner_specialist':
+    case 'member':
+    case 'trigger':
+    case 'channel':
+    case 'collab_request':
+      return raw;
+    default:
+      return 'none';
+  }
 }
 
 /** Env vars the supervisor passes to the host subprocess. The token lives in

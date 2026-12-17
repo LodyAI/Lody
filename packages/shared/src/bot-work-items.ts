@@ -29,10 +29,24 @@ export type BotWorkItemStage = z.infer<typeof BotWorkItemStageSchema>;
 export const BotWorkItemOriginSchema = z.enum(['chat', 'trigger', 'channel']);
 export type BotWorkItemOrigin = z.infer<typeof BotWorkItemOriginSchema>;
 
+function isHttpOrHttpsUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export const BotExternalRefSchema = z
   .object({
     kind: z.string().trim().min(1).max(WORK_ITEM_EXTERNAL_REF_KIND_MAX_CHARS),
-    uri: z.string().trim().min(1).max(WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS),
+    uri: z
+      .string()
+      .trim()
+      .min(1)
+      .max(WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS)
+      .refine(isHttpOrHttpsUrl, { message: 'Expected an http or https URL' }),
     label: z.string().trim().max(WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS).optional(),
   })
   .strict();
@@ -97,7 +111,7 @@ export function normalizeBotExternalRefs(raw: unknown): BotExternalRef[] {
       typeof rec.uri === 'string' && rec.uri.trim().length > 0
         ? rec.uri.trim().slice(0, WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS)
         : undefined;
-    if (!kind || !uri) continue;
+    if (!kind || !uri || !isHttpOrHttpsUrl(uri)) continue;
     const dedupKey = uri.toLowerCase();
     if (seenUris.has(dedupKey)) continue;
     seenUris.add(dedupKey);
@@ -401,18 +415,33 @@ export function resolveBotWorkItemNumbers(
   const ordered = [...groups.entries()].sort(
     ([idA, a], [idB, b]) => a.earliestMs - b.earliestMs || idA.localeCompare(idB)
   );
-  const result = new Map<string, number>();
-  ordered.forEach(([workItemId, group], index) => {
+  const used = new Set<number>();
+  for (const [workItemId] of ordered) {
     const explicitNum = workItems?.[workItemId]?.taskNumber;
-    const num =
-      typeof explicitNum === 'number' && Number.isSafeInteger(explicitNum) && explicitNum > 0
-        ? explicitNum
-        : index + 1;
+    if (typeof explicitNum === 'number' && Number.isSafeInteger(explicitNum) && explicitNum > 0) {
+      used.add(explicitNum);
+    }
+  }
+  const result = new Map<string, number>();
+  let nextFallback = 1;
+  for (const [workItemId, group] of ordered) {
+    const explicitNum = workItems?.[workItemId]?.taskNumber;
+    let num: number;
+    if (typeof explicitNum === 'number' && Number.isSafeInteger(explicitNum) && explicitNum > 0) {
+      num = explicitNum;
+    } else {
+      while (used.has(nextFallback)) {
+        nextFallback += 1;
+      }
+      num = nextFallback;
+      used.add(num);
+      nextFallback += 1;
+    }
     result.set(workItemId, num);
     for (const memberId of group.memberIds) {
       result.set(memberId, num);
     }
-  });
+  }
   return result;
 }
 

@@ -34,6 +34,8 @@ const FEISHU_UUID_MAX_CHARS = 48;
 const MESSAGE_CACHE_TTL_MS = 5 * 60_000;
 const MESSAGE_CACHE_MAX_ENTRIES = 128;
 const CHAT_LIST_CACHE_TTL_MS = 60_000;
+const CHAT_NAME_CACHE_TTL_MS = 10 * 60_000;
+const CHAT_NAME_NULL_CACHE_TTL_MS = 60_000;
 const DEFAULT_PING_INTERVAL_MS = 120_000;
 const DEFAULT_RECONNECT_INTERVAL_MS = 15_000;
 const DEFAULT_RECONNECT_NONCE_MS = 5_000;
@@ -669,7 +671,11 @@ export class FeishuApiClient {
   private readonly requestTimeoutMs: number;
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private inflightTokenPromise: Promise<string> | null = null;
-  private readonly chatNameCache = new Map<string, string | null>();
+  private tokenGeneration = 0;
+  private readonly chatNameCache = new Map<
+    string,
+    { readonly value: string | null; readonly expiresAt: number }
+  >();
   private chatListCache: {
     readonly items: ReadonlyArray<{ readonly chatId: string; readonly title?: string }>;
     readonly expiresAt: number;
@@ -707,7 +713,9 @@ export class FeishuApiClient {
   }
 
   invalidateToken(): void {
+    this.tokenGeneration += 1;
     this.cachedToken = null;
+    this.inflightTokenPromise = null;
   }
 
   async getTenantAccessToken(forceRefresh = false): Promise<string> {
@@ -723,6 +731,7 @@ export class FeishuApiClient {
       return await this.inflightTokenPromise;
     }
 
+    const generation = ++this.tokenGeneration;
     const promise = (async () => {
       const response = await this.fetchWithTimeout(
         `${this.baseUrl}/open-apis/auth/v3/tenant_access_token/internal`,
@@ -750,10 +759,12 @@ export class FeishuApiClient {
         );
       }
       const ttlMs = Math.max(60, Number(data.expire ?? 7200)) * 1000;
-      this.cachedToken = {
-        token: data.tenant_access_token,
-        expiresAt: this.now() + ttlMs,
-      };
+      if (generation === this.tokenGeneration) {
+        this.cachedToken = {
+          token: data.tenant_access_token,
+          expiresAt: this.now() + ttlMs,
+        };
+      }
       return data.tenant_access_token;
     })();
 
@@ -836,8 +847,13 @@ export class FeishuApiClient {
   async getChatName(chatId: string): Promise<string | undefined> {
     const cleanId = chatId.trim();
     if (!cleanId) return undefined;
-    if (this.chatNameCache.has(cleanId)) {
-      return this.chatNameCache.get(cleanId) ?? undefined;
+    const now = this.now();
+    const cached = this.chatNameCache.get(cleanId);
+    if (cached && cached.expiresAt > now) {
+      return cached.value ?? undefined;
+    }
+    if (cached) {
+      this.chatNameCache.delete(cleanId);
     }
     try {
       const res = await this.requestJson<{ data?: { name?: string } }>(
@@ -845,10 +861,14 @@ export class FeishuApiClient {
         { method: 'GET' }
       );
       const name = res.data?.name?.trim() || null;
-      if (this.chatNameCache.size > 256) {
+      if (this.chatNameCache.size >= 256) {
         this.chatNameCache.clear();
       }
-      this.chatNameCache.set(cleanId, name);
+      this.chatNameCache.set(cleanId, {
+        value: name,
+        expiresAt:
+          this.now() + (name !== null ? CHAT_NAME_CACHE_TTL_MS : CHAT_NAME_NULL_CACHE_TTL_MS),
+      });
       return name ?? undefined;
     } catch {
       // Missing optional `im:chat:readonly` scope or transient error — fall back cleanly.
@@ -877,8 +897,11 @@ export class FeishuApiClient {
         const title = entry.name?.trim() || undefined;
         items.push({ chatId, ...(title ? { title } : {}) });
         if (title) {
-          if (this.chatNameCache.size > 256) this.chatNameCache.clear();
-          this.chatNameCache.set(chatId, title);
+          if (this.chatNameCache.size >= 256) this.chatNameCache.clear();
+          this.chatNameCache.set(chatId, {
+            value: title,
+            expiresAt: now + CHAT_NAME_CACHE_TTL_MS,
+          });
         }
       }
       this.chatListCache = { items, expiresAt: now + CHAT_LIST_CACHE_TTL_MS };
@@ -1202,6 +1225,10 @@ export class FeishuWsClient {
   private readonly fragments: FeishuFragmentCache;
 
   private socket: FeishuWsSocketLike | null = null;
+  private pendingSocket: FeishuWsSocketLike | null = null;
+  private connectAbortController: AbortController | null = null;
+  private pendingConnectCancel: (() => void) | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setTimeout> | null = null;
   private livenessTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1226,7 +1253,12 @@ export class FeishuWsClient {
     this.createWebSocket =
       options.createWebSocket ?? ((url, opts) => new WebSocket(url, opts) as FeishuWsSocketLike);
     this.now = options.now ?? Date.now;
-    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.handshakeTimeoutMs =
+      options.handshakeTimeoutMs !== undefined &&
+      Number.isFinite(options.handshakeTimeoutMs) &&
+      options.handshakeTimeoutMs > 0
+        ? options.handshakeTimeoutMs
+        : DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.pingTimeoutMs = options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS;
     this.fragments = new FeishuFragmentCache({ now: this.now });
   }
@@ -1262,8 +1294,10 @@ export class FeishuWsClient {
   async start(): Promise<void> {
     this.closed = false;
     this.reconnectAttempts = 0;
-    this.fragments.start();
     const generation = ++this.reconnectGeneration;
+    this.clearTimers();
+    this.abortPendingConnect();
+    this.fragments.start();
     this.setState('connecting');
 
     const result = await this.connectOnce(generation);
@@ -1286,12 +1320,17 @@ export class FeishuWsClient {
     this.closed = true;
     this.reconnectGeneration += 1;
     this.clearTimers();
+    this.abortPendingConnect();
     this.fragments.destroy();
     this.discardSocket();
     this.setState('disconnected');
   }
 
   private clearTimers(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
     if (this.pingTimer) {
       clearTimeout(this.pingTimer);
       this.pingTimer = null;
@@ -1304,6 +1343,27 @@ export class FeishuWsClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  private abortPendingConnect(): void {
+    const controller = this.connectAbortController;
+    this.connectAbortController = null;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+    const pending = this.pendingSocket;
+    this.pendingSocket = null;
+    if (pending) {
+      this.detachSocket(pending);
+      try {
+        pending.terminate();
+      } catch {
+        // Best-effort abort.
+      }
+    }
+    const cancel = this.pendingConnectCancel;
+    this.pendingConnectCancel = null;
+    cancel?.();
   }
 
   private clearLiveness(): void {
@@ -1351,6 +1411,10 @@ export class FeishuWsClient {
   private async pullEndpoint(): Promise<
     { ok: true; url: string } | { ok: false; retryable: boolean; error: string }
   > {
+    const controller = new AbortController();
+    this.connectAbortController = controller;
+    const timeout = setTimeout(() => controller.abort(), DEFAULT_HANDSHAKE_TIMEOUT_MS);
+    timeout.unref?.();
     try {
       const response = await this.fetchImpl(`${this.baseUrl}/callback/ws/endpoint`, {
         method: 'POST',
@@ -1362,7 +1426,7 @@ export class FeishuWsClient {
           AppID: this.options.appId,
           AppSecret: this.options.appSecret,
         }),
-        signal: AbortSignal.timeout(15_000),
+        signal: controller.signal,
       });
       if (!response.ok) {
         return {
@@ -1421,9 +1485,14 @@ export class FeishuWsClient {
     } catch (error) {
       return {
         ok: false,
-        retryable: true,
+        retryable: !this.closed,
         error: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      clearTimeout(timeout);
+      if (this.connectAbortController === controller) {
+        this.connectAbortController = null;
+      }
     }
   }
 
@@ -1449,30 +1518,59 @@ export class FeishuWsClient {
       };
     }
 
+    this.pendingSocket = socket;
     return await new Promise((resolve) => {
       let settled = false;
-      let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cancel = () => {
+        finish({ ok: false, retryable: false, error: 'Connection closed' });
+      };
       const finish = (result: { ok: true } | { ok: false; retryable: boolean; error: string }) => {
         if (settled) return;
         settled = true;
-        if (handshakeTimer) {
-          clearTimeout(handshakeTimer);
-          handshakeTimer = null;
+        if (timer) {
+          clearTimeout(timer);
+          if (this.handshakeTimer === timer) {
+            this.handshakeTimer = null;
+          }
+          timer = null;
+        }
+        if (this.pendingSocket === socket) {
+          this.pendingSocket = null;
+        }
+        if (this.pendingConnectCancel === cancel) {
+          this.pendingConnectCancel = null;
         }
         resolve(result);
       };
+      this.pendingConnectCancel = cancel;
 
-      if (this.handshakeTimeoutMs > 0) {
-        handshakeTimer = setTimeout(() => {
-          this.detachSocket(socket);
-          try {
-            socket.terminate();
-          } catch {
-            // Best-effort abort.
-          }
-          finish({ ok: false, retryable: true, error: 'Feishu WS handshake timed out' });
-        }, this.handshakeTimeoutMs);
+      if (this.handshakeTimer) {
+        clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = null;
       }
+      timer = setTimeout(() => {
+        this.detachSocket(socket);
+        try {
+          socket.terminate();
+        } catch {
+          // Best-effort abort.
+        }
+        finish({ ok: false, retryable: true, error: 'Feishu WS handshake timed out' });
+      }, this.handshakeTimeoutMs);
+      timer.unref?.();
+      this.handshakeTimer = timer;
+
+      socket.on('close', (code) => {
+        if (!settled) {
+          this.detachSocket(socket);
+          finish({
+            ok: false,
+            retryable: !this.closed,
+            error: `Feishu WebSocket closed before open (code=${code})`,
+          });
+        }
+      });
 
       socket.on('open', () => {
         if (this.closed || generation !== this.reconnectGeneration) {
@@ -1484,6 +1582,9 @@ export class FeishuWsClient {
           }
           finish({ ok: false, retryable: false, error: 'Connection closed' });
           return;
+        }
+        if (this.pendingSocket === socket) {
+          this.pendingSocket = null;
         }
         this.discardSocket();
         this.socket = socket;
@@ -1509,7 +1610,7 @@ export class FeishuWsClient {
     socket.on('message', (raw) => {
       if (this.closed || generation !== this.reconnectGeneration) return;
       this.clearLiveness();
-      void this.handleBinaryFrame(toUint8Array(raw));
+      void this.handleBinaryFrame(toUint8Array(raw)).catch(() => {});
     });
 
     socket.on('error', (err) => {
@@ -1593,7 +1694,10 @@ export class FeishuWsClient {
           return;
         }
         this.scheduleReconnect(generation, result.error);
-      })();
+      })().catch((error) => {
+        if (this.closed || generation !== this.reconnectGeneration) return;
+        this.scheduleReconnect(generation, error instanceof Error ? error.message : String(error));
+      });
     }, delayMs);
     if (typeof this.reconnectTimer.unref === 'function') {
       this.reconnectTimer.unref();
@@ -1675,6 +1779,7 @@ export class FeishuWsClient {
       return;
     }
 
+    const gen = this.reconnectGeneration;
     const startMs = this.now();
     let statusCode = 200;
     let callbackResponse: Record<string, unknown> | undefined;
@@ -1686,6 +1791,7 @@ export class FeishuWsClient {
     } catch {
       statusCode = 500;
     }
+    if (this.closed || gen !== this.reconnectGeneration) return;
     const elapsedMs = Math.max(0, this.now() - startMs);
 
     const ackBody: Record<string, unknown> = { code: statusCode };

@@ -756,7 +756,9 @@ export function BotProactiveCard({
   const handleDismissClick = () => {
     setManualExpanded(false);
     setOptimisticDismissed(true);
-    void onDismiss?.();
+    Promise.resolve(onDismiss?.()).catch(() => {
+      setOptimisticDismissed(false);
+    });
   };
 
   const toggleLabel = isCollapsed

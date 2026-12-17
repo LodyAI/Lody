@@ -258,31 +258,40 @@ export function decodePbbp2Frame(bytes: Uint8Array): Pbbp2Frame {
     const wireType = tag & 7;
     switch (field) {
       case 1:
-        seqId = reader.readVarintBigInt();
+        if (wireType === 0) seqId = reader.readVarintBigInt();
+        else reader.skipField(wireType);
         break;
       case 2:
-        logId = reader.readVarintBigInt();
+        if (wireType === 0) logId = reader.readVarintBigInt();
+        else reader.skipField(wireType);
         break;
       case 3:
-        service = reader.readInt32();
+        if (wireType === 0) service = reader.readInt32();
+        else reader.skipField(wireType);
         break;
       case 4:
-        method = reader.readInt32();
+        if (wireType === 0) method = reader.readInt32();
+        else reader.skipField(wireType);
         break;
       case 5:
-        headers.push(decodeHeader(reader.readBytes()));
+        if (wireType === 2) headers.push(decodeHeader(reader.readBytes()));
+        else reader.skipField(wireType);
         break;
       case 6:
-        payloadEncoding = reader.readString();
+        if (wireType === 2) payloadEncoding = reader.readString();
+        else reader.skipField(wireType);
         break;
       case 7:
-        payloadType = reader.readString();
+        if (wireType === 2) payloadType = reader.readString();
+        else reader.skipField(wireType);
         break;
       case 8:
-        payload = Uint8Array.from(reader.readBytes());
+        if (wireType === 2) payload = Uint8Array.from(reader.readBytes());
+        else reader.skipField(wireType);
         break;
       case 9:
-        logIdNew = reader.readString();
+        if (wireType === 2) logIdNew = reader.readString();
+        else reader.skipField(wireType);
         break;
       default:
         reader.skipField(wireType);
@@ -303,9 +312,12 @@ export function decodePbbp2Frame(bytes: Uint8Array): Pbbp2Frame {
   };
 }
 
+const DEFAULT_MAX_FRAGMENT_ENTRIES = 64;
+const DEFAULT_MAX_FRAGMENT_BYTES = 16 * 1024 * 1024;
+
 /**
  * Reassembles chunked Feishu WebSocket data frames keyed by `message_id`,
- * enforcing strict fragment bounds and expiring incomplete entries after 10s.
+ * enforcing strict fragment, entry, and byte bounds and expiring incomplete entries after 10s.
  */
 export class FeishuFragmentCache {
   private readonly cache = new Map<
@@ -313,15 +325,33 @@ export class FeishuFragmentCache {
     {
       readonly chunks: Array<Uint8Array | undefined>;
       readonly createdAt: number;
+      bytes: number;
     }
   >();
+  private totalBytes = 0;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private readonly now: () => number;
   private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly maxTotalBytes: number;
 
-  constructor(options?: { now?: () => number; ttlMs?: number }) {
+  constructor(options?: {
+    now?: () => number;
+    ttlMs?: number;
+    maxEntries?: number;
+    maxTotalBytes?: number;
+  }) {
     this.now = options?.now ?? Date.now;
     this.ttlMs = options?.ttlMs ?? 10_000;
+    this.maxEntries = Math.max(1, options?.maxEntries ?? DEFAULT_MAX_FRAGMENT_ENTRIES);
+    this.maxTotalBytes = Math.max(1, options?.maxTotalBytes ?? DEFAULT_MAX_FRAGMENT_BYTES);
+  }
+
+  private evictEntry(id: string): void {
+    const entry = this.cache.get(id);
+    if (!entry) return;
+    this.cache.delete(id);
+    this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
   }
 
   start(): void {
@@ -330,7 +360,7 @@ export class FeishuFragmentCache {
       const cutoff = this.now() - this.ttlMs;
       for (const [id, entry] of this.cache) {
         if (entry.createdAt < cutoff) {
-          this.cache.delete(id);
+          this.evictEntry(id);
         }
       }
     }, this.ttlMs);
@@ -361,28 +391,55 @@ export class FeishuFragmentCache {
       return data;
     }
 
+    if (data.byteLength > this.maxTotalBytes) {
+      this.evictEntry(messageId);
+      throw new Error('Feishu event fragment exceeds maximum cache size');
+    }
+
     let entry = this.cache.get(messageId);
-    if (!entry) {
-      entry = {
-        chunks: new Array<Uint8Array | undefined>(sum).fill(undefined),
-        createdAt: this.now(),
-      };
-      this.cache.set(messageId, entry);
-    } else if (entry.chunks.length !== sum) {
-      this.cache.delete(messageId);
+    if (entry && entry.chunks.length !== sum) {
+      this.evictEntry(messageId);
       throw new Error(
         `Conflicting Feishu event fragment count (expected ${entry.chunks.length}, got ${sum})`
       );
     }
 
+    const prevChunkBytes = entry?.chunks[seq]?.byteLength ?? 0;
+    const byteDelta = data.byteLength - prevChunkBytes;
+    const nextEntryBytes = (entry?.bytes ?? 0) + byteDelta;
+    if (nextEntryBytes > this.maxTotalBytes) {
+      this.evictEntry(messageId);
+      throw new Error('Feishu event fragments exceed maximum cache size');
+    }
+
+    const neededEntries = entry ? this.maxEntries : this.maxEntries - 1;
+    for (const oldId of this.cache.keys()) {
+      if (oldId === messageId) continue;
+      if (this.cache.size <= neededEntries && this.totalBytes + byteDelta <= this.maxTotalBytes) {
+        break;
+      }
+      this.evictEntry(oldId);
+    }
+
+    if (!entry) {
+      entry = {
+        chunks: new Array<Uint8Array | undefined>(sum).fill(undefined),
+        createdAt: this.now(),
+        bytes: 0,
+      };
+      this.cache.set(messageId, entry);
+    }
+
     entry.chunks[seq] = data;
+    entry.bytes = nextEntryBytes;
+    this.totalBytes = Math.max(0, this.totalBytes + byteDelta);
+
     if (entry.chunks.some((chunk) => chunk === undefined)) {
       return null;
     }
 
-    this.cache.delete(messageId);
-    const totalLength = entry.chunks.reduce((acc, chunk) => acc + (chunk?.byteLength ?? 0), 0);
-    const merged = new Uint8Array(totalLength);
+    this.evictEntry(messageId);
+    const merged = new Uint8Array(nextEntryBytes);
     let offset = 0;
     for (const chunk of entry.chunks) {
       if (!chunk) continue;
@@ -398,5 +455,6 @@ export class FeishuFragmentCache {
       this.sweepTimer = null;
     }
     this.cache.clear();
+    this.totalBytes = 0;
   }
 }

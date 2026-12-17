@@ -395,19 +395,29 @@ export function applyHistoryAction(
       return { turns: history, matched };
     }
     case 'bot-output': {
-      const entry = action.turnId
-        ? history.find(
-            (t) =>
-              t.id === action.turnId &&
-              t.role === 'assistant' &&
-              t.finished !== true &&
-              typeof t.endedAt !== 'number'
-          )
-        : [...history]
-            .reverse()
-            .find(
-              (t) => t.role === 'assistant' && t.finished !== true && typeof t.endedAt !== 'number'
-            );
+      let entry: SessionEntry | undefined;
+      if (action.turnId) {
+        entry = history.find(
+          (t) =>
+            t.id === action.turnId &&
+            t.role === 'assistant' &&
+            t.finished !== true &&
+            typeof t.endedAt !== 'number'
+        );
+      } else {
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const candidate = history[i];
+          if (
+            candidate &&
+            candidate.role === 'assistant' &&
+            candidate.finished !== true &&
+            typeof candidate.endedAt !== 'number'
+          ) {
+            entry = candidate;
+            break;
+          }
+        }
+      }
       if (!entry) return { turns: history, matched: false };
       if (action.output.kind === 'message') {
         entry.items = [

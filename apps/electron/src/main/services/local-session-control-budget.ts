@@ -35,8 +35,21 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
         case 'connection_pair_confirm':
         case 'run_now':
           return BOT_TRIGGER_NETWORK_TIMEOUT_MS
-        default:
+        case 'status':
+        case 'upsert':
+        case 'toggle':
+        case 'delete':
+        case 'set_policy':
+        case 'ingest_events':
+        case 'connection_toggle':
+        case 'connection_delete':
+        case 'connection_unbind_identity':
+        case 'connection_reset_context':
           return REQUEST_TIMEOUT_MS
+        default: {
+          const _exhaustive: never = message.action
+          throw new Error(`Unhandled bot trigger action: ${String(_exhaustive)}`)
+        }
       }
     case 'machine/dsh-providers':
     case 'session/create':

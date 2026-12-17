@@ -141,11 +141,11 @@ export function useInboxController(options: {
   const toggle = useCallback(() => {
     setPeekItemId(null);
     setPeekHovered(false);
-    setIsOpen((prev) => {
-      if (prev) setFocusedItemId(null);
-      return !prev;
-    });
-  }, []);
+    if (isOpen) {
+      setFocusedItemId(null);
+    }
+    setIsOpen(!isOpen);
+  }, [isOpen]);
 
   const dismissPeek = useCallback(() => {
     setPeekItemId(null);

@@ -73,6 +73,15 @@ import {
 } from './bot-task-board-model';
 import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
 
+const isSafeExternalUrl = (uri: string): boolean => {
+  try {
+    const parsed = new URL(uri);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 const WARNING_RING = `color-mix(in oklab, transparent, ${colors.warning} 22%)`;
 const WARNING_FILM = `color-mix(in oklab, transparent, ${colors.warning} 12%)`;
 const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
@@ -1621,20 +1630,28 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
                 {t('bot.board.directMode', 'Direct')}
               </span>
             ) : null}
-            {row.externalRefs.slice(0, 2).map((ref) => (
-              <a
-                key={ref.uri}
-                href={ref.uri}
-                target="_blank"
-                rel="noreferrer"
-                title={`${ref.kind}: ${ref.label ?? ref.uri}`}
-                onClick={(event) => event.stopPropagation()}
-                {...stylex.props(styles.signal, styles.signalLink)}
-              >
-                <span>{ref.label ?? ref.kind}</span>
-                <ExternalLink size={10} aria-hidden="true" />
-              </a>
-            ))}
+            {row.externalRefs.slice(0, 2).map((ref) => {
+              const title = `${ref.kind}: ${ref.label ?? ref.uri}`;
+              const label = ref.label ?? ref.kind;
+              return isSafeExternalUrl(ref.uri) ? (
+                <a
+                  key={ref.uri}
+                  href={ref.uri}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={title}
+                  onClick={(event) => event.stopPropagation()}
+                  {...stylex.props(styles.signal, styles.signalLink)}
+                >
+                  <span>{label}</span>
+                  <ExternalLink size={10} aria-hidden="true" />
+                </a>
+              ) : (
+                <span key={ref.uri} title={title} {...stylex.props(styles.signal)}>
+                  {label}
+                </span>
+              );
+            })}
           </div>
         ) : null}
         {hasActions ? <div {...stylex.props(styles.actions)}>{actions}</div> : null}

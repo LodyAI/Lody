@@ -58,6 +58,31 @@ export const createSessionBotMarker = (options?: {
   };
 };
 
+/**
+ * Patches a session's Bot marker while preserving `botId`, `contextKind`, and
+ * `contextKey` from `existing`. Passing `null` clears a pending-decision field;
+ * `undefined` retains the existing value.
+ */
+export const patchSessionBotMarker = (
+  existing: SessionBotMarker | null | undefined,
+  patch: {
+    readonly botId?: BotId;
+    readonly pendingDecisionAt?: number | null;
+    readonly pendingDecisionTitle?: string | null;
+  }
+): SessionBotMarker =>
+  createSessionBotMarker({
+    botId: patch.botId !== undefined ? patch.botId : existing?.botId,
+    contextKind: existing?.contextKind,
+    contextKey: existing?.contextKey,
+    pendingDecisionAt:
+      patch.pendingDecisionAt === undefined ? existing?.pendingDecisionAt : patch.pendingDecisionAt,
+    pendingDecisionTitle:
+      patch.pendingDecisionTitle === undefined
+        ? existing?.pendingDecisionTitle
+        : patch.pendingDecisionTitle,
+  });
+
 /** Returns the Bot execution context role (`'chat'`, `'trigger'`, `'collab_request'`, or `'channel'`). */
 export const readSessionBotContextKind = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined

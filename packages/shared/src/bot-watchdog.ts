@@ -36,7 +36,7 @@ const VALID_REASONS = new Set<string>([
 ]);
 
 const sanitizeSingleLine = (value: string | undefined, maxLen: number): string | undefined => {
-  const collapsed = value?.replace(/\s+/g, ' ').trim();
+  const collapsed = value?.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
   if (!collapsed) return undefined;
   return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1)}…` : collapsed;
 };

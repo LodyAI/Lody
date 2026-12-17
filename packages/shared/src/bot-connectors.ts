@@ -102,6 +102,10 @@ export const BotConnectionIdentityBindingSchema = z
   .strict();
 export type BotConnectionIdentityBinding = z.infer<typeof BotConnectionIdentityBindingSchema>;
 
+export const BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS = 256;
+export const BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS = 160;
+export const BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS = 160;
+
 export const BotConnectionDocSchema = z
   .object({
     id: z.string().trim().min(1).max(128),
@@ -110,16 +114,19 @@ export const BotConnectionDocSchema = z
     enabled: z.boolean(),
     machineId: z.string().trim().min(1).max(128),
     config: BotConnectionConfigSchema,
-    accountLabel: z.string().max(256).optional(),
-    remoteBotName: z.string().max(160).optional(),
-    remoteBotId: z.string().max(160).optional(),
+    accountLabel: z.string().max(BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS).optional(),
+    remoteBotName: z.string().max(BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS).optional(),
+    remoteBotId: z.string().max(BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS).optional(),
     boundIdentities: z.array(BotConnectionIdentityBindingSchema),
     lastConnectedAt: z.number().finite().nonnegative().optional(),
     lastError: z.string().max(500).optional(),
     createdAt: z.number().finite().nonnegative(),
     updatedAt: z.number().finite().nonnegative(),
   })
-  .strict();
+  .strict()
+  .refine((d) => d.pluginId === d.config.pluginId, {
+    message: 'pluginId must match config.pluginId',
+  });
 
 /**
  * Non-sensitive projection of a persistent Connector Connection stored in
@@ -253,6 +260,9 @@ export function maskExternalId(raw: string): string {
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
 }
 
+const isNonNegativeTimestamp = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
 export function normalizeBotConnectionDoc(
   raw: unknown,
   fallbackId?: string
@@ -293,25 +303,27 @@ export function normalizeBotConnectionDoc(
     machineId,
     config: configParsed.data,
     ...(typeof item.accountLabel === 'string' && item.accountLabel.trim()
-      ? { accountLabel: item.accountLabel.trim().slice(0, 128) }
+      ? { accountLabel: item.accountLabel.trim().slice(0, BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS) }
       : {}),
     ...(typeof item.remoteBotName === 'string' && item.remoteBotName.trim()
-      ? { remoteBotName: item.remoteBotName.trim().slice(0, 120) }
+      ? {
+          remoteBotName: item.remoteBotName
+            .trim()
+            .slice(0, BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS),
+        }
       : {}),
     ...(typeof item.remoteBotId === 'string' && item.remoteBotId.trim()
-      ? { remoteBotId: item.remoteBotId.trim().slice(0, 128) }
+      ? { remoteBotId: item.remoteBotId.trim().slice(0, BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS) }
       : {}),
     boundIdentities,
-    ...(typeof item.lastConnectedAt === 'number' && Number.isFinite(item.lastConnectedAt)
+    ...(isNonNegativeTimestamp(item.lastConnectedAt)
       ? { lastConnectedAt: item.lastConnectedAt }
       : {}),
     ...(typeof item.lastError === 'string' && item.lastError.trim()
       ? { lastError: item.lastError.trim().slice(0, 500) }
       : {}),
-    createdAt:
-      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : 0,
-    updatedAt:
-      typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+    createdAt: isNonNegativeTimestamp(item.createdAt) ? item.createdAt : 0,
+    updatedAt: isNonNegativeTimestamp(item.updatedAt) ? item.updatedAt : 0,
   };
 }
 
@@ -334,8 +346,12 @@ const QUOTED_MSG_OPEN = '<quoted_message>';
 const QUOTED_MSG_CLOSE = '</quoted_message>';
 const MAX_QUOTED_MESSAGE_CHARS = 2_000;
 
+function escapeJsonForTag(json: string): string {
+  return json.replace(/</g, '\\u003c');
+}
+
 function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null {
-  const rawText = quoted.deleted ? '[原消息已撤回]' : quoted.text.trim();
+  const rawText = quoted.deleted ? '[deleted message]' : quoted.text.trim();
   if (!rawText) return null;
   const boundedText =
     rawText.length > MAX_QUOTED_MESSAGE_CHARS
@@ -345,7 +361,8 @@ function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null 
     .replaceAll(CHANNEL_MSG_OPEN, '&lt;bot_channel_message&gt;')
     .replaceAll(CHANNEL_MSG_CLOSE, '&lt;/bot_channel_message&gt;')
     .replaceAll(QUOTED_MSG_OPEN, '&lt;quoted_message&gt;')
-    .replaceAll(QUOTED_MSG_CLOSE, '&lt;/quoted_message&gt;');
+    .replaceAll(QUOTED_MSG_CLOSE, '&lt;/quoted_message&gt;')
+    .replace(/<\/quoted_message/gi, '&lt;/quoted_message');
   const meta: Record<string, unknown> = {
     messageId: quoted.messageId,
     messageType: quoted.messageType,
@@ -354,7 +371,11 @@ function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null 
     ...(quoted.senderId ? { senderId: quoted.senderId } : {}),
     ...(quoted.deleted ? { deleted: true } : {}),
   };
-  return [`${QUOTED_MSG_OPEN}${JSON.stringify(meta)}`, safeText, QUOTED_MSG_CLOSE].join('\n');
+  return [
+    `${QUOTED_MSG_OPEN}${escapeJsonForTag(JSON.stringify(meta))}`,
+    safeText,
+    QUOTED_MSG_CLOSE,
+  ].join('\n');
 }
 
 export function formatBotChannelMessagePrompt(args: {
@@ -374,7 +395,9 @@ export function formatBotChannelMessagePrompt(args: {
     ...(ref.senderName ? { senderName: ref.senderName } : {}),
     verifiedOwner: args.verifiedOwner,
   };
-  const parts = [`${CHANNEL_MSG_OPEN}${JSON.stringify(header)}${CHANNEL_MSG_CLOSE}`];
+  const parts = [
+    `${CHANNEL_MSG_OPEN}${escapeJsonForTag(JSON.stringify(header))}${CHANNEL_MSG_CLOSE}`,
+  ];
   const quotedBlock = args.message.quotedMessage
     ? formatQuotedMessageBlock(args.message.quotedMessage)
     : null;
@@ -414,7 +437,8 @@ export function parseBotChannelMessagePrompt(text: string | null | undefined): {
     }
     const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
     if (!pluginParsed.success) return null;
-    const chatType = raw.chatType === 'group' ? 'group' : 'p2p';
+    if (raw.chatType !== 'p2p' && raw.chatType !== 'group') return null;
+    const chatType = raw.chatType;
     let body = text.slice(end + CHANNEL_MSG_CLOSE.length).trim();
     let quotedMessage: ExternalQuotedMessage | undefined;
 

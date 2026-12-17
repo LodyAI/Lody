@@ -1,5 +1,6 @@
 import {
   hasPendingUserTurnActivation,
+  isBotBackgroundContextSession,
   isBotSession,
   isSessionOwnedByBotWorkItems,
   makeLodyError,
@@ -168,6 +169,7 @@ export class CoordinatorWorkflow {
       const coordinators = allMetas.filter(
         (meta) =>
           isBotSession(meta) &&
+          !isBotBackgroundContextSession(meta) &&
           !meta.isArchived &&
           !meta.collaborationStopped &&
           meta.machineId === this.options.machineId &&

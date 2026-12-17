@@ -19,6 +19,37 @@ const MAX_SEEN_KEYS = 240;
 const MAX_MULTI_REPO_SEEN_KEYS = 1_000;
 const REQUEST_TIMEOUT_MS = 12_000;
 
+export class GitHubApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryAfterMs?: number
+  ) {
+    super(message);
+    this.name = 'GitHubApiError';
+  }
+}
+
+function parseRetryAfterMs(headers: Headers, now: number): number | undefined {
+  const retryAfter = headers.get('retry-after')?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) {
+      return Math.max(0, Number(retryAfter) * 1_000);
+    }
+    const parsedDate = Date.parse(retryAfter);
+    if (Number.isFinite(parsedDate)) {
+      return Math.max(0, parsedDate - now);
+    }
+  }
+  if (headers.get('x-ratelimit-remaining')?.trim() === '0') {
+    const resetRaw = headers.get('x-ratelimit-reset')?.trim();
+    if (resetRaw && /^\d+$/.test(resetRaw)) {
+      return Math.max(0, Number(resetRaw) * 1_000 - now);
+    }
+  }
+  return undefined;
+}
+
 function isBotLogin(login: string | undefined, userType: string | undefined): boolean {
   if (!login) return false;
   if (userType?.toLowerCase() === 'bot') return true;
@@ -69,6 +100,7 @@ async function fetchGitHubJson<T>(args: {
   repoFullName: string;
   token: string;
   path: string;
+  now: number;
   etag?: string;
 }): Promise<{ notModified: true } | { notModified: false; data: T; etag?: string }> {
   const fetchFn = args.ctx.fetchImpl ?? fetch;
@@ -92,10 +124,21 @@ async function fetchGitHubJson<T>(args: {
     return { notModified: true };
   }
   if (response.status === 401) {
-    throw new Error(`GitHub authentication expired or unauthorized for ${args.repoFullName}`);
+    throw new GitHubApiError(
+      `GitHub authentication expired or unauthorized for ${args.repoFullName}`,
+      401
+    );
+  }
+  if (response.status === 403 || response.status === 429) {
+    const retryAfterMs = parseRetryAfterMs(response.headers, args.now);
+    throw new GitHubApiError(
+      `GitHub API ${response.status} on ${args.path}`,
+      response.status,
+      retryAfterMs
+    );
   }
   if (!response.ok) {
-    throw new Error(`GitHub API ${response.status} on ${args.path}`);
+    throw new GitHubApiError(`GitHub API ${response.status} on ${args.path}`, response.status);
   }
 
   const data = (await response.json()) as T;
@@ -116,7 +159,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
 
   async checkAuth(ctx, hints) {
     const suggestedRepos = hints?.suggestedRepos ?? [];
-    const repoHint = suggestedRepos[0] ?? 'LodyAI/Lody';
+    const repoHint = suggestedRepos[0];
     const cred = await ctx.resolveCredential('github', repoHint);
     if (!cred) {
       return {
@@ -205,8 +248,8 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
       const streamKey = (kind: GitHubTriggerEventKind) => `${repo}:${kind}`;
       const getSinceMs = (kind: GitHubTriggerEventKind) =>
         repoStreamSince[streamKey(kind)] ?? cursor.streamSince[kind] ?? cursor.seededAt;
-      const etagKey = (bucket: string) => (isMultiRepo ? `${repo}:${bucket}` : bucket);
-      const issueSubject = (num: number) => (isMultiRepo ? `gh:${repo}#${num}` : `gh:${num}`);
+      const etagKey = (bucket: string) => `${repo}:${bucket}`;
+      const issueSubject = (num: number) => `gh:${repo}#${num}`;
       const repoPrefix = isMultiRepo ? `${repo} ` : '';
 
       const recordEvent = (kind: GitHubTriggerEventKind, ev: NormalizedTriggerEvent) => {
@@ -235,6 +278,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             repoFullName: repo,
             token: credential.token,
             path: endpoint,
+            now,
             etag: cursor.etags[key],
           });
           if (!res.notModified) {
@@ -243,7 +287,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               if (item.pull_request) continue;
               const createdMs =
                 typeof item.created_at === 'string' ? Date.parse(item.created_at) : 0;
-              if (!Number.isFinite(createdMs) || createdMs <= sinceMs) continue;
+              if (!Number.isFinite(createdMs) || createdMs < sinceMs) continue;
               const user = (item.user ?? {}) as { login?: string; type?: string };
               const bot = isBotLogin(user.login, user.type);
               if (config.excludeBots && bot) continue;
@@ -276,6 +320,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             repoFullName: repo,
             token: credential.token,
             path: endpoint,
+            now,
             etag: cursor.etags[key],
           });
           if (!res.notModified) {
@@ -283,7 +328,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             for (const item of res.data) {
               const createdMs =
                 typeof item.created_at === 'string' ? Date.parse(item.created_at) : 0;
-              if (!Number.isFinite(createdMs) || createdMs <= sinceMs) continue;
+              if (!Number.isFinite(createdMs) || createdMs < sinceMs) continue;
               const user = (item.user ?? {}) as { login?: string; type?: string };
               const bot = isBotLogin(user.login, user.type);
               if (config.excludeBots && bot) continue;
@@ -316,6 +361,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             repoFullName: repo,
             token: credential.token,
             path: endpoint,
+            now,
             etag: cursor.etags[key],
           });
           if (!res.notModified) {
@@ -335,7 +381,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               if (
                 wantedEvents.has('pr.opened') &&
                 Number.isFinite(createdMs) &&
-                createdMs > getSinceMs('pr.opened')
+                createdMs >= getSinceMs('pr.opened')
               ) {
                 recordEvent('pr.opened', {
                   dedupKey: `github:${repo}:pr.opened:${number}`,
@@ -357,7 +403,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
                       .map((r) => r.login)
                       .filter((l): l is string => Boolean(l))
                   : [];
-                if (reviewers.length > 0 && updatedMs > getSinceMs('pr.review_requested')) {
+                if (reviewers.length > 0 && updatedMs >= getSinceMs('pr.review_requested')) {
                   recordEvent('pr.review_requested', {
                     dedupKey: `github:${repo}:pr.review_requested:${number}:${reviewers.sort().join(',')}`,
                     eventKind: 'pr.review_requested',
@@ -385,13 +431,14 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             repoFullName: repo,
             token: credential.token,
             path: endpoint,
+            now,
             etag: cursor.etags[key],
           });
           if (!res.notModified) {
             if (res.etag) cursor.etags[key] = res.etag;
             for (const run of res.data.workflow_runs ?? []) {
               const updatedMs = typeof run.updated_at === 'string' ? Date.parse(run.updated_at) : 0;
-              if (!Number.isFinite(updatedMs) || updatedMs <= sinceMs) continue;
+              if (!Number.isFinite(updatedMs) || updatedMs < sinceMs) continue;
               const runId = run.id ?? updatedMs;
               const name = typeof run.name === 'string' ? run.name : 'Workflow';
               const branch = typeof run.head_branch === 'string' ? run.head_branch : '';
@@ -407,12 +454,8 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
                 typeof linkedPrNumber === 'number'
                   ? issueSubject(linkedPrNumber)
                   : branch
-                    ? isMultiRepo
-                      ? `ci:${repo}:${branch.slice(0, 100)}`
-                      : `ci:${branch.slice(0, 120)}`
-                    : isMultiRepo
-                      ? `ci:${repo}:${name.slice(0, 100)}`
-                      : `ci:${name.slice(0, 120)}`;
+                    ? `ci:${repo}:${branch.slice(0, 100)}`
+                    : `ci:${repo}:${name.slice(0, 100)}`;
               recordEvent('workflow_run.failed', {
                 dedupKey: `github:${repo}:workflow_run.failed:${String(runId)}:${String(run.run_attempt ?? 1)}`,
                 eventKind: 'workflow_run.failed',
@@ -442,6 +485,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
             repoFullName: repo,
             token: credential.token,
             path: endpoint,
+            now,
             etag: cursor.etags[key],
           });
           if (!res.notModified) {
@@ -450,7 +494,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
               if (rel.draft === true) continue;
               const publishedMs =
                 typeof rel.published_at === 'string' ? Date.parse(rel.published_at) : 0;
-              if (!Number.isFinite(publishedMs) || publishedMs <= sinceMs) continue;
+              if (!Number.isFinite(publishedMs) || publishedMs < sinceMs) continue;
               const tag = typeof rel.tag_name === 'string' ? rel.tag_name : 'release';
               const relName =
                 typeof rel.name === 'string' && rel.name.trim() ? rel.name.trim() : tag;
@@ -464,24 +508,43 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
                 cleanBody: cleanBodyText(rel.body),
                 ...(typeof rel.html_url === 'string' ? { url: rel.html_url } : {}),
                 externalRefLabel: `${repo}@${tag}`,
-                subjectKey: isMultiRepo
-                  ? `release:${repo}:${tag.slice(0, 100)}`
-                  : `release:${tag.slice(0, 120)}`,
+                subjectKey: `release:${repo}:${tag.slice(0, 100)}`,
               });
             }
           }
         }
         succeededRepoCount += 1;
       } catch (error) {
-        if (error instanceof Error && error.message.includes('authentication expired')) {
+        if (error instanceof GitHubApiError && error.status === 401) {
           ctx.invalidateCredential('github', repo, credential);
         }
         repoErrors.push(error instanceof Error ? error : new Error(String(error)));
       }
     }
 
+    let maxRetryAfterMs: number | undefined;
+    for (const err of repoErrors) {
+      if (err instanceof GitHubApiError && err.retryAfterMs !== undefined) {
+        maxRetryAfterMs =
+          maxRetryAfterMs === undefined
+            ? err.retryAfterMs
+            : Math.max(maxRetryAfterMs, err.retryAfterMs);
+      }
+    }
+
     if (succeededRepoCount === 0 && repoErrors.length > 0) {
-      throw repoErrors[0]!;
+      const first = repoErrors[0]!;
+      if (
+        maxRetryAfterMs !== undefined &&
+        (!(first instanceof GitHubApiError) || first.retryAfterMs !== maxRetryAfterMs)
+      ) {
+        throw new GitHubApiError(
+          first.message,
+          first instanceof GitHubApiError ? first.status : 429,
+          maxRetryAfterMs
+        );
+      }
+      throw first;
     }
 
     const maxSeenKeys = Math.min(
@@ -493,6 +556,18 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
     }
 
     collected.sort((a, b) => a.occurredAt - b.occurredAt);
-    return { events: collected, nextCursor: cursor };
+    const partialError =
+      repoErrors.length > 0
+        ? repoErrors
+            .map((e) => e.message)
+            .join('; ')
+            .slice(0, 500)
+        : undefined;
+    return {
+      events: collected,
+      nextCursor: cursor,
+      ...(maxRetryAfterMs !== undefined ? { retryAfterMs: maxRetryAfterMs } : {}),
+      ...(partialError ? { partialError } : {}),
+    };
   },
 };

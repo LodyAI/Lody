@@ -25,7 +25,6 @@ import {
   BotCardKindSchema,
   canDirectChatWorkspaceBot,
   canReadWorkspaceBot,
-  createSessionBotMarker,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   isContainedSession,
@@ -33,6 +32,7 @@ import {
   isBotSession,
   normalizeBotActionSpecs,
   normalizeBotProactiveCard,
+  patchSessionBotMarker,
   readSessionBotContextKind,
   readSessionBotId,
   resolveGitHubTriggerRepos,
@@ -43,17 +43,29 @@ import {
   type BotId,
   type BotProactiveCardSpec,
   type ScheduleCommand,
+  type WorkspaceBot,
 } from '@lody/shared';
 import {
   readBotCollabRequestsFromRepo,
   readBotWorkItemsFromRepo,
   readWorkspaceBotByIdFromRepo,
+  readWorkspaceBotByIdStrict,
   readWorkspaceBotForSession,
   readWorkspaceBotsFromRepo,
   resolveSessionBotIdFromRepo,
   upsertBotWorkItemInRepo,
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
+import {
+  BOT_REACT_TOOL_NAME,
+  BOT_REQUEST_TOOL_NAME,
+  BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_SET_STATUS_TOOL_NAME,
+  BOT_TRIGGER_TOOL_NAME,
+  BOT_WORK_ITEM_TOOL_NAME,
+  COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
+  isToolAllowedForBotExposure,
+} from '@/bot/bot-tools-policy';
 import {
   resolveBotOperationOriginThreadId,
   resolveBotOutboundReplyRef,
@@ -378,58 +390,40 @@ const TODAY_TOOL_NAME = 'lody_today';
 const TODAY_EDIT_TOOL_NAME = 'lody_today_edit';
 const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
-const BOT_SEND_MESSAGE_TOOL_NAME = 'lody_bot_send_message';
-const BOT_SET_STATUS_TOOL_NAME = 'lody_bot_set_status';
-const BOT_REACT_TOOL_NAME = 'lody_bot_react';
-const BOT_WORK_ITEM_TOOL_NAME = 'lody_bot_work_item';
-const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
-const BOT_REQUEST_TOOL_NAME = 'lody_bot_request';
+export { COLLAB_REQUEST_ALLOWED_MCP_TOOLS };
 
-/**
- * Strict read-only MCP tool allowlist for isolated cross-member collaboration
- * contexts (`contextKind: 'collab_request'`). Enforced at both MCP tool
- * registration and daemon IPC execution (`daemon-session-tools.ts`) so an
- * external colleague's request can never spawn workers, send messages, mutate
- * schedules/triggers, or chain further cross-member requests.
- */
-export const COLLAB_REQUEST_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
-  CATALOG_TOOL_NAME,
-  SESSION_LIST_TOOL_NAME,
-  SESSION_STATUS_MANY_TOOL_NAME,
-  SESSION_HISTORY_TOOL_NAME,
-  TODAY_TOOL_NAME,
-]);
-
-const BotRequestToolInputSchema = z.object({
-  action: z
-    .enum(['send', 'status', 'list'])
-    .describe(
-      'send: send a cross-member request to a colleague Primary Bot (requires owner approval before running); status: check one request by requestId; list: list recent requests you sent.'
-    ),
-  targetBotId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(200)
-    .optional()
-    .describe('Target Bot ID (from a [Bot: ... (botId: ...)] mention or lody_catalog bots).'),
-  requestId: z
-    .string()
-    .trim()
-    .min(1)
-    .max(128)
-    .optional()
-    .describe('Collaboration request ID (required for action="status").'),
-  prompt: z
-    .string()
-    .trim()
-    .min(1)
-    .max(BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS)
-    .optional()
-    .describe(
-      'Question or request text to deliver for owner approval (required for action="send").'
-    ),
-});
+const BotRequestToolInputSchema = z
+  .object({
+    action: z
+      .enum(['send', 'status', 'list'])
+      .describe(
+        'send: send a cross-member request to a colleague Primary Bot (requires owner approval before running); status: check one request by requestId; list: list recent requests you sent.'
+      ),
+    targetBotId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Target Bot ID (from a [Bot: ... (botId: ...)] mention or lody_catalog bots).'),
+    requestId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Collaboration request ID (required for action="status").'),
+    prompt: z
+      .string()
+      .trim()
+      .min(1)
+      .max(BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS)
+      .optional()
+      .describe(
+        'Question or request text to deliver for owner approval (required for action="send").'
+      ),
+  })
+  .strict();
 const MAX_BOT_MESSAGE_CHARS = 64 * 1024;
 const MAX_BOT_STATUS_CHARS = 240;
 const MAX_BOT_REACTION_CHARS = 16;
@@ -6964,18 +6958,18 @@ export function buildSessionToolServer(
       ].join(' '),
     }
   );
-  const isCollabRequestReadOnly = options?.botTools === 'collab_request';
+  const botToolsExposure: BotToolsExposure = options?.botTools ?? 'none';
+  const isToolAllowed = (name: string) => isToolAllowedForBotExposure(botToolsExposure, name);
+  const isCollabRequestReadOnly = botToolsExposure === 'collab_request';
   const rawToolServer = createToolHelpServer(server);
-  const toolServer: typeof rawToolServer = isCollabRequestReadOnly
-    ? {
-        registerTool: ((name: string, config: unknown, callback: unknown) => {
-          if (!COLLAB_REQUEST_ALLOWED_MCP_TOOLS.has(name)) {
-            return undefined as never;
-          }
-          return rawToolServer.registerTool(name, config as never, callback as never);
-        }) as typeof rawToolServer.registerTool,
+  const toolServer: typeof rawToolServer = {
+    registerTool: ((name: string, config: unknown, callback: unknown) => {
+      if (!isToolAllowed(name)) {
+        return undefined as never;
       }
-    : rawToolServer;
+      return rawToolServer.registerTool(name, config as never, callback as never);
+    }) as typeof rawToolServer.registerTool,
+  };
   if (!isCollabRequestReadOnly) {
     registerLodySkills(server);
   }
@@ -7103,20 +7097,11 @@ export function buildSessionToolServer(
         { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId },
         result
       );
-    }
+    },
+    isToolAllowed
   );
 
-  const botToolsMode: 'full' | 'member' | 'trigger' | 'channel' | null =
-    options?.botTools === 'trigger'
-      ? 'trigger'
-      : options?.botTools === 'channel'
-        ? 'channel'
-        : options?.botTools === 'member'
-          ? 'member'
-          : options?.botTools === true
-            ? 'full'
-            : null;
-  if (botToolsMode !== null) {
+  if (botToolsExposure !== 'none' && botToolsExposure !== 'collab_request') {
     const applyBotTurnOutput = async (
       output:
         | {
@@ -7340,10 +7325,9 @@ export function buildSessionToolServer(
           const decisionTitle = decisionRawTitle.slice(0, 80).trim();
           await daemon.manager.repo
             .upsertDocMeta(getSessionRoomId(ctx.sessionId), {
-              bot: createSessionBotMarker({
-                botId: readSessionBotId(meta) ?? undefined,
+              bot: patchSessionBotMarker(meta.bot, {
                 pendingDecisionAt: now,
-                ...(decisionTitle ? { pendingDecisionTitle: decisionTitle } : {}),
+                pendingDecisionTitle: decisionTitle || null,
               }),
             })
             .catch(() => {});
@@ -7395,7 +7379,7 @@ export function buildSessionToolServer(
       }
     );
 
-    if (botToolsMode === 'full' || botToolsMode === 'member') {
+    if (isToolAllowed(BOT_SET_STATUS_TOOL_NAME) || isToolAllowed(BOT_REACT_TOOL_NAME)) {
       registerSessionTool(
         BOT_SET_STATUS_TOOL_NAME,
         {
@@ -7509,20 +7493,34 @@ export function buildSessionToolServer(
             `wi-${randomUUID().slice(0, 12)}`;
 
           const workspaceId = getMcpWorkspaceId(ctx) as WorkspaceId;
-          const owningBot = await readWorkspaceBotForSession(
-            daemon.manager.repo,
-            workspaceId,
-            meta
-          );
+          const explicitBotId = readSessionBotId(meta);
+          let owningBot: WorkspaceBot | null;
+          if (explicitBotId) {
+            const botRead = await readWorkspaceBotByIdStrict(
+              daemon.manager.repo,
+              workspaceId,
+              explicitBotId
+            );
+            if (!botRead.ok) {
+              throw new Error('Unable to verify Bot ownership from the workspace catalog');
+            }
+            if (!botRead.bot || !verifyWorkspaceBotOwnership(botRead.bot, workspaceId)) {
+              throw new Error('Bot not found or ownership verification failed');
+            }
+            owningBot = botRead.bot;
+          } else {
+            owningBot = await readWorkspaceBotForSession(daemon.manager.repo, workspaceId, meta);
+            if (owningBot && !verifyWorkspaceBotOwnership(owningBot, workspaceId)) {
+              throw new Error('Bot ownership verification failed');
+            }
+          }
           // Teammates chatting with a shared Specialist Bot keep their WorkItems
           // strictly in their own session doc rather than writing into the owner's Flock.
+          const callerUserId = ctx.frozenInvocation?.requesterUserId?.trim() || meta?.userId;
           const isSharedMemberSession = Boolean(
-            owningBot && meta?.userId && owningBot.ownerUserId !== meta.userId
+            owningBot && (!callerUserId || owningBot.ownerUserId !== callerUserId)
           );
-          const botId = isSharedMemberSession
-            ? null
-            : (owningBot?.id ??
-              (await resolveSessionBotIdFromRepo(daemon.manager.repo, workspaceId, meta)));
+          const botId = isSharedMemberSession ? null : (owningBot?.id ?? null);
           const sessionDoc = botId
             ? null
             : await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
@@ -7651,7 +7649,7 @@ export function buildSessionToolServer(
       }
     );
 
-    if (botToolsMode === 'full') {
+    if (isToolAllowed(BOT_TRIGGER_TOOL_NAME)) {
       registerSessionTool(
         BOT_TRIGGER_TOOL_NAME,
         {
@@ -7688,12 +7686,33 @@ export function buildSessionToolServer(
                 `${BOT_TRIGGER_TOOL_NAME} is only available in interactive Bot conversations`
               );
             }
-            const owningBot = await readWorkspaceBotForSession(
-              daemon.manager.repo,
-              daemon.workspaceId,
-              meta
-            );
-            if (owningBot && meta.userId && owningBot.ownerUserId !== meta.userId) {
+            const explicitBotId = readSessionBotId(meta);
+            let owningBot: WorkspaceBot | null;
+            if (explicitBotId) {
+              const botRead = await readWorkspaceBotByIdStrict(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                explicitBotId
+              );
+              if (!botRead.ok) {
+                throw new Error('Unable to verify Bot ownership from the workspace catalog');
+              }
+              if (!botRead.bot || !verifyWorkspaceBotOwnership(botRead.bot, daemon.workspaceId)) {
+                throw new Error('Bot not found or ownership verification failed');
+              }
+              owningBot = botRead.bot;
+            } else {
+              owningBot = await readWorkspaceBotForSession(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                meta
+              );
+              if (owningBot && !verifyWorkspaceBotOwnership(owningBot, daemon.workspaceId)) {
+                throw new Error('Bot ownership verification failed');
+              }
+            }
+            const callerUserId = ctx.frozenInvocation?.requesterUserId?.trim() || meta.userId;
+            if (owningBot && (!callerUserId || owningBot.ownerUserId !== callerUserId)) {
               throw new Error(
                 `${BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
               );
@@ -7782,17 +7801,17 @@ export function buildSessionToolServer(
             const summaryLine = `${formatConnectorTriggerSummary(config)} · ${args.instruction.slice(0, 160)}`;
             const connectorNoun =
               config.pluginId === 'schedule'
-                ? '定时连接器'
+                ? 'scheduled trigger'
                 : config.pluginId === 'github'
-                  ? 'GitHub 监测连接器'
-                  : '事件连接器';
+                  ? 'GitHub trigger'
+                  : 'event trigger';
             const actions =
               recommendedMode === 'auto_delegate'
                 ? [
                     {
                       id: 'enable_delegate',
-                      label: '启用并允许自动创建子对话',
-                      description: `开启此${connectorNoun}，并允许条件满足时自动拉起子对话处理。`,
+                      label: 'Enable with auto-delegation',
+                      description: `Enable this ${connectorNoun} and allow it to start child conversations automatically when matched.`,
                       tone: 'primary' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7802,8 +7821,8 @@ export function buildSessionToolServer(
                     },
                     {
                       id: 'enable_notify',
-                      label: '仅作为提醒启用（不自动建子对话）',
-                      description: `开启此${connectorNoun}但仅发送摘要提醒，每次由你确认是否派发子对话。`,
+                      label: 'Enable as notify-only',
+                      description: `Enable this ${connectorNoun} to send summary notifications only; confirm before starting child conversations.`,
                       tone: 'default' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7815,8 +7834,8 @@ export function buildSessionToolServer(
                 : [
                     {
                       id: 'enable_notify',
-                      label: '启用连接器（仅总结提醒）',
-                      description: `开启此${connectorNoun}并在触发后为你总结提醒，默认不自动创建子对话。`,
+                      label: 'Enable trigger (notify-only)',
+                      description: `Enable this ${connectorNoun} to send summary notifications when triggered, without starting child conversations automatically.`,
                       tone: 'primary' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7826,8 +7845,8 @@ export function buildSessionToolServer(
                     },
                     {
                       id: 'enable_delegate',
-                      label: '启用并允许自动创建子对话',
-                      description: `除提醒外，允许此${connectorNoun}在命中时直接创建子对话跟进处理。`,
+                      label: 'Enable with auto-delegation',
+                      description: `Enable this ${connectorNoun} to notify you and start child conversations directly when matched.`,
                       tone: 'default' as const,
                       intent: {
                         kind: 'client_command' as const,
@@ -7861,7 +7880,7 @@ export function buildSessionToolServer(
     }
   }
 
-  if (botToolsMode === 'full') {
+  if (isToolAllowed(BOT_REQUEST_TOOL_NAME)) {
     registerSessionTool(
       BOT_REQUEST_TOOL_NAME,
       {
@@ -8066,7 +8085,9 @@ export function buildSessionToolServer(
 
           const allBots = await readWorkspaceBotsFromRepo(daemon.manager.repo, daemon.workspaceId);
           const targetBots = args.targetBotId
-            ? allBots.filter((b) => b.id === args.targetBotId)
+            ? allBots.filter(
+                (b) => b.id === args.targetBotId && canReadWorkspaceBot(b, requesterUserId)
+              )
             : allBots.filter((b) => canReadWorkspaceBot(b, requesterUserId));
           const matching: BotCollabRequestDoc[] = [];
           for (const bot of targetBots) {
@@ -8262,8 +8283,10 @@ export function buildSessionToolServer(
             const includeArchived = args.includeArchived ?? false;
             const limit = args.limit ?? 50;
 
+            const workspaceId = workspace.id as WorkspaceId;
             const matching = allBots
               .filter((bot) => {
+                if (!verifyWorkspaceBotOwnership(bot, workspaceId)) return false;
                 const isOwn = bot.ownerUserId === source.userId;
                 if (scope === 'mine' && !isOwn) return false;
                 if (scope === 'shared') {
@@ -8739,9 +8762,19 @@ export function buildSessionToolServer(
     requireRoleWhenAllowlisted?: boolean;
   }): Promise<void> => {
     const daemon = getDaemonWorkspace();
-    if (!daemon?.botTriggers) return;
+    if (!daemon) return;
     const ctx = getSessionContext();
     const sessionId = ctx.sessionId as SessionId;
+    if (!daemon.botTriggers) {
+      const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
+      const meta = row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
+      if (readSessionBotContextKind(meta) === 'trigger') {
+        throw new Error(
+          'TRIGGER_POLICY_UNAVAILABLE: Coordinator trigger service is unavailable on this daemon; delegation from trigger contexts cannot be verified.'
+        );
+      }
+      return;
+    }
     const invocation = daemon.readInvocation(sessionId);
     await daemon.botTriggers.assertDelegationAllowed({
       sessionId,

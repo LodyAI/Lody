@@ -1,17 +1,24 @@
 import {
   buildSessionToolServer,
-  COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
   runWithMcpSessionContext,
   type McpSessionContext,
 } from './lody-mcp-server';
 import type { SessionToolHandlers } from './session-tool-router';
 import {
   getSessionRoomId,
+  isBotSession,
   isLoroRepoDocDeleted,
-  readSessionBotContextKind,
+  readSessionBotId,
   SessionToolResultSchema,
+  verifyWorkspaceBotOwnership,
   type SessionMeta,
+  type WorkspaceBot,
 } from '@lody/shared';
+import { readWorkspaceBotByIdStrict, readWorkspaceBotForSession } from '@/bot/bot-catalog';
+import {
+  isToolAllowedForBotExposure,
+  resolveBotToolsExposureForSession,
+} from '@/bot/bot-tools-policy';
 import {
   getDaemonWorkspace,
   getSessionCommandEnvironment,
@@ -22,7 +29,7 @@ let handlers: SessionToolHandlers | undefined;
 const getHandlers = () => {
   if (!handlers) {
     handlers = new Map();
-    void buildSessionToolServer(handlers, { botTools: true });
+    void buildSessionToolServer(handlers, { botTools: 'owner_primary' });
   }
   return handlers;
 };
@@ -65,11 +72,35 @@ export async function executeDaemonSessionTool(
     (row.meta as SessionMeta).machineId !== daemon.machineId
   )
     throw new Error('Requester Session does not belong to this machine');
-  if (
-    readSessionBotContextKind(row.meta as SessionMeta) === 'collab_request' &&
-    !COLLAB_REQUEST_ALLOWED_MCP_TOOLS.has(name)
-  ) {
-    throw new Error(`Tool "${name}" is not permitted in an isolated collaboration request context`);
+  const meta = row.meta as SessionMeta;
+  let verifiedBot: WorkspaceBot | null = null;
+  if (isBotSession(meta)) {
+    const botId = readSessionBotId(meta);
+    if (botId) {
+      const read = await readWorkspaceBotByIdStrict(daemon.manager.repo, daemon.workspaceId, botId);
+      if (read.ok && read.bot && verifyWorkspaceBotOwnership(read.bot, daemon.workspaceId)) {
+        verifiedBot = read.bot;
+      }
+    } else {
+      const candidate = await readWorkspaceBotForSession(
+        daemon.manager.repo,
+        daemon.workspaceId,
+        meta
+      );
+      if (candidate && verifyWorkspaceBotOwnership(candidate, daemon.workspaceId)) {
+        verifiedBot = candidate;
+      }
+    }
+  }
+  // Authoritative exposure is always derived daemon-side from persisted metadata
+  // and verified Flock ownership, never from the caller's `x-lody-mcp-bot` header.
+  const exposure = resolveBotToolsExposureForSession(meta, verifiedBot, frozenRequesterUserId);
+  if (!isToolAllowedForBotExposure(exposure, name)) {
+    throw new Error(
+      exposure === 'collab_request'
+        ? `Tool "${name}" is not permitted in an isolated collaboration request context`
+        : `Tool "${name}" is not permitted in this session context (${exposure})`
+    );
   }
   const handler = getHandlers().get(name);
   if (!handler) throw new Error(`Unsupported daemon Session tool: ${name}`);

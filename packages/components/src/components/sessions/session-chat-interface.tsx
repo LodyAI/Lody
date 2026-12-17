@@ -741,13 +741,6 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   projectIconGlyph: { width: 'calc(var(--spacing) * 3.5)', height: 'calc(var(--spacing) * 3.5)' },
-  projectIconAvatar: {
-    display: 'block',
-    width: '16px',
-    height: '16px',
-    borderRadius: '9999px',
-    objectFit: 'cover',
-  },
   projectTitle: {
     overflow: 'hidden',
     fontWeight: 500,

@@ -22,6 +22,7 @@ const USER_PROFILE_TIMEOUT_MS = 60_000;
 const USER_DISPLAY_NAME_TIMEOUT_MS = 2_500;
 const USER_PROFILE_CACHE_TTL_MS = 5 * 60_000;
 const USER_PROFILE_STALE_RETRY_BACKOFF_MS = 15_000;
+const USER_DISPLAY_NAME_CACHE_MAX_ENTRIES = 500;
 
 const trimNonEmpty = (value?: string | null): string | undefined => {
   const trimmed = value?.trim();
@@ -204,6 +205,15 @@ export class SessionUserResolver {
         return existing?.settledValue;
       });
     entry.promise = request;
+    if (
+      !this.displayNameCache.has(normalizedUserId) &&
+      this.displayNameCache.size >= USER_DISPLAY_NAME_CACHE_MAX_ENTRIES
+    ) {
+      const oldestKey = this.displayNameCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.displayNameCache.delete(oldestKey);
+      }
+    }
     this.displayNameCache.set(normalizedUserId, entry);
     return await request;
   }

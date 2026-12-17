@@ -28,7 +28,7 @@ import {
 import { useAtomValue, useStore } from 'jotai';
 import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
@@ -37,6 +37,7 @@ import {
   usePreferredPrMergeMethod,
 } from '@/components/sessions/pr-merge-method';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import {
   isGitHubOperationTokenConnectionLostError,
   withGitHubOperationTokenRetry,
@@ -141,7 +142,7 @@ export function useBotActionExecutor(options: {
   const store = useStore();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const currentUser = useAtomValue(userAtom);
+  const currentUserId = useWorkspaceLocalAccountId();
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const preferredMergeMethod = usePreferredPrMergeMethod();
   const acceptTasks = useAcceptBotTasks();
@@ -593,7 +594,7 @@ export function useBotActionExecutor(options: {
           (store.get(sessionMetaAtomFamily(getSessionRoomId(targetSessionId))) as
             | SessionMeta
             | undefined);
-        const userId = currentUser?.id ?? targetMeta?.userId;
+        const userId = currentUserId ?? targetMeta?.userId;
         if (!targetMeta || !userId) {
           onOpenTask(targetSessionId);
           return;
@@ -674,7 +675,7 @@ export function useBotActionExecutor(options: {
       addSessionHistory,
       commandRegistry,
       coordinatorSessionId,
-      currentUser?.id,
+      currentUserId,
       onOpenTask,
       onPrefillChildSession,
       onPrefillCoordinatorPrompt,

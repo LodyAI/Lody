@@ -3070,7 +3070,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
   it('publishes coordinator message bubbles and live status only inside an active coordinator turn', async () => {
     const ordinaryServer = buildLodyMcpServer();
-    const coordinatorServer = buildLodyMcpServer({ botTools: true });
+    const coordinatorServer = buildLodyMcpServer({ botTools: 'owner_primary' });
     const triggerServer = buildLodyMcpServer({ botTools: 'trigger' });
     const ordinaryClient = new Client({ name: 'ordinary-mcp-test', version: '1' });
     const coordinatorClient = new Client({ name: 'coordinator-mcp-test', version: '1' });
@@ -3182,18 +3182,23 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await triggerServer.close();
     }
 
-    const nonCoordinatorCall = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
-        markdown: 'Should not publish',
-      })
-    );
-    expect(nonCoordinatorCall.isError).toBe(true);
-    expect(JSON.stringify(nonCoordinatorCall.content)).toContain(
-      'available only inside a coordinator conversation'
+    await expect(
+      runWithDaemonWorkspace(daemon, () =>
+        executeDaemonSessionTool(context(), 'lody_bot_send_message', {
+          markdown: 'Should not publish',
+        })
+      )
+    ).rejects.toThrow(
+      'Tool "lody_bot_send_message" is not permitted in this session context (none)'
     );
 
     await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
       bot: { version: 1 },
+    });
+    const baseReadInvocation = daemon.readInvocation;
+    daemon.readInvocation = (id) => ({
+      ...baseReadInvocation(id),
+      requesterUserId: ownerUserId,
     });
     const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(sessionDoc);
@@ -5036,7 +5041,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       },
       {
         v: WORKSPACE_BOT_VERSION,
-        id: 'bot:spec:owner:rel' as BotId,
+        id: 'bot:specialist:synthetic-owner:rel' as BotId,
         ownerUserId,
         kind: 'specialist' as const,
         visibility: 'workspace' as const,
@@ -5051,7 +5056,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       },
       {
         v: WORKSPACE_BOT_VERSION,
-        id: 'bot:spec:owner:triage' as BotId,
+        id: 'bot:specialist:synthetic-owner:triage' as BotId,
         ownerUserId,
         kind: 'specialist' as const,
         visibility: 'private' as const,
@@ -5066,7 +5071,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       },
       {
         v: WORKSPACE_BOT_VERSION,
-        id: 'bot:spec:owner:old' as BotId,
+        id: 'bot:specialist:synthetic-owner:old' as BotId,
         ownerUserId,
         kind: 'specialist' as const,
         visibility: 'private' as const,
@@ -5080,7 +5085,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       },
       {
         v: WORKSPACE_BOT_VERSION,
-        id: 'bot:spec:other:1' as BotId,
+        id: 'bot:specialist:other-member:1' as BotId,
         ownerUserId: 'other-member',
         kind: 'specialist' as const,
         visibility: 'workspace' as const,
@@ -5119,7 +5124,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       isCurrent: true,
     });
     expect(allParsed.items[1]).toMatchObject({
-      botId: 'bot:spec:owner:rel',
+      botId: 'bot:specialist:synthetic-owner:rel',
       botKind: 'specialist',
       name: 'Release Bot',
       description: 'Own version releases and changelogs',
@@ -5148,7 +5153,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     const sharedOnlyParsed = JSON.parse(sharedOnlyRes.content[0]?.text ?? '{}');
     expect(sharedOnlyParsed.items).toHaveLength(1);
     expect(sharedOnlyParsed.items[0]).toMatchObject({
-      botId: 'bot:spec:other:1',
+      botId: 'bot:specialist:other-member:1',
       name: 'Teammate Bot',
       ownerUserId: 'other-member',
       isOwner: false,
@@ -5244,14 +5249,19 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       isArchived: false,
       createdAt: '2026-12-06T00:00:00.000Z',
     });
-    const ordinarySendRes = await runWithDaemonWorkspace(daemonWithNames, () =>
-      executeDaemonSessionTool({ ...context(), sessionId: ordinarySessionId }, 'lody_bot_request', {
-        action: 'send',
-        targetBotId: colleaguePrimaryId,
-        prompt: 'Asked from an ordinary coding session',
-      })
-    );
-    expect(ordinarySendRes.isError).toBe(true);
+    await expect(
+      runWithDaemonWorkspace(daemonWithNames, () =>
+        executeDaemonSessionTool(
+          { ...context(), sessionId: ordinarySessionId },
+          'lody_bot_request',
+          {
+            action: 'send',
+            targetBotId: colleaguePrimaryId,
+            prompt: 'Asked from an ordinary coding session',
+          }
+        )
+      )
+    ).rejects.toThrow('Tool "lody_bot_request" is not permitted in this session context (none)');
 
     const triggerSessionId = 'sess-trigger-bg' as SessionId;
     await manager.repo.upsertDocMeta(getSessionRoomId(triggerSessionId), {
@@ -5263,13 +5273,18 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       createdAt: '2026-12-06T00:00:00.000Z',
       bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:t1' },
     });
-    const triggerSendRes = await runWithDaemonWorkspace(daemonWithNames, () =>
-      executeDaemonSessionTool({ ...context(), sessionId: triggerSessionId }, 'lody_bot_request', {
-        action: 'send',
-        targetBotId: colleaguePrimaryId,
-        prompt: 'Should be rejected from trigger context',
-      })
-    );
-    expect(triggerSendRes.isError).toBe(true);
+    await expect(
+      runWithDaemonWorkspace(daemonWithNames, () =>
+        executeDaemonSessionTool(
+          { ...context(), sessionId: triggerSessionId },
+          'lody_bot_request',
+          {
+            action: 'send',
+            targetBotId: colleaguePrimaryId,
+            prompt: 'Should be rejected from trigger context',
+          }
+        )
+      )
+    ).rejects.toThrow('Tool "lody_bot_request" is not permitted in this session context (trigger)');
   });
 });

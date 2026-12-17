@@ -428,12 +428,18 @@ export function createFeishuConnectorPlugin(options?: {
 
       // Kick off the persistent long-connection without blocking caller indefinitely on retries;
       // initial connect errors surface through `onStatusChange` and `getRuntimeStatus()`.
-      void wsClient.start();
+      void wsClient.start().catch(() => {
+        // Connect failures are already surfaced through `onStatusChange` and `getRuntimeStatus()`.
+      });
 
       return {
         messenger,
-        ...(remoteBotName ? { remoteBotName } : {}),
-        ...(remoteBotOpenId ? { remoteBotId: remoteBotOpenId } : {}),
+        get remoteBotName() {
+          return remoteBotName;
+        },
+        get remoteBotId() {
+          return remoteBotOpenId;
+        },
         getRuntimeStatus: () => wsClient.getRuntimeStatus(),
         dispose: () => {
           disposed = true;

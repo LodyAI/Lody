@@ -1,7 +1,7 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
 import { BotTriggerService } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
-import { formatCloudWorkspaceUserDisplayName } from '@/session/session-user-resolver';
+import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
 import { makePluginApproval } from '../plugins/plugin-control-approval';
 import {
@@ -1590,8 +1590,8 @@ export class LodyFleet {
       let accessLost = false;
       let stopSchedules: (() => Promise<void>) | undefined;
       let stopAutomations: (() => Promise<void>) | undefined;
-      let stopCoordinatorTriggers: (() => void) | undefined;
-      let stopBotCollabRequests: (() => void) | undefined;
+      let stopCoordinatorTriggers: (() => void | Promise<void>) | undefined;
+      let stopBotCollabRequests: (() => void | Promise<void>) | undefined;
       let partialPoller: PrPollerWorkspaceHandle | undefined;
       const workspaceStartAt = Date.now();
       try {
@@ -1887,15 +1887,34 @@ export class LodyFleet {
             ],
           });
           startedLody.setBotTriggers?.(botTriggers);
+          stopCoordinatorTriggers = async () => {
+            startedLody.setBotTriggers?.(undefined);
+            await botTriggers?.dispose();
+          };
           botTriggers.start();
-          stopCoordinatorTriggers = () => botTriggers?.dispose();
         } catch (triggerInitErr) {
+          startedLody.setBotTriggers?.(undefined);
+          await Promise.resolve()
+            .then(() => botTriggers?.dispose())
+            .catch(() => undefined);
+          botTriggers = undefined;
+          stopCoordinatorTriggers = undefined;
           workspaceLogger.warn(
             `Coordinator triggers failed to initialize: ${formatErrorMessage(triggerInitErr)}`
           );
         }
         let botCollabRequests: BotCollabRequestService | undefined;
         try {
+          const collabUserResolver = new SessionUserResolver(
+            workspaceLogger,
+            workspace.id as WorkspaceId,
+            (targetUserId) =>
+              this.cloudPort.access.resolveWorkspaceUser({
+                workspaceId: workspace.id as WorkspaceId,
+                userId: targetUserId,
+              }),
+            this.userId
+          );
           botCollabRequests = new BotCollabRequestService({
             workspaceId: workspace.id as WorkspaceId,
             machineId: this.machineId,
@@ -1903,20 +1922,22 @@ export class LodyFleet {
             manager: startedLody.documentManager,
             logger: workspaceLogger,
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
-            resolveUserDisplayName: async (targetUserId) => {
-              const profile = await this.cloudPort.access
-                .resolveWorkspaceUser({
-                  workspaceId: workspace.id as WorkspaceId,
-                  userId: targetUserId,
-                })
-                .catch(() => null);
-              return formatCloudWorkspaceUserDisplayName(profile);
-            },
+            resolveUserDisplayName: (targetUserId) =>
+              collabUserResolver.resolveDisplayName(targetUserId),
           });
           startedLody.setBotCollabRequests?.(botCollabRequests);
+          stopBotCollabRequests = async () => {
+            startedLody.setBotCollabRequests?.(undefined);
+            await botCollabRequests?.dispose();
+          };
           void botCollabRequests.start();
-          stopBotCollabRequests = () => botCollabRequests?.dispose();
         } catch (collabInitErr) {
+          startedLody.setBotCollabRequests?.(undefined);
+          await Promise.resolve()
+            .then(() => botCollabRequests?.dispose())
+            .catch(() => undefined);
+          botCollabRequests = undefined;
+          stopBotCollabRequests = undefined;
           workspaceLogger.warn(
             `Bot collaboration request service failed to initialize: ${formatErrorMessage(collabInitErr)}`
           );
@@ -1965,9 +1986,23 @@ export class LodyFleet {
           const retained = lody;
           const owner = workspaceCleanupOwnerLegacy([
             async () => {
-              stopCoordinatorTriggers?.();
-              stopBotCollabRequests?.();
-              await stopAutomations?.();
+              retained.setBotTriggers?.(undefined);
+              retained.setBotCollabRequests?.(undefined);
+              const results = await Promise.allSettled([
+                Promise.resolve().then(() => stopCoordinatorTriggers?.()),
+                Promise.resolve().then(() => stopBotCollabRequests?.()),
+                Promise.resolve().then(() => stopAutomations?.()),
+              ]);
+              const rejected = results.filter(
+                (result): result is PromiseRejectedResult => result.status === 'rejected'
+              );
+              if (rejected.length === 1) throw rejected[0]!.reason;
+              if (rejected.length > 1) {
+                throw new AggregateError(
+                  rejected.map((result) => result.reason),
+                  'Failed disposing startup background services'
+                );
+              }
             },
             async () => {
               await stopSchedules?.();
@@ -2158,11 +2193,24 @@ export class LodyFleet {
     state.cleanupOwner ??= workspaceCleanupOwnerLegacy([
       async () => {
         state.lody.setBotTriggers?.(undefined);
-        state.botTriggers?.dispose();
         state.lody.setBotCollabRequests?.(undefined);
-        state.botCollabRequests?.dispose();
-        await state.automationsStart?.catch(() => undefined);
-        await state.automations?.dispose();
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() => state.botTriggers?.dispose()),
+          Promise.resolve().then(() => state.botCollabRequests?.dispose()),
+          Promise.resolve()
+            .then(() => state.automationsStart?.catch(() => undefined))
+            .then(() => state.automations?.dispose()),
+        ]);
+        const rejected = results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected'
+        );
+        if (rejected.length === 1) throw rejected[0]!.reason;
+        if (rejected.length > 1) {
+          throw new AggregateError(
+            rejected.map((result) => result.reason),
+            'Failed disposing workspace background services'
+          );
+        }
       },
       async () => {
         state.localProjectReconciliation?.stop.abort();

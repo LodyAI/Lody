@@ -22,7 +22,6 @@ import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
-import { Tooltip } from '@lody/ui/tooltip';
 import { useAtomValue } from 'jotai';
 import {
   ArrowDown,
@@ -107,6 +106,7 @@ import { useSessionSearch } from '@/components/sessions/session-search-context';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { writeTextToClipboard } from '@/lib/clipboard';
 import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 import { formatConversationTimestamp } from '@/lib/format-conversation-timestamp';
 import { toIntlLocale } from '@/lib/intl-locale';
@@ -121,6 +121,7 @@ import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { withClassName } from '@/lib/stylex';
 import { cn } from '@/lib/utils';
 import { useTheme } from '@/theme-provider';
+import { Tooltip } from '@/ui/armed-overlays';
 import {
   messageActionButtonTheme,
   messageActionInkTheme,
@@ -134,7 +135,7 @@ import {
   formatBotBubbleKey,
   resolveBotProactiveCard,
 } from './bot-action-engine';
-import { seedBotAvatarStreamSnapshot } from './bot-avatar-mood';
+import { isBotAvatarStreamSeeded, seedBotAvatarStreamSnapshot } from './bot-avatar-mood';
 import { BotBubbleAvatar } from './bot-bubble-avatar';
 import { BotChildAttentionCards } from './bot-child-attention-cards';
 import { useBotConversation } from './bot-conversation';
@@ -868,6 +869,10 @@ const triggerWakeStyles = stylex.create({
     fontSize: 12,
     cursor: 'pointer',
   },
+  eventChipStatic: {
+    backgroundColor: 'transparent',
+    cursor: 'default',
+  },
   eventChipText: {
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -1295,20 +1300,29 @@ export function BotTriggerWakeBanner({
       </div>
       {header.events.length > 0 ? (
         <div {...stylex.props(triggerWakeStyles.eventsList)}>
-          {header.events.map((ev, idx) => (
-            <button
-              key={`${ev.eventKind}:${idx}`}
-              type="button"
-              onClick={() => {
-                if (ev.url) void openExternalUrl(ev.url);
-              }}
-              {...stylex.props(triggerWakeStyles.eventChip)}
-            >
-              <span {...stylex.props(triggerWakeStyles.eventChipText)}>
-                {ev.label ? `${ev.label} · ${ev.title}` : ev.title}
-              </span>
-            </button>
-          ))}
+          {header.events.map((ev, idx) => {
+            const label = ev.label ? `${ev.label} · ${ev.title}` : ev.title;
+            const url = ev.url;
+            return url ? (
+              <button
+                key={`${ev.eventKind}:${idx}`}
+                type="button"
+                onClick={() => {
+                  void openExternalUrl(url);
+                }}
+                {...stylex.props(triggerWakeStyles.eventChip)}
+              >
+                <span {...stylex.props(triggerWakeStyles.eventChipText)}>{label}</span>
+              </button>
+            ) : (
+              <div
+                key={`${ev.eventKind}:${idx}`}
+                {...stylex.props(triggerWakeStyles.eventChip, triggerWakeStyles.eventChipStatic)}
+              >
+                <span {...stylex.props(triggerWakeStyles.eventChipText)}>{label}</span>
+              </div>
+            );
+          })}
         </div>
       ) : null}
     </div>
@@ -1731,6 +1745,16 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   const coordinatorUserReactions = useContext(BotUserReactionsContext);
   const rpcDeliveredTurns = useAtomValue(rpcDeliveredTurnsAtom);
   const [didCopy, setDidCopy] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    },
+    []
+  );
 
   const timestampLabel = formatConversationTimestamp(message.timestamp, {
     locale: toIntlLocale(i18n?.resolvedLanguage ?? i18n?.language),
@@ -1766,11 +1790,16 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   const handleCopy = async () => {
     const text = getCopyTextFromMessageItems(message.items, copyWorkspaceId);
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setDidCopy(true);
-      window.setTimeout(() => setDidCopy(false), 1500);
-    } catch {}
+    const ok = await writeTextToClipboard(text);
+    if (!ok) return;
+    setDidCopy(true);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setDidCopy(false);
+    }, 1500);
   };
 
   return (
@@ -1807,7 +1836,13 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
           {timestampLabel ? (
             <span {...stylex.props(conversationSurface.metadataTimestamp)}>{timestampLabel}</span>
           ) : null}
-          <span title={isDelivered ? 'Delivered' : 'Sending'}>
+          <span
+            title={
+              isDelivered
+                ? t('sessions.sendStatus.delivered', 'Delivered')
+                : t('sessions.sendStatus.sendingWithoutSize', 'Sending')
+            }
+          >
             {isDelivered ? (
               <CheckCircle2 {...stylex.props(styles.iconSm, styles.iconPrimary)} strokeWidth={2} />
             ) : (
@@ -1908,7 +1943,9 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
                   </Button>
                 }
               />
-              <Tooltip.Content>{didCopy ? 'Copied' : 'Copy message'}</Tooltip.Content>
+              <Tooltip.Content>
+                {didCopy ? t('common.copied', 'Copied') : 'Copy message'}
+              </Tooltip.Content>
             </Tooltip.Root>
           </Tooltip.Provider>
           {coordinator?.onReplyToBubble ? (
@@ -2285,7 +2322,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     const avatarScopeKey = coordinator?.activeThreadRootId
       ? `${sessionId}:thread:${coordinator.activeThreadRootId}`
       : `${sessionId}:main`;
-    useMemo(() => {
+    useEffect(() => {
+      if (isBotAvatarStreamSeeded(avatarScopeKey)) {
+        return;
+      }
       seedBotAvatarStreamSnapshot(
         avatarScopeKey,
         items.flatMap((entry) => (entry.type === 'message' ? [entry.message] : [])),

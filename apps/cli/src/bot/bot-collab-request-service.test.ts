@@ -97,6 +97,7 @@ function createTestHarness(workspaceId: WorkspaceId) {
       const prev = docMetas.get(roomId)?.meta ?? {};
       docMetas.set(roomId, { meta: { ...prev, ...patch } });
     },
+    flush: async () => {},
   };
 
   const manager = {
@@ -866,7 +867,7 @@ describe('BotCollabRequestService', () => {
     expect(enqueueSessionCheck).toHaveBeenCalledWith(bobPrimarySessionId);
 
     // Simulating a restart after the wake turn was persisted in history (with or without `mq`) must not wake again.
-    bobService.dispose();
+    await bobService.dispose();
     const bobMeta = fixture.docMetas.get(getSessionRoomId(bobPrimarySessionId))
       ?.meta as SessionMeta;
     const bobBackend = await createSessionBackend(bobDoc, bobMeta);

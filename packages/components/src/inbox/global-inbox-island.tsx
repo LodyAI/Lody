@@ -22,7 +22,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@lody/views/lib/cn';
 import { commands, formatKeyBinding, type ShortcutCommandId } from '@/lib/commands';
@@ -916,18 +916,26 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
   const handleRunAction = (itemId: string, action: InboxAction) => {
     const key = `${itemId}:${action.id}`;
     setBusyActionKey(key);
-    Promise.resolve(action.onExecute()).finally(() => {
-      setBusyActionKey((prev) => (prev === key ? null : prev));
-    });
+    Promise.resolve(action.onExecute())
+      .catch((error: unknown) => {
+        console.error('Failed to execute inbox action', error);
+      })
+      .finally(() => {
+        setBusyActionKey((prev) => (prev === key ? null : prev));
+      });
   };
 
   const handleDismissItem = (item: InboxItem) => {
     if (!item.onDismiss) return;
     const key = `${item.id}:__dismiss__`;
     setBusyActionKey(key);
-    Promise.resolve(item.onDismiss()).finally(() => {
-      setBusyActionKey((prev) => (prev === key ? null : prev));
-    });
+    Promise.resolve(item.onDismiss())
+      .catch((error: unknown) => {
+        console.error('Failed to dismiss inbox item', error);
+      })
+      .finally(() => {
+        setBusyActionKey((prev) => (prev === key ? null : prev));
+      });
   };
 
   if (!isOpen) {
@@ -1318,8 +1326,9 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
 }
 
 function useInboxToggleBinding(id: ShortcutCommandId): string | null {
+  const subscribe = useCallback((onChange: () => void) => commands.subscribe(onChange), []);
   const binding = useSyncExternalStore(
-    (onChange) => commands.subscribe(onChange),
+    subscribe,
     () => commands.getKeybindingsFor(id)[0] ?? '',
     () => ''
   );

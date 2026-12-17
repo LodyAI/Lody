@@ -883,7 +883,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     const contextMeta = [...metaMap.values()].find(
       (m) =>
         isBotBackgroundContextSession(m) &&
-        m.bot?.contextKey === 'trigger:trg_bot_survives_reset:gh:77'
+        m.bot?.contextKey === 'trigger:trg_bot_survives_reset:gh:LodyAI/Lody#77'
     )!;
     expect(contextMeta).toBeDefined();
     expect(contextMeta.bot?.botId).toBe(botId);
@@ -1868,9 +1868,9 @@ describe('BotTriggerService & pluggable connectors', () => {
     h.advanceBy(11_000);
     await h.service.runPass();
 
-    const ctx101 = h.findTriggerContextSession('trg_pr_parallel', 'gh:101');
-    const ctx102 = h.findTriggerContextSession('trg_pr_parallel', 'gh:102');
-    const ctx103Before = h.findTriggerContextSession('trg_pr_parallel', 'gh:103');
+    const ctx101 = h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#101');
+    const ctx102 = h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#102');
+    const ctx103Before = h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#103');
     expect(ctx101).toBeDefined();
     expect(ctx102).toBeDefined();
     expect(ctx101!.id).not.toBe(ctx102!.id);
@@ -1893,7 +1893,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       'workflow_run.failed',
     ]);
     // Still capped at 2 active contexts; PR #103 remains queued until one settles.
-    expect(h.findTriggerContextSession('trg_pr_parallel', 'gh:103')).toBeUndefined();
+    expect(h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#103')).toBeUndefined();
 
     // Settle PR #102 -> concurrency slot opens and next runPass() dispatches PR #103 immediately!
     const ctx102Doc = await h.manager.getOrCreateSessionDoc(ctx102!.id);
@@ -1916,7 +1916,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
 
     await h.service.runPass();
-    const ctx103After = h.findTriggerContextSession('trg_pr_parallel', 'gh:103');
+    const ctx103After = h.findTriggerContextSession('trg_pr_parallel', 'gh:LodyAI/Lody#103');
     expect(ctx103After).toBeDefined();
     expect(ctx103After!.id).not.toBe(ctx101!.id);
     expect(ctx103After!.id).not.toBe(ctx102!.id);

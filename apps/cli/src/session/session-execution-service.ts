@@ -2,6 +2,7 @@ import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-tur
 import {
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
+  readSessionBotContextKind,
   resolveProjectFromSessionMeta,
 } from '@lody/shared';
 import { assertBotSessionExecutionAccess, resolveBotSessionBootstrap } from '@/bot/bot-catalog';
@@ -8162,7 +8163,10 @@ export class SessionExecutionService {
         modelId: acpSessionConfig.modelId,
         configOptionValues: acpSessionConfig.configOptionValues,
         memory: acpSessionConfig.memory,
-        mcpServerIds: acpSessionConfig.mcpServerIds ?? [...restoreBotBootstrap.defaultMcpServerIds],
+        mcpServerIds:
+          readSessionBotContextKind(meta) === 'collab_request'
+            ? []
+            : (acpSessionConfig.mcpServerIds ?? [...restoreBotBootstrap.defaultMcpServerIds]),
         customAcp: restoreTarget.customAcp,
         runtimeOverrides: restoreTarget.runtimeOverrides,
         magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
@@ -9262,7 +9266,10 @@ export class SessionExecutionService {
       modelId: acpSessionConfig.modelId,
       configOptionValues: acpSessionConfig.configOptionValues,
       memory: acpSessionConfig.memory,
-      mcpServerIds: acpSessionConfig.mcpServerIds ?? [...createBotBootstrap.defaultMcpServerIds],
+      mcpServerIds:
+        readSessionBotContextKind(existingMeta) === 'collab_request'
+          ? []
+          : (acpSessionConfig.mcpServerIds ?? [...createBotBootstrap.defaultMcpServerIds]),
       agentConfigId: acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId,
       customAcp: acpSessionConfig.customAcp,
       runtimeOverrides: acpSessionConfig.runtimeOverrides,

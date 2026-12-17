@@ -80,6 +80,8 @@ export const buildDirectChildCompletionOperationId = (
     .slice(0, 32)}`;
 
 export class InboxSqlite {
+  private operationsTablePresent = false;
+
   constructor(
     private readonly db: Database.Database,
     private readonly now: () => string = () => new Date().toISOString(),
@@ -1060,9 +1062,12 @@ export class InboxSqlite {
     ).value;
   }
   private hasOperationsTable(): boolean {
-    return Boolean(
+    if (this.operationsTablePresent) return true;
+    const exists = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'").get()
     );
+    if (exists) this.operationsTablePresent = true;
+    return exists;
   }
   private available(s: InboxScope, watermark: number, automatic: boolean): InboxMember[] {
     const joinOps = this.hasOperationsTable();

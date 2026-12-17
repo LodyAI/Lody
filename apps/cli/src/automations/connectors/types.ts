@@ -37,7 +37,7 @@ export interface ConnectorHostContext {
   readonly userId: string;
   resolveCredential(
     authKind: ConnectorAuthKind,
-    scope: string
+    scope?: string
   ): Promise<ResolvedConnectorCredential | null>;
   invalidateCredential(
     authKind: ConnectorAuthKind,
@@ -186,6 +186,8 @@ export interface ConnectorConnectionStartArgs<
 export interface ConnectorPollResult<TCursor = Record<string, unknown>> {
   readonly events: NormalizedTriggerEvent[];
   readonly nextCursor: TCursor;
+  readonly retryAfterMs?: number;
+  readonly partialError?: string;
 }
 
 export interface ConnectorPushHandle {

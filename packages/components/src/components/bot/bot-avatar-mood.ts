@@ -87,11 +87,28 @@ type StreamPlaybackScopeState = {
 };
 
 const LIVE_BUBBLE_FRESHNESS_WINDOW_MS = 2500;
+const MAX_PLAYBACK_SCOPES = 100;
+const MAX_SETTLED_BUBBLE_KEYS_PER_SCOPE = 1000;
 const playbackScopes = new Map<string, StreamPlaybackScopeState>();
+
+const addSettledBubbleKey = (settled: Set<string>, bubbleKey: string): void => {
+  if (settled.has(bubbleKey)) return;
+  while (settled.size >= MAX_SETTLED_BUBBLE_KEYS_PER_SCOPE) {
+    const oldest = settled.values().next();
+    if (oldest.done) break;
+    settled.delete(oldest.value);
+  }
+  settled.add(bubbleKey);
+};
 
 const ensurePlaybackScope = (scopeKey: string, nowMs: number): StreamPlaybackScopeState => {
   let state = playbackScopes.get(scopeKey);
   if (!state) {
+    while (playbackScopes.size >= MAX_PLAYBACK_SCOPES) {
+      const oldest = playbackScopes.keys().next();
+      if (oldest.done) break;
+      playbackScopes.delete(oldest.value);
+    }
     state = {
       mountedAtMs: nowMs,
       seededReady: false,
@@ -101,6 +118,11 @@ const ensurePlaybackScope = (scopeKey: string, nowMs: number): StreamPlaybackSco
   }
   return state;
 };
+
+/** Returns `true` when `scopeKey` has already completed its ready-window seed. */
+export function isBotAvatarStreamSeeded(scopeKey: string): boolean {
+  return playbackScopes.get(scopeKey)?.seededReady === true;
+}
 
 /**
  * Mark pre-existing historical bubbles in a conversation view as settled so
@@ -126,7 +148,7 @@ export function seedBotAvatarStreamSnapshot(
         typeof item.createdAt === 'number' &&
         item.createdAt >= scope.mountedAtMs - LIVE_BUBBLE_FRESHNESS_WINDOW_MS;
       if (!isFreshLiveBubble) {
-        scope.settledBubbleKeys.add(`${message.id}:${item.id}`);
+        addSettledBubbleKey(scope.settledBubbleKeys, `${message.id}:${item.id}`);
       }
     }
   }
@@ -150,7 +172,7 @@ export function claimBotBubbleAvatarPlayback(
   if (scope.settledBubbleKeys.has(bubbleKey)) {
     return false;
   }
-  scope.settledBubbleKeys.add(bubbleKey);
+  addSettledBubbleKey(scope.settledBubbleKeys, bubbleKey);
   if (typeof createdAt !== 'number') {
     return false;
   }

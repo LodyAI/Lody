@@ -80,14 +80,24 @@ export const BotBubbleAvatar = memo(function BotBubbleAvatar({
 }: BotBubbleAvatarProps) {
   const customAvatarUrl = avatarUrl?.trim() || null;
   const mood = useMemo(() => inferBotBubbleMood(entry), [entry]);
-  const [shouldAnimate, setShouldAnimate] = useState<boolean>(() => {
-    if (customAvatarUrl || prefersReducedMotion()) {
-      return false;
-    }
-    return claimBotBubbleAvatarPlayback(scopeKey, bubbleKey, createdAt);
-  });
+  const [shouldAnimate, setShouldAnimate] = useState(false);
   const [svgVisible, setSvgVisible] = useState(false);
   const lottieHostRef = useRef<HTMLDivElement | null>(null);
+  const playbackKey = customAvatarUrl ? null : `${scopeKey}\0${bubbleKey}`;
+  const lastPlaybackKeyRef = useRef<string | null>(playbackKey);
+
+  useEffect(() => {
+    if (lastPlaybackKeyRef.current !== playbackKey) {
+      lastPlaybackKeyRef.current = playbackKey;
+      setShouldAnimate(false);
+    }
+    if (!playbackKey || prefersReducedMotion()) {
+      return;
+    }
+    if (claimBotBubbleAvatarPlayback(scopeKey, bubbleKey, createdAt)) {
+      setShouldAnimate(true);
+    }
+  }, [bubbleKey, createdAt, playbackKey, scopeKey]);
 
   useEffect(() => {
     if (customAvatarUrl || !shouldAnimate) {

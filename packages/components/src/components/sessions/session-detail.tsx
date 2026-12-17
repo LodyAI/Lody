@@ -681,20 +681,6 @@ type ViewerTab =
       label: string;
     }
   | {
-      id: string;
-      type: 'pr';
-      repoFullName: string;
-      prNumber: number;
-      ownerSessionId?: SessionId | null;
-      label: string;
-    }
-  | {
-      id: string;
-      type: 'url';
-      url: string;
-      label: string;
-    }
-  | {
       /** A message attachment: bytes come from the attachment store, not a workspace path. */
       id: string;
       type: 'attachment';
@@ -704,16 +690,8 @@ type ViewerTab =
       label: string;
     };
 
-const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' | 'pr' | 'url' =>
-  tabId.startsWith('file:')
-    ? 'file'
-    : tabId.startsWith('attachment:')
-      ? 'attachment'
-      : tabId.startsWith('pr:')
-        ? 'pr'
-        : tabId.startsWith('url:')
-          ? 'url'
-          : 'diff';
+const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' =>
+  tabId.startsWith('file:') ? 'file' : tabId.startsWith('attachment:') ? 'attachment' : 'diff';
 
 type SessionDetailOpenFileOptions = {
   /** Analytics only. */
@@ -871,11 +849,6 @@ const detailStyles = stylex.create({
   fillNoShrink: {
     height: '100%',
     flexShrink: 0,
-  },
-  panelToolbarHost: {
-    display: 'flex',
-    height: '100%',
-    alignItems: 'center',
   },
   background: {
     backgroundColor: 'hsl(var(--background))',
@@ -1139,18 +1112,6 @@ const areViewerTabsEquivalent = (prev: ViewerTab, next: ViewerTab): boolean => {
       prev.focusRequestSeq === next.focusRequestSeq &&
       areStringArraysEqual(prev.filePaths, next.filePaths)
     );
-  }
-
-  if (prev.type === 'pr' && next.type === 'pr') {
-    return (
-      prev.repoFullName === next.repoFullName &&
-      prev.prNumber === next.prNumber &&
-      prev.ownerSessionId === next.ownerSessionId
-    );
-  }
-
-  if (prev.type === 'url' && next.type === 'url') {
-    return prev.url === next.url;
   }
 
   return false;
@@ -6020,10 +5981,8 @@ const SessionDetail = ({
         : activeTabSessionId;
     const isPersistableViewerTab = (
       tab: ViewerTab
-    ): tab is Exclude<ViewerTab, { type: 'attachment' | 'pr' | 'url' }> =>
+    ): tab is Exclude<ViewerTab, { type: 'attachment' }> =>
       tab.type !== 'attachment' &&
-      tab.type !== 'pr' &&
-      tab.type !== 'url' &&
       !(tab.type === 'file' && Boolean(tab.ownerSessionId)) &&
       isPersistableSidePanelSelection(tab.type);
     const persistableViewerTabs = viewerTabs.filter(isPersistableViewerTab);
@@ -6036,7 +5995,7 @@ const SessionDetail = ({
         : activeSidebarTab;
     writeStoredLastActiveTabState(sessionId, {
       sessionTabId: persistedSessionTabId,
-      // Attachment, owned-session file, PR, and URL tabs are not restored across reloads.
+      // Attachment and owned-session file tabs are not restored across reloads.
       viewerTab: persistableActiveViewerTab,
       viewerTabs: persistableViewerTabs,
       sidePanel: {
@@ -7107,16 +7066,7 @@ const SessionDetail = ({
         }}
         className={className}
       />
-    ) : tab.type === 'pr' ? (
-      <PrTabContainer
-        repoFullName={tab.repoFullName}
-        prNumber={tab.prNumber}
-        sessionId={tab.ownerSessionId ?? null}
-        actionSessionId={tab.ownerSessionId ?? null}
-        visible={active}
-        className={className}
-      />
-    ) : tab.type === 'url' ? null : (
+    ) : (
       <SessionConversationDiffPanel
         active={active}
         sessionId={activeSession.id}
@@ -8491,30 +8441,6 @@ const SessionDetail = ({
           const externalHistoryProviderLabel = externalHistoryRefresh
             ? getExternalHistoryProviderLabel(externalHistoryRefresh.provider)
             : undefined;
-          const chatSurface = (
-            <SessionChatSurface
-              {...getSharedChatSurfaceProps(tabSession, isActive)}
-              paintSessionMentionOverlay={false}
-              isChildTab={tabSession.id !== sessionId}
-              isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
-              externalHistoryProviderLabel={externalHistoryProviderLabel}
-              messageFileDiffEntriesByTurn={
-                tabSession.id === activeSessionTabId ? messageFileDiffEntriesByTurn : undefined
-              }
-              onOpenBrowser={
-                previewAllowed ? () => handleOpenBrowser(tabSession.id, true) : undefined
-              }
-              changesDiffStat={changesDiffStat}
-              onForkLastAssistant={
-                canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
-                  ? (turnId, destination, draft) =>
-                      handleForkDestination(tabSession, turnId, destination, draft)
-                  : undefined
-              }
-              forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
-              forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
-            />
-          );
           return (
             <div
               key={tabSession.id}
@@ -8527,7 +8453,28 @@ const SessionDetail = ({
               }
               aria-hidden={!isActive}
             >
-              {chatSurface}
+              <SessionChatSurface
+                {...getSharedChatSurfaceProps(tabSession, isActive)}
+                paintSessionMentionOverlay={false}
+                isChildTab={tabSession.id !== sessionId}
+                isExternalHistoryRefreshing={externalHistoryRefresh !== undefined}
+                externalHistoryProviderLabel={externalHistoryProviderLabel}
+                messageFileDiffEntriesByTurn={
+                  tabSession.id === activeSessionTabId ? messageFileDiffEntriesByTurn : undefined
+                }
+                onOpenBrowser={
+                  previewAllowed ? () => handleOpenBrowser(tabSession.id, true) : undefined
+                }
+                changesDiffStat={changesDiffStat}
+                onForkLastAssistant={
+                  canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
+                    ? (turnId, destination, draft) =>
+                        handleForkDestination(tabSession, turnId, destination, draft)
+                    : undefined
+                }
+                forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
+                forkingAssistantMessageId={forkController.getForkingTurnId(tabSession.id)}
+              />
             </div>
           );
         })}
@@ -8729,7 +8676,7 @@ const SessionDetail = ({
           visualAnnotationReferenceKeysBySession[activeSession.id],
           closedConversationIds.has(activeSession.id),
         ];
-      } else if (displayedViewerTab.type === 'diff') {
+      } else {
         const isBaseDiff = (displayedViewerTab.mode ?? 'conversation') === 'base';
         const needsFileProvider =
           isBaseDiff || canOpenHistoricalDiffs || activeSessionFileProviderRequested;
@@ -8744,8 +8691,6 @@ const SessionDetail = ({
           needsFileProvider ? activeSessionFileProvider : null,
           needsFileProvider ? activeSessionFileProviderPending : false,
         ];
-      } else {
-        contentDeps = [displayedViewerTab, activeSession.id];
       }
     } else {
       switch (kind) {

@@ -516,6 +516,11 @@ const TRANSITION_COLORS = {
 } as const;
 
 const viewStyles = stylex.create({
+  botMessageBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 10,
+  },
   userBubbleReactionAnchor: {
     display: 'flex',
     flexDirection: 'column',
@@ -9615,7 +9620,7 @@ const renderAssistantContent = (
       return null;
     case 'bot_message':
       return (
-        <div className="flex flex-col gap-2.5">
+        <div {...stylex.props(viewStyles.botMessageBody)}>
           {content.body.trim().length > 0 ? (
             <MarkdownBlock
               text={content.body}
@@ -10662,7 +10667,7 @@ const renderUserContent = (
       return null;
     case 'bot_message':
       return (
-        <div className="flex flex-col gap-2.5">
+        <div {...stylex.props(viewStyles.botMessageBody)}>
           {content.body.trim().length > 0 ? (
             <MarkdownBlock
               text={content.body}

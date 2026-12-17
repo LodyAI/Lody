@@ -117,6 +117,7 @@ import {
   type TurnIndexRow,
 } from '@/lib/conversation-view';
 import { resolveHistoryLiveSync } from '@/components/ai-gui/assistant-turn-timing';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
 import {
@@ -289,6 +290,7 @@ export const BotChatSurface = memo(
     const { allBots: workspaceBots } = useWorkspaceBotsCatalog();
     const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
     const currentUser = useAtomValue(userAtom);
+    const currentUserId = useWorkspaceLocalAccountId();
     const browserOnline = useAtomValue(browserOnlineAtom);
     const localMachineId = useAtomValue(localMachineIdAtom);
     const conversationFontSize = useAtomValue(conversationFontSizeAtom);
@@ -586,8 +588,7 @@ export const BotChatSurface = memo(
     );
 
     const liveSessionPresence = useAtomValue(sessionLivePresenceAtomFamily(session.id));
-    const liveSessionStatus: SessionStatus | null =
-      liveSessionPresence?.status ?? session.status ?? null;
+    const liveSessionStatus: SessionStatus | null = liveSessionPresence?.status ?? null;
     const isSessionActive = isSessionStatusActive(liveSessionStatus);
     const isFinalizing = isSessionFinalizing(liveSessionStatus);
 
@@ -663,8 +664,7 @@ export const BotChatSurface = memo(
       (hasPendingPermissionRequest(liveSessionStatus ?? undefined, permissionSessionHistory) ||
         isAwaitingQuestion);
 
-    const pendingSenderUserId =
-      (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ?? currentUser?.id ?? null;
+    const pendingSenderUserId = currentUserId;
     const pendingSender = useWorkspaceSenderProfile({
       userId: pendingSenderUserId,
       workspaceId,
@@ -977,10 +977,7 @@ export const BotChatSurface = memo(
         try {
           const { delivery } = options;
           const { inputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
-          const derivedUserId =
-            (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
-            currentUser?.id ??
-            session.userId;
+          const derivedUserId = currentUserId ?? session.userId;
 
           const pendingHistoryEntry = buildDraftUserHistoryEntry(
             {
@@ -1048,11 +1045,10 @@ export const BotChatSurface = memo(
         addSessionHistory,
         buildTurnInputConfig,
         currentUser,
+        currentUserId,
         requestSessionCancel,
         requestSessionDispatch,
         requestSessionSteer,
-        runtime?.accountId,
-        runtime?.contentMode,
         session.id,
         session.machineId,
         session.userId,
@@ -1074,10 +1070,7 @@ export const BotChatSurface = memo(
       ): Promise<boolean> => {
         try {
           const { queuedInputConfig, onAccepted } = buildTurnInputConfig(inputBlocks, options);
-          const derivedUserId =
-            (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
-            currentUser?.id ??
-            session.userId;
+          const derivedUserId = currentUserId ?? session.userId;
           const userTurnId = uuidv4();
           await pushMessageQueue(
             {
@@ -1102,9 +1095,8 @@ export const BotChatSurface = memo(
       [
         buildTurnInputConfig,
         currentUser,
+        currentUserId,
         pushMessageQueue,
-        runtime?.accountId,
-        runtime?.contentMode,
         session.project,
         session.userId,
         t,
@@ -1430,6 +1422,7 @@ export const BotChatSurface = memo(
                         botProfile ? <BotConversationEmptyState profile={botProfile} /> : undefined
                       }
                       trailingContent={pendingMessages.trailingContent}
+                      localUserMessages={pendingMessages.localUserMessages}
                       onNavigateSession={onNavigateSession}
                       onVisibleTurnRangeChange={onVisibleTurnRangeChange}
                       conversationFontSize={conversationFontSize}
@@ -1466,8 +1459,7 @@ export const BotChatSurface = memo(
                           (member) => member.userId === sessionMachine.ownerUserId
                         )?.name,
                         isOwn:
-                          Boolean(currentUser?.id) &&
-                          sessionMachine.ownerUserId === currentUser?.id,
+                          Boolean(currentUserId) && sessionMachine.ownerUserId === currentUserId,
                         isCurrent: localMachineId ? isLocalSession : undefined,
                         onlineStatus: sessionMachineOnlineStatus,
                         cloud: sessionCloudDisplay,

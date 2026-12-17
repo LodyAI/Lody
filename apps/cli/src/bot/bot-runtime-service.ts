@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import {
   getServerNow,
   getSessionRoomId,
@@ -6,7 +5,6 @@ import {
   isBotSession,
   isFreshLodyPresenceState,
   isLoroRepoDocDeleted,
-  normalizeSessionTurnInputConfig,
   type MachineId,
   type SessionId,
   type SessionInputBlock,
@@ -18,7 +16,7 @@ import type {
   BotTriggerTurnOutcomeInput,
 } from '@/automations/connectors/service';
 import type { BotCollabRequestService } from './bot-collab-request-service';
-import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
+import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 import { classifyMachinePresence } from '@/commands/session-machine-presence';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import {
@@ -134,67 +132,18 @@ export class BotRuntimeService {
         return buildChildTurnWatchdogSnapshot(assistantTurn, meta);
       },
       dispatchWake: async ({ coordinator, payload, prompt }) => {
-        const cliType = coordinator.cliType;
-        const agentType = coordinator.agentType;
-        if (!cliType || !agentType || !coordinator.userId) return;
-
-        const doc = await deps.workspaceDocument.getOrCreateSessionDoc(coordinator.id);
-        const backend = await createSessionBackend(doc, coordinator);
-        const historyCount = await backend.readHistoryCount();
-        const recentRows = await backend.readHistoryDirectory(
-          Math.max(0, historyCount - 12),
-          historyCount
-        );
-        const defaults = resolveTurnDispatchDefaultsFromHistory(
-          recentRows.flatMap((entry) =>
-            entry.scalars?.role === 'user'
-              ? [
-                  {
-                    role: 'user' as const,
-                    inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
-                  },
-                ]
-              : []
-          ),
-          coordinator
-        );
-        const now = getServerNow();
-        const wakeUserTurnId = crypto.randomUUID();
-        const acpSessionConfig = {
-          ...normalizeSessionTurnInputConfig(defaults),
-          prompt,
-          inputBlocks: [{ type: 'text' as const, text: prompt }],
-          cliType,
-          agentType,
-          ...(coordinator.acpSessionId ? { resume: coordinator.acpSessionId } : {}),
-        };
-        const e2eeIntent = deps.workspaceDocument.isEncryptedWorkspace()
-          ? await deps.workspaceDocument.signMachineInput({
-              sessionId: coordinator.id,
-              targetMachineId: deps.machineId,
-              userTurnId: wakeUserTurnId,
-              inputConfig: acpSessionConfig,
-            })
-          : undefined;
-        await doc.pushMessageQueue({
-          task: prompt,
+        if (!coordinator.cliType || !coordinator.agentType || !coordinator.userId) return;
+        await enqueueBotSessionTurn({
+          manager: deps.workspaceDocument,
+          sessionId: coordinator.id,
+          machineId: deps.machineId,
+          meta: coordinator,
           userId: coordinator.userId,
-          userTurnId: wakeUserTurnId,
+          prompt,
           operationId: `watchdog:${payload.childSessionId}:${payload.userTurnId}:${payload.reason}`,
-          timestamp: new Date(now).toISOString(),
-          isEditing: false,
-          editingStartedAt: undefined,
-          project: coordinator.project,
-          acpSessionConfig,
-          e2eeIntent,
+          now: getServerNow(),
+          enqueueSessionCheck: deps.enqueueSessionCheck,
         });
-        if (doc.handle) {
-          const updatedAt = Math.max(now, (coordinator.messageQueueUpdatedAt ?? 0) + 1);
-          await deps.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(coordinator.id), {
-            messageQueueUpdatedAt: updatedAt,
-          } as Partial<SessionMeta>);
-        }
-        deps.enqueueSessionCheck(coordinator.id);
       },
     });
   }

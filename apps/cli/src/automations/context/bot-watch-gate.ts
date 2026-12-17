@@ -1,7 +1,7 @@
 import {
   deriveSessionPullRequestReadiness,
+  isFreshLodyPresenceState,
   isSessionOwnedByBotWorkItems,
-  LODY_PRESENCE_TTL_MS,
   resolveBotWorkItemNumbers,
   resolveEffectiveWorkItemId,
   resolveSessionPullRequests,
@@ -86,7 +86,7 @@ function collectOwnerViewedSessionIds(
     if (
       state.kind === 'session-viewing' &&
       state.userId === ownerUserId &&
-      now - state.updatedAt <= LODY_PRESENCE_TTL_MS
+      isFreshLodyPresenceState(state, now)
     ) {
       viewed.add(state.sessionId);
     }
@@ -129,7 +129,7 @@ export async function readBotWorkItemsSnapshot(args: {
   const viewedByOwner = collectOwnerViewedSessionIds(presenceStates, ownerUserId, now);
   const freshStatusBySessionId = new Map<string, string>();
   for (const state of Object.values(presenceStates)) {
-    if (state.kind === 'session' && now - state.updatedAt <= LODY_PRESENCE_TTL_MS) {
+    if (state.kind === 'session' && isFreshLodyPresenceState(state, now)) {
       freshStatusBySessionId.set(state.sessionId, state.status.type);
     }
   }

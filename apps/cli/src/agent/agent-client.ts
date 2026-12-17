@@ -2459,6 +2459,9 @@ export class AgentClient {
         capabilities,
         lodyCapabilities,
         clientIdentifier: grokClientIdentifier,
+        supportsSystemPrompt: readSystemPromptCapability(
+          initResponse.agentCapabilities?.sessionCapabilities
+        ),
       });
       this.transport = {
         kind: 'v1',

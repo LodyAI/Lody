@@ -8,6 +8,7 @@ import {
   resolveSessionConversationConfig,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  readSessionBotContextKind,
   SessionId,
   LEGACY_SESSION_HISTORY_BACKEND,
   sessionForkFailure,
@@ -28,7 +29,11 @@ import {
   resolveSessionMcpSelection,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
-import { resolveBotSessionBootstrap, type BotSessionBootstrap } from '@/bot/bot-catalog';
+import {
+  assertBotSessionExecutionAccess,
+  resolveBotSessionBootstrap,
+  type BotSessionBootstrap,
+} from '@/bot/bot-catalog';
 import { formatErrorMessage } from '@/utils/format-error';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
@@ -606,6 +611,16 @@ export class SessionForkService {
         'Archived sessions cannot be forked.'
       );
     }
+    try {
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        source,
+        executionRequester(spec)
+      );
+    } catch (error) {
+      return sessionForkFailure(spec, 'MACHINE_ACCESS_DENIED', formatErrorMessage(error));
+    }
     const sourceBusy = this.deps.isSourceBusy(sourceSessionId);
     const forkOrigin = resolveForkableAcpOrigin(source);
     if (!forkOrigin || !source.agentConfigId) {
@@ -864,7 +879,10 @@ export class SessionForkService {
       systemPrompt: botBootstrap.systemPrompt,
       exposeBotTools: botBootstrap.exposeBotTools,
       memory: resolveSessionConversationConfig(history).memory,
-      mcpServerIds: resolveSessionMcpSelection(history),
+      mcpServerIds:
+        readSessionBotContextKind(source) === 'collab_request'
+          ? []
+          : resolveSessionMcpSelection(history),
       customAcp: agentConfig.customAcp,
       runtimeOverrides: agentConfig.runtimeOverrides,
       magpieGatewayUrl: agentConfig.magpieGatewayUrl,
@@ -1201,7 +1219,6 @@ export class SessionForkService {
         ? { agentRoleId: source.agentRoleId, agentRoleRevision: source.agentRoleRevision }
         : {}),
       ...(spec.targetPlacement ? { childSessionPlacement: spec.targetPlacement } : {}),
-      ...(source.bot ? { bot: source.bot } : {}),
     };
 
     if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
@@ -1245,6 +1262,12 @@ export class SessionForkService {
       // in-flight ACP create immediately if local history import fails first.
       let acpFailedFirst = false;
       let historyTriggeredCancel = false;
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        source,
+        executionRequester(spec)
+      );
       const botBootstrap = await resolveBotSessionBootstrap(
         this.deps.workspaceDocument.repo,
         this.deps.workspaceId as WorkspaceId,
@@ -1452,6 +1475,12 @@ export class SessionForkService {
         preparedBranchName = prepared.branchName;
         outcome = { kind: 'deferred', pendingAcpFork: acpStrategy.pendingAcpFork };
       } else {
+        await assertBotSessionExecutionAccess(
+          this.deps.workspaceDocument.repo,
+          this.deps.workspaceId as WorkspaceId,
+          source,
+          executionRequester(spec)
+        );
         const botBootstrap = await resolveBotSessionBootstrap(
           this.deps.workspaceDocument.repo,
           this.deps.workspaceId as WorkspaceId,

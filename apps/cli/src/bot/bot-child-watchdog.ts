@@ -11,6 +11,7 @@ import {
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { Logger } from '@/utils/logger';
 
 export const DEFAULT_WATCHDOG_SCAN_INTERVAL_MS = 30_000;
@@ -167,6 +168,8 @@ export class BotChildWatchdog {
 
   private readonly tracked = new Map<string, TrackedChildTurnState>();
   private running = false;
+  private stopped = false;
+  private generation = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlightScan: Promise<void> | null = null;
 
@@ -189,19 +192,26 @@ export class BotChildWatchdog {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.stopped = false;
+    this.generation += 1;
     this.scheduleNextScan();
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.stopped = true;
+    this.generation += 1;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    if (this.inFlightScan) {
-      await this.inFlightScan.catch(() => undefined);
+    const pending = this.inFlightScan;
+    if (pending) {
+      await pending.catch(() => undefined);
     }
-    this.tracked.clear();
+    if (!this.running) {
+      this.tracked.clear();
+    }
   }
 
   private scheduleNextScan(): void {
@@ -209,21 +219,36 @@ export class BotChildWatchdog {
     this.timer = setTimeout(() => {
       this.timer = null;
       if (!this.running) return;
-      const run = this.scanOnce()
+      void this.scanOnce()
         .catch((error) => {
+          reportIfWasmFault(error);
           this.ports.logger.warn('[watchdog] Coordinator child liveness scan failed', error);
         })
         .finally(() => {
-          if (this.inFlightScan === run) this.inFlightScan = null;
           this.scheduleNextScan();
         });
-      this.inFlightScan = run;
     }, this.scanIntervalMs);
     this.timer.unref?.();
   }
 
-  async scanOnce(): Promise<void> {
+  scanOnce(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.inFlightScan) return this.inFlightScan;
+    const scanGeneration = this.generation;
+    const startedWhileRunning = this.running;
+    const isCancelled = () =>
+      this.stopped || this.generation !== scanGeneration || (startedWhileRunning && !this.running);
+    const run = this.runScanOnce(isCancelled).finally(() => {
+      if (this.inFlightScan === run) this.inFlightScan = null;
+    });
+    this.inFlightScan = run;
+    return run;
+  }
+
+  private async runScanOnce(isCancelled: () => boolean): Promise<void> {
+    if (isCancelled()) return;
     const allMetas = await this.ports.listSessionMetas();
+    if (isCancelled()) return;
     const coordinators = allMetas.filter(
       (meta) =>
         isBotSession(meta) &&
@@ -240,16 +265,25 @@ export class BotChildWatchdog {
 
     const activeKeys = new Set<string>();
     for (const coordinator of coordinators) {
+      if (isCancelled()) return;
       let rawWorkItems: unknown;
       try {
         rawWorkItems = await this.ports.readBotWorkItems(coordinator.id);
       } catch (error) {
+        reportIfWasmFault(error);
+        const prefix = `${coordinator.id}\0`;
+        for (const trackedKey of this.tracked.keys()) {
+          if (trackedKey.startsWith(prefix)) {
+            activeKeys.add(trackedKey);
+          }
+        }
         this.ports.logger.warn(
           `[watchdog] Failed to read work items for coordinator ${coordinator.id}`,
           error
         );
         continue;
       }
+      if (isCancelled()) return;
       const workItems = normalizeBotWorkItemsMap(rawWorkItems);
       const coordinatorBotId = readSessionBotId(coordinator);
       const activeChildren = allMetas.filter(
@@ -261,13 +295,15 @@ export class BotChildWatchdog {
       );
 
       for (const child of activeChildren) {
+        if (isCancelled()) return;
         const userTurnId = child.processingUserMsgId?.trim();
         if (!userTurnId) continue;
         const key = `${coordinator.id}\0${child.id}\0${userTurnId}`;
         activeKeys.add(key);
         try {
-          await this.evaluateChildTurn(coordinator, child, userTurnId, key);
+          await this.evaluateChildTurn(coordinator, child, userTurnId, key, isCancelled);
         } catch (error) {
+          reportIfWasmFault(error);
           this.ports.logger.warn(
             `[watchdog] Failed to evaluate child ${child.id} for coordinator ${coordinator.id}`,
             error
@@ -276,6 +312,7 @@ export class BotChildWatchdog {
       }
     }
 
+    if (isCancelled()) return;
     for (const key of this.tracked.keys()) {
       if (!activeKeys.has(key)) {
         this.tracked.delete(key);
@@ -287,8 +324,10 @@ export class BotChildWatchdog {
     coordinator: SessionMeta,
     child: SessionMeta,
     userTurnId: string,
-    key: string
+    key: string,
+    isCancelled: () => boolean
   ): Promise<void> {
+    if (isCancelled()) return;
     const now = this.now();
     let state = this.tracked.get(key);
     if (!state) {
@@ -327,6 +366,7 @@ export class BotChildWatchdog {
       }
     } else if (child.machineId) {
       const presence = await this.ports.readMachinePresence(child.machineId);
+      if (isCancelled()) return;
       if (presence === 'offline') {
         state.offlineSince ??= now;
         const offlineDuration = now - state.offlineSince;
@@ -345,6 +385,7 @@ export class BotChildWatchdog {
 
     const livenessDown = state.deadSince !== undefined || state.offlineSince !== undefined;
     const snapshot = await this.ports.readChildTurnSnapshot(child.id, userTurnId, child);
+    if (isCancelled()) return;
     if (snapshot?.finished) {
       this.tracked.delete(key);
       return;
@@ -380,7 +421,9 @@ export class BotChildWatchdog {
 
     if (!triggeredReason) return;
 
+    if (isCancelled()) return;
     const latestChildMeta = await this.ports.readSessionMeta(child.id);
+    if (isCancelled()) return;
     if (
       !latestChildMeta ||
       latestChildMeta.isArchived ||
@@ -401,6 +444,7 @@ export class BotChildWatchdog {
     };
     const prompt = formatBotWatchdogWakePrompt(payload);
 
+    if (isCancelled()) return;
     await this.ports.dispatchWake({ coordinator, payload, prompt });
     state.firedReasons.add(triggeredReason);
     state.wakeCount += 1;

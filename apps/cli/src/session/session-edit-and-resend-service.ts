@@ -1,9 +1,10 @@
 import {
+  readSessionBotContextKind,
   resolveSessionConversationConfig,
   type MemoryBinding,
   type WorkspaceId,
 } from '@lody/shared';
-import { resolveBotSessionBootstrap } from '@/bot/bot-catalog';
+import { assertBotSessionExecutionAccess, resolveBotSessionBootstrap } from '@/bot/bot-catalog';
 import {
   areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
@@ -129,6 +130,16 @@ export class SessionEditAndResendService {
         'Archived sessions cannot be edited.'
       );
     }
+    try {
+      await assertBotSessionExecutionAccess(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        meta,
+        spec.requestedByUserId
+      );
+    } catch (error) {
+      return sessionEditAndResendFailure(spec, 'MACHINE_ACCESS_DENIED', formatErrorMessage(error));
+    }
     if (meta.cliType !== 'builtin' || (meta.agentType !== 'codex' && meta.agentType !== 'claude')) {
       return sessionEditAndResendFailure(
         spec,
@@ -240,7 +251,9 @@ export class SessionEditAndResendService {
       const acquired = await this.getOrRestoreRuntime(
         meta,
         spec.requestedByUserId,
-        resolveSessionMcpSelection(history),
+        readSessionBotContextKind(meta) === 'collab_request'
+          ? []
+          : resolveSessionMcpSelection(history),
         resolveSessionConversationConfig(history).memory,
         { requireResume: editable.forkTurnId !== undefined }
       );
@@ -566,7 +579,13 @@ export class SessionEditAndResendService {
       }
       const message = formatErrorMessage(error);
       this.deps.logger.error(`[${spec.sessionId}] ACP runtime restore failed: ${message}`);
-      return sessionEditAndResendFailure(spec, 'ACP_SESSION_UNAVAILABLE', message);
+      return sessionEditAndResendFailure(
+        spec,
+        message.includes('BOT_ACCESS_REVOKED')
+          ? 'MACHINE_ACCESS_DENIED'
+          : 'ACP_SESSION_UNAVAILABLE',
+        message
+      );
     } finally {
       releaseBarrier();
       // A watcher may have reached its final ownership check while the barrier
@@ -597,6 +616,7 @@ export class SessionEditAndResendService {
     return {
       ...normalizeSessionTurnInputConfig(original.inputConfig),
       ...replacement,
+      ...(readSessionBotContextKind(meta) === 'collab_request' ? { mcpServerIds: [] } : {}),
       ...(meta.agentConfigId ? { agentConfigId: meta.agentConfigId } : {}),
       cliType: meta.cliType,
       agentType: meta.agentType,
@@ -619,6 +639,12 @@ export class SessionEditAndResendService {
     if (options.requireResume && !meta.acpSessionId) {
       throw new Error('The session has no resumable ACP runtime identity.');
     }
+    await assertBotSessionExecutionAccess(
+      this.deps.workspaceDocument.repo,
+      this.deps.workspaceId as WorkspaceId,
+      meta,
+      requestedByUserId
+    );
     const [agentConfig, user, botBootstrap] = await Promise.all([
       this.deps.workspaceDocument.getAgentConfigById(meta.agentConfigId, meta.machineId),
       this.deps.userResolver.resolve(requestedByUserId),
@@ -647,7 +673,7 @@ export class SessionEditAndResendService {
         systemPrompt: botBootstrap.systemPrompt,
         exposeBotTools: botBootstrap.exposeBotTools,
         memory,
-        mcpServerIds,
+        mcpServerIds: readSessionBotContextKind(meta) === 'collab_request' ? [] : mcpServerIds,
         customAcp: agentConfig.customAcp,
         runtimeOverrides: agentConfig.runtimeOverrides,
         magpieGatewayUrl: agentConfig.magpieGatewayUrl,

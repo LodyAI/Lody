@@ -545,6 +545,20 @@ export function ChannelConnectionDetailView({
     }
   };
 
+  const handleResetContext = async (conversationKey: string) => {
+    if (saving) return;
+    onSavingChange(true);
+    try {
+      await onDispatchAction({
+        kind: 'connection_reset_context',
+        connectionId: connection.id,
+        conversationKey,
+      });
+    } finally {
+      onSavingChange(false);
+    }
+  };
+
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
@@ -874,13 +888,7 @@ export function ChannelConnectionDetailView({
                   <button
                     type="button"
                     disabled={saving}
-                    onClick={() =>
-                      void onDispatchAction({
-                        kind: 'connection_reset_context',
-                        connectionId: connection.id,
-                        conversationKey: ctx.conversationKey,
-                      })
-                    }
+                    onClick={() => void handleResetContext(ctx.conversationKey)}
                     title={t('bot.triggers.feishu.resetContext', 'Start fresh conversation')}
                     {...stylex.props(styles.iconBtn)}
                   >
