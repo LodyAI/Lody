@@ -7,6 +7,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   and is the one path source. `generate-sitemap.mjs` writes the Sitemap Index `public/sitemap.xml`
   and per-locale `public/sitemap-<locale>.xml` files with content-derived `<lastmod>` dates from
   git history and MDX frontmatter (omitting `<lastmod>` when no reliable content date exists).
+  `finalize-prerender-html.mjs` uses the same indexable paths to generate exact
+  legacy `.html` redirects in `out/client/_redirects`. Avoid wildcards and App routes.
 - generate-docs-search.mjs builds a search index per language and the combined
   docs-search.json for existing clients. Search is local. Load just the current
   language on first use.

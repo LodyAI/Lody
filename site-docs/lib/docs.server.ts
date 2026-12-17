@@ -2,6 +2,7 @@ import { localizeSitePath, type DocsRouteData, type SiteLocale } from '@site/src
 import { notFound } from '@tanstack/react-router';
 import { renderToString } from 'react-dom/server.edge';
 import { docsFaqForPath, faqJsonLd } from './docs-faq';
+import { docsSearchTitle } from './docs-search-titles.server';
 import { docsSources } from './source';
 
 function slugFromSplat(splat: string | undefined): string[] | undefined {
@@ -26,6 +27,7 @@ export async function loadDocsRouteData(
   const path = docsPath(locale, slug);
   return {
     title: page.data.title,
+    searchTitle: docsSearchTitle(locale, slug?.join('/')),
     description: page.data.description,
     path,
     faqJsonLd: faqJsonLd(docsFaqForPath(path)),

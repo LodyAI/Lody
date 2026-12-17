@@ -2,6 +2,8 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { collectSitePaths, isSitemapPath } from './site-paths.mjs';
+
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** Keep in sync with `lib/module-preload.ts`. */
@@ -162,8 +164,20 @@ export function finalizePrerenderHtmlTree(clientRoot) {
   return files.length;
 }
 
+// Old search results still link to .html. Only redirect known public pages.
+export function legacyPageRedirects(paths) {
+  return paths
+    .filter((url) => url !== '/' && isSitemapPath(url))
+    .map((url) => `${url}.html ${url}/ 301\n`)
+    .join('');
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const clientRoot = path.join(packageRoot, 'out', 'client');
   const count = finalizePrerenderHtmlTree(clientRoot);
+  writeFileSync(
+    path.join(clientRoot, '_redirects'),
+    legacyPageRedirects(collectSitePaths(packageRoot))
+  );
   console.log(`Finalized modulepreload on ${count} prerendered HTML files`);
 }

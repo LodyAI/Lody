@@ -107,7 +107,7 @@ await test('versioned changelog metadata uses final directory URLs and og:locale
     );
     assert.equal(
       head.meta.find((entry) => entry.property === 'og:image')?.content,
-      'https://lody.ai/og-image.png'
+      `https://lody.ai/landing/og-${locale}.jpg`
     );
   }
 });

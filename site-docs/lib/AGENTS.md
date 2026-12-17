@@ -5,6 +5,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 
 - `docs.server.ts` is the server-only docs lookup layer for Fumadocs page
   metadata/tree/toc. Route files reach it through `src/docs-loader.ts`.
+  Localized search titles in `docs-search-titles.server.ts` override only the
+  page head. Keep the article H1 and sidebar label from MDX.
 - `blog.server.ts` and `changelog.server.ts` are the server-only Fumadocs lookup
   layers for those collections. `blog.ts` and `changelog.ts` must stay browser-safe:
   types, formatting, and pure normalization helpers only.

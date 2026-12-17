@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   documentOwnsPageStylesheet,
   finalizePrerenderHtml,
+  legacyPageRedirects,
   injectLandingFirstPaintStyle,
   isCriticalModulePreloadHref,
   isLandingDocument,
@@ -181,4 +182,17 @@ await test('stripLandingImagePreloads leaves docs preloads alone', () => {
     '<link rel="preload" href="/_docs-assets/logo-96.png" as="image"/></head>'
   );
   assert.equal(stripLandingImagePreloads(withLogo), withLogo);
+});
+
+test('legacy HTML links go directly to the matching language without redirecting noindex pages', () => {
+  const rules = legacyPageRedirects([
+    '/',
+    '/download',
+    '/zh/docs/github',
+    '/404',
+    '/zh/home',
+    '/download/nightly',
+    '/changelog/v1',
+  ]);
+  assert.equal(rules, '/download.html /download/ 301\n/zh/docs/github.html /zh/docs/github/ 301\n');
 });
