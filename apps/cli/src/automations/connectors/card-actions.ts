@@ -45,27 +45,25 @@ const CARD_ACTIONS_RETENTION_PER_CONNECTION = 500;
 
 function buildOutboundBaseCardFromBotSpec(
   body: string,
-  card?: BotProactiveCardSpec,
-  actions?: readonly BotActionSpec[]
+  card?: BotProactiveCardSpec
 ): { baseCard: ConnectorOutboundRichCard; actions: readonly BotActionSpec[] } | undefined {
-  const effectiveActions = card?.actions?.length ? card.actions : (actions ?? []);
-  if (!card && effectiveActions.length === 0) return undefined;
+  if (!card) return undefined;
   const parts: string[] = [];
   if (body.trim()) parts.push(body.trim());
-  if (card?.summary?.trim() && !body.includes(card.summary.trim())) {
+  if (card.summary?.trim() && !body.includes(card.summary.trim())) {
     parts.push(card.summary.trim());
   }
-  const markdown = parts.join('\n\n').trim() || card?.title?.trim() || '';
+  const markdown = parts.join('\n\n').trim() || card.title.trim();
   if (!markdown) return undefined;
   const tone: ConnectorOutboundCardTone =
-    card?.kind === 'decision' ? 'warning' : card?.kind === 'review_ready' ? 'success' : 'info';
+    card.kind === 'decision' ? 'warning' : card.kind === 'review_ready' ? 'success' : 'info';
   return {
     baseCard: {
-      ...(card?.title?.trim() ? { title: card.title.trim() } : {}),
+      ...(card.title.trim() ? { title: card.title.trim() } : {}),
       tone,
       markdown,
     },
-    actions: effectiveActions,
+    actions: card.actions,
   };
 }
 
@@ -75,10 +73,9 @@ export function registerInteractiveCardActions(
     readonly ctxRow: StoredChannelContextRow;
     readonly body: string;
     readonly card?: BotProactiveCardSpec;
-    readonly actions?: readonly BotActionSpec[];
   }
 ): ConnectorOutboundRichCard | undefined {
-  const built = buildOutboundBaseCardFromBotSpec(args.body, args.card, args.actions);
+  const built = buildOutboundBaseCardFromBotSpec(args.body, args.card);
   if (!built) return undefined;
   if (built.actions.length === 0) return built.baseCard;
 
@@ -300,29 +297,30 @@ export async function handleChannelCardAction(
       botId ?? (await resolveBotIdForSession(ctx.manager, ctx.workspaceId, primarySessionId));
     const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
 
-    await upsertBotWorkItemBestEffort({
-      manager: ctx.manager,
-      workspaceId: ctx.workspaceId,
-      botId: effectiveBotId,
-      primarySessionId,
-      workItemId,
-      logger: ctx.logger,
-      tag: 'bot-connections',
-      updater: (existing) => ({
-        id: workItemId,
-        ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-        title: ctxRow.title,
-        stage: 'working',
-        origin: 'channel',
-        pluginId: ctxRow.plugin_id as ConnectorPluginId,
-        contextSessionId,
-        summary: summarizeSingleLine(`卡片操作：${actionRow.label}`, 240),
-        progressNote: `Processing ${providerLabel} card action…`,
-        mode: existing?.mode ?? 'delegated',
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      }),
-    });
+    if (effectiveBotId) {
+      await upsertBotWorkItemBestEffort({
+        manager: ctx.manager,
+        workspaceId: ctx.workspaceId,
+        botId: effectiveBotId,
+        workItemId,
+        logger: ctx.logger,
+        tag: 'bot-connections',
+        updater: (existing) => ({
+          id: workItemId,
+          ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+          title: ctxRow.title,
+          stage: 'working',
+          origin: 'channel',
+          pluginId: ctxRow.plugin_id as ConnectorPluginId,
+          contextSessionId,
+          summary: summarizeSingleLine(`卡片操作：${actionRow.label}`, 240),
+          progressNote: `Processing ${providerLabel} card action…`,
+          mode: existing?.mode ?? 'delegated',
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        }),
+      });
+    }
 
     stageChannelInboundTurn(ctx.connection, {
       connectionId,

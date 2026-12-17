@@ -161,7 +161,6 @@ export function useSessionDoc(
       externalHistoryCursor: undefined,
       acpRuntimeConfig: undefined,
       workItems: {},
-      triggers: {},
       botConfig: undefined,
     }),
     [sessionId]

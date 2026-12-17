@@ -137,15 +137,28 @@ const GitHubRepoFullNameSchema = z
 
 const GITHUB_TRIGGER_MAX_REPOS = 16;
 
+function deduplicateGitHubRepos(repos: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of repos) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
 const GitHubTriggerConfigSchema = z
   .object({
     pluginId: z.literal('github'),
-    repoFullName: GitHubRepoFullNameSchema,
     repoFullNames: z
       .array(GitHubRepoFullNameSchema)
       .min(1)
       .max(GITHUB_TRIGGER_MAX_REPOS)
-      .optional(),
+      .transform(deduplicateGitHubRepos),
     events: z.array(GitHubTriggerEventKindSchema).min(1).max(GITHUB_TRIGGER_EVENT_KINDS.length),
     labels: z.array(z.string().trim().min(1).max(64)).max(12).optional(),
     excludeBots: z.boolean().default(true),
@@ -155,25 +168,11 @@ const GitHubTriggerConfigSchema = z
 
 export type GitHubTriggerConfig = z.infer<typeof GitHubTriggerConfigSchema>;
 
-/** Resolves the deduplicated repository list monitored by a GitHub trigger (single or multi-repo). */
+/** Resolves the deduplicated repository list monitored by a GitHub trigger. */
 export function resolveGitHubTriggerRepos(
-  config: Pick<GitHubTriggerConfig, 'repoFullName' | 'repoFullNames'>
+  config: Pick<GitHubTriggerConfig, 'repoFullNames'>
 ): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const candidates =
-    config.repoFullNames && config.repoFullNames.length > 0
-      ? [...config.repoFullNames, config.repoFullName]
-      : [config.repoFullName];
-  for (const raw of candidates) {
-    const clean = raw.trim();
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(clean);
-  }
-  return out.slice(0, GITHUB_TRIGGER_MAX_REPOS);
+  return deduplicateGitHubRepos(config.repoFullNames).slice(0, GITHUB_TRIGGER_MAX_REPOS);
 }
 
 /**
@@ -234,7 +233,7 @@ export interface BotTriggerDoc {
   title: string;
   enabled: boolean;
   summary?: string;
-  configJson?: string;
+  config?: ConnectorTriggerConfig;
   instruction: string;
   policyMode: BotTriggerPolicyMode;
   allowedRoleIds?: string[];
@@ -284,18 +283,6 @@ export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): s
   }
 }
 
-export function parseConnectorTriggerConfig(
-  configJson: string | undefined
-): ConnectorTriggerConfig | null {
-  if (!configJson) return null;
-  try {
-    const parsed = ConnectorTriggerConfigSchema.safeParse(JSON.parse(configJson));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
 export function normalizeBotTriggerDoc(
   raw: unknown,
   fallbackId?: string
@@ -319,6 +306,8 @@ export function normalizeBotTriggerDoc(
       }
     }
   }
+  const configParsed =
+    raw.config !== undefined ? ConnectorTriggerConfigSchema.safeParse(raw.config) : undefined;
   const lastCheckAt = normalizeNonNegativeTimestamp(raw.lastCheckAt);
   const lastTriggeredAt = normalizeNonNegativeTimestamp(raw.lastTriggeredAt);
   return {
@@ -330,7 +319,7 @@ export function normalizeBotTriggerDoc(
     title: typeof raw.title === 'string' ? raw.title : id,
     enabled: raw.enabled !== false,
     ...(typeof raw.summary === 'string' && raw.summary ? { summary: raw.summary } : {}),
-    ...(typeof raw.configJson === 'string' && raw.configJson ? { configJson: raw.configJson } : {}),
+    ...(configParsed?.success ? { config: configParsed.data } : {}),
     instruction: typeof raw.instruction === 'string' ? raw.instruction : '',
     policyMode: policyParsed.success ? policyParsed.data : 'summarize_and_notify',
     ...(Array.isArray(raw.allowedRoleIds)
@@ -350,17 +339,6 @@ export function normalizeBotTriggerDoc(
     createdAt: normalizeNonNegativeTimestamp(raw.createdAt, 0),
     updatedAt: normalizeNonNegativeTimestamp(raw.updatedAt, 0),
   };
-}
-
-export function normalizeBotTriggersMap(raw: unknown): Record<string, BotTriggerDoc> {
-  if (!isPlainRecord(raw)) return {};
-  const out: Record<string, BotTriggerDoc> = {};
-  for (const [key, val] of Object.entries(raw)) {
-    const doc = normalizeBotTriggerDoc(val, key);
-    if (!doc) continue;
-    out[doc.id] = doc;
-  }
-  return out;
 }
 
 const NormalizedTriggerEventSchema = z

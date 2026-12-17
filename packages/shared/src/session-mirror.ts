@@ -9,7 +9,6 @@ import {
   type SessionAcpRuntimeConfigSnapshot,
 } from './schema';
 import type { BotWorkItemDoc } from './bot-work-items';
-import type { BotTriggerDoc } from './bot-triggers';
 import { sessionDocSchema } from './session-doc-schemas';
 import { createHistoryWriter, historyValuesEqual, type HistoryWriter } from './history-writer';
 import { HistoryEntryWriteSchema, parseHistoryWrite } from './history-write-schema';
@@ -18,19 +17,13 @@ import type { SessionForkOperation } from './message-schemas';
 const immer = new Immer({ autoFreeze: false, useStrictShallowCopy: true });
 export type SessionWriteState = Omit<
   SessionDocMeta,
-  | 'forkOperation'
-  | 'preview'
-  | 'externalHistoryCursor'
-  | 'acpRuntimeConfig'
-  | 'workItems'
-  | 'triggers'
+  'forkOperation' | 'preview' | 'externalHistoryCursor' | 'acpRuntimeConfig' | 'workItems'
 > & {
   forkOperation?: SessionForkOperation;
   preview?: SessionPreviewDocState;
   externalHistoryCursor?: SessionExternalHistoryCursorDocState;
   acpRuntimeConfig?: SessionAcpRuntimeConfigSnapshot;
   workItems?: Record<string, BotWorkItemDoc>;
-  triggers?: Record<string, BotTriggerDoc>;
 };
 export type SessionWriteUpdater =
   | Partial<SessionWriteState>

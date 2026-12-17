@@ -347,7 +347,6 @@ export function collectThreadLinkedSessionIds(
           for (const id of extractLinkedSessionIdsFromText(item.card.summary)) push(id);
         }
         for (const id of extractActionLinkedSessionIds(item.card?.actions)) push(id);
-        for (const id of extractActionLinkedSessionIds(item.actions)) push(id);
       } else if (item.type === 'operation_progress') {
         for (const entry of item.items) {
           push(entry.target.sessionId);

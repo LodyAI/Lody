@@ -432,7 +432,7 @@ export function createFeishuConnectorPlugin(options?: {
         getRuntimeStatus: () => wsClient.getRuntimeStatus(),
         dispose: () => {
           disposed = true;
-          wsClient.close();
+          return wsClient.close();
         },
       };
     },

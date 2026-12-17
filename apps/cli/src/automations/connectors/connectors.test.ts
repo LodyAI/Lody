@@ -7,8 +7,6 @@ import {
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isBotBackgroundContextSession,
-  normalizeBotTriggersMap,
-  normalizeBotWorkItemsMap,
   parseBotTriggerWakePrompt,
   readSessionBotContextKind,
   readSessionPendingDecision,
@@ -48,7 +46,7 @@ import type {
 
 const SAMPLE_GITHUB_TRIGGER_CONFIG = {
   pluginId: 'github' as const,
-  repoFullName: 'acme/app',
+  repoFullNames: ['acme/app'],
   events: ['issue.opened' as const],
   excludeBots: true,
   pollIntervalSec: 60,
@@ -109,14 +107,31 @@ function parseChannelPrompt(text: string | null | undefined): {
   return { header, body, ...(quotedMessage ? { quotedMessage } : {}) };
 }
 
-function createTriggerHarness(options?: {
+async function createTriggerHarness(options?: {
   registry?: ConnectorPluginRegistry;
   maxConcurrentContextsPerTrigger?: number;
 }) {
   const coordinatorId = 'coord-1' as SessionId;
   const machineId = 'machine-1' as MachineId;
   const workspaceId = 'workspace-1' as WorkspaceId;
+  const botId = derivePrimaryBotId(workspaceId, 'user-owner');
   let now = Date.parse('2026-11-26T02:00:00.000Z');
+
+  const loroRepo = await LoroRepo.create({});
+  const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+  writeWorkspaceBotToFlock(flockHandle.flock, {
+    v: WORKSPACE_BOT_VERSION,
+    id: botId,
+    kind: 'primary',
+    ownerUserId: 'user-owner',
+    visibility: 'workspace',
+    name: 'Chief',
+    machineId,
+    activeSessionId: coordinatorId,
+    createdAt: now,
+    updatedAt: now,
+    revision: 1,
+  });
 
   const noop = () => {};
   const logger: Logger = {
@@ -139,7 +154,7 @@ function createTriggerHarness(options?: {
         id: coordinatorId,
         machineId,
         userId: 'user-owner',
-        bot: { version: 1 },
+        bot: { version: 1, botId },
         cliType: 'builtin',
         agentType: 'claude',
         project: {
@@ -155,6 +170,7 @@ function createTriggerHarness(options?: {
 
   const docs = new Map<SessionId, SessionDocument>();
   const repo = {
+    openFlockDoc: (docId: string) => loroRepo.openFlockDoc(docId),
     getMeta: () => ({
       scan: async () =>
         [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
@@ -232,6 +248,8 @@ function createTriggerHarness(options?: {
 
   return {
     coordinatorId,
+    botId,
+    flock: flockHandle.flock,
     machineId,
     workspaceId,
     metaMap,
@@ -267,7 +285,7 @@ function createTriggerHarness(options?: {
 
 describe('BotTriggerService & pluggable connectors', () => {
   it('seeds initial watermark, routes GitHub trigger wakes to an isolated background context, records WorkItem, and posts a quiet 1-line receipt on settle', async () => {
-    const h = createTriggerHarness();
+    const h = await createTriggerHarness();
     let etagCalls = 0;
 
     h.responses.set('/repos/LodyAI/Lody/issues', (req) => {
@@ -331,7 +349,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'LodyAI/Lody',
+          repoFullNames: ['LodyAI/Lody'],
           events: ['issue.opened'],
           labels: ['bug'],
           excludeBots: true,
@@ -344,12 +362,18 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(upsertRes.ok).toBe(true);
 
     const coordDoc = await h.manager.getOrCreateSessionDoc(h.coordinatorId);
-    const syncedTriggers = normalizeBotTriggersMap((await coordDoc.getDocState()).triggers);
+    const syncedTriggers = readWorkspaceBotTriggersFromFlock(h.flock, h.botId);
     expect(syncedTriggers.trg_gh_bugs).toMatchObject({
       id: 'trg_gh_bugs',
       pluginId: 'github',
       title: 'GitHub Bug Monitor',
       enabled: true,
+      config: {
+        pluginId: 'github',
+        repoFullNames: ['LodyAI/Lody'],
+        events: ['issue.opened'],
+        labels: ['bug'],
+      },
       policyMode: 'summarize_and_notify',
     });
 
@@ -387,9 +411,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
 
     // Trigger WorkItem is created in `working` stage linked to the background context session.
-    const workingItems = Object.values(
-      normalizeBotWorkItemsMap((await coordDoc.getDocState()).workItems)
-    );
+    const workingItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
     expect(workingItems).toHaveLength(1);
     expect(workingItems[0]).toMatchObject({
       origin: 'trigger',
@@ -435,9 +457,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(settled).toBe(true);
 
     // WorkItem transitions to done; primary chat receives a quiet 1-line receipt without pendingDecisionAt.
-    const settledItems = Object.values(
-      normalizeBotWorkItemsMap((await coordDoc.getDocState()).workItems)
-    );
+    const settledItems = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
     expect(settledItems[0]?.stage).toBe('done');
     expect(readSessionPendingDecision(h.metaMap.get(h.coordinatorId))).toBeNull();
 
@@ -469,7 +489,7 @@ describe('BotTriggerService & pluggable connectors', () => {
 
   it('deduplicates polled trigger events and escalates Needs You decision cards to the primary Bot chat', async () => {
     const feed = createQueuedGitHubPollPlugin();
-    const h = createTriggerHarness({
+    const h = await createTriggerHarness({
       registry: createDefaultConnectorRegistry([feed.plugin]),
     });
 
@@ -562,7 +582,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       title: '是否派发回滚任务？',
     });
     const coordDoc = await h.manager.getOrCreateSessionDoc(h.coordinatorId);
-    const items = Object.values(normalizeBotWorkItemsMap((await coordDoc.getDocState()).workItems));
+    const items = Object.values(readWorkspaceBotWorkItemsFromFlock(h.flock, h.botId));
     expect(items[0]).toMatchObject({
       origin: 'trigger',
       pluginId: 'github',
@@ -583,7 +603,7 @@ describe('BotTriggerService & pluggable connectors', () => {
   });
 
   it('enforces auto_delegate role allowlist & maxChildrenPerRun budget and defaults Bot schedules to Notify Only', async () => {
-    const h = createTriggerHarness();
+    const h = await createTriggerHarness();
     h.responses.set('/repos/LodyAI/Lody/issues', () => {
       return new Response(
         JSON.stringify([
@@ -609,7 +629,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'LodyAI/Lody',
+          repoFullNames: ['LodyAI/Lody'],
           events: ['issue.opened'],
           excludeBots: true,
           pollIntervalSec: 60,
@@ -862,7 +882,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'LodyAI/Lody',
+          repoFullNames: ['LodyAI/Lody'],
           events: ['issue.opened'],
           excludeBots: true,
           pollIntervalSec: 60,
@@ -1115,7 +1135,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'LodyAI/Lody',
+          repoFullNames: ['LodyAI/Lody'],
           events: ['issue.opened'],
           excludeBots: true,
           pollIntervalSec: 60,
@@ -1174,7 +1194,7 @@ describe('BotTriggerService & pluggable connectors', () => {
 
   it('rotates the trigger background context session when turn count or age cap is reached and archives the old context', async () => {
     let now = Date.parse('2026-12-11T04:00:00.000Z');
-    const h = createTriggerHarness();
+    const h = await createTriggerHarness();
     const feed = createQueuedGitHubPollPlugin();
     // Create a second service sharing the same manager with tight rotation bounds (2 turns / 10 min).
     const service = new BotTriggerService({
@@ -1455,7 +1475,7 @@ describe('BotTriggerService & pluggable connectors', () => {
   });
 
   it('skips reply-context and project-facts-delta prompt headers for background trigger context sessions', async () => {
-    const h = createTriggerHarness();
+    const h = await createTriggerHarness();
     const triggerCtxId = 'trigger-ctx-headers' as SessionId;
     h.metaMap.set(triggerCtxId, {
       id: triggerCtxId,
@@ -1783,7 +1803,7 @@ describe('BotTriggerService & pluggable connectors', () => {
   });
 
   it('partitions GitHub events by subjectKey into parallel isolated contexts, reuses PR contexts across comments/CI, and enforces concurrency caps', async () => {
-    const h = createTriggerHarness({ maxConcurrentContextsPerTrigger: 2 });
+    const h = await createTriggerHarness({ maxConcurrentContextsPerTrigger: 2 });
 
     let phase: 'three_prs' | 'pr101_followups' = 'three_prs';
     h.responses.set('/repos/LodyAI/Lody/pulls', () => {
@@ -1879,7 +1899,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'LodyAI/Lody',
+          repoFullNames: ['LodyAI/Lody'],
           events: ['pr.opened', 'issue.commented', 'workflow_run.failed'],
           excludeBots: true,
           pollIntervalSec: 60,
@@ -3635,7 +3655,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'acme/app',
+          repoFullNames: ['acme/app'],
           events: ['issue.opened'],
           excludeBots: true,
           pollIntervalSec: 60,
@@ -3666,7 +3686,7 @@ describe('BotTriggerService & pluggable connectors', () => {
         enabled: true,
         config: {
           pluginId: 'github',
-          repoFullName: 'acme/app',
+          repoFullNames: ['acme/app'],
           events: ['issue.opened'],
           excludeBots: true,
           pollIntervalSec: 60,
@@ -3772,7 +3792,7 @@ describe('BotTriggerService & pluggable connectors', () => {
   });
 
   it('monitors multiple GitHub repositories in a single trigger with isolated contexts, ETags, error containment, and clean new-repo watermarks', async () => {
-    const h = createTriggerHarness();
+    const h = await createTriggerHarness();
     const seededAt = h.now();
     const seenIfNoneMatch = new Map<string, string | null>();
 
@@ -3822,7 +3842,6 @@ describe('BotTriggerService & pluggable connectors', () => {
 
     const multiConfig = {
       pluginId: 'github' as const,
-      repoFullName: 'acme/frontend',
       repoFullNames: ['acme/frontend', 'acme/backend'],
       events: ['issue.opened' as const],
       excludeBots: true,
@@ -3831,7 +3850,6 @@ describe('BotTriggerService & pluggable connectors', () => {
 
     expect(
       resolveGitHubTriggerRepos({
-        repoFullName: 'acme/frontend',
         repoFullNames: ['acme/frontend', 'ACME/Frontend', 'acme/backend'],
       })
     ).toEqual(['acme/frontend', 'acme/backend']);
@@ -3947,7 +3965,6 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
       {
         pluginId: 'github',
-        repoFullName: 'acme/healthy',
         repoFullNames: ['acme/broken', 'acme/healthy', 'acme/newrepo'],
         events: ['issue.opened'],
         excludeBots: true,
@@ -3962,7 +3979,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     h.service.dispose();
   });
 
-  it('renders interactive card and standalone action buttons on Feishu and executes bot_prompt callbacks with auth & one-shot protection', async () => {
+  it('renders interactive card buttons on Feishu and executes bot_prompt callbacks with auth & one-shot protection', async () => {
     const workspaceId = 'ws-card-cb' as WorkspaceId;
     const machineId = 'machine-card-cb' as MachineId;
     const ownerUserId = 'user-owner';
@@ -4225,25 +4242,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     const desktopToken = decisionCard.buttons![2]!.token;
     expect(runToken).toMatch(/^act_/);
 
-    // 2. Bot sends a standalone `actions` bubble (no `card` wrapper) -> also renders clickable buttons!
-    const sent2 = await service.getConnectionRuntime().deliverChannelBotMessage({
-      sessionId: channelSessionId,
-      messageId: 'bm_standalone_2',
-      body: '测试2：用旧的 actions 字段再发一次按钮。',
-      actions: [
-        {
-          id: 'act_legacy',
-          label: '确认继续',
-          tone: 'primary',
-          intent: { kind: 'bot_prompt', prompt: '继续执行下一步' },
-        },
-      ],
-    });
-    expect(sent2).toBe(true);
-    expect(sentReplies[1]!.card?.title).toBeUndefined();
-    expect(sentReplies[1]!.card?.buttons?.map((b) => b.label)).toEqual(['确认继续']);
-
-    // 3. Unauthorized outsider clicking the button is blocked and does NOT consume the card.
+    // 2. Unauthorized outsider clicking the button is blocked and does NOT consume the card.
     const outsiderResp = await emitFromFeishu!({
       kind: 'card_action',
       action: {

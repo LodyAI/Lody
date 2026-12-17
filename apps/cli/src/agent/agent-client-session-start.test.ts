@@ -1177,8 +1177,16 @@ describe('AgentClient session startup', () => {
         userId: 'user-1',
         bot: { version: 1, botId: 'bot:specialist:user-1:rel' as BotId },
       },
+      sessionWorkItems: {
+        'stale-owner-wi': {
+          id: 'stale-owner-wi',
+          title: 'Stale session doc item',
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
     });
-    expect(Object.keys(ownerWorkItems)).toContain('owner-private-wi');
+    expect(Object.keys(ownerWorkItems)).toEqual(['owner-private-wi']);
 
     await expect(
       assertBotSessionExecutionAccess(

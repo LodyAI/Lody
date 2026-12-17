@@ -556,7 +556,7 @@ export function buildBotVirtualRows({
             entry.body.trim().length > 0 ||
             (entry.images?.length ?? 0) > 0 ||
             (entry.files?.length ?? 0) > 0;
-          const hasCardPayload = Boolean(entry.card) || (entry.actions?.length ?? 0) > 0;
+          const hasCardPayload = Boolean(entry.card);
           if (hasBubbleBody) {
             coordinatorEntries.push({
               key: `assistant:${msg.id}:bubble:${entry.id ?? itemIndex}`,
@@ -702,8 +702,7 @@ export function resolveActiveBotStatus({
       (entry.body.trim().length > 0 ||
         (entry.images?.length ?? 0) > 0 ||
         (entry.files?.length ?? 0) > 0 ||
-        Boolean(entry.card) ||
-        (entry.actions?.length ?? 0) > 0)
+        Boolean(entry.card))
     ) {
       hasVisibleCoordinatorMessage = true;
     }
@@ -1367,7 +1366,7 @@ export function BotReplyBubble({
   const hasBody = entry.body.trim().length > 0;
   const hasImages = (entry.images?.length ?? 0) > 0;
   const hasFiles = (entry.files?.length ?? 0) > 0;
-  const hasCardPayload = Boolean(entry.card) || (entry.actions?.length ?? 0) > 0;
+  const hasCardPayload = Boolean(entry.card);
   const anchorId = useMemo(
     () =>
       formatBotAnchorId({

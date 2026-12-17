@@ -1,3 +1,4 @@
+import { Cause, Clock, Effect, Exit, Fiber, Ref, Result, Schedule, Scope, Semaphore } from 'effect';
 import {
   formatBotWatchdogWakePrompt,
   isBotBackgroundContextSession,
@@ -31,7 +32,7 @@ type WatchdogChildTurnSnapshot = {
   readonly lastActivitySummary?: string;
 };
 
-type BotChildWatchdogPorts = {
+export type BotChildWatchdogPorts = {
   readonly machineId: MachineId;
   readonly logger: Pick<Logger, 'debug' | 'warn'>;
   readonly now?: () => number;
@@ -55,7 +56,7 @@ type BotChildWatchdogPorts = {
   }) => Promise<void>;
 };
 
-type BotChildWatchdogOptions = {
+export type BotChildWatchdogOptions = {
   readonly scanIntervalMs?: number;
   readonly runtimeDeadGraceMs?: number;
   readonly machineOfflineGraceMs?: number;
@@ -65,14 +66,26 @@ type BotChildWatchdogOptions = {
   readonly maxWakesPerTurn?: number;
 };
 
+type WatchdogConfig = Required<BotChildWatchdogOptions>;
+
 type TrackedChildTurnState = {
-  lastFingerprint: string;
-  lastProgressAt: number;
-  deadSince?: number;
-  offlineSince?: number;
-  firedReasons: Set<BotWatchdogReason>;
-  wakeCount: number;
-  lastWakeAt?: number;
+  readonly lastFingerprint: string;
+  readonly lastProgressAt: number;
+  readonly deadSince?: number;
+  readonly offlineSince?: number;
+  readonly firedReasons: ReadonlySet<BotWatchdogReason>;
+  readonly wakeCount: number;
+  readonly lastWakeAt?: number;
+};
+
+type WatchdogTrigger = {
+  readonly reason: BotWatchdogReason;
+  readonly silentMs: number;
+};
+
+export type BotChildWatchdogKernel = {
+  readonly start: Effect.Effect<void>;
+  readonly scanOnce: Effect.Effect<void, unknown>;
 };
 
 function summarizeItemLength(value: unknown): number {
@@ -156,135 +169,289 @@ export function buildChildTurnWatchdogSnapshot(
   };
 }
 
-export class BotChildWatchdog {
-  private readonly now: () => number;
-  private readonly scanIntervalMs: number;
-  private readonly runtimeDeadGraceMs: number;
-  private readonly machineOfflineGraceMs: number;
-  private readonly stallTimeoutMs: number;
-  private readonly permissionTimeoutMs: number;
-  private readonly wakeCooldownMs: number;
-  private readonly maxWakesPerTurn: number;
+function resolveWatchdogConfig(options: BotChildWatchdogOptions = {}): WatchdogConfig {
+  return {
+    scanIntervalMs: options.scanIntervalMs ?? DEFAULT_WATCHDOG_SCAN_INTERVAL_MS,
+    runtimeDeadGraceMs: options.runtimeDeadGraceMs ?? DEFAULT_WATCHDOG_RUNTIME_DEAD_GRACE_MS,
+    machineOfflineGraceMs:
+      options.machineOfflineGraceMs ?? DEFAULT_WATCHDOG_MACHINE_OFFLINE_GRACE_MS,
+    stallTimeoutMs: options.stallTimeoutMs ?? DEFAULT_WATCHDOG_STALL_TIMEOUT_MS,
+    permissionTimeoutMs: options.permissionTimeoutMs ?? DEFAULT_WATCHDOG_PERMISSION_TIMEOUT_MS,
+    wakeCooldownMs: options.wakeCooldownMs ?? DEFAULT_WATCHDOG_WAKE_COOLDOWN_MS,
+    maxWakesPerTurn: options.maxWakesPerTurn ?? DEFAULT_WATCHDOG_MAX_WAKES_PER_TURN,
+  };
+}
 
-  private readonly tracked = new Map<string, TrackedChildTurnState>();
-  private running = false;
-  private stopped = false;
-  private generation = 0;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private inFlightScan: Promise<void> | null = null;
+function selectCoordinators(allMetas: readonly SessionMeta[], machineId: MachineId): SessionMeta[] {
+  return allMetas.filter(
+    (meta) =>
+      isBotSession(meta) &&
+      !isBotBackgroundContextSession(meta) &&
+      !meta.isArchived &&
+      !meta.collaborationStopped &&
+      meta.machineId === machineId &&
+      Boolean(meta.userId)
+  );
+}
 
-  constructor(
-    private readonly ports: BotChildWatchdogPorts,
-    options: BotChildWatchdogOptions = {}
-  ) {
-    this.now = ports.now ?? (() => Date.now());
-    this.scanIntervalMs = options.scanIntervalMs ?? DEFAULT_WATCHDOG_SCAN_INTERVAL_MS;
-    this.runtimeDeadGraceMs = options.runtimeDeadGraceMs ?? DEFAULT_WATCHDOG_RUNTIME_DEAD_GRACE_MS;
-    this.machineOfflineGraceMs =
-      options.machineOfflineGraceMs ?? DEFAULT_WATCHDOG_MACHINE_OFFLINE_GRACE_MS;
-    this.stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_WATCHDOG_STALL_TIMEOUT_MS;
-    this.permissionTimeoutMs =
-      options.permissionTimeoutMs ?? DEFAULT_WATCHDOG_PERMISSION_TIMEOUT_MS;
-    this.wakeCooldownMs = options.wakeCooldownMs ?? DEFAULT_WATCHDOG_WAKE_COOLDOWN_MS;
-    this.maxWakesPerTurn = options.maxWakesPerTurn ?? DEFAULT_WATCHDOG_MAX_WAKES_PER_TURN;
+function applyDownWindow(
+  state: TrackedChildTurnState,
+  field: 'deadSince' | 'offlineSince',
+  isDown: boolean,
+  now: number,
+  graceMs: number,
+  reason: BotWatchdogReason
+): { readonly state: TrackedChildTurnState; readonly trigger: WatchdogTrigger | null } {
+  const since = state[field];
+  if (!isDown) {
+    return {
+      state: since === undefined ? state : { ...state, [field]: undefined, lastProgressAt: now },
+      trigger: null,
+    };
   }
+  const nextSince = since ?? now;
+  const duration = now - nextSince;
+  return {
+    state: since === undefined ? { ...state, [field]: nextSince } : state,
+    trigger:
+      duration >= graceMs && !state.firedReasons.has(reason)
+        ? { reason, silentMs: duration }
+        : null,
+  };
+}
 
-  start(): void {
-    if (this.running) return;
-    this.running = true;
-    this.stopped = false;
-    this.generation += 1;
-    this.scheduleNextScan();
-  }
+const callPort = <A>(run: () => Promise<A> | A): Effect.Effect<A, unknown> =>
+  Effect.tryPromise({
+    try: async () => run(),
+    catch: (error) => error,
+  });
 
-  async stop(): Promise<void> {
-    this.running = false;
-    this.stopped = true;
-    this.generation += 1;
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    const pending = this.inFlightScan;
-    if (pending) {
-      await pending.catch(() => undefined);
-    }
-    if (!this.running) {
-      this.tracked.clear();
-    }
-  }
+const callSyncPort = <A>(run: () => A): Effect.Effect<A, unknown> =>
+  Effect.try({
+    try: run,
+    catch: (error) => error,
+  });
 
-  private scheduleNextScan(): void {
-    if (!this.running || this.timer) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      if (!this.running) return;
-      void this.scanOnce()
-        .catch((error) => {
-          reportIfWasmFault(error);
-          this.ports.logger.warn('[watchdog] Coordinator child liveness scan failed', error);
-        })
-        .finally(() => {
-          this.scheduleNextScan();
-        });
-    }, this.scanIntervalMs);
-    this.timer.unref?.();
-  }
+/**
+ * Scoped Effect kernel for coordinator child-turn liveness scanning.
+ * Call `start` to fork the periodic `Schedule.spaced` scan fiber into the
+ * owning scope; closing the scope interrupts periodic and in-flight scans and
+ * clears tracked turn state.
+ */
+export const makeBotChildWatchdog = Effect.fnUntraced(function* (
+  ports: BotChildWatchdogPorts,
+  options: BotChildWatchdogOptions = {}
+): Effect.fn.Return<BotChildWatchdogKernel, never, Scope.Scope> {
+  const scope = yield* Scope.Scope;
+  const config = resolveWatchdogConfig(options);
+  const customNow = ports.now;
+  const readNow: Effect.Effect<number, unknown> = customNow
+    ? callSyncPort(() => customNow())
+    : Clock.currentTimeMillis;
 
-  scanOnce(): Promise<void> {
-    if (this.stopped) return Promise.resolve();
-    if (this.inFlightScan) return this.inFlightScan;
-    const scanGeneration = this.generation;
-    const startedWhileRunning = this.running;
-    const isCancelled = () =>
-      this.stopped || this.generation !== scanGeneration || (startedWhileRunning && !this.running);
-    const run = this.runScanOnce(isCancelled).finally(() => {
-      if (this.inFlightScan === run) this.inFlightScan = null;
+  const tracked = yield* Ref.make<ReadonlyMap<string, TrackedChildTurnState>>(new Map());
+  const scanGate = yield* Semaphore.make(1);
+  const startedRef = yield* Ref.make(false);
+
+  // Registered before any scan fiber forks so sequential scope close interrupts
+  // in-flight scans first and clears tracked state last.
+  yield* Effect.addFinalizer(() => Ref.set(tracked, new Map()));
+
+  const setTracked = (key: string, state: TrackedChildTurnState) =>
+    Ref.update(tracked, (map) => {
+      const next = new Map(map);
+      next.set(key, state);
+      return next;
     });
-    this.inFlightScan = run;
-    return run;
-  }
 
-  private async runScanOnce(isCancelled: () => boolean): Promise<void> {
-    if (isCancelled()) return;
-    const allMetas = await this.ports.listSessionMetas();
-    if (isCancelled()) return;
-    const coordinators = allMetas.filter(
-      (meta) =>
-        isBotSession(meta) &&
-        !isBotBackgroundContextSession(meta) &&
-        !meta.isArchived &&
-        !meta.collaborationStopped &&
-        meta.machineId === this.ports.machineId &&
-        Boolean(meta.userId)
+  const deleteTracked = (key: string) =>
+    Ref.update(tracked, (map) => {
+      if (!map.has(key)) return map;
+      const next = new Map(map);
+      next.delete(key);
+      return next;
+    });
+
+  const pruneTracked = (activeKeys: ReadonlySet<string>) =>
+    Ref.update(tracked, (map) => {
+      let next: Map<string, TrackedChildTurnState> | undefined;
+      for (const key of map.keys()) {
+        if (!activeKeys.has(key)) {
+          next ??= new Map(map);
+          next.delete(key);
+        }
+      }
+      return next ?? map;
+    });
+
+  const evaluateChildTurn = Effect.fnUntraced(function* (
+    coordinator: SessionMeta,
+    child: SessionMeta,
+    userTurnId: string,
+    key: string
+  ): Effect.fn.Return<void, unknown> {
+    const now = yield* readNow;
+    const existing = (yield* Ref.get(tracked)).get(key);
+    let state: TrackedChildTurnState;
+    if (existing) {
+      state = existing;
+    } else {
+      state = {
+        lastFingerprint: '',
+        lastProgressAt: now,
+        firedReasons: new Set(),
+        wakeCount: 0,
+      };
+      yield* setTracked(key, state);
+    }
+
+    if (state.wakeCount >= config.maxWakesPerTurn) return;
+    if (state.lastWakeAt !== undefined && now - state.lastWakeAt < config.wakeCooldownMs) {
+      return;
+    }
+
+    let trigger: WatchdogTrigger | null = null;
+    if (child.machineId === ports.machineId) {
+      const isActive = yield* callSyncPort(() => ports.hasLocalActiveTurn(child.id));
+      const next = applyDownWindow(
+        state,
+        'deadSince',
+        !isActive,
+        now,
+        config.runtimeDeadGraceMs,
+        'runtime_dead'
+      );
+      trigger = next.trigger;
+      if (next.state !== state) {
+        state = next.state;
+        yield* setTracked(key, state);
+      }
+    } else if (child.machineId) {
+      const remoteMachineId = child.machineId;
+      const presence = yield* callPort(() => ports.readMachinePresence(remoteMachineId));
+      const next = applyDownWindow(
+        state,
+        'offlineSince',
+        presence === 'offline',
+        now,
+        config.machineOfflineGraceMs,
+        'machine_offline'
+      );
+      trigger = next.trigger;
+      if (next.state !== state) {
+        state = next.state;
+        yield* setTracked(key, state);
+      }
+    }
+
+    const livenessDown = state.deadSince !== undefined || state.offlineSince !== undefined;
+    const snapshot = yield* callPort(() =>
+      ports.readChildTurnSnapshot(child.id, userTurnId, child)
     );
+    if (snapshot?.finished) {
+      yield* deleteTracked(key);
+      return;
+    }
+
+    let lastActivitySummary: string | undefined;
+    if (snapshot) {
+      lastActivitySummary = snapshot.lastActivitySummary;
+      if (state.lastFingerprint === '' || snapshot.fingerprint !== state.lastFingerprint) {
+        state = { ...state, lastFingerprint: snapshot.fingerprint, lastProgressAt: now };
+        yield* setTracked(key, state);
+      } else if (!trigger && !livenessDown) {
+        const elapsed = now - state.lastProgressAt;
+        if (snapshot.awaitingPermission) {
+          const ownerUserId = coordinator.userId;
+          const ownerViewing = ownerUserId
+            ? yield* callSyncPort(() => ports.isOwnerViewingSession(child.id, ownerUserId))
+            : false;
+          if (
+            !ownerViewing &&
+            elapsed >= config.permissionTimeoutMs &&
+            !state.firedReasons.has('permission_timeout')
+          ) {
+            trigger = { reason: 'permission_timeout', silentMs: elapsed };
+          }
+        } else if (elapsed >= config.stallTimeoutMs && !state.firedReasons.has('stalled')) {
+          trigger = { reason: 'stalled', silentMs: elapsed };
+        }
+      }
+    }
+
+    if (!trigger) return;
+
+    const latestChildMeta = yield* callPort(() => ports.readSessionMeta(child.id));
+    if (
+      !latestChildMeta ||
+      latestChildMeta.isArchived ||
+      latestChildMeta.processingUserMsgId !== userTurnId
+    ) {
+      yield* deleteTracked(key);
+      return;
+    }
+
+    const payload: BotWatchdogWakePayload = {
+      childSessionId: child.id,
+      ...(latestChildMeta.title?.trim() ? { childTitle: latestChildMeta.title.trim() } : {}),
+      userTurnId,
+      reason: trigger.reason,
+      silentMs: trigger.silentMs,
+      ...(latestChildMeta.machineId ? { machineId: latestChildMeta.machineId } : {}),
+      ...(lastActivitySummary ? { lastActivitySummary } : {}),
+    };
+    const prompt = formatBotWatchdogWakePrompt(payload);
+
+    yield* callPort(() => ports.dispatchWake({ coordinator, payload, prompt }));
+    const firedReasons = new Set(state.firedReasons);
+    firedReasons.add(trigger.reason);
+    yield* setTracked(key, {
+      ...state,
+      firedReasons,
+      wakeCount: state.wakeCount + 1,
+      lastWakeAt: now,
+    });
+    ports.logger.debug(
+      `[watchdog] Woke coordinator ${coordinator.id} for child ${child.id} (${trigger.reason}, silent=${Math.round(trigger.silentMs / 1000)}s)`
+    );
+  });
+
+  const runScanOnce: Effect.Effect<void, unknown> = Effect.gen(function* () {
+    const allMetas = yield* callPort(() => ports.listSessionMetas()).pipe(
+      Effect.tapError((error) =>
+        Effect.sync(() => {
+          reportIfWasmFault(error);
+        })
+      )
+    );
+    const coordinators = selectCoordinators(allMetas, ports.machineId);
     if (coordinators.length === 0) {
-      this.tracked.clear();
+      yield* Ref.set(tracked, new Map());
       return;
     }
 
     const activeKeys = new Set<string>();
     for (const coordinator of coordinators) {
-      if (isCancelled()) return;
-      let rawWorkItems: unknown;
-      try {
-        rawWorkItems = await this.ports.readBotWorkItems(coordinator.id);
-      } catch (error) {
-        reportIfWasmFault(error);
+      const workItemsResult = yield* Effect.result(
+        callPort(() => ports.readBotWorkItems(coordinator.id))
+      );
+      if (Result.isFailure(workItemsResult)) {
+        reportIfWasmFault(workItemsResult.failure);
+        const current = yield* Ref.get(tracked);
         const prefix = `${coordinator.id}\0`;
-        for (const trackedKey of this.tracked.keys()) {
+        for (const trackedKey of current.keys()) {
           if (trackedKey.startsWith(prefix)) {
             activeKeys.add(trackedKey);
           }
         }
-        this.ports.logger.warn(
+        ports.logger.warn(
           `[watchdog] Failed to read work items for coordinator ${coordinator.id}`,
-          error
+          workItemsResult.failure
         );
         continue;
       }
-      if (isCancelled()) return;
-      const workItems = normalizeBotWorkItemsMap(rawWorkItems);
+
+      const workItems = normalizeBotWorkItemsMap(workItemsResult.success);
       const coordinatorBotId = readSessionBotId(coordinator);
       const activeChildren = allMetas.filter(
         (child) =>
@@ -295,162 +462,121 @@ export class BotChildWatchdog {
       );
 
       for (const child of activeChildren) {
-        if (isCancelled()) return;
         const userTurnId = child.processingUserMsgId?.trim();
         if (!userTurnId) continue;
         const key = `${coordinator.id}\0${child.id}\0${userTurnId}`;
         activeKeys.add(key);
-        try {
-          await this.evaluateChildTurn(coordinator, child, userTurnId, key, isCancelled);
-        } catch (error) {
-          reportIfWasmFault(error);
-          this.ports.logger.warn(
-            `[watchdog] Failed to evaluate child ${child.id} for coordinator ${coordinator.id}`,
-            error
-          );
-        }
+        yield* evaluateChildTurn(coordinator, child, userTurnId, key).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              reportIfWasmFault(error);
+              ports.logger.warn(
+                `[watchdog] Failed to evaluate child ${child.id} for coordinator ${coordinator.id}`,
+                error
+              );
+            })
+          )
+        );
       }
     }
 
-    if (isCancelled()) return;
-    for (const key of this.tracked.keys()) {
-      if (!activeKeys.has(key)) {
-        this.tracked.delete(key);
-      }
-    }
+    yield* pruneTracked(activeKeys);
+  });
+
+  const serializedScanOnce = scanGate.withPermit(runScanOnce);
+  const scheduledLoop = serializedScanOnce.pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        reportIfWasmFault(error);
+        ports.logger.warn('[watchdog] Coordinator child liveness scan failed', error);
+      })
+    ),
+    Effect.repeat(Schedule.spaced(config.scanIntervalMs)),
+    Effect.delay(config.scanIntervalMs),
+    Effect.asVoid
+  );
+
+  const start: Effect.Effect<void> = Effect.uninterruptible(
+    Effect.gen(function* () {
+      if (scope.state._tag === 'Closed') return;
+      const alreadyStarted = yield* Ref.modify(startedRef, (started) => [started, true]);
+      if (alreadyStarted) return;
+      yield* Scope.provide(
+        Effect.forkScoped(scheduledLoop, { startImmediately: true, uninterruptible: false }),
+        scope
+      );
+    })
+  );
+
+  const scanOnce: Effect.Effect<void, unknown> = Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      if (scope.state._tag === 'Closed') return yield* Effect.interrupt;
+      const fiber = yield* Effect.forkIn(serializedScanOnce, scope, {
+        startImmediately: true,
+        uninterruptible: false,
+      });
+      return yield* restore(Fiber.join(fiber)).pipe(
+        Effect.onInterrupt(() => Fiber.interrupt(fiber))
+      );
+    })
+  );
+
+  return { start, scanOnce };
+});
+
+/**
+ * @deprecated Legacy Promise facade for `BotRuntimeService`. Remove once
+ * `BotRuntimeService` and `MessageHandler` compose `makeBotChildWatchdog` directly.
+ */
+export class BotChildWatchdog {
+  private scope: Scope.Closeable;
+  private kernel: BotChildWatchdogKernel;
+  private running = false;
+  private stopped = false;
+  private stopping: Promise<void> | undefined;
+
+  constructor(
+    private readonly ports: BotChildWatchdogPorts,
+    private readonly options: BotChildWatchdogOptions = {}
+  ) {
+    const session = this.openSession();
+    this.scope = session.scope;
+    this.kernel = session.kernel;
   }
 
-  private async evaluateChildTurn(
-    coordinator: SessionMeta,
-    child: SessionMeta,
-    userTurnId: string,
-    key: string,
-    isCancelled: () => boolean
-  ): Promise<void> {
-    if (isCancelled()) return;
-    const now = this.now();
-    let state = this.tracked.get(key);
-    if (!state) {
-      state = {
-        lastFingerprint: '',
-        lastProgressAt: now,
-        firedReasons: new Set(),
-        wakeCount: 0,
-      };
-      this.tracked.set(key, state);
-    }
-
-    if (state.wakeCount >= this.maxWakesPerTurn) return;
-    if (state.lastWakeAt !== undefined && now - state.lastWakeAt < this.wakeCooldownMs) {
-      return;
-    }
-
-    let triggeredReason: BotWatchdogReason | null = null;
-    let silentMs = 0;
-    let lastActivitySummary: string | undefined;
-
-    const isLocalChild = child.machineId === this.ports.machineId;
-    if (isLocalChild) {
-      if (!this.ports.hasLocalActiveTurn(child.id)) {
-        state.deadSince ??= now;
-        const deadDuration = now - state.deadSince;
-        if (deadDuration >= this.runtimeDeadGraceMs && !state.firedReasons.has('runtime_dead')) {
-          triggeredReason = 'runtime_dead';
-          silentMs = deadDuration;
-        }
-      } else {
-        if (state.deadSince !== undefined) {
-          state.deadSince = undefined;
-          state.lastProgressAt = now;
-        }
-      }
-    } else if (child.machineId) {
-      const presence = await this.ports.readMachinePresence(child.machineId);
-      if (isCancelled()) return;
-      if (presence === 'offline') {
-        state.offlineSince ??= now;
-        const offlineDuration = now - state.offlineSince;
-        if (
-          offlineDuration >= this.machineOfflineGraceMs &&
-          !state.firedReasons.has('machine_offline')
-        ) {
-          triggeredReason = 'machine_offline';
-          silentMs = offlineDuration;
-        }
-      } else if (state.offlineSince !== undefined) {
-        state.offlineSince = undefined;
-        state.lastProgressAt = now;
-      }
-    }
-
-    const livenessDown = state.deadSince !== undefined || state.offlineSince !== undefined;
-    const snapshot = await this.ports.readChildTurnSnapshot(child.id, userTurnId, child);
-    if (isCancelled()) return;
-    if (snapshot?.finished) {
-      this.tracked.delete(key);
-      return;
-    }
-    if (snapshot) {
-      lastActivitySummary = snapshot.lastActivitySummary;
-      if (state.lastFingerprint === '') {
-        state.lastFingerprint = snapshot.fingerprint;
-        state.lastProgressAt = now;
-      } else if (snapshot.fingerprint !== state.lastFingerprint) {
-        state.lastFingerprint = snapshot.fingerprint;
-        state.lastProgressAt = now;
-      } else if (!triggeredReason && !livenessDown) {
-        const elapsed = now - state.lastProgressAt;
-        if (snapshot.awaitingPermission) {
-          const ownerViewing = Boolean(
-            coordinator.userId && this.ports.isOwnerViewingSession(child.id, coordinator.userId)
-          );
-          if (
-            !ownerViewing &&
-            elapsed >= this.permissionTimeoutMs &&
-            !state.firedReasons.has('permission_timeout')
-          ) {
-            triggeredReason = 'permission_timeout';
-            silentMs = elapsed;
-          }
-        } else if (elapsed >= this.stallTimeoutMs && !state.firedReasons.has('stalled')) {
-          triggeredReason = 'stalled';
-          silentMs = elapsed;
-        }
-      }
-    }
-
-    if (!triggeredReason) return;
-
-    if (isCancelled()) return;
-    const latestChildMeta = await this.ports.readSessionMeta(child.id);
-    if (isCancelled()) return;
-    if (
-      !latestChildMeta ||
-      latestChildMeta.isArchived ||
-      latestChildMeta.processingUserMsgId !== userTurnId
-    ) {
-      this.tracked.delete(key);
-      return;
-    }
-
-    const payload: BotWatchdogWakePayload = {
-      childSessionId: child.id,
-      ...(latestChildMeta.title?.trim() ? { childTitle: latestChildMeta.title.trim() } : {}),
-      userTurnId,
-      reason: triggeredReason,
-      silentMs,
-      ...(latestChildMeta.machineId ? { machineId: latestChildMeta.machineId } : {}),
-      ...(lastActivitySummary ? { lastActivitySummary } : {}),
-    };
-    const prompt = formatBotWatchdogWakePrompt(payload);
-
-    if (isCancelled()) return;
-    await this.ports.dispatchWake({ coordinator, payload, prompt });
-    state.firedReasons.add(triggeredReason);
-    state.wakeCount += 1;
-    state.lastWakeAt = now;
-    this.ports.logger.debug(
-      `[watchdog] Woke coordinator ${coordinator.id} for child ${child.id} (${triggeredReason}, silent=${Math.round(silentMs / 1000)}s)`
+  private openSession(): { scope: Scope.Closeable; kernel: BotChildWatchdogKernel } {
+    const scope = Effect.runSync(Scope.make());
+    const kernel = Effect.runSync(
+      Scope.provide(makeBotChildWatchdog(this.ports, this.options), scope)
     );
+    return { scope, kernel };
+  }
+
+  start(): void {
+    if (this.running) return;
+    if (this.stopped) {
+      const session = this.openSession();
+      this.scope = session.scope;
+      this.kernel = session.kernel;
+      this.stopped = false;
+      this.stopping = undefined;
+    }
+    this.running = true;
+    Effect.runSync(this.kernel.start);
+  }
+
+  stop(): Promise<void> {
+    this.running = false;
+    this.stopped = true;
+    this.stopping ??= Effect.runPromise(Scope.close(this.scope, Exit.void));
+    return this.stopping;
+  }
+
+  scanOnce(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return Effect.runPromiseExit(this.kernel.scanOnce).then((exit) => {
+      if (Exit.isSuccess(exit) || Cause.hasInterruptsOnly(exit.cause)) return;
+      throw Cause.squash(exit.cause);
+    });
   }
 }

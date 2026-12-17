@@ -260,9 +260,9 @@ export function BotCollabInboxSource() {
 
         // 2. Outgoing requests initiated by the current user from their Primary Bot.
         if (req.fromUserId !== currentUserId) continue;
+        if (req.status === 'cancelled') continue;
         // Never leak owner-private `draft_ready` to the requester.
         const visibleStatus = req.status === 'draft_ready' ? 'running' : req.status;
-        if (visibleStatus === 'cancelled') continue;
 
         const targetOwnerName =
           resolveWorkspaceMemberDisplayName(members, req.toOwnerUserId) ||
@@ -276,13 +276,13 @@ export function BotCollabInboxSource() {
           cover: Boolean(targetBot?.avatarUrl),
         };
 
-        if (visibleStatus === 'pending' || visibleStatus === 'running') {
+        if (req.status === 'pending' || req.status === 'running' || req.status === 'draft_ready') {
           const statusLabel =
-            visibleStatus === 'pending'
+            req.status === 'pending'
               ? t('bot.collab.statusPending', 'Waiting for approval')
               : t('bot.collab.statusRunning', 'Approved · Processing');
           const actions: InboxAction[] =
-            visibleStatus === 'pending' && runtime
+            req.status === 'pending' && runtime
               ? [
                   {
                     id: 'cancel',
@@ -301,7 +301,7 @@ export function BotCollabInboxSource() {
             eyebrow: `${targetOwnerName} · ${statusLabel}`,
             title: req.prompt,
             badge:
-              visibleStatus === 'pending'
+              req.status === 'pending'
                 ? t('bot.collab.badgePending', 'Pending')
                 : t('bot.collab.badgeRunning', 'Processing'),
             timestamp: req.updatedAt || req.createdAt,
@@ -319,15 +319,15 @@ export function BotCollabInboxSource() {
         if (settledAt <= primaryBotLastReadAt) continue;
 
         const statusLabel =
-          visibleStatus === 'completed'
+          req.status === 'completed'
             ? t('bot.collab.statusCompleted', 'Replied')
-            : visibleStatus === 'rejected'
+            : req.status === 'rejected'
               ? t('bot.collab.statusRejected', 'Declined')
               : t('bot.collab.statusFailed', 'Failed');
         const outcomeTitle =
-          visibleStatus === 'completed' && req.replyText
+          req.status === 'completed'
             ? firstLineSnippet(req.replyText)
-            : visibleStatus === 'rejected'
+            : req.status === 'rejected'
               ? req.rejectionReason
                 ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
                     name: targetOwnerName,

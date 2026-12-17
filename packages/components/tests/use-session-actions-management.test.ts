@@ -50,7 +50,6 @@ import {
   type SessionToCreate,
   type WorkspaceId,
   readSessionBotKind,
-  SESSION_BOT_MARKER,
 } from '@lody/shared';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
@@ -762,7 +761,7 @@ describe('useSessionActions', () => {
     const ordinaryId = 'session-ordinary' as SessionId;
 
     const coordinator = await actions.startSession(
-      { ...createSessionPayload(coordinatorId), bot: SESSION_BOT_MARKER },
+      { ...createSessionPayload(coordinatorId), bot: { version: 1 } },
       userInput('plan the release')
     );
     await actions.startSession(createSessionPayload(ordinaryId), userInput('fix the bug'));

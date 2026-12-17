@@ -8,7 +8,6 @@ import {
   isBotCardStaleFromChildActivity,
   matchUserMessageToOpenBotCards,
   normalizeBotActionResolutions,
-  normalizeBotActionSpecs,
   normalizeBotProactiveCard,
   normalizeSessionTurnInputConfig,
   type ChildSessionActivityCursorSnapshot,
@@ -134,7 +133,6 @@ export function extractBubbleLinkedSessionIds(
     for (const id of extractLinkedSessionIdsFromText(entry.card.summary)) push(id);
   }
   for (const id of extractActionLinkedSessionIds(entry.card?.actions)) push(id);
-  for (const id of extractActionLinkedSessionIds(entry.actions)) push(id);
   return out;
 }
 
@@ -285,7 +283,7 @@ function resolveSingleActionLiveStatus(args: {
 
 /**
  * Resolves a standalone proactive next-step or decision card authored by the
- * coordinator (`entry.card` or legacy `entry.actions`), reconciling linked task
+ * coordinator (`entry.card`), reconciling linked task
  * badges, live PR/diff state, and option execution status without attaching
  * fallback buttons onto plain chat bubbles.
  */
@@ -303,10 +301,9 @@ export function resolveBotProactiveCard(args: {
   } = args;
 
   const normalizedCard = normalizeBotProactiveCard(entry.card);
-  const legacyActions = normalizedCard ? [] : normalizeBotActionSpecs(entry.actions);
-  if (!normalizedCard && legacyActions.length === 0) return null;
+  if (!normalizedCard) return null;
 
-  const rawActions = normalizedCard ? normalizedCard.actions : legacyActions;
+  const rawActions = normalizedCard.actions;
   const resolutions = normalizeBotActionResolutions(entry.actionResolutions);
   const seenDedupKeys = new Set<string>();
   const resolvedActions: ResolvedBotAction[] = [];
@@ -326,7 +323,7 @@ export function resolveBotProactiveCard(args: {
     const { liveState, displayLabel } = resolveSingleActionLiveStatus({
       spec,
       dedupKey,
-      cardKind: normalizedCard?.kind,
+      cardKind: normalizedCard.kind,
       resolution,
       tasksById,
       translate,
@@ -364,7 +361,7 @@ export function resolveBotProactiveCard(args: {
       : undefined);
 
   const linkedIds = [
-    ...(normalizedCard?.workItemId ? [normalizedCard.workItemId as SessionId] : []),
+    ...(normalizedCard.workItemId ? [normalizedCard.workItemId as SessionId] : []),
     ...extractBubbleLinkedSessionIds(entry),
   ];
   const linkedTasks: BotTaskBoardRow[] = [];
@@ -379,9 +376,9 @@ export function resolveBotProactiveCard(args: {
   }
 
   return {
-    kind: normalizedCard?.kind ?? 'next_step',
-    title: normalizedCard?.title ?? translate('bot.card.defaultTitle', 'Suggested next steps'),
-    summary: normalizedCard?.summary,
+    kind: normalizedCard.kind ?? 'next_step',
+    title: normalizedCard.title,
+    summary: normalizedCard.summary,
     linkedTasks,
     actions: resolvedActions,
     chosenAction,
@@ -416,10 +413,9 @@ export function buildSupersededBotCardKeys(args: {
       for (const entry of msg.items) {
         if (entry.type !== 'bot_message') continue;
         const normalizedCard = normalizeBotProactiveCard(entry.card);
-        const legacyActions = normalizedCard ? [] : normalizeBotActionSpecs(entry.actions);
-        if (!normalizedCard && legacyActions.length === 0) continue;
+        if (!normalizedCard) continue;
 
-        const actions = normalizedCard ? normalizedCard.actions : legacyActions;
+        const actions = normalizedCard.actions;
         const resolutions = normalizeBotActionResolutions(entry.actionResolutions);
         const alreadyChosen =
           resolutions[BOT_CARD_DISMISSED_ACTION_ID]?.status === 'dismissed' ||
@@ -432,7 +428,7 @@ export function buildSupersededBotCardKeys(args: {
 
         const bubbleKey = formatBotBubbleKey(msg.id, entry.id);
         const linkedIds = [
-          ...(normalizedCard?.workItemId ? [normalizedCard.workItemId as SessionId] : []),
+          ...(normalizedCard.workItemId ? [normalizedCard.workItemId as SessionId] : []),
           ...extractBubbleLinkedSessionIds(entry),
         ];
         const taskNumbers: number[] = [];

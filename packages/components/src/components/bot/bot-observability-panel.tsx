@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  canManageWorkspaceBot,
   findFreshSessionPresenceState,
   type MachineId,
   type SessionBotDiagnosticsResponse,
@@ -948,7 +949,11 @@ export function BotObservabilityDialog({
   const currentUserId = useWorkspaceLocalAccountId();
   const presenceStates = useAtomValue(lodyPresenceStatesAtom);
   const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
+  const owningBot = useWorkspaceBotById(coordinatorSessionId);
+  const isOwnerOfBot = Boolean(owningBot && canManageWorkspaceBot(owningBot, currentUserId));
+  const botWorkItems = useWorkspaceBotWorkItems(isOwnerOfBot ? owningBot?.id : null);
   const { doc: coordinatorDoc } = useSessionDoc(coordinatorSessionId as SessionId, {
+    enabled: !isOwnerOfBot,
     syncEnabled: false,
   });
 
@@ -1036,16 +1041,7 @@ export function BotObservabilityDialog({
     [coordinatorSessionId, effectiveHistory, tasksById]
   );
 
-  const owningBot = useWorkspaceBotById(coordinatorSessionId);
-  const botWorkItems = useWorkspaceBotWorkItems(owningBot?.id);
-  const mergedWorkItems = useMemo(() => {
-    const hasFlock = Object.keys(botWorkItems).length > 0;
-    if (!hasFlock) return coordinatorDoc.workItems;
-    if (!coordinatorDoc.workItems || Object.keys(coordinatorDoc.workItems).length === 0) {
-      return botWorkItems;
-    }
-    return { ...coordinatorDoc.workItems, ...botWorkItems };
-  }, [botWorkItems, coordinatorDoc.workItems]);
+  const effectiveWorkItems = isOwnerOfBot ? botWorkItems : coordinatorDoc.workItems;
 
   const snapshot = useMemo(
     () =>
@@ -1054,7 +1050,7 @@ export function BotObservabilityDialog({
         currentUserId,
         history: effectiveHistory,
         tasksById,
-        rawWorkItems: mergedWorkItems,
+        rawWorkItems: effectiveWorkItems,
         presenceStates,
         supersededCardKeys,
         diagnostics,
@@ -1065,7 +1061,7 @@ export function BotObservabilityDialog({
       currentUserId,
       diagnostics,
       effectiveHistory,
-      mergedWorkItems,
+      effectiveWorkItems,
       presenceNowMs,
       presenceStates,
       supersededCardKeys,

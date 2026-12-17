@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FeishuApiClient } from './feishu-api';
 import {
   buildFeishuCardJson2Payloads,
@@ -245,6 +245,11 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       return new Response('not found', { status: 404 });
     };
 
+    let resolveAckSent!: () => void;
+    const ackSentReady = new Promise<void>((resolve) => {
+      resolveAckSent = resolve;
+    });
+
     const client = new FeishuWsClient({
       connectionId: 'conn_feishu_1',
       appId: 'cli_a1b2c3d4e5f60001',
@@ -252,6 +257,11 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       fetchImpl,
       createWebSocket: () => {
         const sock = new FakeWsSocket();
+        const origSend = sock.send.bind(sock);
+        sock.send = (data, cb) => {
+          origSend(data, cb);
+          resolveAckSent();
+        };
         sockets.push(sock);
         queueMicrotask(() => sock.simulateOpen());
         return sock;
@@ -307,7 +317,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     });
 
     sockets[0]!.simulateMessage(inboundFrame);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await ackSentReady;
 
     expect(receivedEvents).toHaveLength(1);
     expect(sockets[0]!.sentFrames).toHaveLength(1);
@@ -372,8 +382,9 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     });
     expect(selfEcho).toBeNull();
 
-    client.close();
+    const closeDone = client.close();
     expect(client.getRuntimeStatus().state).toBe('disconnected');
+    await closeDone;
   });
 
   it('skips redundant blocking bot/v3/info calls in startConnection when knownRemoteBot is provided', async () => {
@@ -1010,6 +1021,7 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
             },
           };
         }
+        return undefined;
       },
     });
 
@@ -1086,6 +1098,171 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
       content: '✅ 已选择：立即执行',
     });
 
-    handle.dispose();
+    await handle.dispose();
+  });
+
+  it('aborts in-flight pullEndpoint and handshake on close without emitting post-close status or sending late ACKs across reconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. close() during pullEndpoint() aborts the fetch signal, resolves start(), and suppresses post-close status updates.
+      let endpointSignal: AbortSignal | undefined;
+      let resolveEndpointStarted!: () => void;
+      const endpointStarted = new Promise<void>((resolve) => {
+        resolveEndpointStarted = resolve;
+      });
+      const pullStatuses: string[] = [];
+      const pullClient = new FeishuWsClient({
+        connectionId: 'conn_abort_pull',
+        appId: 'cli_abort_1',
+        appSecret: 'sec_abort_1',
+        fetchImpl: (_input, init) => {
+          endpointSignal = init?.signal ?? undefined;
+          resolveEndpointStarted();
+          return new Promise<Response>(() => {});
+        },
+        onEvent: () => {},
+        onStatusChange: (status) => {
+          pullStatuses.push(status.state);
+        },
+      });
+      const pullStart = pullClient.start();
+      await endpointStarted;
+      expect(endpointSignal?.aborted).toBe(false);
+      const firstClose = pullClient.close();
+      expect(pullClient.close()).toBe(firstClose);
+      expect(pullClient.getRuntimeStatus().state).toBe('disconnected');
+      await firstClose;
+      await pullStart;
+      expect(endpointSignal?.aborted).toBe(true);
+      const pullStatusCountAfterClose = pullStatuses.length;
+      await pullClient.start();
+      expect(pullStatuses).toHaveLength(pullStatusCountAfterClose);
+
+      // 2. close() during WS handshake terminates the pending socket and ignores stale socket events.
+      const endpointResponse = () =>
+        new Response(
+          JSON.stringify({
+            code: 0,
+            msg: 'ok',
+            data: {
+              URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=7',
+              ClientConfig: {
+                PingInterval: 120,
+                ReconnectCount: 2,
+                ReconnectInterval: 15,
+                ReconnectNonce: 0,
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      let pendingSocket: FakeWsSocket | undefined;
+      let resolveSocketCreated!: () => void;
+      const socketCreated = new Promise<void>((resolve) => {
+        resolveSocketCreated = resolve;
+      });
+      const handshakeStatuses: string[] = [];
+      const handshakeClient = new FeishuWsClient({
+        connectionId: 'conn_abort_hs',
+        appId: 'cli_abort_2',
+        appSecret: 'sec_abort_2',
+        fetchImpl: async () => endpointResponse(),
+        createWebSocket: () => {
+          pendingSocket = new FakeWsSocket();
+          resolveSocketCreated();
+          return pendingSocket;
+        },
+        onEvent: () => {},
+        onStatusChange: (status) => {
+          handshakeStatuses.push(status.state);
+        },
+      });
+      const hsStart = handshakeClient.start();
+      await socketCreated;
+      await handshakeClient.close();
+      await hsStart;
+      expect(pendingSocket?.terminated).toBe(true);
+      const hsStatusCountAfterClose = handshakeStatuses.length;
+      pendingSocket?.emit('open');
+      pendingSocket?.emit('error', new Error('late abort error'));
+      pendingSocket?.emit('close', 1006, Buffer.alloc(0));
+      expect(handshakeStatuses).toHaveLength(hsStatusCountAfterClose);
+
+      // 3. A slow onEvent from socket 1 never sends a late ACK onto reconnected socket 2.
+      const sockets: FakeWsSocket[] = [];
+      let resolveSecondConnected!: () => void;
+      const secondConnected = new Promise<void>((resolve) => {
+        resolveSecondConnected = resolve;
+      });
+      let connectCount = 0;
+      let resolveEventStarted!: () => void;
+      const eventStarted = new Promise<void>((resolve) => {
+        resolveEventStarted = resolve;
+      });
+      let releaseFirstEvent!: () => void;
+      const firstEventGate = new Promise<void>((resolve) => {
+        releaseFirstEvent = resolve;
+      });
+      const reconnectClient = new FeishuWsClient({
+        connectionId: 'conn_late_ack',
+        appId: 'cli_ack_1',
+        appSecret: 'sec_ack_1',
+        fetchImpl: async () => endpointResponse(),
+        createWebSocket: () => {
+          const sock = new FakeWsSocket();
+          sockets.push(sock);
+          queueMicrotask(() => sock.simulateOpen());
+          return sock;
+        },
+        onStatusChange: (status) => {
+          if (status.state === 'connected') {
+            connectCount += 1;
+            if (connectCount === 2) resolveSecondConnected();
+          }
+        },
+        onEvent: async () => {
+          resolveEventStarted();
+          await firstEventGate;
+        },
+      });
+      await reconnectClient.start();
+      expect(sockets).toHaveLength(1);
+      sockets[0]!.simulateMessage(
+        encodePbbp2Frame({
+          seqId: 42n,
+          logId: 1n,
+          service: 7,
+          method: Pbbp2FrameType.data,
+          headers: [
+            { key: Pbbp2HeaderKey.type, value: Pbbp2MessageType.event },
+            { key: Pbbp2HeaderKey.message_id, value: 'ws_late_ack_1' },
+            { key: Pbbp2HeaderKey.sum, value: '1' },
+            { key: Pbbp2HeaderKey.seq, value: '0' },
+          ],
+          payload: new TextEncoder().encode(JSON.stringify({ header: { event_id: 'evt_late' } })),
+        })
+      );
+      await eventStarted;
+
+      // Drop socket 1 while onEvent is still pending, then advance past the 1s reconnect delay.
+      sockets[0]!.emit('close', 1006, Buffer.alloc(0));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await secondConnected;
+      expect(sockets).toHaveLength(2);
+      expect(sockets[0]!.terminated).toBe(true);
+
+      // Resolving socket 1's in-flight handler must not emit an ACK on either socket.
+      releaseFirstEvent();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets[0]!.sentFrames).toHaveLength(0);
+      expect(sockets[1]!.sentFrames).toHaveLength(0);
+
+      await reconnectClient.close();
+      expect(sockets[1]!.terminated).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

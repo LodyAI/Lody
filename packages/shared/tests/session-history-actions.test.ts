@@ -1087,30 +1087,33 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
       kind: 'message',
       id: 'b-actions',
       body: 'PR 已就绪，选择下一步操作：',
-      actions: [
-        {
-          id: 'act-merge',
-          label: 'Rebase 合并',
-          tone: 'primary',
-          source: 'agent',
-          intent: {
-            kind: 'client_command',
-            command: 'github.pr_merge',
-            params: { sessionId: 'child-task-1', method: 'rebase' },
+      card: {
+        title: 'PR 下一步操作',
+        actions: [
+          {
+            id: 'act-merge',
+            label: 'Rebase 合并',
+            tone: 'primary',
+            source: 'agent',
+            intent: {
+              kind: 'client_command',
+              command: 'github.pr_merge',
+              params: { sessionId: 'child-task-1', method: 'rebase' },
+            },
           },
-        },
-        {
-          id: 'act-create-pr',
-          label: '帮子任务创建 PR',
-          source: 'agent',
-          intent: {
-            kind: 'session_dispatch',
-            sessionId: 'child-task-2' as SessionId,
-            prompt: '请提交分支并创建 PR',
-            mode: 'send',
+          {
+            id: 'act-create-pr',
+            label: '帮子任务创建 PR',
+            source: 'agent',
+            intent: {
+              kind: 'session_dispatch',
+              sessionId: 'child-task-2' as SessionId,
+              prompt: '请提交分支并创建 PR',
+              mode: 'send',
+            },
           },
-        },
-      ],
+        ],
+      },
       createdAt: 1005,
     },
   });
@@ -1141,10 +1144,13 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
         {
           type: 'bot_message',
           id: 'b-actions',
-          actions: [
-            { id: 'act-merge', label: 'Rebase 合并' },
-            { id: 'act-create-pr', label: '帮子任务创建 PR' },
-          ],
+          card: {
+            title: 'PR 下一步操作',
+            actions: [
+              { id: 'act-merge', label: 'Rebase 合并' },
+              { id: 'act-create-pr', label: '帮子任务创建 PR' },
+            ],
+          },
           actionResolutions: {
             'act-create-pr': {
               status: 'executed',

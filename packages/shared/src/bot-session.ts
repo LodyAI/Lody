@@ -9,7 +9,6 @@ import type {
   SessionMeta,
 } from './schema';
 const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
-export const SESSION_BOT_MARKER: SessionBotMarker = { version: 1 };
 
 /**
  * Builds the ultra-slim Workspace Meta link (`SessionMeta.bot`) that binds
@@ -144,10 +143,7 @@ export const readSessionBotKind = (
 ): SessionBotKind => {
   const marker: unknown = meta?.bot;
   if (marker === undefined || marker === null) return 'none';
-  if (
-    typeof marker === 'object' &&
-    (marker as { version?: unknown }).version === SESSION_BOT_MARKER.version
-  ) {
+  if (typeof marker === 'object' && (marker as { version?: unknown }).version === 1) {
     return 'v1';
   }
   return 'unsupported';

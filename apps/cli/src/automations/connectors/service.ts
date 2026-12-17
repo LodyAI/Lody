@@ -10,10 +10,8 @@ import {
   getSessionRoomId,
   isBotSession,
   normalizeBotExternalRefs,
-  normalizeBotWorkItemsMap,
   patchSessionBotMarker,
   schedulePolicyTriggerId,
-  selectPrunableTriggerWorkItemIds,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -279,8 +277,7 @@ function toTriggerDoc(
     ...(row.schedule_id ? { scheduleId: row.schedule_id } : {}),
     title: row.title,
     enabled: row.enabled !== 0,
-    ...(config ? { summary: formatConnectorTriggerSummary(config) } : {}),
-    ...(row.config_json ? { configJson: row.config_json } : {}),
+    ...(config ? { summary: formatConnectorTriggerSummary(config), config } : {}),
     instruction: row.instruction,
     policyMode: policy.mode,
     ...(policy.allowedRoleIds?.length ? { allowedRoleIds: policy.allowedRoleIds } : {}),
@@ -544,17 +541,15 @@ export class BotTriggerService {
         includeLastCheckAt: false,
         logger: this.deps.logger,
       });
-      if (row.bot_id) {
-        await writeBotTriggerInRepo(
-          this.deps.manager.repo,
+      const botId =
+        (row.bot_id as BotId | null) ??
+        (await resolveBotIdForSession(
+          this.deps.manager,
           this.deps.workspaceId,
-          row.bot_id as BotId,
-          triggerDoc
-        );
-        return;
-      }
-      const doc = await this.deps.manager.getOrCreateSessionDoc(row.bot_session_id as SessionId);
-      doc.upsertBotTrigger(row.id, triggerDoc);
+          row.bot_session_id as SessionId
+        ));
+      if (!botId) return;
+      await writeBotTriggerInRepo(this.deps.manager.repo, this.deps.workspaceId, botId, triggerDoc);
     } catch (error) {
       this.deps.logger.debug(
         `[bot-triggers] Failed to project trigger ${row.id}: ${formatErrorMessage(error)}`
@@ -567,20 +562,20 @@ export class BotTriggerService {
     triggerId: string,
     botId?: BotId | null
   ): Promise<void> {
-    try {
-      if (botId) {
-        await deleteBotTriggerInRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          botId,
-          triggerId
-        );
-      }
-      const doc = await this.deps.manager.getOrCreateSessionDoc(botSessionId as SessionId);
-      doc.deleteBotTrigger(triggerId);
-    } catch {
-      return;
-    }
+    const resolvedBotId =
+      botId ??
+      (await resolveBotIdForSession(
+        this.deps.manager,
+        this.deps.workspaceId,
+        botSessionId as SessionId
+      ));
+    if (!resolvedBotId) return;
+    await deleteBotTriggerInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      resolvedBotId,
+      triggerId
+    );
   }
 
   private computeNextPollAt(
@@ -1376,29 +1371,14 @@ export class BotTriggerService {
     return { sessionId: contextSessionId, meta: contextMeta };
   }
 
-  private async pruneSettledTriggerWorkItems(
-    botId: BotId | null,
-    primarySessionId: SessionId
-  ): Promise<void> {
+  private async pruneSettledTriggerWorkItems(botId: BotId): Promise<void> {
     try {
-      if (botId) {
-        await pruneCompletedTriggerWorkItemsInRepo(
-          this.deps.manager.repo,
-          this.deps.workspaceId,
-          botId,
-          this.triggerWorkItemRetentionLimit
-        );
-        return;
-      }
-      const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
-      const existing = normalizeBotWorkItemsMap((await primaryDoc.getDocState())?.workItems);
-      const toDelete = selectPrunableTriggerWorkItemIds(
-        existing,
+      await pruneCompletedTriggerWorkItemsInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        botId,
         this.triggerWorkItemRetentionLimit
       );
-      for (const workItemId of toDelete) {
-        primaryDoc.deleteBotWorkItem(workItemId);
-      }
     } catch (error) {
       this.deps.logger.debug(
         `[bot-triggers] Failed to prune settled trigger WorkItems: ${formatErrorMessage(error)}`
@@ -1559,31 +1539,32 @@ export class BotTriggerService {
       const initialWorkItemTitle =
         events.length === 1 ? events[0]!.title : `${row.title} (${events.length})`;
 
-      await upsertBotWorkItemBestEffort({
-        manager: this.deps.manager,
-        workspaceId: this.deps.workspaceId,
-        botId: effectiveBotId,
-        primarySessionId,
-        workItemId,
-        logger: this.deps.logger,
-        tag: 'bot-triggers',
-        updater: (existing) => ({
-          id: workItemId,
-          ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-          title: initialWorkItemTitle.slice(0, 160),
-          stage: 'working',
-          origin: 'trigger',
-          triggerId: row.id,
-          pluginId,
-          contextSessionId,
-          summary: summary ?? row.title,
-          progressNote: `Handling ${events.length} incoming ${pluginId} event(s)…`,
-          mode: 'delegated',
-          ...(externalRefs.length > 0 ? { externalRefs } : {}),
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        }),
-      });
+      if (effectiveBotId) {
+        await upsertBotWorkItemBestEffort({
+          manager: this.deps.manager,
+          workspaceId: this.deps.workspaceId,
+          botId: effectiveBotId,
+          workItemId,
+          logger: this.deps.logger,
+          tag: 'bot-triggers',
+          updater: (existing) => ({
+            id: workItemId,
+            ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+            title: initialWorkItemTitle.slice(0, 160),
+            stage: 'working',
+            origin: 'trigger',
+            triggerId: row.id,
+            pluginId,
+            contextSessionId,
+            summary: summary ?? row.title,
+            progressNote: `Handling ${events.length} incoming ${pluginId} event(s)…`,
+            mode: 'delegated',
+            ...(externalRefs.length > 0 ? { externalRefs } : {}),
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+          }),
+        });
+      }
 
       this.connection.withImmediate(() => {
         this.connection.raw
@@ -1770,8 +1751,7 @@ export class BotTriggerService {
           );
 
           const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
-          const hasDecision =
-            !isFailure && Boolean(extracted.card || extracted.hasStandaloneActions);
+          const hasDecision = !isFailure && Boolean(extracted.card);
           const outcome: BotTriggerReceiptMeta['outcome'] = isFailure
             ? 'failed'
             : hasDecision
@@ -1809,40 +1789,41 @@ export class BotTriggerService {
               ? (extracted.card?.title || summary).slice(0, 180)
               : undefined;
 
-          await upsertBotWorkItemBestEffort({
-            manager: this.deps.manager,
-            workspaceId: this.deps.workspaceId,
-            botId,
-            primarySessionId,
-            workItemId,
-            logger: this.deps.logger,
-            tag: 'bot-triggers',
-            updater: (existing) => ({
-              id: workItemId,
-              ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-              title: existing?.title || triggerTitle,
-              stage: nextStage,
-              origin: 'trigger',
-              triggerId: turnRow.trigger_id,
-              pluginId,
-              contextSessionId,
-              summary: summary.slice(0, 320),
-              progressNote:
-                outcome === 'completed'
-                  ? `Settled ${turnRow.event_count} event(s) in background context.`
-                  : pendingAction,
-              ...(pendingAction ? { pendingAction } : {}),
-              mode: existing?.mode ?? 'delegated',
-              ...(externalRefs.length > 0
-                ? { externalRefs }
-                : existing?.externalRefs
-                  ? { externalRefs: existing.externalRefs }
-                  : {}),
-              createdAt: existing?.createdAt ?? turnRow.created_at ?? now,
-              updatedAt: now,
-            }),
-          });
-          await this.pruneSettledTriggerWorkItems(botId, primarySessionId);
+          if (botId) {
+            await upsertBotWorkItemBestEffort({
+              manager: this.deps.manager,
+              workspaceId: this.deps.workspaceId,
+              botId,
+              workItemId,
+              logger: this.deps.logger,
+              tag: 'bot-triggers',
+              updater: (existing) => ({
+                id: workItemId,
+                ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+                title: existing?.title || triggerTitle,
+                stage: nextStage,
+                origin: 'trigger',
+                triggerId: turnRow.trigger_id,
+                pluginId,
+                contextSessionId,
+                summary: summary.slice(0, 320),
+                progressNote:
+                  outcome === 'completed'
+                    ? `Settled ${turnRow.event_count} event(s) in background context.`
+                    : pendingAction,
+                ...(pendingAction ? { pendingAction } : {}),
+                mode: existing?.mode ?? 'delegated',
+                ...(externalRefs.length > 0
+                  ? { externalRefs }
+                  : existing?.externalRefs
+                    ? { externalRefs: existing.externalRefs }
+                    : {}),
+                createdAt: existing?.createdAt ?? turnRow.created_at ?? now,
+                updatedAt: now,
+              }),
+            });
+            await this.pruneSettledTriggerWorkItems(botId);
+          }
 
           const receiptMeta: BotTriggerReceiptMeta = {
             receiptId: `rcpt_${turnRow.user_turn_id}`,

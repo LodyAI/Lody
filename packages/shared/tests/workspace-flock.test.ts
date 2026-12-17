@@ -62,6 +62,7 @@ import {
   type BotTriggerDoc,
 } from '../src/bot-triggers';
 import {
+  normalizeBotCollabRequestDoc,
   selectPrunableCollabRequestIds,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
@@ -583,6 +584,13 @@ describe('WorkspaceBot first-class catalog rows', () => {
       pluginId: 'github',
       title: 'PR Review Monitor',
       enabled: true,
+      config: {
+        pluginId: 'github',
+        repoFullNames: ['LodyAI/Lody'],
+        events: ['pr.opened'],
+        excludeBots: true,
+        pollIntervalSec: 60,
+      },
       instruction: 'Review open PRs',
       policyMode: 'summarize_and_notify',
       createdAt: 300,
@@ -922,7 +930,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ).toEqual([bobPrimary.id, alicePrivate.id]);
 
     // Collaboration request Flock CRUD + retention pruning (keeps active, prunes oldest settled).
-    const reqPending: BotCollabRequestDoc = {
+    const reqPending = {
       v: 1,
       id: 'req-1',
       toBotId: alicePrimary.id,
@@ -936,7 +944,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
       status: 'pending',
       createdAt: 1000,
       updatedAt: 1000,
-    };
+    } satisfies BotCollabRequestDoc;
     const reqDoneOld: BotCollabRequestDoc = {
       ...reqPending,
       id: 'req-2',
@@ -973,8 +981,24 @@ describe('WorkspaceBot first-class catalog rows', () => {
 
     const rows = readWorkspaceFlockRowsFromFlock(flock);
     const allRequests = getAllWorkspaceBotRequests(rows);
-    expect(allRequests[alicePrimary.id]?.['req-2']?.replyText).toBe('Next Tuesday.');
+    expect(allRequests[alicePrimary.id]?.['req-2']).toMatchObject({
+      status: 'completed',
+      replyText: 'Next Tuesday.',
+    });
     expect(Object.keys(allRequests)).toEqual([alicePrimary.id]);
+
+    expect(
+      normalizeBotCollabRequestDoc({ ...reqPending, status: 'completed', completedAt: 2000 })
+    ).toBeUndefined();
+    expect(
+      normalizeBotCollabRequestDoc({ ...reqPending, status: 'failed', completedAt: 2000 })
+    ).toBeUndefined();
+    expect(
+      normalizeBotCollabRequestDoc({ ...reqPending, status: 'running', decidedAt: 2000 })
+    ).toBeUndefined();
+    expect(
+      normalizeBotCollabRequestDoc({ ...reqPending, status: 'draft_ready', decidedAt: 2000 })
+    ).toBeUndefined();
 
     expect(selectPrunableCollabRequestIds(scanned, 1)).toEqual(['req-2']);
     expect(deleteWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'req-2')).toBe(true);
@@ -1012,6 +1036,24 @@ describe('WorkspaceBot first-class catalog rows', () => {
       trigger: { kind: 'manual' },
     });
     expect(formatConnectorTriggerSummary(manualConfig)).toBe('Manual');
+
+    const dedupedGitHub = ConnectorTriggerConfigSchema.parse({
+      pluginId: 'github',
+      repoFullNames: ['LodyAI/Lody', 'lodyai/lody', 'LodyAI/Sorbet'],
+      events: ['issue.opened'],
+    });
+    expect(dedupedGitHub).toMatchObject({
+      pluginId: 'github',
+      repoFullNames: ['LodyAI/Lody', 'LodyAI/Sorbet'],
+    });
+    expect(
+      ConnectorTriggerConfigSchema.safeParse({
+        pluginId: 'github',
+        repoFullName: 'LodyAI/Lody',
+        repoFullNames: ['LodyAI/Lody'],
+        events: ['issue.opened'],
+      }).success
+    ).toBe(false);
   });
 
   it('stores non-sensitive botConnection rows in Workspace Flock and formats channel message prompts', () => {

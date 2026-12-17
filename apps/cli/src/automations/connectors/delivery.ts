@@ -1,5 +1,4 @@
 import type {
-  BotActionSpec,
   BotId,
   BotProactiveCardSpec,
   BotTriggerDeliveryTarget,
@@ -250,7 +249,6 @@ export async function deliverChannelBotMessage(
     readonly messageId: string;
     readonly body: string;
     readonly card?: BotProactiveCardSpec;
-    readonly actions?: readonly BotActionSpec[];
   }
 ): Promise<boolean> {
   const ctxRow = findChannelContextBySession(ctx.connection, args.sessionId);
@@ -273,7 +271,6 @@ export async function deliverChannelBotMessage(
     ctxRow,
     body: args.body,
     card: args.card,
-    actions: args.actions,
   });
 
   const candidateTurnIds: string[] = [];
@@ -357,25 +354,20 @@ export async function deliverChannelTurnOutcome(
       .filter(Boolean)
       .join('\n\n')
       .trim();
-    if (
-      unsentMessages.length === 1 &&
-      (unsentMessages[0]?.card || unsentMessages[0]?.actions?.length)
-    ) {
+    if (unsentMessages.length === 1 && unsentMessages[0]?.card) {
       replyCard = registerInteractiveCardActions(ctx, {
         ctxRow,
         body: unsentMessages[0].body,
         card: unsentMessages[0].card,
-        actions: unsentMessages[0].actions,
       });
     }
   } else {
     replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-    if (extracted.card || extracted.actions?.length) {
+    if (extracted.card) {
       replyCard = registerInteractiveCardActions(ctx, {
         ctxRow,
         body: extracted.body,
         card: extracted.card,
-        actions: extracted.actions,
       });
     }
     if (!replyText && input.outcomeKind === 'succeeded' && extracted.dispatchedWork) {
@@ -407,14 +399,14 @@ export async function deliverChannelTurnOutcome(
     error: deliveryError,
   });
 
-  if (ctxRow.work_item_id) {
+  const botId = (ctxRow.bot_id as BotId | null) ?? null;
+  if (ctxRow.work_item_id && botId) {
     const finalSummaryText =
       replyText || formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
     await upsertBotWorkItemBestEffort({
       manager: ctx.manager,
       workspaceId: ctx.workspaceId,
-      botId: (ctxRow.bot_id as BotId | null) ?? null,
-      primarySessionId: ctxRow.primary_session_id as SessionId,
+      botId,
       workItemId: ctxRow.work_item_id,
       logger: ctx.logger,
       tag: 'bot-connections',

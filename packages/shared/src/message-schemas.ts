@@ -18,7 +18,6 @@ import {
 import {
   BotProactiveCardSpecSchema,
   normalizeBotActionResolutions,
-  normalizeBotActionSpecs,
   normalizeBotProactiveCard,
 } from './bot-actions';
 import {
@@ -4342,11 +4341,6 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
       card: z
         .unknown()
         .transform((raw) => normalizeBotProactiveCard(raw))
-        .optional(),
-      actions: z
-        .array(z.unknown())
-        .max(32)
-        .transform((items) => normalizeBotActionSpecs(items))
         .optional(),
       actionResolutions: z
         .record(z.string(), z.unknown())

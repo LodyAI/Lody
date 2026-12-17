@@ -100,7 +100,6 @@ export type HistoryAction =
             replyTo?: import('../bot-threads').BotReplyRef;
             linkedSessionIds?: import('../ids').SessionId[];
             card?: import('../bot-actions').BotProactiveCardSpec;
-            actions?: import('../bot-actions').BotActionSpec[];
             createdAt: number;
           }
         | { kind: 'status'; status: string; updatedAt: number }
@@ -433,7 +432,6 @@ export function applyHistoryAction(
               ? { linkedSessionIds: action.output.linkedSessionIds }
               : {}),
             ...(action.output.card ? { card: action.output.card } : {}),
-            ...(action.output.actions?.length ? { actions: action.output.actions } : {}),
             createdAt: action.output.createdAt,
           },
         ];

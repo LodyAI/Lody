@@ -10,6 +10,7 @@ import {
   getServerNow,
   getSessionRoomId,
   getWorkspaceFlockDocId,
+  pickBotCollabRequestBase,
   readSessionBotContextKind,
   readSessionBotId,
   verifyWorkspaceBotOwnership,
@@ -64,10 +65,10 @@ type SubscribableFlockLike = {
   ) => () => void;
 };
 
-const isSettledWakeStatus = (
-  status: BotCollabRequestDoc['status']
-): status is BotCollabResultWakeStatus =>
-  status === 'completed' || status === 'rejected' || status === 'failed';
+type SettledWakeCollabRequest = Extract<BotCollabRequestDoc, { status: BotCollabResultWakeStatus }>;
+
+const isSettledWakeRequest = (req: BotCollabRequestDoc): req is SettledWakeCollabRequest =>
+  req.status === 'completed' || req.status === 'rejected' || req.status === 'failed';
 
 interface BotCollabRequestServiceDeps {
   readonly workspaceId: WorkspaceId;
@@ -180,7 +181,7 @@ export class BotCollabRequestService {
 
   private async settleRequest(
     targetBot: WorkspaceBot | null,
-    settled: BotCollabRequestDoc,
+    settled: SettledWakeCollabRequest,
     options?: { archiveSessionId?: SessionId; deleteDraft?: boolean }
   ): Promise<void> {
     await writeBotCollabRequestInRepo(
@@ -441,15 +442,14 @@ export class BotCollabRequestService {
     const cleanedReason = reason?.trim()
       ? boundText(reason, BOT_COLLAB_REQUEST_REASON_MAX_CHARS)
       : undefined;
-    const updated: BotCollabRequestDoc = {
-      ...existing,
+    await this.settleRequest(targetBot, {
+      ...pickBotCollabRequestBase(existing),
       status: 'rejected',
       ...(cleanedReason ? { rejectionReason: cleanedReason } : {}),
       decidedAt: now,
       completedAt: now,
       updatedAt: now,
-    };
-    await this.settleRequest(targetBot, updated);
+    });
     return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'rejected' });
   }
 
@@ -513,7 +513,7 @@ export class BotCollabRequestService {
         existing.fromUserName,
         existing.fromUserId
       );
-      const effectiveRequest: BotCollabRequestDoc =
+      const effectiveRequest =
         resolvedFromUserName && resolvedFromUserName !== existing.fromUserName
           ? { ...existing, fromUserName: resolvedFromUserName }
           : existing;
@@ -563,7 +563,7 @@ export class BotCollabRequestService {
         const prompt = formatCollabRequestPrompt({ request: effectiveRequest, workItems });
 
         const runningRow: BotCollabRequestDoc = {
-          ...effectiveRequest,
+          ...pickBotCollabRequestBase(effectiveRequest),
           status: 'running',
           ...(reviewBeforeSend ? { reviewBeforeSend: true } : {}),
           executionSessionId,
@@ -603,13 +603,8 @@ export class BotCollabRequestService {
       } catch (error) {
         reportIfWasmFault(error);
         if (runningWritten) {
-          const {
-            executionSessionId: _clearedExecId,
-            decidedAt: _clearedDecidedAt,
-            ...pendingBase
-          } = effectiveRequest;
           const reverted: BotCollabRequestDoc = {
-            ...pendingBase,
+            ...pickBotCollabRequestBase(effectiveRequest),
             status: 'pending',
             updatedAt: this.now(),
           };
@@ -705,9 +700,11 @@ export class BotCollabRequestService {
     await this.settleRequest(
       targetBot,
       {
-        ...existing,
+        ...pickBotCollabRequestBase(existing),
         status: 'completed',
         replyText: finalReply,
+        executionSessionId: existing.executionSessionId,
+        decidedAt: existing.decidedAt,
         completedAt: now,
         updatedAt: now,
       },
@@ -737,9 +734,11 @@ export class BotCollabRequestService {
     await this.settleRequest(
       targetBot,
       {
-        ...existing,
+        ...pickBotCollabRequestBase(existing),
         status: 'rejected',
         ...(cleanedReason ? { rejectionReason: cleanedReason } : {}),
+        executionSessionId: existing.executionSessionId,
+        decidedAt: existing.decidedAt,
         completedAt: now,
         updatedAt: now,
       },
@@ -799,9 +798,11 @@ export class BotCollabRequestService {
       await this.settleRequest(
         null,
         {
-          ...existing,
+          ...pickBotCollabRequestBase(existing),
           status: 'failed',
           error: errorMsg,
+          executionSessionId: existing.executionSessionId,
+          decidedAt: existing.decidedAt,
           completedAt: now,
           updatedAt: now,
         },
@@ -816,9 +817,10 @@ export class BotCollabRequestService {
       // Keep draft strictly private on owner's daemon/session until owner clicks Send!
       this.rememberPrivateDraft(existing.id, boundedReply);
       await writeBotCollabRequestInRepo(this.deps.manager.repo, this.deps.workspaceId, toBotId, {
-        ...existing,
+        ...pickBotCollabRequestBase(existing),
         status: 'draft_ready',
         executionSessionId: input.sessionId,
+        decidedAt: existing.decidedAt,
         updatedAt: now,
       });
       return true;
@@ -827,9 +829,11 @@ export class BotCollabRequestService {
     await this.settleRequest(
       null,
       {
-        ...existing,
+        ...pickBotCollabRequestBase(existing),
         status: 'completed',
         replyText: boundedReply,
+        executionSessionId: existing.executionSessionId,
+        decidedAt: existing.decidedAt,
         completedAt: now,
         updatedAt: now,
       },
@@ -949,10 +953,10 @@ export class BotCollabRequestService {
     if (this.disposed || allRequests.length === 0) return;
 
     const now = this.now();
-    const candidates = allRequests.filter((req) => {
+    const candidates = allRequests.filter((req): req is SettledWakeCollabRequest => {
       if (req.wakeOnSettle !== true) return false;
       if (req.fromUserId !== this.deps.userId) return false;
-      if (!isSettledWakeStatus(req.status)) return false;
+      if (!isSettledWakeRequest(req)) return false;
       if (this.wokenResultIds.has(req.id) || this.inFlightWakes.has(req.id)) return false;
       const settledAt = req.completedAt ?? req.updatedAt;
       if (!settledAt || now - settledAt > COLLAB_RESULT_WAKE_MAX_AGE_MS) {
@@ -972,7 +976,6 @@ export class BotCollabRequestService {
 
     for (const req of candidates) {
       if (this.disposed) return;
-      if (!isSettledWakeStatus(req.status)) continue;
       if (this.wokenResultIds.has(req.id) || this.inFlightWakes.has(req.id)) continue;
       const callerBot =
         (req.fromBotId ? bots.find((candidate) => candidate.id === req.fromBotId) : undefined) ??
@@ -988,21 +991,15 @@ export class BotCollabRequestService {
       ) {
         continue;
       }
-      await this.enqueueSettledResultWake(req, req.status);
+      await this.enqueueSettledResultWake(req);
     }
   }
 
-  private enqueueSettledResultWake(
-    req: BotCollabRequestDoc,
-    status: BotCollabResultWakeStatus
-  ): Promise<void> {
-    return this.trackInFlight(this.enqueueSettledResultWakeInner(req, status));
+  private enqueueSettledResultWake(req: SettledWakeCollabRequest): Promise<void> {
+    return this.trackInFlight(this.enqueueSettledResultWakeInner(req));
   }
 
-  private async enqueueSettledResultWakeInner(
-    req: BotCollabRequestDoc,
-    status: BotCollabResultWakeStatus
-  ): Promise<void> {
+  private async enqueueSettledResultWakeInner(req: SettledWakeCollabRequest): Promise<void> {
     this.inFlightWakes.add(req.id);
     try {
       const primaryMeta = await this.readSessionMeta(req.fromSessionId);
@@ -1039,18 +1036,25 @@ export class BotCollabRequestService {
       }
 
       const toOwnerName = await this.resolveDisplayName(req.toOwnerName, req.toOwnerUserId);
-      const prompt = buildBotCollabResultWakePrompt({
+      const wakeBase = {
         requestId: req.id,
         toBotId: req.toBotId,
         toBotName: req.toBotName,
         toOwnerUserId: req.toOwnerUserId,
         ...(toOwnerName ? { toOwnerName } : {}),
-        status,
         prompt: req.prompt,
-        ...(req.replyText ? { replyText: req.replyText } : {}),
-        ...(req.rejectionReason ? { rejectionReason: req.rejectionReason } : {}),
-        ...(req.error ? { error: req.error } : {}),
-      });
+      };
+      const prompt = buildBotCollabResultWakePrompt(
+        req.status === 'completed'
+          ? { ...wakeBase, status: 'completed', replyText: req.replyText }
+          : req.status === 'rejected'
+            ? {
+                ...wakeBase,
+                status: 'rejected',
+                ...(req.rejectionReason ? { rejectionReason: req.rejectionReason } : {}),
+              }
+            : { ...wakeBase, status: 'failed', error: req.error }
+      );
 
       await enqueueBotSessionTurn({
         manager: this.deps.manager,
@@ -1091,7 +1095,7 @@ export class BotCollabRequestService {
    */
   private async appendOwnerAuditReceipt(
     targetBot: WorkspaceBot,
-    settled: BotCollabRequestDoc
+    settled: SettledWakeCollabRequest
   ): Promise<void> {
     if (
       targetBot.id !== settled.toBotId ||
@@ -1130,9 +1134,11 @@ export class BotCollabRequestService {
                 ...(fromUserName ? { fromUserName } : {}),
                 prompt: settled.prompt,
                 status: settled.status,
-                ...(settled.replyText ? { replyText: settled.replyText } : {}),
-                ...(settled.rejectionReason ? { rejectionReason: settled.rejectionReason } : {}),
-                ...(settled.error ? { error: settled.error } : {}),
+                ...(settled.status === 'completed' ? { replyText: settled.replyText } : {}),
+                ...(settled.status === 'rejected' && settled.rejectionReason
+                  ? { rejectionReason: settled.rejectionReason }
+                  : {}),
+                ...(settled.status === 'failed' ? { error: settled.error } : {}),
                 createdAt: settledAt,
               },
             },

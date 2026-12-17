@@ -10,7 +10,6 @@ import {
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
-  normalizeBotTriggersMap,
   parseBotTriggerWakePrompt,
   readSessionBotId,
   readSessionBotKind,
@@ -361,42 +360,7 @@ describe('createSessionControlPlaneMirror', () => {
     fullMirror.dispose();
   });
 
-  it('syncs coordinator triggers projection across control-plane mirrors and round-trips wake envelopes', () => {
-    const sourceDoc = new LoroDoc();
-    const fullMirror = createSessionMirror(sourceDoc);
-    fullMirror.setState((state) => ({
-      ...state,
-      triggers: {
-        trg_gh_1: {
-          id: 'trg_gh_1',
-          pluginId: 'github',
-          title: 'GitHub · LodyAI/Lody',
-          enabled: true,
-          summary: 'LodyAI/Lody · issue.opened',
-          instruction: 'Summarize new issues concisely.',
-          policyMode: 'summarize_and_notify',
-          createdAt: 1_700_000_000_000,
-          updatedAt: 1_700_000_010_000,
-        },
-      },
-    }));
-
-    const replicaDoc = new LoroDoc();
-    replicaDoc.import(sourceDoc.export({ mode: 'snapshot' }));
-    const controlMirror = createSessionControlPlaneMirror({
-      doc: replicaDoc,
-      initialState: { session: { id: sessionId } },
-    });
-
-    const triggers = normalizeBotTriggersMap(controlMirror.getState().triggers);
-    expect(triggers.trg_gh_1).toMatchObject({
-      id: 'trg_gh_1',
-      pluginId: 'github',
-      title: 'GitHub · LodyAI/Lody',
-      enabled: true,
-      policyMode: 'summarize_and_notify',
-    });
-
+  it('round-trips coordinator trigger wake envelopes', () => {
     const prompt = formatBotTriggerWakePrompt({
       triggerId: 'trg_gh_1',
       pluginId: 'github',
@@ -433,9 +397,6 @@ describe('createSessionControlPlaneMirror', () => {
       ],
     });
     expect(prompt).toContain('trigger.grant_delegate');
-
-    controlMirror.dispose();
-    fullMirror.dispose();
   });
 
   it('bounds editable tails at agent_switched notices', () => {

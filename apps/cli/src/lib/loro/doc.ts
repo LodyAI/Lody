@@ -5989,7 +5989,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       externalHistoryCursor: state.externalHistoryCursor as SessionDocMeta['externalHistoryCursor'],
       acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
       workItems: state.workItems as SessionDocMeta['workItems'],
-      triggers: state.triggers as SessionDocMeta['triggers'],
     };
   }
 
@@ -6009,35 +6008,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       draft.workItems[workItemId] = next;
     });
     return next;
-  }
-
-  deleteBotWorkItem(workItemId: string): boolean {
-    if (!this.mirror) throw new Error('SessionDocument not initialized');
-    if (!this.mirror.getState().workItems?.[workItemId]) return false;
-    this.mirror.setState((draft) => {
-      if (draft.workItems) {
-        delete draft.workItems[workItemId];
-      }
-    });
-    return true;
-  }
-
-  upsertBotTrigger(triggerId: string, doc: import('@lody/shared').BotTriggerDoc): void {
-    if (!this.mirror) throw new Error('SessionDocument not initialized');
-    this.mirror.setState((draft) => {
-      draft.triggers ??= {};
-      draft.triggers[triggerId] = doc;
-    });
-  }
-
-  deleteBotTrigger(triggerId: string): void {
-    if (!this.mirror) throw new Error('SessionDocument not initialized');
-    if (!this.mirror.getState().triggers?.[triggerId]) return;
-    this.mirror.setState((draft) => {
-      if (draft.triggers) {
-        delete draft.triggers[triggerId];
-      }
-    });
   }
 
   /** Trusted human send only; generic history writes/imports never author this outbox. */

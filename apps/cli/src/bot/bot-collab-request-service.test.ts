@@ -245,7 +245,7 @@ describe('BotCollabRequestService', () => {
       decidedAt: 2000,
       completedAt: 2000,
     });
-    expect(stored?.replyText).toBeUndefined();
+    expect(stored).not.toHaveProperty('replyText');
   });
 
   it('blocks non-owner daemons and tampered Bot ownership rows from approving or rejecting', async () => {
@@ -333,7 +333,8 @@ describe('BotCollabRequestService', () => {
       'req-approve'
     ]!;
     expect(runningRow.status).toBe('running');
-    const execSessionId = runningRow.executionSessionId!;
+    if (runningRow.status !== 'running') throw new Error('Expected running row');
+    const execSessionId = runningRow.executionSessionId;
     expect(execSessionId).toBeTruthy();
     expect(execSessionId).not.toBe(alicePrimarySessionId);
 
@@ -447,7 +448,8 @@ describe('BotCollabRequestService', () => {
     const runningRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
       'req-draft'
     ]!;
-    const execSessionId = runningRow.executionSessionId!;
+    if (runningRow.status !== 'running') throw new Error('Expected running row');
+    const execSessionId = runningRow.executionSessionId;
     const execMeta = fixture.docMetas.get(getSessionRoomId(execSessionId))?.meta as SessionMeta;
     const execDoc = await fixture.manager.getOrCreateSessionDoc(execSessionId);
     const queuedTurn = ((await execDoc.getDocState()).mq ?? [])[0]!;
@@ -477,7 +479,7 @@ describe('BotCollabRequestService', () => {
       'req-draft'
     ]!;
     expect(draftRow.status).toBe('draft_ready');
-    expect(draftRow.replyText).toBeUndefined();
+    expect(draftRow).not.toHaveProperty('replyText');
     const aliceHomeMeta = fixture.docMetas.get(getSessionRoomId(alicePrimarySessionId))
       ?.meta as SessionMeta;
     const aliceHomeBackend = await createSessionBackend(
@@ -512,8 +514,10 @@ describe('BotCollabRequestService', () => {
     const finalRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
       'req-draft'
     ]!;
-    expect(finalRow.status).toBe('completed');
-    expect(finalRow.replyText).toBe('Alice is focused on the Android v2.1 release.');
+    expect(finalRow).toMatchObject({
+      status: 'completed',
+      replyText: 'Alice is focused on the Android v2.1 release.',
+    });
     const archivedMeta = fixture.docMetas.get(getSessionRoomId(execSessionId))?.meta as SessionMeta;
     expect(archivedMeta.isArchived).toBe(true);
 
@@ -573,10 +577,11 @@ describe('BotCollabRequestService', () => {
       'req-missing-name'
     ]!;
     expect(runningRow.fromUserName).toBe('Bob Chen');
-    const execMeta = fixture.docMetas.get(getSessionRoomId(runningRow.executionSessionId!))
+    if (runningRow.status !== 'running') throw new Error('Expected running row');
+    const execMeta = fixture.docMetas.get(getSessionRoomId(runningRow.executionSessionId))
       ?.meta as SessionMeta;
     expect(execMeta.title).toBe('Request from Bob Chen');
-    const execDoc = await fixture.manager.getOrCreateSessionDoc(runningRow.executionSessionId!);
+    const execDoc = await fixture.manager.getOrCreateSessionDoc(runningRow.executionSessionId);
     const queuedTurn = ((await execDoc.getDocState()).mq ?? [])[0]!;
     expect(queuedTurn.task).toContain('<colleague_request from="Bob Chen" userId="js7bob123456">');
   });
@@ -939,9 +944,11 @@ describe('BotCollabRequestService', () => {
       requestId: 'req-fail',
       reviewBeforeSend: false,
     });
-    const failedExecId = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+    const failedRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
       'req-fail'
-    ]!.executionSessionId!;
+    ]!;
+    if (failedRow.status !== 'running') throw new Error('Expected running row');
+    const failedExecId = failedRow.executionSessionId;
     const failedExecDoc = await fixture.manager.getOrCreateSessionDoc(failedExecId);
     const failedTurnId = ((await failedExecDoc.getDocState()).mq ?? [])[0]!.userTurnId!;
     await aliceService.handleTurnOutcome({

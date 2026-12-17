@@ -633,8 +633,9 @@ export function useCompleteStandaloneWorkItem(
     (workItemId) => {
       if (!runtime || !coordinatorSessionId) return;
       const doneAt = getServerNow();
-      const flockItem = isOwner && bot ? botWorkItems[workItemId] : undefined;
-      if (isOwner && bot && flockItem) {
+      if (isOwner && bot) {
+        const flockItem = botWorkItems[workItemId];
+        if (!flockItem) return;
         void upsertBotWorkItem(bot.id, {
           ...flockItem,
           stage: 'done',
@@ -718,17 +719,15 @@ function useBotTaskBoardDataInternal(
   const { doc: coordinatorDoc } = useSessionDoc(
     (resolvedCoordinatorSessionId as SessionId | null) ?? EMPTY_SESSION_ID,
     {
-      enabled: Boolean(resolvedCoordinatorSessionId),
+      enabled: Boolean(resolvedCoordinatorSessionId) && !isOwnerOfBot,
       syncEnabled: false,
     }
   );
-  const effectiveWorkItems = useMemo(() => {
-    const hasFlock = Object.keys(flockWorkItems).length > 0;
-    const sessionItems = resolvedCoordinatorSessionId ? coordinatorDoc.workItems : undefined;
-    if (!hasFlock) return sessionItems;
-    if (!sessionItems || Object.keys(sessionItems).length === 0) return flockWorkItems;
-    return { ...sessionItems, ...flockWorkItems };
-  }, [coordinatorDoc.workItems, flockWorkItems, resolvedCoordinatorSessionId]);
+  const effectiveWorkItems = isOwnerOfBot
+    ? flockWorkItems
+    : resolvedCoordinatorSessionId
+      ? coordinatorDoc.workItems
+      : undefined;
 
   const liveStatuses = useMemo(() => {
     const map = new Map<string, SessionStatus>();
@@ -1194,13 +1193,13 @@ export function BotTaskBoardView({
 
                   <div {...stylex.props(styles.collabPrompt)}>{request.prompt}</div>
 
-                  {visibleStatus === 'completed' && request.replyText ? (
+                  {request.status === 'completed' && request.replyText ? (
                     <div {...stylex.props(styles.collabReplyPreview)}>
                       {isIncoming
                         ? `${t('bot.collab.sentReplyLabel', 'Reply sent on your behalf')}: ${request.replyText}`
                         : request.replyText}
                     </div>
-                  ) : visibleStatus === 'rejected' ? (
+                  ) : request.status === 'rejected' ? (
                     <div {...stylex.props(styles.collabReplyPreview)}>
                       {isIncoming
                         ? request.rejectionReason
@@ -1219,7 +1218,7 @@ export function BotTaskBoardView({
                               { name: targetOwnerName }
                             )}
                     </div>
-                  ) : visibleStatus === 'failed' && request.error ? (
+                  ) : request.status === 'failed' && request.error ? (
                     <div {...stylex.props(styles.collabReplyPreview)}>{request.error}</div>
                   ) : null}
 

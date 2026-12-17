@@ -4,7 +4,6 @@ import {
   createSessionBotMarker,
   getSessionRoomId,
   isLoroRepoDocDeleted,
-  type BotActionSpec,
   type BotId,
   type BotProactiveCardSpec,
   type BotWorkItemDoc,
@@ -114,14 +113,11 @@ export interface ExtractedBotMessage {
   readonly id: string;
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
-  readonly actions?: readonly BotActionSpec[];
 }
 
 export interface ExtractedAssistantReply {
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
-  readonly actions?: readonly BotActionSpec[];
-  readonly hasStandaloneActions: boolean;
   /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
   readonly botMessages: readonly ExtractedBotMessage[];
   /** True when the turn invoked `lody_session_create` or `lody_session_chat`. */
@@ -298,26 +294,20 @@ export async function archiveSessionBestEffort(
 export async function upsertBotWorkItemBestEffort(args: {
   readonly manager: LoroDocumentManager;
   readonly workspaceId: WorkspaceId;
-  readonly botId: BotId | null;
-  readonly primarySessionId: SessionId;
+  readonly botId: BotId;
   readonly workItemId: string;
   readonly updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc;
   readonly logger: Logger;
   readonly tag: string;
 }): Promise<void> {
   try {
-    if (args.botId) {
-      await upsertBotWorkItemInRepo(
-        args.manager.repo,
-        args.workspaceId,
-        args.botId,
-        args.workItemId,
-        args.updater
-      );
-      return;
-    }
-    const primaryDoc = await args.manager.getOrCreateSessionDoc(args.primarySessionId);
-    primaryDoc.upsertBotWorkItem(args.workItemId, args.updater);
+    await upsertBotWorkItemInRepo(
+      args.manager.repo,
+      args.workspaceId,
+      args.botId,
+      args.workItemId,
+      args.updater
+    );
   } catch (error) {
     args.logger.debug(
       `[${args.tag}] Failed to upsert WorkItem ${args.workItemId}: ${formatErrorMessage(error)}`
@@ -380,7 +370,6 @@ export function createConnectorHostContext(args: {
 
 const EMPTY_ASSISTANT_REPLY: ExtractedAssistantReply = {
   body: '',
-  hasStandaloneActions: false,
   botMessages: [],
   dispatchedWork: false,
 };
@@ -402,8 +391,6 @@ export async function extractAssistantTurnOutcome(
     const botMessages: ExtractedBotMessage[] = [];
     const fallbackTexts: string[] = [];
     let card: BotProactiveCardSpec | undefined;
-    let standaloneActions: BotActionSpec[] | undefined;
-    let hasStandaloneActions = false;
     let dispatchedWork = false;
 
     for (const item of read.turn.items ?? []) {
@@ -421,18 +408,11 @@ export async function extractAssistantTurnOutcome(
             card = candidateCard;
           }
         }
-        let itemActions: BotActionSpec[] | undefined;
-        if (Array.isArray(rec.actions) && rec.actions.length > 0) {
-          itemActions = rec.actions as BotActionSpec[];
-          standaloneActions = itemActions;
-          hasStandaloneActions = true;
-        }
-        if (itemId && (itemBody || itemCard || itemActions?.length)) {
+        if (itemId && (itemBody || itemCard)) {
           botMessages.push({
             id: itemId,
             body: itemBody,
             ...(itemCard ? { card: itemCard } : {}),
-            ...(itemActions?.length ? { actions: itemActions } : {}),
           });
         }
       } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
@@ -454,8 +434,6 @@ export async function extractAssistantTurnOutcome(
     return {
       body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
       ...(card ? { card } : {}),
-      ...(standaloneActions?.length ? { actions: standaloneActions } : {}),
-      hasStandaloneActions,
       botMessages,
       dispatchedWork,
     };

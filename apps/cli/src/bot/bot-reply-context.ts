@@ -9,7 +9,6 @@ import {
   isBotCardStaleFromChildActivity,
   matchUserMessageToOpenBotCards,
   normalizeBotActionResolutions,
-  normalizeBotActionSpecs,
   normalizeBotProactiveCard,
   normalizeSessionTurnInputConfig,
   parseBotAnchorId,
@@ -75,11 +74,6 @@ function collectTurnLinkedSessionIds(
             for (const id of extractLinkedSessionIdsFromText(normalizedCard.summary)) push(id);
           }
           for (const id of extractActionLinkedSessionIds(normalizedCard.actions)) push(id);
-        }
-      }
-      if (Array.isArray(item.actions)) {
-        for (const id of extractActionLinkedSessionIds(normalizeBotActionSpecs(item.actions))) {
-          push(id);
         }
       }
     } else if (item.type === 'operation_progress') {

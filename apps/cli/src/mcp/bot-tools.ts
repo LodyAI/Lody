@@ -41,7 +41,6 @@ import {
   getSessionRoomId,
   isBotBackgroundContextSession,
   isBotSession,
-  normalizeBotActionSpecs,
   normalizeBotExternalRefs,
   normalizeBotProactiveCard,
   normalizeWorkItemId,
@@ -53,7 +52,6 @@ import {
   resolveGitHubTriggerRepos,
   validateScheduleTrigger,
   verifyWorkspaceBotOwnership,
-  type BotActionSpec,
   type BotCollabRequestDoc,
   type BotId,
   type BotProactiveCardSpec,
@@ -270,13 +268,6 @@ const BotSendMessageInputSchema = z
     card: BotSendMessageCardInputSchema.optional().describe(
       'Optional standalone interactive card rendered below the bubble when delegated results arrive or a user decision is needed, letting the user pick predicted next steps or send custom feedback without opening child conversations.'
     ),
-    actions: z
-      .array(BotSendMessageActionInputSchema)
-      .max(BOT_ACTIONS_MAX_COUNT)
-      .optional()
-      .describe(
-        'Optional legacy action list; prefer `card` for standalone next-step or decision cards.'
-      ),
   })
   .strict()
   .refine(
@@ -446,7 +437,7 @@ const BotTriggerToolInputSchema = z
         'Short human-readable trigger title in the user language (required for "propose").'
       ),
     config: ConnectorTriggerConfigSchema.optional().describe(
-      'Plugin-specific connector config: { pluginId: "schedule", trigger } (cron/interval/once/manual) or { pluginId: "github", repoFullName, events, ... }. When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
+      'Plugin-specific connector config: { pluginId: "schedule", trigger } (cron/interval/once/manual) or { pluginId: "github", repoFullNames, events, ... }. When omitted, GitHub shorthand fields (repoFullName/repoFullNames + events) may be passed instead.'
     ),
     repoFullName: GitHubRepoFullNameInputSchema.optional().describe(
       'Shorthand for GitHub connector: repository "owner/repo" to monitor.'
@@ -621,7 +612,6 @@ type BotTurnOutputInput =
       attachments?: string[];
       threadId?: string;
       card?: z.infer<typeof BotSendMessageCardInputSchema>;
-      actions?: BotSendMessageActionInput[];
     }
   | { kind: 'status'; status: string }
   | { kind: 'reaction'; emoji?: string; targetTurnId?: string };
@@ -684,9 +674,11 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
   ...(req.fromUserName ? { fromUserName: req.fromUserName } : {}),
   status: req.status === 'draft_ready' ? 'running' : req.status,
   prompt: req.prompt,
-  ...(req.replyText ? { replyText: req.replyText } : {}),
-  ...(req.rejectionReason ? { rejectionReason: req.rejectionReason } : {}),
-  ...(req.error ? { error: req.error } : {}),
+  ...(req.status === 'completed' ? { replyText: req.replyText } : {}),
+  ...((req.status === 'rejected' || req.status === 'cancelled') && req.rejectionReason
+    ? { rejectionReason: req.rejectionReason }
+    : {}),
+  ...(req.status === 'failed' ? { error: req.error } : {}),
   createdAt: new Date(req.createdAt).toISOString(),
   updatedAt: new Date(req.updatedAt).toISOString(),
 });
@@ -900,16 +892,12 @@ export function registerBotTools(deps: BotToolsDeps): void {
             actions: toAgentBotActions(output.card.actions, 'card-act'),
           })
         : undefined;
-      const normalizedActions: BotActionSpec[] | undefined = output.actions?.length
-        ? normalizeBotActionSpecs(toAgentBotActions(output.actions, 'act'))
-        : undefined;
       const mergedLinkedIds: SessionId[] = [];
       const seenLinkedIds = new Set<string>();
       for (const id of [
         ...(output.markdown ? extractLinkedSessionIdsFromText(output.markdown) : []),
         ...(normalizedCard?.summary ? extractLinkedSessionIdsFromText(normalizedCard.summary) : []),
         ...extractActionLinkedSessionIds(normalizedCard?.actions),
-        ...extractActionLinkedSessionIds(normalizedActions),
       ]) {
         if (!seenLinkedIds.has(id) && mergedLinkedIds.length < BOT_LINKED_SESSIONS_MAX_COUNT) {
           seenLinkedIds.add(id);
@@ -962,7 +950,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
         ...(replyTo ? { replyTo } : {}),
         ...(linkedSessionIds?.length ? { linkedSessionIds } : {}),
         ...(normalizedCard ? { card: normalizedCard } : {}),
-        ...(normalizedActions?.length ? { actions: normalizedActions } : {}),
         createdAt: now,
       });
 
@@ -977,12 +964,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
             messageId,
             body: output.markdown ?? '',
             ...(normalizedCard ? { card: normalizedCard } : {}),
-            ...(normalizedActions?.length ? { actions: normalizedActions } : {}),
           })
           .catch(() => {});
       }
-      const totalActionCount =
-        (normalizedCard?.actions.length ?? 0) + (normalizedActions?.length ?? 0);
+      const totalActionCount = normalizedCard?.actions.length ?? 0;
       if (totalActionCount > 0 && meta.bot && !isBotBackgroundContextSession(meta)) {
         const decisionRawTitle =
           normalizedCard?.title?.trim() ||
@@ -1031,7 +1016,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
             attachments: args.attachments,
             threadId: args.threadId,
             card: args.card,
-            actions: args.actions,
           });
         } catch (error) {
           return mcpErrorResult(error);
@@ -1330,25 +1314,23 @@ export function registerBotTools(deps: BotToolsDeps): void {
             if (!args.title || !args.instruction) {
               throw new Error('title and instruction are required when proposing a Bot trigger');
             }
-            const primaryRepoInput = args.repoFullName ?? args.repoFullNames?.[0];
+            const shorthandRepos = [
+              ...(args.repoFullNames ?? []),
+              ...(args.repoFullName ? [args.repoFullName] : []),
+            ];
             let config: ConnectorTriggerConfig;
             if (args.config) {
               config = args.config;
-            } else if (primaryRepoInput && args.events?.length) {
-              const repos = resolveGitHubTriggerRepos({
-                repoFullName: primaryRepoInput,
-                ...(args.repoFullNames ? { repoFullNames: args.repoFullNames } : {}),
-              }).slice(0, 16);
-              const primaryRepo = repos[0];
-              if (!primaryRepo) {
+            } else if (shorthandRepos.length > 0 && args.events?.length) {
+              const repos = resolveGitHubTriggerRepos({ repoFullNames: shorthandRepos });
+              if (repos.length === 0) {
                 throw new Error(
                   'Provide either config ({ pluginId, ... }) or GitHub shorthand (repoFullName and events) when proposing a trigger'
                 );
               }
               config = {
                 pluginId: 'github',
-                repoFullName: primaryRepo,
-                ...(repos.length > 1 ? { repoFullNames: repos } : {}),
+                repoFullNames: repos,
                 events: args.events,
                 ...(args.labels?.length ? { labels: args.labels } : {}),
                 excludeBots: args.excludeBots ?? true,

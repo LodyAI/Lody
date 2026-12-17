@@ -244,11 +244,12 @@ export async function readBotWorkItemsFromRepo(
 /**
  * Reads the effective WorkItem map for a Bot session.
  *
- * For the Bot's owner, authoritative Bot-level WorkItems from Workspace Flock
- * (`['botWorkItem', botId, workItemId]`) overlay session-local entries so
- * WorkItems survive Bot conversation resets. For a teammate chatting in their
- * own per-member session of a shared Specialist Bot, returns ONLY their own
- * session-local WorkItems so the owner's private WorkItems never leak.
+ * For a teammate chatting in their own per-member session of a shared
+ * Specialist Bot, returns ONLY their session-local `SessionDoc.workItems` so
+ * the owner's private WorkItems never leak. For the Bot's owner, returns
+ * strictly Workspace Flock WorkItems (`['botWorkItem', botId, workItemId]`).
+ * Falls back to `sessionWorkItems` only when no `botId` can be resolved
+ * (legacy `botId`-less sessions/harnesses).
  */
 export async function readMergedBotWorkItems(args: {
   repo: WorkspaceFlockRepoLike | null | undefined;
@@ -256,22 +257,22 @@ export async function readMergedBotWorkItems(args: {
   meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined;
   sessionWorkItems?: unknown;
 }): Promise<Record<string, BotWorkItemDoc>> {
-  const legacyMap = normalizeBotWorkItemsMap(args.sessionWorkItems);
-  if (!args.meta) return legacyMap;
+  const readSessionItems = () => normalizeBotWorkItemsMap(args.sessionWorkItems);
+  if (!args.meta) return readSessionItems();
+  const explicitBotId = readSessionBotId(args.meta);
   return await withWorkspaceFlockRead(
     args.repo,
     args.workspaceId,
     (flock) => {
       const bot = readWorkspaceBotForSessionFromFlock(flock, args.meta);
-      if (bot && args.meta?.userId && bot.ownerUserId !== args.meta.userId) {
-        return legacyMap;
-      }
-      const botId = bot?.id ?? readSessionBotId(args.meta);
-      if (!botId) return legacyMap;
-      const flockMap = readWorkspaceBotWorkItemsFromFlock(flock, botId);
-      return Object.keys(flockMap).length === 0 ? legacyMap : { ...legacyMap, ...flockMap };
+      const isSharedMemberSession = Boolean(
+        bot && args.meta?.userId && bot.ownerUserId !== args.meta.userId
+      );
+      if (isSharedMemberSession) return readSessionItems();
+      const botId = bot?.id ?? explicitBotId;
+      return botId ? readWorkspaceBotWorkItemsFromFlock(flock, botId) : readSessionItems();
     },
-    legacyMap
+    explicitBotId ? {} : readSessionItems()
   );
 }
 

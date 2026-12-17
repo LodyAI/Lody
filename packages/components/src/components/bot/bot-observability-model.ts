@@ -5,7 +5,6 @@ import {
   extractLinkedSessionIdsFromText,
   isBotCardStaleFromChildActivity,
   normalizeBotActionResolutions,
-  normalizeBotActionSpecs,
   normalizeBotProactiveCard,
   normalizeBotWorkItemsMap,
   normalizeSessionTurnInputConfig,
@@ -666,13 +665,12 @@ export function buildBotObservabilitySnapshot(args: {
         if (item.type === 'bot_message') {
           const msgTs = typeof item.createdAt === 'number' ? item.createdAt : stepTs;
           const normalizedCard = normalizeBotProactiveCard(item.card);
-          const legacyActions = normalizedCard ? [] : normalizeBotActionSpecs(item.actions);
-          const hasCard = Boolean(normalizedCard || legacyActions.length > 0);
+          const hasCard = Boolean(normalizedCard);
           const linkedSet = new Set<string>([
             ...(item.linkedSessionIds ?? []),
             ...extractLinkedSessionIdsFromText(item.body),
             ...(normalizedCard?.workItemId ? [normalizedCard.workItemId] : []),
-            ...extractActionLinkedSessionIds(normalizedCard?.actions ?? legacyActions),
+            ...extractActionLinkedSessionIds(normalizedCard?.actions),
           ]);
           const linked = [...linkedSet];
           const primaryRow = linked[0]
@@ -705,12 +703,12 @@ export function buildBotObservabilitySnapshot(args: {
             return;
           }
 
-          if (hasCard) {
+          if (normalizedCard) {
             const bubbleKey = formatBotBubbleKey(turn.id, item.id);
             const resolutions = normalizeBotActionResolutions(item.actionResolutions);
-            const actions = normalizedCard ? normalizedCard.actions : legacyActions;
+            const actions = normalizedCard.actions;
             const snapshotChecks: BotObservabilityCardSnapshotCheck[] = Object.entries(
-              normalizedCard?.snapshotTurnBySession ?? {}
+              normalizedCard.snapshotTurnBySession ?? {}
             ).map(([sid, frozenTurnId]) => {
               const currentTurnId = sessionCurrentTurnById.get(sid) ?? null;
               return {

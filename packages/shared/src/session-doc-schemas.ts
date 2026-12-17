@@ -25,8 +25,6 @@ import type {
 } from '.';
 import type { SessionHistorySendStatus, SessionHistoryStatus, SessionPlanEntry } from './schema';
 import type { BotCollaborationMode, BotWorkItemStage } from './bot-work-items';
-import type { ConnectorPluginId } from './bot-connectors';
-import type { BotTriggerPolicyMode } from './bot-triggers';
 
 const historyItemAnySchema = schema.Any({ defaultLoroText: false });
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -257,7 +255,6 @@ const historyMessageItemSchema = schema
               (v.replyTo === undefined || isRecord(v.replyTo)) &&
               (v.linkedSessionIds === undefined || Array.isArray(v.linkedSessionIds)) &&
               (v.card === undefined || isRecord(v.card)) &&
-              (v.actions === undefined || Array.isArray(v.actions)) &&
               (v.actionResolutions === undefined || isRecord(v.actionResolutions)) &&
               (v.createdAt === undefined || typeof v.createdAt === 'number')
               ? true
@@ -510,11 +507,16 @@ const botWorkItemExternalRefDocSchema = schema.LoroMap({
   label: schema.String({ required: false }),
 });
 
+/**
+ * Session-scoped `WorkItem` entry for shared-member Specialist Bot chats (`origin: 'chat'` only).
+ * Owner WorkItems (including `triggerId`, `pluginId`, and `contextSessionId`) live in Workspace Flock.
+ */
 const botWorkItemDocSchema = schema.LoroMap({
   id: schema.String(),
   taskNumber: schema.Number({ required: false }),
   title: schema.String({ required: false }),
   stage: schema.String<BotWorkItemStage>({ required: false }),
+  origin: schema.String<'chat'>({ required: false }),
   summary: schema.String({ required: false }),
   progressNote: schema.String({ required: false }),
   pendingAction: schema.String({ required: false }),
@@ -531,27 +533,6 @@ const botWorkItemDocSchema = schema.LoroMap({
 const botWorkItemsDocSchema = schema
   .LoroMap({}, { required: false })
   .catchall(botWorkItemDocSchema);
-
-const botTriggerDocSchema = schema.LoroMap({
-  id: schema.String(),
-  pluginId: schema.String<ConnectorPluginId>(),
-  scheduleId: schema.String({ required: false }),
-  title: schema.String(),
-  enabled: schema.Boolean(),
-  summary: schema.String({ required: false }),
-  configJson: schema.String({ required: false }),
-  instruction: schema.String(),
-  policyMode: schema.String<BotTriggerPolicyMode>(),
-  allowedRoleIds: schema.LoroList(schema.String(), undefined, { required: false }),
-  maxChildrenPerRun: schema.Number({ required: false }),
-  lastCheckAt: schema.Number({ required: false }),
-  lastTriggeredAt: schema.Number({ required: false }),
-  lastError: schema.String({ required: false }),
-  createdAt: schema.Number(),
-  updatedAt: schema.Number(),
-});
-
-const botTriggersDocSchema = schema.LoroMap({}, { required: false }).catchall(botTriggerDocSchema);
 
 /**
  * Root schema for a session doc.
@@ -610,8 +591,6 @@ export const sessionDocSchema = schema({
   preview: sessionPreviewDocSchema,
   externalHistoryCursor: sessionExternalHistoryCursorDocSchema,
   acpRuntimeConfig: sessionAcpRuntimeConfigDocSchema,
-  /** Coordinator control-plane task-group (`WorkItem`) map; absent on ordinary sessions. */
+  /** Shared-member Specialist Bot session-local `WorkItem` map; owner WorkItems live in Workspace Flock. */
   workItems: botWorkItemsDocSchema,
-  /** Coordinator control-plane mounted triggers & schedule policy projection; absent on ordinary sessions. */
-  triggers: botTriggersDocSchema,
 });

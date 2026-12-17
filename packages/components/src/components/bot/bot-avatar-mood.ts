@@ -4,7 +4,7 @@ export type BotAvatarMood = 'thinking' | 'happy' | 'confused' | 'sad' | 'angry';
 
 export type BotBubbleMoodSource = Pick<
   Extract<MessageContent, { type: 'bot_message' }>,
-  'body' | 'card' | 'actions'
+  'body' | 'card'
 >;
 
 type BotAvatarSeedMessage = Pick<
@@ -60,7 +60,7 @@ export function inferBotBubbleMood(entry: BotBubbleMoodSource): BotAvatarMood {
     return 'confused';
   }
 
-  const allActions = [...(entry.card?.actions ?? []), ...(entry.actions ?? [])];
+  const allActions = entry.card?.actions ?? [];
   const hasCompletionAction = allActions.some(
     (action) =>
       action.intent.kind === 'client_command' &&

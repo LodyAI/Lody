@@ -196,9 +196,14 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
   // Never expose `draft_ready` to the requester — treat it as still processing until owner confirms send.
   const rawStatus = liveRequest?.status ?? meta.status ?? 'pending';
   const visibleStatus = rawStatus === 'draft_ready' ? 'running' : rawStatus;
-  const replyText = liveRequest?.replyText ?? meta.replyText;
-  const rejectionReason = liveRequest?.rejectionReason ?? meta.rejectionReason;
-  const errorText = liveRequest?.error ?? meta.error;
+  const replyText =
+    (liveRequest?.status === 'completed' ? liveRequest.replyText : undefined) ?? meta.replyText;
+  const rejectionReason =
+    (liveRequest?.status === 'rejected' || liveRequest?.status === 'cancelled'
+      ? liveRequest.rejectionReason
+      : undefined) ?? meta.rejectionReason;
+  const errorText =
+    (liveRequest?.status === 'failed' ? liveRequest.error : undefined) ?? meta.error;
 
   const canCancel =
     !isIncoming &&
@@ -206,7 +211,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     Boolean(liveRequest && runtime && currentUserId && liveRequest.fromUserId === currentUserId);
 
   const handleCancel = async () => {
-    if (!liveRequest || !runtime || cancelling) return;
+    if (!liveRequest || liveRequest.status !== 'pending' || !runtime || cancelling) return;
     setCancelling(true);
     try {
       const now = Date.now();

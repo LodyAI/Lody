@@ -9,8 +9,6 @@ import {
   getSessionRoomId,
   isTimedScheduleTrigger,
   maskExternalId,
-  normalizeBotTriggersMap,
-  parseConnectorTriggerConfig,
   resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
   triggerToRecurrence,
@@ -85,7 +83,6 @@ import {
 } from '@/components/schedules/schedule-format';
 import { ScheduleRecurrenceEditor } from '@/components/schedules/schedule-recurrence-editor';
 import { useSchedules } from '@/hooks/use-schedules';
-import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import {
@@ -1020,10 +1017,7 @@ function GitHubConnectorForm({
   renderPermissionModeCards,
 }: ConnectorPluginFormProps) {
   const { t } = useTranslation();
-  const parsed = useMemo(
-    () => (editDoc ? parseConnectorTriggerConfig(editDoc.configJson) : null),
-    [editDoc]
-  );
+  const parsed = editDoc?.config ?? null;
   const suggestedRepos = pluginStatus?.hints?.suggestedRepos ?? [];
 
   const [title, setTitle] = useState(() => editDoc?.title ?? '');
@@ -1168,8 +1162,7 @@ function GitHubConnectorForm({
           enabled: editDoc ? editDoc.enabled : true,
           config: {
             pluginId: 'github',
-            repoFullName: resolvedRepos[0]!,
-            ...(resolvedRepos.length > 1 ? { repoFullNames: resolvedRepos } : {}),
+            repoFullNames: resolvedRepos,
             events,
             ...(labels.length > 0 ? { labels } : {}),
             excludeBots,
@@ -1455,10 +1448,7 @@ function ScheduleConnectorForm({
 }: ConnectorPluginFormProps) {
   const { t } = useTranslation();
   const stableNow = useStableNow();
-  const parsed = useMemo(
-    () => (editDoc ? parseConnectorTriggerConfig(editDoc.configJson) : null),
-    [editDoc]
-  );
+  const parsed = editDoc?.config ?? null;
   const existingTrigger = parsed?.pluginId === 'schedule' ? parsed.trigger : undefined;
 
   const [title, setTitle] = useState(() => editDoc?.title ?? '');
@@ -1697,7 +1687,6 @@ export function BotConnectorsPanel({
   ) as SessionMeta | undefined;
   const { roles } = useWorkspaceAgentRoles();
   const machines = useAtomValue(getMachineMetaMapAtom);
-  const { doc: coordinatorDoc } = useSessionDoc(coordinatorSessionId, { syncEnabled: false });
   const schedules = useSchedules();
 
   const [view, setView] = useState<PanelView>({ kind: 'list' });
@@ -1751,11 +1740,6 @@ export function BotConnectorsPanel({
   }, [coordinatorSessionId]);
 
   const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
-    const legacyTriggers = normalizeBotTriggersMap(coordinatorDoc.triggers);
-    const triggersMap =
-      Object.keys(flockTriggers).length > 0
-        ? { ...legacyTriggers, ...flockTriggers }
-        : legacyTriggers;
     const runtimeByScheduleId = new Map<string, ScheduleRuntimeRow>();
     for (const rt of schedules.runtimes) {
       if (!runtimeByScheduleId.has(rt.scheduleId)) {
@@ -1764,14 +1748,12 @@ export function BotConnectorsPanel({
     }
 
     const items: UnifiedMountedItem[] = [];
-    for (const doc of Object.values(triggersMap)) {
+    for (const doc of Object.values(flockTriggers)) {
       if (doc.id.startsWith('sched:')) continue;
       const liveCheckAt = Math.max(doc.lastCheckAt ?? 0, lastCheckAtByTriggerId[doc.id] ?? 0);
-      const parsedConfig =
-        doc.pluginId === 'schedule' ? parseConnectorTriggerConfig(doc.configJson) : null;
       const localizedSummary =
-        parsedConfig?.pluginId === 'schedule'
-          ? describeTrigger(parsedConfig.trigger, t, i18n.language)
+        doc.config?.pluginId === 'schedule'
+          ? describeTrigger(doc.config.trigger, t, i18n.language)
           : (doc.summary ?? doc.instruction);
       items.push({
         kind: 'connector',
@@ -1789,7 +1771,7 @@ export function BotConnectorsPanel({
     }
 
     for (const row of schedules.rows) {
-      const policyDoc = triggersMap[schedulePolicyTriggerId(row.scheduleId)];
+      const policyDoc = flockTriggers[schedulePolicyTriggerId(row.scheduleId)];
       const targetsCurrentSession =
         row.destination.kind === 'existing_session' &&
         row.destination.sessionId === coordinatorSessionId;
@@ -1814,7 +1796,6 @@ export function BotConnectorsPanel({
 
     return items;
   }, [
-    coordinatorDoc.triggers,
     coordinatorSessionId,
     flockTriggers,
     i18n.language,

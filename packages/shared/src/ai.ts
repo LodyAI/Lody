@@ -3,7 +3,7 @@ import type { AgentRoleProposalMeta } from './agent-role-proposal';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import type { MemoryBinding } from './memory-provider';
 import type { BotReplyRef } from './bot-threads';
-import type { BotActionResolution, BotActionSpec, BotProactiveCardSpec } from './bot-actions';
+import type { BotActionResolution, BotProactiveCardSpec } from './bot-actions';
 import type { AcpModelControls } from './acp-model-capabilities';
 import {
   AvailableCommand,
@@ -2197,7 +2197,6 @@ export type MessageContent =
       replyTo?: BotReplyRef;
       linkedSessionIds?: SessionId[];
       card?: BotProactiveCardSpec;
-      actions?: BotActionSpec[];
       actionResolutions?: Record<string, BotActionResolution>;
       createdAt?: number;
     }

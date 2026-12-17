@@ -47,7 +47,7 @@ export const toRequesterVisibleCollabStatus = (
  *   owner's isolated execution session until the owner confirms sending (`send_draft`),
  *   at which point `replyText` is published and `status` becomes `'completed'`.
  */
-export type BotCollabRequestDoc = {
+export type BotCollabRequestBase = {
   readonly v: 1;
   readonly id: string;
   readonly toBotId: BotId;
@@ -59,7 +59,6 @@ export type BotCollabRequestDoc = {
   readonly fromSessionId: SessionId;
   readonly fromBotId?: BotId;
   readonly prompt: string;
-  readonly status: BotCollabRequestStatus;
   readonly reviewBeforeSend?: boolean;
   /**
    * When true, the requester's Primary Bot daemon automatically enqueues one
@@ -68,17 +67,73 @@ export type BotCollabRequestDoc = {
    * `lody_bot_request(action: "send")`; omitted for direct user `@` mentions.
    */
   readonly wakeOnSettle?: boolean;
-  /** Isolated one-shot execution session ID on the owner's machine (never owner's private chat). */
-  readonly executionSessionId?: SessionId;
-  /** Final owner-approved reply returned to the requester. */
-  readonly replyText?: string;
-  readonly rejectionReason?: string;
-  readonly error?: string;
   readonly createdAt: number;
   readonly updatedAt: number;
-  readonly decidedAt?: number;
-  readonly completedAt?: number;
 };
+
+export type BotCollabRequestDoc = BotCollabRequestBase &
+  (
+    | { readonly status: 'pending' }
+    | {
+        readonly status: 'running';
+        /** Isolated one-shot execution session ID on the owner's machine (never owner's private chat). */
+        readonly executionSessionId: SessionId;
+        readonly decidedAt: number;
+      }
+    | {
+        readonly status: 'draft_ready';
+        /** Isolated one-shot execution session ID holding the owner-private draft reply. */
+        readonly executionSessionId: SessionId;
+        readonly decidedAt: number;
+      }
+    | {
+        readonly status: 'completed';
+        /** Final owner-approved reply returned to the requester. */
+        readonly replyText: string;
+        readonly completedAt: number;
+        readonly decidedAt?: number;
+        readonly executionSessionId?: SessionId;
+      }
+    | {
+        readonly status: 'rejected';
+        readonly rejectionReason?: string;
+        readonly decidedAt?: number;
+        readonly completedAt?: number;
+        readonly executionSessionId?: SessionId;
+      }
+    | {
+        readonly status: 'failed';
+        readonly error: string;
+        readonly completedAt: number;
+        readonly decidedAt?: number;
+        readonly executionSessionId?: SessionId;
+      }
+    | {
+        readonly status: 'cancelled';
+        readonly rejectionReason?: string;
+        readonly decidedAt?: number;
+        readonly completedAt?: number;
+      }
+  );
+
+/** Picks the status-independent base fields from a collaboration request for clean state transitions. */
+export const pickBotCollabRequestBase = (req: BotCollabRequestDoc): BotCollabRequestBase => ({
+  v: req.v,
+  id: req.id,
+  toBotId: req.toBotId,
+  toOwnerUserId: req.toOwnerUserId,
+  toBotName: req.toBotName,
+  ...(req.toOwnerName !== undefined ? { toOwnerName: req.toOwnerName } : {}),
+  fromUserId: req.fromUserId,
+  ...(req.fromUserName !== undefined ? { fromUserName: req.fromUserName } : {}),
+  fromSessionId: req.fromSessionId,
+  ...(req.fromBotId !== undefined ? { fromBotId: req.fromBotId } : {}),
+  prompt: req.prompt,
+  ...(req.reviewBeforeSend !== undefined ? { reviewBeforeSend: req.reviewBeforeSend } : {}),
+  ...(req.wakeOnSettle !== undefined ? { wakeOnSettle: req.wakeOnSettle } : {}),
+  createdAt: req.createdAt,
+  updatedAt: req.updatedAt,
+});
 
 const BotIdFieldSchema = z
   .string()
@@ -190,7 +245,7 @@ export const normalizeBotCollabRequestDoc = (
   const decidedAt = normalizeNonNegativeTimestamp(raw.decidedAt);
   const completedAt = normalizeNonNegativeTimestamp(raw.completedAt);
 
-  return {
+  const base: BotCollabRequestBase = {
     v: 1,
     id,
     toBotId: toBotId as BotId,
@@ -202,18 +257,62 @@ export const normalizeBotCollabRequestDoc = (
     fromSessionId: fromSessionId as SessionId,
     ...(fromBotId ? { fromBotId: fromBotId as BotId } : {}),
     prompt,
-    status,
     ...(raw.reviewBeforeSend === true ? { reviewBeforeSend: true } : {}),
     ...(raw.wakeOnSettle === true ? { wakeOnSettle: true } : {}),
-    ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
-    ...(replyText ? { replyText } : {}),
-    ...(rejectionReason ? { rejectionReason } : {}),
-    ...(error ? { error } : {}),
     createdAt,
     updatedAt,
-    ...(decidedAt !== undefined ? { decidedAt } : {}),
-    ...(completedAt !== undefined ? { completedAt } : {}),
   };
+
+  switch (status) {
+    case 'pending':
+      return { ...base, status };
+    case 'running':
+    case 'draft_ready':
+      if (!executionSessionId || decidedAt === undefined) return undefined;
+      return {
+        ...base,
+        status,
+        executionSessionId: executionSessionId as SessionId,
+        decidedAt,
+      };
+    case 'completed':
+      if (!replyText || completedAt === undefined) return undefined;
+      return {
+        ...base,
+        status,
+        replyText,
+        completedAt,
+        ...(decidedAt !== undefined ? { decidedAt } : {}),
+        ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
+      };
+    case 'rejected':
+      return {
+        ...base,
+        status,
+        ...(rejectionReason ? { rejectionReason } : {}),
+        ...(decidedAt !== undefined ? { decidedAt } : {}),
+        ...(completedAt !== undefined ? { completedAt } : {}),
+        ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
+      };
+    case 'failed':
+      if (!error || completedAt === undefined) return undefined;
+      return {
+        ...base,
+        status,
+        error,
+        completedAt,
+        ...(decidedAt !== undefined ? { decidedAt } : {}),
+        ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
+      };
+    case 'cancelled':
+      return {
+        ...base,
+        status,
+        ...(rejectionReason ? { rejectionReason } : {}),
+        ...(decidedAt !== undefined ? { decidedAt } : {}),
+        ...(completedAt !== undefined ? { completedAt } : {}),
+      };
+  }
 };
 
 /**
@@ -240,12 +339,12 @@ type BotCollabResultWakePayload = {
   readonly toBotName: string;
   readonly toOwnerUserId: string;
   readonly toOwnerName?: string;
-  readonly status: BotCollabResultWakeStatus;
   readonly prompt: string;
-  readonly replyText?: string;
-  readonly rejectionReason?: string;
-  readonly error?: string;
-};
+} & (
+  | { readonly status: 'completed'; readonly replyText: string }
+  | { readonly status: 'rejected'; readonly rejectionReason?: string }
+  | { readonly status: 'failed'; readonly error: string }
+);
 
 type ParsedBotCollabResultWake = {
   readonly requestId: string;
@@ -288,7 +387,7 @@ export function buildBotCollabResultWakePrompt(payload: BotCollabResultWakePaylo
     escapeXmlTagNames(payload.prompt, COLLAB_WAKE_TAG_RE),
     '</original_prompt>',
   ];
-  if (payload.status === 'completed' && payload.replyText?.trim()) {
+  if (payload.status === 'completed' && payload.replyText.trim()) {
     lines.push(
       '<colleague_reply>',
       escapeXmlTagNames(payload.replyText, COLLAB_WAKE_TAG_RE),
@@ -300,7 +399,7 @@ export function buildBotCollabResultWakePrompt(payload: BotCollabResultWakePaylo
       escapeXmlTagNames(payload.rejectionReason, COLLAB_WAKE_TAG_RE),
       '</rejection_reason>'
     );
-  } else if (payload.status === 'failed' && payload.error?.trim()) {
+  } else if (payload.status === 'failed' && payload.error.trim()) {
     lines.push('<error>', escapeXmlTagNames(payload.error, COLLAB_WAKE_TAG_RE), '</error>');
   }
   lines.push(COLLAB_RESULT_WAKE_CLOSE);

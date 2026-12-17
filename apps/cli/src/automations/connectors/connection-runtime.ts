@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import {
   formatBotChannelMessagePrompt,
   maskExternalId,
-  type BotActionSpec,
   type BotConnectionConfig,
   type BotConnectionRuntimeStatus,
   type BotId,
@@ -1200,32 +1199,33 @@ export class BotConnectionRuntime {
         let stagedInboundTurn = false;
         let enqueued = false;
         try {
-          await upsertBotWorkItemBestEffort({
-            manager: this.deps.manager,
-            workspaceId: this.deps.workspaceId,
-            botId: effectiveBotId,
-            primarySessionId,
-            workItemId,
-            logger: this.deps.logger,
-            tag: 'bot-connections',
-            updater: (existing) => ({
-              id: workItemId,
-              ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
-              title: ctxRow.title,
-              stage: 'working',
-              origin: 'channel',
-              pluginId: ref.pluginId,
-              contextSessionId,
-              summary: summarizeSingleLine(
-                effectiveMessage.text.trim() || effectiveMessage.quotedMessage?.text || '',
-                240
-              ),
-              progressNote: `Processing ${providerLabel} message…`,
-              mode: existing?.mode ?? 'delegated',
-              createdAt: existing?.createdAt ?? turnNow,
-              updatedAt: turnNow,
-            }),
-          });
+          if (effectiveBotId) {
+            await upsertBotWorkItemBestEffort({
+              manager: this.deps.manager,
+              workspaceId: this.deps.workspaceId,
+              botId: effectiveBotId,
+              workItemId,
+              logger: this.deps.logger,
+              tag: 'bot-connections',
+              updater: (existing) => ({
+                id: workItemId,
+                ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+                title: ctxRow.title,
+                stage: 'working',
+                origin: 'channel',
+                pluginId: ref.pluginId,
+                contextSessionId,
+                summary: summarizeSingleLine(
+                  effectiveMessage.text.trim() || effectiveMessage.quotedMessage?.text || '',
+                  240
+                ),
+                progressNote: `Processing ${providerLabel} message…`,
+                mode: existing?.mode ?? 'delegated',
+                createdAt: existing?.createdAt ?? turnNow,
+                updatedAt: turnNow,
+              }),
+            });
+          }
 
           stageChannelInboundTurn(this.deps.connection, {
             connectionId,
@@ -1398,7 +1398,6 @@ export class BotConnectionRuntime {
     messageId: string;
     body: string;
     card?: BotProactiveCardSpec;
-    actions?: readonly BotActionSpec[];
   }): Promise<boolean> {
     if (this.lifecycle.isDisposingOrDisposed) return false;
     return await this.lifecycle.track(deliverChannelBotMessageImpl(this.runtimeCtx, args));
