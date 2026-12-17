@@ -22,7 +22,7 @@ has a normal link and only opening it loads the full article. The article
 compiler adds dimensions and lazy loading to inline screenshots.
 
 Subpages animate the water image and glint only when visible, once on touch
-devices. The homepage keeps its still background on touch. Both stay still
+devices. On capable phones the homepage also moves its poster once. Both stay still
 with reduced motion or data saving enabled and on machines reporting at
 most four logical processors or 4 GiB of memory.
 To check for regressions, profile a fresh page on mobile with normal motion

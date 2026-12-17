@@ -1173,7 +1173,7 @@ html.light .landing-tools {
   max-height: 100%;
   border-radius: 12px;
 }
-.landing-tools button {
+.tool-toolbar button {
   display: grid;
   place-items: center;
   width: 42px;
@@ -1186,7 +1186,7 @@ html.light .landing-tools {
   color: hsl(var(--landing-ink));
 }
 
-.landing-tools button:hover {
+.tool-toolbar button:hover {
   background-color: hsl(var(--landing-ink)/0.09);
 }
 html:has(.tool-dialog[open]) {
@@ -1258,55 +1258,19 @@ html.light .landing-home {
 }
 
 .landing-home::before {
-  /* Stagger the two fades so the beams never end along a horizontal seam. */
-  --falloff: #000, #000e 22%, #0009 45%, #0003 70%, #0001 83%, transparent;
-  mask-image:
-    radial-gradient(ellipse 61% 68% at 25% 69%, var(--falloff)),
-    radial-gradient(ellipse 55% 59% at 82% 69%, var(--falloff));
+  /* A broad pool of light below the page edge instead of distinct cones. */
   background:
-    radial-gradient(ellipse 32% 42% at 46% 42%, hsl(var(--closing-key) / 0.062), transparent),
-    radial-gradient(ellipse 58% 92% at 10% 110%, hsl(var(--closing-key) / 0.1), transparent),
-    radial-gradient(ellipse 52% 80% at 90% 104%, hsl(var(--closing-fill) / 0.17), transparent),
-    conic-gradient(
-      from -90deg at 9% 107%,
-      transparent 20deg,
-      hsl(var(--closing-key) / 0.05) 37deg,
-      transparent 56deg,
-      hsl(var(--closing-key) / 0.1) 67deg,
-      hsl(var(--closing-key) / 0.04) 74deg,
-      hsl(var(--closing-key) / 0.12) 88deg,
-      hsl(var(--closing-key) / 0.11) 92deg,
-      hsl(var(--closing-key) / 0.034) 103deg,
-      hsl(var(--closing-key) / 0.072) 111deg,
-      hsl(var(--closing-key) / 0.07) 114deg,
-      hsl(var(--closing-key) / 0.105) 116deg,
-      hsl(var(--closing-key) / 0.194) 120deg,
-      hsl(var(--closing-key) / 0.187) 122deg,
-      hsl(var(--closing-key) / 0.12) 126deg,
-      hsl(var(--closing-key) / 0.148) 130deg,
-      hsl(var(--closing-key) / 0.035) 139deg,
-      transparent 155deg
-    ),
-    conic-gradient(
-      from -90deg at 92% 109%,
-      transparent 16deg,
-      hsl(var(--closing-fill) / 0.14) 45deg,
-      hsl(var(--closing-fill) / 0.113) 52deg,
-      hsl(var(--closing-fill) / 0.16) 57deg,
-      hsl(var(--closing-fill) / 0.154) 59deg,
-      hsl(var(--closing-fill) / 0.038) 72deg,
-      hsl(var(--closing-fill) / 0.11) 87deg,
-      hsl(var(--closing-fill) / 0.078) 94deg,
-      hsl(var(--closing-fill) / 0.105) 103deg,
-      transparent 153deg
-    );
+    radial-gradient(ellipse 32% 19% at 47% 108%, hsl(var(--closing-key) / 0.42), transparent),
+    radial-gradient(ellipse 58% 41% at 56% 108%, hsl(var(--closing-fill) / 0.23), transparent),
+    radial-gradient(ellipse 46% 61% at 34% 102%, hsl(var(--closing-key) / 0.12), transparent),
+    radial-gradient(ellipse 85% 78% at 65% 103%, hsl(var(--closing-fill) / 0.11), transparent);
 }
 
 /* A little of the header grain breaks up banding in the darkest transitions. */
 .landing-home::after {
   background: var(--landing-grain);
   mask-image: linear-gradient(transparent, #000 54%);
-  opacity: 0.043;
+  opacity: 0.023;
 }
 
 .landing-close {
@@ -1405,20 +1369,67 @@ html.light .landing-home {
   #workflow-list {
     display: block;
   }
-  #workflow-list label {
-    min-height: 50px;
-    padding-inline: 12px;
+  #workflow-list li {
+    display: block;
+    border-bottom: 1px solid hsl(var(--landing-ink) / 0.1);
   }
-  #workflow-list input:not(:checked) ~ .tool-stage {
+  #workflow-list .tool-trigger {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 56px;
+    height: auto;
+    padding: 12px 4px;
+    scroll-margin-top: 88px;
+    font: inherit;
+    line-height: 1.4;
+    text-align: start;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    color: hsl(var(--landing-ink) / 0.84);
+    cursor: pointer;
+  }
+  .tool-trigger svg {
+    flex: none;
+  }
+  .tool-trigger::after {
+    content: '';
+    flex: none;
+    width: 9px;
+    height: 9px;
+    margin: -4px 6px 0 auto;
+    border: solid currentColor;
+    border-width: 0 1.6px 1.6px 0;
+    transform: rotate(45deg);
+    opacity: 0.8;
+  }
+  #workflow-list :is(input:checked + label, [aria-expanded='true']) {
+    background: none;
+    color: hsl(var(--landing-ink));
+  }
+  #workflow-list :is(input:checked + label, [aria-expanded='true']) svg {
+    color: hsl(var(--landing-primary));
+  }
+  #workflow-list :is(input:checked + label, [aria-expanded='true'])::after {
+    transform: rotate(225deg);
+    margin-top: 4px;
+    color: hsl(var(--landing-primary));
+  }
+  #workflow-list input:not(:checked) ~ .tool-stage,
+  .tool-trigger[aria-expanded='false'] + .tool-stage {
     display: none;
   }
   .tool-stage {
-    padding: 12px 0 26px;
+    padding: 0 0 18px;
   }
   .tool-stage h3 {
     display: none;
   }
-  .tool-stage p,
+  .tool-stage p {
+    font-size: 15px;
+  }
   .tool-detail p {
     min-height: 3.2em;
   }

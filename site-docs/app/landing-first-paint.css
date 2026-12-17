@@ -722,13 +722,27 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   }
 }
 
+/* Limit the touch blur to the closed bar. The menu and scrim stay opaque. */
+@media (hover: none), (pointer: coarse) {
+  .site-frame .site-nav[data-open='false'] {
+    background-color: hsl(var(--landing-surface-1) / 0.83);
+  }
+  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .site-frame .site-nav[data-open='false'] {
+      background-color: hsl(var(--landing-surface-1) / 0.49);
+      -webkit-backdrop-filter: blur(14px) saturate(1.15);
+      backdrop-filter: blur(14px) saturate(1.15);
+    }
+  }
+}
+
 /* WebKit can treat both an unknown media feature and its negation as false. */
-@media (prefers-reduced-transparency: reduce) {
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
   .site-frame {
     --landing-grain: none;
   }
-  .site-frame .site-nav[data-glass],
-  html.light .site-frame .site-nav[data-glass] {
+  .site-frame .site-nav[data-open],
+  html.light .site-frame .site-nav[data-open] {
     background-color: hsl(var(--landing-surface-1));
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
@@ -785,6 +799,33 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 }
 html.light .landing-hero__water::after {
   background: radial-gradient(ellipse 65% 90% at 51% -10%, #ffffff55, transparent);
+}
+/* A continuous fade preserves the middle of the light on a portrait crop. */
+@media (max-width: 768px) {
+  .landing-hero__water {
+    height: clamp(282px, 38svh, 356px);
+  }
+  .landing-hero .landing-hero__water > .landing-ribbon {
+    overflow: hidden;
+    opacity: var(--water-strength, 0.71);
+    mask-image: linear-gradient(#000 12%, #000d 25%, #0005 44%, #0001 68%, transparent 92%);
+  }
+  .landing-hero__water .landing-ribbon img {
+    object-position: 29% top;
+    filter: hue-rotate(18deg) saturate(0.78) brightness(0.77);
+  }
+  .landing-hero__water .landing-ribbon picture {
+    transform-origin: 40% top;
+  }
+  .landing-hero__water::after {
+    display: none;
+  }
+  html.light .landing-hero__water > .landing-ribbon::before {
+    background: linear-gradient(#3285c7, #84bef5 34%, #eaf6ff 78%);
+  }
+  html.light .landing-hero__water > .landing-ribbon picture {
+    filter: grayscale(1) brightness(1.34);
+  }
 }
 .landing-screen {
   position: relative;

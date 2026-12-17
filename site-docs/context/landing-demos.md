@@ -111,7 +111,9 @@ The native iOS captures in `continuation-*.webp` show the follow-up to the
 Windows launch regression. Keep the same example timings as the parent session
 report. Capture the phone at 402 × 874 points, then resize to 680 pixels wide.
 
-Review the list at `#workflow` and open each preview at full size. Record the
+Review the list at `#workflow` and open each preview at full size. On phones
+check that nearby rows load only the current theme's stills ahead of a tap,
+videos load on expansion and tapping an open row closes it. Record the
 GenUI and StatsSettings LongRange stories with the same crops as the stills
 in each capture language and theme. In GenUI, double daily requests from 20k
 to 40k, then enable caching. The monthly estimate should change from $600 to
@@ -153,12 +155,14 @@ The three workflow diagrams in `landing.tsx` use inline HTML, SVG and CSS.
 The branch names, role handles and CI commands are synthetic identifiers.
 Keep their meaning in the localized heading and description below each diagram.
 
-The first and last sections share `current.avif` with a WebP fallback. Both
+The desktop hero uses `current.avif` with a WebP fallback. Both
 are the 1920 × 880 frame of `components/landing-light.ts` at time zero, before
 applying the CSS grain. Match the underwater blue and teal light across the
 shader, CSS fallback and window rim. Render a new frame when changing the shader. The
 hero light starts after load and idle. The poster stays behind it
-and survives a failed module load or lost rendering context.
+and survives a failed module load or lost rendering context. On narrow screens,
+the hero shares `ripples.webp` with the in-chat preview. The closing section
+uses only soft light from below the page edge.
 
 ## Reviewing a production build
 

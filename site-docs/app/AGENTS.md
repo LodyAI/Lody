@@ -7,7 +7,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   `src/` (see [`../src/AGENTS.md`](../src/AGENTS.md)).
 - The site-frame class supplies the homepage palette and typography. Subpages
   use marketing-shell.css for their water header, surfaces and reading
-  widths. Avoid backdrop filters on large panels or touch devices.
+  widths. Keep touch backdrop blur limited to the closed navigation bar.
 - reading-theme.css maps the shared palette onto Fumadocs. Keep the desktop
   sidebar and table of contents below the site navigation. On mobile, search,
   the drawer and the section picker share a row. Test anchor offsets in both.

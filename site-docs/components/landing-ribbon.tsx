@@ -2,23 +2,25 @@ import { useEffect, useRef } from 'react';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { canUseRichEffects } from '@site/lib/site-effects';
 
-// Lightweight motion for subpage headers.
-function moveWater(host: HTMLElement) {
+// A single pass on touch screens, with no WebGL context.
+function moveWater(host: HTMLElement, hero = false) {
   const surface = host.querySelector('picture');
   const light = host.querySelector<HTMLElement>('.site-water-glint');
-  if (!surface || !light || !host.animate) return;
+  if (!surface || !host.animate) return;
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const { connection, deviceMemory } = navigator as Navigator & {
-    connection?: { saveData?: boolean };
+    connection?: { saveData?: boolean; effectiveType?: string };
     deviceMemory?: number;
   };
   if (
     connection?.saveData ||
+    connection?.effectiveType?.includes('2g') ||
     (deviceMemory && deviceMemory <= 4) ||
     navigator.hardwareConcurrency <= 4
   )
     return;
   const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
+  if (hero && !touch) return;
   let visible = false;
   let played = false;
   let animations: Animation[] = [];
@@ -44,15 +46,18 @@ function moveWater(host: HTMLElement) {
         ],
         options
       ),
-      light!.animate(
-        [
-          { transform: 'translateX(0%)', opacity: 0.12 },
-          { transform: 'translateX(8%)', opacity: 0.65 },
-          { transform: 'translateX(0%)', opacity: 0.12 },
-        ],
-        { ...options, duration: touch ? duration : 11000 }
-      ),
     ];
+    if (light)
+      animations.push(
+        light.animate(
+          [
+            { transform: 'translateX(0%)', opacity: 0.12 },
+            { transform: 'translateX(8%)', opacity: 0.65 },
+            { transform: 'translateX(0%)', opacity: 0.12 },
+          ],
+          { ...options, duration: touch ? duration : 11000 }
+        )
+      );
     if (!touch) for (const animation of animations) animation.startTime = 0;
   }
   const observer = new IntersectionObserver(([entry]) => {
@@ -76,7 +81,7 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
     const host = ribbon.current;
     if (!host) return;
     if (!hero) return moveWater(host);
-    if (!canUseRichEffects()) return;
+    if (!canUseRichEffects()) return moveWater(host, true);
 
     let cancelled = false;
     let dispose: (() => void) | undefined;
@@ -99,6 +104,7 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
   return (
     <span ref={ribbon} className="landing-ribbon" aria-hidden="true">
       <picture>
+        {hero && <source media="(max-width: 768px)" srcSet="/landing/ripples.webp" />}
         <source type="image/avif" srcSet="/landing/current.avif" />
         <img
           src="/landing/current.webp"
