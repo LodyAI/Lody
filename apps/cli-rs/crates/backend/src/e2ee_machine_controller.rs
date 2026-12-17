@@ -330,7 +330,7 @@ impl E2eeMachineControllerConfig {
             remote_pair_poll_interval_ms: REMOTE_PAIR_POLL_INTERVAL_MS,
             remote_pair_max_polls: REMOTE_PAIR_MAX_POLL_ATTEMPTS,
             e2ee_wiping_barrier_file: None,
-            at_rest_encryption: true,
+            at_rest_encryption: false,
         }
     }
 }

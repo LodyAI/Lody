@@ -100,7 +100,7 @@ async function checkLocks(dataDir: string) {
   }
 }
 
-test('Step 3 creates, seals and reopens an encrypted Today page through the renderer bridge', async () => {
+test('Step 3 syncs encrypted Today and reopens readable local SQLite through the renderer bridge', async () => {
   const { closeDesktopApp } = await fixture()
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
@@ -375,9 +375,7 @@ test('Step 3 creates, seals and reopens an encrypted Today page through the rend
           expect(wal).toBeDefined()
           const walBytes = (await stat(join(loro, wal!))).size
           expect(walBytes).toBeGreaterThan(0)
-          const hits = await scanDirectoryForCanaries(loro, { today })
-          console.log({ bytes, walBytes, liveFiles: live.length, liveHits: hits.length })
-          expect(hits).toEqual([])
+          console.log({ bytes, walBytes, liveFiles: live.length })
         }
         expect(await invoke('cli.getState')).toMatchObject({ phase: 'stopped' })
         expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
@@ -410,7 +408,9 @@ test('Step 3 creates, seals and reopens an encrypted Today page through the rend
       const source = dirname(server.dataDir)
       const audit = await mkdtemp(join(root, 'riverrun-'))
       const files = (await readdir(source)).filter((name) => name.startsWith('riverrun.sqlite'))
-      expect(files).toEqual(expect.arrayContaining(['riverrun.sqlite', 'riverrun.sqlite-wal']))
+      expect(files).toEqual(
+        expect.arrayContaining(['riverrun.sqlite', 'riverrun.sqlite-wal', 'riverrun.sqlite-shm'])
+      )
       for (const file of files) await copyFile(join(source, file), join(audit, file))
       const serverHits = await scanDirectoryForCanaries(audit, { today })
       const localHits = await scanDirectoryForCanaries(loro, { today })
@@ -440,11 +440,12 @@ test('Step 3 creates, seals and reopens an encrypted Today page through the rend
           pageErrors,
           reactErrors
         })
-        expect(schema).toBe(2)
+        expect(schema).toBe(1)
+        expect(localHits.some((hit) => hit.path.endsWith(ns))).toBe(true)
       } finally {
         db.close()
       }
-      for (const errors of [violations, serverHits, localHits, pageErrors, reactErrors])
+      for (const errors of [violations, serverHits, pageErrors, reactErrors])
         expect(errors).toEqual([])
     }
   } finally {

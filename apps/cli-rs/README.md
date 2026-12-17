@@ -107,7 +107,7 @@ the same vault. Password-only setup uses `method: "password"`.
 For `vaultRestore`, supply the workspace ID and either `fileBase64` or
 `password`. The runtime verifies the package against the signed ledger and
 retrieves R's epoch envelope. R signs a fresh personal device admission.
-The client installs the device's R19 key before opening local content.
+When local sealing is enabled, the client installs the device's R19 key before opening local content.
 `vaultReplace` rotates R for one unlocked workspace within the same vault.
 It keeps the file and password valid. Whole-account vault replacement is
 separate and remains unavailable through this RPC.
@@ -119,29 +119,31 @@ signer secret. Never log recovery inputs or file results.
 
 ## Desktop R19 at-rest encryption
 
+Both the Rust `lody` daemon and `lody-app-server` store workspace content in standard,
+unencrypted SQLite by default. Local tools can read `data_dir/loro/namespaces/ns_<hex>.sqlite3`
+(`schema_version = 1`) to inspect and share context. Anyone with access to the database
+or its WAL may read local content. Encrypted workspaces still protect content in transit
+and on the server, and device and recovery keys remain protected. See
+[the E2EE whitepaper §1.2](../../specs/e2ee/whitepaper.md#12-scope-and-assumptions).
+
+Set `LODY_E2EE_AT_REST=1` before starting either desktop process to seal encrypted
+workspace namespaces and their WALs. The switch also accepts `true`, `yes` and `on`,
+ignoring case and surrounding whitespace. Other values leave sealing off. Plaintext
+workspaces stay readable in both modes.
+
+**Once sealed, a namespace requires sealing enabled to reopen.** The first keyed open
+converts an existing schema 1 namespace in place to schema 2, vacuums it and truncates
+the WAL. Unsetting the flag leaves the data sealed. To reopen a previously sealed
+database, including one created by an earlier build, restart with
+`LODY_E2EE_AT_REST=1` and unlock with the original device custody.
+
 During pairing the daemon treats the workspace identity directory as encryption evidence
-even before `binding.json` exists. The mount stays `Unknown` until the engine reports the
-encrypted mode. Starting its supervisor earlier would open the namespace during the initial
-Meta scan and keep that handle open through activation.
-
-The connected daemon seals each encrypted workspace's `loro/namespaces/ns_<hex>.sqlite3`
-(and its WAL) with an R19 at-rest key. On every unlock (pairing activation or restart
-restore) the lifecycle controller derives the key in memory from the workspace custody's
-device encryption seed, using the same `(server_id, group_id, device_id)` HKDF formula as the
-mobile client, and installs it before the runtime opens the namespace. The key is never
-persisted. Dropping or clearing the namespace (lock, revocation wipe, identity reset) forgets
-it, so later opens fail closed. With sealing on, the keyring bridge refuses to apply keyring
-state for an encrypted workspace whose key is missing. `lody doctor --daemon --json` reports
-`atRestEncryptionEnabled` and a per-workspace `atRestEncrypted` flag, never the key.
-The latter confirms key installation. To verify storage, check `v2_meta.schema_version = 2`
-in the workspace namespace and scan its database and WAL for the test canaries.
-
-Sealing is on by default. An existing plaintext namespace (`schema_version = 1`) is sealed in
-place in one transaction on its first keyed open, then vacuumed with a truncated WAL.
-`data_dir/loro/` is used only by the Rust engine; the Node CLI's `data_dir/loro-repo/` is not
-touched. `LODY_E2EE_AT_REST=0` (or `false`/`no`/`off`) stops installing keys, so plaintext
-namespaces stay plaintext. The switch does not decrypt anything: a namespace that is already
-sealed refuses content reads until sealing is re-enabled.
+even before `binding.json` exists. It waits for a known workspace mode before starting
+the supervisor's initial Meta scan. With sealing enabled, the runtime derives the key
+in memory from device custody and installs it before the first namespace open. Clearing
+or dropping the namespace forgets the key. The daemon's `lody doctor --daemon --json`
+reports the switch as `atRestEncryptionEnabled` and key installation as `atRestEncrypted`.
+Check the `schema_version` value in `v2_meta` to verify the database format.
 
 ## Build and verification
 

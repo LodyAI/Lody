@@ -4,9 +4,8 @@
  * in-test 32-byte host key) and a minted `UiClient` connection drives an encrypted workspace
  * against `mobile-selfhost-server.mts --split-origins` (HTTPS loopback CA via `SSL_CERT_FILE`).
  *
- * Proves: `phase`/`canSealWrites`/`installedEpochs` after creation, encrypted Today sync with
- * zero canary hits on the wire, in Riverrun and in every `data_dir/loro` file (R19,
- * `schema_version = 2`), clean `server/shutdown`, cold-restart readback, and wrong-KEK fail-closed.
+ * Both modes must keep workspace canaries out of wire traffic and Riverrun storage.
+ * Local SQLite is readable by default. Opting into R19 seals the namespace and its WAL.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -16,7 +15,7 @@ import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from
 import { request } from 'node:https';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import {
   AppServerPipeConnection,
   AppServerRpcError,
@@ -173,6 +172,7 @@ interface Launch {
 
 async function launchAppServer(args: {
   binary: string;
+  sealAtRest: boolean;
   dataDir: string;
   homeDir: string;
   caCertPath: string;
@@ -189,6 +189,7 @@ async function launchAppServer(args: {
     {
       env: {
         ...isolatedEnvironment(args.homeDir, args.dataDir),
+        ...(args.sealAtRest && { LODY_E2EE_AT_REST: '1' }),
         NO_PROXY: 'localhost,127.0.0.1,::1',
         SSL_CERT_FILE: args.caCertPath,
         LODY_LOG: process.env.LODY_LOG ?? 'warn',
@@ -273,7 +274,13 @@ async function launchAppServer(args: {
   return { pid: proc.pid!, host, ui, calls, exec, shutdown };
 }
 
-test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest', async (t) => {
+test('app-server syncs encrypted content with readable local SQLite by default', (t) =>
+  runWorkspace(t, false)
+);
+
+test('app-server seals local SQLite when R19 is enabled', (t) => runWorkspace(t, true));
+
+async function runWorkspace(t: TestContext, sealAtRest: boolean) {
   const binary = await resolveAppServerBinary();
   const server = await startMobileSelfhostServer({
     splitOrigins: true,
@@ -337,6 +344,7 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     const launch = (key: Buffer) =>
       launchAppServer({
         binary,
+        sealAtRest,
         dataDir,
         homeDir,
         caCertPath,
@@ -459,9 +467,9 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
       if (file.endsWith('-wal')) liveWalBytes += (await stat(file)).size;
     }
     const liveHits = await countHits(liveCopy, canaries);
-    t.diagnostic(`live loro scan: walBytes=${liveWalBytes} encrypted hits=${liveHits.length}`);
+    t.diagnostic(`live loro scan: walBytes=${liveWalBytes} workspace hits=${liveHits.length}`);
     assert.ok(liveWalBytes > 0, 'live scan missed the WAL');
-    assert.deepEqual(liveHits, []);
+    if (sealAtRest) assert.deepEqual(liveHits, []);
 
     await first.shutdown();
 
@@ -502,14 +510,21 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.ok(encryptedDb && plainDb, `namespace files missing: ${loroFiles.join(', ')}`);
     const scratch = join(root, 'scratch');
     await mkdir(scratch);
-    assert.equal(await namespaceSchemaVersion(encryptedDb, scratch), 2);
+    const schema = await namespaceSchemaVersion(encryptedDb, scratch);
+    assert.equal(schema, sealAtRest ? 2 : 1);
     assert.equal(await namespaceSchemaVersion(plainDb, scratch), 1);
     const localHits = await countHits(loroDir, canaries);
     const localControl = await countHits(loroDir, { control });
     t.diagnostic(
-      `loro files=${loroFiles.length} encrypted hits=${localHits.length} control hits=${localControl.length}`
+      `loro schema=${schema} files=${loroFiles.length} workspace hits=${localHits.length} control hits=${localControl.length}`
     );
-    assert.deepEqual(localHits, []);
+    if (sealAtRest) {
+      assert.deepEqual(localHits, []);
+    } else {
+      const namespace = relative(loroDir, encryptedDb);
+      const readable = localHits.filter((hit) => hit.path === namespace).map((hit) => hit.label);
+      assert.deepEqual(new Set(readable), new Set(Object.keys(canaries)));
+    }
     assert.ok(
       localControl.some((h) => h.path.includes(Buffer.from(pws).toString('hex'))),
       'plaintext control absent from its namespace: the scanner would be blind'
@@ -569,4 +584,4 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     await rm(root, { recursive: true, force: true });
     await server.close();
   }
-});
+}

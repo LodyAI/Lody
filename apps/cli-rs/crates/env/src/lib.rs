@@ -271,9 +271,7 @@ pub struct HostEnv {
     pub https_proxy: Option<String>,
     pub no_proxy: Vec<String>,
     pub e2ee_dev_custody: bool,
-    /// R19 at-rest sealing of encrypted workspace namespace databases. On by default;
-    /// `LODY_E2EE_AT_REST=0|false|no|off` stops installing at-rest keys, so plaintext
-    /// namespaces stay plaintext and already sealed ones fail closed until it is re-enabled.
+    /// Opt-in desktop R19 sealing. Already sealed namespaces require this flag to reopen.
     pub e2ee_at_rest: bool,
     pub e2ee_offer_env: Option<String>,
     pub e2ee_pre_health_barrier_file: Option<PathBuf>,
@@ -406,11 +404,8 @@ impl HostEnv {
             .unwrap_or(true);
         let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
             .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
-        let e2ee_at_rest = trimmed(keys::LODY_E2EE_AT_REST).is_none_or(|v| {
-            !matches!(
-                v.to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
+        let e2ee_at_rest = trimmed(keys::LODY_E2EE_AT_REST).is_some_and(|v| {
+            matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
         });
         let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
         let e2ee_pre_health_barrier_file =
@@ -1119,15 +1114,17 @@ mod tests {
             assert_eq!(parsed.e2ee_dev_custody, expected, "raw_val={raw_val:?}");
         }
 
-        // At-rest sealing is on unless explicitly switched off.
         for (raw_val, expected) in [
             ("0", false),
             (" off ", false),
             ("FALSE", false),
             ("no", false),
             ("1", true),
-            ("", true),
-            ("anything", true),
+            (" True ", true),
+            ("YES", true),
+            ("on", true),
+            ("", false),
+            ("anything", false),
         ] {
             let vars = BTreeMap::from([(keys::LODY_E2EE_AT_REST.to_string(), raw_val.into())]);
             let parsed = HostEnv::from_lookup(|k| vars.get(k).cloned()).unwrap();
@@ -1136,7 +1133,7 @@ mod tests {
 
         let unset = HostEnv::from_lookup(|_| None).unwrap();
         assert!(!unset.e2ee_dev_custody);
-        assert!(unset.e2ee_at_rest);
+        assert!(!unset.e2ee_at_rest);
         assert_eq!(unset.e2ee_offer_env, None);
     }
 

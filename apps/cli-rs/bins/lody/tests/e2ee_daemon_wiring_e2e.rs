@@ -2089,8 +2089,8 @@ async fn r19_daemon_seals_encrypted_namespace_at_rest_and_fails_closed_without_k
     let (origin, cloud_srv) = spawn_mock_cloud(Arc::clone(&cloud)).await;
     cloud.lock().gateway_origin = origin.clone();
     let effective_data_dir = save_test_profile(&base_dir, &origin, "clerk-tok-r19");
-    let env_on = build_host_env(&base_dir, &origin, &home_dir);
-    let env_off = build_host_env_with_at_rest(&base_dir, &origin, &home_dir, Some("0"));
+    let env_default = build_host_env(&base_dir, &origin, &home_dir);
+    let env_on = build_host_env_with_at_rest(&base_dir, &origin, &home_dir, Some("1"));
     let loro_dir = effective_data_dir.join("loro");
 
     let nonce = || hex::encode(random_bytes::<12>().expect("random canary"));
@@ -2103,9 +2103,9 @@ async fn r19_daemon_seals_encrypted_namespace_at_rest_and_fails_closed_without_k
         account_id: Some(UserId(account_id.to_string())),
     };
 
-    // 1. Kill switch: the encrypted workspace's namespace is created plaintext (legacy layout).
+    // 1. Default desktop storage leaves local workspace content readable.
     let daemon = RunningDaemon::start(
-        &env_off,
+        &env_default,
         &effective_data_dir,
         Arc::clone(&clock),
         Arc::clone(&ids),
@@ -2160,7 +2160,7 @@ async fn r19_daemon_seals_encrypted_namespace_at_rest_and_fails_closed_without_k
         "without at-rest sealing the encrypted workspace namespace holds plaintext content"
     );
 
-    // 2. Default (sealing on): restore re-derives the key before unlock and seals in place.
+    // 2. Opting in seals the existing namespace on restore.
     let daemon = RunningDaemon::start(
         &env_on,
         &effective_data_dir,
@@ -2247,7 +2247,7 @@ async fn r19_daemon_seals_encrypted_namespace_at_rest_and_fails_closed_without_k
     // 4. Switching sealing off later is not a decrypt path: the custody unlock still succeeds,
     // but the sealed namespace refuses content reads until sealing is re-enabled.
     let daemon = RunningDaemon::start(
-        &env_off,
+        &env_default,
         &effective_data_dir,
         Arc::clone(&clock),
         Arc::clone(&ids),

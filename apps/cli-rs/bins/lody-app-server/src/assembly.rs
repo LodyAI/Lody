@@ -1917,9 +1917,7 @@ pub async fn build_assembled_server_state(
 
     let host_bridge: Arc<dyn ClientHostBridge> =
         Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
-    // R19: the E2EE engine installs an encrypted workspace's key here on unlock, before the
-    // owned hub first opens its namespace; plaintext and locked workspaces never get one.
-    let at_rest_keys = AtRestKeyRing::new();
+    let mut at_rest_keys = None;
     let (repo_client, owned_in_process_repo_client, owned_engine_hub) = match config.repo_client {
         Some(client) => (client, None, None),
         None => {
@@ -1936,11 +1934,18 @@ pub async fn build_assembled_server_state(
                     })
                     .with_clock(Arc::clone(&config.clock));
                     let machine_id = identity_store.get_or_create_machine_id()?;
-                    let hub = LoroEngineHub::open_dir_with_at_rest_provider(
-                        &config.data_dir,
-                        machine_id,
-                        at_rest_provider(Arc::clone(&at_rest_keys)),
-                    )?;
+                    let hub = if host_ctx.host_env.e2ee_at_rest {
+                        let ring = AtRestKeyRing::new();
+                        let provider = at_rest_provider(Arc::clone(&ring));
+                        at_rest_keys = Some(ring);
+                        LoroEngineHub::open_dir_with_at_rest_provider(
+                            &config.data_dir,
+                            machine_id,
+                            provider,
+                        )?
+                    } else {
+                        LoroEngineHub::open_dir(&config.data_dir, machine_id)?
+                    };
                     daemon_config.in_memory_hub = Some(Arc::clone(&hub));
                     (Arc::clone(&hub), Some(hub))
                 }
@@ -2029,8 +2034,6 @@ pub async fn build_assembled_server_state(
     };
 
     let today_repo_client = Arc::clone(&repo_client);
-    // Only a hub opened here reads the ring; injected clients and hubs keep their own keys.
-    let at_rest_keys = owned_engine_hub.as_ref().map(|_| at_rest_keys);
     #[cfg(feature = "connected")]
     let client_runtime = if let Some(cloud_profile) = connected_e2ee_profile {
         build_connected_client_runtime(

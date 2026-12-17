@@ -115,12 +115,10 @@ test('E2 encrypted streaming, withdraw, stop and cold restart', async ({ desktop
   const namespace = 'ns_' + Buffer.from(workspaceId).toString('hex') + '.sqlite3'
   const db = new DatabaseSync(join(loro, 'namespaces', namespace), { readOnly: true })
   try {
-    expect(db.prepare("SELECT v FROM v2_meta WHERE k = 'schema_version'").get()?.v).toBe(2)
+    expect(db.prepare("SELECT v FROM v2_meta WHERE k = 'schema_version'").get()?.v).toBe(1)
   } finally {
     db.close()
   }
-  const { scanDirectoryForCanaries } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
-  expect(await scanDirectoryForCanaries(loro, { prompt, reply, slow })).toEqual([])
   await d.restart(workspaceId)
   await navigate(d, path)
   for (const text of [prompt, reply, slow])
