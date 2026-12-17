@@ -861,7 +861,7 @@ const TodayRow = memo(function TodayRow(props: {
         image={image}
         env={imageEnv}
         onResize={
-          controller ? (size) => controller.setNodeImageSize(store, node.id, size) : undefined
+          controller ? (width) => controller.setNodeImageWidth(store, node.id, width) : undefined
         }
       />
     ) : null;

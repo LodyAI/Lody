@@ -224,9 +224,15 @@ function DayStream(props: {
       seedTodayImage(STORY_WORKSPACE, image, prepared.blob);
       return image;
     };
-    void seedStoryImages();
-    setController(created);
-    return () => created.dispose();
+    // The pictures exist before any row asks for them.
+    let live = true;
+    void seedStoryImages().then(() => {
+      if (live) setController(created);
+    });
+    return () => {
+      live = false;
+      created.dispose();
+    };
   }, [cache]);
   return (
     <TodayEditorContext.Provider value={controller}>

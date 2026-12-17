@@ -404,3 +404,125 @@ test('code shows no ligatures, in the highlighted lines and in the editor', asyn
   expect(await ligatures('[data-today-code-editor]')).toBe('none');
   expect(await ligatures('[data-today-code-tokens]')).toBe('none');
 });
+
+/** The `Today/Day stream › Images` story: a wide chart, a tall screenshot at 320 px. */
+const IMAGES = '/iframe.html?id=today-day-stream--images&viewMode=story';
+
+async function openImage(page: Page, text: string) {
+  await page.goto(IMAGES);
+  const row = page.locator('[data-today-date] [data-today-node]').filter({ hasText: text }).first();
+  const image = row.locator('[data-today-image]');
+  await image.locator('img:not([data-today-image-thumbhash])').first().waitFor();
+  await image.scrollIntoViewIfNeeded();
+  return { row, image };
+}
+
+const widthOf = async (locator: ReturnType<Page['locator']>) =>
+  Math.round((await locator.boundingBox())!.width);
+
+/** Press a handle and move it by `dx` in steps, leaving the button down. */
+async function dragBy(page: Page, handle: ReturnType<Page['locator']>, dx: number) {
+  const box = (await handle.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  for (let step = 1; step <= 8; step++) await page.mouse.move(x + (dx * step) / 8, y);
+}
+
+test('hovering an image shows its side handles without moving anything', async ({ page }) => {
+  const { row, image } = await openImage(page, 'Latency chart');
+  const next = page
+    .locator('[data-today-date] [data-today-node]')
+    .filter({ hasText: 'Settings screenshot' })
+    .first();
+  const before = [await image.boundingBox(), await next.boundingBox()];
+  const handle = image.locator('[data-today-image-handle="right"]');
+  await expect(handle).toHaveCSS('opacity', '0');
+  await image.hover();
+  await expect(handle).toHaveCSS('opacity', '1');
+  await expect(image.locator('[data-today-image-handle="left"]')).toHaveCSS('opacity', '1');
+  expect([await image.boundingBox(), await next.boundingBox()]).toEqual(before);
+  await expect(row.locator('[data-today-image-resize]')).toHaveCount(0);
+});
+
+test('dragging a side handle resizes the image as one undo step, with a live width', async ({
+  page,
+}) => {
+  const { row, image } = await openImage(page, 'Latency chart');
+  const start = await widthOf(image);
+  const ratio = start / (await image.boundingBox())!.height;
+  await image.hover();
+  await dragBy(page, image.locator('[data-today-image-handle="right"]'), -200);
+  await expect(image.locator('[data-today-image-width]')).toHaveText(`${start - 200} px`);
+  expect(await widthOf(image)).toBe(start - 200);
+  await page.mouse.up();
+  await expect(image.locator('[data-today-image-width]')).toHaveCount(0);
+  expect(await widthOf(image)).toBe(start - 200);
+  // Aspect locked.
+  const box = (await image.boundingBox())!;
+  expect(Math.abs(box.width / box.height - ratio)).toBeLessThan(0.02);
+
+  // The left handle widens by the opposite travel: the left edge stays put.
+  const left = box.x;
+  await dragBy(page, image.locator('[data-today-image-handle="left"]'), 40);
+  await page.mouse.up();
+  expect(await widthOf(image)).toBe(start - 240);
+  expect((await image.boundingBox())!.x).toBe(left);
+
+  // Each drag is one undo step, however many moves it took.
+  await row.getByText('Latency chart').click();
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect.poll(() => widthOf(image)).toBe(start - 200);
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect.poll(() => widthOf(image)).toBe(start);
+});
+
+test('Esc cancels an image drag, and widths clamp to the column and to 64 px', async ({ page }) => {
+  const { image } = await openImage(page, 'Latency chart');
+  const column = await widthOf(image);
+  await image.hover();
+  const right = image.locator('[data-today-image-handle="right"]');
+  await dragBy(page, right, -300);
+  expect(await widthOf(image)).toBe(column - 300);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  expect(await widthOf(image)).toBe(column);
+
+  // Never wider than the column...
+  await dragBy(page, right, 400);
+  await expect(image.locator('[data-today-image-width]')).toHaveText(`${column} px`);
+  await page.mouse.up();
+  expect(await widthOf(image)).toBe(column);
+  // ...nor narrower than 64 px, even dragged far past the left edge.
+  await image.hover();
+  await dragBy(page, right, -2000);
+  await page.mouse.up();
+  expect(await widthOf(image)).toBe(64);
+});
+
+test('a resize handle steps 16 px with the arrow keys, and a double click resets the width', async ({
+  page,
+}) => {
+  const { row, image } = await openImage(page, 'Settings screenshot');
+  expect(await widthOf(image)).toBe(320);
+  const handle = image.locator('[data-today-image-handle="right"]');
+  await handle.focus();
+  // A held key repeats its steps and writes once, when released.
+  await page.keyboard.down('ArrowLeft');
+  await page.keyboard.down('ArrowLeft');
+  await expect(handle).toHaveAttribute('aria-valuenow', '288');
+  expect(await widthOf(image)).toBe(288);
+  await page.keyboard.up('ArrowLeft');
+  await page.keyboard.press('ArrowRight');
+  await expect(handle).toHaveAttribute('aria-valuenow', '304');
+  await row.getByText('Settings screenshot').click();
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect.poll(() => widthOf(image)).toBe(288);
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect.poll(() => widthOf(image)).toBe(320);
+
+  await image.hover();
+  await handle.dblclick();
+  await expect.poll(() => widthOf(image)).toBeGreaterThan(320);
+});

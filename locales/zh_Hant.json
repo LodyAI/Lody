@@ -8667,6 +8667,8 @@
   "today.code.language": "程式語言",
   "today.code.languageSearch": "語言",
   "today.image.open": "開啟圖片",
+  "today.image.width": "圖片寬度",
+  "today.image.widthHint": "{{width}} px",
   "today.image.storedOn": "儲存在 {{machine}}",
   "today.image.anotherMachine": "另一台機器",
   "today.image.unavailable": "圖片無法使用",

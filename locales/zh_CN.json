@@ -8663,6 +8663,8 @@
   "today.code.language": "代码语言",
   "today.code.languageSearch": "语言",
   "today.image.open": "打开图片",
+  "today.image.width": "图片宽度",
+  "today.image.widthHint": "{{width}} px",
   "today.image.storedOn": "存储在 {{machine}}",
   "today.image.anotherMachine": "另一台机器",
   "today.image.unavailable": "图片不可用",

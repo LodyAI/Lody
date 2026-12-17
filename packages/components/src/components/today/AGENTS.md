@@ -76,7 +76,7 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
   in portaled popups (a cell's menu, the language list) through the row, and handling them
   remounts the popup before its click lands.
 - An image is written to a node only after its bytes are stored, through `insertImages` (one paste
-  commit) or `setNodeImageSize` on release; a ref never carries bytes, and an image held by
+  commit) or `setNodeImageWidth` on release (a drag changes only local state until then); a ref never carries bytes, and an image held by
   another machine's daemon store renders a placeholder, never a remote file read.
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless

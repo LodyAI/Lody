@@ -3644,16 +3644,20 @@ describe('Today images in the editor', () => {
     const [, imageRow] = ctx.rows();
     expect(ctx.rows()[0]!.image).toBeUndefined();
     expect(imageRow!.image).toMatchObject({ width: 800, height: 600 });
-    ctx.controller.setNodeImageSize(ctx.store, imageRow!.id, { displayWidth: 320 });
+    ctx.controller.setNodeImageWidth(ctx.store, imageRow!.id, 320);
     expect(ctx.store.outline.getNode(imageRow!.id)?.image).toMatchObject({ displayWidth: 320 });
-    ctx.controller.setNodeImageSize(ctx.store, imageRow!.id, {
-      displayWidth: 300,
+    ctx.controller.setNodeImageWidth(ctx.store, imageRow!.id, 300);
+    ctx.store.undo.undo();
+    expect(ctx.store.outline.getNode(imageRow!.id)?.image?.displayWidth).toBe(320);
+    // Reset to the natural width, also dropping a free height another client wrote.
+    ctx.store.outline.setImage(imageRow!.id, {
+      ...ctx.store.outline.getNode(imageRow!.id)!.image!,
       displayHeight: 100,
     });
-    ctx.store.undo.undo();
-    const back = ctx.store.outline.getNode(imageRow!.id)?.image;
-    expect(back?.displayWidth).toBe(320);
-    expect(back?.displayHeight).toBeUndefined();
+    ctx.controller.setNodeImageWidth(ctx.store, imageRow!.id, undefined);
+    const reset = ctx.store.outline.getNode(imageRow!.id)?.image;
+    expect(reset?.displayWidth).toBeUndefined();
+    expect(reset?.displayHeight).toBeUndefined();
     ctx.controller.removeNodeImage(ctx.store, imageRow!.id);
     expect(ctx.store.outline.getNode(imageRow!.id)?.image).toBeUndefined();
     ctx.done();

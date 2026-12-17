@@ -18,12 +18,16 @@ import {
 /**
  * An image node's picture below its text (.agents/docs/today-rich-nodes.md §4):
  * fits the column, caps at 480 px with a fade and "Expand", loads near the
- * viewport into a reserved box, opens the one zoom viewer, and resizes from
- * its corner (aspect locked; Shift unlocks) as one write on release.
+ * viewport into a reserved box, opens the one zoom viewer, and resizes by its
+ * width from slim bars on its left and right edges (aspect locked), written
+ * once on release; see `TodayImageHandle`.
  */
 
 const LOAD_MARGIN = '800px 0px';
-const MIN_WIDTH = 48;
+/** The narrowest an image can be dragged to (BlockNote's limit too). */
+export const TODAY_IMAGE_MIN_WIDTH = 64;
+/** One arrow-key step of a focused resize handle. */
+const KEY_STEP = 16;
 
 const styles = stylex.create({
   wrap: { position: 'relative', marginBlock: space[1], maxWidth: '100%' },
@@ -82,31 +86,72 @@ const styles = stylex.create({
     lineHeight: text.captionLeading,
     textAlign: 'center',
   },
+  /**
+   * A full-height grip just inside each edge; its bar shows while the image is
+   * hovered, a handle is focused, or a resize is under way. Absolutely placed,
+   * so showing it moves nothing.
+   */
   handle: {
     position: 'absolute',
-    right: -4,
-    bottom: -4,
-    width: 14,
-    height: 14,
-    borderRadius: radius.medium,
-    borderWidth: 2,
-    borderStyle: 'solid',
-    borderColor: colors.background,
-    backgroundColor: colors.accent,
-    cursor: 'nwse-resize',
-    opacity: { default: 0, ':hover': 1 },
+    top: 0,
+    bottom: 0,
+    width: 18,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'ew-resize',
     touchAction: 'none',
+    outline: 'none',
+    opacity: {
+      default: 0,
+      ':is([data-today-image]:hover *)': 1,
+      ':is([data-today-image]:focus-within *)': 1,
+      ':is([data-resizing] *)': 1,
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: '120ms',
   },
-  handleVisible: { opacity: 1 },
+  handleLeft: { left: 2 },
+  handleRight: { right: 2 },
+  bar: {
+    width: 6,
+    height: 'min(48px, 40%)',
+    minHeight: 16,
+    borderRadius: 3,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'hsl(0 0% 100% / 0.9)',
+    backgroundColor: 'hsl(0 0% 0% / 0.62)',
+    boxShadow: '0 1px 3px hsl(0 0% 0% / 0.3)',
+    outlineOffset: 2,
+    outlineWidth: { default: 0, ':is(:focus-visible > *)': 2 },
+    outlineStyle: 'solid',
+    outlineColor: colors.accent,
+  },
+  /** The width while resizing, centred near the top of the picture. */
+  hint: {
+    position: 'absolute',
+    top: space[2],
+    left: '50%',
+    transform: 'translateX(-50%)',
+    paddingInline: 6,
+    paddingBlock: 1,
+    borderRadius: radius.mini,
+    backgroundColor: 'hsl(0 0% 0% / 0.68)',
+    color: 'hsl(0 0% 100%)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+    pointerEvents: 'none',
+  },
 });
-
-type Draft = { width: number; height?: number };
 
 export function TodayImageView(props: {
   image: TodayImageRef;
   env: TodayImageEnvironment | null;
-  /** Absent on read-only surfaces. */
-  onResize?: (size: { displayWidth: number; displayHeight?: number }) => void;
+  /** A new display width, or `undefined` for the natural width. Absent on read-only surfaces. */
+  onResize?: (displayWidth: number | undefined) => void;
 }) {
   const { image, env, onResize } = props;
   const { t } = useTranslation();
@@ -115,7 +160,9 @@ export function TodayImageView(props: {
   const [near, setNear] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  /** The width being dragged or stepped to; nothing is written until it settles. */
+  const [draft, setDraft] = useState<number | null>(null);
+  const [dragging, setDragging] = useState(false);
   const elsewhere = env ? isTodayImageElsewhere(env, image) : false;
   const [url, setUrl] = useState<string | null>(() => (env ? peekTodayImage(env, image) : null));
   const [failed, setFailed] = useState(false);
@@ -171,59 +218,133 @@ export function TodayImageView(props: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [env, near, elsewhere, image.assetId]);
 
-  const sized = draft
-    ? { ...image, displayWidth: draft.width, displayHeight: draft.height }
-    : image;
+  // Width only, aspect locked: a dragged width drops any free height.
+  const sized =
+    draft === null ? image : { ...image, displayWidth: draft, displayHeight: undefined };
   const box = todayImageDisplayBox(sized, available || sized.displayWidth || image.width, expanded);
   const viewerImages = useMemo(
     () => (url ? [{ key: url, src: url, fileName: `${image.assetId}` }] : []),
     [url, image.assetId]
   );
+  const limit = Math.max(TODAY_IMAGE_MIN_WIDTH, available || box.width);
+  const clamp = (width: number) =>
+    Math.round(Math.min(limit, Math.max(TODAY_IMAGE_MIN_WIDTH, width)));
+  /** Write a settled width once (one undo step); an unchanged width writes nothing. */
+  const settle = (width: number | null) => {
+    setDraft(null);
+    if (
+      width !== null &&
+      onResize &&
+      width !== Math.round(todayImageDisplayBox(image, limit, false).width)
+    )
+      onResize(width);
+  };
 
-  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+  /**
+   * Drag a handle: the picture keeps its left edge, so the right handle widens
+   * it by the pointer's travel and the left handle by the opposite. Pointer
+   * capture keeps the drag going outside the picture for mouse, pen and touch;
+   * Esc or a cancelled pointer puts the width back.
+   */
+  const startResize = (side: 'left' | 'right') => (event: React.PointerEvent<HTMLDivElement>) => {
     if (!onResize || event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
     const handle = event.currentTarget;
     handle.setPointerCapture(event.pointerId);
     const startX = event.clientX;
-    const startY = event.clientY;
     const startWidth = box.width;
-    const startHeight = box.fullHeight;
-    const limit = Math.max(MIN_WIDTH, available || startWidth);
-    let last: Draft = { width: startWidth };
+    const sign = side === 'right' ? 1 : -1;
+    let last: number | null = null;
+    setDragging(true);
     const move = (moveEvent: PointerEvent) => {
-      const width = Math.round(
-        Math.min(limit, Math.max(MIN_WIDTH, startWidth + moveEvent.clientX - startX))
-      );
-      last = moveEvent.shiftKey
-        ? {
-            width,
-            height: Math.round(Math.max(MIN_WIDTH, startHeight + moveEvent.clientY - startY)),
-          }
-        : { width };
+      last = clamp(startWidth + sign * (moveEvent.clientX - startX));
       setDraft(last);
     };
-    const end = () => {
+    const stop = () => {
       handle.removeEventListener('pointermove', move);
-      handle.removeEventListener('pointerup', end);
-      handle.removeEventListener('pointercancel', end);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('keydown', escape, true);
+      if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+      setDragging(false);
+    };
+    const up = () => {
+      stop();
+      settle(last);
+    };
+    const cancel = () => {
+      stop();
       setDraft(null);
-      if (last.width !== startWidth || last.height !== undefined)
-        onResize({
-          displayWidth: last.width,
-          ...(last.height !== undefined ? { displayHeight: last.height } : {}),
-        });
+    };
+    const escape = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      keyEvent.preventDefault();
+      keyEvent.stopPropagation();
+      cancel();
     };
     handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', end);
-    handle.addEventListener('pointercancel', end);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', cancel);
+    window.addEventListener('keydown', escape, true);
   };
+
+  /** ←/→ step the width; the steps are written once, when the key is released or focus leaves. */
+  const onHandleKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      event.stopPropagation();
+      setDraft(clamp((draft ?? box.width) + (event.key === 'ArrowRight' ? KEY_STEP : -KEY_STEP)));
+    } else if (event.key === 'Escape' && draft !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      setDraft(null);
+    }
+  };
+
+  const handles =
+    onResize && url && !elsewhere && !failed
+      ? (['left', 'right'] as const).map((side) => (
+          <div
+            key={side}
+            data-today-image-handle={side}
+            role="slider"
+            tabIndex={0}
+            aria-label={t('today.image.width', 'Image width')}
+            aria-orientation="horizontal"
+            aria-valuemin={TODAY_IMAGE_MIN_WIDTH}
+            aria-valuemax={limit}
+            aria-valuenow={Math.round(box.width)}
+            aria-valuetext={`${Math.round(box.width)} px`}
+            {...stylex.props(
+              styles.handle,
+              side === 'left' ? styles.handleLeft : styles.handleRight
+            )}
+            onPointerDown={startResize(side)}
+            onDoubleClick={(event) => {
+              event.stopPropagation();
+              setDraft(null);
+              if (image.displayWidth !== undefined || image.displayHeight !== undefined)
+                onResize(undefined);
+            }}
+            onKeyDown={onHandleKey}
+            onKeyUp={(event) => {
+              if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') settle(draft);
+            }}
+            onBlur={() => {
+              if (!dragging && draft !== null) settle(draft);
+            }}
+          >
+            <span {...stylex.props(styles.bar)} />
+          </div>
+        ))
+      : null;
 
   return (
     <div
       ref={wrapRef}
       data-today-image={image.assetId}
+      data-resizing={dragging ? '' : undefined}
       {...stylex.props(styles.wrap)}
       style={{ width: box.width }}
       // Clicks on the picture never place the caret in the row's text.
@@ -278,13 +399,11 @@ export function TodayImageView(props: {
           </button>
         ) : null}
       </div>
-      {onResize && url ? (
-        <div
-          data-today-image-resize
-          aria-hidden
-          {...stylex.props(styles.handle, draft && styles.handleVisible)}
-          onPointerDown={startResize}
-        />
+      {handles}
+      {draft !== null ? (
+        <span {...stylex.props(styles.hint)} data-today-image-width="">
+          {t('today.image.widthHint', '{{width}} px', { width: Math.round(box.width) })}
+        </span>
       ) : null}
       <ZoomableImageViewer
         open={viewerOpen}

@@ -165,8 +165,8 @@ User decisions (2026-12-17); the shared data and protocol contract is
   Images are always uploaded, never stored in the page: to storage separate from conversation attachments that
   is never reclaimed, or to the machine's daemon in local-only workspaces. An image may be at most 10 MB; a larger
   still image is scaled and re-encoded before upload (screenshots stay sharp: lossless first, and long
-  screenshots keep a readable width). Before an image loads its box shows a blurred preview. A corner handle resizes with the aspect ratio locked (Shift
-  unlocks it). Every client fits images to the column; an image taller than 480 px shows its top with a fade and
+  screenshots keep a readable width). Before an image loads its box shows a blurred preview. Dragging a bar on either side of an
+  image changes its width with the aspect ratio locked (as in Notion); double-clicking a bar restores the natural width. Every client fits images to the column; an image taller than 480 px shows its top with a fade and
   "Expand", and a click opens a viewer with zoom and pan.
 - Pasting Markdown (text with a code fence, table or math block, several headings, or a heading with a list)
   keeps its structure; a single `# comment` line stays plain text. When the clipboard has both, the Markdown

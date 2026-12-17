@@ -8807,6 +8807,8 @@
   "today.code.language": "Язык кода",
   "today.code.languageSearch": "Язык",
   "today.image.open": "Открыть изображение",
+  "today.image.width": "Ширина изображения",
+  "today.image.widthHint": "{{width}} px",
   "today.image.storedOn": "Хранится на {{machine}}",
   "today.image.anotherMachine": "другой машине",
   "today.image.unavailable": "Изображение недоступно",

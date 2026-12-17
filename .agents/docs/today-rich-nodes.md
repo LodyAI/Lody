@@ -73,19 +73,19 @@ Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `col
 - `image` is one plain JSON value written whole (last writer wins), so every runtime reads it
   without nested containers. Keys:
 
-  | Key              | Type   | Notes                                                        |
-  | ---------------- | ------ | ------------------------------------------------------------ |
-  | `assetId`        | string | `ta_<26 char ULID>`; unique per upload.                      |
-  | `transport`      | string | `'cloud'` or `'local'` (local-only workspace, daemon store). |
-  | `machineId`      | string | `transport: 'local'` only.                                   |
-  | `mime`           | string | `image/png`, `image/jpeg`, `image/webp`, `image/gif`.        |
-  | `bytes`          | number | Original size.                                               |
-  | `width`,`height` | number | Intrinsic pixels.                                            |
-  | `displayWidth`   | number | Optional CSS px the user chose; absent = auto.               |
-  | `displayHeight`  | number | Optional; set only when the user unlocked the aspect ratio.  |
-  | `alt`            | string | Optional; defaults to the file name.                         |
-  | `encryption`     | string | Encrypted workspaces: the JSON manifest of §3.               |
-  | `thumbhash`      | string | Optional ThumbHash, standard base64 (≤ 36 chars) (§3).       |
+  | Key              | Type   | Notes                                                                                  |
+  | ---------------- | ------ | -------------------------------------------------------------------------------------- |
+  | `assetId`        | string | `ta_<26 char ULID>`; unique per upload.                                                |
+  | `transport`      | string | `'cloud'` or `'local'` (local-only workspace, daemon store).                           |
+  | `machineId`      | string | `transport: 'local'` only.                                                             |
+  | `mime`           | string | `image/png`, `image/jpeg`, `image/webp`, `image/gif`.                                  |
+  | `bytes`          | number | Original size.                                                                         |
+  | `width`,`height` | number | Intrinsic pixels.                                                                      |
+  | `displayWidth`   | number | Optional CSS px the user chose; absent = auto.                                         |
+  | `displayHeight`  | number | Optional free height; still honoured, but no client writes it now (width-only resize). |
+  | `alt`            | string | Optional; defaults to the file name.                                                   |
+  | `encryption`     | string | Encrypted workspaces: the JSON manifest of §3.                                         |
+  | `thumbhash`      | string | Optional ThumbHash, standard base64 (≤ 36 chars) (§3).                                 |
 
   A malformed value reads as no image. TS: `readTodayImageRef`; ids from `createTodayAssetId`.
 
@@ -206,6 +206,14 @@ UniFFI.
   crop from the top with a bottom fade and "Expand"; expanded shows the full height. Tap/click
   opens a viewer with zoom and pan. Load lazily near the viewport; reserve the box from
   `width/height` so rows do not jump, filled with the ThumbHash when present.
+- Image resize (desktop/Web): width only, aspect locked. Slim bars on the image's left and right
+  edges show on hover or focus without moving anything; the image keeps its left edge, so the
+  right bar widens it by the pointer's travel and the left bar by the opposite. Widths clamp
+  between 64 px and the column, with the width shown while dragging. Nothing is written during
+  the drag: one `displayWidth` write on release (one undo step, which also drops any
+  `displayHeight`); Esc or a cancelled pointer restores it. Double-click resets to auto (no
+  `displayWidth`). A focused bar steps 16 px with ←/→, written once when the key is released or
+  focus leaves.
 - Table editing (desktop/Web): click a cell to edit it in place (Enter commits, Shift+Enter
   breaks the line, Tab / Shift+Tab move, Tab on the last cell adds a row, Esc cancels). The
   editor overlays the cell at the same geometry, so editing never resizes the table. The edited

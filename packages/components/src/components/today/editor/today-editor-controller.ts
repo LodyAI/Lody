@@ -2232,15 +2232,14 @@ export class TodayEditorController {
   }
 
   /** Resize or (with `undefined`) remove a node's image as one undo step. */
-  setNodeImageSize(
-    store: TodayPageStore,
-    nodeId: TodayNodeId,
-    size: { displayWidth: number; displayHeight?: number } | undefined
-  ) {
+  setNodeImageWidth(store: TodayPageStore, nodeId: TodayNodeId, displayWidth: number | undefined) {
     const image = store.outline.getNode(nodeId)?.image;
     if (!image) return;
+    // Width only, aspect locked: a free height another client wrote goes with it.
     const { displayWidth: _width, displayHeight: _height, ...rest } = image;
-    store.undo.structural(() => store.outline.setImage(nodeId, size ? { ...rest, ...size } : rest));
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, displayWidth === undefined ? rest : { ...rest, displayWidth })
+    );
   }
 
   removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {

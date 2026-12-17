@@ -8667,6 +8667,8 @@
   "today.code.language": "コードの言語",
   "today.code.languageSearch": "言語",
   "today.image.open": "画像を開く",
+  "today.image.width": "画像の幅",
+  "today.image.widthHint": "{{width}} px",
   "today.image.storedOn": "{{machine}} に保存",
   "today.image.anotherMachine": "別のマシン",
   "today.image.unavailable": "画像を表示できません",

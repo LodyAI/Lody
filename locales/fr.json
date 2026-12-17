@@ -8667,6 +8667,8 @@
   "today.code.language": "Langage du code",
   "today.code.languageSearch": "Langage",
   "today.image.open": "Ouvrir l’image",
+  "today.image.width": "Largeur de l’image",
+  "today.image.widthHint": "{{width}} px",
   "today.image.storedOn": "Stockée sur {{machine}}",
   "today.image.anotherMachine": "une autre machine",
   "today.image.unavailable": "Image indisponible",
