@@ -2320,14 +2320,21 @@ async fn serve_local_daemon_inner(
             if let (Some(bridge), Some(boot)) = (remote_sync, remote_start_bootstrap) {
                 let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
                 let svc_for_remote = Arc::clone(&service);
-                let provider_service = Arc::clone(&service);
-                let provider_mid = machine_id.clone();
                 let host = lody_env::HostEnv::from_process()
                     .map(|env| env.agent_spawn_env(Path::new("npx"), None))
                     .unwrap_or_default();
                 let preview_service = Arc::downgrade(&service);
                 let preview_owner = boot.user_id.clone();
                 let controls = Arc::downgrade(&service);
+                let provider_check = crate::machine_rpc_ops::build_remote_provider_check(
+                    tokio::runtime::Handle::current(),
+                    Arc::clone(&service),
+                    data_dir.to_path_buf(),
+                    home_dir.to_string_lossy().into_owned(),
+                    machine_id.clone(),
+                    local_user_id.clone(),
+                    host,
+                );
                 let ctx = RemoteSyncContext {
                     host_type,
                     session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -2374,23 +2381,7 @@ async fn serve_local_daemon_inner(
                         None
                     },
                     data_dir: data_dir.to_path_buf(),
-                    provider_check: Some(Arc::new(move |ws, method, params, emit| {
-                        provider_service.cloud_provider_check(
-                            ws,
-                            method,
-                            params,
-                            &host,
-                            &|mut p| {
-                                p.error = None;
-                                emit(format_acp_binary_progress_response(&provider_mid, &p))
-                            },
-                            &|mut p| {
-                                p.output = None;
-                                p.error = None;
-                                emit(format_acp_authentication_progress(&provider_mid, &p))
-                            },
-                        )
-                    })),
+                    provider_check: Some(provider_check),
                     machine_id: machine_id.clone(),
                     default_machine_name: effective_machine_name.clone(),
                     cli_version: version.to_string(),

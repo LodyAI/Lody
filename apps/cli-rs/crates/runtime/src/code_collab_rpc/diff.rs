@@ -124,7 +124,7 @@ fn sha256_key(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn detect_format(bytes: &[u8], text: &str) -> CodeCollabTextFormat {
+pub(super) fn detect_format(bytes: &[u8], text: &str) -> CodeCollabTextFormat {
     let has_crlf = text.contains("\r\n");
     let bare_lf = text.replace("\r\n", "").contains('\n');
     let bare_cr = text.replace("\r\n", "").contains('\r');
