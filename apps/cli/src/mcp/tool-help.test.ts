@@ -594,8 +594,8 @@ async function cloudInstallation() {
   const root = await mkdtemp(join(tmpdir(), 'streams-consent-'));
   useTestDataDirectory(root);
   vi.stubEnv('LODY_PLATFORM', 'cloud');
-  vi.stubEnv('DO_NOT_TRACK', undefined);
-  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', undefined);
+  vi.stubEnv('DO_NOT_TRACK', '0');
+  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'false');
   writeUsageSharing(true);
   return async () => {
     vi.unstubAllEnvs();
@@ -627,22 +627,29 @@ it('gates existing CLI and MCP transports across preference and environment chan
       await send(target);
     });
     await chat();
-    vi.stubEnv('DO_NOT_TRACK', '1');
-    await chat();
-    vi.stubEnv('DO_NOT_TRACK', undefined);
-    vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'true');
-    await send(target);
-    vi.stubEnv('LODY_DISABLE_USAGE_SHARING', undefined);
-    vi.stubEnv('LODY_PLATFORM', 'local');
-    await chat();
     expect(tags[0]).toContain('entry=mcp;action=session_chat');
     expect(tags.slice(1, 3)).toEqual([null, null]);
     expect(tags[3]).not.toContain('session_history');
     expect(tags[4]).toContain('entry=mcp;action=session_chat');
     expect(tags[4]).not.toContain(tags[0]!.match(/instance=[a-f0-9]+/u)![0]);
-    expect(tags.slice(5)).toEqual([null, null, null]);
+    // Explicit values also work in shared Vitest workers where a previous
+    // suite replaced process.env and stubEnv(undefined) deletes from the old object.
+    for (const [key, disabled, enabled] of [
+      ['DO_NOT_TRACK', '1', '0'],
+      ['LODY_DISABLE_USAGE_SHARING', 'true', 'false'],
+      ['LODY_PLATFORM', 'local', 'cloud'],
+    ] as const) {
+      vi.stubEnv(key, disabled);
+      await chat();
+      expect(tags.at(-1)).toBeNull();
+      await send(target);
+      expect(tags.at(-1)).toBeNull();
+      vi.stubEnv(key, enabled);
+      await chat();
+      expect(tags.at(-1)).toContain('entry=mcp;action=session_chat');
+    }
 
-    vi.stubEnv('LODY_PLATFORM', 'cloud');
+    tags.length = 0;
     await withMcpStreamsSource('lody_session_history', async () => {
       await send(target);
       writeUsageSharing(false);
@@ -650,10 +657,10 @@ it('gates existing CLI and MCP transports across preference and environment chan
       writeUsageSharing(true);
       await send(target);
     });
-    expect(tags[8]).toContain('entry=mcp;action=session_history');
-    expect(tags[9]).toBeNull();
-    expect(tags[10]).toContain('entry=background;action=sync');
-    expect(tags[10]).not.toContain(tags[8]!.match(/sync=[a-f0-9]+/u)![0]);
+    expect(tags[0]).toContain('entry=mcp;action=session_history');
+    expect(tags[1]).toBeNull();
+    expect(tags[2]).toContain('entry=background;action=sync');
+    expect(tags[2]).not.toContain(tags[0]!.match(/sync=[a-f0-9]+/u)![0]);
   } finally {
     await cleanup();
   }
