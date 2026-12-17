@@ -250,7 +250,9 @@ export function todayNodeMarkdownLines(
   imageUrl?: (image: TodayImageRef) => string
 ): string[] {
   const lines: string[] = [];
-  if (node.block?.kind === 'code') {
+  if (node.block?.kind === 'code' && node.block.lang === 'math') {
+    lines.push('$$', ...node.text.split('\n'), '$$');
+  } else if (node.block?.kind === 'code') {
     const longest = Math.max(2, ...(node.text.match(/`+/g) ?? []).map((run) => run.length));
     const fence = '`'.repeat(longest + 1);
     lines.push(`${fence}${node.block.lang}`, ...node.text.split('\n'), fence);

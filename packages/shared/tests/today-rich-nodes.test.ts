@@ -1,11 +1,13 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { LoroDoc } from 'loro-crdt';
+import { LoroDoc, LoroMap } from 'loro-crdt';
 import { describe, expect, it } from 'vitest';
 import {
   TODAY_IMAGE_MAX_BYTES,
   TodayAssetError,
+  addTodayOutlineNodes,
   createTodayAssetId,
+  editTodayOutlineNode,
   followTodayRedirects,
   downloadTodayAsset,
   uploadTodayAsset,
@@ -18,6 +20,7 @@ import {
   parseTodayTable,
   planTodayImageUpload,
   readTodayImageRef,
+  setTodayOutlineTableCell,
   setTodayTableCell,
   todayImageDisplayBox,
   todayNodeMarkdownLines,
@@ -54,6 +57,14 @@ describe('Today Markdown fixtures (shared with the Rust port)', () => {
     const lines = todayNodeMarkdownLines(code!);
     expect(lines[0]).toBe('````ts');
     expect(parseTodayPaste(lines.join('\n'))).toEqual([code]);
+  });
+
+  it('exports math code as a $$ block that parses back to math', () => {
+    const [math] = parseTodayPaste('$$\nE = mc^2\n$$');
+    expect(math).toMatchObject({ block: { kind: 'code', lang: 'math' } });
+    const lines = todayNodeMarkdownLines(math!);
+    expect(lines).toEqual(['$$', 'E = mc^2', '$$']);
+    expect(parseTodayPaste(lines.join('\n'))).toEqual([math]);
   });
 });
 
@@ -571,5 +582,189 @@ describe('Today image asset transfer', () => {
       image: { assetId, mime: 'image/gif', bytes: 64 },
     });
     expect([...read]).toEqual([...bytes]);
+  });
+});
+
+describe('Today headless code and Markdown writes', () => {
+  const workspaceId = 'ws_1';
+
+  it('adds code nodes and Markdown subtrees, and refuses table writes while their storage is under review', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    const [code] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      text: 'const a = 1;\nconst b = lody://member/bob;',
+      kind: 'code',
+      lang: 'TypeScript extra',
+    });
+    expect(outline.getNode(code!)).toMatchObject({
+      text: 'const a = 1;\nconst b = lody://member/bob;',
+      mentions: [],
+      block: { kind: 'code', lang: 'typescript' },
+    });
+
+    const roots = addTodayOutlineNodes(outline, {
+      workspaceId,
+      markdown: true,
+      text: '# Plan\n\n- step with lody://member/bob\n\n```sh\npnpm check\n```',
+    });
+    const [plan] = outline.extract(roots);
+    expect(plan).toMatchObject({
+      text: 'Plan',
+      children: [
+        { text: 'step with \uFFFC', mentions: [{ kind: 'member', id: 'bob' }] },
+        { text: 'pnpm check', block: { kind: 'code', lang: 'sh' } },
+      ],
+    });
+  });
+
+  it('creates structured tables from Markdown and kind "table", and refuses a non-table', () => {
+    const doc = new LoroDoc();
+    const outline = openTodayOutline(doc);
+    const [fromMarkdown] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      markdown: true,
+      text: '| a | b |\n| :-- | --: |\n| 1 | 2 |',
+    });
+    const [fromKind] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      kind: 'table',
+      text: '|x|\n|-|\n|y|',
+    });
+    const structure = (id: string) =>
+      doc
+        .getTree('outline')
+        .getNodeByID(id as never)!
+        .data.get('table');
+    expect(structure(fromMarkdown!)).toBeInstanceOf(LoroMap);
+    expect(structure(fromKind!)).toBeInstanceOf(LoroMap);
+    expect(parseTodayTable(outline.getNode(fromMarkdown!)!.text)).toEqual({
+      header: ['a', 'b'],
+      align: ['left', 'right'],
+      rows: [['1', '2']],
+    });
+    expect(outline.getNode(fromKind!)?.text).toBe('| x |\n| --- |\n| y |');
+    expect(() =>
+      addTodayOutlineNodes(outline, { workspaceId, kind: 'table', text: 'not a table' })
+    ).toThrow(/must be a GFM table/);
+  });
+
+  it('edits a table through its structure: GFM replace and single cells merge across peers', () => {
+    const base = new LoroDoc();
+    base.setPeerId(1n);
+    const [id] = addTodayOutlineNodes(openTodayOutline(base), {
+      workspaceId,
+      kind: 'table',
+      text: '| a | b |\n| --- | --- |\n| 1 | 2 |',
+    });
+    const left = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    left.setPeerId(2n);
+    const right = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    right.setPeerId(3n);
+    editTodayOutlineNode(openTodayOutline(left), {
+      id: id!,
+      workspaceId,
+      text: '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |',
+    });
+    expect(
+      setTodayOutlineTableCell(openTodayOutline(right), { id: id!, row: 0, col: 1, text: 'B|' })
+        .changed
+    ).toBe(true);
+    left.import(right.export({ mode: 'update' }));
+    const merged = openTodayOutline(left);
+    expect(parseTodayTable(merged.getNode(id!)!.text)).toEqual({
+      header: ['a', 'B|'],
+      align: [null, null],
+      rows: [
+        ['1', '2'],
+        ['3', '4'],
+      ],
+    });
+
+    expect(() => setTodayOutlineTableCell(merged, { id: id!, row: 3, col: 0, text: 'x' })).toThrow(
+      /row must be an integer from 0 \(header\) to 2/
+    );
+    expect(() => setTodayOutlineTableCell(merged, { id: id!, row: 0, col: 2, text: 'x' })).toThrow(
+      /col must be an integer from 0 to 1/
+    );
+    expect(() =>
+      editTodayOutlineNode(merged, { id: id!, workspaceId, text: 'plain words' })
+    ).toThrow(/must be a GFM table/);
+  });
+
+  it('edits keep a code node, convert forms, and turn text into a table', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    const [code] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      text: 'x',
+      kind: 'code',
+      lang: 'js',
+    });
+    editTodayOutlineNode(outline, { id: code!, workspaceId, text: 'y = 2' });
+    expect(outline.getNode(code!)).toMatchObject({
+      text: 'y = 2',
+      block: { kind: 'code', lang: 'js' },
+    });
+
+    editTodayOutlineNode(outline, {
+      id: code!,
+      workspaceId,
+      text: '```py\nprint(1)\n```',
+      markdown: true,
+    });
+    expect(outline.getNode(code!)).toMatchObject({
+      text: 'print(1)',
+      block: { kind: 'code', lang: 'py' },
+    });
+
+    editTodayOutlineNode(outline, { id: code!, workspaceId, text: 'plain again', kind: 'text' });
+    expect(outline.getNode(code!)?.block).toBeUndefined();
+
+    expect(() =>
+      editTodayOutlineNode(outline, { id: code!, workspaceId, text: '- a\n- b', markdown: true })
+    ).toThrow(/exactly one node/);
+
+    const [table] = outline.insertFragments({ parentId: null, index: 0 }, [
+      { text: '| a |\n| --- |\n| 1 |', block: { kind: 'table' }, children: [] },
+    ]);
+    editTodayOutlineNode(outline, { id: table!, workspaceId, text: 'other', kind: 'text' });
+    expect(outline.getNode(table!)).toMatchObject({ text: 'other' });
+    expect(outline.getNode(table!)?.block).toBeUndefined();
+    editTodayOutlineNode(outline, {
+      id: table!,
+      workspaceId,
+      text: '| k | v |\n| - | - |',
+      kind: 'table',
+    });
+    expect(outline.getNode(table!)).toMatchObject({
+      text: '| k | v |\n| --- | --- |',
+      block: { kind: 'table' },
+    });
+  });
+
+  it('merges concurrent edits to different lines of a code node', () => {
+    const base = new LoroDoc();
+    base.setPeerId(1n);
+    const baseOutline = openTodayOutline(base);
+    const [id] = addTodayOutlineNodes(baseOutline, {
+      workspaceId,
+      text: 'line one\nline two',
+      kind: 'code',
+    });
+    const left = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    left.setPeerId(2n);
+    const right = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    right.setPeerId(3n);
+    editTodayOutlineNode(openTodayOutline(left), {
+      id: id!,
+      workspaceId,
+      text: 'line ONE\nline two',
+    });
+    editTodayOutlineNode(openTodayOutline(right), {
+      id: id!,
+      workspaceId,
+      text: 'line one\nline TWO',
+    });
+    left.import(right.export({ mode: 'update' }));
+    expect(openTodayOutline(left).getNode(id!)?.text).toBe('line ONE\nline TWO');
   });
 });
