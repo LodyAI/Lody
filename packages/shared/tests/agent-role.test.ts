@@ -285,8 +285,6 @@ describe('agent role run config', () => {
   });
 
   describe('a model the runtime once reported without effort', () => {
-    // An older Codex runtime that did not yet know gpt-6.3-astra reported it
-    // without a reasoning_effort option; that answer outlives the upgrade.
     const answerWithoutEffort = [
       {
         id: 'model',

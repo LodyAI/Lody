@@ -483,7 +483,6 @@ describe('machine Flock helpers', () => {
 
       const capabilities = getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock));
       expect(capabilities[key]?.observedModelConfigOptions).toEqual({ a: [effort(['low'])] });
-      // The answer carries its version, so Role maintenance can tell it is not current.
       expect(capabilities[key]?.observedModelConfigOptionSourceVersions).toEqual({ a: 'v1' });
       expect(Object.keys(capabilities)).toEqual([key]);
     });

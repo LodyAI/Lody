@@ -291,9 +291,9 @@ const withCurrentObservedModelConfigOptions = (
  * Only removes non-permission option keys that the target model's schema
  * provably does not offer. Effort and Fast follow the target model's own
  * support (its declaration first, then the legacy per-model map, then a list
- * the current runtime recorded); other keys follow that model's option list.
- * Values of advertised fields, model pins, and permission/approval/sandbox
- * pins remain untouched.
+ * the current runtime recorded), even when a recorded list omits the option;
+ * other keys follow that model's option list. Values of advertised fields,
+ * model pins, and permission/approval/sandbox pins remain untouched.
  */
 export const reconcileAgentRoleRunConfig = (
   runConfig: AgentRoleRunConfig,
@@ -334,8 +334,6 @@ export const reconcileAgentRoleRunConfig = (
       snapshotEffortOptionIds.has(key) ||
       key === ACP_REASONING_EFFORT_CONFIG_ID ||
       isBuiltinEffortConfigId(key);
-    // The agent's own effort or Fast control: the target model's support
-    // decides, even when a recorded list for that model omits the option.
     const modelControlSupport =
       isEffortKey && (snapshotEffortOptionIds.has(key) || key === binding?.effortConfigId)
         ? targetEfforts
