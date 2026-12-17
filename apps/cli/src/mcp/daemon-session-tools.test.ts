@@ -3639,7 +3639,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
     const settledActiveTurns: SessionId[] = [];
     daemon.host = {
-      readActiveTurnId: () => undefined,
+      readActiveTurnId: (id) => (id === childId ? 'active-child-turn' : undefined),
       markTurnSettleOnCompletion: (id) => {
         settledActiveTurns.push(id);
       },
@@ -3830,6 +3830,55 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(settledChildMeta.snoozedUntil).toBeUndefined();
     expect(settledActiveTurns).toEqual([childId, standaloneExistingId]);
 
+    const parentHistory = await (
+      await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId))
+    ).readHistory();
+    const parentSettledNotices = parentHistory.filter(
+      (entry) =>
+        entry.role === 'system' &&
+        entry.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'session_settled'
+        )
+    );
+    expect(parentSettledNotices).toHaveLength(1);
+    expect(parentSettledNotices[0]?.items?.[0]).toMatchObject({
+      type: 'system_notice',
+      name: 'session_settled',
+      meta: {
+        targets: [
+          {
+            sessionId: childId,
+            title: 'Child Work',
+            settledAt: settledChildMeta.settledAt,
+            deferred: true,
+          },
+          {
+            sessionId: standaloneExistingId,
+            title: 'Independent Thread',
+          },
+        ],
+      },
+    });
+    const childHistory = await (
+      await createSessionBackend(await manager.getOrCreateSessionDoc(childId))
+    ).readHistory();
+    const childSettledNotice = childHistory.find(
+      (entry) =>
+        entry.role === 'system' &&
+        entry.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'session_settled'
+        )
+    );
+    expect(childSettledNotice?.items?.[0]).toMatchObject({
+      type: 'system_notice',
+      name: 'session_settled',
+      meta: {
+        targets: [{ sessionId: childId, title: 'Child Work', deferred: true }],
+        sourceSession: { sessionId },
+      },
+    });
+    expect(settledChildMeta.lastMessageAt).toBe(5000);
+
     const dupSettleRes = await call('lody_session_manage', {
       action: 'settle',
       arguments: { sessionIds: ['current', sessionId] },
@@ -3840,6 +3889,30 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       ok: false,
       error: { code: 'DUPLICATE_SESSION' },
     });
+
+    const coalescedParentNotices = (
+      await (
+        await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId))
+      ).readHistory()
+    ).filter(
+      (entry) =>
+        entry.role === 'system' &&
+        entry.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'session_settled'
+        )
+    );
+    expect(coalescedParentNotices).toHaveLength(1);
+    const mergedNoticeItem = coalescedParentNotices[0]?.items?.[0] as {
+      meta?: { targets?: Array<{ sessionId: string; deferred?: boolean }> };
+    };
+    expect(mergedNoticeItem.meta?.targets?.map((t) => t.sessionId)).toEqual([
+      childId,
+      standaloneExistingId,
+      sessionId,
+    ]);
+    expect(
+      mergedNoticeItem.meta?.targets?.find((t) => t.sessionId === sessionId)?.deferred
+    ).toBeUndefined();
 
     // 6. Standalone lody_session_create finishes immediately, persists terminal items_json, and skips Inbox wake.
     vi.spyOn(sessionCommands, 'validateSessionCreateOptions').mockResolvedValue({

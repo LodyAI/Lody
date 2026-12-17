@@ -624,7 +624,12 @@ completion while leaving `getActiveInvocationContext().sender` author-derived.
 `validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
 selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
 `snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
-running turn). Product-owner-approved one-sentence standing guidance in
+running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
+`system_notice` (`name: "session_settled"`) in the calling conversation's history
+(coalescing consecutive calls from the same invoking turn at the tail and recording
+`deferred: true` when a non-self target has an active local turn) and a
+`sourceSession`-attributed `session_settled` notice in each settled child
+conversation without modifying `lastMessageAt` or `unreadMessageAt`. Product-owner-approved one-sentence standing guidance in
 `lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
 `SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
 research and settling finished sub-conversations

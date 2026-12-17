@@ -4180,6 +4180,31 @@ export const SessionForkOriginMetaSchema = z.object({
   sourceTitle: SharedStringSchema,
 });
 
+export const MAX_SESSION_SETTLED_TARGETS = 100;
+
+const SessionSettledTitleSchema = SharedStringSchema.trim()
+  .max(500)
+  .transform((value) => value || undefined)
+  .optional();
+
+export const SessionSettledTargetSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+  settledAt: z.number().finite().positive(),
+  deferred: z.boolean().optional(),
+});
+
+export const SessionSettledSourceSessionSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+});
+
+export const SessionSettledMetaSchema = z.object({
+  targets: z.array(SessionSettledTargetSchema).min(1).max(MAX_SESSION_SETTLED_TARGETS),
+  sourceSession: SessionSettledSourceSessionSchema.optional(),
+  sourceTurnId: SharedTrimmedNonEmptyStringSchema.optional(),
+});
+
 export const AgentSwitchedMetaSchema = z.object({
   fromAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
   fromCliType: AgentConfigCliTypeSchema.optional(),
@@ -4252,6 +4277,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('agent_switched'),
     meta: AgentSwitchedMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('session_settled'),
+    meta: SessionSettledMetaSchema.optional(),
   }),
 ]);
 
