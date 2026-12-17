@@ -8,6 +8,12 @@ import {
   type LoroTreeNode,
   type TreeID,
 } from 'loro-crdt';
+import {
+  readTodayImageRef,
+  readTodayNodeBlock,
+  type TodayImageRef,
+  type TodayNodeBlock,
+} from './today-rich-node';
 
 /**
  * Today outline page model over one LoroDoc.
@@ -16,7 +22,8 @@ import {
  *
  * Structure lives in the `outline` LoroTree; each node's data map holds a
  * `text` LoroText created in the same commit as the node and `collapsed: true`
- * when folded (`todo` holds a to-do's state). A conversation mention is one U+FFFC character of that text
+ * when folded (`todo` holds a to-do's state; `kind`/`lang` a code or table
+ * block and `image` one image, see .agents/docs/today-rich-nodes.md). A conversation mention is one U+FFFC character of that text
  * carrying the `mention = {kind, id}` mark (expand `none`). Unknown root
  * containers and data keys are ignored. Every structural operation validates
  * first, then mutates and commits once, because a Loro transaction cannot be
@@ -63,6 +70,9 @@ export type TodayNodeView = {
   collapsed: boolean;
   hasChildren: boolean;
   todo?: TodayTodoState;
+  /** A code or table block; absent for text. */
+  block?: TodayNodeBlock;
+  image?: TodayImageRef;
 };
 
 export type TodayPageSnapshot = {
@@ -82,6 +92,8 @@ export type TodayFragment = {
   mentions?: TodayMention[];
   collapsed?: boolean;
   todo?: TodayTodoState;
+  block?: TodayNodeBlock;
+  image?: TodayImageRef;
   children: TodayFragment[];
 };
 
@@ -128,6 +140,10 @@ export type TodayOutline = {
   moveTo(ids: readonly TodayNodeId[], target: TodayMoveTarget): boolean;
   cycleTodo(ids: readonly TodayNodeId[]): boolean;
   setTodo(ids: readonly TodayNodeId[], state: TodayTodoState | undefined): boolean;
+  /** Make a node a code or table block, or text again (`undefined`); its text is kept. */
+  setBlock(id: TodayNodeId, block: TodayNodeBlock | undefined): boolean;
+  /** Attach, replace or (with `undefined`) remove a node's image. */
+  setImage(id: TodayNodeId, image: TodayImageRef | undefined): boolean;
   /** Replace one node's rich text in a single commit, keeping its children, todo and fold. */
   replaceText(id: TodayNodeId, rich: TodayRichText): boolean;
   /**
@@ -358,7 +374,12 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
    * Fold and to-do state per node as last committed, for snapshots; dropped
    * when the node's data map changes. Operations read the document directly.
    */
-  type NodeAttrs = { collapsed: boolean; todo: TodayTodoState | undefined };
+  type NodeAttrs = {
+    collapsed: boolean;
+    todo: TodayTodoState | undefined;
+    block: TodayNodeBlock | undefined;
+    image: TodayImageRef | undefined;
+  };
   const attrCache = new Map<string, NodeAttrs>();
   const dataOwner = new Map<string, string>();
   const readAttrs = (node: Node): NodeAttrs => {
@@ -370,6 +391,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     const attrs = {
       collapsed: node.data.get('collapsed') === true,
       todo: isTodayTodoState(todo) ? todo : undefined,
+      block: readTodayNodeBlock(node.data.get('kind'), node.data.get('lang')),
+      image: readTodayImageRef(node.data.get('image')),
     };
     attrCache.set(id, attrs);
     return attrs;
@@ -448,8 +471,35 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     const value = node.data.get('todo');
     return isTodayTodoState(value) ? value : undefined;
   };
+  /** Code and table blocks hold neither mentions-only semantics nor a to-do state. */
+  const writeBlock = (node: Node, block: TodayNodeBlock | undefined) => {
+    const current = readTodayNodeBlock(node.data.get('kind'), node.data.get('lang'));
+    if (JSON.stringify(current) === JSON.stringify(block)) return false;
+    if (!block) {
+      node.data.delete('kind');
+      node.data.delete('lang');
+      return true;
+    }
+    node.data.set('kind', block.kind);
+    if (block.kind === 'code') node.data.set('lang', block.lang);
+    else node.data.delete('lang');
+    node.data.delete('todo');
+    return true;
+  };
+  const writeImage = (node: Node, image: TodayImageRef | undefined) => {
+    const valid = image && readTodayImageRef(image);
+    if (image && !valid) throw new Error('Invalid Today image reference');
+    if (!valid) {
+      if (node.data.get('image') === undefined) return false;
+      node.data.delete('image');
+      return true;
+    }
+    node.data.set('image', { ...valid });
+    return true;
+  };
   const writeTodo = (node: Node, state: TodayTodoState | undefined) => {
     if (todoOf(node) === state) return false;
+    if (state && readTodayNodeBlock(node.data.get('kind'), undefined)) return false;
     if (state) node.data.set('todo', state);
     else node.data.delete('todo');
     return true;
@@ -473,6 +523,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
   const view = (node: Node, depth: number, children = childrenOf(node)): TodayNodeView => {
     const rich = cachedRich(node);
     const todo = todoOf(node);
+    const { block, image } = readAttrs(node);
     return {
       id: node.id,
       parentId: node.parent()?.id ?? null,
@@ -482,6 +533,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       collapsed: isCollapsed(node),
       hasChildren: children.length > 0,
       ...(todo ? { todo } : {}),
+      ...(block ? { block } : {}),
+      ...(image ? { image } : {}),
     };
   };
 
@@ -513,6 +566,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       mentions?: TodayMention[];
       collapsed?: boolean;
       todo?: TodayTodoState;
+      block?: TodayNodeBlock;
+      image?: TodayImageRef;
     }
   ): Node => {
     const node = parent ? parent.createNode(index) : tree.createNode(undefined, index);
@@ -520,7 +575,9 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     if (content.text)
       insertTodayRich(text, 0, { text: content.text, mentions: content.mentions ?? [] });
     if (content.collapsed) node.data.set('collapsed', true);
-    if (isTodayTodoState(content.todo)) node.data.set('todo', content.todo);
+    if (isTodayTodoState(content.todo) && !content.block) node.data.set('todo', content.todo);
+    if (content.block) writeBlock(node, content.block);
+    if (content.image) writeImage(node, content.image);
     return node;
   };
 
@@ -623,6 +680,12 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     return runs?.length === 1 ? runs[0] : undefined;
   };
 
+  const blockAndImageOf = (node: Node): Pick<TodayFragment, 'block' | 'image'> => {
+    const block = readTodayNodeBlock(node.data.get('kind'), node.data.get('lang'));
+    const image = readTodayImageRef(node.data.get('image'));
+    return { ...(block ? { block } : {}), ...(image ? { image } : {}) };
+  };
+
   const toFragment = (node: Node): TodayFragment => {
     const rich = readRich(node);
     return {
@@ -630,6 +693,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       ...(rich.mentions.length > 0 ? { mentions: rich.mentions } : {}),
       ...(isCollapsed(node) ? { collapsed: true } : {}),
       ...(todoOf(node) ? { todo: todoOf(node) } : {}),
+      ...blockAndImageOf(node),
       children: childrenOf(node).map(toFragment),
     };
   };
@@ -754,7 +818,9 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
             old.depth === depth &&
             old.collapsed === collapsed &&
             old.hasChildren === hasChildren &&
-            old.todo === attrs.todo
+            old.todo === attrs.todo &&
+            old.block === attrs.block &&
+            old.image === attrs.image
               ? old
               : {
                   id,
@@ -765,6 +831,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
                   collapsed,
                   hasChildren,
                   ...(attrs.todo ? { todo: attrs.todo } : {}),
+                  ...(attrs.block ? { block: attrs.block } : {}),
+                  ...(attrs.image ? { image: attrs.image } : {}),
                 };
           if (nodeView !== old) viewById.set(raw, nodeView);
           nextIndex.set(raw, visible.length);
@@ -809,7 +877,9 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
               old.depth === depth &&
               old.collapsed === collapsed &&
               old.hasChildren === hasChildren &&
-              old.todo === attrs.todo
+              old.todo === attrs.todo &&
+              old.block === attrs.block &&
+              old.image === attrs.image
               ? old
               : {
                   id,
@@ -820,6 +890,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
                   collapsed,
                   hasChildren,
                   ...(attrs.todo ? { todo: attrs.todo } : {}),
+                  ...(attrs.block ? { block: attrs.block } : {}),
+                  ...(attrs.image ? { image: attrs.image } : {}),
                 }
           );
           if (!collapsed) visit(raw, depth + 1, id);
@@ -1028,6 +1100,20 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       for (const node of nodes) changed = writeTodo(node, state) || changed;
       if (changed) commit();
       return changed;
+    },
+
+    setBlock: (id, block) => {
+      const node = live(id);
+      if (!node || !writeBlock(node, block)) return false;
+      commit();
+      return true;
+    },
+
+    setImage: (id, image) => {
+      const node = live(id);
+      if (!node || !writeImage(node, image)) return false;
+      commit();
+      return true;
     },
 
     replaceText: (id, rich) => {

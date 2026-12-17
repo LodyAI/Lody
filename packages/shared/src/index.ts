@@ -125,6 +125,8 @@ export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
 export * from './today-outline-ops';
+export * from './today-rich-node';
+export * from './today-markdown';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';
