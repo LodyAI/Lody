@@ -11,21 +11,32 @@
 
 use base64::{
     Engine as _,
-    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
     MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig, MobileTodayCommand,
     MobileTodaySyncState, open_encrypted_attachment, open_mobile_lody_client_production,
-    seal_encrypted_attachment,
+    open_mobile_lody_client_with_ca, seal_encrypted_attachment,
 };
 use lody_ports::{MachineId, PortErrorKind, WorkspaceId};
+use loro_e2ee::loro_e2ee_core::{
+    DeviceId, ProtocolProfile,
+    protocol::{
+        ledger::{
+            DeviceKind, LedgerTip, LedgerView, Operation, RecordBody, decode_record,
+            hash_record_bytes,
+        },
+        vault::{encode_recovery_file, open_recovery_file},
+    },
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 const READY_ENV: &str = "LODY_SELFHOST_E2E_READY";
 const JOURNEY: &str = "selfhost_journey";
@@ -250,10 +261,10 @@ impl Env {
         self.data.path().join("rust-repo")
     }
 
-    fn config(&self, read_only_offline: bool) -> MobileProductionConfig {
+    fn config(&self, dir: &Path, read_only_offline: bool) -> MobileProductionConfig {
         MobileProductionConfig {
             server_id: String::new(),
-            base_data_dir: self.data_dir().to_string_lossy().into_owned(),
+            base_data_dir: dir.to_string_lossy().into_owned(),
             initial_workspace_id: None,
             read_only_offline,
             instance_id: self.instance_id.clone(),
@@ -269,14 +280,16 @@ impl Env {
         }
     }
 
-    fn open(&self, events: &Arc<Events>, read_only_offline: bool) -> Arc<MobileLodyClient> {
-        let config = self.config(read_only_offline);
+    fn open(
+        &self,
+        dir: &Path,
+        events: &Arc<Events>,
+        read_only_offline: bool,
+    ) -> Arc<MobileLodyClient> {
+        let config = self.config(dir, read_only_offline);
         let client = if cfg!(target_vendor = "apple") && !read_only_offline {
             // Apple's platform verifier ignores SSL_CERT_FILE for auth, control and RPC.
-            lody_mobile_uniffi::open_mobile_lody_client_with_ca(
-                config,
-                Some(self.url("caCertPath").into()),
-            )
+            open_mobile_lody_client_with_ca(config, Some(self.url("caCertPath").into()))
         } else {
             open_mobile_lody_client_production(config)
         }
@@ -290,6 +303,68 @@ impl Env {
             )
             .expect("start client");
         client
+    }
+
+    // Read original records independently of the runtime's projection and verify the
+    // signature chain. This also catches a backend that acknowledged an uncommitted append.
+    fn ledger(&self, ws: &str) -> (LedgerView, RecordBody) {
+        let (_, jwt) = self.send(
+            self.http
+                .get(format!("{}/api/auth/convex/token", self.url("siteUrl")))
+                .bearer_auth(&self.token),
+        );
+        let (_, reply) = self.send(self.http.post(format!("{}/api/action", self.url("convexUrl")))
+            .bearer_auth(jwt["token"].as_str().expect("Convex JWT"))
+            .json(&json!({"path":"e2eeWorkspaces:history", "format":"json","args":{"workspaceId": ws,"fromIndex":0}})));
+        let page = &reply["value"];
+        assert_eq!(page["workspaceId"], ws);
+        assert!(page["nextCursor"].is_null());
+        let records: Vec<_> = page["recordsHex"]
+            .as_array()
+            .expect("ledger")
+            .iter()
+            .map(|r| loro_e2ee::from_hex(r.as_str().expect("hex")).expect("record"))
+            .collect();
+        let slices: Vec<_> = records.iter().map(Vec::as_slice).collect();
+        let profile = &ProtocolProfile::LODY_V1;
+        let tip = LedgerTip {
+            head: loro_e2ee::from_hex_exact(page["checkpoint"]["headHash"].as_str().expect("head"))
+                .expect("head hash"),
+            length: page["checkpoint"]["length"].as_u64().expect("length"),
+        };
+        let view = LedgerView::verify_ledger(
+            hash_record_bytes(slices[0], profile).expect("genesis"),
+            &slices,
+            tip,
+            profile,
+        )
+        .expect("verified live ledger");
+        (
+            view,
+            decode_record(slices.last().expect("tip"), profile)
+                .expect("tip record")
+                .body,
+        )
+    }
+
+    fn admission(&self, ws: &str, expected: DeviceKind, author: DeviceId) -> DeviceId {
+        let (view, last) = self.ledger(ws);
+        let RecordBody::Ordinary {
+            signer,
+            operation: Operation::AdmitDevice {
+                kind, key_bundle, ..
+            },
+            ..
+        } = last
+        else {
+            panic!("expected device admission at live ledger head")
+        };
+        let device = key_bundle.device_id(&ProtocolProfile::LODY_V1);
+        assert_eq!(kind, expected);
+        assert_eq!(signer, author);
+        assert_ne!(device, author);
+        assert_eq!(view.inspect_state().devices[&device].kind, expected);
+        device
     }
 
     fn violations(&self) -> Value {
@@ -468,9 +543,13 @@ fn selfhost_journey() {
     let today = format!("selfhost-today-{}", std::process::id());
     let chat = format!("selfhost-chat-{}", std::process::id());
     let nonce = format!("selfhost-nonce-{}", std::process::id());
+    let restored_secret = format!("restored-secret-{}", std::process::id());
+    let password = Zeroizing::new(format!("selfhost-vault-password-{}", std::process::id()));
     for (label, text) in [
         ("e2ee-today", &today),
         ("e2ee-chat", &chat),
+        ("restored-secret", &restored_secret),
+        ("password", &*password),
         ("plaintext-control", &nonce),
     ] {
         let canary = json!({ "label": label, "text": text });
@@ -484,7 +563,7 @@ fn selfhost_journey() {
 
     // 2. Plaintext workspace: pin, catalog from the real daemon, and a scripted-acp round trip.
     let events = Arc::new(Events::default());
-    let client = env.open(&events, false);
+    let client = env.open(&env.data_dir(), &events, false);
     let ws = env.url("workspaceId");
     let machine = env.url("machineId");
     client
@@ -617,7 +696,6 @@ fn selfhost_journey() {
     client
         .today_open_page(ews.clone(), user.clone(), date.into(), None)
         .expect("open encrypted Today");
-    let from = events.len();
     let insert = MobileTodayCommand::InsertFirst {
         text: Some(today.clone()),
         parent_id: None,
@@ -627,9 +705,6 @@ fn selfhost_journey() {
         .expect("encrypted Today write");
     assert!(written.changed);
     assert_eq!(written.page.sync_state, MobileTodaySyncState::Live);
-    events.wait_event("encrypted Today write synced", from, |e| {
-        e.contains("\\\"synced\\\"") && e.contains(&ews)
-    });
     let grant = client
         .e2ee_attachment_token(ews.clone())
         .expect("attachment grant");
@@ -674,11 +749,65 @@ fn selfhost_journey() {
     scan("suspended");
     client.resume().expect("resume");
     client.trim_memory(1, 1).expect("trim");
-    let second = open_mobile_lody_client_production(env.config(false));
+    let second = open_mobile_lody_client_production(env.config(&env.data_dir(), false));
     assert!(
         second.is_err(),
         "a second open must fail while the first client holds the lock"
     );
+
+    // Seal and replace R before the creator restarts with its existing custody.
+    let creator: DeviceId =
+        loro_e2ee::from_hex_exact(created["deviceId"].as_str().expect("creator"))
+            .expect("creator device ID");
+    assert_eq!(
+        env.ledger(&ews).0.inspect_state().devices[&creator].kind,
+        DeviceKind::Personal
+    );
+    let mut setup = call(
+        &client,
+        "e2eeRecovery",
+        json!({
+            "operation": "vaultSetup", "method": "file", "workspaceId": ews, "newPassword": password.as_str()
+        }),
+    );
+    let file = match setup["recoveryFileB64"].take() {
+        Value::String(s) if !s.is_empty() => Zeroizing::new(s),
+        _ => panic!("no recovery file"),
+    };
+    let bytes = Zeroizing::new(
+        STANDARD
+            .decode(file.as_bytes())
+            .expect("recovery file base64"),
+    );
+    let parsed =
+        open_recovery_file(&bytes, &site).expect("vault-v1 recovery file for signed-in site");
+    assert_eq!(
+        parsed.vault_id(),
+        setup["vaultId"].as_str().expect("vault ID")
+    );
+    let canonical = encode_recovery_file(parsed.vault_id(), &site, parsed.unlock_secret())
+        .expect("canonical file");
+    assert!(canonical.as_slice() == bytes.as_slice());
+    let first_r = env.admission(&ews, DeviceKind::Recovery, creator);
+    let replaced = call(
+        &client,
+        "e2eeRecovery",
+        json!({
+            "operation": "vaultReplace", "workspaceId": ews, "fileBase64": file.as_str()
+        }),
+    );
+    assert_eq!(replaced["ok"], true);
+    let (view, _) = env.ledger(&ews);
+    let active = view.inspect_state();
+    assert!(!active.devices.contains_key(&first_r));
+    let recovery = *active
+        .devices
+        .iter()
+        .find(|(_, d)| d.kind == DeviceKind::Recovery)
+        .expect("replacement R")
+        .0;
+    assert_ne!(creator, recovery);
+
     client.stop().expect("stop");
     drop(client);
 
@@ -693,7 +822,7 @@ fn selfhost_journey() {
             .expect("set aside closed local repo");
         }
         let events = Arc::new(Events::default());
-        let client = env.open(&events, offline);
+        let client = env.open(&env.data_dir(), &events, offline);
         command(
             &client,
             json!({"domain": "e2ee", "action": "unlock", "workspace_id": ews}),
@@ -736,7 +865,132 @@ fn selfhost_journey() {
         client.stop().expect("stop after restart");
     }
 
-    // 6. Wire canary: the plaintext control was seen, the E2EE canaries never were.
+    // 6. No pins, custody, Repo files or shared keychain on either new device.
+    let mut admitted = vec![creator, recovery, first_r];
+    let mut restored_clients = Vec::new();
+    for (dir, field, unlock) in [
+        ("file-device", "fileBase64", file.as_str()),
+        ("password-device", "password", password.as_str()),
+    ] {
+        assert!(!env.data.path().join(dir).exists());
+        let events = Arc::new(Events::default());
+        let client = env.open(&env.data.path().join(dir), &events, false);
+        let restore =
+            |value: &str| json!({"operation":"vaultRestore", "workspaceId": ews, (field): value});
+        let mut invalid = Zeroizing::new(bytes.to_vec());
+        *invalid.last_mut().expect("file") ^= 1;
+        let wrong = Zeroizing::new(if field == "password" {
+            "incorrect recovery password".into()
+        } else {
+            STANDARD.encode(&*invalid)
+        });
+        let before = env.ledger(&ews).0.head();
+        assert!(
+            client
+                .runtime_call("e2eeRecovery".into(), restore(&wrong).to_string())
+                .is_err()
+        );
+        assert_eq!(env.ledger(&ews).0.head(), before);
+        assert_ne!(
+            call(&client, "e2eeStatus", json!({"workspaceId": ews}))["state"],
+            "unlocked"
+        );
+        let result = call(&client, "e2eeRecovery", restore(unlock));
+        assert_eq!(result["restoredWorkspaceIds"], json!([ews]));
+        assert!(result["summary"].is_null(), "expected full epoch history");
+        let personal = env.admission(&ews, DeviceKind::Personal, recovery);
+        assert!(!admitted.contains(&personal));
+        admitted.push(personal);
+        assert_eq!(
+            call(&client, "e2eeStatus", json!({"workspaceId": ews}))["state"],
+            "unlocked"
+        );
+        attach(&client, &events, &ews, 1);
+        events.wait_for("encrypted Today from lody-ec", || {
+            let page = client
+                .today_open_page(ews.clone(), user.clone(), date.into(), None)
+                .expect("restored Today");
+            let contains = |text: &str| page.visible.iter().any(|row| row.text == text);
+            (contains(&today) && (field != "password" || contains(&restored_secret))).then_some(())
+        });
+        // The first restored device retires the creator. The next device must
+        // recover the new epoch via R, then revoke R to fence any further restores.
+        let target = if field == "fileBase64" {
+            creator
+        } else {
+            recovery
+        };
+        let before = env.ledger(&ews).0.inspect_state().epoch;
+        let revoked = call(
+            &client,
+            "e2eeManageAction",
+            json!({
+                "workspaceId": ews, "action": "revoke_device", "targetId": loro_e2ee::to_lower_hex(&target)
+            }),
+        );
+        assert_eq!(revoked["ok"], true);
+        let after = env.ledger(&ews).0.inspect_state();
+        assert_eq!(after.epoch, before + 1);
+        assert!(!after.devices.contains_key(&target));
+        if field == "fileBase64" {
+            let written = client
+                .today_command(
+                    ews.clone(),
+                    user.clone(),
+                    date.into(),
+                    MobileTodayCommand::InsertFirst {
+                        text: Some(restored_secret.clone()),
+                        parent_id: None,
+                    },
+                )
+                .expect("write after restore");
+            assert!(written.changed);
+            assert_eq!(written.page.sync_state, MobileTodaySyncState::Live);
+        }
+        // Keep the writer live until the next device actually reads its canary.
+        // The catalog's synced event does not acknowledge Today writes.
+        restored_clients.push((dir, client));
+    }
+    for (dir, client) in restored_clients {
+        client.stop().expect("stop restored client");
+        drop(client);
+        assert!(
+            scan_disk(
+                &env.data.path().join(dir),
+                &[
+                    today.as_bytes(),
+                    chat.as_bytes(),
+                    restored_secret.as_bytes(),
+                    password.as_bytes(),
+                    file.as_bytes(),
+                    &bytes,
+                    parsed.unlock_secret(),
+                ]
+            ) > 0
+        );
+    }
+
+    let events = Arc::new(Events::default());
+    let cold = env.open(&env.data.path().join("after-revocation"), &events, false);
+    let before = env.ledger(&ews).0.head();
+    assert!(
+        cold.runtime_call(
+            "e2eeRecovery".into(),
+            json!({
+                "workspaceId": ews, "operation": "vaultRestore", "fileBase64": file.as_str()
+            })
+            .to_string()
+        )
+        .is_err()
+    );
+    assert_eq!(env.ledger(&ews).0.head(), before);
+    assert_ne!(
+        call(&cold, "e2eeStatus", json!({"workspaceId": ews}))["state"],
+        "unlocked"
+    );
+    cold.stop().expect("stop rejected client");
+
+    // 7. Wire canary: the plaintext control was seen, the E2EE canaries never were.
     let violations = env.violations();
     let labels: Vec<_> = violations
         .as_array()
@@ -765,4 +1019,26 @@ fn attach(client: &MobileLodyClient, events: &Events, ws: &str, generation: u64)
     events.wait_event("workspace catalog", from, |e| {
         e.contains("catalogDelta") && e.contains(ws)
     });
+}
+
+/// Walk the complete device directory, including SQLite WAL files, after flushing the client.
+fn scan_disk(dir: &Path, canaries: &[&[u8]]) -> usize {
+    let mut count = 0;
+    for item in std::fs::read_dir(dir).expect("device directory") {
+        let path = item.expect("device entry").path();
+        if path.is_dir() {
+            count += scan_disk(&path, canaries);
+        } else {
+            let bytes = std::fs::read(&path).expect("device file");
+            for &canary in canaries {
+                assert!(
+                    !bytes.windows(canary.len()).any(|w| w == canary),
+                    "plaintext on disk in {}",
+                    path.display()
+                );
+            }
+            count += 1;
+        }
+    }
+    count
 }

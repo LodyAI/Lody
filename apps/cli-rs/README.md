@@ -96,6 +96,27 @@ Background setup keeps launch settings private and publishes the display
 projection after verification. Per-account isolation is not implemented. A successful probe
 alone does not establish that an Agent can complete a turn.
 
+## Mobile Recovery Vault
+
+The `e2eeRecovery` RPC uses an independent recovery device (R) for each
+workspace membership. `vaultSetup` seals the unlocked encrypted workspaces.
+With `method: "file"`, save the returned `recoveryFileB64` as decoded, canonical
+`vault-v1` bytes. Supplying `newPassword` adds an alternative unlock method for
+the same vault. Password-only setup uses `method: "password"`.
+
+For `vaultRestore`, supply the workspace ID and either `fileBase64` or
+`password`. The runtime verifies the package against the signed ledger and
+retrieves R's epoch envelope. R signs a fresh personal device admission.
+The client installs the device's R19 key before opening local content.
+`vaultReplace` rotates R for one unlocked workspace within the same vault.
+It keeps the file and password valid. Whole-account vault replacement is
+separate and remains unavailable through this RPC.
+
+The Convex append uses `signerCredential` for R and `credentialHash` for the
+new device. Mailbox fetch uses `credential`. The self-host server keeps a
+digest for append retries so it can compare requests without retaining the
+signer secret. Never log recovery inputs or file results.
+
 ## Build and verification
 
 Build and test both default (`local`) and `connected` compositions:

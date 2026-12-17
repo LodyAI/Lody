@@ -84,6 +84,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn e2ee_recovery_secrets_cross_the_rpc_boundary_but_stay_out_of_debug() {
+        let input: E2eeRecoveryParams = serde_json::from_value(serde_json::json!({
+            "operation": "vaultRestore",
+            "fileBase64": "synthetic-file",
+            "password": "synthetic-password",
+            "newPassword": "synthetic-new",
+            "bundleJson": "synthetic-bundle"
+        }))
+        .expect("recovery request");
+        let result = E2eeRecoveryResult {
+            ok: true,
+            recovery_file_b64: input.file_base64.clone(),
+            bundle_json: input.bundle_json.clone(),
+            ..Default::default()
+        };
+        assert!(!format!("{input:?} {result:?}").contains("synthetic-"));
+        let wire = serde_json::to_value(result).expect("recovery response");
+        assert_eq!(wire["recoveryFileB64"], "synthetic-file");
+    }
+
+    #[test]
     fn s5_supported_methods_contains_all_e2ee_ops_and_code_collab_without_duplicates() {
         let methods = s5_supported_methods();
         let unique: std::collections::BTreeSet<&str> = methods.iter().map(String::as_str).collect();

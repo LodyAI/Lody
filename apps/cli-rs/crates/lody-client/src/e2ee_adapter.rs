@@ -8,11 +8,11 @@ use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId};
 use loro_e2ee::{
     AccountPairingClaimReply, AccountPairingDeclineReply, AccountPairingPublishReply,
     AccountPairingPublishRequest, AccountPairingRequestRecord, AccountPairingSubmitRequest,
-    AccountPairingSummary, AccountPairingWithdrawReply, AppendLedgerReceipt, BackendError,
-    ClockSample, E2eeBackend, E2eeClock, EnvelopePage, EpochStagedGroupDto, KekCustody, KekError,
-    LedgerPage, PairingWireMsg, RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto,
-    RecoveryVaultIndexVersionDto, RuntimeError, SignedSnapshotRecord, StageToken,
-    StagedEpochBundle, WrappedKekBlob,
+    AccountPairingSummary, AccountPairingWithdrawReply, AppendLedgerEventMetadata,
+    AppendLedgerReceipt, BackendError, ClockSample, E2eeBackend, E2eeClock, EnvelopePage,
+    EpochStagedGroupDto, KekCustody, KekError, LedgerPage, PairingWireMsg, RecoveryVaultCasOutcome,
+    RecoveryVaultCiphertextDto, RecoveryVaultIndexVersionDto, RuntimeError, SignedSnapshotRecord,
+    StageToken, StagedEpochBundle, WrappedKekBlob,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -153,6 +153,7 @@ macro_rules! forward_to_blind_backend {
 forward_to_blind_backend! {
     "fetch_ledger_events" => fn fetch_ledger_events(group: &GroupId, after_seq: u64, limit: u32) -> LedgerPage;
     "append_ledger_event" => fn append_ledger_event(group: &GroupId, expected_head_seq: u64, signed_event_cbor: Vec<u8>) -> AppendLedgerReceipt;
+    "append_ledger_event" => fn append_ledger_event_with_metadata(group: &GroupId, expected_head_seq: u64, signed_event_cbor: Vec<u8>, metadata: AppendLedgerEventMetadata) -> AppendLedgerReceipt;
     "fetch_latest_snapshot" => fn fetch_latest_snapshot(group: &GroupId) -> Option<SignedSnapshotRecord>;
     "publish_snapshot" => fn publish_snapshot(group: &GroupId, snapshot: SignedSnapshotRecord) -> ();
     "fetch_envelopes" => fn fetch_envelopes(group: &GroupId, recipient: &DeviceId, cursor: Option<&str>) -> EnvelopePage;

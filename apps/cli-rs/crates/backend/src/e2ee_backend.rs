@@ -24,12 +24,12 @@ use loro_e2ee::sim::decode_staged_bundle_cbor;
 use loro_e2ee::{
     AccountPairingClaimReply, AccountPairingDeclineReply, AccountPairingPublishReply,
     AccountPairingPublishRequest, AccountPairingRequestRecord, AccountPairingSubmitRequest,
-    AccountPairingSummary, AccountPairingWithdrawReply, AppendLedgerReceipt, BackendError,
-    E2eeBackend, EnvelopePage, EnvelopeRecord, EpochStagedEnvelopeDto, EpochStagedGroupDto,
-    EpochStagedGroupKeyDto, LedgerEventRecord, LedgerPage, RecoveryVaultCasOutcome,
-    RecoveryVaultCiphertextDto, RecoveryVaultIndexCasReply, RecoveryVaultIndexVersionDto,
-    SignedSnapshotRecord, StageEpochGroupReply, StageToken, StagedEpochBundle, from_hex,
-    to_lower_hex,
+    AccountPairingSummary, AccountPairingWithdrawReply, AppendLedgerEventMetadata,
+    AppendLedgerReceipt, BackendError, E2eeBackend, EnvelopePage, EnvelopeRecord,
+    EpochStagedEnvelopeDto, EpochStagedGroupDto, EpochStagedGroupKeyDto, LedgerEventRecord,
+    LedgerPage, RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto, RecoveryVaultIndexCasReply,
+    RecoveryVaultIndexVersionDto, SignedSnapshotRecord, StageEpochGroupReply, StageToken,
+    StagedEpochBundle, from_hex, to_lower_hex,
 };
 use parking_lot::{Mutex, RwLock};
 use reqwest::StatusCode;
@@ -685,6 +685,7 @@ impl ConvexE2eeBackend {
         group: &GroupId,
         expected_head_seq: u64,
         signed_event_cbor: Vec<u8>,
+        metadata: AppendLedgerEventMetadata,
     ) -> Result<AppendLedgerReceipt, BackendError> {
         let decoded = decode_record(&signed_event_cbor, &self.protocol_profile)
             .map_err(|e| BackendError::Protocol(format!("invalid ledger record: {e}")))?;
@@ -710,10 +711,11 @@ impl ConvexE2eeBackend {
             "recordHex": record_hex,
         });
 
-        if let Operation::AdmitDevice {
-            possession_digest: digest,
-            ..
-        } = &operation
+        if metadata.is_empty()
+            && let Operation::AdmitDevice {
+                possession_digest: digest,
+                ..
+            } = &operation
             && let Some(cached) = self.lookup_pairing_evidence(digest)
             && let Some(obj) = args.as_object_mut()
         {
@@ -727,8 +729,27 @@ impl ConvexE2eeBackend {
             );
         }
 
+        if let Some(evidence) = metadata.evidence_cbor {
+            args["evidenceHex"] = Value::String(to_lower_hex(&evidence));
+        }
+        if let Some(hash) = metadata.credential_hash {
+            args["credentialHash"] = Value::String(to_lower_hex(&hash));
+        }
+        // appendRecord authenticates R via signerCredential. The mailbox uses credential.
+        let signer = metadata
+            .signer_credential
+            .map(|raw| SecretString::new(to_lower_hex(raw.as_ref())));
+        if let Some(secret) = &signer {
+            args["signerCredential"] = Value::String(secret.expose_secret().into());
+        }
         let reply: E2eeAppendRecordReplyDto = self
-            .call_typed("action", "e2eeWorkspaces:appendRecord", args, Some(token))
+            .call_typed_with_redactions(
+                "action",
+                "e2eeWorkspaces:appendRecord",
+                args,
+                Some(token),
+                signer.as_slice(),
+            )
             .await?;
 
         if reply.record_hash != request_id {
@@ -1038,7 +1059,23 @@ impl E2eeBackend for ConvexE2eeBackend {
         expected_head_seq: u64,
         signed_event_cbor: Vec<u8>,
     ) -> Result<AppendLedgerReceipt, BackendError> {
-        self.append_ordinary_record(group, expected_head_seq, signed_event_cbor)
+        self.append_ordinary_record(
+            group,
+            expected_head_seq,
+            signed_event_cbor,
+            AppendLedgerEventMetadata::default(),
+        )
+        .await
+    }
+
+    async fn append_ledger_event_with_metadata(
+        &self,
+        group: &GroupId,
+        expected_head_seq: u64,
+        signed_event_cbor: Vec<u8>,
+        metadata: AppendLedgerEventMetadata,
+    ) -> Result<AppendLedgerReceipt, BackendError> {
+        self.append_ordinary_record(group, expected_head_seq, signed_event_cbor, metadata)
             .await
     }
 
@@ -1280,7 +1317,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         };
 
         let receipt = self
-            .append_ordinary_record(group, 0, signed_commit_event_cbor)
+            .append_ledger_event(group, 0, signed_commit_event_cbor)
             .await?;
 
         for env in &envelopes {
