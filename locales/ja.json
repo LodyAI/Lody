@@ -6526,6 +6526,7 @@
   "home.now.next": "続きから再開",
   "home.now.waiting": "返信待ち",
   "home.now.ciFailed": "CI 失敗{{pr}}",
+  "home.now.awaitingMerge": "マージ待ち{{pr}}",
   "home.now.draft": "ドラフト{{pr}}",
   "home.now.readyToMerge": "マージ可能{{pr}}",
   "home.now.openPr": "レビュー中{{pr}}",

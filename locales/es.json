@@ -6527,6 +6527,7 @@
   "home.now.next": "Vale la pena continuar",
   "home.now.waiting": "Necesita tu respuesta",
   "home.now.ciFailed": "CI falló{{pr}}",
+  "home.now.awaitingMerge": "Pendiente de fusionar{{pr}}",
   "home.now.draft": "Borrador{{pr}}",
   "home.now.readyToMerge": "Listo para fusionar{{pr}}",
   "home.now.openPr": "En revisión{{pr}}",

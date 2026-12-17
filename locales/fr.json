@@ -6527,6 +6527,7 @@
   "home.now.next": "À reprendre",
   "home.now.waiting": "En attente de votre réponse",
   "home.now.ciFailed": "Échec CI{{pr}}",
+  "home.now.awaitingMerge": "En attente de fusion{{pr}}",
   "home.now.draft": "Brouillon{{pr}}",
   "home.now.readyToMerge": "Prête à fusionner{{pr}}",
   "home.now.openPr": "En révision{{pr}}",

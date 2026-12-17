@@ -6526,6 +6526,7 @@
   "home.now.next": "이어서 진행할 작업",
   "home.now.waiting": "답변 필요",
   "home.now.ciFailed": "CI 실패{{pr}}",
+  "home.now.awaitingMerge": "병합 대기{{pr}}",
   "home.now.draft": "초안{{pr}}",
   "home.now.readyToMerge": "병합 준비 완료{{pr}}",
   "home.now.openPr": "리뷰 중{{pr}}",
