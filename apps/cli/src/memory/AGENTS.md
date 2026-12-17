@@ -47,6 +47,11 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
   `git commit --only -- <stagedPaths...>`, skipping commits when nothing staged
   changed. Unrelated untracked, modified, or staged files in the directory must
   neither block Lody writes nor be swept into Lody commits.
+- History restores (`revertCommit`) must never run destructive `git reset` or
+  `git checkout`; validate the target commit SHA, reject non-blob or symlink
+  (`120000`) tree entries and oversized blobs before mutating disk, preserve
+  `MEMORY.md`, apply restored files through the safe unlocked write/delete
+  helpers, and record one new forward commit.
 - Persist compare-and-swap revision state in `.git/lody-memory-revisions.json`
   with atomic write-and-rename and Zod decoding on read. Because it lives inside
   `.git/`, it stays excluded from `list`, `search`, Git commits, and cloud
@@ -61,6 +66,10 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
   searches with `isMemoryRepoAccessibleToUser` (rejecting archived repositories
   and private repositories owned by other users).
 - `updateRepo` and `migrateStorage` require `doc.ownerUserId === requesterUserId`.
+- `deleteRepo` is owner-only (including for archived repositories); when
+  `deleteLocalFiles` is `true` on a local repository, require the host machine
+  and remove the validated local directory before deleting the Workspace Flock
+  row so a failed deletion cannot orphan files on disk.
 - `handleRpc` rejects workspace ID mismatches with `access_denied`, validates
   requests with `MachineMemoryRepoRequestSchema`, and maps backend and flock
   failures into `MemoryStorageErrorCode` replies without throwing.

@@ -34,6 +34,8 @@ export type MemoryRepoUsage = {
 export type MemoryReposSnapshot = {
   /** Active Lody Memory repositories visible to the current user. */
   readonly repos: readonly MemoryRepoDoc[];
+  /** Archived Lody Memory repositories owned by the current user. */
+  readonly archivedRepos: readonly MemoryRepoDoc[];
   /** Every Lody Memory repository row in the workspace catalog. */
   readonly allRepos: readonly MemoryRepoDoc[];
   /** Accessible Bots and Agent Roles referencing each repository ID. */
@@ -93,6 +95,10 @@ export function useMemoryRepos(): MemoryReposSnapshot {
   return useMemo(() => {
     const userId = currentUserId ?? '';
     const repos = allRepos.filter((repo) => isMemoryRepoAccessibleToUser(repo, userId));
+    const archivedRepos = allRepos.filter(
+      (repo) =>
+        Boolean(repo.isArchived) && Boolean(currentUserId) && repo.ownerUserId === currentUserId
+    );
     const visibleRoles = listAccessibleAgentRoles(roles, currentUserId);
     const usageByRepoId = new Map<MemoryRepoId, { bots: WorkspaceBot[]; roles: AgentRole[] }>();
 
@@ -124,7 +130,7 @@ export function useMemoryRepos(): MemoryReposSnapshot {
       }
     }
 
-    return { repos, allRepos, usageByRepoId, loaded, synced };
+    return { repos, archivedRepos, allRepos, usageByRepoId, loaded, synced };
   }, [allRepos, bots, currentUserId, loaded, roles, synced]);
 }
 
@@ -210,6 +216,14 @@ export function useMemoryRepoActions() {
         request(machineId, { action: 'search', ...input }),
       searchAll: (machineId: MachineId, input: ActionInput<'searchAll'>) =>
         request(machineId, { action: 'searchAll', ...input }),
+      getRepoInfo: (machineId: MachineId, input: ActionInput<'getRepoInfo'>) =>
+        request(machineId, { action: 'getRepoInfo', ...input }),
+      listHistory: (machineId: MachineId, input: ActionInput<'listHistory'>) =>
+        request(machineId, { action: 'listHistory', ...input }),
+      revertCommit: (machineId: MachineId, input: ActionInput<'revertCommit'>) =>
+        request(machineId, { action: 'revertCommit', ...input }),
+      deleteRepo: (machineId: MachineId, input: ActionInput<'deleteRepo'>) =>
+        request(machineId, { action: 'deleteRepo', ...input }),
     }),
     [request]
   );

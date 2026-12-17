@@ -1055,6 +1055,7 @@ describe('AgentClient session startup', () => {
     expect(bootstrap.exposeBotTools).toBe('owner_specialist');
     expect(bootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
     expect(bootstrap.defaultMemory).toEqual({ providerId: 'lody-memory', memoryId: 'release-mem' });
+    expect(bootstrap.memoryFingerprint).toMatch(/^[0-9a-f]{64}$/);
     expect(bootstrap.systemPrompt).toContain('Release Bot');
     expect(bootstrap.systemPrompt).toContain('Confirm tag versions before dispatching.');
     expect(bootstrap.systemPrompt).toContain(
@@ -1086,6 +1087,7 @@ describe('AgentClient session startup', () => {
     expect(collabBootstrap.exposeBotTools).toBe('collab_request');
     expect(collabBootstrap.defaultMcpServerIds).toEqual([]);
     expect(collabBootstrap.defaultMemory).toBeUndefined();
+    expect(collabBootstrap.memoryFingerprint).toBeUndefined();
     expect(collabBootstrap.systemPrompt).not.toContain('Soul\n\n');
     expect(collabBootstrap.systemPrompt).not.toContain('Mounted Memory\n\n');
     expect(readMemoryBootstrap).not.toHaveBeenCalled();

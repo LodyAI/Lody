@@ -47,6 +47,17 @@ export interface MemoryRepoMigrateResult {
   readonly migratedFiles: number;
 }
 
+/** Repository metadata paired with its local filesystem path when hosted on this machine. */
+export interface MemoryRepoInfo {
+  readonly repo: MemoryRepoDoc;
+  readonly localPath?: string;
+}
+
+/** Result of restoring a single file or whole local memory repository from a prior commit. */
+export interface MemoryRepoRevertResult {
+  readonly restoredFiles: number;
+}
+
 /** Minimal Workspace Flock repository surface compatible with `LoroRepo`. */
 export interface MemoryRepoFlockRepoLike {
   readonly openFlockDoc?: (

@@ -21,6 +21,7 @@ import {
   buildDefaultSoulMarkdown,
   createMemoryRepoDoc,
   createMemoryRepoId,
+  deleteMemoryRepoFromFlock,
   getWorkspaceFlockDocId,
   isLodyMemoryBinding,
   isMemoryRepoAccessibleToUser,
@@ -34,6 +35,7 @@ import {
   type MachineMemoryRepoRequest,
   type MachineMemoryRepoResponse,
   type MemoryBinding,
+  type MemoryRepoCommit,
   type MemoryRepoDoc,
   type MemoryRepoId,
   type WorkspaceFlockReadableFlock,
@@ -50,7 +52,9 @@ import {
   type MemoryRepoBackend,
   type MemoryRepoBootstrapContext,
   type MemoryRepoFlockRepoLike,
+  type MemoryRepoInfo,
   type MemoryRepoMigrateResult,
+  type MemoryRepoRevertResult,
   type MemoryRepoServiceOptions,
 } from './types';
 
@@ -350,6 +354,110 @@ export class MemoryRepoService {
       writeMemoryRepoToFlock(flock, updated);
       return updated;
     });
+  }
+
+  /** Returns repository metadata plus its local directory path when hosted on this machine. */
+  async getRepoInfo(memoryId: MemoryRepoId, requesterUserId: string): Promise<MemoryRepoInfo> {
+    const doc = await this.requireAccessibleDoc(memoryId, requesterUserId);
+    return {
+      repo: doc,
+      ...(doc.storage.kind === 'local' && doc.storage.machineId === this.machineId
+        ? { localPath: this.openLocalBackend(doc.id).getLocalPath() }
+        : {}),
+    };
+  }
+
+  /** Lists Git commit history for a local repository on this machine, or `[]` for cloud repositories. */
+  async listHistory(
+    memoryId: MemoryRepoId,
+    requesterUserId: string,
+    options?: { readonly path?: string; readonly limit?: number },
+    signal?: AbortSignal
+  ): Promise<readonly MemoryRepoCommit[]> {
+    const relPath = options?.path !== undefined ? assertValidRelativePath(options.path) : undefined;
+    const doc = await this.requireAccessibleDoc(memoryId, requesterUserId);
+    if (doc.storage.kind === 'cloud') return [];
+    if (doc.storage.machineId !== this.machineId) {
+      throw new MemoryRepoError('unavailable', 'Memory repository is stored on another machine');
+    }
+    const local = this.openLocalBackend(doc.id);
+    return await this.runBackendOp(() =>
+      local.listHistory(
+        {
+          ...(relPath !== undefined ? { path: relPath } : {}),
+          ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        },
+        signal
+      )
+    );
+  }
+
+  /** Restores a file or whole local repository from `sha` via a new forward commit. */
+  async revertCommit(
+    memoryId: MemoryRepoId,
+    requesterUserId: string,
+    sha: string,
+    options?: { readonly path?: string },
+    signal?: AbortSignal
+  ): Promise<MemoryRepoRevertResult> {
+    const relPath = options?.path !== undefined ? assertValidRelativePath(options.path) : undefined;
+    const doc = await this.requireAccessibleDoc(memoryId, requesterUserId);
+    if (doc.storage.kind === 'cloud') {
+      throw new MemoryRepoError(
+        'unavailable',
+        'Commit restore is only available for local memory repositories'
+      );
+    }
+    if (doc.storage.machineId !== this.machineId) {
+      throw new MemoryRepoError('unavailable', 'Memory repository is stored on another machine');
+    }
+    const local = this.openLocalBackend(doc.id);
+    return await this.runBackendOp(() =>
+      local.revertCommit(sha, relPath !== undefined ? { path: relPath } : undefined, signal)
+    );
+  }
+
+  /** Permanently deletes a repository row (including archived repos), optionally removing local files first. */
+  async deleteRepo(
+    memoryId: MemoryRepoId,
+    requesterUserId: string,
+    options?: { readonly deleteLocalFiles?: boolean },
+    signal?: AbortSignal
+  ): Promise<{ readonly deleted: true }> {
+    if (!isValidMemoryRepoId(memoryId)) {
+      throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${memoryId}`);
+    }
+    const doc = await this.withFlockReadStrict((flock) => readMemoryRepoFromFlock(flock, memoryId));
+    if (!doc) {
+      throw new MemoryRepoError('not_found', `Memory repository not found: ${memoryId}`);
+    }
+    if (doc.ownerUserId !== requesterUserId) {
+      throw new MemoryRepoError(
+        'access_denied',
+        'Only the repository owner can delete this memory repository'
+      );
+    }
+    if (options?.deleteLocalFiles === true && doc.storage.kind === 'local') {
+      if (doc.storage.machineId !== this.machineId) {
+        throw new MemoryRepoError(
+          'unavailable',
+          'Connect to the host machine to delete local files'
+        );
+      }
+      await this.runBackendOp(() => this.openLocalBackend(doc.id).removeLocalDirectory(signal));
+    }
+    await this.withFlockWrite((flock) => {
+      const latest = readMemoryRepoFromFlock(flock, doc.id);
+      if (!latest) return;
+      if (latest.ownerUserId !== requesterUserId) {
+        throw new MemoryRepoError(
+          'access_denied',
+          'Only the repository owner can delete this memory repository'
+        );
+      }
+      deleteMemoryRepoFromFlock(flock, doc.id);
+    });
+    return { deleted: true };
   }
 
   async listFiles(
@@ -824,6 +932,60 @@ export class MemoryRepoService {
             ok: true,
             hits: await this.searchAll(requesterUserId, verified.query, verified.limit, signal),
           };
+        case 'getRepoInfo': {
+          const { repo, localPath } = await this.getRepoInfo(verified.memoryId, requesterUserId);
+          return {
+            type: 'machine/memory-repo',
+            ok: true,
+            repo,
+            ...(localPath !== undefined ? { localPath } : {}),
+          };
+        }
+        case 'listHistory': {
+          const commits = await this.listHistory(
+            verified.memoryId,
+            requesterUserId,
+            {
+              ...(verified.path !== undefined ? { path: verified.path } : {}),
+              ...(verified.limit !== undefined ? { limit: verified.limit } : {}),
+            },
+            signal
+          );
+          return {
+            type: 'machine/memory-repo',
+            ok: true,
+            commits: [...commits],
+          };
+        }
+        case 'revertCommit': {
+          const { restoredFiles } = await this.revertCommit(
+            verified.memoryId,
+            requesterUserId,
+            verified.sha,
+            verified.path !== undefined ? { path: verified.path } : undefined,
+            signal
+          );
+          return {
+            type: 'machine/memory-repo',
+            ok: true,
+            restoredFiles,
+          };
+        }
+        case 'deleteRepo': {
+          const { deleted } = await this.deleteRepo(
+            verified.memoryId,
+            requesterUserId,
+            verified.deleteLocalFiles !== undefined
+              ? { deleteLocalFiles: verified.deleteLocalFiles }
+              : undefined,
+            signal
+          );
+          return {
+            type: 'machine/memory-repo',
+            ok: true,
+            deleted,
+          };
+        }
       }
     } catch (error) {
       const normalized = normalizeMemoryError(error);
@@ -887,10 +1049,10 @@ export class MemoryRepoService {
     return cloudMemory;
   }
 
-  private async requireAccessibleBackend(
+  private async requireAccessibleDoc(
     memoryId: MemoryRepoId,
     requesterUserId: string
-  ): Promise<MemoryRepoBackend> {
+  ): Promise<MemoryRepoDoc> {
     if (!isValidMemoryRepoId(memoryId)) {
       throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${memoryId}`);
     }
@@ -901,6 +1063,14 @@ export class MemoryRepoService {
     if (!isMemoryRepoAccessibleToUser(doc, requesterUserId)) {
       throw new MemoryRepoError('access_denied', `Access denied to memory repository: ${memoryId}`);
     }
+    return doc;
+  }
+
+  private async requireAccessibleBackend(
+    memoryId: MemoryRepoId,
+    requesterUserId: string
+  ): Promise<MemoryRepoBackend> {
+    const doc = await this.requireAccessibleDoc(memoryId, requesterUserId);
     return this.resolveBackendOrThrow(doc);
   }
 

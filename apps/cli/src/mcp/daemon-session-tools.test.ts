@@ -5147,6 +5147,38 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       ]);
     });
 
+    it('mentions Lody Memory in server instructions only when memoryTools is enabled outside collab_request', async () => {
+      const readInstructions = async (options?: Parameters<typeof buildLodyMcpServer>[0]) => {
+        const server = buildLodyMcpServer(options);
+        const client = new Client({ name: 'mcp-memory-instructions-test', version: '1' });
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        try {
+          await server.connect(serverTransport);
+          await client.connect(clientTransport);
+          return client.getInstructions() ?? '';
+        } finally {
+          await client.close();
+          await server.close();
+        }
+      };
+
+      const defaultInstructions = await readInstructions();
+      const enabledInstructions = await readInstructions({ memoryTools: true });
+      const disabledInstructions = await readInstructions({
+        botTools: 'owner_primary',
+        memoryTools: false,
+      });
+      const collabInstructions = await readInstructions({
+        botTools: 'collab_request',
+        memoryTools: true,
+      });
+
+      expect(enabledInstructions).toContain('Lody Memory');
+      expect(defaultInstructions).not.toContain('Lody Memory');
+      expect(disabledInstructions).toBe(defaultInstructions);
+      expect(collabInstructions).toBe(defaultInstructions);
+    });
+
     it('rejects lody_memory_* in collab_request even when a Lody Memory binding is returned', async () => {
       const memoryRepos = createMemoryRepoService();
       const created = await memoryRepos.handleRpc(

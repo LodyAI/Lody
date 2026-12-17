@@ -513,6 +513,10 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     return this.config.memory;
   }
 
+  getMemoryBootstrapFingerprint(): string | undefined {
+    return this.config.memoryBootstrapFingerprint;
+  }
+
   updateEnv(env: Record<string, string | undefined>): void {
     const configEnv = this.config.env ?? {};
     for (const [key, value] of Object.entries(env)) {

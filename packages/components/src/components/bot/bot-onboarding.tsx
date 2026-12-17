@@ -201,15 +201,17 @@ export function BotOnboardingView({
   }) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
-  const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
-  const defaultSoul = useMemo(
-    () => buildDefaultSoulMarkdown({ name: DEFAULT_BOT_NAME, tone: defaultSoulTone }),
-    [defaultSoulTone]
-  );
   const [step, setStep] = useState<1 | 2>(1);
   const [botName, setBotName] = useState(DEFAULT_BOT_NAME);
   const [editingName, setEditingName] = useState(false);
+  const effectiveName = botName.trim() || DEFAULT_BOT_NAME;
+  const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
+  const defaultSoul = useMemo(
+    () => buildDefaultSoulMarkdown({ name: effectiveName, tone: defaultSoulTone }),
+    [effectiveName, defaultSoulTone]
+  );
   const [soul, setSoul] = useState(defaultSoul);
+  const [soulEdited, setSoulEdited] = useState(false);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -231,7 +233,11 @@ export function BotOnboardingView({
     }
   }, [editingName]);
 
-  const effectiveName = botName.trim() || DEFAULT_BOT_NAME;
+  useEffect(() => {
+    if (!soulEdited) {
+      setSoul(defaultSoul);
+    }
+  }, [defaultSoul, soulEdited]);
 
   const commitNameEdit = () => {
     setBotName((prev) => prev.trim() || DEFAULT_BOT_NAME);
@@ -300,7 +306,10 @@ export function BotOnboardingView({
 
             <BotSoulField
               value={soul}
-              onChange={setSoul}
+              onChange={(next) => {
+                setSoul(next);
+                setSoulEdited(next !== defaultSoul);
+              }}
               defaultSoul={defaultSoul}
               id="bot-onboarding-soul"
               rows={6}

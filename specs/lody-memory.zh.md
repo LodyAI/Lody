@@ -86,4 +86,10 @@ Lody Memory 将 Bot 原先独立的 `tone` 与 `instructions` 字段合并为记
     中的 `RoleMemoryPicker` 集成、Bot `SOUL.md` 表单与
     [`bot-detail.tsx`](../packages/components/src/components/bot/bot-detail.tsx) 的
     Memory 侧边栏 Tab。
+  - **本地优先生命周期完善**：本地 Git 历史查询（`listHistory`）、非破坏性前向提交恢复
+    （`revertCommit`，拒绝符号链接 blob 并保留 `MEMORY.md`）、本地路径查询
+    （`getRepoInfo`）、仅所有者可执行的永久删除（`deleteRepo`，先删除经校验的本地目录再移除
+    Flock 行）、基于 `SOUL.md` / `MEMORY.md` 启动指纹变更的常驻 ACP 会话刷新、启用
+    `lody_memory_*` 时的延迟 MCP 发现提示，以及 `CloudPlatformProvider`
+    在接入私有云存储适配器前默认隐藏 `cloudMemory` 能力。
 - **本仓库外 / 后续工作**：实现 `CloudMemoryStoragePort` 的具体云端存储适配器及租户/令牌管理位于私有云组合仓库中；本开源仓仅通过内存 fake 验证该端口契约。定时记忆整理模板与云端库可选本地读缓存留待后续阶段。

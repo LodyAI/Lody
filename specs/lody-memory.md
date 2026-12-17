@@ -104,6 +104,14 @@ Lody Memory replaces a Bot's separate `tone` and `instructions` fields with
     [`memory-setting.tsx`](../packages/components/src/components/settings/memory-setting.tsx),
     Bot `SOUL.md` forms, and the Bot side-panel Memory tab in
     [`bot-detail.tsx`](../packages/components/src/components/bot/bot-detail.tsx).
+  - **Local-first lifecycle polish**: local Git history (`listHistory`),
+    non-destructive forward-commit restore (`revertCommit`, rejecting symlink
+    blobs and preserving `MEMORY.md`), repository path lookup (`getRepoInfo`),
+    owner-only permanent deletion (`deleteRepo`, removing validated local files
+    before the Flock row), resident ACP retirement on `SOUL.md` / `MEMORY.md`
+    bootstrap fingerprint changes, deferred MCP discovery sentence when
+    `lody_memory_*` is enabled, and `cloudMemory` hidden by default in
+    `CloudPlatformProvider` until a private cloud storage adapter enables it.
 - **Outside this repository / follow-up**: the concrete cloud storage adapter
   implementing `CloudMemoryStoragePort` and tenant/token management live in the
   private cloud composition; local open-source builds verify the port contract

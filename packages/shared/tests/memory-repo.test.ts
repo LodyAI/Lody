@@ -20,6 +20,7 @@ import {
   MEMORY_SOUL_MAX_BYTES,
   MachineMemoryRepoRequestSchema,
   MachineMemoryRepoResponseSchema,
+  MemoryRepoCommitSchema,
   buildDefaultSoulMarkdown,
   createMemoryRepoDoc,
   createMemoryRepoId,
@@ -325,10 +326,70 @@ describe('memory-repo contracts', () => {
       },
       { action: 'search', workspaceId: 'ws-1', memoryId: 'team', query: 'release', limit: 10 },
       { action: 'searchAll', workspaceId: 'ws-1', query: 'release' },
+      { action: 'getRepoInfo', workspaceId: 'ws-1', memoryId: 'team' },
+      {
+        action: 'listHistory',
+        workspaceId: 'ws-1',
+        memoryId: 'team',
+        path: 'MEMORY.md',
+        limit: 50,
+      },
+      {
+        action: 'revertCommit',
+        workspaceId: 'ws-1',
+        memoryId: 'team',
+        sha: 'a1b2c3d',
+        path: 'MEMORY.md',
+      },
+      {
+        action: 'revertCommit',
+        workspaceId: 'ws-1',
+        memoryId: 'team',
+        sha: '0123456789abcdefABCDEF0123456789abcdef01',
+      },
+      { action: 'deleteRepo', workspaceId: 'ws-1', memoryId: 'team', deleteLocalFiles: true },
     ];
     for (const request of validRequests) {
       expect(MachineMemoryRepoRequestSchema.safeParse(request).success, request.action).toBe(true);
     }
+
+    for (const badSha of ['--exec=id', 'abc', 'zzzzzzz', 'HEAD', 'a'.repeat(41), '']) {
+      expect(
+        MachineMemoryRepoRequestSchema.safeParse({
+          action: 'revertCommit',
+          workspaceId: 'ws-1',
+          memoryId: 'team',
+          sha: badSha,
+        }).success,
+        badSha
+      ).toBe(false);
+    }
+    expect(
+      MachineMemoryRepoRequestSchema.safeParse({
+        action: 'listHistory',
+        workspaceId: 'ws-1',
+        memoryId: 'team',
+        limit: 0,
+      }).success
+    ).toBe(false);
+    expect(
+      MachineMemoryRepoRequestSchema.safeParse({
+        action: 'listHistory',
+        workspaceId: 'ws-1',
+        memoryId: 'team',
+        limit: 51,
+      }).success
+    ).toBe(false);
+    expect(
+      MemoryRepoCommitSchema.safeParse({
+        sha: 'a1b2c3d4',
+        shortSha: 'a1b2c3d',
+        message: 'Update MEMORY.md',
+        authorName: 'Lody Memory',
+        authorEmail: 'memory@lody.local',
+        timestamp: '2026-12-17T09:00:00Z',
+      }).success
+    ).toBe(true);
 
     expect(
       MachineMemoryRepoRequestSchema.safeParse({
@@ -361,6 +422,9 @@ describe('memory-repo contracts', () => {
         ok: true,
         cloudStatus: { available: true, provisioned: false, reason: 'not_provisioned' },
         migratedFiles: 3,
+        localPath: '/tmp/lody/memories/team',
+        commits: [],
+        restoredFiles: 2,
       }).success
     ).toBe(true);
   });

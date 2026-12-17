@@ -1273,6 +1273,7 @@ function RoleLodyMemoryList({
   onSelect: (repo: MemoryRepoDoc) => void;
 }) {
   const { t } = useTranslation();
+  const cloudMemory = useAppCapability('cloudMemory');
   return (
     <div {...stylex.props(settingsRecordsCard)}>
       {repos.map((repo, index) => {
@@ -1301,19 +1302,21 @@ function RoleLodyMemoryList({
               <div {...stylex.props(catalog.body)}>
                 <div {...stylex.props(catalog.titleLine)}>
                   <span {...stylex.props(catalog.name)}>{repo.name}</span>
-                  <Badge
-                    icon={
-                      isCloud ? (
-                        <Cloud {...stylex.props(styles.badgeIcon)} />
-                      ) : (
-                        <HardDrive {...stylex.props(styles.badgeIcon)} />
-                      )
-                    }
-                  >
-                    {isCloud
-                      ? t('memoryPicker.storageCloud', 'Cloud')
-                      : t('memoryPicker.storageLocal', 'Local')}
-                  </Badge>
+                  {cloudMemory || isCloud ? (
+                    <Badge
+                      icon={
+                        isCloud ? (
+                          <Cloud {...stylex.props(styles.badgeIcon)} />
+                        ) : (
+                          <HardDrive {...stylex.props(styles.badgeIcon)} />
+                        )
+                      }
+                    >
+                      {isCloud
+                        ? t('memoryPicker.storageCloud', 'Cloud')
+                        : t('memoryPicker.storageLocal', 'Local')}
+                    </Badge>
+                  ) : null}
                 </div>
                 {repo.description ? (
                   <span {...stylex.props(styles.description)} title={repo.description}>

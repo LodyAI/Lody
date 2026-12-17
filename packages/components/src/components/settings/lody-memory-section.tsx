@@ -10,6 +10,7 @@ import {
 } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
+import { Checkbox } from '@lody/ui/checkbox';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { Textarea } from '@lody/ui/textarea';
@@ -22,12 +23,17 @@ import { useAtomValue } from 'jotai';
 import {
   Archive,
   Bot,
+  ChevronDown,
+  ChevronRight,
   Cloud,
+  Copy,
   FolderOpen,
   HardDrive,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -45,6 +51,15 @@ import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useIsEncryptedWorkspace } from '@/hooks/use-workspace-feature';
 import { useAppCapability } from '@/lib/app-platform';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { isElectronRenderer } from '@/lib/electron';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+import { useWindowClipboard } from '@/lib/popup-window-context';
+import {
+  normalizeSessionFileActionPlatform,
+  resolveOpenFolderInFileManagerLabel,
+  resolveSessionFileActionAvailability,
+} from '@/lib/session-file-actions';
+import { toast } from '@/lib/toast';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
 import { Dialog } from '@/ui/dialog';
 import { SettingsEmptyList, settingsRecordsCard } from './compact-layout';
@@ -266,6 +281,116 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
+  localPathRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+    paddingInlineStart: space[3],
+    paddingInlineEnd: space[1.5],
+    paddingBlock: space[1.5],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+  },
+  localPathCode: {
+    flexGrow: 1,
+    minWidth: 0,
+    fontFamily: MONO,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  localPathActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
+  archivedSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    marginTop: space[1],
+    minWidth: 0,
+  },
+  archivedToggle: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    alignSelf: 'flex-start',
+    margin: 0,
+    paddingInline: space[1.5],
+    paddingBlock: space[1],
+    borderWidth: 0,
+    borderStyle: 'none',
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.hoverFill,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+    outlineStyle: 'none',
+    boxShadow: { default: 'none', ':focus-visible': RING },
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  archivedRow: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    minWidth: 0,
+    paddingInline: space[4],
+    paddingBlock: space[2],
+  },
+  archivedRowTop: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: space[3],
+    rowGap: space[2],
+    minWidth: 0,
+  },
+  archivedRowBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    flexGrow: 1,
+    flexBasis: '220px',
+    minWidth: 0,
+  },
+  archivedConfirm: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: space[2],
+    padding: space[3],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+  },
+  checkboxLabel: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.label,
+    cursor: 'pointer',
+  },
 });
 
 function pickFirstSetValue<T>(set: ReadonlySet<T>): T | null {
@@ -282,9 +407,11 @@ export function LodyMemorySection({
   openCreateTrigger = 0,
 }: LodyMemorySectionProps) {
   const { t } = useTranslation();
-  const { repos, usageByRepoId } = useMemoryRepos();
+  const deleteFilesIdPrefix = useId();
+  const { repos, archivedRepos, usageByRepoId } = useMemoryRepos();
   const actions = useMemoryRepoActions();
   const cloudMemoryCapability = useAppCapability('cloudMemory');
+  const remoteMachines = useAppCapability('remoteMachines');
   const isEncryptedWorkspace = useIsEncryptedWorkspace();
   const visibleMachineIndex = useVisibleMachineMetas();
   const rpcMachines = useMemo(
@@ -301,6 +428,12 @@ export function LodyMemorySection({
   const [editRepoId, setEditRepoId] = useState<MemoryRepoId | null>(null);
   const [migratingRepoId, setMigratingRepoId] = useState<MemoryRepoId | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [restoringRepoId, setRestoringRepoId] = useState<MemoryRepoId | null>(null);
+  const [confirmDeleteRepoId, setConfirmDeleteRepoId] = useState<MemoryRepoId | null>(null);
+  const [deleteLocalFiles, setDeleteLocalFiles] = useState(false);
+  const [deletingRepoId, setDeletingRepoId] = useState<MemoryRepoId | null>(null);
+  const [archivedError, setArchivedError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -357,6 +490,11 @@ export function LodyMemorySection({
   const sortedRepos = useMemo(
     () => repos.slice().sort((left, right) => left.name.localeCompare(right.name)),
     [repos]
+  );
+
+  const sortedArchivedRepos = useMemo(
+    () => archivedRepos.slice().sort((left, right) => left.name.localeCompare(right.name)),
+    [archivedRepos]
   );
 
   const reposById = useMemo(
@@ -466,6 +604,86 @@ export function LodyMemorySection({
       );
     } finally {
       setMigratingRepoId((current) => (current === repo.id ? null : current));
+    }
+  };
+
+  const handleRestoreArchived = async (repo: MemoryRepoDoc) => {
+    if (restoringRepoId || deletingRepoId) return;
+    const actionMachineId = resolveControlMachineId(repo);
+    if (!actionMachineId) {
+      setArchivedError(t('settings.memory.offline'));
+      return;
+    }
+    setArchivedError(null);
+    setRestoringRepoId(repo.id);
+    try {
+      const response = await actions.updateRepo(actionMachineId, {
+        memoryId: repo.id,
+        isArchived: false,
+      });
+      if (!response.ok) {
+        setArchivedError(
+          response.error ||
+            t('settings.memory.lodyMemory.restoreFailed', 'Could not restore repository.')
+        );
+        return;
+      }
+      if (confirmDeleteRepoId === repo.id) {
+        setConfirmDeleteRepoId(null);
+        setDeleteLocalFiles(false);
+      }
+    } catch (error) {
+      setArchivedError(
+        error instanceof Error
+          ? error.message
+          : t('settings.memory.lodyMemory.restoreFailed', 'Could not restore repository.')
+      );
+    } finally {
+      setRestoringRepoId((current) => (current === repo.id ? null : current));
+    }
+  };
+
+  const handleDeleteArchived = async (repo: MemoryRepoDoc) => {
+    if (restoringRepoId || deletingRepoId) return;
+    const canDeleteFiles =
+      repo.storage.kind === 'local' && supportedOnlineIds.has(repo.storage.machineId);
+    if (deleteLocalFiles && !canDeleteFiles) {
+      setArchivedError(t('settings.memory.offline'));
+      return;
+    }
+    const shouldDeleteLocalFiles = canDeleteFiles && deleteLocalFiles;
+    const targetMachineId =
+      shouldDeleteLocalFiles && repo.storage.kind === 'local'
+        ? repo.storage.machineId
+        : resolveControlMachineId(repo);
+    if (!targetMachineId) {
+      setArchivedError(t('settings.memory.offline'));
+      return;
+    }
+    setArchivedError(null);
+    setDeletingRepoId(repo.id);
+    try {
+      const response = await actions.deleteRepo(targetMachineId, {
+        memoryId: repo.id,
+        deleteLocalFiles: shouldDeleteLocalFiles,
+      });
+      if (!response.ok) {
+        setArchivedError(
+          response.error ||
+            t('settings.memory.lodyMemory.deleteFailed', 'Could not delete repository.')
+        );
+        return;
+      }
+      setConfirmDeleteRepoId((current) => (current === repo.id ? null : current));
+      setDeleteLocalFiles(false);
+    } catch (error) {
+      setArchivedError(
+        error instanceof Error
+          ? error.message
+          : t('settings.memory.lodyMemory.deleteFailed', 'Could not delete repository.')
+      );
+    } finally {
+      setDeletingRepoId((current) => (current === repo.id ? null : current));
     }
   };
 
@@ -675,27 +893,33 @@ export function LodyMemorySection({
                   <div {...stylex.props(catalog.body)}>
                     <div {...stylex.props(catalog.titleLine)}>
                       <span {...stylex.props(catalog.name, styles.repoName)}>{repo.name}</span>
-                      <Badge
-                        icon={
-                          isCloud ? (
-                            <Cloud {...stylex.props(styles.badgeIcon)} />
-                          ) : (
-                            <HardDrive {...stylex.props(styles.badgeIcon)} />
-                          )
-                        }
-                      >
-                        {isCloud
-                          ? t('memoryPicker.storageCloud', 'Cloud')
-                          : hostMachineLabel
-                            ? t(
-                                'settings.memory.lodyMemory.storageLocalOn',
-                                'Local · {{machine}}',
-                                {
-                                  machine: hostMachineLabel,
-                                }
-                              )
-                            : t('memoryPicker.storageLocal', 'Local')}
-                      </Badge>
+                      {cloudMemoryCapability || isCloud ? (
+                        <Badge
+                          icon={
+                            isCloud ? (
+                              <Cloud {...stylex.props(styles.badgeIcon)} />
+                            ) : (
+                              <HardDrive {...stylex.props(styles.badgeIcon)} />
+                            )
+                          }
+                        >
+                          {isCloud
+                            ? t('memoryPicker.storageCloud', 'Cloud')
+                            : hostMachineLabel
+                              ? t(
+                                  'settings.memory.lodyMemory.storageLocalOn',
+                                  'Local · {{machine}}',
+                                  {
+                                    machine: hostMachineLabel,
+                                  }
+                                )
+                              : t('memoryPicker.storageLocal', 'Local')}
+                        </Badge>
+                      ) : remoteMachines && hostMachineLabel ? (
+                        <Badge icon={<HardDrive {...stylex.props(styles.badgeIcon)} />}>
+                          {hostMachineLabel}
+                        </Badge>
+                      ) : null}
                       {repo.visibility === 'workspace' ? (
                         <Badge icon={<Users {...stylex.props(styles.badgeIcon)} />}>
                           {t('settings.memory.lodyMemory.shared', 'Shared')}
@@ -786,6 +1010,164 @@ export function LodyMemorySection({
         </div>
       )}
 
+      {sortedArchivedRepos.length > 0 ? (
+        <div data-lody-memory-archived-section="" {...stylex.props(styles.archivedSection)}>
+          <button
+            type="button"
+            data-lody-memory-archived-toggle=""
+            aria-expanded={archivedOpen}
+            onClick={() => setArchivedOpen((open) => !open)}
+            {...stylex.props(styles.archivedToggle)}
+          >
+            {archivedOpen ? (
+              <ChevronDown size={14} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={14} aria-hidden="true" />
+            )}
+            <span>
+              {t('settings.memory.lodyMemory.archivedCount', 'Archived ({{count}})', {
+                count: sortedArchivedRepos.length,
+              })}
+            </span>
+          </button>
+          {archivedOpen ? (
+            <>
+              {archivedError ? <FormMessage tone="error">{archivedError}</FormMessage> : null}
+              <div {...stylex.props(settingsRecordsCard)}>
+                {sortedArchivedRepos.map((repo, index) => {
+                  const isRestoring = restoringRepoId === repo.id;
+                  const isDeleting = deletingRepoId === repo.id;
+                  const archivedBusy = Boolean(restoringRepoId || deletingRepoId);
+                  const confirmingDelete = confirmDeleteRepoId === repo.id;
+                  const canDeleteFiles =
+                    repo.storage.kind === 'local' && supportedOnlineIds.has(repo.storage.machineId);
+                  const deleteTargetMachineId =
+                    deleteLocalFiles && repo.storage.kind === 'local'
+                      ? canDeleteFiles
+                        ? repo.storage.machineId
+                        : null
+                      : resolveControlMachineId(repo);
+                  const checkboxId = `${deleteFilesIdPrefix}-${repo.id}`;
+                  return (
+                    <div
+                      key={repo.id}
+                      data-lody-memory-archived-row={repo.id}
+                      {...stylex.props(
+                        styles.archivedRow,
+                        surface.line,
+                        index > 0 && surface.lineRuled
+                      )}
+                    >
+                      <div {...stylex.props(styles.archivedRowTop)}>
+                        <div {...stylex.props(styles.archivedRowBody)}>
+                          <span {...stylex.props(catalog.name, styles.repoName)}>{repo.name}</span>
+                          {repo.description ? (
+                            <span {...stylex.props(styles.description)} title={repo.description}>
+                              {repo.description}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div {...stylex.props(styles.rowActions)}>
+                          <Button
+                            type="button"
+                            size="small"
+                            variant="secondary"
+                            data-lody-memory-restore={repo.id}
+                            disabled={archivedBusy}
+                            onClick={() => void handleRestoreArchived(repo)}
+                          >
+                            {isRestoring ? (
+                              <Spinner size="small" label={null} />
+                            ) : (
+                              <RotateCcw {...stylex.props(catalog.icon)} />
+                            )}
+                            {t('settings.memory.lodyMemory.restore', 'Restore')}
+                          </Button>
+                          {confirmingDelete ? null : (
+                            <Button
+                              type="button"
+                              size="small"
+                              variant="ghost"
+                              tone="destructive"
+                              data-lody-memory-delete={repo.id}
+                              disabled={archivedBusy}
+                              onClick={() => {
+                                setConfirmDeleteRepoId(repo.id);
+                                setDeleteLocalFiles(false);
+                                setArchivedError(null);
+                              }}
+                            >
+                              <Trash2 {...stylex.props(catalog.icon)} />
+                              {t('common.delete', 'Delete')}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      {confirmingDelete ? (
+                        <div {...stylex.props(styles.archivedConfirm)}>
+                          <p {...stylex.props(styles.archiveMessage)}>
+                            {t(
+                              'settings.memory.lodyMemory.deleteConfirmMessage',
+                              'Permanently delete this repository from the workspace catalog? This cannot be undone.'
+                            )}
+                          </p>
+                          {canDeleteFiles ? (
+                            <label htmlFor={checkboxId} {...stylex.props(styles.checkboxLabel)}>
+                              <Checkbox
+                                id={checkboxId}
+                                data-lody-memory-delete-files=""
+                                checked={deleteLocalFiles}
+                                disabled={archivedBusy}
+                                onCheckedChange={(checked) => setDeleteLocalFiles(Boolean(checked))}
+                              />
+                              <span>
+                                {t(
+                                  'settings.memory.lodyMemory.deleteLocalFiles',
+                                  'Also delete local files on this machine'
+                                )}
+                              </span>
+                            </label>
+                          ) : null}
+                          <div {...stylex.props(styles.archiveActions)}>
+                            <Button
+                              type="button"
+                              size="small"
+                              variant="destructive"
+                              data-lody-memory-delete-confirm=""
+                              disabled={archivedBusy || !deleteTargetMachineId}
+                              onClick={() => void handleDeleteArchived(repo)}
+                            >
+                              {isDeleting ? <Spinner size="small" label={null} /> : null}
+                              {t(
+                                'settings.memory.lodyMemory.deletePermanently',
+                                'Delete permanently'
+                              )}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="small"
+                              variant="ghost"
+                              disabled={archivedBusy}
+                              onClick={() => {
+                                setConfirmDeleteRepoId(null);
+                                setDeleteLocalFiles(false);
+                                setArchivedError(null);
+                              }}
+                            >
+                              {t('common.cancel', 'Cancel')}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
       {createOpen ? (
         <CreateLodyMemoryDialog
           selectedMachineId={selectedMachineId}
@@ -805,7 +1187,16 @@ export function LodyMemorySection({
           key={activeEditRepo.id}
           repo={activeEditRepo}
           controlMachineId={resolveControlMachineId(activeEditRepo)}
+          hostMachineOnline={
+            activeEditRepo.storage.kind === 'local' &&
+            supportedOnlineIds.has(activeEditRepo.storage.machineId)
+          }
+          isLocalMachine={
+            activeEditRepo.storage.kind === 'local' &&
+            Boolean(localMachineId && activeEditRepo.storage.machineId === localMachineId)
+          }
           onClose={() => setEditRepoId(null)}
+          onGetRepoInfo={actions.getRepoInfo}
           onUpdate={actions.updateRepo}
         />
       ) : null}
@@ -1092,23 +1483,93 @@ function CreateLodyMemoryDialog({
 function EditLodyMemoryDialog({
   repo,
   controlMachineId,
+  hostMachineOnline,
+  isLocalMachine,
   onClose,
+  onGetRepoInfo,
   onUpdate,
 }: {
   readonly repo: MemoryRepoDoc;
   readonly controlMachineId: MachineId | null;
+  readonly hostMachineOnline: boolean;
+  readonly isLocalMachine: boolean;
   readonly onClose: () => void;
+  readonly onGetRepoInfo: ReturnType<typeof useMemoryRepoActions>['getRepoInfo'];
   readonly onUpdate: ReturnType<typeof useMemoryRepoActions>['updateRepo'];
 }) {
   const { t } = useTranslation();
+  const { copyTextToClipboard } = useWindowClipboard();
   const visibilityLabelId = useId();
   const [name, setName] = useState(repo.name);
   const [description, setDescription] = useState(repo.description ?? '');
   const [visibility, setVisibility] = useState<MemoryRepoVisibility>(repo.visibility);
+  const [localPath, setLocalPath] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [saving, setSaving] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const hostMachineId = repo.storage.kind === 'local' ? repo.storage.machineId : null;
+
+  useEffect(() => {
+    setLocalPath(null);
+    if (!hostMachineId || !hostMachineOnline) {
+      return undefined;
+    }
+    let cancelled = false;
+    void onGetRepoInfo(hostMachineId, { memoryId: repo.id })
+      .then((response) => {
+        if (!cancelled) {
+          setLocalPath(response.ok && response.localPath ? response.localPath : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLocalPath(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostMachineId, hostMachineOnline, onGetRepoInfo, repo.id]);
+
+  const isElectron = isElectronRenderer();
+  const fileActionPlatform = normalizeSessionFileActionPlatform(
+    typeof window === 'undefined' ? undefined : window.__LODY_PLATFORM__?.os
+  );
+  const openFolderLabel = resolveOpenFolderInFileManagerLabel(fileActionPlatform, t);
+  const copyPathLabel = t('sessions.copyPath', 'Copy path');
+  const { localHost: canOpenLocalFolder } = resolveSessionFileActionAvailability({
+    isElectronRenderer: isElectron,
+    isLocalMachine,
+    hasHostPath: Boolean(localPath),
+    hasFileProvider: false,
+  });
+
+  const handleCopyPath = async () => {
+    if (!localPath) return;
+    try {
+      await copyTextToClipboard(localPath);
+      toast.success(t('memoryBrowser.pathCopied', 'Path copied'));
+    } catch {
+      toast.error(t('sessions.pathCopyFailed', 'Failed to copy path'));
+    }
+  };
+
+  const handleOpenLocalFolder = async () => {
+    if (!localPath || !canOpenLocalFolder) return;
+    const services = getIpcServices();
+    if (!services) {
+      toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
+      return;
+    }
+    try {
+      const result = await services.app.openLocalPath(localPath);
+      if (!result.opened) {
+        toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
+      }
+    } catch {
+      toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
+    }
+  };
 
   const busy = saving || archiving;
 
@@ -1224,6 +1685,48 @@ function EditLodyMemoryDialog({
               disabled={busy}
               onChange={setVisibility}
             />
+            {localPath ? (
+              <Field label={t('settings.memory.lodyMemory.localPath', 'Local path')}>
+                <div {...stylex.props(styles.localPathRow)}>
+                  <code
+                    data-lody-memory-local-path=""
+                    data-text-selectable=""
+                    title={localPath}
+                    {...stylex.props(styles.localPathCode)}
+                  >
+                    {localPath}
+                  </code>
+                  <div {...stylex.props(styles.localPathActions)}>
+                    <Button
+                      type="button"
+                      size="mini"
+                      variant="ghost"
+                      icon
+                      data-lody-memory-copy-path=""
+                      aria-label={copyPathLabel}
+                      title={copyPathLabel}
+                      onClick={() => void handleCopyPath()}
+                    >
+                      <Copy size={13} />
+                    </Button>
+                    {canOpenLocalFolder ? (
+                      <Button
+                        type="button"
+                        size="mini"
+                        variant="ghost"
+                        icon
+                        data-lody-memory-open-folder=""
+                        aria-label={openFolderLabel}
+                        title={openFolderLabel}
+                        onClick={() => void handleOpenLocalFolder()}
+                      >
+                        <FolderOpen size={13} />
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              </Field>
+            ) : null}
             <div {...stylex.props(surface.formBlock, styles.archiveBlock)}>
               {confirmArchive ? (
                 <>

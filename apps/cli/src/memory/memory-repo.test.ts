@@ -67,7 +67,34 @@ async function runGitInspect(cwd: string, args: readonly string[]): Promise<stri
   const result = await runCommandTextLegacy(
     {
       command: 'git',
-      args,
+      args: ['-c', 'commit.gpgsign=false', ...args],
+      cwd,
+      env,
+      check: 'exit-0',
+      timeout: 15_000,
+    },
+    toShared()
+  );
+  return result.stdout.trim();
+}
+
+async function runGitWrite(cwd: string, args: readonly string[]): Promise<string> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: 'Test Author',
+    GIT_AUTHOR_EMAIL: 'test@lody.local',
+    GIT_COMMITTER_NAME: 'Test Author',
+    GIT_COMMITTER_EMAIL: 'test@lody.local',
+  };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_COMMON_DIR;
+  const result = await runCommandTextLegacy(
+    {
+      command: 'git',
+      args: ['-c', 'commit.gpgsign=false', ...args],
       cwd,
       env,
       check: 'exit-0',
@@ -578,6 +605,154 @@ describe('LocalFsMemoryBackend', () => {
     expect(await backend.delete('untracked-del.md')).toEqual({ deleted: true });
     expect(await backend.stat('untracked-del.md')).toBeNull();
   });
+
+  it('lists history, clamps limits, and returns empty for missing or unborn repositories', async () => {
+    const dataDir = await makeTempDir();
+    const repoDir = getMemoryRepoDir('history', dataDir);
+    const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
+    expect(backend.getLocalPath()).toBe(path.resolve(repoDir));
+    expect(await backend.listHistory()).toEqual([]);
+
+    await backend.ensureInitialized();
+    expect(await backend.listHistory()).toEqual([]);
+
+    await backend.write(MEMORY_INDEX_FILE, '# Memory v1\n');
+    await backend.write('notes/a.md', 'a v1\n');
+    await backend.write('notes/b.md', 'b v1\n');
+    await backend.write('notes/a.md', 'a v2\n');
+
+    const all = await backend.listHistory();
+    expect(all).toHaveLength(4);
+    expect(all[0]?.message).toBe('Update notes/a.md');
+    expect(all[0]?.sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(all[0]?.shortSha.length).toBeGreaterThanOrEqual(7);
+    expect(all[0]?.authorName).toBe('Lody Memory');
+    expect(all[0]?.authorEmail).toBe('memory@lody.local');
+    expect(Number.isNaN(Date.parse(all[0]?.timestamp ?? ''))).toBe(false);
+
+    const limited = await backend.listHistory({ limit: 2 });
+    expect(limited).toHaveLength(2);
+    expect(await backend.listHistory({ limit: 0 })).toHaveLength(1);
+    expect(await backend.listHistory({ limit: 200 })).toHaveLength(4);
+
+    const fileHistory = await backend.listHistory({ path: 'notes/a.md' });
+    expect(fileHistory.map((entry) => entry.message)).toEqual([
+      'Update notes/a.md',
+      'Create notes/a.md',
+    ]);
+
+    await expectMemoryErrorCode(backend.listHistory({ path: '../escape.md' }), 'invalid_path');
+  });
+
+  it('restores single files and full repositories via forward commits while rejecting symlinks and oversized blobs', async () => {
+    const dataDir = await makeTempDir();
+    const repoDir = getMemoryRepoDir('revert', dataDir);
+    const backend = new LocalFsMemoryBackend({ repoDir, now: makeClock() });
+    await backend.write('notes/early.md', 'early without memory\n');
+    const preMemorySha = await runGitInspect(repoDir, ['rev-parse', 'HEAD']);
+
+    await backend.write(MEMORY_INDEX_FILE, '# Memory v1\n');
+    await backend.write('notes/keep.md', 'line one\nline two\n\n');
+    await backend.write('notes/no-nl.md', 'no trailing newline');
+    const snapshotSha = await runGitInspect(repoDir, ['rev-parse', 'HEAD']);
+    const snapshotShort = snapshotSha.slice(0, 7);
+
+    await backend.write('notes/keep.md', 'modified without newline');
+    await backend.write('notes/no-nl.md', 'changed\n');
+    await backend.write('notes/later.md', 'added later\n');
+    await backend.delete('notes/early.md');
+    const headBeforeRevert = await runGitInspect(repoDir, ['rev-parse', 'HEAD']);
+    const countBeforeRevert = Number(await runGitInspect(repoDir, ['rev-list', '--count', 'HEAD']));
+
+    await expectMemoryErrorCode(backend.revertCommit('--exec=id'), 'invalid_path');
+    await expectMemoryErrorCode(backend.revertCommit('HEAD'), 'invalid_path');
+    await expectMemoryErrorCode(backend.revertCommit('deadbee'), 'not_found');
+
+    await expectMemoryErrorCode(
+      backend.revertCommit(preMemorySha, { path: MEMORY_INDEX_FILE }),
+      'invalid_path'
+    );
+    expect((await backend.read(MEMORY_INDEX_FILE)).content).toBe('# Memory v1\n');
+
+    expect(await backend.revertCommit(snapshotSha, { path: 'notes/keep.md' })).toEqual({
+      restoredFiles: 1,
+    });
+    expect((await backend.read('notes/keep.md')).content).toBe('line one\nline two\n\n');
+    expect(await runGitInspect(repoDir, ['log', '-1', '--format=%s'])).toBe(
+      `Restore notes/keep.md from ${snapshotShort}`
+    );
+    expect(await backend.revertCommit(snapshotSha, { path: 'notes/keep.md' })).toEqual({
+      restoredFiles: 0,
+    });
+
+    expect(await backend.revertCommit(snapshotSha, { path: 'notes/no-nl.md' })).toEqual({
+      restoredFiles: 1,
+    });
+    expect((await backend.read('notes/no-nl.md')).content).toBe('no trailing newline');
+
+    expect(await backend.revertCommit(snapshotSha, { path: 'notes/later.md' })).toEqual({
+      restoredFiles: 1,
+    });
+    expect(await backend.stat('notes/later.md')).toBeNull();
+    expect(await backend.revertCommit(snapshotSha, { path: 'notes/later.md' })).toEqual({
+      restoredFiles: 0,
+    });
+
+    expect(await runGitInspect(repoDir, ['rev-list', '--count', 'HEAD'])).toBe(
+      String(countBeforeRevert + 3)
+    );
+    expect(await runGitInspect(repoDir, ['rev-list', 'HEAD'])).toContain(headBeforeRevert);
+
+    await backend.write('notes/keep.md', 'dirty v2\n');
+    await backend.write('notes/extra.md', 'remove on whole restore\n');
+    await backend.delete('notes/no-nl.md');
+    const countBeforeWhole = Number(await runGitInspect(repoDir, ['rev-list', '--count', 'HEAD']));
+
+    const wholeResult = await backend.revertCommit(preMemorySha);
+    expect(wholeResult.restoredFiles).toBe(3);
+    expect((await backend.read('notes/early.md')).content).toBe('early without memory\n');
+    expect((await backend.read(MEMORY_INDEX_FILE)).content).toBe('# Memory v1\n');
+    expect(await backend.stat('notes/keep.md')).toBeNull();
+    expect(await backend.stat('notes/extra.md')).toBeNull();
+    expect(await runGitInspect(repoDir, ['log', '-1', '--format=%s'])).toBe(
+      `Restore repository from ${preMemorySha.slice(0, 7)}`
+    );
+    expect(Number(await runGitInspect(repoDir, ['rev-list', '--count', 'HEAD']))).toBe(
+      countBeforeWhole + 1
+    );
+
+    const symlinkTarget = path.join(await makeTempDir('lody-memory-sym-'), 'outside.txt');
+    await fs.writeFile(symlinkTarget, 'secret\n', 'utf8');
+    await fs.symlink(symlinkTarget, path.join(repoDir, 'evil-link.md'));
+    await runGitWrite(repoDir, ['add', 'evil-link.md']);
+    await runGitWrite(repoDir, ['commit', '--no-verify', '-m', 'Add symlink']);
+    const symlinkSha = await runGitInspect(repoDir, ['rev-parse', 'HEAD']);
+    await fs.unlink(path.join(repoDir, 'evil-link.md'));
+
+    await backend.write('notes/early.md', 'stay intact\n');
+    await expectMemoryErrorCode(
+      backend.revertCommit(symlinkSha, { path: 'evil-link.md' }),
+      'invalid_path'
+    );
+    await expectMemoryErrorCode(backend.revertCommit(symlinkSha), 'invalid_path');
+    expect((await backend.read('notes/early.md')).content).toBe('stay intact\n');
+
+    const hugePath = path.join(repoDir, 'huge.md');
+    await fs.writeFile(hugePath, 'x'.repeat(MEMORY_FILE_MAX_BYTES + 1), 'utf8');
+    await runGitWrite(repoDir, ['rm', '--cached', 'evil-link.md']);
+    await runGitWrite(repoDir, ['add', 'huge.md']);
+    await runGitWrite(repoDir, ['commit', '--no-verify', '-m', 'Add huge file']);
+    const hugeSha = await runGitInspect(repoDir, ['rev-parse', 'HEAD']);
+    await fs.unlink(hugePath);
+    await backend.write('notes/early.md', 'still intact\n');
+
+    await expectMemoryErrorCode(
+      backend.revertCommit(hugeSha, { path: 'huge.md' }),
+      'payload_too_large'
+    );
+    await expectMemoryErrorCode(backend.revertCommit(hugeSha), 'payload_too_large');
+    expect((await backend.read('notes/early.md')).content).toBe('still intact\n');
+  });
 });
 
 describe('MemoryRepoService', () => {
@@ -1046,5 +1221,192 @@ describe('MemoryRepoService', () => {
         OWNER_USER_ID
       )
     ).toBeNull();
+  });
+
+  it('serves getRepoInfo, listHistory, revertCommit, and deleteRepo with ownership and host guards', async () => {
+    const dataDir = await makeTempDir();
+    const repo = await LoroRepo.create({});
+    const clock = makeClock();
+    const cloud = createFakeCloudMemoryPort({
+      status: { available: true, provisioned: true },
+    });
+    const service = new MemoryRepoService({
+      repo,
+      workspaceId: WORKSPACE_ID,
+      machineId: MACHINE_ID,
+      userId: OWNER_USER_ID,
+      cloudMemory: cloud.port,
+      dataDir,
+      logger: silentLogger,
+      now: clock,
+    });
+
+    const localDoc = await service.createRepo(
+      {
+        id: 'local-hist',
+        name: 'Local History',
+        visibility: 'private',
+        initialFiles: { 'notes/doc.md': 'v1\n' },
+      },
+      OWNER_USER_ID
+    );
+    const cloudDoc = await service.createRepo(
+      {
+        id: 'cloud-hist',
+        name: 'Cloud History',
+        visibility: 'workspace',
+        storageKind: 'cloud',
+      },
+      OWNER_USER_ID
+    );
+    const flockHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(WORKSPACE_ID));
+    writeMemoryRepoToFlock(
+      flockHandle.flock,
+      createMemoryRepoDoc({
+        id: 'remote-hist',
+        name: 'Remote History',
+        ownerUserId: OWNER_USER_ID,
+        visibility: 'workspace',
+        storage: { kind: 'local', machineId: OTHER_MACHINE_ID },
+        createdAt: clock(),
+      })
+    );
+
+    const localInfo = MachineMemoryRepoResponseSchema.parse(
+      await service.handleRpc(
+        { action: 'getRepoInfo', workspaceId: WORKSPACE_ID, memoryId: localDoc.id },
+        OWNER_USER_ID
+      )
+    );
+    expect(localInfo.ok).toBe(true);
+    expect(localInfo.localPath).toBe(path.resolve(getMemoryRepoDir(localDoc.id, dataDir)));
+
+    const cloudInfo = await service.getRepoInfo(cloudDoc.id, MEMBER_USER_ID);
+    expect(cloudInfo.localPath).toBeUndefined();
+
+    const remoteInfo = await service.getRepoInfo('remote-hist', OWNER_USER_ID);
+    expect(remoteInfo.localPath).toBeUndefined();
+
+    await expectMemoryErrorCode(service.getRepoInfo(localDoc.id, MEMBER_USER_ID), 'access_denied');
+    await expectMemoryErrorCode(service.getRepoInfo('missing-repo', OWNER_USER_ID), 'not_found');
+
+    await service.writeFile(localDoc.id, OWNER_USER_ID, 'notes/doc.md', 'v2\n');
+    const historyReply = MachineMemoryRepoResponseSchema.parse(
+      await service.handleRpc(
+        {
+          action: 'listHistory',
+          workspaceId: WORKSPACE_ID,
+          memoryId: localDoc.id,
+          path: 'notes/doc.md',
+        },
+        OWNER_USER_ID
+      )
+    );
+    expect(historyReply.ok).toBe(true);
+    expect(historyReply.commits).toHaveLength(2);
+    const initialSha = historyReply.commits?.[1]?.sha ?? '';
+
+    const revertReply = MachineMemoryRepoResponseSchema.parse(
+      await service.handleRpc(
+        {
+          action: 'revertCommit',
+          workspaceId: WORKSPACE_ID,
+          memoryId: localDoc.id,
+          sha: initialSha,
+          path: 'notes/doc.md',
+        },
+        OWNER_USER_ID
+      )
+    );
+    expect(revertReply).toEqual({
+      type: 'machine/memory-repo',
+      ok: true,
+      restoredFiles: 1,
+    });
+    expect((await service.readFile(localDoc.id, OWNER_USER_ID, 'notes/doc.md')).content).toBe(
+      'v1\n'
+    );
+
+    expect(await service.listHistory(cloudDoc.id, OWNER_USER_ID)).toEqual([]);
+    await expectMemoryErrorCode(
+      service.revertCommit(cloudDoc.id, OWNER_USER_ID, initialSha),
+      'unavailable'
+    );
+    await expectMemoryErrorCode(service.listHistory('remote-hist', OWNER_USER_ID), 'unavailable');
+    await expectMemoryErrorCode(
+      service.revertCommit('remote-hist', OWNER_USER_ID, initialSha),
+      'unavailable'
+    );
+
+    await service.updateRepo({ memoryId: localDoc.id, isArchived: true }, OWNER_USER_ID);
+    await expectMemoryErrorCode(service.getRepoInfo(localDoc.id, OWNER_USER_ID), 'access_denied');
+    await expectMemoryErrorCode(
+      service.deleteRepo(localDoc.id, MEMBER_USER_ID, { deleteLocalFiles: true }),
+      'access_denied'
+    );
+    expect(await service.getRepoDoc(localDoc.id)).not.toBeNull();
+
+    const keptDir = getMemoryRepoDir(localDoc.id, dataDir);
+    const deleteKeep = MachineMemoryRepoResponseSchema.parse(
+      await service.handleRpc(
+        {
+          action: 'deleteRepo',
+          workspaceId: WORKSPACE_ID,
+          memoryId: localDoc.id,
+          deleteLocalFiles: false,
+        },
+        OWNER_USER_ID
+      )
+    );
+    expect(deleteKeep).toEqual({ type: 'machine/memory-repo', ok: true, deleted: true });
+    expect(await service.getRepoDoc(localDoc.id)).toBeNull();
+    expect((await fs.lstat(keptDir)).isDirectory()).toBe(true);
+
+    const removeDoc = await service.createRepo(
+      { id: 'local-remove', name: 'Local Remove', visibility: 'private' },
+      OWNER_USER_ID
+    );
+    await service.updateRepo({ memoryId: removeDoc.id, isArchived: true }, OWNER_USER_ID);
+    const removedDir = getMemoryRepoDir(removeDoc.id, dataDir);
+    const deleteRemove = await service.deleteRepo(removeDoc.id, OWNER_USER_ID, {
+      deleteLocalFiles: true,
+    });
+    expect(deleteRemove).toEqual({ deleted: true });
+    expect(await service.getRepoDoc(removeDoc.id)).toBeNull();
+    await expect(fs.lstat(removedDir)).rejects.toThrow();
+
+    await expectMemoryErrorCode(
+      service.deleteRepo('remote-hist', OWNER_USER_ID, { deleteLocalFiles: true }),
+      'unavailable'
+    );
+    expect(await service.getRepoDoc('remote-hist')).not.toBeNull();
+    expect(
+      await service.deleteRepo('remote-hist', OWNER_USER_ID, { deleteLocalFiles: false })
+    ).toEqual({
+      deleted: true,
+    });
+    expect(await service.getRepoDoc('remote-hist')).toBeNull();
+
+    const outsideTarget = await makeTempDir('lody-memory-symlink-repo-');
+    const symlinkRepoDir = getMemoryRepoDir('symlink-repo', dataDir);
+    await fs.mkdir(path.dirname(symlinkRepoDir), { recursive: true });
+    await fs.symlink(outsideTarget, symlinkRepoDir);
+    writeMemoryRepoToFlock(
+      flockHandle.flock,
+      createMemoryRepoDoc({
+        id: 'symlink-repo',
+        name: 'Symlink Repo',
+        ownerUserId: OWNER_USER_ID,
+        visibility: 'private',
+        storage: { kind: 'local', machineId: MACHINE_ID },
+        createdAt: clock(),
+      })
+    );
+    await expectMemoryErrorCode(
+      service.deleteRepo('symlink-repo', OWNER_USER_ID, { deleteLocalFiles: true }),
+      'invalid_path'
+    );
+    expect(await service.getRepoDoc('symlink-repo')).not.toBeNull();
+    expect((await fs.lstat(outsideTarget)).isDirectory()).toBe(true);
   });
 });

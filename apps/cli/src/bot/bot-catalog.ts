@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
@@ -76,6 +77,7 @@ export interface BotSessionBootstrap {
   readonly exposeBotTools: BotToolsExposure;
   readonly defaultMcpServerIds: readonly McpServerId[];
   readonly defaultMemory?: MemoryBinding;
+  readonly memoryFingerprint?: string;
   readonly bot: WorkspaceBot | null;
   readonly profile: BotProfile | null;
 }
@@ -85,9 +87,19 @@ const ORDINARY_SESSION_BOOTSTRAP: BotSessionBootstrap = Object.freeze({
   exposeBotTools: 'none',
   defaultMcpServerIds: [],
   defaultMemory: undefined,
+  memoryFingerprint: undefined,
   bot: null,
   profile: null,
 });
+
+/** Computes a stable SHA-256 fingerprint over bootstrapped `SOUL.md` and `MEMORY.md` contents. */
+export function computeMemoryBootstrapFingerprint(
+  bootstrap: MemoryPromptBootstrap | null | undefined
+): string {
+  return createHash('sha256')
+    .update(JSON.stringify([bootstrap?.soulMarkdown ?? null, bootstrap?.indexMarkdown ?? null]))
+    .digest('hex');
+}
 
 export type StrictWorkspaceBotReadResult =
   | { readonly ok: true; readonly bot: WorkspaceBot | null }
@@ -521,6 +533,36 @@ export async function pruneSettledCollabRequestsInRepo(
   });
 }
 
+/** Reads optional `SOUL.md`/`MEMORY.md` prompt text and fingerprint when ACP `systemPrompt` is supported. */
+export async function resolveOptionalMemorySystemPromptWithFingerprint(args: {
+  readonly readMemoryBootstrap?: MemoryBootstrapReader;
+  readonly memory: MemoryBinding | undefined;
+  readonly requesterUserId?: string;
+  readonly supportsSystemPrompt: () => Promise<boolean>;
+}): Promise<{ readonly systemPrompt?: string; readonly memoryFingerprint?: string }> {
+  const requester = args.requesterUserId?.trim();
+  if (!args.readMemoryBootstrap || !isLodyMemoryBinding(args.memory) || !requester) {
+    return {};
+  }
+  try {
+    if (!(await args.supportsSystemPrompt())) {
+      return {};
+    }
+    const bootstrap = await args.readMemoryBootstrap(args.memory, requester);
+    if (bootstrap === null) {
+      return {};
+    }
+    const systemPrompt = resolveMemorySystemPrompt(bootstrap);
+    return {
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      memoryFingerprint: computeMemoryBootstrapFingerprint(bootstrap),
+    };
+  } catch (error) {
+    reportIfWasmFault(error);
+    return {};
+  }
+}
+
 /** Reads optional `SOUL.md`/`MEMORY.md` prompt text for a non-Bot session when ACP `systemPrompt` is supported. */
 export async function resolveOptionalMemorySystemPrompt(args: {
   readonly readMemoryBootstrap?: MemoryBootstrapReader;
@@ -528,20 +570,7 @@ export async function resolveOptionalMemorySystemPrompt(args: {
   readonly requesterUserId?: string;
   readonly supportsSystemPrompt: () => Promise<boolean>;
 }): Promise<string | undefined> {
-  const requester = args.requesterUserId?.trim();
-  if (!args.readMemoryBootstrap || !isLodyMemoryBinding(args.memory) || !requester) {
-    return undefined;
-  }
-  try {
-    if (!(await args.supportsSystemPrompt())) {
-      return undefined;
-    }
-    const bootstrap = await args.readMemoryBootstrap(args.memory, requester);
-    return resolveMemorySystemPrompt(bootstrap);
-  } catch (error) {
-    reportIfWasmFault(error);
-    return undefined;
-  }
+  return (await resolveOptionalMemorySystemPromptWithFingerprint(args)).systemPrompt;
 }
 
 /**
@@ -624,6 +653,10 @@ export async function resolveBotSessionBootstrap(
       memoryBootstrap = null;
     }
   }
+  const memoryFingerprint =
+    !isCollabRequest && memoryBootstrap !== null
+      ? computeMemoryBootstrapFingerprint(memoryBootstrap)
+      : undefined;
   return {
     systemPrompt: resolveBotSystemPrompt('v1', profile, {
       contextKind,
@@ -637,6 +670,7 @@ export async function resolveBotSessionBootstrap(
         ? [...profile.mcpServerIds]
         : [],
     defaultMemory,
+    memoryFingerprint,
     bot,
     profile,
   };

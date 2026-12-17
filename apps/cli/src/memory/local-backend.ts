@@ -25,6 +25,7 @@ import {
   parseMemoryEntryMetadata,
   validateMemoryPrefix,
   validateMemoryRelativePath,
+  type MemoryRepoCommit,
   type MemoryRepoId,
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
@@ -45,6 +46,10 @@ const DEFAULT_GIT_TIMEOUT_MS = 30_000;
 const DEFAULT_GIT_MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT = 20;
 const MAX_SEARCH_LIMIT = 100;
+const DEFAULT_HISTORY_LIMIT = 20;
+const MAX_HISTORY_LIMIT = 50;
+const COMMIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
+const OBJECT_HASH_PATTERN = /^[0-9a-f]{40,64}$/i;
 const MAX_SEARCH_SNIPPET_LENGTH = 400;
 const MAX_LINE_COUNT_BONUS = 20;
 
@@ -86,6 +91,12 @@ interface ResolvedSafePath {
   readonly absPath: string;
   readonly exists: boolean;
   readonly stat: Stats | null;
+}
+
+interface ParsedLsTreeBlob {
+  readonly mode: '100644' | '100755';
+  readonly objectHash: string;
+  readonly path: string;
 }
 
 /** Options for constructing a `LocalFsMemoryBackend`. */
@@ -230,6 +241,52 @@ function assertWithinMaxBytes(byteLength: number, relPath: string): void {
   }
 }
 
+function assertValidCommitSha(sha: string): string {
+  if (!COMMIT_SHA_PATTERN.test(sha)) {
+    throw new MemoryRepoError('invalid_path', 'Invalid commit SHA');
+  }
+  return sha;
+}
+
+function parseLsTreeRecord(record: string): {
+  readonly mode: string;
+  readonly type: string;
+  readonly objectHash: string;
+  readonly path: string;
+} {
+  const tabIndex = record.indexOf('\t');
+  if (tabIndex === -1) {
+    throw new MemoryRepoError('unavailable', 'Unexpected git ls-tree output');
+  }
+  const header = record.slice(0, tabIndex).split(' ');
+  if (header.length !== 3) {
+    throw new MemoryRepoError('unavailable', 'Unexpected git ls-tree output');
+  }
+  const [mode, type, objectHash] = header;
+  const entryPath = record.slice(tabIndex + 1);
+  if (!mode || !type || !objectHash || !OBJECT_HASH_PATTERN.test(objectHash)) {
+    throw new MemoryRepoError('unavailable', 'Unexpected git ls-tree output');
+  }
+  return { mode, type, objectHash, path: entryPath };
+}
+
+function assertRegularTreeBlob(entry: {
+  readonly mode: string;
+  readonly type: string;
+  readonly objectHash: string;
+  readonly path: string;
+}): ParsedLsTreeBlob {
+  const relPath = assertValidRelativePath(entry.path);
+  if (entry.type !== 'blob' || (entry.mode !== '100644' && entry.mode !== '100755')) {
+    throw new MemoryRepoError('invalid_path', 'Only regular files can be restored');
+  }
+  return {
+    mode: entry.mode,
+    objectHash: entry.objectHash,
+    path: relPath,
+  };
+}
+
 async function readFileNoFollow(absPath: string): Promise<Buffer> {
   const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
   let handle: fs.FileHandle | undefined;
@@ -360,6 +417,223 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
     this.now = options.now ?? (() => Date.now());
     this.runGit = options.runGit ?? createDefaultGitRunner(options.logger);
     this.logger = options.logger;
+  }
+
+  /** Returns the resolved absolute path of this local memory repository directory. */
+  getLocalPath(): string {
+    return this.repoDir;
+  }
+
+  /** Lists Git commit history for the repository or a single validated relative file path. */
+  async listHistory(
+    options?: { readonly path?: string; readonly limit?: number },
+    signal?: AbortSignal
+  ): Promise<readonly MemoryRepoCommit[]> {
+    throwIfAborted(signal);
+    const relPath = options?.path !== undefined ? assertValidRelativePath(options.path) : undefined;
+    const rawLimit = options?.limit ?? DEFAULT_HISTORY_LIMIT;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(MAX_HISTORY_LIMIT, Math.max(1, Math.floor(rawLimit)))
+      : DEFAULT_HISTORY_LIMIT;
+
+    return await withRepoLock(this.repoDir, signal, async () => {
+      if (!(await this.hasGitDirUnlocked())) return [];
+      if (!(await this.hasHeadCommitUnlocked(signal))) return [];
+      const args = [
+        'log',
+        '--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%cI%x1e',
+        '-n',
+        String(limit),
+        ...(relPath !== undefined ? ['--', relPath] : []),
+      ];
+      const result = await this.execGit(args, signal);
+      if (result.code !== 0) {
+        throw new MemoryRepoError(
+          'unavailable',
+          result.stderr.trim() || 'Failed to read memory repository history'
+        );
+      }
+      const commits: MemoryRepoCommit[] = [];
+      for (const rawRecord of result.stdout.split('\x1e')) {
+        const record = rawRecord.trim();
+        if (!record) continue;
+        const parts = record.split('\x1f');
+        if (parts.length !== 6) continue;
+        const [sha, shortSha, message, authorName, authorEmail, timestamp] = parts;
+        if (
+          !sha ||
+          !shortSha ||
+          message === undefined ||
+          authorName === undefined ||
+          authorEmail === undefined ||
+          timestamp === undefined
+        ) {
+          continue;
+        }
+        commits.push({ sha, shortSha, message, authorName, authorEmail, timestamp });
+      }
+      return commits;
+    });
+  }
+
+  /** Restores a single file or the full repository from `sha` as a new forward commit. */
+  async revertCommit(
+    sha: string,
+    options?: { readonly path?: string },
+    signal?: AbortSignal
+  ): Promise<{ readonly restoredFiles: number }> {
+    throwIfAborted(signal);
+    const validatedSha = assertValidCommitSha(sha);
+    const relPath = options?.path !== undefined ? assertValidRelativePath(options.path) : undefined;
+    const shortSha = validatedSha.slice(0, 7);
+
+    return await withRepoLock(this.repoDir, signal, async () => {
+      if (!(await this.hasGitDirUnlocked())) {
+        throw new MemoryRepoError('not_found', 'Commit not found');
+      }
+      const verify = await this.execGit(
+        ['rev-parse', '--verify', '--quiet', `${validatedSha}^{commit}`],
+        signal
+      );
+      if (verify.code !== 0) {
+        throw new MemoryRepoError('not_found', 'Commit not found');
+      }
+      const commitSha = verify.stdout.trim() || validatedSha;
+
+      if (relPath !== undefined) {
+        const treeResult = await this.execGit(['ls-tree', '-z', commitSha, '--', relPath], signal);
+        if (treeResult.code !== 0) {
+          throw new MemoryRepoError(
+            'unavailable',
+            treeResult.stderr.trim() || 'Failed to inspect commit tree'
+          );
+        }
+        const matched = treeResult.stdout
+          .split('\0')
+          .filter((record) => record.length > 0)
+          .map(parseLsTreeRecord)
+          .find((record) => record.path === relPath);
+        if (!matched) {
+          if (relPath === MEMORY_INDEX_FILE) {
+            throw new MemoryRepoError('invalid_path', 'MEMORY.md cannot be deleted');
+          }
+          const deleted = await this.deleteUnlocked(relPath, undefined, signal, false);
+          if (!deleted.deleted) {
+            return { restoredFiles: 0 };
+          }
+          await this.commitPathsUnlocked([relPath], `Restore ${relPath} from ${shortSha}`, signal);
+          return { restoredFiles: 1 };
+        }
+        const blob = assertRegularTreeBlob(matched);
+        await this.assertBlobWithinMaxBytesUnlocked(blob.objectHash, relPath, signal);
+        const content = await this.readBlobContentUnlocked(blob.objectHash, relPath, signal);
+        const written = await this.writeUnlocked(
+          relPath,
+          content,
+          { mode: 'replace' },
+          signal,
+          false
+        );
+        if (!written.changed) {
+          return { restoredFiles: 0 };
+        }
+        await this.commitPathsUnlocked([relPath], `Restore ${relPath} from ${shortSha}`, signal);
+        return { restoredFiles: 1 };
+      }
+
+      const treeResult = await this.execGit(['ls-tree', '-r', '-z', commitSha], signal);
+      if (treeResult.code !== 0) {
+        throw new MemoryRepoError(
+          'unavailable',
+          treeResult.stderr.trim() || 'Failed to inspect commit tree'
+        );
+      }
+      const blobs = treeResult.stdout
+        .split('\0')
+        .filter((record) => record.length > 0)
+        .map((record) => assertRegularTreeBlob(parseLsTreeRecord(record)));
+      for (const blob of blobs) {
+        await this.assertBlobWithinMaxBytesUnlocked(blob.objectHash, blob.path, signal);
+      }
+      const targetContents = new Map<string, string>();
+      for (const blob of blobs) {
+        targetContents.set(
+          blob.path,
+          await this.readBlobContentUnlocked(blob.objectHash, blob.path, signal)
+        );
+      }
+
+      const currentEntries = await this.list(undefined, signal);
+      const touchedPaths = new Set<string>();
+      for (const entry of currentEntries) {
+        if (entry.kind !== 'file') continue;
+        if (entry.path === MEMORY_INDEX_FILE) continue;
+        if (targetContents.has(entry.path)) continue;
+        const deleted = await this.deleteUnlocked(entry.path, undefined, signal, false);
+        if (deleted.deleted) {
+          touchedPaths.add(entry.path);
+        }
+      }
+      for (const [targetPath, content] of targetContents) {
+        const written = await this.writeUnlocked(
+          targetPath,
+          content,
+          { mode: 'replace' },
+          signal,
+          false
+        );
+        if (written.changed) {
+          touchedPaths.add(targetPath);
+        }
+      }
+      if (touchedPaths.size > 0) {
+        await this.commitPathsUnlocked(
+          [...touchedPaths],
+          `Restore repository from ${shortSha}`,
+          signal
+        );
+      }
+      return { restoredFiles: touchedPaths.size };
+    });
+  }
+
+  /** Permanently removes the validated local repository directory without following symlinks. */
+  async removeLocalDirectory(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    const memoryId = path.basename(this.repoDir);
+    if (!isValidMemoryRepoId(memoryId)) {
+      throw new MemoryRepoError('invalid_path', `Invalid memory repository ID: ${memoryId}`);
+    }
+    await withRepoLock(this.repoDir, signal, async () => {
+      let dirStat: Stats;
+      try {
+        dirStat = await fs.lstat(this.repoDir);
+      } catch (error) {
+        if (isFsCode(error, 'ENOENT', 'ENOTDIR')) return;
+        throw new MemoryRepoError(
+          'unavailable',
+          `Failed to inspect memory repository: ${formatErrorMessage(error)}`
+        );
+      }
+      if (dirStat.isSymbolicLink()) {
+        throw new MemoryRepoError(
+          'invalid_path',
+          'Symbolic links are not permitted in Lody Memory'
+        );
+      }
+      if (!dirStat.isDirectory()) {
+        throw new MemoryRepoError(
+          'invalid_path',
+          'Memory repository root must be a real directory'
+        );
+      }
+      const realRoot = await fs.realpath(path.dirname(this.repoDir));
+      const realDir = await fs.realpath(this.repoDir);
+      if (realDir === realRoot || !realDir.startsWith(realRoot + path.sep)) {
+        throw new MemoryRepoError('invalid_path', 'Memory path escapes repository root');
+      }
+      await fs.rm(this.repoDir, { recursive: true, force: true });
+    });
   }
 
   /** Ensures the repository directory and `.git` exist, seeding missing initial files in one commit. */
@@ -1229,6 +1503,73 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
         initResult.stderr.trim() || 'Failed to initialize Lody Memory Git repository'
       );
     }
+  }
+
+  private async hasGitDirUnlocked(): Promise<boolean> {
+    let rootStat: Stats;
+    try {
+      rootStat = await fs.lstat(this.repoDir);
+    } catch (error) {
+      if (isFsCode(error, 'ENOENT', 'ENOTDIR')) return false;
+      throw new MemoryRepoError(
+        'unavailable',
+        `Failed to inspect memory repository: ${formatErrorMessage(error)}`
+      );
+    }
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new MemoryRepoError('invalid_path', 'Memory repository root must be a real directory');
+    }
+    try {
+      const gitStat = await fs.lstat(path.join(this.repoDir, '.git'));
+      if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) {
+        throw new MemoryRepoError(
+          'invalid_path',
+          'Memory repository .git must be a real directory'
+        );
+      }
+      return true;
+    } catch (error) {
+      if (isFsCode(error, 'ENOENT', 'ENOTDIR')) return false;
+      if (error instanceof MemoryRepoError) throw error;
+      throw new MemoryRepoError(
+        'unavailable',
+        `Failed to inspect memory repository .git directory: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  private async assertBlobWithinMaxBytesUnlocked(
+    objectHash: string,
+    relPath: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const sizeResult = await this.execGit(['cat-file', '-s', objectHash], signal);
+    if (sizeResult.code !== 0) {
+      throw new MemoryRepoError(
+        'unavailable',
+        sizeResult.stderr.trim() || `Failed to inspect blob for ${relPath}`
+      );
+    }
+    const trimmed = sizeResult.stdout.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new MemoryRepoError('unavailable', `Invalid blob size for ${relPath}`);
+    }
+    assertWithinMaxBytes(Number(trimmed), relPath);
+  }
+
+  private async readBlobContentUnlocked(
+    objectHash: string,
+    relPath: string,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const contentResult = await this.execGit(['cat-file', '-p', objectHash], signal);
+    if (contentResult.code !== 0) {
+      throw new MemoryRepoError(
+        'unavailable',
+        contentResult.stderr.trim() || `Failed to read blob for ${relPath}`
+      );
+    }
+    return contentResult.stdout;
   }
 
   private async hasHeadCommitUnlocked(signal?: AbortSignal): Promise<boolean> {

@@ -23,6 +23,7 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MemoryProviderLogo } from '@/components/settings/memory-provider-logo';
 import { useMemoryRepos } from '@/hooks/use-memory-catalog';
+import { useAppCapability } from '@/lib/app-platform';
 
 export interface MemoryBindingPickerProps {
   readonly value: MemoryBinding | null | undefined;
@@ -200,6 +201,7 @@ export function MemoryBindingPicker({
 }: MemoryBindingPickerProps) {
   const { t } = useTranslation();
   const { repos, usageByRepoId, loaded } = useMemoryRepos();
+  const cloudMemory = useAppCapability('cloudMemory');
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [creatingBusy, setCreatingBusy] = useState(false);
@@ -303,19 +305,21 @@ export function MemoryBindingPicker({
                 <span {...stylex.props(styles.rowBody)}>
                   <span {...stylex.props(styles.titleLine)}>
                     <span {...stylex.props(styles.name)}>{repo.name}</span>
-                    <Badge
-                      icon={
-                        isCloud ? (
-                          <Cloud {...stylex.props(styles.badgeIcon)} />
-                        ) : (
-                          <HardDrive {...stylex.props(styles.badgeIcon)} />
-                        )
-                      }
-                    >
-                      {isCloud
-                        ? t('memoryPicker.storageCloud', 'Cloud')
-                        : t('memoryPicker.storageLocal', 'Local')}
-                    </Badge>
+                    {cloudMemory || isCloud ? (
+                      <Badge
+                        icon={
+                          isCloud ? (
+                            <Cloud {...stylex.props(styles.badgeIcon)} />
+                          ) : (
+                            <HardDrive {...stylex.props(styles.badgeIcon)} />
+                          )
+                        }
+                      >
+                        {isCloud
+                          ? t('memoryPicker.storageCloud', 'Cloud')
+                          : t('memoryPicker.storageLocal', 'Local')}
+                      </Badge>
+                    ) : null}
                     {otherMachine ? (
                       <Badge tone="warning">
                         {t('memoryPicker.otherMachine', 'Other machine')}

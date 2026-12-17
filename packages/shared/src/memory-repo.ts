@@ -434,6 +434,19 @@ export const MemoryRepoStatusSchema = z
   })
   .strict();
 
+export const MemoryRepoCommitSchema = z
+  .object({
+    sha: z.string().regex(/^[0-9a-f]{7,40}$/i),
+    shortSha: z.string().min(1).max(16),
+    message: z.string(),
+    authorName: z.string(),
+    authorEmail: z.string(),
+    timestamp: z.string(),
+  })
+  .strict();
+
+export type MemoryRepoCommit = z.infer<typeof MemoryRepoCommitSchema>;
+
 const MemoryRepoIdSchema = z.string().regex(MEMORY_REPO_ID_PATTERN);
 const MemoryRepoPathSchema = z.string().min(1).max(MEMORY_MAX_PATH_LENGTH);
 const MemoryRepoPrefixSchema = z.string().max(MEMORY_MAX_PATH_LENGTH + 1);
@@ -546,6 +559,39 @@ export const MachineMemoryRepoRequestSchema = z.discriminatedUnion('action', [
       limit: z.number().int().positive().max(200).optional(),
     })
     .strict(),
+  z
+    .object({
+      action: z.literal('getRepoInfo'),
+      workspaceId: z.string().min(1),
+      memoryId: MemoryRepoIdSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('listHistory'),
+      workspaceId: z.string().min(1),
+      memoryId: MemoryRepoIdSchema,
+      path: MemoryRepoPathSchema.optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('revertCommit'),
+      workspaceId: z.string().min(1),
+      memoryId: MemoryRepoIdSchema,
+      sha: z.string().regex(/^[0-9a-f]{7,40}$/i),
+      path: MemoryRepoPathSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('deleteRepo'),
+      workspaceId: z.string().min(1),
+      memoryId: MemoryRepoIdSchema,
+      deleteLocalFiles: z.boolean().optional(),
+    })
+    .strict(),
 ]);
 
 export type MachineMemoryRepoRequest = z.infer<typeof MachineMemoryRepoRequestSchema>;
@@ -565,6 +611,9 @@ export const MachineMemoryRepoResponseSchema = z
     hits: z.array(MemoryRepoSearchHitSchema).optional(),
     migratedFiles: z.number().int().nonnegative().optional(),
     revision: z.number().int().nonnegative().optional(),
+    localPath: z.string().optional(),
+    commits: z.array(MemoryRepoCommitSchema).optional(),
+    restoredFiles: z.number().int().min(0).optional(),
   })
   .strict();
 

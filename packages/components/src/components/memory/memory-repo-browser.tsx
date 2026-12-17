@@ -5,6 +5,7 @@ import {
   validateMemoryRelativePath,
   type MachineId,
   type MachineMemoryRepoResponse,
+  type MemoryRepoCommit,
   type MemoryRepoDoc,
 } from '@lody/shared';
 import { Badge, Button, Input, Spinner, Textarea } from '@lody/ui';
@@ -20,19 +21,23 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { useAtomValue } from 'jotai';
 import {
   BookOpen,
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   FileText,
   Folder,
   FolderOpen,
   HardDrive,
+  History,
   Link2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Settings,
@@ -42,8 +47,20 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SkillMarkdownFallback } from '@/components/settings/skill-markdown';
 import { useMemoryRepoActions } from '@/hooks/use-memory-catalog';
+import { useAppCapability } from '@/lib/app-platform';
+import { isElectronRenderer } from '@/lib/electron';
+import { getIpcServices } from '@/lib/electron-ipc-client';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
+import { useWindowClipboard } from '@/lib/popup-window-context';
+import {
+  normalizeSessionFileActionPlatform,
+  resolveOpenFolderInFileManagerLabel,
+  resolveSessionFileActionAvailability,
+} from '@/lib/session-file-actions';
+import { toast } from '@/lib/toast';
 
 type MemoryRepoEntry = NonNullable<MachineMemoryRepoResponse['entries']>[number];
 type MemoryRepoSearchHit = NonNullable<MachineMemoryRepoResponse['hits']>[number];
@@ -153,6 +170,11 @@ function pickInitialFilePath(
   if (files.some((entry) => entry.path === MEMORY_SOUL_FILE)) return MEMORY_SOUL_FILE;
   if (files.some((entry) => entry.path === MEMORY_INDEX_FILE)) return MEMORY_INDEX_FILE;
   return files[0]?.path ?? null;
+}
+
+function formatCommitTimestamp(timestamp: string, locale: string): string {
+  const parsed = new Date(timestamp);
+  return Number.isNaN(parsed.getTime()) ? timestamp : parsed.toLocaleString(locale);
 }
 
 const RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
@@ -637,6 +659,97 @@ const styles = stylex.create({
   fullWidth: {
     width: '100%',
   },
+  historyPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    flexGrow: 1,
+    minWidth: 0,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
+  historyHeader: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    flexShrink: 0,
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    boxShadow: `inset 0 -1px 0 ${colors.separator}`,
+  },
+  historyHeaderLeft: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+  },
+  historyTitle: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  historyList: {
+    display: 'flex',
+    flexDirection: 'column',
+    flexGrow: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    padding: space[2],
+    gap: space[1],
+  },
+  historyRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.hoverFill,
+    },
+    boxShadow: `inset 0 -1px 0 ${colors.separator}`,
+  },
+  historyRowBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    flexGrow: 1,
+    flexBasis: '160px',
+    minWidth: 0,
+  },
+  historyMessage: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.label,
+    overflowWrap: 'anywhere',
+  },
+  historyMeta: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  historySha: {
+    fontFamily: MONO,
+  },
+  historyRowActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+    marginInlineStart: 'auto',
+  },
 });
 
 const dynamic = stylex.create({
@@ -656,8 +769,11 @@ export function MemoryRepoBrowser({
   active = true,
   onOpenRepoSettings,
 }: MemoryRepoBrowserProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const actions = useMemoryRepoActions();
+  const cloudMemory = useAppCapability('cloudMemory');
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const { copyTextToClipboard } = useWindowClipboard();
 
   const [entries, setEntries] = useState<MemoryRepoEntry[]>([]);
   const [listLoading, setListLoading] = useState(false);
@@ -685,10 +801,20 @@ export function MemoryRepoBrowser({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const [compactTreeOpen, setCompactTreeOpen] = useState(true);
+  const [localPath, setLocalPath] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyScope, setHistoryScope] = useState<'file' | 'all'>('all');
+  const [historyCommits, setHistoryCommits] = useState<readonly MemoryRepoCommit[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [confirmRevertSha, setConfirmRevertSha] = useState<string | null>(null);
+  const [revertingSha, setRevertingSha] = useState<string | null>(null);
 
   const listGenRef = useRef(0);
   const fileGenRef = useRef(0);
   const searchGenRef = useRef(0);
+  const infoGenRef = useRef(0);
+  const historyGenRef = useRef(0);
   const selectedPathRef = useRef<string | null>(null);
   const loadedFilePathRef = useRef<string | null>(null);
   const dirtyRef = useRef(false);
@@ -696,7 +822,9 @@ export function MemoryRepoBrowser({
   const lastInitialPathRef = useRef<string | undefined>(undefined);
   const scopeKeyRef = useRef('');
 
+  const isCloud = repo.storage.kind === 'cloud';
   const offline = !machineId || machineOnline === false;
+  const canViewHistory = !isCloud && !offline;
   const dirty = selectedPath !== null && loadedFilePath === selectedPath && draft !== loadedContent;
   selectedPathRef.current = selectedPath;
   loadedFilePathRef.current = loadedFilePath;
@@ -755,7 +883,11 @@ export function MemoryRepoBrowser({
   );
 
   const loadFiles = useCallback(
-    async (options?: { readonly preferredPath?: string | null; readonly reloadOpen?: boolean }) => {
+    async (options?: {
+      readonly preferredPath?: string | null;
+      readonly reloadOpen?: boolean;
+      readonly forceReloadOpen?: boolean;
+    }) => {
       if (!machineId) return;
       const gen = ++listGenRef.current;
       setListLoading(true);
@@ -793,6 +925,7 @@ export function MemoryRepoBrowser({
         }
         if (
           nextSelected !== loadedFilePathRef.current ||
+          options?.forceReloadOpen ||
           (options?.reloadOpen && !dirtyRef.current)
         ) {
           void openFile(nextSelected);
@@ -846,6 +979,14 @@ export function MemoryRepoBrowser({
       setConfirmingDelete(false);
       setDeleteBusy(false);
       setCollapsedDirs(new Set());
+      historyGenRef.current += 1;
+      setHistoryOpen(false);
+      setHistoryScope('all');
+      setHistoryCommits([]);
+      setHistoryLoading(false);
+      setHistoryError(null);
+      setConfirmRevertSha(null);
+      setRevertingSha(null);
     }
     if (!active || offline) {
       listGenRef.current += 1;
@@ -863,6 +1004,157 @@ export function MemoryRepoBrowser({
       void openFile(initialPath);
     }
   }, [active, fileEntries, initialPath, offline, openFile]);
+
+  useEffect(() => {
+    const gen = ++infoGenRef.current;
+    setLocalPath(null);
+    if (!active || !canViewHistory || !machineId) {
+      return undefined;
+    }
+    void actions
+      .getRepoInfo(machineId, { memoryId: repo.id })
+      .then((response) => {
+        if (infoGenRef.current !== gen) return;
+        setLocalPath(response.ok && response.localPath ? response.localPath : null);
+      })
+      .catch(() => {
+        if (infoGenRef.current === gen) setLocalPath(null);
+      });
+    return () => {
+      infoGenRef.current += 1;
+    };
+  }, [actions, active, canViewHistory, machineId, repo.id]);
+
+  const effectiveHistoryScope: 'file' | 'all' =
+    historyScope === 'file' && selectedPath ? 'file' : 'all';
+  const historyTargetPath = effectiveHistoryScope === 'file' ? selectedPath : null;
+
+  const loadHistory = useCallback(async () => {
+    if (!machineId || !canViewHistory) return;
+    const gen = ++historyGenRef.current;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    setConfirmRevertSha(null);
+    try {
+      const response = await actions.listHistory(machineId, {
+        memoryId: repo.id,
+        ...(historyTargetPath ? { path: historyTargetPath } : {}),
+        limit: 30,
+      });
+      if (historyGenRef.current !== gen) return;
+      setHistoryLoading(false);
+      if (!response.ok) {
+        setHistoryCommits([]);
+        setHistoryError(
+          response.error || t('memoryBrowser.historyLoadFailed', 'Could not load history.')
+        );
+        return;
+      }
+      setHistoryCommits(response.commits ?? []);
+    } catch (loadError) {
+      if (historyGenRef.current !== gen) return;
+      setHistoryLoading(false);
+      setHistoryCommits([]);
+      setHistoryError(
+        loadError instanceof Error
+          ? loadError.message
+          : t('memoryBrowser.historyLoadFailed', 'Could not load history.')
+      );
+    }
+  }, [actions, canViewHistory, historyTargetPath, machineId, repo.id, t]);
+
+  useEffect(() => {
+    if (!active || !canViewHistory || !historyOpen) {
+      historyGenRef.current += 1;
+      return;
+    }
+    void loadHistory();
+  }, [active, canViewHistory, historyOpen, loadHistory]);
+
+  const isElectron = isElectronRenderer();
+  const fileActionPlatform = normalizeSessionFileActionPlatform(
+    typeof window === 'undefined' ? undefined : window.__LODY_PLATFORM__?.os
+  );
+  const openFolderLabel = resolveOpenFolderInFileManagerLabel(fileActionPlatform, t);
+  const { localHost: canOpenLocalFolder } = resolveSessionFileActionAvailability({
+    isElectronRenderer: isElectron,
+    isLocalMachine: Boolean(localMachineId && machineId === localMachineId),
+    hasHostPath: Boolean(localPath),
+    hasFileProvider: false,
+  });
+
+  const handleCopyPath = useCallback(async () => {
+    if (!localPath) return;
+    try {
+      await copyTextToClipboard(localPath);
+      toast.success(t('memoryBrowser.pathCopied', 'Path copied'));
+    } catch {
+      toast.error(t('sessions.pathCopyFailed', 'Failed to copy path'));
+    }
+  }, [copyTextToClipboard, localPath, t]);
+
+  const handleOpenLocalFolder = useCallback(async () => {
+    if (!localPath || !canOpenLocalFolder) return;
+    const services = getIpcServices();
+    if (!services) {
+      toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
+      return;
+    }
+    try {
+      const result = await services.app.openLocalPath(localPath);
+      if (!result.opened) {
+        toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
+      }
+    } catch {
+      toast.error(t('sessions.openFolder.failed', 'Could not open that folder'));
+    }
+  }, [canOpenLocalFolder, localPath, t]);
+
+  const handleRevertCommit = useCallback(
+    async (sha: string) => {
+      if (!machineId || !canViewHistory || revertingSha) return;
+      const scope = scopeKeyRef.current;
+      const targetPath = historyTargetPath;
+      setRevertingSha(sha);
+      setHistoryError(null);
+      try {
+        const response = await actions.revertCommit(machineId, {
+          memoryId: repo.id,
+          sha,
+          ...(targetPath ? { path: targetPath } : {}),
+        });
+        if (scopeKeyRef.current !== scope) return;
+        setRevertingSha(null);
+        if (!response.ok) {
+          setHistoryError(
+            response.error || t('memoryBrowser.revertFailed', 'Could not restore snapshot.')
+          );
+          return;
+        }
+        setConfirmRevertSha(null);
+        setHistoryOpen(false);
+        setConflict(false);
+        setError(null);
+        setNotice(null);
+        dirtyRef.current = false;
+        toast.success(
+          targetPath
+            ? t('memoryBrowser.revertFileSuccess', 'Restored {{path}}', { path: targetPath })
+            : t('memoryBrowser.revertSuccess', 'Restored snapshot')
+        );
+        void loadFiles({ reloadOpen: true, forceReloadOpen: true });
+      } catch (revertError) {
+        if (scopeKeyRef.current !== scope) return;
+        setRevertingSha(null);
+        setHistoryError(
+          revertError instanceof Error
+            ? revertError.message
+            : t('memoryBrowser.revertFailed', 'Could not restore snapshot.')
+        );
+      }
+    },
+    [actions, canViewHistory, historyTargetPath, loadFiles, machineId, repo.id, revertingSha, t]
+  );
 
   const handleSave = useCallback(
     async (overwrite = false) => {
@@ -1190,10 +1482,12 @@ export function MemoryRepoBrowser({
       );
     });
 
-  const isCloud = repo.storage.kind === 'cloud';
   const canMutateSelected = selectedPath !== null && selectedPath !== MEMORY_INDEX_FILE;
   const trimmedSearch = searchQuery.trim();
   const showTreeBody = !compact || compactTreeOpen;
+  const copyPathLabel = t('sessions.copyPath', 'Copy path');
+  const historyLabel = t('memoryBrowser.history', 'History');
+  const dateLocale = toIntlLocaleOrEn(i18n.language);
 
   return (
     <div data-memory-browser="" {...stylex.props(styles.root, compact && styles.rootCompact)}>
@@ -1202,21 +1496,76 @@ export function MemoryRepoBrowser({
           <h3 {...stylex.props(styles.repoName)} title={repo.name}>
             {repo.name}
           </h3>
-          <Badge
-            icon={
-              isCloud ? (
-                <Cloud {...stylex.props(styles.badgeIcon)} />
-              ) : (
-                <HardDrive {...stylex.props(styles.badgeIcon)} />
-              )
-            }
-          >
-            {isCloud
-              ? t('memoryBrowser.storageCloud', 'Cloud')
-              : t('memoryBrowser.storageLocal', 'Local')}
-          </Badge>
+          {cloudMemory || isCloud ? (
+            <Badge
+              icon={
+                isCloud ? (
+                  <Cloud {...stylex.props(styles.badgeIcon)} />
+                ) : (
+                  <HardDrive {...stylex.props(styles.badgeIcon)} />
+                )
+              }
+            >
+              {isCloud
+                ? t('memoryBrowser.storageCloud', 'Cloud')
+                : t('memoryBrowser.storageLocal', 'Local')}
+            </Badge>
+          ) : null}
         </div>
         <div {...stylex.props(styles.headerActions)}>
+          {localPath ? (
+            <>
+              <Button
+                type="button"
+                size="mini"
+                variant="ghost"
+                icon
+                data-memory-copy-path=""
+                aria-label={copyPathLabel}
+                title={copyPathLabel}
+                onClick={() => void handleCopyPath()}
+              >
+                <Copy size={13} />
+              </Button>
+              {canOpenLocalFolder ? (
+                <Button
+                  type="button"
+                  size="mini"
+                  variant="ghost"
+                  icon
+                  data-memory-open-folder=""
+                  aria-label={openFolderLabel}
+                  title={openFolderLabel}
+                  onClick={() => void handleOpenLocalFolder()}
+                >
+                  <FolderOpen size={13} />
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+          {canViewHistory ? (
+            <Button
+              type="button"
+              size="mini"
+              variant={historyOpen ? 'secondary' : 'ghost'}
+              icon
+              data-memory-history-toggle=""
+              aria-pressed={historyOpen}
+              aria-label={historyLabel}
+              title={historyLabel}
+              onClick={() => {
+                setHistoryOpen((open) => {
+                  if (open) {
+                    setConfirmRevertSha(null);
+                    setHistoryError(null);
+                  }
+                  return !open;
+                });
+              }}
+            >
+              <History size={13} />
+            </Button>
+          ) : null}
           {onOpenRepoSettings ? (
             <Button
               type="button"
@@ -1493,7 +1842,168 @@ export function MemoryRepoBrowser({
               </div>
             ) : null}
 
-            {selectedPath ? (
+            {historyOpen && canViewHistory ? (
+              <div data-memory-history-panel="" {...stylex.props(styles.historyPanel)}>
+                <div {...stylex.props(styles.historyHeader)}>
+                  <div {...stylex.props(styles.historyHeaderLeft)}>
+                    <span {...stylex.props(styles.historyTitle)}>{historyLabel}</span>
+                    {selectedPath ? (
+                      <div role="tablist" {...stylex.props(styles.modeSwitch)}>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveHistoryScope === 'file'}
+                          onClick={() => {
+                            setHistoryScope('file');
+                            setConfirmRevertSha(null);
+                            setHistoryError(null);
+                          }}
+                          {...stylex.props(
+                            styles.modeButton,
+                            effectiveHistoryScope === 'file' && styles.modeButtonActive
+                          )}
+                        >
+                          {t('memoryBrowser.historyScopeFile', 'This file')}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveHistoryScope === 'all'}
+                          onClick={() => {
+                            setHistoryScope('all');
+                            setConfirmRevertSha(null);
+                            setHistoryError(null);
+                          }}
+                          {...stylex.props(
+                            styles.modeButton,
+                            effectiveHistoryScope === 'all' && styles.modeButtonActive
+                          )}
+                        >
+                          {t('memoryBrowser.historyScopeAll', 'All changes')}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div {...stylex.props(styles.editorActions)}>
+                    <Button
+                      type="button"
+                      size="mini"
+                      variant="ghost"
+                      icon
+                      disabled={historyLoading || Boolean(revertingSha)}
+                      aria-label={t('common.refresh', 'Refresh')}
+                      onClick={() => void loadHistory()}
+                    >
+                      <RefreshCw size={13} />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="mini"
+                      variant="ghost"
+                      icon
+                      disabled={Boolean(revertingSha)}
+                      aria-label={t('common.close', 'Close')}
+                      onClick={() => {
+                        setHistoryOpen(false);
+                        setConfirmRevertSha(null);
+                        setHistoryError(null);
+                      }}
+                    >
+                      <X size={13} />
+                    </Button>
+                  </div>
+                </div>
+                {historyError ? (
+                  <div role="alert" {...stylex.props(styles.banner, styles.bannerError)}>
+                    <span>{historyError}</span>
+                    <Button
+                      type="button"
+                      size="mini"
+                      variant="ghost"
+                      icon
+                      aria-label={t('common.close', 'Close')}
+                      onClick={() => setHistoryError(null)}
+                    >
+                      <X size={13} />
+                    </Button>
+                  </div>
+                ) : null}
+                <div {...stylex.props(styles.historyList)}>
+                  {historyLoading && historyCommits.length === 0 ? (
+                    <div {...stylex.props(styles.emptyState)}>
+                      <Spinner size="small" />
+                      <span>{t('common.loading', 'Loading...')}</span>
+                    </div>
+                  ) : historyCommits.length === 0 ? (
+                    <div {...stylex.props(styles.emptyState)}>
+                      <p>{t('memoryBrowser.historyEmpty', 'No commits yet.')}</p>
+                    </div>
+                  ) : (
+                    historyCommits.map((commit) => {
+                      const confirming = confirmRevertSha === commit.sha;
+                      const reverting = revertingSha === commit.sha;
+                      return (
+                        <div
+                          key={commit.sha}
+                          data-memory-commit={commit.sha}
+                          {...stylex.props(styles.historyRow)}
+                        >
+                          <div {...stylex.props(styles.historyRowBody)}>
+                            <span {...stylex.props(styles.historyMessage)}>{commit.message}</span>
+                            <span {...stylex.props(styles.historyMeta)}>
+                              <span {...stylex.props(styles.historySha)}>{commit.shortSha}</span>
+                              <span>·</span>
+                              <span>{formatCommitTimestamp(commit.timestamp, dateLocale)}</span>
+                            </span>
+                          </div>
+                          <div {...stylex.props(styles.historyRowActions)}>
+                            {confirming ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="mini"
+                                  variant="destructive"
+                                  data-memory-revert-confirm=""
+                                  disabled={Boolean(revertingSha)}
+                                  onClick={() => void handleRevertCommit(commit.sha)}
+                                >
+                                  {reverting ? <Spinner size="small" label={null} /> : null}
+                                  {t('memoryBrowser.confirmRestore', 'Confirm restore')}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="mini"
+                                  variant="ghost"
+                                  disabled={Boolean(revertingSha)}
+                                  onClick={() => setConfirmRevertSha(null)}
+                                >
+                                  {t('common.cancel', 'Cancel')}
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                type="button"
+                                size="mini"
+                                variant="ghost"
+                                data-memory-revert={commit.sha}
+                                disabled={Boolean(revertingSha)}
+                                onClick={() => {
+                                  setConfirmRevertSha(commit.sha);
+                                  setHistoryError(null);
+                                }}
+                              >
+                                <RotateCcw size={12} />
+                                {t('memoryBrowser.restore', 'Restore')}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            ) : selectedPath ? (
               <>
                 <div {...stylex.props(styles.editorHeader)}>
                   <div {...stylex.props(styles.editorPathGroup)}>

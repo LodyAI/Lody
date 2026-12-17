@@ -1277,16 +1277,25 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   };
 
   mocks.cloudMemory = false;
+  mocks.remote = true;
   await renderSetting(configureOrdinary);
   const row = container.querySelector<HTMLElement>('[data-lody-memory-row="team-notes"]');
   expect(row).not.toBeNull();
   expect(row?.textContent).toContain('Team notes');
-  expect(row?.textContent).toContain('Local · This Mac');
+  expect(row?.textContent).toContain('This Mac');
+  expect(row?.textContent).not.toContain('Local · This Mac');
   expect(row?.textContent).toContain('Shared');
   expect(row?.textContent).toContain('Helper Bot');
   expect(row?.textContent).toContain('🔍 Reviewer');
   expect(container.querySelector('[data-lody-memory-migrate="team-notes"]')).toBeNull();
   expect(recorded).toEqual([]);
+
+  mocks.remote = false;
+  await renderSetting(configureOrdinary);
+  const localOnlyRow = container.querySelector<HTMLElement>('[data-lody-memory-row="team-notes"]');
+  expect(localOnlyRow?.textContent).not.toContain('This Mac');
+  expect(localOnlyRow?.textContent).not.toContain('Local');
+  mocks.remote = true;
 
   mocks.cloudMemory = true;
   await renderSetting((store) => {
@@ -1300,6 +1309,8 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
       descriptor: { workspaceId: 'ws-1', contentMode: 'e2ee' } as never,
     });
   });
+  const encryptedRow = container.querySelector<HTMLElement>('[data-lody-memory-row="team-notes"]');
+  expect(encryptedRow?.textContent).toContain('Local · This Mac');
   const encryptedMigrate = container.querySelector<HTMLButtonElement>(
     '[data-lody-memory-migrate="team-notes"]'
   );
@@ -1376,12 +1387,20 @@ it('lists reachable Lody Memory repos in RoleMemoryPicker and selects a lody-mem
     '[data-lody-memory-option="cloud-shared"]'
   );
   expect(localOption).not.toBeNull();
-  expect(localOption?.textContent).toContain('Local');
+  expect(localOption?.textContent?.trim()).toBe('Local notebook');
   expect(cloudOption).not.toBeNull();
   expect(cloudOption?.textContent).toContain('Cloud');
   expect(container.querySelector('[data-lody-memory-option="local-other"]')).toBeNull();
   expect(container.textContent).not.toContain('Remote notebook');
   expect(container.textContent).not.toContain('Create or import a memory');
+
+  mocks.cloudMemory = true;
+  await act(async () => draw());
+  expect(
+    container.querySelector<HTMLButtonElement>('[data-lody-memory-option="local-here"]')
+      ?.textContent
+  ).toBe('Local notebookLocal');
+  mocks.cloudMemory = false;
 
   await act(async () => cloudOption!.click());
   expect(selected).toEqual({ providerId: LODY_MEMORY_PROVIDER_ID, memoryId: 'cloud-shared' });
@@ -1391,4 +1410,101 @@ it('lists reachable Lody Memory repos in RoleMemoryPicker and selects a lody-mem
   expect(selectedOption?.getAttribute('aria-pressed')).toBe('true');
   expect(selectedOption?.parentElement?.textContent).toContain('Linked');
   expect(selectedOption?.parentElement?.querySelector('button:last-of-type svg')).not.toBeNull();
+});
+
+it('expands archived Lody Memory repos to restore or permanently delete with local files', async () => {
+  const archivedA = makeMemoryRepo({
+    id: 'archived-a',
+    name: 'Old notes',
+    description: 'Retired scratchpad',
+    isArchived: true,
+    storage: { kind: 'local', machineId: localId },
+  });
+  const archivedB = makeMemoryRepo({
+    id: 'archived-b',
+    name: 'Temp dump',
+    isArchived: true,
+    storage: { kind: 'local', machineId: localId },
+  });
+  const foreignArchived = makeMemoryRepo({
+    id: 'archived-other',
+    name: 'Teammate archive',
+    ownerUserId: 'user-2',
+    visibility: 'workspace',
+    isArchived: true,
+    storage: { kind: 'local', machineId: localId },
+  });
+  mocks.machines.set(localId, {
+    ...machine(localId, 'This Mac'),
+    protocolCapabilities: { memoryProviders: MEMORY_REPOS_PROTOCOL_VERSION },
+  });
+  mocks.catalog = {
+    ...EMPTY_WORKSPACE_CATALOG,
+    memoryRepos: [archivedA, archivedB, foreignArchived],
+    bots: [],
+    roles: [],
+    loaded: true,
+  };
+  const recorded: Array<{ machineId: MachineId; request: MachineMemoryRepoRequest }> = [];
+  mocks.requestMemoryRepo.mockImplementation(async (machineId, request) => {
+    recorded.push({ machineId, request });
+    return { type: 'machine/memory-repo', ok: true, deleted: true };
+  });
+
+  await renderSetting((store) => {
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+    store.set(workspaceContentModeAtom, null);
+  });
+
+  const toggle = container.querySelector<HTMLButtonElement>('[data-lody-memory-archived-toggle]');
+  expect(toggle).not.toBeNull();
+  expect(toggle?.textContent).toContain('Archived (2)');
+  expect(container.querySelector('[data-lody-memory-archived-row="archived-a"]')).toBeNull();
+
+  await act(async () => toggle!.click());
+  expect(container.querySelector('[data-lody-memory-archived-row="archived-a"]')).not.toBeNull();
+  expect(container.querySelector('[data-lody-memory-archived-row="archived-b"]')).not.toBeNull();
+  expect(container.querySelector('[data-lody-memory-archived-row="archived-other"]')).toBeNull();
+
+  const restoreBtn = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-restore="archived-a"]'
+  );
+  await act(async () => restoreBtn!.click());
+  expect(recorded).toContainEqual({
+    machineId: localId,
+    request: {
+      action: 'updateRepo',
+      workspaceId: 'ws-1',
+      memoryId: 'archived-a',
+      isArchived: false,
+    },
+  });
+
+  const deleteBtn = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-delete="archived-b"]'
+  );
+  await act(async () => deleteBtn!.click());
+  const filesCheckbox = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-delete-files]'
+  );
+  expect(filesCheckbox).not.toBeNull();
+  expect(filesCheckbox?.getAttribute('aria-checked')).toBe('false');
+  await act(async () => filesCheckbox!.click());
+  expect(filesCheckbox?.getAttribute('aria-checked')).toBe('true');
+
+  const confirmBtn = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-delete-confirm]'
+  );
+  await act(async () => confirmBtn!.click());
+  expect(recorded).toContainEqual({
+    machineId: localId,
+    request: {
+      action: 'deleteRepo',
+      workspaceId: 'ws-1',
+      memoryId: 'archived-b',
+      deleteLocalFiles: true,
+    },
+  });
 });

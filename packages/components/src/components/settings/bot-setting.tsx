@@ -400,7 +400,7 @@ export function BotSettingView({
               label={t('bot.newConversation', 'New chat')}
               helper={t(
                 'settings.bot.newConversationHelper',
-                'Create a fresh underlying conversation while keeping your assistant’s name, avatar, prompt, and agent configuration.'
+                'Create a fresh underlying conversation while keeping your Bot’s name, avatar, SOUL.md, memory, and agent configuration.'
               )}
             >
               <Button

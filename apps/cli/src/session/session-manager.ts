@@ -276,6 +276,7 @@ export interface ISession {
     agentType: AgentType;
   };
   getMemoryBinding?(): SessionConfig['memory'];
+  getMemoryBootstrapFingerprint?(): string | undefined;
   getMcpServerIds?(): Readonly<SessionConfig['mcpServerIds']>;
   getMcpMount?(): SessionMcpMount | undefined;
   getWorkdir(): string;
