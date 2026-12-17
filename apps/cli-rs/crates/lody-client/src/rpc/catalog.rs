@@ -1,7 +1,6 @@
 //! Catalog, workspace, project, agent, and session-list runtime RPC handlers.
 
-use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
-use crate::commands::is_precondition_failed;
+use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::error::map_client_err;
 use crate::rooms::{
     flock_delete, flock_key, flock_put, json_from_wire_value, session_doc_id, wire_value_from_json,
@@ -18,18 +17,17 @@ use lody_mobile_projection::{
     session_deletion_blocked, session_deletion_targets, session_present,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::WireValue;
+use loro_repo_client::ReadMode;
 use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
-use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, WritePrecondition};
-use loro_repo_client::{Namespace, ReadMode};
+use loro_repo_client::loro_repo_types::{FlockOp, WireValue};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{best_effort_feature_rpc, decode_params, encode_result, require_writable};
+use super::{
+    best_effort_feature_rpc, decode_params, encode_result, require_writable, resolve_s1_ctx,
+};
 use crate::util::random_uuid_v4;
-
-const S1_META_CAS_RETRIES: usize = 8;
 
 fn validate_non_empty_session_id(session_id: &str) -> PortResult<()> {
     if session_id.trim().is_empty() {
@@ -41,24 +39,11 @@ fn validate_non_empty_session_id(session_id: &str) -> PortResult<()> {
     Ok(())
 }
 
-async fn resolve_workspace_ctx(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
-) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceCatalogCoordinator>)> {
-    let Some(ws) = effective_workspace else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid_params: workspaceId is required",
-        ));
-    };
-    runtime.ensure_s1_workspace(&ws).await
-}
-
 pub(super) async fn handle_request_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let pull_once = !runtime.read_only_offline();
     coord.request_catalog(pull_once).await?;
     Ok(json!({}))
@@ -78,45 +63,30 @@ pub(super) async fn handle_rename_session(
             "invalid_session: title must be between 1 and 200 characters",
         ));
     }
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let ops = vec![
-            set_doc_meta_field(&doc_id, "title", wire_value_from_json(&json!(trimmed))?),
-            set_doc_meta_field(
-                &doc_id,
-                "titleSource",
-                wire_value_from_json(&json!("user"))?,
-            ),
-        ];
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+    coord
+        .mutate_meta_cas("renameSession", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
+                ));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            let ops = vec![
+                set_doc_meta_field(&doc_id, "title", wire_value_from_json(&json!(trimmed))?),
+                set_doc_meta_field(
+                    &doc_id,
+                    "titleSource",
+                    wire_value_from_json(&json!("user"))?,
+                ),
+            ];
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "renameSession exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_pin_session(
@@ -126,42 +96,27 @@ pub(super) async fn handle_pin_session(
 ) -> PortResult<Value> {
     let parsed: PinSessionParams = decode_params("pinSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let ops = vec![set_doc_meta_field(
-            &doc_id,
-            "isPinned",
-            wire_value_from_json(&json!(parsed.pinned))?,
-        )];
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+    coord
+        .mutate_meta_cas("pinSession", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
+                ));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            let ops = vec![set_doc_meta_field(
+                &doc_id,
+                "isPinned",
+                wire_value_from_json(&json!(parsed.pinned))?,
+            )];
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "pinSession exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_archive_session(
@@ -171,61 +126,44 @@ pub(super) async fn handle_archive_session(
 ) -> PortResult<Value> {
     let parsed: ArchiveSessionParams = decode_params("archiveSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-
-        let target_ids = if parsed.archived {
-            lifecycle_session_ids(&meta_rows, &parsed.session_id)
-        } else {
-            vec![parsed.session_id.clone()]
-        };
-
-        let mut ops = Vec::with_capacity(target_ids.len() * 2);
-        for id in target_ids {
-            let target_doc = session_doc_id(&SessionId(id));
-            ops.push(set_doc_meta_field(
-                &target_doc,
-                "isArchived",
-                wire_value_from_json(&json!(parsed.archived))?,
-            ));
-            if parsed.archived {
-                ops.push(set_doc_meta_field(
-                    &target_doc,
-                    "status",
-                    wire_value_from_json(&json!({ "type": "idle" }))?,
+    coord
+        .mutate_meta_cas("archiveSession", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
                 ));
             }
-        }
+            let target_ids = if parsed.archived {
+                lifecycle_session_ids(meta_rows, &parsed.session_id)
+            } else {
+                vec![parsed.session_id.clone()]
+            };
 
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+            let mut ops = Vec::with_capacity(target_ids.len() * 2);
+            for id in target_ids {
+                let target_doc = session_doc_id(&SessionId(id));
+                ops.push(set_doc_meta_field(
+                    &target_doc,
+                    "isArchived",
+                    wire_value_from_json(&json!(parsed.archived))?,
+                ));
+                if parsed.archived {
+                    ops.push(set_doc_meta_field(
+                        &target_doc,
+                        "status",
+                        wire_value_from_json(&json!({ "type": "idle" }))?,
+                    ));
+                }
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "archiveSession exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_delete_session(
@@ -235,7 +173,7 @@ pub(super) async fn handle_delete_session(
 ) -> PortResult<Value> {
     let parsed: DeleteSessionParams = decode_params("deleteSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
 
     let expected_ids: Option<BTreeSet<String>> = if parsed.session_ids.is_empty() {
         None
@@ -243,59 +181,44 @@ pub(super) async fn handle_delete_session(
         Some(parsed.session_ids.iter().cloned().collect())
     };
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        let projected = project_rows(&meta_rows, "meta", &CatalogLabels::default());
-        if !projected.sessions.iter().any(|s| s.id == parsed.session_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let targets = session_deletion_targets(&projected.sessions, &parsed.session_id);
-        if session_deletion_blocked(&targets) {
-            return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
-        }
-        let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
-        if let Some(ref expected) = expected_ids {
-            let actual: BTreeSet<String> = target_ids.iter().cloned().collect();
-            if &actual != expected {
+    let target_ids = coord
+        .mutate_meta_cas("deleteSession", |meta_rows| {
+            let projected = project_rows(meta_rows, "meta", &CatalogLabels::default());
+            if !projected.sessions.iter().any(|s| s.id == parsed.session_id) {
                 return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "session_delete_targets_changed",
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
                 ));
             }
-        }
-
-        let ops: Vec<FlockOp> = target_ids
-            .iter()
-            .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
-            .collect();
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return encode_result(
-                    "deleteSession",
-                    DeleteSessionResult {
-                        session_ids: target_ids,
-                    },
-                );
+            let targets = session_deletion_targets(&projected.sessions, &parsed.session_id);
+            if session_deletion_blocked(&targets) {
+                return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
+            let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
+            if let Some(ref expected) = expected_ids {
+                let actual: BTreeSet<String> = target_ids.iter().cloned().collect();
+                if &actual != expected {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "session_delete_targets_changed",
+                    ));
+                }
             }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "deleteSession exceeded CAS retry budget",
-    ))
+            let ops: Vec<FlockOp> = target_ids
+                .iter()
+                .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
+                .collect();
+            Ok((ops, target_ids))
+        })
+        .await?;
+
+    encode_result(
+        "deleteSession",
+        DeleteSessionResult {
+            session_ids: target_ids,
+        },
+    )
 }
 
 pub(super) async fn handle_restore_sessions(
@@ -316,85 +239,66 @@ pub(super) async fn handle_mark_session_read(
 ) -> PortResult<Value> {
     let parsed: MarkSessionReadParams = decode_params("markSessionRead", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
     let now_ms = runtime.clock().now_epoch_ms().as_u64();
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let fields = doc_fields_from_meta(&meta_rows, &doc_id);
-        let current_read = fields.get("lastReadAt").and_then(Value::as_f64);
-        let last_msg = fields.get("lastMessageAt").and_then(Value::as_f64);
-
-        let requested_read = match &parsed.last_read_at {
-            Some(num) => num
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .map(|_| Value::Number(num.clone())),
-            None if parsed.seen_failed_user_msg_id.is_none() => {
-                let fallback = last_msg.map_or(now_ms as f64, |m| m.max(now_ms as f64));
-                let fallback_u64 = fallback.max(0.0).round() as u64;
-                Some(json!(fallback_u64))
-            }
-            None => None,
-        };
-
-        let mut ops = Vec::new();
-        if let Some(target_val) = requested_read {
-            let target_f = target_val.as_f64().unwrap_or(0.0);
-            if current_read.is_none_or(|cur| cur < target_f) {
-                ops.push(set_doc_meta_field(
-                    &doc_id,
-                    "lastReadAt",
-                    wire_value_from_json(&target_val)?,
+    coord
+        .mutate_meta_cas("markSessionRead", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
                 ));
             }
-        }
-        if let Some(ref seen_id) = parsed.seen_failed_user_msg_id {
-            let trimmed = seen_id.trim();
-            if !trimmed.is_empty() {
-                let current_seen = fields
-                    .get("lastSeenFailedUserMsgId")
-                    .and_then(Value::as_str);
-                if current_seen != Some(trimmed) {
+            let fields = doc_fields_from_meta(meta_rows, &doc_id);
+            let current_read = fields.get("lastReadAt").and_then(Value::as_f64);
+            let last_msg = fields.get("lastMessageAt").and_then(Value::as_f64);
+
+            let requested_read = match &parsed.last_read_at {
+                Some(num) => num
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|_| Value::Number(num.clone())),
+                None if parsed.seen_failed_user_msg_id.is_none() => {
+                    let fallback = last_msg.map_or(now_ms as f64, |m| m.max(now_ms as f64));
+                    let fallback_u64 = fallback.max(0.0).round() as u64;
+                    Some(json!(fallback_u64))
+                }
+                None => None,
+            };
+
+            let mut ops = Vec::new();
+            if let Some(target_val) = requested_read {
+                let target_f = target_val.as_f64().unwrap_or(0.0);
+                if current_read.is_none_or(|cur| cur < target_f) {
                     ops.push(set_doc_meta_field(
                         &doc_id,
-                        "lastSeenFailedUserMsgId",
-                        wire_value_from_json(&json!(trimmed))?,
+                        "lastReadAt",
+                        wire_value_from_json(&target_val)?,
                     ));
                 }
             }
-        }
-
-        if ops.is_empty() {
-            return Ok(json!({}));
-        }
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+            if let Some(ref seen_id) = parsed.seen_failed_user_msg_id {
+                let trimmed = seen_id.trim();
+                if !trimmed.is_empty() {
+                    let current_seen = fields
+                        .get("lastSeenFailedUserMsgId")
+                        .and_then(Value::as_str);
+                    if current_seen != Some(trimmed) {
+                        ops.push(set_doc_meta_field(
+                            &doc_id,
+                            "lastSeenFailedUserMsgId",
+                            wire_value_from_json(&json!(trimmed))?,
+                        ));
+                    }
+                }
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "markSessionRead exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_mark_session_unread(
@@ -404,50 +308,35 @@ pub(super) async fn handle_mark_session_unread(
 ) -> PortResult<Value> {
     let parsed: MarkSessionUnreadParams = decode_params("markSessionUnread", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let fields = doc_fields_from_meta(&meta_rows, &doc_id);
-        let target: Value = match fields.get("lastMessageAt").and_then(Value::as_u64) {
-            Some(ts) => json!(ts.saturating_sub(1)),
-            None => match fields.get("lastMessageAt").and_then(Value::as_f64) {
-                Some(ts) if ts.is_finite() => json!((ts - 1.0).max(0.0)),
-                _ => json!(0),
-            },
-        };
-        let ops = vec![set_doc_meta_field(
-            &doc_id,
-            "lastReadAt",
-            wire_value_from_json(&target)?,
-        )];
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+    coord
+        .mutate_meta_cas("markSessionUnread", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
+                ));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            let fields = doc_fields_from_meta(meta_rows, &doc_id);
+            let target: Value = match fields.get("lastMessageAt").and_then(Value::as_u64) {
+                Some(ts) => json!(ts.saturating_sub(1)),
+                None => match fields.get("lastMessageAt").and_then(Value::as_f64) {
+                    Some(ts) if ts.is_finite() => json!((ts - 1.0).max(0.0)),
+                    _ => json!(0),
+                },
+            };
+            let ops = vec![set_doc_meta_field(
+                &doc_id,
+                "lastReadAt",
+                wire_value_from_json(&target)?,
+            )];
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "markSessionUnread exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_creation_options(
@@ -456,7 +345,7 @@ pub(super) async fn handle_creation_options(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreationOptionsParams = decode_params("creationOptions", params)?;
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let user_id = runtime.resolved_user_id().await;
     let include_offline = parsed.include_offline.unwrap_or(false);
@@ -488,7 +377,7 @@ pub(super) async fn handle_local_projects(
 ) -> PortResult<Value> {
     let action = params.get("action").and_then(Value::as_str);
     if action.is_none() {
-        let (ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+        let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
         let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
         let user_id = runtime.resolved_user_id().await.unwrap_or_default();
         let is_e2ee = runtime.is_workspace_e2ee(&ws);
@@ -510,7 +399,7 @@ pub(super) async fn handle_local_projects(
     match parsed {
         LocalProjectsParams::Cancel { .. } => Ok(json!({ "outcome": "cancelled" })),
         LocalProjectsParams::Machines { user_id, .. } => {
-            let (ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+            let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
             let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
             let resolved_user = match user_id {
                 Some(id) => id,
@@ -531,7 +420,7 @@ pub(super) async fn handle_local_projects(
             }))
         }
         action => {
-            let (ws, _, _) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+            let (ws, _, _) = resolve_s1_ctx(runtime, effective_workspace).await?;
             let (mid, outcome, mut request) = match action {
                 LocalProjectsParams::Roots { machine_id, .. } => (
                     machine_id,
@@ -610,7 +499,7 @@ pub(super) async fn handle_project_groups(
     params: Value,
 ) -> PortResult<Value> {
     let _parsed: ProjectGroupsParams = decode_params("projectGroups", params)?;
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let result = build_project_groups(&snap.workspace_rows, &snap.machine_rows);
     encode_result("projectGroups", result)
@@ -635,7 +524,7 @@ pub(super) async fn handle_agent_providers(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     if params
         .get("action")
@@ -676,7 +565,7 @@ pub(super) async fn handle_agent_roles(
         Some(id) => id,
         None => runtime.resolved_user_id().await.unwrap_or_default(),
     };
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snapshot = |snap: &crate::catalog_sync::CatalogSyncSnapshot| {
         build_agent_role_snapshot(
             &snap.workspace_rows,
@@ -1098,7 +987,7 @@ pub(super) async fn handle_mcp_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let result = build_mcp_catalog(&snap.workspace_rows, snap.workspace_synced);
     encode_result("mcpCatalog", result)
@@ -1123,7 +1012,7 @@ pub(super) async fn handle_agent_provider_operation(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (ws, _ns, _coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (ws, _ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let config = match config_id {
         Some(id) => super::read_machine_rows(runtime, &ws, &machine_id)
             .await
@@ -1915,7 +1804,7 @@ async fn read_provider_target(
         Some(id) => Some(id),
         None => runtime.resolved_user_id().await,
     };
-    let (ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let fields = doc_fields_from_meta(&snap.meta_rows, &format!("machine-{machine_id}"));
     if fields.is_empty() {

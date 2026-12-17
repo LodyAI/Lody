@@ -992,6 +992,7 @@
   "archive.deleteConfirm.description.codeSession": "이 세션이 삭제되며, 머신에 있는 세션 브랜치의 worktree 디렉터리도 제거됩니다.",
   "archive.deleteConfirm.title": "영구 삭제할까요?",
   "archive.deleteFailed": "세션을 영구 삭제하지 못했습니다",
+  "archive.saveFailed": "보관 상태를 디스크에 저장할 수 없습니다",
   "archive.empty": "보관된 세션 없음",
   "archive.emptyDescription": "보관한 세션이 여기에 표시됩니다.",
   "archive.emptySearch": "일치하는 보관된 세션 없음",

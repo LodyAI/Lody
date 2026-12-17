@@ -992,6 +992,7 @@
   "archive.deleteConfirm.description.codeSession": "Cela supprimera la session et retirera le répertoire worktree de la branche de session sur votre machine.",
   "archive.deleteConfirm.title": "Supprimer définitivement ?",
   "archive.deleteFailed": "Échec de la suppression définitive de la session",
+  "archive.saveFailed": "Impossible d’enregistrer l’archive sur le disque",
   "archive.empty": "Aucune session archivée",
   "archive.emptyDescription": "Les sessions que vous archivez apparaîtront ici.",
   "archive.emptySearch": "Aucune session archivée correspondante",

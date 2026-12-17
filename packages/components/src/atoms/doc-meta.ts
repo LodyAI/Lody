@@ -8,6 +8,7 @@ import type { LoroRepo } from 'loro-repo';
 import {
   isLoroRepoDocDeleted,
   resolveSessionLogicalParentId,
+  resolveSessionOperationTargetsFromMetas,
   resolveSessionPullRequests,
   getSessionRoomId,
   isAgentConfigDocRoomId,
@@ -330,13 +331,58 @@ export const sessionMetaIdentityAtomFamily = atomFamily((sessionId: SessionId) =
  * The ready projection for `repo`, or null while it bootstraps or belongs to
  * another runtime. Lets runtime startup readers skip a second full meta scan.
  */
-export function readReadyDocMetaCache(
-  store: Pick<JotaiStore, 'get'>,
-  repo: LoroRepo
-): DocMetaCacheSnapshot | null {
+export function readReadyDocMetaCache(store: Pick<JotaiStore, 'get'>, repo: LoroRepo) {
   const scope = store.get(docMetaCacheScopeAtom);
   if (!scope?.ready || scope.runtime.repo !== repo) return null;
   return { sessions: store.get(sessionMetaCacheAtom), machines: store.get(machineMetaCacheAtom) };
+}
+
+/**
+ * Resolves `archive-tree` targets from the ready `sessionMetaCacheAtom` scoped
+ * to `runtime`, falling back to `runtime.readSessionOperationTargets`.
+ * Restricted to status-view and undo flows; Archive uses `readRepoArchiveTreeTargets`.
+ */
+export async function readWarmArchiveTreeTargets(
+  store: Pick<JotaiStore, 'get'>,
+  runtime: WorkspaceRuntime,
+  sessionId: SessionId
+): Promise<readonly [SessionMeta, ...SessionMeta[]]> {
+  const cached = readReadyDocMetaCache(store, runtime.repo);
+  if (cached && cached.sessions[getSessionRoomId(sessionId)]) {
+    try {
+      return resolveSessionOperationTargetsFromMetas(
+        Object.values(cached.sessions),
+        sessionId,
+        'archive-tree'
+      );
+    } catch {
+      /* Fall back to Repo snapshot if cache lookup fails. */
+    }
+  }
+  return runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+}
+
+const repoArchiveTreeTargetsBrand: unique symbol = Symbol('RepoArchiveTreeTargets');
+
+/** Ready Repo `archive-tree` snapshot bound to its runtime and root session. */
+export type RepoArchiveTreeTargets = {
+  readonly [repoArchiveTreeTargetsBrand]: true;
+  readonly runtime: WorkspaceRuntime;
+  readonly rootId: SessionId;
+  readonly targets: readonly [SessionMeta, ...SessionMeta[]];
+};
+
+/** Reads one ready Repo `archive-tree` snapshot for immediate no-dialog archive reuse. */
+export async function readRepoArchiveTreeTargets(
+  runtime: WorkspaceRuntime,
+  sessionId: SessionId
+): Promise<RepoArchiveTreeTargets> {
+  return {
+    [repoArchiveTreeTargetsBrand]: true,
+    runtime,
+    rootId: sessionId,
+    targets: await runtime.readSessionOperationTargets(sessionId, 'archive-tree'),
+  };
 }
 
 /** Background readers can share an active bootstrap for this same Repo. */
