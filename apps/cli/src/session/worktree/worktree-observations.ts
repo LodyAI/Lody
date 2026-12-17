@@ -63,6 +63,10 @@ const optionalFile = <A, B>(program: Effect.Effect<A, PlatformError.PlatformErro
     })
   );
 
+export interface WorktreeInfoOptions {
+  readonly allowBrokenSubmodules?: boolean;
+}
+
 export class WorktreeObservations extends Context.Service<
   WorktreeObservations,
   {
@@ -73,7 +77,8 @@ export class WorktreeObservations extends Context.Service<
     /** Read under the mutation caller's existing repo lock; this does not acquire a second lock. */
     readonly info: (
       source: WorktreeObservationSource,
-      sessionId: SessionId
+      sessionId: SessionId,
+      options?: WorktreeInfoOptions
     ) => Effect.Effect<WorktreeInfo, GitError>;
     readonly inspect: (
       source: WorktreeObservationSource,
@@ -125,10 +130,36 @@ export const WorktreeObservationsLive = Layer.effect(
     const infoAt = Effect.fnUntraced(function* (
       source: WorktreeObservationSource,
       sessionId: SessionId,
-      cwd: string
+      cwd: string,
+      options?: WorktreeInfoOptions
     ) {
       const current = yield* currentBranchAt(cwd);
-      const status = yield* git.run({ args: ['status', '--porcelain'], cwd });
+      const status = yield* options?.allowBrokenSubmodules
+        ? recoverExit(
+            git
+              .run({ args: ['status', '--porcelain'], cwd })
+              .pipe(Effect.map((output) => ({ isClean: output.length === 0 }))),
+            (error) =>
+              git.run({ args: ['status', '--porcelain', '--ignore-submodules=all'], cwd }).pipe(
+                Effect.andThen(
+                  Effect.logWarning(
+                    `Submodule status check failed in worktree ${cwd}; continuing with parent worktree state: ${error.message}`
+                  )
+                ),
+                Effect.as({ isClean: false }),
+                Effect.catchCause((fallbackCause) => {
+                  const fallbackError = Cause.findErrorOption(fallbackCause);
+                  return fallbackCause.reasons.length === 1 &&
+                    Option.isSome(fallbackError) &&
+                    fallbackError.value instanceof WorktreeGitCommandFailed
+                    ? Effect.fail(error)
+                    : Effect.failCause(fallbackCause);
+                })
+              )
+          )
+        : git
+            .run({ args: ['status', '--porcelain'], cwd })
+            .pipe(Effect.map((output) => ({ isClean: output.length === 0 })));
       const headSha = yield* recoverExit<string | null>(
         git.run({ args: ['rev-parse', '--verify', 'HEAD^{commit}'], cwd }),
         (error) =>
@@ -150,11 +181,15 @@ export const WorktreeObservationsLive = Layer.effect(
         hostPath: cwd,
         branch: current ?? getAllocatedSessionBranchName(sessionId, source.localShared),
         headSha,
-        isClean: status.length === 0,
+        isClean: status.isClean,
       };
     });
-    const info = (source: WorktreeObservationSource, sessionId: SessionId) =>
-      Effect.flatMap(hostPath(source, sessionId), (cwd) => infoAt(source, sessionId, cwd));
+    const info = (
+      source: WorktreeObservationSource,
+      sessionId: SessionId,
+      options?: WorktreeInfoOptions
+    ) =>
+      Effect.flatMap(hostPath(source, sessionId), (cwd) => infoAt(source, sessionId, cwd, options));
     const withRepoLock = <A, E>(source: WorktreeObservationSource, body: Effect.Effect<A, E>) =>
       locks.withLock(`worktree-${source.repoId}`, body, { timeout: 120_000 });
     return WorktreeObservations.of({

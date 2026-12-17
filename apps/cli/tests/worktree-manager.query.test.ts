@@ -602,4 +602,65 @@ describe('native worktree observation ownership', () => {
         else throw new Error('filesystem denial became an empty list');
       })
   );
+
+  effectIt.effect(
+    'allowBrokenSubmodules falls back only when parent status succeeds and preserves mixed defects',
+    () =>
+      Effect.gen(function* () {
+        const { filesystem, source, context, layer } = yield* observationFixture;
+        const id = 'broken-sub-info' as SessionId;
+        yield* filesystem.makeDirectory(path.join(source.worktreesDir, id));
+        const submoduleFailure = new WorktreeGitCommandFailed({
+          message: "fatal: 'git status --porcelain=2' failed in submodule lody-oss",
+          args: ['status', '--porcelain'],
+          cwd: path.join(source.worktreesDir, id),
+          code: 128,
+          signal: null,
+          stdout: '',
+          stderr: "fatal: 'git status --porcelain=2' failed in submodule lody-oss",
+        });
+
+        const healthyParent = WorktreeGit.of({
+          run: (command) => {
+            if (command.args[0] === 'branch') return Effect.succeed('session/broken-sub');
+            if (command.args[0] === 'rev-parse') return Effect.succeed('abc1234');
+            if (command.args[0] === 'status' && !command.args.includes('--ignore-submodules=all'))
+              return Effect.fail(submoduleFailure);
+            return Effect.succeed('');
+          },
+          probeCredentials: unusedHelper,
+        });
+        const observed = yield* Effect.flatMap(WorktreeObservations, (observations) =>
+          observations.info(source, id, { allowBrokenSubmodules: true })
+        ).pipe(Effect.provide(layer(healthyParent)), Effect.provideContext(context));
+        expect(observed).toMatchObject({
+          sessionId: id,
+          branch: 'session/broken-sub',
+          headSha: 'abc1234',
+          isClean: false,
+        });
+
+        const releaseDefect = new Error('unreleased fallback status process');
+        const mixedFallback = WorktreeGit.of({
+          run: (command) => {
+            if (command.args[0] === 'branch') return Effect.succeed('session/broken-sub');
+            if (command.args[0] === 'status' && !command.args.includes('--ignore-submodules=all'))
+              return Effect.fail(submoduleFailure);
+            return Effect.fail(completedGitFailure).pipe(
+              Effect.ensuring(Effect.die(releaseDefect))
+            );
+          },
+          probeCredentials: unusedHelper,
+        });
+        const exit = yield* Effect.flatMap(WorktreeObservations, (observations) =>
+          observations.info(source, id, { allowBrokenSubmodules: true })
+        ).pipe(Effect.provide(layer(mixedFallback)), Effect.provideContext(context), Effect.exit);
+        expect(
+          Exit.isFailure(exit) &&
+            exit.cause.reasons.some(
+              (reason) => reason._tag === 'Die' && reason.defect === releaseDefect
+            )
+        ).toBe(true);
+      })
+  );
 });

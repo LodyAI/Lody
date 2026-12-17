@@ -31,7 +31,11 @@ import {
   WorktreeGitCommandFailed,
   WorktreeGitExecutionFailed,
 } from './git-execution';
-import { WorktreeObservations, worktreeObservationLayer } from './worktree-observations';
+import {
+  WorktreeObservations,
+  worktreeObservationLayer,
+  type WorktreeInfoOptions,
+} from './worktree-observations';
 import {
   LocalWorktreePreparation,
   LocalWorktreeSourceInvalid,
@@ -1417,7 +1421,7 @@ export class WorktreeManager {
       // reads local git state, so it must not depend on origin being reachable.
       if (fs.existsSync(worktreePath)) {
         this.ensureWorktreeGitdirIsRelative(sessionId);
-        const info = await this.getWorktreeInfo(sessionId);
+        const info = await this.getWorktreeInfo(sessionId, { allowBrokenSubmodules: true });
         if (exactStartPoint && info.headSha !== exactStartPoint) {
           throw new Error(
             `[${this.repoId}] Existing worktree HEAD ${info.headSha ?? 'unknown'} does not match captured fork HEAD ${exactStartPoint}`
@@ -1630,9 +1634,12 @@ export class WorktreeManager {
   }
 
   /** Read information while the mutation caller holds the repo lock. */
-  private getWorktreeInfo(sessionId: SessionId): Promise<WorktreeInfo> {
+  private getWorktreeInfo(
+    sessionId: SessionId,
+    options?: WorktreeInfoOptions
+  ): Promise<WorktreeInfo> {
     return this.runObservationLegacy((observations, source) =>
-      observations.info(source, sessionId)
+      observations.info(source, sessionId, options)
     );
   }
 
@@ -1969,6 +1976,21 @@ export class WorktreeManager {
       `[${this.repoId}] Removing worktree for session ${sessionId}${options.deleteBranch ? '' : ' (preserving branch)'}`
     );
 
+    await worktreeGitLegacy.dissociateSiblingWorktreeAlternates(
+      {
+        worktreePath,
+        worktreesDir: this.worktreesDir,
+        worktreeSubdirectory: this.worktreeSubdirectory || undefined,
+        gitAdminCwd: this.getGitAdminCwd(),
+        sessionId,
+      },
+      {
+        logger: this.logger,
+        logPrefix: `[${this.repoId}]`,
+        nodeProcess: this.nodeProcess,
+      }
+    );
+
     try {
       const args = ['worktree', 'remove', worktreePath];
       if (options.force) args.splice(2, 0, '--force');
@@ -2060,7 +2082,7 @@ export class WorktreeManager {
       const sanitizedName = newBranchName.trim();
       if (sanitizedName === currentBranch) {
         // Already on the same branch, just return current info
-        return this.getWorktreeInfo(sessionId);
+        return this.getWorktreeInfo(sessionId, { allowBrokenSubmodules: true });
       }
 
       // Check if new branch name already exists

@@ -235,5 +235,160 @@ describe('WorktreeManager', () => {
       expect(fs.readFileSync(path.join(restored.hostPath, 'notes.txt'), 'utf8')).toBe('keep me\n');
       expect(fs.existsSync(path.join(restored.hostPath, 'dist', 'bundle.js'))).toBe(false);
     });
+
+    it('dissociates sibling submodule alternates before removing a worktree (both shared clone and reference layouts)', async () => {
+      const subContainer = path.join(testDir, 'sub-origin');
+      fs.mkdirSync(subContainer);
+      const subOrigin = createLocalRepo(subContainer);
+      const subHead = runGit(subOrigin, ['rev-parse', 'HEAD']);
+      const { sourceDir, remoteBareDir } = createRemoteRepo(testDir, 'main');
+      runGit(sourceDir, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'add',
+        subOrigin,
+        'lody-oss',
+      ]);
+      gitCommit(sourceDir, 'add submodule');
+      runGit(sourceDir, ['push', 'origin', 'main']);
+
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      const donorSession = 'donor001-session-gc' as SessionId;
+      const sharedBorrowerSession = 'borrow01-shared-clone' as SessionId;
+      const refBorrowerSession = 'borrow02-ref-submodule' as SessionId;
+
+      const donor = await manager.createWorktree(donorSession, 'main');
+      runGit(donor.hostPath, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'update',
+        '--init',
+        'lody-oss',
+      ]);
+
+      const sharedBorrower = await manager.createWorktree(sharedBorrowerSession, 'main');
+      const sharedSubPath = path.join(sharedBorrower.hostPath, 'lody-oss');
+      fs.rmSync(sharedSubPath, { recursive: true, force: true });
+      runGit(sharedBorrower.hostPath, [
+        'clone',
+        '--shared',
+        '--no-checkout',
+        path.join(donor.hostPath, 'lody-oss'),
+        'lody-oss',
+      ]);
+      runGit(sharedSubPath, ['switch', '--detach', subHead]);
+      fs.writeFileSync(path.join(sharedSubPath, 'local-edit.txt'), 'keep uncommitted work\n');
+      const sharedAlternates = path.join(sharedSubPath, '.git', 'objects', 'info', 'alternates');
+      expect(fs.existsSync(sharedAlternates)).toBe(true);
+
+      const refBorrower = await manager.createWorktree(refBorrowerSession, 'main');
+      runGit(refBorrower.hostPath, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'update',
+        '--init',
+        '--reference',
+        path.join(donor.hostPath, 'lody-oss'),
+        'lody-oss',
+      ]);
+      const refSubGitDir = path.resolve(
+        refBorrower.hostPath,
+        'lody-oss',
+        runGit(path.join(refBorrower.hostPath, 'lody-oss'), ['rev-parse', '--git-dir'])
+      );
+      const refAlternates = path.join(refSubGitDir, 'objects', 'info', 'alternates');
+      const extraAlternateDir = path.join(testDir, 'extra-objects');
+      fs.mkdirSync(extraAlternateDir, { recursive: true });
+      fs.appendFileSync(refAlternates, `${extraAlternateDir}\n`);
+
+      await manager.archiveWorktree(donorSession);
+      expect(fs.existsSync(donor.hostPath)).toBe(false);
+
+      expect(fs.existsSync(sharedAlternates)).toBe(false);
+      expect(runGit(sharedSubPath, ['rev-parse', 'HEAD'])).toBe(subHead);
+      expect(runGit(sharedSubPath, ['fsck', '--full', '--no-progress'])).toBe('');
+      expect(runGit(sharedBorrower.hostPath, ['status', '--porcelain'])).toContain('lody-oss');
+      expect(fs.readFileSync(path.join(sharedSubPath, 'local-edit.txt'), 'utf8')).toBe(
+        'keep uncommitted work\n'
+      );
+      expect((await manager.createWorktree(sharedBorrowerSession, 'main')).headSha).toBe(
+        sharedBorrower.headSha
+      );
+
+      expect(fs.readFileSync(refAlternates, 'utf8').trim()).toBe(extraAlternateDir);
+      expect(runGit(path.join(refBorrower.hostPath, 'lody-oss'), ['rev-parse', 'HEAD'])).toBe(
+        subHead
+      );
+      expect(runGit(refBorrower.hostPath, ['status', '--porcelain'])).toBe('');
+    });
+
+    it('isolates unreadable siblings and ignores gitdir pointers escaping the repository during removal', async () => {
+      const subContainer = path.join(testDir, 'sub-origin-sec');
+      fs.mkdirSync(subContainer);
+      const subOrigin = createLocalRepo(subContainer);
+      const { sourceDir, remoteBareDir } = createRemoteRepo(testDir, 'main');
+      runGit(sourceDir, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'add',
+        subOrigin,
+        'lody-oss',
+      ]);
+      gitCommit(sourceDir, 'add submodule');
+      runGit(sourceDir, ['push', 'origin', 'main']);
+
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      const donorSession = 'donor002-sec-gc' as SessionId;
+      const escapedSiblingSession = 'escape01-sec-sibling' as SessionId;
+
+      const donor = await manager.createWorktree(donorSession, 'main');
+      runGit(donor.hostPath, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'update',
+        '--init',
+        'lody-oss',
+      ]);
+      const donorSubObjects = path.join(
+        path.resolve(
+          donor.hostPath,
+          'lody-oss',
+          runGit(path.join(donor.hostPath, 'lody-oss'), ['rev-parse', '--git-dir'])
+        ),
+        'objects'
+      );
+
+      const externalContainer = path.join(testDir, 'external-repo');
+      fs.mkdirSync(externalContainer);
+      const externalRepo = createLocalRepo(externalContainer);
+      const externalAlternates = path.join(externalRepo, '.git', 'objects', 'info', 'alternates');
+      fs.mkdirSync(path.dirname(externalAlternates), { recursive: true });
+      fs.writeFileSync(externalAlternates, `${donorSubObjects}\n`);
+
+      const sibling = await manager.createWorktree(escapedSiblingSession, 'main');
+      const siblingSubDir = path.join(sibling.hostPath, 'lody-oss');
+      fs.mkdirSync(siblingSubDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(siblingSubDir, '.git'),
+        `gitdir: ${path.join(externalRepo, '.git')}\n`
+      );
+
+      const unreadableSibling = path.join(path.dirname(donor.hostPath), 'unreadable-sibling');
+      fs.mkdirSync(unreadableSibling, { recursive: true });
+      fs.writeFileSync(path.join(unreadableSibling, '.gitmodules'), '[submodule "x"]\npath = x\n');
+      fs.chmodSync(path.join(unreadableSibling, '.gitmodules'), 0o000);
+      try {
+        await manager.archiveWorktree(donorSession);
+        expect(fs.existsSync(donor.hostPath)).toBe(false);
+        expect(fs.readFileSync(externalAlternates, 'utf8')).toBe(`${donorSubObjects}\n`);
+      } finally {
+        fs.chmodSync(path.join(unreadableSibling, '.gitmodules'), 0o644);
+      }
+    });
   });
 });
