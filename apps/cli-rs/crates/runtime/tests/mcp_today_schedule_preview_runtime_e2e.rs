@@ -494,6 +494,386 @@ fn today_read_edit_list_search_roundtrip_persists_in_loro() {
     assert_eq!(after_rm["nodes"][0]["id"], child2_id);
 }
 
+#[test]
+fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _hub, ws, caller) = build_fixture(dir.path(), None, Some(dir.path()));
+
+    let added = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "# Report\n```TS\nconst a = 1;\n```\n- step", "markdown": true }),
+        )
+        .unwrap();
+    let ids: Vec<String> = added["createdIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let read = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    let nodes = read["nodes"].as_array().unwrap();
+    assert_eq!(nodes[0]["kind"], "text");
+    assert_eq!(nodes[1]["kind"], "code");
+    assert_eq!(nodes[1]["lang"], "ts");
+    assert_eq!(nodes[1]["text"], "const a = 1;");
+    assert_eq!(nodes[2]["kind"], "text");
+    assert_eq!(nodes[2]["text"], "step");
+    // Local-only workspaces have no https address.
+    assert!(nodes[0].get("webUrl").is_none());
+    // §5: a code node is its fence alone at the node's indent, no bullet.
+    let markdown = read["markdown"].as_str().unwrap();
+    assert!(
+        markdown.contains("- Report\n  ```ts\n  const a = 1;\n  ```\n  - step"),
+        "{markdown}"
+    );
+
+    let table = runtime.today_edit(
+        &caller,
+        &ws,
+        "add",
+        json!({ "text": "| a |", "kind": "table" }),
+    );
+    assert_eq!(table.unwrap_err().kind, PortErrorKind::InvalidInput);
+    let todo = runtime.today_edit(
+        &caller,
+        &ws,
+        "todo",
+        json!({ "refs": [ids[1]], "mode": "open" }),
+    );
+    assert_eq!(todo.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // An edit's Markdown describes one node: a fence turns a text node into code, and
+    // omitting kind keeps the form.
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": ids[2], "text": "```sh\nls\n```", "markdown": true }),
+        )
+        .unwrap();
+    assert_eq!(
+        (&edited["node"]["kind"], &edited["node"]["lang"]),
+        (&json!("code"), &json!("sh"))
+    );
+    let kept = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": ids[2], "text": "ls -la" }),
+        )
+        .unwrap();
+    assert_eq!(
+        (&kept["node"]["kind"], &kept["node"]["text"]),
+        (&json!("code"), &json!("ls -la"))
+    );
+    let back = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": ids[2], "text": "done", "kind": "text" }),
+        )
+        .unwrap();
+    assert_eq!(back["node"]["kind"], "text");
+    assert!(back["node"].get("lang").is_none());
+
+    // Images in a local-only workspace live in the daemon store and come back byte-identical.
+    let png_path = dir.path().join("chart.png");
+    image::RgbaImage::from_pixel(8, 4, image::Rgba([1, 2, 3, 255]))
+        .save(&png_path)
+        .unwrap();
+    let original = std::fs::read(&png_path).unwrap();
+    let uploaded = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "uploadImage",
+            json!({ "target": ids[0], "path": png_path.to_str().unwrap(), "displayWidth": 200 }),
+        )
+        .unwrap();
+    let image = &uploaded["node"]["image"];
+    assert_eq!(image["mime"], "image/png");
+    assert_eq!(
+        (image["width"].as_u64(), image["height"].as_u64()),
+        (Some(8), Some(4))
+    );
+    assert_eq!(image["alt"], "chart.png");
+    assert_eq!(image["displayWidth"], 200.0);
+    let asset_id = image["assetId"].as_str().unwrap().to_string();
+    let stored = dir.path().join("today-assets").join(&ws.0).join(&asset_id);
+    assert_eq!(std::fs::read(&stored).unwrap(), original);
+
+    // Without out, a local-store image answers with its store file.
+    let got = runtime
+        .today_read(&caller, &ws, "getImage", json!({ "target": ids[0] }))
+        .unwrap();
+    assert_eq!(got["path"], stored.to_str().unwrap());
+    assert_eq!(got["bytes"], original.len());
+    let out = dir.path().join("out.png");
+    let got = runtime
+        .today_read(
+            &caller,
+            &ws,
+            "getImage",
+            json!({ "target": ids[0], "out": out.to_str().unwrap() }),
+        )
+        .unwrap();
+    assert_eq!(got["path"], out.to_str().unwrap());
+    assert_eq!(got["image"]["assetId"], asset_id.as_str());
+    assert_eq!(std::fs::read(&out).unwrap(), original);
+    let read = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    assert!(read["markdown"].as_str().unwrap().starts_with(
+        "- Report\n  ![chart.png](lody://today/alice/2026-12-15?workspace=ws-p2d2&focus="
+    ));
+
+    let removed = runtime
+        .today_edit(&caller, &ws, "removeImage", json!({ "target": ids[0] }))
+        .unwrap();
+    assert!(removed["node"].get("image").is_none());
+    assert_eq!(removed["removed"], true);
+    // Removing an image never deletes the asset (undo and history may restore it).
+    assert!(stored.exists());
+}
+
+#[test]
+fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, ws, caller) = build_fixture(dir.path(), None, Some(dir.path()));
+
+    let added = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "| a | b |\n|---|--:|\n| 1 | 2 |", "markdown": true }),
+        )
+        .unwrap();
+    let id = added["createdIds"][0].as_str().unwrap().to_string();
+    let read = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    let node = &read["nodes"][0];
+    assert_eq!(node["kind"], "table");
+    assert_eq!(
+        node["table"],
+        json!({ "header": ["a", "b"], "align": [null, "right"], "rows": [["1", "2"]] })
+    );
+    assert_eq!(node["text"], "| a | b |\n| --- | --: |\n| 1 | 2 |");
+
+    let cell = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "cell",
+            json!({ "target": id, "row": 1, "col": 1, "text": "x|y" }),
+        )
+        .unwrap();
+    assert_eq!(cell["node"]["table"]["rows"], json!([["1", "x|y"]]));
+    assert_eq!(
+        cell["node"]["text"],
+        "| a | b |\n| --- | --: |\n| 1 | x\\|y |"
+    );
+    let out_of_range = runtime.today_edit(
+        &caller,
+        &ws,
+        "cell",
+        json!({ "target": id, "row": 5, "col": 0, "text": "z" }),
+    );
+    assert_eq!(out_of_range.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // Editing a table node with a GFM table replaces it; anything else is refused.
+    let replaced = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": id, "text": "| a |\n|---|\n| 9 |\n| 10 |" }),
+        )
+        .unwrap();
+    assert_eq!(
+        replaced["node"]["table"],
+        json!({ "header": ["a"], "align": [null], "rows": [["9"], ["10"]] })
+    );
+    let not_table = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": id, "text": "plain" }));
+    assert_eq!(not_table.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // A node moved to 2026-12-16 by a client: its old page keeps a redirect record.
+    let moved_to = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "wish", "date": "2026-12-16" }),
+        )
+        .unwrap();
+    let new_id = moved_to["createdIds"][0].as_str().unwrap().to_string();
+    let new_link = moved_to["createdLinks"][0].as_str().unwrap().to_string();
+    let room = DataPlaneRoom::Doc {
+        doc_id: "today-alice-2026-12-15".into(),
+    };
+    let page = loro::LoroDoc::new();
+    if let Some(lody_ports::DataPlaneDelta::DocUpdate { data_base64 }) =
+        hub.export_room_delta(&ws, &room, None).unwrap().payload
+    {
+        page.import(&b64.decode(data_base64).unwrap()).unwrap();
+    }
+    page.get_map("redirects")
+        .insert("77@9", new_link.as_str())
+        .unwrap();
+    page.commit();
+    hub.import_room_delta(
+        &ws,
+        &room,
+        lody_ports::DataPlaneDelta::DocUpdate {
+            data_base64: b64.encode(page.export(loro::ExportMode::Snapshot).unwrap()),
+        },
+    )
+    .unwrap();
+
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": "77@9", "text": "wish!" }),
+        )
+        .unwrap();
+    assert_eq!(edited["moved"], true);
+    assert_eq!(edited["link"], new_link.as_str());
+    assert_eq!(edited["node"]["id"], new_id.as_str());
+    assert_eq!(edited["node"]["text"], "wish!");
+    let missing = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": "78@9", "text": "x" }));
+    assert_eq!(missing.unwrap_err().kind, PortErrorKind::NotFound);
+
+    // Every reference follows the redirect: anchors, `read under` and batch refs. A
+    // single-node reply says `moved` + `link`; a multi-ref reply lists only the refs that
+    // moved in `movedRefs`, and never carries `moved`.
+    let moved_ref = json!([{ "ref": "77@9", "link": new_link }]);
+    let child = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "child", "under": "77@9" }),
+        )
+        .unwrap();
+    assert_eq!(child["date"], "2026-12-16");
+    assert_eq!(child["movedRefs"], moved_ref);
+    assert!(child.get("moved").is_none(), "{child}");
+    let under = runtime
+        .today_read(&caller, &ws, "read", json!({ "under": "77@9" }))
+        .unwrap();
+    assert_eq!(under["moved"], true);
+    assert_eq!(under["link"], new_link.as_str());
+    assert!(under.get("movedRefs").is_none(), "{under}");
+    assert_eq!(under["nodes"][0]["text"], "child");
+
+    let add_link = |reply: Value| reply["createdLinks"][0].as_str().unwrap().to_string();
+    let stays = add_link(
+        runtime
+            .today_edit(
+                &caller,
+                &ws,
+                "add",
+                json!({ "text": "stays", "date": "2026-12-15" }),
+            )
+            .unwrap(),
+    );
+    let other = add_link(
+        runtime
+            .today_edit(
+                &caller,
+                &ws,
+                "add",
+                json!({ "text": "other", "date": "2026-12-16" }),
+            )
+            .unwrap(),
+    );
+    let fresh = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "fresh", "after": stays }),
+        )
+        .unwrap();
+    assert!(fresh.get("movedRefs").is_none(), "{fresh}");
+    let split_anchors = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "x", "before": "77@9", "after": stays }),
+        )
+        .unwrap_err();
+    assert_eq!(split_anchors.kind, PortErrorKind::InvalidInput);
+    assert!(
+        split_anchors.message.contains("Conflicting Today pages"),
+        "{}",
+        split_anchors.message
+    );
+
+    // `todo` may span days; only the moved ref is listed.
+    let todo = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "todo",
+            json!({ "refs": [stays, "77@9"], "mode": "open" }),
+        )
+        .unwrap();
+    assert_eq!(todo["movedRefs"], moved_ref);
+    assert!(todo.get("moved").is_none(), "{todo}");
+    let updated_links: Vec<&str> = todo["updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["link"].as_str().unwrap())
+        .collect();
+    assert!(updated_links.contains(&new_link.as_str()), "{todo}");
+    assert!(updated_links.contains(&stays.as_str()), "{todo}");
+
+    // `move` lands on one day after following the redirect.
+    let moved = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "move",
+            json!({ "refs": ["77@9"], "after": other }),
+        )
+        .unwrap();
+    assert_eq!(moved["movedRefs"], moved_ref);
+    assert!(moved.get("moved").is_none(), "{moved}");
+    assert_eq!(moved["movedLinks"], json!([new_link]));
+    let cross_day = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "move",
+            json!({ "refs": ["77@9"], "after": stays }),
+        )
+        .unwrap_err();
+    assert_eq!(cross_day.kind, PortErrorKind::InvalidInput);
+
+    let removed = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "rm",
+            json!({ "refs": ["77@9"], "recursive": true }),
+        )
+        .unwrap();
+    assert_eq!(removed["movedRefs"], moved_ref);
+    assert!(removed.get("moved").is_none(), "{removed}");
+    assert_eq!(removed["removedLinks"], json!([new_link]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_agent_feedback_rejects_secrets_offline_and_submits_to_cloud() {
     let dir = tempfile::tempdir().unwrap();

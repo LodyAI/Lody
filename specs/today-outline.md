@@ -110,8 +110,8 @@ converted into a task in one step.
   this way returns to the original text selection (user decision). On macOS ⌥⇧↑/↓ stay with the system's
   paragraph selection; moving nodes uses `Mod+Shift+↑/↓`. Cut and paste work across dates and across members'
   Today.
-- Pasting multi-line text splits lines into sibling nodes, inferring hierarchy from indentation; a code block
-  stays one node.
+- Pasting multi-line text splits lines into sibling nodes, inferring hierarchy from indentation; Markdown keeps
+  its structure (see [Node links, code blocks, tables and images](#node-links-code-blocks-tables-and-images)).
 - To-dos (user decision): `Mod+Enter` cycles a node through plain text → to-do → done → plain text; with a block
   selection every selected row advances from its own state, as one undo step. A to-do shows a checkbox between its
   bullet and its text; clicking it swaps to-do and done, and a done node's text is struck through and dimmed. Enter in
@@ -143,6 +143,39 @@ User decision (2026-12-02), after Notion.
   shares its node with other text is only a link. Embeds load once their row scrolls near the view, in every
   workspace, from YouTube's no-cookie player and X's post frame; links inside them open in the system browser.
   Mobile shows links only.
+
+### Node links, code blocks, tables and images
+
+User decisions (2026-12-17); the shared data and protocol contract is
+[Today rich nodes](../.agents/docs/today-rich-nodes.md).
+
+- Every node is an anchor addressed by its id. "Copy link" in the row's "⋯" menu (and the native node menu)
+  copies the node's https address in cloud workspaces (its `lody://today` link in local-only ones), together
+  with `[node text](address)` as rich text, so it pastes as the node's text elsewhere. Opening the address on
+  the Web, or the `lody://` link on desktop, opens that node. Pasted into a Today node, a Today link becomes a
+  reference that shows the target's current text and opens it on click. Agents use the same address through CLI
+  and MCP; there is no separate agent item. A node moved to another day leaves a forwarding record on its old
+  page, so its old links and references still open it (and agents act on it there).
+- A node can be a multi-line code block (monospace, language label, copy button, horizontal scroll, long code
+  folded to 20 lines) or a table (rendered as a grid with horizontal scroll inside its row; desktop and Web edit
+  cells in place and insert, delete, move and align rows and columns). Two people editing one table at once,
+  including adding columns or rows, always end with a well-formed table. Typing ` ``` ` and Enter in an empty node
+  starts a code block; a `$$` block pastes as a math code block.
+- Any text node can hold one image below its text, inserted by paste, drop or the node menu on desktop and Web.
+  Images are always uploaded, never stored in the page: to storage separate from conversation attachments that
+  is never reclaimed, or to the machine's daemon in local-only workspaces. An image may be at most 10 MB; a larger
+  still image is scaled and re-encoded before upload (screenshots stay sharp: lossless first, and long
+  screenshots keep a readable width). Before an image loads its box shows a blurred preview. Dragging a bar on either side of an
+  image changes its width with the aspect ratio locked (as in Notion); double-clicking a bar restores the natural width. Every client fits images to the column; an image taller than 480 px shows its top with a fade and
+  "Expand", and a click opens a viewer with zoom and pan.
+- Pasting Markdown (text with a code fence, table or math block, several headings, or a heading with a list)
+  keeps its structure; a single `# comment` line stays plain text. When the clipboard has both, the Markdown
+  text wins over the rich-text copy chat apps add. Structure: each heading becomes a node
+  holding the content below it, nested by heading level; code fences and tables become their own nodes; list
+  nesting and task markers are kept; inline markers are dropped. Other multi-line text keeps the line rule above.
+- Native iOS and Android show code blocks, tables and images and keep text editing; inserting images and editing
+  table structure are desktop and Web only for now. Clients that predate these forms show the code or table
+  source as text and omit images.
 
 ### Focus view
 
@@ -354,8 +387,10 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
   registered registers it then, so one failure cannot leave notes local-only.
 - Page content: a `LoroTree` holds the outline structure (fractional-index ordering); each node's data holds a
   `LoroText` for its text (conversation mentions are marked characters in it); fold state and the to-do state
-  (`todo: 'todo' | 'done'`, absent for plain text) are stored alongside. A client that does not know the to-do key
-  ignores it and shows the node as text.
+  (`todo: 'todo' | 'done'`, absent for plain text) are stored alongside, as are a block form (`kind: 'code' | 'table'`,
+  `lang`, and for tables a structured `table` whose GFM copy is kept in the node's text) and one image reference
+  (`image`). A client that does not know a key ignores it and shows the node as text. The page also keeps a
+  `redirects` map from nodes moved to another day to their new links.
 - Data is workspace-shared: every member can read and write every member's Today; neither the UI nor the sync
   layer distinguishes the page owner.
 - Encrypted workspaces: document rooms are encrypted by docId automatically and the meta flock is protected too,
@@ -401,7 +436,7 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 
 ## Out of scope
 
-- Inline formatting, images, a link on text other than its address, embeds beyond YouTube and X, and embeds
+- Inline formatting, several images in one node, a link on text other than its address, embeds beyond YouTube and X, and embeds
   on mobile. Hiding or archiving done nodes; completing a parent does not touch its children.
 - Moving to tomorrow or to a chosen date in CLI/MCP (`move` is same-page only in v1); CLI `convert` to task; a backlog
   area; rolling unfinished items over automatically.

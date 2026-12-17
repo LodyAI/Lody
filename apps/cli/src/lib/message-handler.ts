@@ -46,6 +46,7 @@ import {
   writeLocalSessionImageReceipt,
   listLocalSessionImages,
 } from './session-file-blob-store';
+import { resolveTodayAsset, storeTodayAsset } from './today/today-asset-store';
 import {
   prepareLocalAttachment,
   resolveLocalAttachment,
@@ -10630,6 +10631,36 @@ export class MessageHandler {
             success: false,
             error: formatErrorMessage(error),
           });
+        }
+        break;
+      }
+      case 'today/asset-store-local':
+      case 'today/asset-resolve-local': {
+        const responseType =
+          message.type === 'today/asset-store-local'
+            ? ('today/asset-store-local_response' as const)
+            : ('today/asset-resolve-local_response' as const);
+        try {
+          if (
+            context.source !== 'local' ||
+            message.machineId !== this.machineId ||
+            message.workspaceId !== this.workspaceId
+          )
+            throw new Error('Local Today assets are unavailable for this target');
+          const target = { workspaceId: message.workspaceId, assetId: message.assetId };
+          if (message.type === 'today/asset-store-local') {
+            await storeTodayAsset({ ...target, bytes: Buffer.from(message.base64, 'base64') });
+            context.send({ type: 'today/asset-store-local_response', success: true });
+          } else {
+            const assetPath = await resolveTodayAsset(target);
+            context.send({
+              type: 'today/asset-resolve-local_response',
+              success: true,
+              path: assetPath,
+            });
+          }
+        } catch (error) {
+          context.send({ type: responseType, success: false, error: formatErrorMessage(error) });
         }
         break;
       }

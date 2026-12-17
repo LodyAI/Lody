@@ -18,9 +18,16 @@ import {
   type LexicalEditor,
 } from 'lexical';
 import {
+  buildTodayLink,
   createTodayLinkedHistory,
+  followTodayRedirects,
+  TODAY_REDIRECT_MAX_HOPS,
   getTodayDocId,
+  normalizeTodayCodeLang,
   moveTodayNodesBetweenPages,
+  parseTodayTable,
+  diffIntoLoroText,
+  serializeTodayTable,
   sliceTodayRich,
   type FocusIntent,
   type TodayMoveTarget,
@@ -29,7 +36,10 @@ import {
   type TodayNodeView,
   type TodayMentionTarget,
   type TodayNodeId,
+  type TodayTableEdit,
+  type TodayImageRef,
 } from '@lody/shared';
+import { buildTodayWebUrl, parseTodayLink, type TodayLink } from '@lody/shared/session-link';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayPageStoreCache } from '../../../providers/today-page-store-cache';
 import { MentionDecoratorNode } from '@/ui/mention/mention-node';
@@ -59,18 +69,38 @@ import {
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
+import {
+  getAppSessionUrlOrigins,
+  isPlainLinkPasteShortcut,
+  readPastedWorkspaceSessionLink,
+} from '@/lib/session-app-url';
+import { getAppShareOrigin } from '@/lib/app-location';
+import {
+  readPastedTodayLink,
+  todayNodeLinkClipboard,
+  todayNodeLinkLabel,
+} from '../today-node-link';
+import { writeRichTextToClipboard } from '@/lib/clipboard';
 import { getInFlightSessionMentionPreviewOffsetX } from '@/lib/session-mention-drag';
 import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../today-dnd';
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
+import { uploadTodayImage, type TodayImageEnvironment } from '../today-image-assets';
+
 import {
   paintTodayLinks,
   todayLinkAtPoint,
   todayLinkRanges,
   type TodayLinkRange,
 } from './link-highlights';
+
+/** Image files on a clipboard or drop, in order. */
+export function todayImageFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return [];
+  return Array.from(data.files ?? []).filter((file) => file.type.startsWith('image/'));
+}
 
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
@@ -166,6 +196,23 @@ type CaretTarget =
  * The page holding the caret is pinned so scrolling never releases it.
  * Behavior: specs/today-outline.md (Outline editing).
  */
+/** The cells of a typed GFM header row (`| a | b |`, two or more cells), else null. */
+export function todayTypedTableHeader(text: string): string[] | null {
+  const line = text.trim();
+  if (line.includes('\n') || !/^\|.*\|$/u.test(line) || line.length < 3) return null;
+  const cells = line
+    .slice(1, -1)
+    .split(/(?<!\\)\|/u)
+    .map((cell) => cell.trim().replaceAll('\\|', '|'));
+  return cells.length >= 2 && cells.some((cell) => cell) ? cells : null;
+}
+
+/** The table an empty node turns into: a header and one body row, two columns. */
+const TODAY_EMPTY_TABLE = '|  |  |\n| --- | --- |\n|  |  |';
+
+/** A table cell by row (0 = header) and column. */
+export type TodayTableCell = { row: number; col: number };
+
 export class TodayEditorController {
   readonly editor: LexicalEditor;
   private active: TodayActiveNode | null = null;
@@ -213,6 +260,21 @@ export class TodayEditorController {
   private multiSelecting = false;
   /** Plain-text form of a mention in copies and the Convert to task prompt (set by the host). */
   mentionText: TodayMentionText = (mention) => `@${mention.id}`;
+  /** A mention's title in link labels (set by the host). */
+  mentionTitle: (mention: TodayMentionTarget) => string = (mention) =>
+    mention.label ?? `@${mention.id}`;
+  /**
+   * Whether node links are https addresses (cloud workspaces, set by the
+   * host) or `lody://` links (local-only workspaces).
+   */
+  webLinks = false;
+  /** Where images of this surface are stored (set by the host); null disables inserting. */
+  imageEnv: TodayImageEnvironment | null = null;
+  /** Reports an image that could not be inserted (set by the host). */
+  onImageError: ((error: unknown) => void) | null = null;
+  /** Stores one picked image and returns its ref (replaced in tests). */
+  uploadImage: (env: TodayImageEnvironment, file: Blob) => Promise<TodayImageRef> =
+    uploadTodayImage;
   private pendingCaret: CaretTarget = 'end';
   private root: HTMLElement | null = null;
   private binding: { dispose(): void } | null = null;
@@ -639,7 +701,17 @@ export class TodayEditorController {
     const keepMultiSelect = this.isMultiSelecting();
     this.clearBlockSelection();
     source.undo.setSelection({ blockSelect: [...ids] });
-    const moved = moveTodayNodesBetweenPages(source, ids, target, at, {
+    const workspaceId = this.workspaceId;
+    // The old page records where each moved node went, so its links follow it.
+    const targetPage = workspaceId
+      ? {
+          outline: target.outline,
+          undo: target.undo,
+          nodeLink: (id: TodayNodeId) =>
+            buildTodayLink(workspaceId, target.userId, target.date, id),
+        }
+      : target;
+    const moved = moveTodayNodesBetweenPages(source, ids, targetPage, at, {
       within: this.zoomRoot(source) ?? undefined,
       expandParent,
     });
@@ -1002,6 +1074,18 @@ export class TodayEditorController {
     if (located && target) this.dropAt(located.store, target, null, sessionId);
   }
 
+  /** Image files dropped on a day: into the row under the pointer, else the page's end. */
+  dropImages(files: readonly File[], x: number, y: number) {
+    const located = this.dayAt(x, y);
+    if (!located) return;
+    const stack = this.surface?.ownerDocument.elementsFromPoint?.(x, y) ?? [];
+    const row = stack
+      .map((element) => element.closest('[data-today-node]'))
+      .find((element) => element && located.day.contains(element));
+    const nodeId = row?.getAttribute('data-today-node') as TodayNodeId | null | undefined;
+    void this.insertImages(located.store, nodeId ?? null, files);
+  }
+
   private projectExternal(x: number, y: number) {
     const located = this.dayAt(x, y);
     const previewOffsetX = getInFlightSessionMentionPreviewOffsetX();
@@ -1145,7 +1229,13 @@ export class TodayEditorController {
   }
 
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
-    if (!store.outline.getNode(nodeId)) return;
+    const target = store.outline.getNode(nodeId);
+    if (!target) return;
+    // A table is shown, not edited as text: the caret selects the whole node.
+    if (target.block?.kind === 'table') {
+      this.selectBlocks(store, [nodeId]);
+      return;
+    }
     this.selection = null;
     this.multiSelecting = false;
     this.pendingCaret = caret;
@@ -1413,6 +1503,13 @@ export class TodayEditorController {
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
     const selection = this.selection;
+    const images = todayImageFiles(event.clipboardData);
+    if (selection && images.length > 0 && this.imageEnv) {
+      event.preventDefault();
+      const after = topLevelSelection(this.rowsOf(selection.store), selection.ids).at(-1);
+      void this.insertImages(selection.store, after ?? null, images);
+      return true;
+    }
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
     const fragments =
       event.clipboardData && this.readPastedFragments(event.clipboardData, plainLinkPaste);
@@ -1429,12 +1526,132 @@ export class TodayEditorController {
     return true;
   }
 
-  private resolvePastedSessionId(link: string): string | null {
-    return (
-      readPastedWorkspaceSessionLink(link, {
-        workspaceId: this.workspaceId,
-        workspaceSlug: this.workspaceSlug,
-      })?.sessionId ?? null
+  /**
+   * A pasted link of this workspace as a mention: a conversation, or a Today
+   * node labelled with its current text when its page is open (else the
+   * Markdown link text, else the date).
+   */
+  private resolvePastedLink(link: string, label?: string): string | TodayMentionTarget | null {
+    const session = readPastedWorkspaceSessionLink(link, {
+      workspaceId: this.workspaceId,
+      workspaceSlug: this.workspaceSlug,
+    })?.sessionId;
+    if (session) return session;
+    const today = readPastedTodayLink(link, {
+      workspaceId: this.workspaceId,
+      trustedOrigins: getAppSessionUrlOrigins(),
+    });
+    if (!today) return null;
+    const target = parseTodayLink(today.link);
+    const live = target && this.todayLinkText(target);
+    return {
+      kind: 'today',
+      id: today.link,
+      label: live || label || today.label || target?.date || '',
+    };
+  }
+
+  /** The open page a Today link points into, if any. */
+  todayLinkPage(target: TodayLink): TodayPageStore | null {
+    return this.cache.peek(getTodayDocId(target.userId, target.date)) ?? null;
+  }
+
+  /** A linked node's current label, when its page (or the page it moved to) is open; null otherwise. */
+  todayLinkText(target: TodayLink): string | null {
+    const current = this.followOpenRedirects(target);
+    const page = current && this.todayLinkPage(current);
+    if (!current || !page || !current.focus || current.focus === 'day') return null;
+    const node = page.outline.getNode(current.focus as TodayNodeId);
+    return node ? todayNodeLinkLabel(node, this.mentionTitle, current.date) : null;
+  }
+
+  /** Where a node link points now, following redirects through pages already open. */
+  private followOpenRedirects(target: TodayLink): TodayLink | null {
+    let current = target;
+    for (let hop = 0; hop <= TODAY_REDIRECT_MAX_HOPS; hop += 1) {
+      const page = this.todayLinkPage(current);
+      if (!page || !current.focus || current.focus === 'day') return current;
+      const id = current.focus as TodayNodeId;
+      if (page.outline.getNode(id)) return current;
+      const next = page.outline.redirectOf(id);
+      const parsed = next ? parseTodayLink(next) : null;
+      if (!parsed || parsed.workspaceId !== target.workspaceId) return current;
+      current = parsed;
+    }
+    return current;
+  }
+
+  /** How long a node lookup waits for a page's first sync before calling the node absent. */
+  pageSyncWaitMs = 3000;
+
+  /**
+   * Where a node link's node lives now (.agents/docs/today-rich-nodes.md §2):
+   * itself, the final node of its redirect chain (`moved`), or null when it is gone.
+   */
+  async resolveTodayLink(target: TodayLink): Promise<{ link: TodayLink; moved: boolean } | null> {
+    return followTodayRedirects(target, async (link) => {
+      const docId = getTodayDocId(link.userId, link.date);
+      const store = await this.cache.acquire(docId);
+      try {
+        const id = link.focus as TodayNodeId;
+        const read = () => ({
+          exists: store.outline.getNode(id) !== undefined,
+          redirect: store.outline.redirectOf(id),
+        });
+        const first = read();
+        if (first.exists || first.redirect || this.pageSyncWaitMs <= 0) return first;
+        // A page that has not synced yet may still bring the node or its redirect.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.pageSyncWaitMs);
+          void store.synced.then(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return read();
+      } finally {
+        this.cache.releaseRef(docId);
+      }
+    });
+  }
+
+  /** Open a node link where its node lives now; `onMovedLink` hears about a followed move. */
+  async openTodayLink(target: TodayLink): Promise<void> {
+    const resolved =
+      target.focus && target.focus !== 'day' ? await this.resolveTodayLink(target) : null;
+    if (resolved?.moved) this.onMovedLink?.(resolved.link);
+    openTodayDeepLink(resolved?.link ?? target);
+  }
+
+  /** Told when a link was followed to a node that moved to another day (set by the host). */
+  onMovedLink: ((link: TodayLink) => void) | null = null;
+
+  /** The address "Copy link" writes for a node: https in cloud workspaces, `lody://` otherwise. */
+  nodeLink(store: TodayPageStore, nodeId: TodayNodeId): { url: string; label: string } | null {
+    const node = store.outline.getNode(nodeId);
+    if (!node || !this.workspaceId) return null;
+    const link: TodayLink = {
+      workspaceId: this.workspaceId,
+      userId: store.userId,
+      date: store.date,
+      focus: nodeId,
+    };
+    const slug = this.workspaceSlug?.trim();
+    const url =
+      this.webLinks && slug
+        ? buildTodayWebUrl(getAppShareOrigin(), slug, link)
+        : buildTodayLink(link.workspaceId, link.userId, link.date, link.focus);
+    return { url, label: todayNodeLinkLabel(node, this.mentionTitle, store.date) };
+  }
+
+  /** "Copy link": the address as text, plus the node's text linked to it as HTML. */
+  async copyNodeLink(store: TodayPageStore, nodeId: TodayNodeId): Promise<boolean> {
+    const link = this.nodeLink(store, nodeId);
+    if (!link) return false;
+    const { plain, html } = todayNodeLinkClipboard(link.url, link.label);
+    return writeRichTextToClipboard(
+      { plain, html },
+      this.surface?.ownerDocument.defaultView ?? undefined
     );
   }
 
@@ -1445,13 +1662,19 @@ export class TodayEditorController {
   private readPastedFragments(data: DataTransfer, plainLinkPaste = false): TodayFragment[] | null {
     const fragments = readClipboard(data);
     if (!fragments || data.getData(TODAY_CLIPBOARD_MIME) || plainLinkPaste) return fragments;
-    return linkifyTodayFragments(fragments, (link) => this.resolvePastedSessionId(link));
+    return linkifyTodayFragments(fragments, (link, label) => this.resolvePastedLink(link, label));
   }
 
   private onEditorPaste(event: ClipboardEvent | InputEvent | KeyboardEvent | null): boolean {
     const active = this.active;
     if (!active || !event || !('clipboardData' in event) || !event.clipboardData) return false;
     const data = event.clipboardData;
+    const images = todayImageFiles(data);
+    if (images.length > 0 && this.imageEnv) {
+      event.preventDefault();
+      void this.insertImages(active.store, active.nodeId, images);
+      return true;
+    }
     const structured = data.getData(TODAY_CLIPBOARD_MIME);
     const text = data.getData('text/plain');
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
@@ -1461,7 +1684,7 @@ export class TodayEditorController {
     } else {
       if (plainLinkPaste) return false;
       // One line: keep it verbatim, only turning conversation links into mentions.
-      const rich = linkifyTodayText(text, (link) => this.resolvePastedSessionId(link));
+      const rich = linkifyTodayText(text, (link, label) => this.resolvePastedLink(link, label));
       if (rich.mentions.length === 0 && rich.text === text) return false;
       fragments = [{ ...rich, children: [] }];
     }
@@ -1656,6 +1879,14 @@ export class TodayEditorController {
     this.apply(store, focus);
   }
 
+  /** The "+" after a day's last node: a new empty top-level node at the page end, editing. */
+  appendNode(store: TodayPageStore) {
+    const focus = store.undo.structural(() =>
+      store.outline.paste({ kind: 'page-end' }, [{ text: '', children: [] }])
+    );
+    this.apply(store, focus);
+  }
+
   /**
    * The selection as offsets. The browser moves the DOM caret before Lexical
    * hears `selectionchange` (e.g. Home then Backspace): read the live DOM
@@ -1737,6 +1968,8 @@ export class TodayEditorController {
     const active = this.active;
     const root = this.root;
     if (!active || !root || this.editor.isComposing()) return false;
+    // A code block takes Enter as a line break.
+    if (active.store.outline.getNode(active.nodeId)?.block?.kind === 'code') return false;
     if (this.picker) {
       const target = this.pickerItems[this.picker.index];
       if (!target) return false;
@@ -1795,6 +2028,10 @@ export class TodayEditorController {
     };
     // Line edges are measured at the selection's moving end (its focus).
     const lines = caretEdgeLines(root);
+    if (active.store.outline.getNode(active.nodeId)?.block?.kind === 'code') {
+      const handled = this.onCodeKey(event, active, state, lines.last);
+      if (handled !== null) return handled;
+    }
     const intent = resolveOutlineKey(
       event,
       {
@@ -1832,6 +2069,282 @@ export class TodayEditorController {
       this.run(active, intent, offsets.start, goalX, offsets.end);
     });
     return true;
+  }
+
+  /**
+   * Keys inside a code block (.agents/docs/today-rich-nodes.md §4): Enter
+   * inserts a line, Tab indents; Mod+Enter, a third Enter on two empty
+   * trailing lines, and (on the page's last row) ↓ on the last line or → at
+   * the very end leave for a new sibling; Esc leaves for the node selected;
+   * Backspace in an empty block turns it back into text. Null hands the key to
+   * the outline keys.
+   */
+  private onCodeKey(
+    event: KeyboardEvent,
+    active: TodayActiveNode,
+    state: { anchor: number; focus: number; length: number },
+    onLastLine: boolean
+  ): boolean | null {
+    if (isImeKey(event) || this.editor.isComposing()) return null;
+    const mod = isMac() ? event.metaKey : event.ctrlKey;
+    const collapsed = state.anchor === state.focus;
+    const { store, nodeId } = active;
+    const later = (action: () => void) =>
+      queueMicrotask(() => {
+        if (this.isActive(store, nodeId)) action();
+      });
+    if (event.key === 'Enter' && mod && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      later(() => this.exitCode(store, nodeId));
+      return true;
+    }
+    const insert = (value: string) =>
+      later(() =>
+        this.editor.update(
+          () => {
+            const selection = $getSelection();
+            if ($isRangeSelection(selection)) selection.insertText(value);
+          },
+          { discrete: true }
+        )
+      );
+    if (event.key === 'Enter' && !mod && !event.altKey) {
+      event.preventDefault();
+      const value =
+        collapsed && state.anchor === state.length ? store.outline.getText(nodeId) : null;
+      // A third Enter on two empty trailing lines takes them out and leaves the block.
+      if (value && value.toString().endsWith('\n\n')) {
+        later(() => this.exitCode(store, nodeId, 2));
+        return true;
+      }
+      insert('\n');
+      return true;
+    }
+    if (event.key === 'Tab' && !mod && !event.altKey) {
+      event.preventDefault();
+      if (!event.shiftKey) {
+        insert('  ');
+        return true;
+      }
+      const caret = Math.min(state.anchor, state.focus);
+      later(() => {
+        const text = store.outline.getText(nodeId);
+        if (!text) return;
+        const value = text.toString();
+        const lineStart = value.lastIndexOf('\n', caret - 1) + 1;
+        const spaces = /^ {1,2}/.exec(value.slice(lineStart))?.[0].length ?? 0;
+        if (spaces === 0) return;
+        store.undo.editText(text, (target) => target.delete(lineStart, spaces));
+        this.activate(store, nodeId, Math.max(lineStart, caret - spaces));
+      });
+      return true;
+    }
+    if (
+      ((event.key === 'ArrowDown' && onLastLine) ||
+        (event.key === 'ArrowRight' && state.anchor === state.length)) &&
+      !mod &&
+      !event.altKey &&
+      !event.shiftKey &&
+      collapsed
+    ) {
+      const rows = this.rowsOf(store);
+      if (rows.at(-1)?.id !== nodeId) return null;
+      event.preventDefault();
+      later(() => this.exitCode(store, nodeId));
+      return true;
+    }
+    if (event.key === 'Backspace' && collapsed && state.anchor === 0 && !mod && !event.altKey) {
+      event.preventDefault();
+      if (state.length === 0) {
+        later(() => {
+          store.undo.structural(() => store.outline.setBlock(nodeId, undefined));
+          this.activate(store, nodeId, 0);
+        });
+      }
+      // A non-empty block never merges into the row above.
+      return true;
+    }
+    if (event.key === 'Delete' && collapsed && state.anchor === state.length && !mod) {
+      event.preventDefault();
+      return true;
+    }
+    return null;
+  }
+
+  /**
+   * Leave a code block for a new text node right after it, first taking
+   * `trailing` characters (triple Enter's blank lines) off its end; one undo step.
+   */
+  private exitCode(store: TodayPageStore, nodeId: TodayNodeId, trailing = 0) {
+    this.apply(
+      store,
+      store.undo.structural(() => {
+        const text = store.outline.getText(nodeId);
+        if (text && trailing > 0) text.delete(text.length - trailing, trailing);
+        return store.outline.paste({ kind: 'after', nodeId }, [{ text: '', children: [] }]);
+      })
+    );
+  }
+
+  /** A code block's language (`''` = plain text), as one undo step. */
+  setCodeLang(store: TodayPageStore, nodeId: TodayNodeId, lang: string) {
+    store.undo.structural(() =>
+      store.outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(lang) })
+    );
+  }
+
+  /**
+   * Upload picked, pasted or dropped images, then place them as one undo step:
+   * the first fills an empty `nodeId`, the rest (or all) become siblings after
+   * it. A node is written only once its bytes are stored; nothing is inlined.
+   */
+  async insertImages(
+    store: TodayPageStore,
+    nodeId: TodayNodeId | null,
+    files: readonly Blob[]
+  ): Promise<void> {
+    const env = this.imageEnv;
+    if (!env) return;
+    const refs: TodayImageRef[] = [];
+    for (const file of files) {
+      try {
+        refs.push(await this.uploadImage(env, file));
+      } catch (error) {
+        this.onImageError?.(error);
+      }
+    }
+    if (refs.length === 0) return;
+    const outline = store.outline;
+    const target = nodeId ? outline.getNode(nodeId) : undefined;
+    // The page may have closed while uploading; the stored assets stay unreferenced.
+    if (this.days.get(store.date) !== store) return;
+    this.apply(
+      store,
+      store.undo.structural(() => {
+        // One commit: the first image fills an empty node, the rest follow it.
+        const fragments = refs.map((image) => ({ text: '', image, children: [] }));
+        return outline.paste(
+          target ? { kind: 'text', nodeId: target.id, offset: 0 } : { kind: 'page-end' },
+          fragments
+        );
+      })
+    );
+  }
+
+  /** Resize or (with `undefined`) remove a node's image as one undo step. */
+  setNodeImageWidth(store: TodayPageStore, nodeId: TodayNodeId, displayWidth: number | undefined) {
+    const image = store.outline.getNode(nodeId)?.image;
+    if (!image) return;
+    // Width only, aspect locked: a free height another client wrote goes with it.
+    const { displayWidth: _width, displayHeight: _height, ...rest } = image;
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, displayWidth === undefined ? rest : { ...rest, displayWidth })
+    );
+  }
+
+  removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {
+    store.undo.structural(() => store.outline.setImage(nodeId, undefined));
+  }
+
+  /** Turn a node into a code block or back into text, keeping its text, as one undo step. */
+  setNodeBlockKind(store: TodayPageStore, nodeId: TodayNodeId, kind: 'code' | 'text') {
+    store.undo.structural(() =>
+      store.outline.setBlock(nodeId, kind === 'code' ? { kind: 'code', lang: '' } : undefined)
+    );
+  }
+
+  /** A table cell the next mounted table view of that node starts editing. */
+  private pendingTableCell: {
+    store: TodayPageStore;
+    nodeId: TodayNodeId;
+    cell: TodayTableCell;
+  } | null = null;
+
+  /** The cell a freshly made table should edit first, taken once. */
+  takePendingTableCell(store: TodayPageStore, nodeId: TodayNodeId): TodayTableCell | null {
+    const pending = this.pendingTableCell;
+    if (!pending || pending.store !== store || pending.nodeId !== nodeId) return null;
+    this.pendingTableCell = null;
+    return pending.cell;
+  }
+
+  /**
+   * The node menu's "Turn into" (.agents/docs/today-rich-nodes.md §4). Text
+   * and code keep the node's text; a table takes GFM text as its table, an
+   * empty node as an empty 2×2 table (its first header cell then edits), and
+   * other text as its first header cell. One undo step, except a block turned
+   * into a to-do (block off, then the to-do state).
+   */
+  turnInto(store: TodayPageStore, nodeId: TodayNodeId, kind: 'text' | 'todo' | 'code' | 'table') {
+    const node = store.outline.getNode(nodeId);
+    if (!node) return;
+    const outline = store.outline;
+    if (kind === 'text') {
+      store.undo.structural(() =>
+        node.block ? outline.setBlock(nodeId, undefined) : outline.setTodo([nodeId], undefined)
+      );
+    } else if (kind === 'todo') {
+      if (node.block) store.undo.structural(() => outline.setBlock(nodeId, undefined));
+      store.undo.structural(() => outline.setTodo([nodeId], 'todo'));
+    } else if (kind === 'code') {
+      store.undo.structural(() => outline.setBlock(nodeId, { kind: 'code', lang: '' }));
+    } else {
+      const empty = !node.text.trim();
+      // A table is never edited as text: the editor leaves the node first.
+      if (this.isActive(store, nodeId)) this.deactivate(false);
+      store.undo.structural(() => {
+        // Written uncommitted: `setBlock` builds the structure from it and commits once.
+        if (empty) diffIntoLoroText(outline.getText(nodeId)!, TODAY_EMPTY_TABLE);
+        return outline.setBlock(nodeId, { kind: 'table' });
+      });
+      if (empty) this.pendingTableCell = { store, nodeId, cell: { row: 0, col: 0 } };
+    }
+    this.notify();
+  }
+
+  /** One structural table change (`TodayOutline.editTable`), one undo step. */
+  editTable(store: TodayPageStore, nodeId: TodayNodeId, edit: TodayTableEdit): boolean {
+    return store.undo.structural(() => store.outline.editTable(nodeId, edit));
+  }
+
+  /** A table cell starts editing: the text editor and any block selection step aside. */
+  beginTableCell() {
+    this.deactivate(false);
+    this.clearBlockSelection();
+    this.notify();
+  }
+
+  /**
+   * Write a table cell being edited (one undo step when it changed) and return
+   * the cell to edit next: `next` is Tab (the last cell adds a body row first),
+   * `previous` Shift+Tab, `none` Enter or leaving the cell.
+   */
+  commitTableCell(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    cell: TodayTableCell,
+    value: string,
+    move: 'next' | 'previous' | 'none'
+  ): TodayTableCell | null {
+    const node = store.outline.getNode(nodeId);
+    const table = node?.block?.kind === 'table' ? parseTodayTable(node.text) : null;
+    if (!table) return null;
+    const current = cell.row === 0 ? table.header : table.rows[cell.row - 1];
+    if (current && (current[cell.col] ?? '') !== value) {
+      this.editTable(store, nodeId, { type: 'cell', row: cell.row, col: cell.col, value });
+    }
+    const cols = table.header.length;
+    const rows = table.rows.length + 1;
+    if (move === 'none') return null;
+    if (move === 'previous') {
+      if (cell.col > 0) return { row: cell.row, col: cell.col - 1 };
+      return cell.row > 0 ? { row: cell.row - 1, col: cols - 1 } : null;
+    }
+    if (cell.col + 1 < cols) return { row: cell.row, col: cell.col + 1 };
+    if (cell.row + 1 < rows) return { row: cell.row + 1, col: 0 };
+    return this.editTable(store, nodeId, { type: 'insertRow', index: rows })
+      ? { row: rows, col: 0 }
+      : null;
   }
 
   private run(
@@ -1872,7 +2385,38 @@ export class TodayEditorController {
         return this.onZoom?.(store, nodeId);
       case 'zoom-out':
         return this.onZoomOut?.();
-      case 'split':
+      case 'split': {
+        // ``` (with an optional language) + Enter in an otherwise empty node starts a code block.
+        const node = outline.getNode(nodeId);
+        const fence =
+          node && !node.block && !node.hasChildren && /^\s*```([^`\s]*)\s*$/u.exec(node.text);
+        if (fence && end === offset && offset === node.text.length) {
+          store.undo.structural(() => {
+            outline.replaceText(nodeId, { text: '', mentions: [] });
+            outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(fence[1]) });
+          });
+          return this.activate(store, nodeId, 0);
+        }
+        // A typed GFM header row (`| a | b |`) + Enter becomes a table with one empty
+        // body row, its first body cell editing.
+        const header =
+          node && !node.block && !node.hasChildren && !node.mentions.length
+            ? todayTypedTableHeader(node.text)
+            : null;
+        if (header && end === offset && offset === node!.text.length) {
+          const table = serializeTodayTable({
+            header,
+            align: header.map(() => null),
+            rows: [header.map(() => '')],
+          });
+          this.deactivate(false);
+          store.undo.structural(() => {
+            diffIntoLoroText(outline.getText(nodeId)!, table);
+            return outline.setBlock(nodeId, { kind: 'table' });
+          });
+          this.pendingTableCell = { store, nodeId, cell: { row: 1, col: 0 } };
+          return this.notify();
+        }
         // Enter over a selection replaces it, as typing would: one undo step.
         return this.apply(
           store,
@@ -1881,23 +2425,43 @@ export class TodayEditorController {
             return outline.split(nodeId, offset);
           })
         );
+      }
       case 'enter-empty':
         return this.apply(
           store,
           store.undo.structural(() => outline.enterOnEmpty(nodeId, { within: root ?? undefined }))
         );
-      case 'merge-previous':
+      case 'merge-previous': {
+        // Text never merges into a code block or table above: an empty line
+        // goes away, a written one keeps its text and the caret moves up.
+        const rows = this.rowsOf(store);
+        const index = rows.findIndex((row) => row.id === nodeId);
+        const previous = index > 0 ? rows[index - 1] : undefined;
+        if (previous?.block) {
+          const node = outline.getNode(nodeId);
+          if (node && !node.text && !node.hasChildren) {
+            store.undo.structural(() =>
+              outline.deleteNodes([nodeId], { within: root ?? undefined })
+            );
+          }
+          return this.activate(store, previous.id, 'end');
+        }
         return this.apply(
           store,
           store.undo.structural(() =>
             outline.mergeWithPrevious(nodeId, { within: root ?? undefined })
           )
         );
-      case 'merge-next':
+      }
+      case 'merge-next': {
+        const rows = this.rowsOf(store);
+        const index = rows.findIndex((row) => row.id === nodeId);
+        if (rows[index + 1]?.block) return keepCaret();
         return this.apply(
           store,
           store.undo.structural(() => outline.mergeWithNext(nodeId, { within: root ?? undefined }))
         );
+      }
       case 'indent':
       case 'outdent':
       case 'move-up':

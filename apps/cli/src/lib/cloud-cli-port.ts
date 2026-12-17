@@ -14,7 +14,9 @@ import {
 import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
-import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
+import { LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
+import type { TodayAssetTransport } from '@lody/shared';
+import { createTodayAssetHttpTransport } from '@lody/cloud-api/today-assets';
 import { SimulatorIceServersSchema } from '@/device-preview/webrtc';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
@@ -1156,6 +1158,37 @@ export function createCommandAttachmentTransfer(
   if (localWorkspace || getCliPlatformKind() === 'local') return undefined;
   if (!LODY_SERVER_URL?.trim()) throw new Error('cloud_attachment_upload_unavailable');
   return new SessionAttachmentTransfer(token, LODY_SERVER_URL, encrypted);
+}
+
+/**
+ * Today's cloud half for one-shot commands and MCP: the Web app origin (node
+ * `webUrl`s and trusted https targets) and the image asset transport. Encrypted
+ * workspaces pass their attachment grant for the chunk routes. Undefined for
+ * local builds and local-only workspaces, which never construct a cloud client.
+ */
+export function createCommandTodayCloud(
+  token: string,
+  localWorkspace = false,
+  encryptedAttachmentToken?: () => Promise<string>
+): { webOrigin: string; assets?: TodayAssetTransport } | undefined {
+  if (localWorkspace || getCliPlatformKind() === 'local') return undefined;
+  const server = LODY_SERVER_URL?.trim();
+  return {
+    webOrigin: SITE_URL,
+    ...(server
+      ? {
+          assets: createTodayAssetHttpTransport({
+            apiBaseUrl: server,
+            token: async (kind) => {
+              if (kind === 'plaintext') return token;
+              if (!encryptedAttachmentToken) throw new Error('e2ee_attachment_unavailable');
+              return await encryptedAttachmentToken();
+            },
+            fetch: getCliHttpFetch(),
+          }),
+        }
+      : {}),
+  };
 }
 
 /** A cloud machine authenticated only to one admitted encrypted workspace. No account APIs. */

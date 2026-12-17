@@ -1,0 +1,39 @@
+[
+  {
+    "text": "A",
+    "children": [
+      {
+        "text": "A.1 deep",
+        "children": [
+          {
+            "text": "text under A.1",
+            "children": []
+          }
+        ]
+      },
+      {
+        "text": "B",
+        "children": [
+          {
+            "text": "B.1",
+            "children": [
+              {
+                "text": "B.1.1",
+                "children": [
+                  {
+                    "text": "para",
+                    "children": []
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "text": "C",
+    "children": []
+  }
+]

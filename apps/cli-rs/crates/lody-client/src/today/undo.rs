@@ -385,10 +385,13 @@ impl TodayMovablePage for (&TodayOutline, &TodayPageUndo) {
 }
 
 /// Options for [`move_today_nodes_between_pages`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct MoveBetweenPagesOptions<'a> {
     pub within: Option<&'a str>,
     pub expand_parent: bool,
+    /// The target page's `lody://today` link of a node id; when set, the source page records
+    /// a redirect for every moved node (contract §2) in the deletion's commit.
+    pub node_link: Option<&'a dyn Fn(&str) -> String>,
 }
 
 /// Moves subtrees from `source` to `target` at `at`, recording one undo step per page.
@@ -426,10 +429,48 @@ where
     if moved.is_empty() {
         return Ok(Vec::new());
     }
-    source
-        .undo()
-        .structural(|| source.outline().delete_nodes(ids, options.within))?;
+    let redirects: HashMap<String, String> = match options.node_link {
+        Some(link) => pair_moved_nodes(source.outline(), ids, target.outline(), &moved)
+            .into_iter()
+            .map(|(from, to)| (from, link(&to)))
+            .collect(),
+        None => HashMap::new(),
+    };
+    source.undo().structural(|| {
+        source
+            .outline()
+            .delete_nodes_with_redirects(ids, options.within, &redirects)
+    })?;
     Ok(moved)
+}
+
+/// Old id → new id for every node of the moved subtrees, matched by position.
+fn pair_moved_nodes(
+    source: &TodayOutline,
+    source_ids: &[String],
+    target: &TodayOutline,
+    target_ids: &[String],
+) -> Vec<(String, String)> {
+    fn visit(
+        source: &TodayOutline,
+        target: &TodayOutline,
+        from: &str,
+        to: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        out.push((from.to_string(), to.to_string()));
+        let to_kids = target.child_ids(Some(to));
+        for (index, child) in source.child_ids(Some(from)).iter().enumerate() {
+            if let Some(to_child) = to_kids.get(index) {
+                visit(source, target, child, to_child, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (from, to) in source_ids.iter().zip(target_ids) {
+        visit(source, target, from, to, &mut out);
+    }
+    out
 }
 
 /// Direction for [`TodayLinkedHistory::step`].

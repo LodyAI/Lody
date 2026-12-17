@@ -1,0 +1,20 @@
+[
+  {
+    "text": "first",
+    "children": [
+      {
+        "text": "child",
+        "children": []
+      }
+    ]
+  },
+  {
+    "text": "second",
+    "children": []
+  },
+  {
+    "text": "task",
+    "todo": "todo",
+    "children": []
+  }
+]

@@ -43,6 +43,9 @@ use std::io::{Read, Write};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+#[path = "e2ee_today_assets.rs"]
+mod today_assets;
+
 const DEFAULT_MACHINE_BACKEND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ENCRYPTED_ATTACHMENT_WIRE_CHUNK_BYTES: usize =
     ENCRYPTED_ATTACHMENT_CHUNK_BYTES + ENCRYPTED_ATTACHMENT_TAG_BYTES;
