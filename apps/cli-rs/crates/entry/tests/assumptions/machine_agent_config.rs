@@ -475,7 +475,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
         "customAcp leaked to Flock: {mf_str}"
     );
 
-    // List over HTTP redacts secrets while revealing safe *_BASE_URL.
+    // List over HTTP redacts all env values, including *_BASE_URL.
     let (list_code, list_body) = send_unix_http(
         control_sock,
         "POST",
@@ -494,15 +494,16 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
         !list_body.contains(secret),
         "secret leaked in list response"
     );
+    assert!(
+        !list_body.contains("api.example.test"),
+        "env value leaked in list response"
+    );
     let list_json: Value = serde_json::from_str(&list_body).unwrap();
     let cfg_view = &list_json["result"]["outcome"]["configs"][0];
     assert_eq!(cfg_view["id"], "cfg-http-1");
     assert_eq!(cfg_view["revision"], 1);
     assert_eq!(cfg_view["env"]["ANTHROPIC_API_KEY"], json!({ "set": true }));
-    assert_eq!(
-        cfg_view["env"]["CUSTOM_BASE_URL"],
-        json!({ "set": true, "value": "https://api.example.test/v1" })
-    );
+    assert_eq!(cfg_view["env"]["CUSTOM_BASE_URL"], json!({ "set": true }));
     assert_eq!(cfg_view["env"]["UNSAFE_BASE_URL"], json!({ "set": true }));
 
     // Save + list read-back must still leave providerSetup/rpcSecretV2 absent and Meta caps clock unchanged.
@@ -625,6 +626,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     .unwrap();
     assert_eq!(relist_code, 200, "{relist_body}");
     assert!(!relist_body.contains(secret));
+    assert!(!relist_body.contains("api2.example.test"));
     let relist_json: Value = serde_json::from_str(&relist_body).unwrap();
     assert_eq!(
         relist_json["result"]["outcome"]["configs"][0]["name"],
@@ -640,10 +642,11 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     );
     assert_eq!(
         relist_json["result"]["outcome"]["configs"][0]["env"]["CUSTOM_BASE_URL"],
-        json!({ "set": true, "value": "https://api2.example.test/v1" })
+        json!({ "set": true })
     );
     let persisted_raw = fs::read_to_string(&store_path).unwrap();
     assert!(persisted_raw.contains(secret));
+    assert!(persisted_raw.contains("https://api2.example.test/v1"));
 
     let (replay_code, replay_body) = send_unix_http(
         control_sock2,

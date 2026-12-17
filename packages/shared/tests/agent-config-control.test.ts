@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AgentConfigControlOperationSchema,
+  AgentConfigControlResultSchema,
   acceptSharedAgentConfig,
   applyAgentConfigDraft,
   projectMachineAgentRow,
@@ -143,15 +144,45 @@ describe('owner view and edits', () => {
     expect(view.revision).toBe(3);
     expect(view.env).toEqual({
       API_KEY: { set: true },
-      ANTHROPIC_BASE_URL: { set: true, value: 'https://models.example.test/v1' },
+      ANTHROPIC_BASE_URL: { set: true },
     });
-    expect(JSON.stringify(view)).not.toContain(SECRET);
+    const serialized = JSON.stringify(view);
+    expect(serialized).not.toContain(SECRET);
+    expect(serialized).not.toContain('models.example.test');
   });
 
-  it('withholds a base URL that carries credentials', () => {
-    for (const url of [`https://user:${SECRET}@x.test`, `https://x.test/?key=${SECRET}`, SECRET]) {
+  it('withholds all base URL values and strips legacy value fields when parsing', () => {
+    for (const url of [
+      'http://127.0.0.1:3425',
+      'https://models.example.test/v1',
+      `https://user:${SECRET}@x.test`,
+      `https://x.test/?key=${SECRET}`,
+      SECRET,
+    ]) {
       const view = toOwnerAgentConfigView({ ...config, env: { OPENAI_BASE_URL: url } }, 1);
       expect(view.env).toEqual({ OPENAI_BASE_URL: { set: true } });
+    }
+
+    const legacy = {
+      ok: true as const,
+      configs: [
+        {
+          ...toOwnerAgentConfigView({ ...config, customAcp: { command: 'agent' } }, 3),
+          env: {
+            API_KEY: { set: true as const },
+            ANTHROPIC_BASE_URL: { set: true as const, value: 'http://127.0.0.1:3425' },
+          },
+        },
+      ],
+    };
+    const parsed = AgentConfigControlResultSchema.parse(legacy);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.configs?.[0]?.env).toEqual({
+        API_KEY: { set: true },
+        ANTHROPIC_BASE_URL: { set: true },
+      });
+      expect(JSON.stringify(parsed)).not.toContain('127.0.0.1:3425');
     }
   });
 

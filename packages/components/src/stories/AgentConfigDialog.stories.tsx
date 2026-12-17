@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { createStore, Provider } from 'jotai';
 import { localProbeResultAtom } from '@/atoms/local-probe';
 import {
@@ -100,6 +100,7 @@ const makeMachineWithClaudeCaps = (): MachineViewMeta => ({
   os: 'macOS',
   sessions: [],
   raceLimits: {},
+  protocolCapabilities: { machineAgentConfig: 1 },
   acpCapabilities: {
     [getAcpCapabilityCacheKey(existingConfigId)]: {
       cliType: 'builtin',
@@ -207,6 +208,15 @@ function NestedCreateWrapper() {
   );
 }
 
+function StoryMachineStoreProvider({ children }: { children: ReactNode }) {
+  const [store] = useState(() => {
+    const store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    return store;
+  });
+  return <Provider store={store}>{children}</Provider>;
+}
+
 function EditWrapper({
   config = existingConfig,
   edit,
@@ -216,14 +226,16 @@ function EditWrapper({
 }) {
   const [open, setOpen] = useState(true);
   return (
-    <AgentConfigDialog
-      open={open}
-      onOpenChange={setOpen}
-      mode={{ kind: 'edit', config, edit }}
-      machine={makeMachineWithClaudeCaps()}
-      onSubmit={async () => {}}
-      onRefreshCapabilities={refreshCapabilities}
-    />
+    <StoryMachineStoreProvider>
+      <AgentConfigDialog
+        open={open}
+        onOpenChange={setOpen}
+        mode={{ kind: 'edit', config, edit }}
+        machine={makeMachineWithClaudeCaps()}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </StoryMachineStoreProvider>
   );
 }
 
@@ -341,6 +353,7 @@ function EditLongOptionListsWrapper() {
 function DeepSeekHarnessWrapper({
   initialForm,
   config,
+  edit,
 }: {
   initialForm?: {
     name: string;
@@ -351,31 +364,34 @@ function DeepSeekHarnessWrapper({
     deepseekCustomBaseUrl?: string;
   };
   config?: AgentConfigMeta;
+  edit?: MachineAgentEdit;
 } = {}) {
   const [open, setOpen] = useState(true);
   return (
-    <AgentConfigDialog
-      open={open}
-      onOpenChange={setOpen}
-      mode={
-        config
-          ? { kind: 'edit', config }
-          : {
-              kind: 'create',
-              initialForm: initialForm ?? {
-                name: 'DeepSeek Harness',
-                cliType: 'builtin',
-                agentType: 'deepseek',
-                env: {
-                  DEEPSEEK_API_KEY: 'sk-storybook-demo-token',
+    <StoryMachineStoreProvider>
+      <AgentConfigDialog
+        open={open}
+        onOpenChange={setOpen}
+        mode={
+          config
+            ? { kind: 'edit', config, edit }
+            : {
+                kind: 'create',
+                initialForm: initialForm ?? {
+                  name: 'DeepSeek Harness',
+                  cliType: 'builtin',
+                  agentType: 'deepseek',
+                  env: {
+                    DEEPSEEK_API_KEY: 'sk-storybook-demo-token',
+                  },
                 },
-              },
-            }
-      }
-      machine={makeMachineWithClaudeCaps()}
-      onSubmit={async () => {}}
-      onRefreshCapabilities={refreshCapabilities}
-    />
+              }
+        }
+        machine={makeMachineWithClaudeCaps()}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </StoryMachineStoreProvider>
   );
 }
 
@@ -673,7 +689,15 @@ export const EditStoredValues: Story = {
   render: () => (
     <EditWrapper
       config={{ ...envCredentialConfig, env: {} }}
-      edit={{ revision: 2, keepEnv: ['ANTHROPIC_AUTH_TOKEN', 'EXAMPLE_TEAM_ID'] }}
+      edit={{
+        revision: 2,
+        keepEnv: [
+          'ANTHROPIC_AUTH_TOKEN',
+          'CLAUDE_ACP_MODEL_DISCOVERY',
+          'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+          'ANTHROPIC_BASE_URL',
+        ],
+      }}
     />
   ),
 };
@@ -705,6 +729,15 @@ export const DeepSeekHarnessEditOfficial: Story = {
 
 export const DeepSeekHarnessEditCustom: Story = {
   render: () => <DeepSeekHarnessWrapper config={deepseekHarnessEditCustom} />,
+};
+
+export const DeepSeekHarnessEditStored: Story = {
+  render: () => (
+    <DeepSeekHarnessWrapper
+      config={{ ...deepseekHarnessEditOfficial, env: {} }}
+      edit={{ revision: 2, keepEnv: ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'] }}
+    />
+  ),
 };
 
 export const MiMoPreset: Story = {

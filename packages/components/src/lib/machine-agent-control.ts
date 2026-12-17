@@ -52,21 +52,15 @@ export async function readMachineAgentView(
   return view;
 }
 
-/** The whole configuration for an editor; values the machine does not return stay in `keepEnv`. */
+/** The whole configuration for an editor; stored environment values are write-only and stay in `keepEnv`. */
 export async function loadMachineAgentForEdit(
   runtime: AgentRuntime,
   shown: Pick<AgentConfigMeta, 'id' | 'machineId'>
 ): Promise<{ config: AgentConfigMeta; edit: MachineAgentEdit }> {
   const { revision, env, ...fields } = await readMachineAgentView(runtime, shown);
-  const readable: Record<string, string> = {};
-  const keepEnv: string[] = [];
-  for (const [name, { value }] of Object.entries(env)) {
-    if (value === undefined) keepEnv.push(name);
-    else readable[name] = value;
-  }
   return {
-    config: { ...fields, env: readable } as AgentConfigMeta,
-    edit: { revision, keepEnv },
+    config: { ...fields, env: {} } as AgentConfigMeta,
+    edit: { revision, keepEnv: Object.keys(env) },
   };
 }
 
