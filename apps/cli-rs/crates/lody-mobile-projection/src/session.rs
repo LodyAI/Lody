@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{MachinePresence, MachinePresenceState};
-use crate::roost_history::{RawRoostTurn, merge_loro_and_roost_entries, reconstruct_roost_entries};
+use crate::roost_history::{
+    RawRoostTurn, RoostProjectionOptions, merge_loro_and_roost_entries,
+    reconstruct_roost_entries_with_options,
+};
 use crate::s1::S1_SUPPORTED_METHODS;
 use crate::session_items::{
     SessionComposerProjection, SessionProjectionTracker, SessionUsage, SteerReceipt,
@@ -398,6 +401,7 @@ pub fn session_subscriptions_envelope(
 pub struct SessionProjectionInput<'a> {
     pub doc: Option<&'a Value>,
     pub roost_turns: &'a [RawRoostTurn],
+    pub roost_options: RoostProjectionOptions,
     pub session_meta: Option<&'a BTreeMap<String, Value>>,
     pub presence_live_status: Option<&'a Value>,
     pub status: &'a str,
@@ -479,7 +483,8 @@ pub fn project_session_snapshot(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let roost_entries = reconstruct_roost_entries(input.roost_turns);
+    let roost_entries =
+        reconstruct_roost_entries_with_options(input.roost_turns, &input.roost_options);
     let has_roost = !input.roost_turns.is_empty() || input.roost_has_more.is_some();
 
     let links = doc
@@ -865,15 +870,27 @@ pub fn project_session_snapshot(
     let resume_history_start = (!use_roost_window).then_some(start as u64);
 
     let revision = tracker.next_revision();
-    let is_live = input.status == "live" || input.synced;
+    let is_roost_backend = has_roost
+        || input
+            .session_meta
+            .and_then(|m| m.get("historyBackend"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim() == "roost");
+    let is_offline_or_error = matches!(input.status, "offline" | "error");
+    let roost_send_blocked = input.history_sync.as_ref().is_some_and(|s| {
+        s.phase == "refused"
+            || s.write_blocked == Some(true)
+            || (is_roost_backend && s.phase == "retrying")
+    });
+    let is_live = !is_offline_or_error && (input.status == "live" || input.synced);
     let envelope = SessionProjectionEnvelope {
         v: 1,
         status: input.status.to_string(),
         reason: input.reason.map(ToOwned::to_owned),
         live_status,
         revision,
-        send_ready: Some(is_live),
-        control_ready: Some(is_live || !merged_raw.is_empty()),
+        send_ready: Some(is_live && !roost_send_blocked),
+        control_ready: Some(!is_offline_or_error && (is_live || !merged_raw.is_empty())),
         billable_turn_count: Some(billable_turns),
         usage,
         history_has_more: computed_has_more,
@@ -1059,6 +1076,24 @@ pub fn build_item_detail(
     tracker: &SessionProjectionTracker,
     params: &ItemDetailParams,
 ) -> Option<ItemDetailResult> {
+    build_item_detail_with_options(
+        doc,
+        roost_turns,
+        &RoostProjectionOptions::default(),
+        tracker,
+        params,
+    )
+}
+
+/// Locates a single transcript item by `(entry_id, item_id)` with explicit Roost projection
+/// options (plaintext vs encrypted).
+pub fn build_item_detail_with_options(
+    doc: Option<&Value>,
+    roost_turns: &[RawRoostTurn],
+    roost_options: &RoostProjectionOptions,
+    tracker: &SessionProjectionTracker,
+    params: &ItemDetailParams,
+) -> Option<ItemDetailResult> {
     let empty_doc = Value::Object(Map::new());
     let doc = doc.unwrap_or(&empty_doc);
     let loro_history = doc
@@ -1066,7 +1101,7 @@ pub fn build_item_detail(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let roost_entries = reconstruct_roost_entries(roost_turns);
+    let roost_entries = reconstruct_roost_entries_with_options(roost_turns, roost_options);
     let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
 
     let raw_item = locate_raw_item(&merged, &params.entry_id, &params.item_id)?;
@@ -1674,6 +1709,7 @@ mod tests {
             SessionProjectionInput {
                 doc: Some(&doc),
                 roost_turns: &[],
+                roost_options: RoostProjectionOptions::default(),
                 session_meta: None,
                 presence_live_status: None,
                 status: "live",

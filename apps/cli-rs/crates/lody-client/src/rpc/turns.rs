@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries};
+use lody_mobile_projection::roost_history::{
+    RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
+};
 use lody_mobile_projection::{
     CheckTurnQuotaParams, CheckTurnQuotaResult, ClearableString, ControlTurnAction,
     ControlTurnParams, ControlTurnResult, CreateSessionParams, CreateSessionRejectReason,
@@ -218,11 +220,13 @@ pub(super) async fn handle_send_turn(
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
+    let roost_opts = session_coord.roost_projection_options();
     let active_target = if parsed.guide == Some(true) {
         find_active_assistant_turn_id(
             tracked_doc.as_ref(),
             &tracked_roost,
             meta_fields.get("latestUserMsgId").and_then(Value::as_str),
+            &roost_opts,
         )
     } else {
         None
@@ -334,7 +338,7 @@ pub(super) async fn handle_send_turn(
         == Some(true);
     // Roost sessions keep their turns outside the Loro document, so its history alone
     // cannot tell that the agent is still working.
-    let roost_busy = reconstruct_roost_entries(&tracked_roost)
+    let roost_busy = reconstruct_roost_entries_with_options(&tracked_roost, &roost_opts)
         .iter()
         .any(history_entry_in_flight);
     let is_queued = parsed.queue == Some(true)
@@ -787,6 +791,7 @@ fn find_active_assistant_turn_id(
     doc: Option<&Value>,
     roost_turns: &[RawRoostTurn],
     latest_user_msg_id: Option<&str>,
+    roost_opts: &RoostProjectionOptions,
 ) -> Option<String> {
     if let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) {
         for entry in history.iter().rev() {
@@ -800,7 +805,7 @@ fn find_active_assistant_turn_id(
         }
     }
     if !roost_turns.is_empty() {
-        let reconstructed = reconstruct_roost_entries(roost_turns);
+        let reconstructed = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
         for payload in reconstructed.iter().rev() {
             let role = payload.get("role").and_then(Value::as_str);
             let finished = payload.get("finished").and_then(Value::as_bool) == Some(true);
@@ -1936,10 +1941,13 @@ pub(super) async fn handle_control_turn(
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
+    let roost_opts = session_coord.roost_projection_options();
     let active_turn_id = Some(parsed.turn_id.trim())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| resolve_active_turn_id_for_cancel(&root_val, &tracked_roost, &meta_fields));
+        .or_else(|| {
+            resolve_active_turn_id_for_cancel(&root_val, &tracked_roost, &meta_fields, &roost_opts)
+        });
 
     if parsed.action == ControlTurnAction::Steer {
         let out = steer_queued_input(
@@ -2178,9 +2186,14 @@ pub(super) async fn handle_respond_permission(
     let (_synced, _doc, tracked_roost) = session_coord
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
-    if let Some((assistant_id, item)) =
-        find_roost_permission_turn(&tracked_roost, target_entry_id, target_item_id, &request_id)
-    {
+    let roost_opts = session_coord.roost_projection_options();
+    if let Some((assistant_id, item)) = find_roost_permission_turn(
+        &tracked_roost,
+        target_entry_id,
+        target_item_id,
+        &request_id,
+        &roost_opts,
+    ) {
         let request = &item["permissionRequest"];
         let outcome_val = outcome_for(request);
         if let Some(existing) = request.get("outcome").filter(|v| !v.is_null()) {
@@ -2470,6 +2483,7 @@ fn resolve_active_turn_id_for_cancel(
     root_val: &Value,
     roost_turns: &[RawRoostTurn],
     meta_fields: &BTreeMap<String, Value>,
+    roost_opts: &RoostProjectionOptions,
 ) -> Option<String> {
     if let Some(history) = root_val.get("history").and_then(Value::as_array) {
         for entry in history.iter().rev() {
@@ -2486,7 +2500,7 @@ fn resolve_active_turn_id_for_cancel(
         }
     }
     if !roost_turns.is_empty() {
-        let entries = reconstruct_roost_entries(roost_turns);
+        let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
         for payload in entries.iter().rev() {
             if payload.get("role").and_then(Value::as_str) == Some("assistant")
                 && payload.get("finished").and_then(Value::as_bool) != Some(true)
@@ -2589,8 +2603,9 @@ fn find_roost_permission_turn(
     target_entry_id: Option<&str>,
     target_item_id: Option<&str>,
     request_id: &str,
+    roost_opts: &RoostProjectionOptions,
 ) -> Option<(String, Value)> {
-    let entries = reconstruct_roost_entries(roost_turns);
+    let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
     for entry in &entries {
         let Some(entry_id) = entry.get("id").and_then(Value::as_str) else {
             continue;

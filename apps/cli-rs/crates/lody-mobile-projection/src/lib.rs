@@ -32,8 +32,11 @@ pub use publication::{
     creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
 };
 pub use roost_history::{
-    RawRoostTurn, merge_loro_and_roost_entries, normalize_history_entry_records,
-    reconstruct_roost_entries,
+    RawRoostTurn, RoostProjectionOptions, RoostTurnClassification, classify_raw_roost_turn,
+    classify_raw_roost_turn_with_options, is_valid_encrypted_proposal_outcome_update,
+    merge_loro_and_roost_entries, normalize_history_entry_records,
+    preserves_immutable_encrypted_user_fields, reconstruct_roost_entries,
+    reconstruct_roost_entries_with_options,
 };
 pub use s1::{
     AgentProvidersResult, AgentRoleAgent, AgentRoleItem, AgentRoleRunConfig, AgentRoleSnapshot,
@@ -60,7 +63,7 @@ pub use session::{
     SessionLiveSource, SessionLiveState, SessionLiveStatusBanner, SessionLiveStatusParams,
     SessionLiveStatusResult, SessionProjectionEnvelope, SessionProjectionInput,
     SessionProjectionOutput, SessionSubscriptionsEventPayload,
-    UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS, build_item_detail,
+    UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS, build_item_detail, build_item_detail_with_options,
     has_fresh_pending_user_turn_activation, has_pending_user_turn_activation,
     inspect_session_live_status, is_s2_supported_method, next_older_window_start, page_start,
     parse_live_session_status, project_session_snapshot, resolve_session_presence_detail,
