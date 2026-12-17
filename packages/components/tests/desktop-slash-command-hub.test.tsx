@@ -120,12 +120,10 @@ describe('slash-hub-trigger pure rules', () => {
       isMidSentence: true,
     });
 
-    // URLs and file paths must never trigger.
     expect(detectSlashHubTrigger('https://example.com', 19)).toBeNull();
     expect(detectSlashHubTrigger('check https://', 14)).toBeNull();
     expect(detectSlashHubTrigger('src/app.tsx', 11)).toBeNull();
     expect(detectSlashHubTrigger('edit src/app', 12)).toBeNull();
-    // Additional `/` or `.` inside query auto-dismisses.
     expect(detectSlashHubTrigger('/usr/local', 10)).toBeNull();
     expect(detectSlashHubTrigger('/foo.ts', 7)).toBeNull();
   });
@@ -366,14 +364,12 @@ describe('DesktopSlashCommandHub component behavior', () => {
     expect(firstRow?.hasAttribute('data-highlighted')).toBe(true);
     expect(hub?.querySelector('[data-testid="whats-new-unread-dot"]')).not.toBeNull();
 
-    // Moving away before 1.5s does NOT mark read.
     await act(async () => {
       vi.advanceTimersByTime(WHATS_NEW_DWELL_MS - 300);
     });
     await dispatchKey('ArrowDown');
     expect(isWhatsNewUnread()).toBe(true);
 
-    // Returning and dwelling >= 1.5s marks read in localStorage.
     await dispatchKey('ArrowUp');
     await act(async () => {
       vi.advanceTimersByTime(WHATS_NEW_DWELL_MS + 50);
@@ -384,13 +380,11 @@ describe('DesktopSlashCommandHub component behavior', () => {
 
   it('hides ACP Agent Commands when composer has body text while keeping config items and Roles', async () => {
     const controller = createController();
-    // Empty composer: Commands visible.
     await act(async () => {
       root.render(withTestI18n(createElement(Harness, { initialValue: '/com', controller }), testI18n));
     });
     expect(getHub()?.querySelector('[data-slash-item-id="command:compact"]')).not.toBeNull();
 
-    // With body text: ACP Agent Commands hidden.
     await act(async () => {
       root.render(
         withTestI18n(
@@ -420,7 +414,6 @@ describe('DesktopSlashCommandHub component behavior', () => {
       );
     });
 
-    // ⌘/ opens Slash Command Hub by inserting `/`; Esc cleans up the synthetic `/`.
     expect(getHub()).toBeNull();
     await dispatchKey('/', { metaKey: true });
     expect(getHub()).not.toBeNull();
@@ -429,7 +422,6 @@ describe('DesktopSlashCommandHub component behavior', () => {
     expect(getHub()).toBeNull();
     expect(getInput().value).toBe('');
 
-    // Selecting cross-machine Role in new chat triggers cascade & can be undone via ⌘Z.
     await act(async () => {
       root.render(
         withTestI18n(
@@ -472,11 +464,9 @@ describe('DesktopSlashCommandHub component behavior', () => {
     ]);
     expect(rows[0]?.getAttribute('aria-disabled')).toBeNull();
     expect(rows[1]?.getAttribute('aria-disabled')).toBe('true');
-    // Highlighted Role expands bound machine CPU/RAM/Disk & 5h summary.
     expect(rows[0]?.textContent).toContain('CPU');
     expect(rows[0]?.textContent).toContain('5h 64%');
 
-    // ⌥Enter inserts @role instead of switching composer config.
     await dispatchKey('Enter', { altKey: true });
     expect(onInsertAgentRoleMention).toHaveBeenCalledTimes(1);
     expect(controller.roles?.onSelectRole).not.toHaveBeenCalled();
@@ -497,13 +487,11 @@ describe('DesktopSlashCommandHub component behavior', () => {
     });
 
     expect(getHub()?.getAttribute('data-slash-scope')).toBe('mcp');
-    // Enter toggles GitHub in place and keeps menu open.
     await dispatchKey('Enter');
     expect(onSelectedIdsChange).toHaveBeenCalledWith([]);
     expect(getHub()).not.toBeNull();
     expect(getInput().value).toBe('/mcp ');
 
-    // ⌘Enter toggles and finishes, cleaning up `/mcp `.
     await dispatchKey('Enter', { metaKey: true });
     expect(onSelectedIdsChange).toHaveBeenCalledTimes(2);
     expect(getHub()).toBeNull();
@@ -527,18 +515,15 @@ describe('DesktopSlashCommandHub component behavior', () => {
       );
     });
 
-    // Tab on a concrete option must NOT trigger side-effectful mutation.
     await dispatchKey('Tab');
     expect(onModelSelect).not.toHaveBeenCalled();
 
-    // ⇧Enter applies config and stays in `/` root for chained config.
     await dispatchKey('ArrowDown');
     await dispatchKey('Enter', { shiftKey: true });
     expect(onModelSelect).toHaveBeenCalledWith('claude-sonnet-4-6');
     expect(getInput().value).toBe('/');
     expect(getHub()?.getAttribute('data-slash-scope')).toBe('root');
 
-    // Esc at root preserves `/` and closes; ⌘Z restores snapshot!
     await dispatchKey('Escape');
     expect(getHub()).toBeNull();
     expect(getInput().value).toBe('/');

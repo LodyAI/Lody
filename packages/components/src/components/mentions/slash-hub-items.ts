@@ -71,47 +71,28 @@ export type SlashHubMenuItem = {
   id: string;
   kind: SlashHubItemKind;
   label: string;
-  /** Token used for ranking & exact-match checks. */
   searchToken: string;
-  /** Optional extra keywords matched during search. */
   keywords?: string;
   description?: string;
   descriptionTone?: 'normal' | 'warning' | 'critical';
   icon: SlashHubItemIcon;
   iconEmoji?: string;
-  /** Target scope if selecting drills into a sub-level. */
   targetScope?: SlashHubScope;
-  /** True when the item is currently selected (`✓`). */
   selected?: boolean;
-  /** True when row cannot be activated. */
   disabled?: boolean;
-  /** Show unread accent dot (What's New). */
   unreadDot?: boolean;
-  /** Right-side quiet text (e.g. `On` / `Off`, `—`, count). */
   trailingText?: string;
-  /** Right-side weekly quota ring chip. */
   weeklyQuota?: { remainingPercent: number; tone: QuotaTone };
-  /** Show `>` chevron on right. */
   hasChevron?: boolean;
-  /** Show fixed check-slot on right for vertical alignment. */
   reserveCheckSlot?: boolean;
-  /** Execute primary action (`Enter` or click). Returns optional toast/result metadata. */
   onExecute?: () => void;
-  /** Whether executing modifies composer config (captures ⌘Z undo snapshot). */
   isConfigMutation?: boolean;
-  /** For MCP items: keep menu open after Enter toggle. */
   keepOpenOnEnter?: boolean;
-  /** For Agent rows: full option data for hover quota card. */
   agentOption?: SlashHubAgentOption;
-  /** For Machine rows: full machine data for two-line CPU/RAM/Disk display. */
   machineOption?: SlashHubMachineOption;
-  /** For Role rows: full role data for expanded metrics + ⌥Enter @mention. */
   roleItem?: SlashHubRoleItem;
-  /** For Prompt Shortcut rows: original MentionCandidate for preparation/insertion. */
   promptCandidate?: MentionCandidate;
-  /** For ACP Command rows: command summary. */
   commandSummary?: AcpCommandSummary;
-  /** For What's New entry rows. */
   whatsNewEntry?: SlashHubWhatsNewEntry;
 };
 
@@ -120,7 +101,6 @@ export type SlashHubViewResult = {
   title: string | null;
   headerRight?: string | null;
   items: SlashHubMenuItem[];
-  /** Best match tier of the first enabled item when filtering at root. */
   topMatchTier: number | null;
 };
 
@@ -298,9 +278,6 @@ function getPromptCandidates(
   return source.getCandidates(term, 50);
 }
 
-/**
- * Builds the ordered root list shown for bare `/` (empty query).
- */
 export function buildSlashHubRootItems({
   controller,
   availableCommands,
@@ -318,7 +295,6 @@ export function buildSlashHubRootItems({
 }): SlashHubMenuItem[] {
   const items: SlashHubMenuItem[] = [];
 
-  // 1. What's New (pinned top & default highlighted on empty `/`)
   items.push({
     id: 'cat:whats-new',
     kind: 'scope',
@@ -332,7 +308,6 @@ export function buildSlashHubRootItems({
     hasChevron: true,
   });
 
-  // 2. Role
   if (controller.roles && controller.roles.items.length > 0) {
     items.push({
       id: 'cat:role',
@@ -349,7 +324,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 3. Agent
   if (controller.agent && (controller.agent.options.length > 0 || controller.agent.currentConfig)) {
     const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
     const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
@@ -372,7 +346,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 4. Model
   if (controller.model && controller.model.options.length > 0) {
     items.push({
       id: 'cat:model',
@@ -388,7 +361,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 5. Reasoning (Effort) — only when current model supports it
   if (controller.reasoning && controller.reasoning.options.length > 0) {
     items.push({
       id: 'cat:reasoning',
@@ -403,7 +375,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 6. Usage — moved up to upper-middle directly visible position
   if (controller.usage && (controller.usage.summary || controller.usage.onRefresh || controller.usage.contextUsedPercent != null)) {
     const summaryLine = formatUsageSummaryLine(controller.usage.summary, t);
     items.push({
@@ -419,7 +390,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 7. Machine (new chat only)
   if (controller.surface === 'new-chat' && controller.machines && controller.machines.options.length > 0) {
     const desc = formatCompactMachineHeaderResources(
       controller.currentMachineName,
@@ -439,7 +409,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 8. Project & Branch (new chat only)
   if (controller.surface === 'new-chat' && controller.project && controller.project.options.length > 0) {
     const projectDescParts = [
       controller.project.currentLabel ?? t('slashHub.project.none', 'No project'),
@@ -472,7 +441,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 9. Permission
   if (controller.permission && controller.permission.options.length > 0) {
     items.push({
       id: 'cat:permission',
@@ -490,7 +458,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 10. MCP
   if (
     controller.mcp &&
     !controller.mcp.disabled &&
@@ -510,7 +477,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 11. Attach
   if (controller.onAttach) {
     items.push({
       id: 'action:attach',
@@ -524,7 +490,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 12. Plan / Fast / dynamic ACP configOptions
   if (controller.plan) {
     const stateLabel = controller.plan.enabled
       ? t('slashHub.toggle.on', 'On')
@@ -592,7 +557,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 13. Schedule
   if (controller.onSchedule) {
     items.push({
       id: 'action:schedule',
@@ -609,7 +573,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 14. Prompts (folded on bare `/`)
   const allPrompts = getPromptCandidates(promptShortcutSource, '');
   if (allPrompts.length > 0) {
     items.push({
@@ -627,7 +590,6 @@ export function buildSlashHubRootItems({
     });
   }
 
-  // 15. Commands (folded on bare `/`, ONLY when composer has NO body text)
   const cmds = availableCommands ?? [];
   if (!hasBodyText && cmds.length > 0) {
     items.push({
@@ -659,9 +621,6 @@ function rankMenuItem(item: SlashHubMenuItem, term: string): SlashMatchRank | nu
   );
 }
 
-/**
- * Resolves the items, header, and top match tier for the current Slash Hub view.
- */
 export function resolveSlashHubView({
   scope,
   query,
@@ -687,7 +646,6 @@ export function resolveSlashHubView({
 }): SlashHubViewResult {
   const term = normalizeSlashSearchTerm(query);
 
-  // ── Sub-level views ──────────────────────────────────────────────────────
   if (scope === 'whats-new') {
     const items: SlashHubMenuItem[] = SLASH_HUB_WHATS_NEW_ENTRIES.map((entry: SlashHubWhatsNewEntry) => ({
       id: `whats-new:${entry.id}`,
@@ -1217,7 +1175,6 @@ export function resolveSlashHubView({
     };
   }
 
-  // ── Root level ───────────────────────────────────────────────────────────
   const rootItems = buildSlashHubRootItems({
     controller,
     availableCommands,
@@ -1236,7 +1193,6 @@ export function resolveSlashHubView({
     };
   }
 
-  // ── Cross-level unified search when typing `/query` ──────────────────────
   const scored: Array<{ item: SlashHubMenuItem; rank: SlashMatchRank; order: number }> = [];
   let order = 0;
 
@@ -1245,12 +1201,10 @@ export function resolveSlashHubView({
     scored.push({ item, rank, order: order++ });
   };
 
-  // 1. Root categories & toggles (excluding folded Prompts/Commands wrappers since they flatten below)
   for (const item of rootItems) {
     if (item.id === 'cat:prompts' || item.id === 'cat:commands') continue;
     let adjusted = item;
     if (item.kind === 'toggle') {
-      // Explicitly show target state (`Off → On` / `On → Off`) during typed search.
       const isPlan = item.id === 'toggle:plan';
       const isFast = item.id === 'toggle:fast';
       const enabled = isPlan
@@ -1271,20 +1225,17 @@ export function resolveSlashHubView({
     pushScored(adjusted, rankMenuItem(adjusted, term));
   }
 
-  // 2. Agent Roles (always searchable at any length; cross-machine disabled沉底 in session surface)
   for (const roleItem of controller.roles?.items ?? []) {
     const item = buildRoleMenuItem(roleItem, controller, t);
     pushScored(item, rankMenuItem(item, term));
   }
 
-  // 3. Flattened Prompt Shortcuts
   for (const candidate of getPromptCandidates(promptShortcutSource, term)) {
     const item = buildPromptMenuItem(candidate);
     const rank = candidate.slashRank ?? rankMenuItem(item, term);
     pushScored(item, rank);
   }
 
-  // 4. Flattened ACP Agent Commands (ONLY when composer has NO body text)
   if (!hasBodyText) {
     for (const cmd of availableCommands ?? []) {
       const item = buildCommandMenuItem(cmd);
@@ -1292,7 +1243,6 @@ export function resolveSlashHubView({
     }
   }
 
-  // 5. Concrete config values (only when term.length >= 2 AND prefix/word-prefix tier <= 2 to avoid noise)
   if (term.length >= 2) {
     const pushValueIfPrefix = (item: SlashHubMenuItem) => {
       const rank = rankMenuItem(item, term);
@@ -1301,7 +1251,6 @@ export function resolveSlashHubView({
       }
     };
 
-    // Agents
     if (controller.agent && !controller.agent.locked) {
       for (const opt of controller.agent.options) {
         const weekly = opt.quotaSummary?.weekly;
@@ -1327,7 +1276,6 @@ export function resolveSlashHubView({
       }
     }
 
-    // Models
     if (controller.model) {
       for (const opt of controller.model.options) {
         if (opt.disabled) continue;
@@ -1345,7 +1293,6 @@ export function resolveSlashHubView({
       }
     }
 
-    // Reasoning efforts
     if (controller.reasoning) {
       for (const opt of controller.reasoning.options) {
         if (opt.disabled) continue;
@@ -1363,7 +1310,6 @@ export function resolveSlashHubView({
       }
     }
 
-    // Machines (new chat)
     if (controller.surface === 'new-chat' && controller.machines) {
       for (const m of controller.machines.options) {
         if (!m.online) continue;
@@ -1382,7 +1328,6 @@ export function resolveSlashHubView({
       }
     }
 
-    // Projects (new chat)
     if (controller.surface === 'new-chat' && controller.project) {
       for (const p of controller.project.options) {
         pushValueIfPrefix({
@@ -1399,7 +1344,6 @@ export function resolveSlashHubView({
       }
     }
 
-    // Branches (new chat)
     if (controller.surface === 'new-chat' && controller.branch) {
       for (const b of controller.branch.options) {
         pushValueIfPrefix({
@@ -1416,7 +1360,6 @@ export function resolveSlashHubView({
       }
     }
 
-    // Permissions
     if (controller.permission && !controller.permission.lockedByRole) {
       for (const opt of controller.permission.options) {
         if (opt.disabled) continue;

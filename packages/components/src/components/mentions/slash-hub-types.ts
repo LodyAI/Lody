@@ -19,7 +19,6 @@ export type SlashHubMachineOption = {
   isLocal?: boolean;
   resources?: LodyMachinePresenceResources | null;
   cloud?: CloudMachineDisplayInfo | null;
-  /** Short agent weekly quota snippets on this machine, e.g. `Claude 78% · Codex 14%`. */
   agentQuotaSummaryText?: string | null;
   offlineLabel?: string | null;
 };
@@ -34,7 +33,6 @@ export type SlashHubAgentOption = {
 
 export type SlashHubRoleItem = {
   role: AgentRole;
-  /** Bound machine id for this role target. */
   machineId: MachineId;
   machineName: string;
   machineResources?: LodyMachinePresenceResources | null;
@@ -42,12 +40,9 @@ export type SlashHubRoleItem = {
   modelLabel?: string | null;
   reasoningLabel?: string | null;
   quotaSummary: AgentQuotaSummary | null;
-  /** Whether this role can be activated as composer run-config here. */
   selectable: boolean;
-  /** True when bound to another machine (allowed on new chat with cascade; disabled in existing sessions). */
   isCrossMachine: boolean;
   unavailableReason?: string | null;
-  /** Token for `@role` dispatch via ⌥Enter. */
   mentionInsertText?: string | null;
   mentionValue?: string | null;
 };
@@ -161,9 +156,5 @@ export type SlashHubController = {
   onAttach?: () => void;
   onSchedule?: () => void;
   scheduleDisabledReason?: string;
-  /**
-   * Captures a reversible snapshot of the composer's current configuration
-   * before a Slash Hub mutation runs, returning a restore function for ⌘Z undo.
-   */
   captureUndoSnapshot?: () => () => void;
 };

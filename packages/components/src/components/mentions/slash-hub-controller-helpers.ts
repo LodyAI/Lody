@@ -34,7 +34,6 @@ import type {
   SlashHubRoleItem,
 } from './slash-hub-types';
 
-/** Short provider name for inline machine quota summary (e.g. `Claude 78% · Codex 14%`). */
 function shortAgentDisplayName(config: Pick<AgentConfigMeta, 'name' | 'agentType'>): string {
   const name = config.name.trim();
   const firstWord = name.split(/\s+/)[0];
@@ -124,8 +123,6 @@ export function buildSlashHubRoleItems({
   for (const role of roles) {
     const targets = getAgentRoleTargets(role);
     const isMultiMachine = targets.length > 1;
-    // If the role targets the current machine, emit that target first; also emit other targets
-    // so cross-machine switching (new chat) and low-priority disabled rows (existing session) work.
     const sortedTargets = [...targets].sort((left, right) => {
       const leftCurrent = left.machineId === currentMachineId ? 0 : 1;
       const rightCurrent = right.machineId === currentMachineId ? 0 : 1;
@@ -147,7 +144,6 @@ export function buildSlashHubRoleItems({
       const availability = resolveAvailability(boundRole);
       const baseAvailable = availability.kind === 'available';
 
-      // In existing sessions, cross-machine Roles are visible (dimmed/disabled) and sorted low-priority.
       const selectable = surface === 'new-chat' ? baseAvailable : baseAvailable && !isCrossMachine;
 
       let unavailableReason: string | null = null;
@@ -207,10 +203,6 @@ export function buildSlashHubRoleItems({
   );
 }
 
-/**
- * Extracts Model / Reasoning / Permission / Plan / Fast / dynamic ACP config options
- * from the composer's live ACP selector state for `SlashHubController`.
- */
 export function buildSlashHubRunConfigParts({
   modelOptions,
   selectedModelId,
@@ -250,7 +242,6 @@ export function buildSlashHubRunConfigParts({
     otherSelectors,
   } = orderAcpConfigOptionSelectors(configOptionSelectors);
 
-  // Model
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
   const modelPickerOptions =
     modelOptions.length > 0 ? modelOptions : (modelConfigSelector?.options ?? []);
@@ -282,7 +273,6 @@ export function buildSlashHubRunConfigParts({
         }
       : undefined;
 
-  // Reasoning
   const thinkingSelector = thoughtLevelSelectors.find(
     (s): s is AcpSelectConfigOptionSelector => s.type === 'select'
   );
@@ -306,7 +296,6 @@ export function buildSlashHubRunConfigParts({
       }
     : undefined;
 
-  // Permission
   const permissionFace = resolvePermissionModeFace({
     modeOptions,
     selectedModeId,
@@ -333,7 +322,6 @@ export function buildSlashHubRunConfigParts({
         }
       : undefined;
 
-  // Plan & Fast toggles
   const planSelector = planModeSelectors[0];
   const plan: SlashHubController['plan'] = planSelector
     ? {
@@ -364,7 +352,6 @@ export function buildSlashHubRunConfigParts({
       }
     : undefined;
 
-  // Dynamic selects (interaction modes, speed tiers, extra selects)
   const dynamicSelects: SlashHubDynamicSelect[] = [];
   const extraSelects: AcpSelectConfigOptionSelector[] = [
     ...interactionModeSelectors,
@@ -391,7 +378,6 @@ export function buildSlashHubRunConfigParts({
     });
   }
 
-  // Dynamic toggles
   const dynamicToggles: SlashHubDynamicToggle[] = toggleSelectors.map((selector) => ({
     configId: selector.configId,
     label: selector.label,

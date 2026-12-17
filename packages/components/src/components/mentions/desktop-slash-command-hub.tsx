@@ -109,8 +109,6 @@ const styles = stylex.create({
     maskImage: 'linear-gradient(to bottom, #000 84%, transparent 100%)',
   },
 
-  /* Sub-menu header: optically centered between menu top edge and bottom hairline;
-     back chevron (16px) left-aligns with the 16px row icon column below. */
   subHead: {
     display: 'flex',
     alignItems: 'center',
@@ -164,7 +162,6 @@ const styles = stylex.create({
     minWidth: 0,
   },
 
-  /* Single-line row: uniform 13px / 20px baseline prevents vertical drift or descender clipping. */
   row: {
     boxSizing: 'border-box',
     display: 'flex',
@@ -216,7 +213,6 @@ const styles = stylex.create({
     lineHeight: '20px',
   },
 
-  /* Strict two-tier contrast: unselected rows stay quiet; highlighted row pops. */
   ico: {
     width: '16px',
     height: '16px',
@@ -322,7 +318,6 @@ const styles = stylex.create({
     flexShrink: 0,
   },
 
-  /* Second line (resource metrics) — strict 18px flex axis indented under text. */
   rowSub: {
     paddingInlineStart: '26px',
     display: 'flex',
@@ -618,11 +613,8 @@ export type DesktopSlashCommandHubProps = {
 };
 
 export type DesktopSlashCommandHubHandle = {
-  /** Handles keyboard events from the composer input. Returns true when handled. */
   handleKeyDown: (event: React.KeyboardEvent<ComposerInputElement>) => boolean;
-  /** Re-evaluates caret position after clicks / focus / selection changes. */
   syncSelection: () => void;
-  /** True while the Slash Hub menu is open. */
   isOpen: () => boolean;
 };
 
@@ -645,20 +637,17 @@ export const DesktopSlashCommandHub = React.forwardRef<
 ) {
   const { t } = useTranslation();
 
-  // Caret tracking synced from the composer input.
   const [caret, setCaret] = React.useState<number>(promptValue.length);
   const [activeScope, setActiveScope] = React.useState<SlashHubScope | null>(null);
   const [dismissedTriggerKey, setDismissedTriggerKey] = React.useState<string | null>(null);
   const [openedViaShortcut, setOpenedViaShortcut] = React.useState(false);
   const [whatsNewUnread, setWhatsNewUnread] = React.useState(() => isWhatsNewUnread());
 
-  // Undo snapshot for ⌘Z right after applying a Slash Hub config change.
   const lastConfigUndoRef = React.useRef<{
     restore: () => void;
     expectedText: string;
   } | null>(null);
 
-  // Clear pending config undo as soon as the user manually edits the text to something else.
   const prevPromptValueRef = React.useRef(promptValue);
   React.useEffect(() => {
     if (prevPromptValueRef.current !== promptValue) {
@@ -672,7 +661,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     }
   }, [promptValue]);
 
-  // Pending caret restoration after we programmatically rewrite `promptValue`.
   const pendingCaretRef = React.useRef<{ value: string; position: number } | null>(null);
   React.useLayoutEffect(() => {
     const pending = pendingCaretRef.current;
@@ -692,7 +680,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     setCaret(sel.start);
   }, [promptElement]);
 
-  // Keep caret in sync when `promptValue` changes from typing.
   React.useLayoutEffect(() => {
     if (!promptElement) {
       setCaret(promptValue.length);
@@ -707,13 +694,11 @@ export const DesktopSlashCommandHub = React.forwardRef<
     setCaret(Math.min(sel.start, promptValue.length));
   }, [promptElement, promptValue]);
 
-  // Detect active `/` or `、` trigger.
   const triggerMatch: SlashTriggerMatch | null = React.useMemo(() => {
     if (disabled) return null;
     return detectSlashHubTrigger(promptValue, caret, activeScope);
   }, [activeScope, caret, disabled, promptValue]);
 
-  // Reset dismissed key once trigger disappears or moves to a different index.
   const triggerKey = triggerMatch ? `${triggerMatch.triggerIndex}:${triggerMatch.trigger}` : null;
   React.useEffect(() => {
     if (!triggerKey) {
@@ -789,7 +774,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     ]
   );
 
-  // Track consecutive zero-match characters for auto-dismiss (> 2 chars).
   const zeroMatchStartLenRef = React.useRef<number | null>(null);
   const zeroMatchTriggerKeyRef = React.useRef<string | null>(null);
   let consecutiveZeroMatchChars = 0;
@@ -819,7 +803,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     dismissedTriggerKey !== triggerKey &&
     !autoDismissedByZeroMatch;
 
-  // Highlight state with mid-sentence anti-hijack rule.
   const firstEnabledIndex = React.useMemo(
     () => view.items.findIndex((item) => !item.disabled),
     [view.items]
@@ -844,7 +827,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const [highlightedIndex, setHighlightedIndex] = React.useState<number>(defaultHighlightIndex);
 
-  // Reset highlight whenever view query/scope changes or menu opens.
   React.useEffect(() => {
     setHighlightedIndex(defaultHighlightIndex);
   }, [defaultHighlightIndex, effectiveQuery, effectiveScope, open]);
@@ -854,7 +836,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
       ? (view.items[highlightedIndex] ?? null)
       : null;
 
-  // What's New dwell read-tracking (≥ 1.5s while open & highlighted on root empty `/`).
   React.useEffect(() => {
     if (
       !open ||
@@ -872,7 +853,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     return () => window.clearTimeout(timer);
   }, [effectiveQuery.length, effectiveScope, highlightedItem?.id, open, whatsNewUnread]);
 
-  // Execute a menu item (`keepInRoot` for ⇧Enter, `finishMcp` for ⌘Enter).
   const executeItem = React.useCallback(
     (
       item: SlashHubMenuItem,
@@ -880,7 +860,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     ) => {
       if (!triggerMatch || item.disabled) return;
 
-      // ⌥Enter on Role: insert `@role` mention instead of switching composer config.
       if (options?.altMention && item.kind === 'role' && item.roleItem) {
         if (onInsertAgentRoleMention?.(item.roleItem, triggerMatch.triggerIndex, triggerMatch.replaceEnd)) {
           setActiveScope(null);
@@ -889,13 +868,11 @@ export const DesktopSlashCommandHub = React.forwardRef<
         }
       }
 
-      // Drill-down scope item.
       if (item.kind === 'scope' && item.targetScope) {
         enterScope(item.targetScope);
         return;
       }
 
-      // What's New entry CTA navigation.
       if (item.kind === 'whats-new-entry') {
         if (item.whatsNewEntry?.ctaScope) {
           enterScope(item.whatsNewEntry.ctaScope);
@@ -903,7 +880,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      // ACP Command insertion (commit as a real `command` mention range when supported).
       if (item.kind === 'command' && item.commandSummary) {
         const token = item.commandSummary.name.replace(/^\/+/, '');
         setActiveScope(null);
@@ -921,7 +897,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      // Prompt Shortcut insertion.
       if (item.kind === 'prompt' && item.promptCandidate) {
         const candidate = item.promptCandidate;
         if (candidate.onPrepare) {
@@ -961,10 +936,8 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      // Capture undo snapshot before config mutation.
       const undoFn = item.isConfigMutation ? controller.captureUndoSnapshot?.() : undefined;
 
-      // Special Role handling (to detect cross-machine cleared local project for toast).
       if (item.kind === 'role' && item.roleItem) {
         const result = controller.roles?.onSelectRole(item.roleItem);
         if (result?.clearedLocalProject) {
@@ -983,7 +956,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         item.onExecute?.();
       }
 
-      // MCP multi-select: Enter toggles in place & clears sub-query; ⌘Enter toggles & finishes.
       if (item.keepOpenOnEnter && !options?.finishMcp && !options?.keepInRoot) {
         if (effectiveScope === 'mcp') {
           const { nextValue, nextCaret } = replaceSlashTriggerSpan(
@@ -1002,7 +974,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      // ⇧Enter: apply config & remain in root `/` for chained configuration.
       if (options?.keepInRoot && item.isConfigMutation) {
         const { nextValue, nextCaret } = replaceSlashTriggerSpan(
           promptValue,
@@ -1018,7 +989,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      // Normal Enter / ⌘Enter: clean up `/...` trigger span, close menu, keep focus in Composer.
       const { nextValue, nextCaret } = stripSlashTriggerSpan(
         promptValue,
         triggerMatch.triggerIndex,
@@ -1059,7 +1029,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const handleEscape = React.useCallback(() => {
     if (!triggerMatch) return;
-    // Sub-level, MCP multi-select, or ⌘/-opened: clean up temporary trigger text on Esc.
     if (effectiveScope !== null || openedViaShortcut) {
       const { nextValue, nextCaret } = stripSlashTriggerSpan(
         promptValue,
@@ -1071,7 +1040,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
       applyRewrite(nextValue, nextCaret);
       return;
     }
-    // Root level (unexecuted): close menu and preserve user's typed text.
     setDismissedTriggerKey(triggerKey);
   }, [applyRewrite, effectiveScope, openedViaShortcut, promptValue, triggerKey, triggerMatch]);
 
@@ -1124,7 +1092,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     (event: React.KeyboardEvent<ComposerInputElement>): boolean => {
       if (disabled || isImeComposingKeyboardEvent(event)) return false;
 
-      // ⌘/ (macOS) or Ctrl+/ opens the Slash Command Hub.
       if (
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
@@ -1140,7 +1107,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return true;
       }
 
-      // ⌘Z / Ctrl+Z immediately undoes the last Slash Hub configuration change.
       if (
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
@@ -1178,7 +1144,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return true;
       }
 
-      // ← / Backspace returns to `/` root when in sub-scope with empty sub-query.
       if (
         (event.key === 'ArrowLeft' || event.key === 'Backspace') &&
         !event.metaKey &&
@@ -1193,7 +1158,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return true;
       }
 
-      // → enters highlighted scope item.
       if (
         event.key === 'ArrowRight' &&
         !event.metaKey &&
@@ -1208,7 +1172,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return true;
       }
 
-      // Tab: safe completion / enter scope ONLY (never triggers side-effectful config changes).
       if (event.key === 'Tab' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         if (!highlightedItem || highlightedItem.disabled) return true;
@@ -1228,37 +1191,30 @@ export const DesktopSlashCommandHub = React.forwardRef<
           applyRewrite(nextValue, nextCaret);
           return true;
         }
-        // Safe no-op for side-effectful config items.
         return true;
       }
 
-      // Enter variants:
       if (event.key === 'Enter') {
-        // Mid-sentence pure fuzzy match (no default highlight): never hijack Enter!
         if (!highlightedItem || highlightedItem.disabled) {
           setDismissedTriggerKey(triggerKey);
           return false;
         }
 
-        // ⌥Enter on Role row -> insert `@role` mention.
         if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && highlightedItem.kind === 'role') {
           event.preventDefault();
           executeItem(highlightedItem, { altMention: true });
           return true;
         }
 
-        // ⌘Enter / Ctrl+Enter inside MCP multi-select -> toggle & finish.
         if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
           if (effectiveScope === 'mcp') {
             event.preventDefault();
             executeItem(highlightedItem, { finishMcp: true });
             return true;
           }
-          // Otherwise let composer's Cmd+Enter send pass through.
           return false;
         }
 
-        // ⇧Enter -> apply config & stay in `/` root for chained configuration.
         if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
           if (highlightedItem.isConfigMutation) {
             event.preventDefault();
@@ -1268,7 +1224,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
           return false;
         }
 
-        // Plain Enter.
         if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
           event.preventDefault();
           executeItem(highlightedItem);
@@ -1308,7 +1263,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     [handleKeyDown, open, syncSelection]
   );
 
-  // Measure composer frame (`[data-mention-frame]`) for `positionAnchor="composer"` placement.
   const menuRef = React.useRef<HTMLDivElement | null>(null);
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const [frameBox, setFrameBox] = React.useState<{
@@ -1354,7 +1308,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     };
   }, [measureFrame, open, view.items.length, effectiveScope]);
 
-  // Dismiss on outside pointerdown.
   React.useEffect(() => {
     if (!open) return undefined;
     const onPointerDown = (event: PointerEvent) => {
@@ -1368,7 +1321,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [handleEscape, open, promptElement]);
 
-  // Update bottom fade mask and scroll highlighted row into view.
   const updateFadeMask = React.useCallback(() => {
     const el = scrollRef.current;
     if (!el) {
@@ -1411,7 +1363,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         width: '100%',
       };
 
-  // Floating Agent quota hover card when in `/agent` scope and highlighted row has quota.
   const hoverAgentOption =
     effectiveScope === 'agent' && highlightedItem?.agentOption?.quotaSummary?.windows.length
       ? highlightedItem.agentOption
@@ -1442,7 +1393,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         style={positionStyle}
         {...stylex.props(styles.portal)}
         onMouseDown={(event) => {
-          // Keep focus in the Composer input when clicking menu items!
           event.preventDefault();
         }}
       >
