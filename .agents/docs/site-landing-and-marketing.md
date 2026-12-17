@@ -11,8 +11,7 @@ Capture settings and visual checks live in `site-docs/context/landing-demos.md`.
 
 SitePage reuses the homepage navigation and footer. Docs and Blog skip the
 water header and its preload in both themes. Release details and legal pages
-use a shorter fade. Plan and platform cards use static glass highlights. Only the small navigation bar on capable
-desktops can use backdrop blur.
+use a shorter fade. Plan and platform cards use static glass highlights. On touch screens only the closed navigation bar uses backdrop blur.
 
 The previous fixed water field sampled and blended textures even while a
 visitor was reading. A long changelog also loaded every MDX article and its
@@ -22,9 +21,11 @@ has a normal link and only opening it loads the full article. The article
 compiler adds dimensions and lazy loading to inline screenshots.
 
 Subpages animate the water image and glint only when visible, once on touch
-devices. On capable phones the homepage also moves its poster once. Both stay still
-with reduced motion or data saving enabled and on machines reporting at
-most four logical processors or 4 GiB of memory.
+devices. While visible, the homepage loops the phone poster at the speed
+set in the conversation. Devices reporting at most four logical processors or
+4 GiB of memory skip the second reflection and subpage motion. At two or fewer
+processors or 2 GiB or less the poster stays still. Reduced motion and data
+saving disable all water animation.
 To check for regressions, profile a fresh page on mobile with normal motion
 settings, scroll to the end and check idle frames after scrolling stops.
 Opening a subpage should never create a WebGL context.

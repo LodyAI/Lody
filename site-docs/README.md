@@ -66,7 +66,8 @@ the [capture and review guide](context/landing-demos.md). The
 [marketing internals](../.agents/docs/site-landing-and-marketing.md) describe
 when the optional hero and glass renderers load.
 
-The mobile section uses static QR codes in `public/landing/`. When a store
+The mobile section shows direct store links on every device. Only desktop
+layouts with a fine pointer and hover show the QR codes in `public/landing/`. When a store
 URL changes in `components/landing-platform-download.ts`, regenerate the
 matching `app-store.svg`, `app-store-cn.svg` or `google-play.svg` with
 `qrcode` (version 5, correction M, four-module margin, dark #101419 on white).

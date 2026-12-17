@@ -881,6 +881,21 @@ html.light .landing-dispatch {
   font-size: 14px;
   color: hsl(var(--landing-ink-muted));
 }
+@media (max-width: 768px), (hover: none), (pointer: coarse) {
+  .landing-stores img {
+    display: none;
+  }
+  .landing-stores {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 24px;
+    margin-top: 16px;
+  }
+  .landing-stores .landing-text-link {
+    justify-content: center;
+    min-height: 44px;
+  }
+}
 #community figure {
   max-width: 620px;
   margin: 48px auto 0;
@@ -1156,7 +1171,14 @@ html.light .landing-tools {
   pointer-events: none;
 }
 /* Whole conversations need the full stage, including the composer. */
-.tool-shot:is([data-feature='automation'], [data-feature='mobile'], [data-feature='genui']) a {
+.tool-shot:is(
+    [data-feature='automation'],
+    [data-feature='mobile'],
+    [data-feature='split'],
+    [data-feature='progress'],
+    [data-feature='genui']
+  )
+  a {
   padding: 1.5%;
 }
 .tool-shot[data-feature='switching'] img {

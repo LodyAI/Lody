@@ -107,6 +107,12 @@ in place of its test clock. The capture script adds the iPhone frame.
 Refresh the mobile scene whenever the native screenshots change. The Today
 card uses the separate `capture-landing.mjs --notes` capture above.
 
+The iPad split view and live notifications are synthetic illustrations. Refresh them
+with `BROWSER_CHANNEL=chrome pnpm --filter @lody/site-docs exec node --experimental-strip-types scripts/capture-mobile-features.mjs`
+on macOS with cwebp. Check the iPad on its own in both themes. Keep the 320 pt chat list,
+selected row, bottom toolbar and conversation visible together.
+Keep iOS and Android activity statuses visible in the same preview.
+
 The native iOS captures in `continuation-*.webp` show the follow-up to the
 Windows launch regression. Keep the same example timings as the parent session
 report. Capture the phone at 402 × 874 points, then resize to 680 pixels wide.

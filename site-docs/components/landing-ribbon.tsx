@@ -2,9 +2,12 @@ import { useEffect, useRef } from 'react';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { canUseRichEffects } from '@site/lib/site-effects';
 
-// A single pass on touch screens, with no WebGL context.
+// On touch screens only the homepage loops. Animate the poster without WebGL.
 function moveWater(host: HTMLElement, hero = false) {
   const surface = host.querySelector('picture');
+  const reflection = host.querySelector<HTMLElement>('.landing-hero__reflection');
+  const controls = hero ? host.closest('.landing-hero') : null;
+  const speed = controls?.querySelector<HTMLInputElement>('#water-speed');
   const light = host.querySelector<HTMLElement>('.site-water-glint');
   if (!surface || !host.animate) return;
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -12,15 +15,18 @@ function moveWater(host: HTMLElement, hero = false) {
     connection?: { saveData?: boolean; effectiveType?: string };
     deviceMemory?: number;
   };
+  const cores = navigator.hardwareConcurrency;
+  const limit = hero ? 2 : 4;
   if (
     connection?.saveData ||
     connection?.effectiveType?.includes('2g') ||
-    (deviceMemory && deviceMemory <= 4) ||
-    navigator.hardwareConcurrency <= 4
+    (deviceMemory && deviceMemory <= limit) ||
+    cores <= limit
   )
     return;
   const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
   if (hero && !touch) return;
+  const once = touch && !hero;
   let visible = false;
   let played = false;
   let animations: Animation[] = [];
@@ -28,25 +34,46 @@ function moveWater(host: HTMLElement, hero = false) {
     for (const animation of animations) animation.cancel();
     animations = [];
   }
+  function updateSpeed() {
+    if (speed) for (const animation of animations) animation.playbackRate = speed.valueAsNumber;
+  }
   function sync() {
     if (!visible || document.hidden || motion.matches) {
       stop();
       return;
     }
-    if (animations.length || (touch && played)) return;
+    if (animations.length || (once && played)) return;
     played = true;
-    const duration = touch ? 6200 : 16000;
-    const options = { duration, iterations: touch ? 1 : Infinity, easing: 'ease-in-out' };
+    const duration = hero ? 10800 : once ? 6200 : 16000;
+    const options = { duration, iterations: once ? 1 : Infinity, easing: 'ease-in-out' };
     animations = [
       surface!.animate(
-        [
-          { transform: 'scale(1)' },
-          { transform: 'scale(1.085,1.12) translate(-1.6%,-1.1%)' },
-          { transform: 'scale(1)' },
-        ],
-        options
+        hero
+          ? [
+              { transform: 'scale(1.06, 1.04)', easing: 'ease-in-out' },
+              { transform: 'scale(1.15, 1.16) translate(-4%, -2%)', easing: 'ease-in-out' },
+              { transform: 'scale(1.1, 1.09) translate(3%, -4%)', easing: 'ease-in-out' },
+              { transform: 'scale(1.06, 1.04)', easing: 'ease-in-out' },
+            ]
+          : [
+              { transform: 'scale(1)' },
+              { transform: 'scale(1.085,1.12) translate(-1.6%,-1.1%)' },
+              { transform: 'scale(1)' },
+            ],
+        hero ? { ...options, easing: 'linear' } : options
       ),
     ];
+    if (reflection && cores > 4 && (!deviceMemory || deviceMemory > 4))
+      animations.push(
+        reflection.animate(
+          [
+            { transform: 'scale(1.12) translate(-4%, -4%)', opacity: 0.1 },
+            { transform: 'scale(1.22, 1.09) translate(6%, 0)', opacity: 0.32 },
+          ],
+          { ...options, duration: 3800, direction: 'alternate' }
+        )
+      );
+    updateSpeed();
     if (light)
       animations.push(
         light.animate(
@@ -65,11 +92,13 @@ function moveWater(host: HTMLElement, hero = false) {
     sync();
   });
   observer.observe(host);
+  controls?.addEventListener('waterchange', updateSpeed);
   document.addEventListener('visibilitychange', sync);
   motion.addEventListener('change', sync);
   return () => {
     stop();
     observer.disconnect();
+    controls?.removeEventListener('waterchange', updateSpeed);
     document.removeEventListener('visibilitychange', sync);
     motion.removeEventListener('change', sync);
   };
@@ -116,7 +145,7 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
           decoding="async"
         />
       </picture>
-      {!hero && <span className="site-water-glint" />}
+      <span className={hero ? 'landing-hero__reflection' : 'site-water-glint'} />
     </span>
   );
 }

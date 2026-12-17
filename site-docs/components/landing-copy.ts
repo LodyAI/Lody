@@ -43,6 +43,8 @@ export type LandingCopy = {
     genui: [string, string];
     automation: [string, string];
     mobile: [string, string];
+    split: [string, string];
+    progress: [string, string];
     schedule: [string, string];
     today: [string, string];
     mcp: [string, string];
@@ -117,7 +119,15 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Lody Automation',
         'Let an agent fix failing checks and resolve merge conflicts',
       ],
-      mobile: ['Test on iOS and Android', 'Try the app in a simulator beside the chat'],
+      mobile: ['Remote mobile simulator', 'Try the app in a simulator beside the chat'],
+      split: [
+        'iPad support',
+        'Browse chats in the sidebar while following the active conversation on your iPad',
+      ],
+      progress: [
+        'Live progress alerts on mobile',
+        'Follow agent progress in the Dynamic Island on iPhone or in Android notifications',
+      ],
       schedule: ['Schedule reviews', 'Have an agent review commits every morning'],
       today: ['Turn notes into tasks', 'Send a checklist item from Today to an agent'],
       mcp: ['Connect your tools', 'Link Linear and Sentry through MCP'],
@@ -195,7 +205,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git 检查', 'CI 检查失败时，让 Agent 修复'],
       genui: ['GenUI', '在对话里调整请求量，看看开启缓存能省多少 API 费用'],
       automation: ['Lody Automation', '让 Agent 自动修复失败的 CI 检查，解决合并冲突'],
-      mobile: ['测试移动应用', '在对话旁操作 iOS 或 Android 模拟器'],
+      mobile: ['远程移动端模拟器', '在对话旁操作 iOS 或 Android 模拟器'],
+      split: ['iPad 适配', '在 iPad 上，左侧切换会话，右侧查看进展、回复消息'],
+      progress: [
+        '移动端实时进度通知',
+        '从 iPhone 灵动岛或 Android 通知栏就能看到哪些任务还在跑，哪些已经完成',
+      ],
       schedule: ['定时审查', '让 Agent 每天早上检查新提交'],
       today: ['把笔记变成任务', '从每日笔记里选一条待办交给 Agent'],
       mcp: ['接入常用工具', '通过 MCP 连接 Linear 和 Sentry'],
@@ -270,7 +285,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git 檢查', 'CI 檢查失敗時，交給 Agent 修復'],
       genui: ['GenUI', '在對話裡調整請求量，看看開啟快取能省下多少 API 費用'],
       automation: ['Lody Automation', '讓 Agent 自動修復失敗的 CI 檢查並解決合併衝突'],
-      mobile: ['測試行動應用程式', '在對話旁操作 iOS 或 Android 模擬器'],
+      mobile: ['遠端行動裝置模擬器', '在對話旁操作 iOS 或 Android 模擬器'],
+      split: ['iPad 支援', '在 iPad 上，左側切換對話，右側查看進度、回覆訊息'],
+      progress: [
+        '行動裝置即時進度通知',
+        '在 iPhone 動態島或 Android 通知列查看哪些任務仍在執行、哪些已完成',
+      ],
       schedule: ['排程審查', '讓 Agent 每天早上檢查新提交'],
       today: ['將筆記轉成任務', '從每日筆記選一項待辦交給 Agent'],
       mcp: ['連接常用工具', '透過 MCP 連接 Linear 和 Sentry'],
@@ -344,7 +364,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git チェック', 'CI の失敗をエージェントに修正してもらえます'],
       genui: ['GenUI', 'チャットでリクエスト数を変え、キャッシュによる API 料金の節約額を試算'],
       automation: ['Lody Automation', 'CI の失敗やマージの競合をエージェントが自動で修正'],
-      mobile: ['モバイルの動作確認', '会話の横で iOS や Android をシミュレート'],
+      mobile: ['リモートモバイルシミュレーター', '会話の横で iOS や Android をシミュレート'],
+      split: ['iPad 対応', 'iPad の左側でチャットを切り替え、右側で進捗を確認して返信できます'],
+      progress: [
+        'スマホのリアルタイム進捗通知',
+        'iPhone の Dynamic Island や Android の通知で、実行中のタスクや完了したタスクを確認できます',
+      ],
       schedule: ['レビューを予約', '毎朝、新しいコミットの確認を依頼'],
       today: ['メモをタスクに', 'Today の項目をエージェントに依頼'],
       mcp: ['ツール連携', 'MCP 経由で Linear と Sentry に接続'],
@@ -414,7 +439,15 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git 검사', 'CI 검사가 실패하면 에이전트에게 수정을 맡기세요'],
       genui: ['GenUI', '채팅에서 요청 수를 조절하고 캐시로 API 비용을 얼마나 절약할지 확인하세요'],
       automation: ['Lody Automation', 'CI 검사 실패와 병합 충돌을 에이전트가 자동으로 해결합니다'],
-      mobile: ['모바일 테스트', '대화 옆에서 iOS와 Android 앱을 테스트하세요'],
+      mobile: ['원격 모바일 시뮬레이터', '대화 옆에서 iOS와 Android 앱을 테스트하세요'],
+      split: [
+        'iPad 지원',
+        'iPad 왼쪽에서 대화를 전환하고 오른쪽에서 진행 상황을 확인하고 답장하세요',
+      ],
+      progress: [
+        '모바일 실시간 진행 알림',
+        'iPhone의 Dynamic Island 또는 Android 알림에서 진행 중인 작업과 완료된 작업을 확인하세요',
+      ],
       schedule: ['검토 예약', '매일 아침 새 커밋 검토를 맡기세요'],
       today: ['메모를 작업으로', 'Today에서 할 일을 골라 에이전트에게 맡기세요'],
       mcp: ['도구 연결', 'MCP로 Linear와 Sentry를 연결하세요'],
@@ -498,7 +531,15 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Lody Automation',
         'Deja que el agente corrija fallos de CI y resuelva conflictos de fusión',
       ],
-      mobile: ['Pruebas móviles', 'Prueba iOS o Android junto al chat'],
+      mobile: ['Simulador móvil remoto', 'Prueba iOS o Android junto al chat'],
+      split: [
+        'Compatibilidad con iPad',
+        'En el iPad, cambia de chat a la izquierda y sigue la conversación a la derecha',
+      ],
+      progress: [
+        'Avisos de progreso en el móvil',
+        'Consulta el progreso de tus agentes en la Dynamic Island del iPhone o en las notificaciones de Android',
+      ],
       schedule: ['Revisiones programadas', 'Encarga la revisión de cambios cada mañana'],
       today: ['De notas a tareas', 'Asigna al agente una tarea de Today'],
       mcp: ['Conecta tus herramientas', 'Conecta Linear y Sentry por MCP'],
@@ -588,7 +629,15 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Lody Automation',
         'Laissez l’agent corriger les échecs de CI et résoudre les conflits de fusion',
       ],
-      mobile: ['Tests mobiles', 'Testez iOS ou Android à côté du chat'],
+      mobile: ['Simulateur mobile à distance', 'Testez iOS ou Android à côté du chat'],
+      split: [
+        'Prise en charge de l’iPad',
+        'Sur iPad, changez de discussion à gauche et suivez la conversation à droite',
+      ],
+      progress: [
+        'Alertes de progression sur mobile',
+        'Suivez vos agents dans la Dynamic Island de votre iPhone ou dans les notifications Android',
+      ],
       schedule: ['Revues planifiées', 'Faites relire les commits chaque matin'],
       today: ['Des notes aux tâches', 'Confiez une tâche de Today à un agent'],
       mcp: ['Connectez vos outils', 'Reliez Linear et Sentry via MCP'],
@@ -670,7 +719,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Lody Automation',
         'Доверьте агенту исправление ошибок CI и разрешение конфликтов слияния',
       ],
-      mobile: ['Мобильные тесты', 'Проверяйте iOS и Android рядом с чатом'],
+      mobile: ['Удалённый мобильный симулятор', 'Проверяйте iOS и Android рядом с чатом'],
+      split: ['Поддержка iPad', 'На iPad выбирайте чат слева и следите за ходом работы справа'],
+      progress: [
+        'Уведомления о ходе задач на телефоне',
+        'Следите за работой агентов в Dynamic Island на iPhone или в уведомлениях Android',
+      ],
       schedule: ['Ревью по расписанию', 'Поручите агенту проверять коммиты каждое утро'],
       today: ['От заметок к задачам', 'Передайте агенту задачу из Today'],
       mcp: ['Подключение сервисов', 'Подключите Linear и Sentry через MCP'],
