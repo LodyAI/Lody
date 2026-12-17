@@ -2,6 +2,9 @@
 //! (`TodayPageUpdated` / `TodayDatesChanged`) backed by native Rust `lody_client::today`.
 
 use crate::MobileLodyClient;
+use crate::today_rich::{
+    MobileTodayImage, MobileTodayNodeKind, MobileTodayTable, row_kind, row_table,
+};
 use crate::types::MobileClientError;
 use lody_client::today::{
     MetaSessionTitleResolver, RepoTodayMetaStore, TodayAppendSessionResult, TodayBreadcrumb,
@@ -123,12 +126,22 @@ pub struct MobileTodayRow {
     pub has_children: bool,
     pub descendant_count: u32,
     pub todo: Option<MobileTodayTodoState>,
+    /// Text, code block or table; render `text` accordingly (§4).
+    pub kind: MobileTodayNodeKind,
+    /// Code blocks: lowercase fence language, may be empty.
+    pub lang: Option<String>,
+    /// Table rows: the cells to render as a grid (`text` holds the GFM projection).
+    pub table: Option<MobileTodayTable>,
+    /// One image shown below the row text; resolve its file with `today_resolve_image`.
+    pub image: Option<MobileTodayImage>,
 }
 
 impl TryFrom<TodayRow> for MobileTodayRow {
     type Error = MobileClientError;
 
     fn try_from(value: TodayRow) -> Result<Self, Self::Error> {
+        let (kind, lang) = row_kind(value.block.as_ref());
+        let table = row_table(kind, &value.text);
         let mentions = value
             .mentions
             .into_iter()
@@ -146,6 +159,10 @@ impl TryFrom<TodayRow> for MobileTodayRow {
             descendant_count: u32::try_from(value.descendant_count)
                 .map_err(|_| MobileClientError::internal("descendant_count exceeds u32"))?,
             todo: value.todo.map(Into::into),
+            kind,
+            lang,
+            table,
+            image: value.image.map(Into::into),
         })
     }
 }

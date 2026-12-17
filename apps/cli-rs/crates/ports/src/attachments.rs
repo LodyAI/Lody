@@ -266,6 +266,33 @@ pub trait CloudAttachmentUploadPort: Send + Sync {
         ))
     }
 
+    /// Uploads one Today image asset (`POST /api/workspaces/:ws/today-assets/upload`,
+    /// multipart `{assetId, file}`), plaintext workspaces; idempotent per `asset_id`.
+    fn upload_today_asset(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _asset_id: &str,
+        _mime_type: &str,
+        _bytes: &[u8],
+    ) -> PortResult<()> {
+        Err(crate::error::PortError::with_code(
+            crate::error::ErrorCode::CapabilityUnavailable,
+            "today_asset_upload_unavailable",
+        ))
+    }
+
+    /// Downloads one plaintext Today image asset (`GET /api/workspaces/:ws/today-assets/:assetId`).
+    fn download_today_asset(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _asset_id: &str,
+    ) -> PortResult<Vec<u8>> {
+        Err(crate::error::PortError::with_code(
+            crate::error::ErrorCode::CapabilityUnavailable,
+            "today_asset_download_unavailable",
+        ))
+    }
+
     /// Downloads plaintext cloud session image bytes when materializing a prompt attachment.
     fn download_session_image_bytes(
         &self,

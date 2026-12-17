@@ -1277,6 +1277,33 @@ pub trait LocalE2eeControlPort: Send + Sync {
             "e2ee_attachment_unavailable",
         ))
     }
+
+    /// Uploads one opaque encrypted Today image chunk (`today-assets/:assetId/chunks/:n`).
+    fn put_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+        _ciphertext: &[u8],
+    ) -> PortResult<()> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
+
+    /// Downloads one opaque encrypted Today image chunk.
+    fn get_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
 }
 
 pub trait ApplicationService: Send + Sync {

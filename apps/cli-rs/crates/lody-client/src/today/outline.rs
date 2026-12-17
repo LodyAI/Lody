@@ -8,6 +8,11 @@ use crate::today::types::{
     TodayMoveTarget, TodayNodeView, TodayPageSnapshot, TodayPastePosition, TodayRichText,
     TodayTodoState, next_today_todo_state,
 };
+use lody_core::today::{
+    TODAY_REDIRECTS_MAP, TODAY_TABLE_KEY, TodayImageRef, TodayNodeBlock, TodayTable,
+    TodayTableEdit, create_today_table_structure, edit_today_table, parse_today_table,
+    read_today_image_ref, read_today_node_block, read_today_table_structure, serialize_today_table,
+};
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro::event::Diff;
 use loro::{
@@ -22,6 +27,8 @@ use std::sync::{Arc, Mutex};
 struct NodeAttrs {
     collapsed: bool,
     todo: Option<TodayTodoState>,
+    block: Option<TodayNodeBlock>,
+    image: Option<TodayImageRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +152,12 @@ impl TodayOutline {
             };
             let is_import = matches!(event.triggered_by, EventTriggerKind::Import);
             for container_diff in &event.events {
+                // A structured table's cells and lists: its row text is their projection.
+                if let Some(owner) = table_owner(container_diff.path) {
+                    guard.rich_cache.remove(&owner);
+                    guard.dirty_text.insert(owner);
+                    continue;
+                }
                 match &container_diff.diff {
                     Diff::Tree(tree_diff) => {
                         guard.structure_dirty = true;
@@ -205,8 +218,12 @@ impl TodayOutline {
                     Diff::Map(map_delta) => {
                         guard.structure_dirty = true;
                         if let Some(&node_id) = guard.data_owner.get(container_diff.target) {
-                            if map_delta.updated.contains_key("text") {
+                            if ["text", "kind", TODAY_TABLE_KEY]
+                                .iter()
+                                .any(|key| map_delta.updated.contains_key(*key))
+                            {
                                 guard.rich_cache.remove(&node_id);
+                                guard.dirty_text.insert(node_id);
                             }
                             let before = guard.attr_cache.remove(&node_id);
                             if is_live(&tree_for_watch, node_id) {
@@ -462,6 +479,8 @@ impl TodayOutline {
                     collapsed,
                     has_children,
                     todo: attrs.todo,
+                    block: attrs.block,
+                    image: attrs.image,
                 };
                 guard.view_by_id.insert(tid, row.clone());
                 next_index.insert(tid, visible.len());
@@ -577,6 +596,8 @@ impl TodayOutline {
                 collapsed,
                 has_children,
                 todo: attrs.todo,
+                block: attrs.block,
+                image: attrs.image,
             });
             if !collapsed {
                 self.visit_subtree(
@@ -1020,6 +1041,56 @@ impl TodayOutline {
         Ok(changed)
     }
 
+    /// Makes a node a code or table block, or text again (`None`), keeping its text. A new
+    /// table builds its structure from the text; text again drops the structure and keeps
+    /// the projection as its text.
+    pub fn set_block(&self, id: &str, block: Option<&TodayNodeBlock>) -> PortResult<bool> {
+        let Some(tid) = self.live_tid(id) else {
+            return Ok(false);
+        };
+        let changed = self.write_block(tid, block)?;
+        if changed {
+            self.commit();
+        }
+        Ok(changed)
+    }
+
+    /// One structured-table edit on a table node, as one commit (contract §1).
+    pub fn edit_table(&self, id: &str, edit: &TodayTableEdit) -> PortResult<bool> {
+        let Some(tid) = self.live_tid(id) else {
+            return Ok(false);
+        };
+        if block_of(&self.tree, tid) != Some(TodayNodeBlock::Table) {
+            return Ok(false);
+        }
+        let meta = self.tree.get_meta(tid).map_err(map_loro_err)?;
+        let changed = edit_today_table(&meta, edit)?;
+        if changed {
+            self.commit();
+        }
+        Ok(changed)
+    }
+
+    /// Where a node moved to another day went: its new `lody://today` link, if recorded.
+    pub fn redirect_of(&self, id: &str) -> Option<String> {
+        match self.doc.get_map(TODAY_REDIRECTS_MAP).get(id)? {
+            ValueOrContainer::Value(LoroValue::String(link)) => Some(link.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Attaches, replaces or (with `None`) removes a node's image in one commit.
+    pub fn set_image(&self, id: &str, image: Option<&TodayImageRef>) -> PortResult<bool> {
+        let Some(tid) = self.live_tid(id) else {
+            return Ok(false);
+        };
+        let changed = self.write_image(tid, image)?;
+        if changed {
+            self.commit();
+        }
+        Ok(changed)
+    }
+
     /// Replaces one node's rich text in a single commit, keeping children, todo, and fold.
     pub fn replace_text(&self, id: &str, rich: &TodayRichText) -> PortResult<bool> {
         let Some(tid) = self.live_tid(id) else {
@@ -1058,6 +1129,17 @@ impl TodayOutline {
         ids: &[String],
         within: Option<&str>,
     ) -> PortResult<Option<FocusIntent>> {
+        self.delete_nodes_with_redirects(ids, within, &HashMap::new())
+    }
+
+    /// [`Self::delete_nodes`] that also records `redirects` (moved-away id → new node's
+    /// `lody://today` link) in the page's `redirects` map, in the same commit (§2).
+    pub fn delete_nodes_with_redirects(
+        &self,
+        ids: &[String],
+        within: Option<&str>,
+        redirects: &HashMap<String, String>,
+    ) -> PortResult<Option<FocusIntent>> {
         let Some(nodes) = self.live_all(ids) else {
             return Ok(None);
         };
@@ -1091,6 +1173,12 @@ impl TodayOutline {
         for &node in &nodes {
             if !self.is_covered_by_ancestor(node, &nodes) {
                 self.tree.delete(node).map_err(map_loro_err)?;
+            }
+        }
+        if !redirects.is_empty() {
+            let map = self.doc.get_map(TODAY_REDIRECTS_MAP);
+            for (from, to) in redirects {
+                map.insert(from, to.as_str()).map_err(map_loro_err)?;
             }
         }
         self.commit();
@@ -1441,6 +1529,10 @@ impl TodayOutline {
         if todo_of(&self.tree, tid) == state {
             return Ok(false);
         }
+        // Code and table blocks never carry a to-do state.
+        if state.is_some() && block_of(&self.tree, tid).is_some() {
+            return Ok(false);
+        }
         let meta = self.tree.get_meta(tid).map_err(map_loro_err)?;
         match state {
             Some(todo_state) => meta
@@ -1448,6 +1540,72 @@ impl TodayOutline {
                 .map_err(map_loro_err)?,
             None => meta.delete("todo").map_err(map_loro_err)?,
         }
+        Ok(true)
+    }
+
+    /// Writes `kind`/`lang`; a block clears any to-do state.
+    fn write_block(&self, tid: TreeID, block: Option<&TodayNodeBlock>) -> PortResult<bool> {
+        if block_of(&self.tree, tid).as_ref() == block {
+            return Ok(false);
+        }
+        let meta = self.tree.get_meta(tid).map_err(map_loro_err)?;
+        let had_structure = read_today_table_structure(&meta).is_some();
+        match block {
+            None => {
+                meta.delete("kind").map_err(map_loro_err)?;
+                meta.delete("lang").map_err(map_loro_err)?;
+                meta.delete(TODAY_TABLE_KEY).map_err(map_loro_err)?;
+            }
+            Some(block) => {
+                meta.insert("kind", block.kind()).map_err(map_loro_err)?;
+                match block {
+                    TodayNodeBlock::Code { lang } => {
+                        meta.insert("lang", lang.as_str()).map_err(map_loro_err)?;
+                        meta.delete(TODAY_TABLE_KEY).map_err(map_loro_err)?;
+                    }
+                    TodayNodeBlock::Table => {
+                        meta.delete("lang").map_err(map_loro_err)?;
+                        if !had_structure {
+                            let text = read_rich(&self.tree, tid).text;
+                            let table = parse_today_table(&text).unwrap_or(TodayTable {
+                                header: vec![text.trim().to_string()],
+                                align: vec![None],
+                                rows: Vec::new(),
+                            });
+                            create_today_table_structure(&meta, &table)?;
+                        }
+                    }
+                }
+                meta.delete("todo").map_err(map_loro_err)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Writes the `image` value whole (last writer wins), or deletes it.
+    fn write_image(&self, tid: TreeID, image: Option<&TodayImageRef>) -> PortResult<bool> {
+        let meta = self.tree.get_meta(tid).map_err(map_loro_err)?;
+        let Some(image) = image else {
+            if meta.get("image").is_none() {
+                return Ok(false);
+            }
+            meta.delete("image").map_err(map_loro_err)?;
+            return Ok(true);
+        };
+        let json = serde_json::to_value(image).map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Invalid Today image: {err}"),
+            )
+        })?;
+        if read_today_image_ref(&json).as_ref() != Some(image) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Invalid Today image reference",
+            ));
+        }
+        meta.insert("image", LoroValue::from(json))
+            .map_err(map_loro_err)?;
         Ok(true)
     }
 
@@ -1497,8 +1655,14 @@ impl TodayOutline {
             index,
             &fragment.to_rich(),
             fragment.collapsed == Some(true),
-            fragment.todo,
+            fragment.todo.filter(|_| fragment.block.is_none()),
         )?;
+        if fragment.block.is_some() {
+            self.write_block(tid, fragment.block.as_ref())?;
+        }
+        if let Some(image) = &fragment.image {
+            self.write_image(tid, Some(image))?;
+        }
         for child in &fragment.children {
             self.create_fragment(Some(tid), None, child)?;
         }
@@ -1581,6 +1745,8 @@ impl TodayOutline {
             mentions: rich.mentions,
             collapsed: self.is_collapsed(tid).then_some(true),
             todo: todo_of(&self.tree, tid),
+            block: block_of(&self.tree, tid),
+            image: image_of(&self.tree, tid),
             children: self
                 .children_of(Some(tid))
                 .into_iter()
@@ -1613,6 +1779,8 @@ impl TodayOutline {
             collapsed,
             has_children,
             todo: attrs.todo,
+            block: attrs.block,
+            image: attrs.image,
         }
     }
 
@@ -1660,9 +1828,35 @@ fn text_of(tree: &LoroTree, tid: TreeID) -> Option<LoroText> {
 }
 
 fn read_rich(tree: &LoroTree, tid: TreeID) -> TodayRichText {
-    text_of(tree, tid)
-        .map(|t| read_today_text(&t))
-        .unwrap_or_default()
+    table_rich(tree, tid).unwrap_or_else(|| {
+        text_of(tree, tid)
+            .map(|t| read_today_text(&t))
+            .unwrap_or_default()
+    })
+}
+
+/// A structured table's text, read from its structure, never from the (possibly stale)
+/// projection.
+fn table_rich(tree: &LoroTree, tid: TreeID) -> Option<TodayRichText> {
+    if block_of(tree, tid) != Some(TodayNodeBlock::Table) {
+        return None;
+    }
+    let table = read_today_table_structure(&tree.get_meta(tid).ok()?)?;
+    Some(TodayRichText {
+        text: serialize_today_table(&table),
+        mentions: Vec::new(),
+    })
+}
+
+/// The table node whose structure a diff at `path` touches (`outline/<node>/table/...`).
+fn table_owner(path: &[(ContainerID, loro::Index)]) -> Option<TreeID> {
+    path.windows(2)
+        .find_map(|pair| match (&pair[0].1, &pair[1].1) {
+            (loro::Index::Node(tid), loro::Index::Key(key)) if key.as_str() == TODAY_TABLE_KEY => {
+                Some(*tid)
+            }
+            _ => None,
+        })
 }
 
 fn doc_fold(tree: &LoroTree, tid: TreeID) -> bool {
@@ -1683,6 +1877,23 @@ fn todo_of(tree: &LoroTree, tid: TreeID) -> Option<TodayTodoState> {
     }
 }
 
+fn block_of(tree: &LoroTree, tid: TreeID) -> Option<TodayNodeBlock> {
+    let meta = tree.get_meta(tid).ok()?;
+    let string = |key: &str| match meta.get(key) {
+        Some(ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
+        _ => None,
+    };
+    read_today_node_block(string("kind").as_deref(), string("lang").as_deref())
+}
+
+fn image_of(tree: &LoroTree, tid: TreeID) -> Option<TodayImageRef> {
+    let meta = tree.get_meta(tid).ok()?;
+    match meta.get("image")? {
+        ValueOrContainer::Value(value) => read_today_image_ref(&serde_json::Value::from(value)),
+        ValueOrContainer::Container(_) => None,
+    }
+}
+
 fn read_attrs_locked(tree: &LoroTree, tid: TreeID, guard: &mut OutlineCacheState) -> NodeAttrs {
     if let Some(cached) = guard.attr_cache.get(&tid) {
         return cached.clone();
@@ -1693,6 +1904,8 @@ fn read_attrs_locked(tree: &LoroTree, tid: TreeID, guard: &mut OutlineCacheState
     let attrs = NodeAttrs {
         collapsed: doc_fold(tree, tid),
         todo: todo_of(tree, tid),
+        block: block_of(tree, tid),
+        image: image_of(tree, tid),
     };
     guard.attr_cache.insert(tid, attrs.clone());
     attrs
@@ -1706,12 +1919,12 @@ fn cached_rich_locked(
     if let Some(cached) = guard.rich_cache.get(&tid) {
         return cached.clone();
     }
-    let rich = if let Some(text) = text_of(tree, tid) {
+    let text = text_of(tree, tid);
+    if let Some(text) = &text {
         guard.text_owner.insert(text.id(), tid);
-        read_today_text(&text)
-    } else {
-        TodayRichText::default()
-    };
+    }
+    let rich = table_rich(tree, tid)
+        .unwrap_or_else(|| text.map(|text| read_today_text(&text)).unwrap_or_default());
     guard.rich_cache.insert(tid, rich.clone());
     rich
 }

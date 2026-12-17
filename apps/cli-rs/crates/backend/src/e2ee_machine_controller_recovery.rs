@@ -967,6 +967,36 @@ impl E2eeMachineLifecycleController {
         Ok((base_url, attachment_token))
     }
 
+    /// Uploads one encrypted Today asset chunk to the main API origin with the workspace
+    /// attachment grant.
+    pub async fn put_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        ciphertext: &[u8],
+    ) -> PortResult<()> {
+        let (_attachment_service, attachment_token) =
+            self.resolve_attachment_endpoint(workspace_id).await?;
+        self.machine_backend
+            .put_today_asset_chunk(&attachment_token, workspace_id, asset_id, index, ciphertext)
+            .await
+    }
+
+    /// Downloads one encrypted Today asset chunk with the workspace attachment grant.
+    pub async fn get_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        let (_attachment_service, attachment_token) =
+            self.resolve_attachment_endpoint(workspace_id).await?;
+        self.machine_backend
+            .get_today_asset_chunk(&attachment_token, workspace_id, asset_id, index)
+            .await
+    }
+
     /// Streams, encrypts (4 MiB AES-256-GCM chunks), and uploads `file_path` to the cloud relay.
     pub async fn upload_encrypted_attachment_file(
         &self,

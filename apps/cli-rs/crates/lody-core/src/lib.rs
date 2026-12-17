@@ -7,6 +7,7 @@ pub mod control_plane;
 pub mod e2ee;
 pub mod fs_util;
 pub mod profile;
+pub mod today;
 
 pub use control_plane::{
     AuthAndAccessPort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
