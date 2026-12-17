@@ -390,26 +390,45 @@ fn run_windows_acl_powershell(script: &str) -> Result<(), MachineKekCustodyError
     Ok(())
 }
 
-/// Owner-only DACL for a newly created custody directory (mode bits do not restrict a Windows
-/// DACL), matching TS `windowsAcl(path, create = true)`.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn windows_owner_only_acl_script(dir: &Path) -> String {
+/// Owner-only DACL setup and verification for a custody directory (mode bits do not restrict
+/// a Windows DACL), matching TS `windowsAcl(path, initialize)`.
+/// When `initialize` is true (newly created or empty directory), applies owner-only DACL first;
+/// always verifies reparse points, owner SID, and absence of foreign Allow ACEs.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_owner_only_acl_script(dir: &Path, initialize: bool) -> String {
     use base64::Engine as _;
     let encoded =
         base64::engine::general_purpose::STANDARD.encode(dir.to_string_lossy().as_bytes());
-    format!(
+    let set_acl = if initialize {
         concat!(
-            "$ErrorActionPreference = 'Stop'\n",
-            "$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n",
-            "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User\n",
             "$a = New-Object Security.AccessControl.DirectorySecurity\n",
             "$a.SetOwner($sid)\n",
             "$a.SetAccessRuleProtection($true, $false)\n",
             "$r = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')\n",
             "$a.AddAccessRule($r)\n",
-            "Set-Acl -LiteralPath $p -AclObject $a\n"
+            "Set-Acl -LiteralPath $p -AclObject $a\n",
+        )
+    } else {
+        ""
+    };
+    format!(
+        concat!(
+            "$ErrorActionPreference = 'Stop'\n",
+            "$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n",
+            "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User\n",
+            "{set_acl}",
+            "$paths = @($p) + @(Get-ChildItem -LiteralPath $p -Force | ForEach-Object {{ $_.FullName }})\n",
+            "foreach ($path in $paths) {{\n",
+            "  if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'link' }}\n",
+            "  $a = Get-Acl -LiteralPath $path\n",
+            "  if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) {{ throw 'owner' }}\n",
+            "  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {{\n",
+            "    if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne $sid.Value) {{ throw 'access' }}\n",
+            "  }}\n",
+            "}}\n",
         ),
         encoded = encoded,
+        set_acl = set_acl,
     )
 }
 
@@ -1026,9 +1045,25 @@ fn check_owner_dir_meta(meta: &fs::Metadata) -> Result<(), MachineKekCustodyErro
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_dir_empty(dir: &Path) -> Result<bool, MachineKekCustodyError> {
+    let mut entries = fs::read_dir(dir).map_err(|err| {
+        MachineKekCustodyError::Platform(format!("failed reading custody directory: {err}"))
+    })?;
+    Ok(entries.next().is_none())
+}
+
 fn ensure_owner_directory(dir: &Path) -> Result<(), MachineKekCustodyError> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) => check_owner_dir_meta(&meta),
+        Ok(meta) => {
+            check_owner_dir_meta(&meta)?;
+            #[cfg(windows)]
+            {
+                let initialize = is_dir_empty(dir)?;
+                run_windows_acl_powershell(&windows_owner_only_acl_script(dir, initialize))?;
+            }
+            Ok(())
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true);
@@ -1053,7 +1088,7 @@ fn ensure_owner_directory(dir: &Path) -> Result<(), MachineKekCustodyError> {
             }
             #[cfg(windows)]
             {
-                run_windows_acl_powershell(&windows_owner_only_acl_script(dir))?;
+                run_windows_acl_powershell(&windows_owner_only_acl_script(dir, true))?;
             }
             let meta = fs::symlink_metadata(dir).map_err(|stat_err| {
                 MachineKekCustodyError::Platform(format!(
@@ -1070,7 +1105,14 @@ fn ensure_owner_directory(dir: &Path) -> Result<(), MachineKekCustodyError> {
 
 fn ensure_existing_owner_directory(dir: &Path) -> Result<(), MachineKekCustodyError> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) => check_owner_dir_meta(&meta),
+        Ok(meta) => {
+            check_owner_dir_meta(&meta)?;
+            #[cfg(windows)]
+            {
+                run_windows_acl_powershell(&windows_owner_only_acl_script(dir, false))?;
+            }
+            Ok(())
+        }
         Err(err) if is_not_found_or_not_dir(&err) => Err(MachineKekCustodyError::NotFound),
         Err(err) => Err(MachineKekCustodyError::Platform(format!(
             "failed to inspect custody directory: {err}"
@@ -1410,5 +1452,22 @@ mod tests {
         ));
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn windows_owner_acl_script_initializes_only_when_requested_and_always_verifies() {
+        let dir = Path::new(r"C:\Users\alice\.lody\e2ee\custody");
+        let init_script = windows_owner_only_acl_script(dir, true);
+        assert!(init_script.contains("Set-Acl -LiteralPath $p -AclObject $a"));
+        assert!(init_script.contains("SetAccessRuleProtection($true, $false)"));
+        assert!(init_script.contains("ReparsePoint"));
+        assert!(init_script.contains("GetOwner([Security.Principal.SecurityIdentifier])"));
+        assert!(init_script.contains("AccessControlType -eq 'Allow'"));
+
+        let verify_script = windows_owner_only_acl_script(dir, false);
+        assert!(!verify_script.contains("Set-Acl"));
+        assert!(verify_script.contains("ReparsePoint"));
+        assert!(verify_script.contains("GetOwner([Security.Principal.SecurityIdentifier])"));
+        assert!(verify_script.contains("AccessControlType -eq 'Allow'"));
     }
 }

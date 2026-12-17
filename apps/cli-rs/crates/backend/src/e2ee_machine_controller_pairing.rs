@@ -157,3 +157,114 @@ fn pairing_matches_only_discovered_or_official_origins() {
     assert!(!discovered("https://api.example.org"));
     assert!(!discovered(cloud));
 }
+
+#[cfg(test)]
+mod custody_prepare_tests {
+    use super::super::{
+        CUSTODY_SUBDIR_NAME, E2eeMachineControllerConfig, E2eeMachineLifecycleController,
+        MachineKeyProtection, ServerProfile, identity_directory,
+    };
+    use lody_ports::{BackendNetworkPolicy, ClockPort, EpochMs, MonotonicMs, PortErrorKind};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct FixedClock(u64);
+    impl ClockPort for FixedClock {
+        fn now_epoch_ms(&self) -> EpochMs {
+            EpochMs(self.0)
+        }
+        fn now_monotonic_ms(&self) -> MonotonicMs {
+            MonotonicMs(self.0)
+        }
+        fn now_iso_utc(&self) -> String {
+            "2026-01-01T00:00:00Z".to_string()
+        }
+    }
+
+    fn test_controller(data_dir: PathBuf) -> E2eeMachineLifecycleController {
+        let origin = "http://127.0.0.1:9";
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-e2ee-test",
+            "controlApiUrl": origin,
+            "authIssuerUrl": origin,
+            "blobServiceUrl": origin,
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let profile =
+            ServerProfile::from_discovery_json(origin, &doc, BackendNetworkPolicy::default())
+                .expect("test server profile");
+        let cfg = E2eeMachineControllerConfig::new(
+            profile,
+            data_dir,
+            "machine-1",
+            Arc::new(FixedClock(1_000)),
+        );
+        E2eeMachineLifecycleController::new(cfg).expect("controller")
+    }
+
+    #[tokio::test]
+    async fn open_custody_does_not_precreate_dir_and_prepare_selects_file_protection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-1").expect("id dir");
+        let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
+
+        // B1: opening custody must leave custody directory creation to MachineCustody so first-time
+        // initialization applies owner-only directory permissions / Windows DACLs.
+        let _custody = ctrl
+            .open_custody_for("acct-1", "ws-1")
+            .expect("open custody");
+        assert!(
+            !custody_dir.exists(),
+            "controller must not pre-create custody directory before MachineCustody initializes it"
+        );
+
+        let (_custody, protection) = ctrl
+            .custody_protection_for_prepare("acct-1", "ws-1")
+            .await
+            .expect("first-time prepare protection");
+        assert_eq!(protection, MachineKeyProtection::File);
+        assert!(custody_dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn prepare_propagates_legacy_os_keystore_identity_lost_before_pairing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-1").expect("id dir");
+        let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
+        std::fs::create_dir_all(&custody_dir).expect("create legacy custody dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&custody_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let protection_file = custody_dir.join("protection");
+        std::fs::write(&protection_file, "os-keystore").expect("write legacy protection");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&protection_file, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+
+        let err = match ctrl.custody_protection_for_prepare("acct-1", "ws-1").await {
+            Ok(_) => panic!("legacy os-keystore custody must fail closed during pairing prepare"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(
+            err.message.contains("e2ee_identity_lost"),
+            "unexpected error message: {}",
+            err.message
+        );
+        // Existing protection marker must remain untouched (fail closed, never overwrite).
+        assert_eq!(
+            std::fs::read_to_string(&protection_file).expect("read protection"),
+            "os-keystore"
+        );
+    }
+}

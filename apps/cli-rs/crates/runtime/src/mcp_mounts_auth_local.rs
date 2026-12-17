@@ -99,7 +99,7 @@ impl LocalMcpCredentialStore for SystemMcpCredentialStore {
         reason = "integration tests include this module without the daemon composition"
     )
 )]
-mod file_vault {
+pub(crate) mod file_vault {
     use super::CredentialFailure;
     use sha2::{Digest, Sha256};
     use std::fs::{self, OpenOptions};
@@ -174,7 +174,7 @@ mod file_vault {
         Ok(())
     }
 
-    fn validate_existing_dir(dir: &Path) -> Result<bool, CredentialFailure> {
+    fn stat_existing_dir(dir: &Path) -> Result<bool, CredentialFailure> {
         if !dir.is_absolute() {
             return Err(CredentialFailure::Unavailable);
         }
@@ -192,26 +192,59 @@ mod file_vault {
     }
 
     #[cfg(windows)]
-    fn apply_windows_owner_acl(dir: &Path) -> Result<(), CredentialFailure> {
+    fn dir_is_empty(dir: &Path) -> Result<bool, CredentialFailure> {
+        let mut entries = fs::read_dir(dir).map_err(|_| CredentialFailure::Unavailable)?;
+        Ok(entries.next().is_none())
+    }
+
+    /// Windows PowerShell DACL script matching TS `buildWindowsOwnerAclScript`:
+    /// initializes owner-only DACL when `initialize` is true (newly created or empty directory),
+    /// and always verifies no reparse points, matching owner SID, and no foreign Allow ACEs.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn windows_owner_acl_script(dir: &Path, initialize: bool) -> String {
         use base64::Engine as _;
-        use std::process::{Command, Stdio};
 
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(dir.to_string_lossy().as_bytes());
-        let script = format!(
+        let set_acl = if initialize {
             concat!(
-                "$ErrorActionPreference = 'Stop'\n",
-                "$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n",
-                "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User\n",
                 "$a = New-Object Security.AccessControl.DirectorySecurity\n",
                 "$a.SetOwner($sid)\n",
                 "$a.SetAccessRuleProtection($true, $false)\n",
                 "$r = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')\n",
                 "$a.AddAccessRule($r)\n",
-                "Set-Acl -LiteralPath $p -AclObject $a\n"
+                "Set-Acl -LiteralPath $p -AclObject $a\n",
+            )
+        } else {
+            ""
+        };
+        format!(
+            concat!(
+                "$ErrorActionPreference = 'Stop'\n",
+                "$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n",
+                "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User\n",
+                "{set_acl}",
+                "$paths = @($p) + @(Get-ChildItem -LiteralPath $p -Force | ForEach-Object {{ $_.FullName }})\n",
+                "foreach ($path in $paths) {{\n",
+                "  if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'link' }}\n",
+                "  $a = Get-Acl -LiteralPath $path\n",
+                "  if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) {{ throw 'owner' }}\n",
+                "  foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {{\n",
+                "    if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne $sid.Value) {{ throw 'access' }}\n",
+                "  }}\n",
+                "}}\n",
             ),
             encoded = encoded,
-        );
+            set_acl = set_acl,
+        )
+    }
+
+    #[cfg(windows)]
+    fn enforce_windows_owner_acl(dir: &Path, initialize: bool) -> Result<(), CredentialFailure> {
+        use base64::Engine as _;
+        use std::process::{Command, Stdio};
+
+        let script = windows_owner_acl_script(dir, initialize);
         let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let encoded_command = base64::engine::general_purpose::STANDARD.encode(utf16);
         let status = Command::new("powershell.exe")
@@ -233,30 +266,44 @@ mod file_vault {
         }
     }
 
+    #[cfg(not(windows))]
+    fn enforce_windows_owner_acl(_dir: &Path, _initialize: bool) -> Result<(), CredentialFailure> {
+        Ok(())
+    }
+
+    fn validate_existing_dir(dir: &Path) -> Result<bool, CredentialFailure> {
+        if !stat_existing_dir(dir)? {
+            return Ok(false);
+        }
+        enforce_windows_owner_acl(dir, false)?;
+        Ok(true)
+    }
+
     fn ensure_private_dir(dir: &Path) -> Result<(), CredentialFailure> {
-        if validate_existing_dir(dir)? {
-            return Ok(());
-        }
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            builder.mode(0o700);
-        }
-        builder
-            .create(dir)
-            .map_err(|_| CredentialFailure::Unavailable)?;
-        #[cfg(unix)]
-        {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        let existed = stat_existing_dir(dir)?;
+        if !existed {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
                 .map_err(|_| CredentialFailure::Unavailable)?;
+            #[cfg(unix)]
+            {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| CredentialFailure::Unavailable)?;
+            }
+            if !stat_existing_dir(dir)? {
+                return Err(CredentialFailure::Unavailable);
+            }
         }
         #[cfg(windows)]
         {
-            apply_windows_owner_acl(dir)?;
-        }
-        if !validate_existing_dir(dir)? {
-            return Err(CredentialFailure::Unavailable);
+            let initialize = !existed || dir_is_empty(dir)?;
+            enforce_windows_owner_acl(dir, initialize)?;
         }
         Ok(())
     }

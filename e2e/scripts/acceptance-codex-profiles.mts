@@ -21,8 +21,10 @@ import { ElectronHarness } from '../src/support/electron-harness.js';
 import { OnboardingPage } from '../src/support/pages/onboarding-page.js';
 import { createCodexExternalFixture } from '../fixtures/codex-external-wire.mjs';
 
-if (process.platform !== 'darwin')
-  throw new Error('Codex credential acceptance currently requires a macOS user keychain.');
+// Codex API keys use owner-only private files under codex-profiles/credentials; POSIX mode checks below assume Unix.
+if (process.platform === 'win32')
+  throw new Error('Codex credential acceptance currently requires a POSIX filesystem.');
+const UUID_DIRECTORY_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const root = resolve(import.meta.dirname, '../..');
 const runtimeRoot = process.env.LODY_CODEX_ACCEPTANCE_RUNTIME_DIR;
 if (!runtimeRoot)
@@ -363,7 +365,7 @@ try {
   const profileDirectory = resolve(harness.getIsolatedRoot(), 'lody-data/codex-profiles');
   const chatgptHomes: string[] = [];
   for (const entry of readdirSync(profileDirectory, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
+    if (!entry.isDirectory() || !UUID_DIRECTORY_PATTERN.test(entry.name)) continue;
     const record = JSON.parse(
       readFileSync(resolve(profileDirectory, entry.name, 'profile.json'), 'utf8')
     );
@@ -380,7 +382,7 @@ try {
   expect(chatgptHomes).toHaveLength(2);
   expect(new Set(chatgptHomes).size).toBe(2);
   const apiRecordFile = readdirSync(profileDirectory, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && UUID_DIRECTORY_PATTERN.test(entry.name))
     .map((entry) => resolve(profileDirectory, entry.name, 'profile.json'))
     .find(
       (file) =>

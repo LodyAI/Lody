@@ -3,20 +3,28 @@ import { stat, rm, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { systemMachineConfigVault, type MachineConfigVault } from './plugin-machine-config';
 
+const SETTINGS_DIR = 'settings-v2';
+const LEGACY_SETTINGS_DIR = 'settings';
 const wrappingKey = (root: string) => JSON.stringify(['encrypted-plugin-config', root]);
 
-/** Delete the exact credential before its on-disk ownership marker; a storage error is retryable. */
-export async function eraseIdentityPluginCustody(
-  root: string,
-  vault: Pick<typeof systemMachineConfigVault, 'remove'> = systemMachineConfigVault
-) {
-  const used = await stat(join(root, 'settings')).then(
+async function dirExists(path: string): Promise<boolean> {
+  return stat(path).then(
     () => true,
     (error) => {
       if (error.code === 'ENOENT') return false;
       throw error;
     }
   );
+}
+
+/** Delete the exact credential before its on-disk ownership marker; a storage error is retryable. */
+export async function eraseIdentityPluginCustody(
+  root: string,
+  vault: Pick<typeof systemMachineConfigVault, 'remove'> = systemMachineConfigVault
+) {
+  const used =
+    (await dirExists(join(root, SETTINGS_DIR))) ||
+    (await dirExists(join(root, LEGACY_SETTINGS_DIR)));
   if (used) await vault.remove(wrappingKey(root));
   await rm(root, { recursive: true, force: true });
 }
@@ -25,7 +33,7 @@ export function identityPluginVault(
   root: string,
   vault: MachineConfigVault = systemMachineConfigVault
 ): MachineConfigVault {
-  const directory = join(root, 'settings');
+  const directory = join(root, SETTINGS_DIR);
   const namespace = wrappingKey(root);
   const file = (key: string) => join(directory, createHash('sha256').update(key).digest('hex'));
   let opening: Promise<Buffer> | undefined;

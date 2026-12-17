@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 const DEFAULT_MAX_SECRET_BYTES = 1024 * 1024;
 const O_NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
+
+export type PrivateDirectoryAclHook = (directory: string, initialize: boolean) => Promise<void>;
 
 export class PrivateSecretStoreError extends Error {
   constructor(
@@ -37,24 +39,48 @@ function assertOwnerOnlyPermissions(mode: number, uid: number, label: string): v
   }
 }
 
-async function applyWindowsOwnerAcl(directory: string): Promise<void> {
-  if (process.platform !== 'win32') return;
-  const systemRoot = process.env.SystemRoot;
-  if (!systemRoot || !path.isAbsolute(systemRoot)) {
-    throw new PrivateSecretStoreError('io', 'Windows SystemRoot is unavailable');
-  }
+/**
+ * Windows PowerShell DACL script matching `apps/cli/src/lib/e2ee/custody.ts`:
+ * sets owner-only DACL when `initialize` is true (newly created or empty directory),
+ * and always verifies no reparse points, matching owner SID, and no foreign Allow ACEs
+ * across the directory and its children without silently repairing non-empty directories.
+ */
+export function buildWindowsOwnerAclScript(directory: string, initialize: boolean): string {
   const encoded = Buffer.from(directory, 'utf8').toString('base64');
-  const script = `
+  return `
 $ErrorActionPreference = 'Stop'
 $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+${
+  initialize
+    ? `
 $a = New-Object Security.AccessControl.DirectorySecurity
 $a.SetOwner($sid)
 $a.SetAccessRuleProtection($true, $false)
 $r = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
 $a.AddAccessRule($r)
-Set-Acl -LiteralPath $p -AclObject $a
+Set-Acl -LiteralPath $p -AclObject $a`
+    : ''
+}
+$paths = @($p) + @(Get-ChildItem -LiteralPath $p -Force | ForEach-Object { $_.FullName })
+foreach ($path in $paths) {
+if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'link' }
+$a = Get-Acl -LiteralPath $path
+if ($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { throw 'owner' }
+foreach ($r in $a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne $sid.Value) { throw 'access' }
+}
+}
 `;
+}
+
+async function defaultWindowsDirectoryAcl(directory: string, initialize: boolean): Promise<void> {
+  if (process.platform !== 'win32') return;
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot || !path.isAbsolute(systemRoot)) {
+    throw new PrivateSecretStoreError('io', 'Windows SystemRoot is unavailable');
+  }
+  const script = buildWindowsOwnerAclScript(directory, initialize);
   const [{ runCommandTextLegacy }, { toShared }] = await Promise.all([
     import('@lody/shared/node/process'),
     import('@/platform/process-options'),
@@ -76,13 +102,17 @@ Set-Acl -LiteralPath $p -AclObject $a
       toShared()
     );
   } catch (error) {
-    throw new PrivateSecretStoreError('permissions', 'Failed to set owner-only Windows ACL', {
-      cause: error,
-    });
+    throw new PrivateSecretStoreError(
+      'permissions',
+      initialize
+        ? 'Failed to set owner-only Windows ACL'
+        : 'Failed to verify owner-only Windows ACL',
+      { cause: error }
+    );
   }
 }
 
-async function validateExistingDirectory(directory: string): Promise<boolean> {
+async function statExistingDirectory(directory: string): Promise<boolean> {
   if (!path.isAbsolute(directory)) {
     throw new PrivateSecretStoreError('invalid_path', 'Secret storage directory must be absolute');
   }
@@ -105,40 +135,63 @@ async function validateExistingDirectory(directory: string): Promise<boolean> {
   return true;
 }
 
-async function ensurePrivateDirectory(directory: string): Promise<void> {
+async function validateExistingDirectory(
+  directory: string,
+  directoryAcl: PrivateDirectoryAclHook
+): Promise<boolean> {
+  const exists = await statExistingDirectory(directory);
+  if (!exists) return false;
+  await directoryAcl(directory, false);
+  return true;
+}
+
+async function ensurePrivateDirectory(
+  directory: string,
+  directoryAcl: PrivateDirectoryAclHook
+): Promise<void> {
   if (!path.isAbsolute(directory)) {
     throw new PrivateSecretStoreError('invalid_path', 'Secret storage directory must be absolute');
   }
-  const existed = await validateExistingDirectory(directory);
-  if (existed) return;
-  try {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    if (process.platform !== 'win32') {
-      await chmod(directory, 0o700);
-    } else {
-      await applyWindowsOwnerAcl(directory);
+  const existed = await statExistingDirectory(directory);
+  if (!existed) {
+    try {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      if (process.platform !== 'win32') {
+        await chmod(directory, 0o700);
+      }
+    } catch (error) {
+      if (error instanceof PrivateSecretStoreError) throw error;
+      throw new PrivateSecretStoreError('io', 'Failed to create private secret storage directory', {
+        cause: error,
+      });
     }
-  } catch (error) {
-    if (error instanceof PrivateSecretStoreError) throw error;
-    throw new PrivateSecretStoreError('io', 'Failed to create private secret storage directory', {
-      cause: error,
-    });
+    const verified = await statExistingDirectory(directory);
+    if (!verified) {
+      throw new PrivateSecretStoreError(
+        'io',
+        'Secret storage directory disappeared after creation'
+      );
+    }
   }
-  const verified = await validateExistingDirectory(directory);
-  if (!verified) {
-    throw new PrivateSecretStoreError('io', 'Secret storage directory disappeared after creation');
-  }
+  const initialize = !existed || (await readdir(directory)).length === 0;
+  await directoryAcl(directory, initialize);
 }
 
 /**
- * Owner-only private file store (`0700` dir, `0600` atomic files, no-symlink checks).
+ * Owner-only private file store (`0700` dir, `0600` atomic files, no-symlink checks,
+ * Windows owner-only DACL initialization/verification).
  * Shared by CLI secret vaults (Codex API keys, MCP local credentials, plugin configuration).
  */
 export class PrivateSecretStore {
+  private readonly directoryAcl: PrivateDirectoryAclHook;
+
   constructor(
     private readonly resolveDirectory: string | (() => string),
-    private readonly maxBytes = DEFAULT_MAX_SECRET_BYTES
-  ) {}
+    private readonly maxBytes = DEFAULT_MAX_SECRET_BYTES,
+    options?: { readonly directoryAcl?: PrivateDirectoryAclHook }
+  ) {
+    this.directoryAcl = options?.directoryAcl ?? defaultWindowsDirectoryAcl;
+  }
 
   private directory(): string {
     return typeof this.resolveDirectory === 'function'
@@ -148,7 +201,7 @@ export class PrivateSecretStore {
 
   async read(key: string): Promise<string | undefined> {
     const dir = this.directory();
-    if (!(await validateExistingDirectory(dir))) return undefined;
+    if (!(await validateExistingDirectory(dir, this.directoryAcl))) return undefined;
     const filePath = path.join(dir, privateSecretFileName(key));
     let info;
     try {
@@ -201,7 +254,7 @@ export class PrivateSecretStore {
       throw new PrivateSecretStoreError('corrupt', 'Secret value exceeds maximum allowed size');
     }
     const dir = this.directory();
-    await ensurePrivateDirectory(dir);
+    await ensurePrivateDirectory(dir, this.directoryAcl);
     const fileName = privateSecretFileName(key);
     const filePath = path.join(dir, fileName);
 
@@ -246,7 +299,7 @@ export class PrivateSecretStore {
 
   async remove(key: string): Promise<boolean> {
     const dir = this.directory();
-    if (!(await validateExistingDirectory(dir))) return false;
+    if (!(await validateExistingDirectory(dir, this.directoryAcl))) return false;
     const filePath = path.join(dir, privateSecretFileName(key));
     let info;
     try {
