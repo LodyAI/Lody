@@ -10,7 +10,8 @@ use axum::{Json, Router};
 use lody::e2ee_wiring::{WiredE2eeBundle, rpc_resource_id};
 use lody_app::{AppCommand, AppResponse, ApplicationService, RemoteE2eeRpcEnvelope};
 use lody_backend::{
-    E2eeRpcLiveMode, e2ee_rpc_req_stream_id, e2ee_rpc_res_stream_id, save_server_profile,
+    E2eeKeyringBridgePort as _, E2eeRpcLiveMode, e2ee_rpc_req_stream_id, e2ee_rpc_res_stream_id,
+    save_server_profile,
 };
 use lody_core::e2ee::LocalE2eePrepareResponseV2;
 use lody_core::{ExecutionIntentSubject, IntentKind, ServerProfile, canonical_intent_digest};
@@ -559,12 +560,22 @@ async fn spawn_mock_cloud(
 }
 
 fn build_host_env(base_dir: &Path, server_url: &str, home_dir: &Path) -> HostEnv {
+    build_host_env_with_at_rest(base_dir, server_url, home_dir, None)
+}
+
+fn build_host_env_with_at_rest(
+    base_dir: &Path,
+    server_url: &str,
+    home_dir: &Path,
+    at_rest: Option<&str>,
+) -> HostEnv {
     HostEnv::from_lookup(|key| match key {
         "LODY_DATA_DIR" => Some(base_dir.to_string_lossy().into_owned()),
         "HOME" => Some(home_dir.to_string_lossy().into_owned()),
         "USER" => Some("test-user".to_string()),
         "LODY_SERVER_URL" => Some(server_url.to_string()),
         "LODY_E2EE_DEV_CUSTODY" => Some("1".to_string()),
+        "LODY_E2EE_AT_REST" => at_rest.map(str::to_string),
         _ => None,
     })
     .expect("host env")
@@ -1867,4 +1878,457 @@ async fn restore_fails_closed_on_legacy_ts_layout_and_binding_conflict_and_selec
             .iter()
             .any(|v| v == ws_conflict)
     );
+}
+
+async fn pair_and_activate(
+    daemon: &RunningDaemon,
+    cloud: &Arc<Mutex<MockCloudState>>,
+    owner: &mut OwnerGroupFixture,
+    account_id: &str,
+    ws_id: &str,
+    psid: [u8; 16],
+) -> LocalE2eePrepareResponseV2 {
+    let machine_id = daemon.machine_id.as_str();
+    let (prep_status, prep_val) = daemon
+        .uds_call(
+            "POST",
+            "/e2ee/pairing",
+            Some(prepare_json(machine_id, account_id, ws_id, owner, psid)),
+        )
+        .await;
+    assert_eq!(prep_status, 200, "prepare response: {prep_val}");
+    let prep: LocalE2eePrepareResponseV2 =
+        serde_json::from_value(prep_val).expect("decode prepare");
+    {
+        let mut g = cloud.lock();
+        owner.admit_prepared_machine(&prep, None, &mut g);
+        owner.sync_into_cloud(&mut g);
+        g.mailboxes.push(owner.mail_epoch_to_machine(0, &prep));
+    }
+    let (act_status, act_val) = daemon
+        .uds_call(
+            "POST",
+            "/e2ee/pairing",
+            Some(activate_json(
+                machine_id,
+                account_id,
+                ws_id,
+                owner,
+                psid,
+                prep.device_id,
+            )),
+        )
+        .await;
+    assert_eq!(act_status, 200, "activate response: {act_val}");
+    prep
+}
+
+/// Encodings of `canary` a storage layer could leave on disk: raw UTF-8, lower/upper hex, and
+/// the interior of its standard and URL-safe Base64 forms at every 3-byte alignment.
+fn canary_needles(canary: &str) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    let raw = canary.as_bytes();
+    let mut needles = vec![
+        raw.to_vec(),
+        hex::encode(raw).into_bytes(),
+        hex::encode_upper(raw).into_bytes(),
+    ];
+    for shift in 0..3 {
+        let mut shifted = vec![0u8; shift];
+        shifted.extend_from_slice(raw);
+        for encoded in [
+            STANDARD_NO_PAD.encode(&shifted),
+            URL_SAFE_NO_PAD.encode(&shifted),
+        ] {
+            needles.push(encoded.as_bytes()[4..encoded.len() - 4].to_vec());
+        }
+    }
+    needles
+}
+
+/// Counts occurrences of every encoding of `canary` across all files below `dir`
+/// (namespace databases, their `-wal`/`-shm` siblings, catalogs and locks).
+fn count_canary_on_disk(dir: &Path, canary: &str) -> usize {
+    let needles = canary_needles(canary);
+    let mut stack = vec![dir.to_path_buf()];
+    let mut hits = 0;
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            for needle in &needles {
+                hits += bytes.windows(needle.len()).filter(|w| w == needle).count();
+            }
+        }
+    }
+    hits
+}
+
+fn files_with_suffix(dir: &Path, suffix: &str) -> usize {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut found = 0;
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().ends_with(suffix)
+                && entry.metadata().map(|m| m.len()).unwrap_or(0) > 0
+            {
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
+fn session_meta_fixture(
+    ws_id: &str,
+    session_id: &str,
+    account_id: &str,
+    machine_id: &str,
+    title: &str,
+) -> SessionMetaSnapshot {
+    SessionMetaSnapshot {
+        workspace_id: WorkspaceId(ws_id.to_string()),
+        session_id: SessionId(session_id.to_string()),
+        root_session_id: SessionId(session_id.to_string()),
+        owner_user_id: UserId(hex::encode(Sha256::digest(account_id.as_bytes()))),
+        owner_machine_id: MachineId(machine_id.to_string()),
+        deleted: false,
+        local_project_id: None,
+        base_branch: None,
+        title: Some(title.to_string()),
+        status: SessionRunStatus::Idle,
+        queue_paused: false,
+        queued_count: 0,
+        agent_config_id: None,
+        agent_config_fingerprint: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        linked_pull_requests: Vec::new(),
+    }
+}
+
+fn read_title(hub: &Arc<lody_engine::LoroEngineHub>, ws_id: &str, session_id: &str) -> String {
+    lody_engine::RepoEngineClient::new(Arc::clone(hub))
+        .read_session_meta(
+            &WorkspaceId(ws_id.to_string()),
+            &SessionId(session_id.to_string()),
+        )
+        .expect("read session meta")
+        .and_then(|m| m.title)
+        .expect("session title")
+}
+
+/// The doctor summary may carry the workspace genesis hash and device id, never other 32-byte
+/// values such as the at-rest key.
+fn assert_doctor_has_no_key_material(doctor: &Value) {
+    let text = doctor.to_string();
+    let allowed: Vec<String> = doctor["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .flat_map(|w| [w["genesisHash"].clone(), w["deviceId"].clone()])
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let run = bytes[i..]
+            .iter()
+            .take_while(|b| b.is_ascii_hexdigit())
+            .count();
+        if run >= 64 {
+            let token = &text[i..i + run];
+            assert!(
+                allowed.iter().any(|a| a == token),
+                "doctor leaks a 32-byte hex value: {token}"
+            );
+        }
+        i += run.max(1);
+    }
+}
+
+/// R19 on the desktop daemon: an encrypted workspace's namespace database is sealed at rest
+/// with a key re-derived from custody on every unlock (including an existing plaintext
+/// namespace, which is sealed in place), holds no content canary in any encoding while a
+/// plaintext workspace's canary stays visible, fails closed without the key, and the key is
+/// forgotten when the namespace is dropped or cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r19_daemon_seals_encrypted_namespace_at_rest_and_fails_closed_without_key() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base_dir = tmp.path().join("d");
+    let home_dir = tmp.path().join("h");
+    std::fs::create_dir_all(&base_dir).expect("mkdir");
+    std::fs::create_dir_all(&home_dir).expect("mkdir");
+
+    let account_id = "acc-daemon-r19";
+    let ws_id = "ws_daemon_r19_enc";
+    let plain_ws = "ws_daemon_r19_plain";
+    let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::default());
+    let base_ms = clock.now_epoch_ms().as_u64();
+    let mut owner = OwnerGroupFixture::new(account_id);
+    let cloud = Arc::new(Mutex::new(MockCloudState {
+        expected_auth_token: "clerk-tok-r19".to_string(),
+        streams_token: "ec-tok-r19".to_string(),
+        server_time_ms: base_ms,
+        workspace_id: ws_id.to_string(),
+        genesis_hash: to_lower_hex(&owner.genesis_hash),
+        ..Default::default()
+    }));
+    owner.sync_into_cloud(&mut cloud.lock());
+    let (origin, cloud_srv) = spawn_mock_cloud(Arc::clone(&cloud)).await;
+    cloud.lock().gateway_origin = origin.clone();
+    let effective_data_dir = save_test_profile(&base_dir, &origin, "clerk-tok-r19");
+    let env_on = build_host_env(&base_dir, &origin, &home_dir);
+    let env_off = build_host_env_with_at_rest(&base_dir, &origin, &home_dir, Some("0"));
+    let loro_dir = effective_data_dir.join("loro");
+
+    let nonce = || hex::encode(random_bytes::<12>().expect("random canary"));
+    let legacy_canary = format!("lodyr19legacy{}", nonce());
+    let sealed_canary = format!("lodyr19sealed{}", nonce());
+    let today_canary = format!("lodyr19today{}", nonce());
+    let plain_canary = format!("lodyr19plain{}", nonce());
+    let principal = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(account_id.to_string())),
+    };
+
+    // 1. Kill switch: the encrypted workspace's namespace is created plaintext (legacy layout).
+    let daemon = RunningDaemon::start(
+        &env_off,
+        &effective_data_dir,
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+    )
+    .await;
+    let machine_id = daemon.machine_id.clone();
+    pair_and_activate(&daemon, &cloud, &mut owner, account_id, ws_id, [0x19; 16]).await;
+    let doctor = daemon.bundle.controller.doctor_summary();
+    assert_eq!(doctor["atRestEncryptionEnabled"], false);
+    assert_eq!(doctor["workspaces"][0]["atRestEncrypted"], false);
+    for (ws, mode) in [
+        (
+            ws_id,
+            Some(lody_ports::WorkspaceSecurityMode::Encrypted {
+                genesis_hash: to_lower_hex(&owner.genesis_hash),
+            }),
+        ),
+        (plain_ws, None),
+    ] {
+        daemon
+            .runtime
+            .execute(
+                &principal,
+                AppCommand::AttachWorkspace {
+                    workspace_id: WorkspaceId(ws.to_string()),
+                    security_mode: mode,
+                },
+            )
+            .expect("attach workspace");
+    }
+    let repo = lody_engine::RepoEngineClient::new(Arc::clone(&daemon.engine_hub));
+    repo.upsert_session_meta(&session_meta_fixture(
+        ws_id,
+        "session-r19-legacy",
+        account_id,
+        &machine_id,
+        &legacy_canary,
+    ))
+    .expect("write legacy encrypted-workspace session");
+    repo.upsert_session_meta(&session_meta_fixture(
+        plain_ws,
+        "session-r19-plain",
+        account_id,
+        &machine_id,
+        &plain_canary,
+    ))
+    .expect("write plaintext-workspace session");
+    drop(repo);
+    daemon.stop().await;
+    assert!(
+        count_canary_on_disk(&loro_dir, &legacy_canary) > 0,
+        "without at-rest sealing the encrypted workspace namespace holds plaintext content"
+    );
+
+    // 2. Default (sealing on): restore re-derives the key before unlock and seals in place.
+    let daemon = RunningDaemon::start(
+        &env_on,
+        &effective_data_dir,
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+    )
+    .await;
+    let doctor = daemon.bundle.controller.doctor_summary();
+    assert_eq!(doctor["atRestEncryptionEnabled"], true);
+    assert_eq!(doctor["workspaces"][0]["workspaceId"], ws_id);
+    assert_eq!(doctor["workspaces"][0]["state"], "unlocked");
+    assert_eq!(doctor["workspaces"][0]["atRestEncrypted"], true);
+    assert_doctor_has_no_key_material(&doctor);
+    assert_eq!(
+        read_title(&daemon.engine_hub, ws_id, "session-r19-legacy"),
+        legacy_canary
+    );
+    lody_engine::RepoEngineClient::new(Arc::clone(&daemon.engine_hub))
+        .upsert_session_meta(&session_meta_fixture(
+            ws_id,
+            "session-r19-sealed",
+            account_id,
+            &machine_id,
+            &sealed_canary,
+        ))
+        .expect("write sealed session");
+    let today = daemon
+        .runtime
+        .today_edit(
+            &principal,
+            &WorkspaceId(ws_id.to_string()),
+            "add",
+            json!({ "text": today_canary, "date": "2026-12-17" }),
+        )
+        .expect("write Today note");
+    assert!(today["createdIds"][0].is_string(), "{today}");
+    assert!(
+        files_with_suffix(&loro_dir, "-wal") > 0,
+        "the live scan must cover a WAL"
+    );
+    for canary in [&legacy_canary, &sealed_canary, &today_canary] {
+        assert_eq!(count_canary_on_disk(&loro_dir, canary), 0, "live: {canary}");
+    }
+    let plain_hits = count_canary_on_disk(&loro_dir, &plain_canary);
+    assert!(
+        plain_hits > 0,
+        "control: the scanner finds plaintext content"
+    );
+    daemon.stop().await;
+    for canary in [&legacy_canary, &sealed_canary, &today_canary] {
+        assert_eq!(
+            count_canary_on_disk(&loro_dir, canary),
+            0,
+            "closed: {canary}"
+        );
+    }
+    let plain_hits_closed = count_canary_on_disk(&loro_dir, &plain_canary);
+    assert!(plain_hits_closed > 0);
+    println!(
+        "r19 disk scan: encrypted=0 plaintext_control_live={plain_hits} plaintext_control_closed={plain_hits_closed}"
+    );
+
+    // 3. Without its key the sealed namespace fails closed; the plaintext one stays readable.
+    {
+        let hub = lody_engine::LoroEngineHub::open_dir(
+            &effective_data_dir,
+            MachineId(machine_id.clone()),
+        )
+        .expect("open hub without keys");
+        let err = lody_engine::RepoEngineClient::new(Arc::clone(&hub))
+            .read_session_meta(
+                &WorkspaceId(ws_id.to_string()),
+                &SessionId("session-r19-sealed".to_string()),
+            )
+            .expect_err("sealed namespace without its key must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Unavailable, "{err:?}");
+        assert_eq!(
+            read_title(&hub, plain_ws, "session-r19-plain"),
+            plain_canary
+        );
+        drop(hub.suspend_storage().await);
+    }
+
+    // 4. Switching sealing off later is not a decrypt path: the custody unlock still succeeds,
+    // but the sealed namespace refuses content reads until sealing is re-enabled.
+    let daemon = RunningDaemon::start(
+        &env_off,
+        &effective_data_dir,
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+    )
+    .await;
+    let doctor = daemon.bundle.controller.doctor_summary();
+    assert_eq!(doctor["workspaces"][0]["atRestEncrypted"], false);
+    let err = lody_engine::RepoEngineClient::new(Arc::clone(&daemon.engine_hub))
+        .read_session_meta(
+            &WorkspaceId(ws_id.to_string()),
+            &SessionId("session-r19-sealed".to_string()),
+        )
+        .expect_err("sealed namespace stays closed with sealing switched off");
+    assert_eq!(err.kind, PortErrorKind::Unavailable, "{err:?}");
+    daemon.stop().await;
+
+    // 5. Sealing back on: everything reads back; dropping or clearing the namespace forgets the key.
+    let daemon = RunningDaemon::start(
+        &env_on,
+        &effective_data_dir,
+        Arc::clone(&clock),
+        Arc::clone(&ids),
+    )
+    .await;
+    assert_eq!(
+        daemon.bundle.controller.doctor_summary()["workspaces"][0]["atRestEncrypted"],
+        true
+    );
+    assert_eq!(
+        read_title(&daemon.engine_hub, ws_id, "session-r19-sealed"),
+        sealed_canary
+    );
+    assert_eq!(
+        read_title(&daemon.engine_hub, ws_id, "session-r19-legacy"),
+        legacy_canary
+    );
+    let today_read = daemon
+        .runtime
+        .today_read(
+            &principal,
+            &WorkspaceId(ws_id.to_string()),
+            "read",
+            json!({ "date": "2026-12-17" }),
+        )
+        .expect("read Today note");
+    assert!(
+        today_read.to_string().contains(&today_canary),
+        "{today_read}"
+    );
+
+    let bridge = &daemon.bundle.keyring_bridge;
+    let probe_ws = "ws_daemon_r19_probe";
+    bridge
+        .install_at_rest_key(probe_ws, zeroize::Zeroizing::new([0x42; 32]))
+        .await
+        .expect("install probe key");
+    assert!(bridge.has_at_rest_key(probe_ws));
+    bridge
+        .clear_namespace(probe_ws)
+        .await
+        .expect("clear probe namespace");
+    assert!(!bridge.has_at_rest_key(probe_ws));
+
+    assert!(bridge.has_at_rest_key(ws_id));
+    let (reset_status, reset_val) = daemon
+        .uds_call(
+            "POST",
+            "/e2ee/reset-identity",
+            Some(json!({
+                "machineId": machine_id,
+                "accountId": account_id,
+                "workspaceId": ws_id,
+                "resetId": "00000000-0000-4000-8000-000000000019",
+            })),
+        )
+        .await;
+    assert_eq!(reset_status, 200, "reset response: {reset_val}");
+    assert!(
+        !bridge.has_at_rest_key(ws_id),
+        "drop_namespace_fail_closed forgets the at-rest key"
+    );
+    daemon.stop().await;
+    cloud_srv.abort();
 }

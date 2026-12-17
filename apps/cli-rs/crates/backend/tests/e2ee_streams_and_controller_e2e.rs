@@ -706,6 +706,20 @@ impl E2eeKeyringBridgePort for RecordingKeyringBridge {
         self.dropped.lock().push(workspace_id.to_string());
         Ok(())
     }
+
+    async fn install_at_rest_key(
+        &self,
+        _workspace_id: &str,
+        _key: zeroize::Zeroizing<[u8; 32]>,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn forget_at_rest_key(&self, _workspace_id: &str) {}
+
+    fn has_at_rest_key(&self, _workspace_id: &str) -> bool {
+        false
+    }
 }
 
 struct OwnerGroupFixture {
