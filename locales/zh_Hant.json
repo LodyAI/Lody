@@ -8637,5 +8637,10 @@
   "settings.about.syncDiagnostics.exportLabel": "匯出本機同步診斷日誌",
   "settings.about.syncDiagnostics.exportHelper": "將本機壓縮的同步因果日誌（.jsonl.zst）匯出至本機供離線排查，不會上傳至雲端。",
   "settings.about.syncDiagnostics.exportAction": "匯出日誌",
-  "settings.about.syncDiagnostics.exportFailed": "匯出本機同步診斷日誌失敗。"
+  "settings.about.syncDiagnostics.exportFailed": "匯出本機同步診斷日誌失敗。",
+  "today.turnIntoCode": "轉為程式碼區塊",
+  "today.turnIntoText": "轉為文字",
+  "today.nodeLinkOpen": "在每日筆記中開啟 {{label}}",
+  "today.code.showAll": "顯示全部 {{count}} 行",
+  "today.code.showLess": "收合"
 }

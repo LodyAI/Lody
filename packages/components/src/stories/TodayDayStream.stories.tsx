@@ -12,7 +12,14 @@ import { sidebarCollapsedAtom } from '@/atoms/sidebar-state';
 import { TodayPinnedCard } from '@/components/today/today-pinned-column';
 import { TodayNodeActions, TodayToolbar } from '@/components/today/today-view';
 import { WorkspaceCard } from '@/components/workspace-frame';
-import { getTodayDocId, openTodayOutline, parseTodayPasteText, type TodayDate } from '@lody/shared';
+import {
+  TODAY_MENTION_CHAR,
+  buildTodayLink,
+  getTodayDocId,
+  openTodayOutline,
+  parseTodayPaste,
+  type TodayDate,
+} from '@lody/shared';
 import { TodayEditorContext } from '@/components/today/editor/today-editor-context';
 import { TodayEditorController } from '@/components/today/editor/today-editor-controller';
 import { TodayDaySection } from '@/components/today/today-day-section';
@@ -22,6 +29,8 @@ import { createTodayPageStoreCache } from '@/providers/today-page-store-cache';
 const USER = 'demo-user';
 const TODAY = '2026-11-20' as TodayDate;
 const LINKS_DAY = '2026-11-19' as TodayDate;
+const RICH_DAY = '2026-11-17' as TodayDate;
+const LONG_CODE = Array.from({ length: 28 }, (_, index) => `  step(${index + 1});`).join('\n');
 const PAGES: Record<string, string> = {
   [getTodayDocId(USER, TODAY)]:
     'Release checklist\n  Check the nightly build\n  Draft notes\nPrompt for later\n  Refactor the sync retry so a failed join never caches\n  Keep the test deterministic',
@@ -29,6 +38,28 @@ const PAGES: Record<string, string> = {
     'Ideas\n  Pin Today next to the sidebar\n  Drag nodes between days',
   [getTodayDocId(USER, LINKS_DAY)]:
     'Read https://lody.ai/docs before the review, then reply on the thread.\n看这个https://www.notion.so/help/links-and-backlinks，链接样式参考它\n  Talk to watch\n    https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Post to quote\n    https://x.com/jack/status/20',
+  [getTodayDocId(USER, RICH_DAY)]: [
+    '# Deploy notes',
+    '',
+    'Run the migration first:',
+    '',
+    '```sh',
+    'pnpm --filter @lody/cli migrate --dry-run',
+    '```',
+    '',
+    '## Results',
+    '',
+    '| Region | Latency | Status |',
+    '| :-- | --: | :-: |',
+    '| eu-west | 42 ms | ok |',
+    '| us-east | 118 ms | slow, check the \\| pipe |',
+    '',
+    '```ts',
+    'function run() {',
+    LONG_CODE,
+    '}',
+    '```',
+  ].join('\n'),
 };
 
 /** In-memory pages so the stream renders without a workspace runtime. */
@@ -47,8 +78,28 @@ function useDemoCache() {
           openDoc: async (docId) => {
             const doc = new LoroDoc();
             const seed = PAGES[docId];
-            if (seed)
-              openTodayOutline(doc).paste({ kind: 'page-start' }, parseTodayPasteText(seed));
+            if (seed) {
+              const outline = openTodayOutline(doc);
+              outline.paste({ kind: 'page-start' }, parseTodayPaste(seed));
+              if (docId === getTodayDocId(USER, RICH_DAY)) {
+                // A link to the first node, as a pasted node link renders.
+                const [first] = outline.getAllNodes();
+                outline.paste({ kind: 'page-end' }, [
+                  {
+                    text: `See ${TODAY_MENTION_CHAR}`,
+                    mentions: [
+                      {
+                        start: 4,
+                        kind: 'today',
+                        id: buildTodayLink('ws', USER, RICH_DAY, first!.id),
+                        label: 'Deploy notes',
+                      },
+                    ],
+                    children: [],
+                  },
+                ]);
+              }
+            }
             return {
               doc,
               joinRoom: async () => ({
@@ -133,6 +184,11 @@ export const TodayWithEarlierDay: StoryObj<typeof DayStream> = {
 /** Addresses in notes are links; a node that is only a YouTube or X address embeds it. */
 export const LinksAndEmbeds: StoryObj<typeof DayStream> = {
   args: { dates: [LINKS_DAY] },
+};
+
+/** Markdown pasted as structure: headings nest, a code block (one folded), a table, a node link. */
+export const CodeTablesAndNodeLinks: StoryObj<typeof DayStream> = {
+  args: { dates: [RICH_DAY] },
 };
 
 export const EmptyToday: StoryObj<typeof DayStream> = {

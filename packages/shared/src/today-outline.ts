@@ -66,8 +66,12 @@ export const TODAY_MENTION_MARK = 'mention';
  * A mention at `start` (always one character long). `kind: ''` is a bare
  * U+FFFC without a mark: shown as a placeholder, never written back as a mark.
  */
-export type TodayMention = { start: number; kind: string; id: string };
-export type TodayMentionTarget = { kind: string; id: string };
+export type TodayMention = { start: number; kind: string; id: string; label?: string };
+/**
+ * `label` is the text a `kind: 'today'` node link showed when it was pasted,
+ * shown while its page is not loaded (.agents/docs/today-rich-nodes.md §2).
+ */
+export type TodayMentionTarget = { kind: string; id: string; label?: string };
 /** Node text and the mentions inside it, ordered by `start`. */
 export type TodayRichText = { text: string; mentions: TodayMention[] };
 
@@ -231,8 +235,9 @@ export function configureTodayTextStyles(doc: LoroDoc): void {
 
 function readMentionMark(value: unknown): TodayMentionTarget | null {
   if (!value || typeof value !== 'object') return null;
-  const { kind, id } = value as Record<string, unknown>;
-  return typeof kind === 'string' && kind && typeof id === 'string' && id ? { kind, id } : null;
+  const { kind, id, label } = value as Record<string, unknown>;
+  if (typeof kind !== 'string' || !kind || typeof id !== 'string' || !id) return null;
+  return typeof label === 'string' && label ? { kind, id, label } : { kind, id };
 }
 
 /**
@@ -248,7 +253,7 @@ export function readTodayText(text: LoroText): TodayRichText {
     const mark = readMentionMark(span.attributes?.[TODAY_MENTION_MARK]);
     for (let index = 0; index < span.insert.length; index += 1) {
       if (span.insert[index] !== TODAY_MENTION_CHAR) continue;
-      mentions.push({ start: out.length + index, kind: mark?.kind ?? '', id: mark?.id ?? '' });
+      mentions.push({ start: out.length + index, kind: '', id: '', ...mark });
     }
     out += span.insert;
   }
@@ -299,7 +304,13 @@ export function insertTodayRich(text: LoroText, at: number, rich: TodayRichText 
     flush();
     delta.push({
       insert: TODAY_MENTION_CHAR,
-      attributes: { [TODAY_MENTION_MARK]: { kind: mention.kind, id: mention.id } },
+      attributes: {
+        [TODAY_MENTION_MARK]: {
+          kind: mention.kind,
+          id: mention.id,
+          ...(mention.label ? { label: mention.label } : {}),
+        },
+      },
     });
   }
   flush();
@@ -314,7 +325,8 @@ export const sameTodayRich = (a: TodayRichText, b: TodayRichText) =>
     (mention, index) =>
       mention.start === b.mentions[index]!.start &&
       mention.kind === b.mentions[index]!.kind &&
-      mention.id === b.mentions[index]!.id
+      mention.id === b.mentions[index]!.id &&
+      (mention.label ?? '') === (b.mentions[index]!.label ?? '')
   );
 
 const mentionRich = (mention: TodayMentionTarget, suffix = ''): TodayRichText => ({
@@ -1354,6 +1366,24 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       const text = textOf(node);
       if (!text) return null;
       const [head, ...rest] = fragments as [TodayFragment, ...TodayFragment[]];
+      if (fragments.some((fragment) => fragment.block)) {
+        // A code block or table is a node of its own: it fills an empty text
+        // node, and otherwise follows the node the caret is in.
+        const emptyText =
+          text.length === 0 && childrenOf(node).length === 0 && !blockAndImageOf(node).block;
+        if (!emptyText) return insertAll(node.parent(), indexOf(node) + 1);
+        insertTodayRich(text, 0, head);
+        if (head.block) writeBlock(node, head.block);
+        else if (isTodayTodoState(head.todo)) node.data.set('todo', head.todo);
+        if (head.image) writeImage(node, head.image);
+        head.children.forEach((child, index) => createFragment(node, index, child));
+        let last = node;
+        rest.forEach((fragment, index) => {
+          last = createFragment(node.parent(), indexOf(node) + 1 + index, fragment);
+        });
+        commit();
+        return { nodeId: last.id, offset: 'end' };
+      }
       const offset = Math.min(Math.max(position.offset, 0), text.length);
 
       if (fragments.length === 1 && head.children.length === 0) {

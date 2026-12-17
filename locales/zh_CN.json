@@ -8633,5 +8633,10 @@
   "settings.about.syncDiagnostics.exportLabel": "导出本地同步诊断日志",
   "settings.about.syncDiagnostics.exportHelper": "将本地压缩的同步因果日志（.jsonl.zst）导出到本机用于离线排查，不会上传至云端。",
   "settings.about.syncDiagnostics.exportAction": "导出日志",
-  "settings.about.syncDiagnostics.exportFailed": "导出本地同步诊断日志失败。"
+  "settings.about.syncDiagnostics.exportFailed": "导出本地同步诊断日志失败。",
+  "today.turnIntoCode": "转为代码块",
+  "today.turnIntoText": "转为文本",
+  "today.nodeLinkOpen": "在每日笔记中打开 {{label}}",
+  "today.code.showAll": "显示全部 {{count}} 行",
+  "today.code.showLess": "收起"
 }

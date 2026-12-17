@@ -8637,5 +8637,10 @@
   "settings.about.syncDiagnostics.exportLabel": "Exporter les journaux locaux de synchronisation",
   "settings.about.syncDiagnostics.exportHelper": "Enregistre les journaux locaux compressés de trace de synchronisation (.jsonl.zst) pour une inspection hors ligne sans envoi.",
   "settings.about.syncDiagnostics.exportAction": "Exporter les journaux",
-  "settings.about.syncDiagnostics.exportFailed": "Échec de l'exportation des journaux locaux de synchronisation."
+  "settings.about.syncDiagnostics.exportFailed": "Échec de l'exportation des journaux locaux de synchronisation.",
+  "today.turnIntoCode": "Transformer en bloc de code",
+  "today.turnIntoText": "Transformer en texte",
+  "today.nodeLinkOpen": "Ouvrir {{label}} dans Today",
+  "today.code.showAll": "Afficher les {{count}} lignes",
+  "today.code.showLess": "Afficher moins"
 }

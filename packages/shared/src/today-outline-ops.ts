@@ -13,6 +13,8 @@ import {
   type TodayTodoState,
 } from './today-outline';
 import { encodeTodayUserId, parseTodayDate, type TodayDate } from './today-types';
+import { todayNodeMarkdownLines } from './today-markdown';
+import type { TodayImageRef } from './today-rich-node';
 
 /**
  * Shared headless operations over a Today outline (used by both CLI and MCP).
@@ -119,9 +121,7 @@ export function resolveTodayDateInput(
   }
   const exact = parseTodayDate(input!.trim());
   if (!exact) {
-    throw new Error(
-      `Invalid date "${input}". Use YYYY-MM-DD, today, yesterday, or tomorrow.`
-    );
+    throw new Error(`Invalid date "${input}". Use YYYY-MM-DD, today, yesterday, or tomorrow.`);
   }
   return { date: exact, timeZone };
 }
@@ -285,7 +285,11 @@ export function hydrateTodayText(input: string, hydrate: TodayMentionHydrator): 
         out += line.replaceAll(TODAY_MENTION_CHAR, '');
         continue;
       }
-      if (activeFence.char === char && token.length >= activeFence.length && line.trim() === token) {
+      if (
+        activeFence.char === char &&
+        token.length >= activeFence.length &&
+        line.trim() === token
+      ) {
         activeFence = null;
         out += line.replaceAll(TODAY_MENTION_CHAR, '');
         continue;
@@ -321,19 +325,40 @@ function hydrateFragments(
   });
 }
 
-/** Serialize outline fragments to clean Markdown (2-space indent, `- ` bullets, `- [ ]`/`- [x]`). */
+/**
+ * Serialize outline fragments to clean Markdown (2-space indent, `- ` bullets, `- [ ]`/`- [x]`).
+ * Code blocks and tables are written as Markdown blocks under their bullet, and
+ * images as `![alt](url)` when `imageUrl` gives them an address
+ * (.agents/docs/today-rich-nodes.md §5).
+ */
 export function serializeTodayOutlineMarkdown(
   fragments: readonly TodayFragment[],
   formatMention: TodayMentionDisplay,
-  depth = 0
+  depth = 0,
+  imageUrl?: (image: TodayImageRef) => string
 ): string {
   return fragments
     .map((fragment) => {
-      const label = renderTodayRichText(fragment, formatMention);
       const indent = '  '.repeat(depth);
       const marker = fragment.todo ? (fragment.todo === 'done' ? '[x] ' : '[ ] ') : '';
-      const line = `${indent}- ${marker}${label.replace(/\n/g, `\n${indent}  `)}`;
-      const children = serializeTodayOutlineMarkdown(fragment.children, formatMention, depth + 1);
+      const body = todayNodeMarkdownLines(
+        {
+          ...fragment,
+          text: fragment.block ? fragment.text : renderTodayRichText(fragment, formatMention),
+        },
+        imageUrl
+      );
+      // A block is its fenced code or table at the node's indent, without a
+      // bullet, so the parser nests it under the list item above it again.
+      const line = fragment.block
+        ? body.map((text) => `${indent}${text}`).join('\n')
+        : `${indent}- ${marker}${body.join(`\n${indent}  `)}`;
+      const children = serializeTodayOutlineMarkdown(
+        fragment.children,
+        formatMention,
+        depth + 1,
+        imageUrl
+      );
       return children ? `${line}\n${children}` : line;
     })
     .join('\n');
@@ -579,7 +604,9 @@ export function addTodayOutlineNodes(
     }
     fragments = hydrateFragments(parsed, hydrate);
     if (input.todo) {
-      fragments = fragments.map((fragment) => (fragment.todo ? fragment : { ...fragment, todo: 'todo' }));
+      fragments = fragments.map((fragment) =>
+        fragment.todo ? fragment : { ...fragment, todo: 'todo' }
+      );
     }
   } else {
     const rich = hydrateTodayText(input.text, hydrate);
@@ -756,9 +783,7 @@ export function removeTodayOutlineNodes(
 
   const topLevel = topLevelTodaySelection(index.all, existing);
   if (!options.recursive) {
-    const withChildren = topLevel.filter(
-      (id) => (index.childrenByParent.get(id)?.length ?? 0) > 0
-    );
+    const withChildren = topLevel.filter((id) => (index.childrenByParent.get(id)?.length ?? 0) > 0);
     if (withChildren.length > 0) {
       throw new Error(
         `Refusing to delete node(s) with children without -r/--recursive: ${withChildren.join(', ')}`

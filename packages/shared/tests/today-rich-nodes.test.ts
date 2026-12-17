@@ -10,6 +10,7 @@ import {
   looksLikeTodayMarkdown,
   openTodayOutline,
   parseTodayPaste,
+  serializeTodayOutlineMarkdown,
   parseTodayTable,
   planTodayImageUpload,
   readTodayImageRef,
@@ -97,6 +98,75 @@ describe('Today rich nodes in the page document', () => {
     node.data.set('image', { assetId: 'nope' });
     doc.commit();
     expect(outline.getNode(row!.id)?.image).toBeUndefined();
+  });
+});
+
+describe('Today rich nodes pasted into a node and copied out', () => {
+  it('keeps a pasted code block a block: it fills an empty node and follows a written one', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    outline.insertFirst('');
+    const [empty] = outline.getAllNodes();
+    outline.paste(
+      { kind: 'text', nodeId: empty!.id, offset: 0 },
+      parseTodayPaste('```ts\nlet a\n```')
+    );
+    expect(outline.getAllNodes()).toMatchObject([
+      { id: empty!.id, text: 'let a', block: { kind: 'code', lang: 'ts' } },
+    ]);
+
+    outline.paste({ kind: 'page-start' }, [{ text: 'note', children: [] }]);
+    const [written] = outline.getAllNodes();
+    const focus = outline.paste(
+      { kind: 'text', nodeId: written!.id, offset: 2 },
+      parseTodayPaste('| a |\n|---|\n| 1 |')
+    );
+    const rows = outline.getAllNodes();
+    expect(rows.map((row) => [row.text.split('\n')[0], row.block?.kind ?? 'text'])).toEqual([
+      ['note', 'text'],
+      ['| a |', 'table'],
+      ['let a', 'code'],
+    ]);
+    expect(focus).toEqual({ nodeId: rows[1]!.id, offset: 'end' });
+  });
+
+  it('copies code and tables as Markdown blocks under their bullets', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    outline.paste({ kind: 'page-end' }, parseTodayPaste('# Notes\n\n```py\nprint(1)\n```'));
+    const markdown = serializeTodayOutlineMarkdown(
+      outline.extract(
+        outline
+          .getSnapshot()
+          .visible.filter((row) => row.depth === 0)
+          .map((row) => row.id)
+      ),
+      (mention) => mention.id
+    );
+    expect(markdown).toBe('- Notes\n  ```py\n  print(1)\n  ```');
+    expect(parseTodayPaste(markdown)).toMatchObject([
+      { text: 'Notes', children: [{ text: 'print(1)', block: { kind: 'code', lang: 'py' } }] },
+    ]);
+  });
+});
+
+describe('Today node link mentions', () => {
+  it('stores the label of a Today mention in its mark and reads it back on a peer', () => {
+    const doc = new LoroDoc();
+    const outline = openTodayOutline(doc);
+    const link = 'lody://today/u1/2026-12-17?workspace=w1&focus=3%401';
+    outline.insertFirst('');
+    const [row] = outline.getAllNodes();
+    outline.paste({ kind: 'text', nodeId: row!.id, offset: 0 }, [
+      {
+        text: '\uFFFC',
+        mentions: [{ start: 0, kind: 'today', id: link, label: 'Plan' }],
+        children: [],
+      },
+    ]);
+    const peer = new LoroDoc();
+    peer.import(doc.export({ mode: 'snapshot' }));
+    expect(openTodayOutline(peer).getAllNodes()[0]!.mentions).toEqual([
+      { start: 0, kind: 'today', id: link, label: 'Plan' },
+    ]);
   });
 });
 

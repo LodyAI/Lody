@@ -8637,5 +8637,10 @@
   "settings.about.syncDiagnostics.exportLabel": "로컬 동기화 로그 내보내기",
   "settings.about.syncDiagnostics.exportHelper": "업로드하지 않고 오프라인 점검을 위해 압축된 로컬 동기화 추적 로그(.jsonl.zst)를 저장합니다.",
   "settings.about.syncDiagnostics.exportAction": "로그 내보내기",
-  "settings.about.syncDiagnostics.exportFailed": "로컬 동기화 로그를 내보내지 못했습니다."
+  "settings.about.syncDiagnostics.exportFailed": "로컬 동기화 로그를 내보내지 못했습니다.",
+  "today.turnIntoCode": "코드 블록으로 전환",
+  "today.turnIntoText": "텍스트로 전환",
+  "today.nodeLinkOpen": "Today에서 {{label}} 열기",
+  "today.code.showAll": "{{count}}줄 모두 보기",
+  "today.code.showLess": "접기"
 }

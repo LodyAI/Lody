@@ -6,7 +6,9 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Copy,
+  Link2,
   Maximize2,
   MessageSquarePlus,
   MoreHorizontal,
@@ -380,6 +382,14 @@ export function TodayView(props: {
     const workspaceId = runtime?.workspaceId ?? null;
     created.workspaceId = workspaceId;
     created.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
+    // Local-only workspaces have no Web address: their links stay `lody://`.
+    created.webLinks = runtime?.cloudStreamsEnabled !== false;
+    created.mentionTitle = (mention) =>
+      mention.kind === 'session'
+        ? (jotai.get(sessionMetaAtomFamily(getSessionRoomId(mention.id as SessionId)))?.title ?? '')
+        : mention.kind === 'member'
+          ? (latest.current.membersById.get(mention.id)?.name ?? '')
+          : (mention.label ?? '');
     created.mentionText = (mention) =>
       todayMentionMarkdown(mention, {
         workspaceId,
@@ -889,16 +899,31 @@ function TodayNodeMenu(props: {
         >
           {t('today.zoomIn', 'Zoom in')}
         </Menu.Item>
-        <Menu.Item
-          icon={todo.icon}
-          shortcut={formatKeyBinding('Mod+Enter')}
-          onClick={() => {
-            store.undo.structural(() => store.outline.cycleTodo([nodeId]));
-            props.onClose(false);
-          }}
-        >
-          {todo.label}
-        </Menu.Item>
+        {node.block ? null : (
+          <Menu.Item
+            icon={todo.icon}
+            shortcut={formatKeyBinding('Mod+Enter')}
+            onClick={() => {
+              store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+              props.onClose(false);
+            }}
+          >
+            {todo.label}
+          </Menu.Item>
+        )}
+        {node.block?.kind === 'table' ? null : (
+          <Menu.Item
+            icon={node.block ? <Type size={16} /> : <Code2 size={16} />}
+            onClick={() => {
+              controller.setNodeBlockKind(store, nodeId, node.block ? 'text' : 'code');
+              props.onClose(false);
+            }}
+          >
+            {node.block
+              ? t('today.turnIntoText', 'Turn into text')
+              : t('today.turnIntoCode', 'Turn into code block')}
+          </Menu.Item>
+        )}
         <Menu.Item
           icon={<MessageSquarePlus size={16} />}
           disabled={!canConvert}
@@ -922,6 +947,17 @@ function TodayNodeMenu(props: {
           </Menu.Item>
         ) : null}
         <Menu.Separator />
+        <Menu.Item
+          icon={<Link2 size={16} />}
+          onClick={() => {
+            props.onClose(false);
+            void controller.copyNodeLink(store, nodeId).then((copied) => {
+              if (copied) toast.success(t('today.linkCopied', 'Link copied'));
+            });
+          }}
+        >
+          {t('today.copyLink', 'Copy link')}
+        </Menu.Item>
         <Menu.Item
           icon={<Copy size={16} />}
           shortcut={formatKeyBinding('Mod+C')}
@@ -1473,11 +1509,7 @@ export function TodayNodeActions(props: {
   );
 }
 
-function TodayOpenWindowButton(props: {
-  workspaceSlug: string;
-  member?: string;
-  date?: string;
-}) {
+function TodayOpenWindowButton(props: { workspaceSlug: string; member?: string; date?: string }) {
   const { t } = useTranslation();
   const { shortcuts: globalShortcuts } = useGlobalShortcuts();
   const toggleWindowEntry = globalShortcuts.find((entry) => entry.id === 'today.toggleWindow');

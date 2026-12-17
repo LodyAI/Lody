@@ -1,10 +1,12 @@
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { useContext, useRef } from 'react';
+import { useCallback, useContext, useRef, useSyncExternalStore } from 'react';
 import type React from 'react';
-import { Hand } from 'lucide-react';
+import { Hand, NotebookPen } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { getSessionRoomId, type SessionId, type TodayMentionTarget } from '@lody/shared';
+import { parseTodayLink } from '@lody/shared/session-link';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atoms/doc-meta';
@@ -333,6 +335,9 @@ export function TodayMention(props: {
   if (mention.kind === 'member' && mention.id) {
     return <TodayMemberMention userId={mention.id} selected={selected} />;
   }
+  if (mention.kind === 'today' && mention.id) {
+    return <TodayNodeMention link={mention.id} label={mention.label} selected={selected} />;
+  }
   if (mention.kind !== 'session' || !mention.id) {
     return (
       <span
@@ -387,6 +392,55 @@ function TodayMemberMention(props: { userId: string; selected: boolean }) {
         showIcon={!member}
       />
       {name}
+    </button>
+  );
+}
+
+const noSubscription = () => () => undefined;
+
+/**
+ * A link to a Today node: the target's current text while its page is open,
+ * the label stored when it was pasted otherwise; a click opens the node
+ * (.agents/docs/today-rich-nodes.md §2).
+ */
+function TodayNodeMention(props: { link: string; label?: string; selected: boolean }) {
+  const { t } = useTranslation();
+  const controller = useTodayEditor();
+  const mobile = useContext(TodayMobileContext);
+  const target = parseTodayLink(props.link);
+  const page = target && controller ? controller.todayLinkPage(target) : null;
+  const subscribe = useCallback(
+    (listener: () => void) => page?.subscribe(listener) ?? (() => undefined),
+    [page]
+  );
+  const live = useSyncExternalStore(page ? subscribe : noSubscription, () =>
+    target && controller ? controller.todayLinkText(target) : null
+  );
+  const label = live || props.label || target?.date || t('today.nav', 'Today');
+  return (
+    <button
+      type="button"
+      tabIndex={-1}
+      {...stylex.props(
+        styles.member,
+        mobile && styles.memberMobile,
+        props.selected && styles.memberSelected
+      )}
+      data-today-mention=""
+      data-today-node-link={props.link}
+      contentEditable={false}
+      aria-label={t('today.nodeLinkOpen', 'Open {{label}} in Today', { label })}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (target) openTodayDeepLink(target);
+      }}
+    >
+      <NotebookPen size={12} aria-hidden />
+      {label}
     </button>
   );
 }

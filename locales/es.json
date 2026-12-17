@@ -8637,5 +8637,10 @@
   "settings.about.syncDiagnostics.exportLabel": "Exportar registros locales de sincronización",
   "settings.about.syncDiagnostics.exportHelper": "Guarda registros locales comprimidos de trazas de sincronización (.jsonl.zst) para inspección sin conexión y sin subirlos.",
   "settings.about.syncDiagnostics.exportAction": "Exportar registros",
-  "settings.about.syncDiagnostics.exportFailed": "No se pudieron exportar los registros locales de sincronización."
+  "settings.about.syncDiagnostics.exportFailed": "No se pudieron exportar los registros locales de sincronización.",
+  "today.turnIntoCode": "Convertir en bloque de código",
+  "today.turnIntoText": "Convertir en texto",
+  "today.nodeLinkOpen": "Abrir {{label}} en Today",
+  "today.code.showAll": "Mostrar las {{count}} líneas",
+  "today.code.showLess": "Mostrar menos"
 }

@@ -3143,3 +3143,142 @@ describe('Today mention status menu', () => {
     }
   });
 });
+
+describe('Today code blocks and node links in the editor', () => {
+  async function mount(lines: string) {
+    const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const { getTodayDocId, parseTodayPasteText } = await import('@lody/shared');
+    const cache = createTodayPageStoreCache({
+      releaseDelayMs: 1000,
+      idleCap: 2,
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+      repo: {
+        openDoc: async () => ({ doc: new LoroDoc(), joinRoom: async () => null }),
+        isRegistered: async () => true,
+        upsertDocMeta: async () => {},
+        unloadDoc: async () => {},
+        observeDocs: () => ({ docIds: [], unsubscribe: () => {} }),
+      },
+    });
+    const store = await cache.acquire(getTodayDocId('me', '2026-12-17' as never));
+    store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
+    const controller = new TodayEditorController(cache);
+    controller.workspaceId = 'ws1';
+    controller.workspaceSlug = 'acme';
+    const root = document.createElement('div');
+    root.contentEditable = 'true';
+    document.body.append(root);
+    const edit = (nodeId: string, caret: number | 'end') => {
+      controller.activate(store, nodeId as never, caret);
+      controller.attachRoot(root);
+    };
+    const press = async (key: string, init: KeyboardEventInit = {}) => {
+      window.getSelection()?.removeAllRanges();
+      root.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const paste = async (text: string) => {
+      const { PASTE_COMMAND } = await import('lexical');
+      const event = new Event('paste', { cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: { getData: (type: string) => (type === 'text/plain' ? text : '') },
+      });
+      controller.editor.dispatchCommand(PASTE_COMMAND, event);
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const rows = () => store.getSnapshot().visible;
+    const done = () => {
+      controller.dispose();
+      root.remove();
+    };
+    return { store, controller, root, edit, press, paste, rows, done };
+  }
+  const mod = navigator.platform.includes('Mac') ? { metaKey: true } : { ctrlKey: true };
+
+  it('``` and Enter in an empty node starts a code block that takes Enter and Tab as text', async () => {
+    const ctx = await mount('```ts');
+    const id = ctx.rows()[0]!.id;
+    ctx.edit(id, 'end');
+    await ctx.press('Enter');
+    expect(ctx.rows()).toMatchObject([{ id, text: '', block: { kind: 'code', lang: 'ts' } }]);
+
+    ctx.controller.editor.update(() => $getSelection()?.insertText('a'), { discrete: true });
+    await ctx.press('Enter');
+    await ctx.press('Tab');
+    ctx.controller.editor.update(() => $getSelection()?.insertText('b'), { discrete: true });
+    expect(ctx.rows()).toMatchObject([{ id, text: 'a\n  b', block: { kind: 'code' } }]);
+
+    // Shift+Tab takes the indent back off the caret's line.
+    await ctx.press('Tab', { shiftKey: true });
+    expect(ctx.rows()[0]!.text).toBe('a\nb');
+    ctx.done();
+  });
+
+  it('Mod+Enter leaves a code block for a new text node; Backspace in an empty block makes it text', async () => {
+    const ctx = await mount('x');
+    const id = ctx.rows()[0]!.id;
+    ctx.store.outline.setBlock(id, { kind: 'code', lang: '' });
+    ctx.edit(id, 'end');
+    await ctx.press('Enter', mod);
+    expect(ctx.rows().map((row) => [row.text, row.block?.kind ?? 'text'])).toEqual([
+      ['x', 'code'],
+      ['', 'text'],
+    ]);
+    expect(ctx.controller.getActive()?.nodeId).toBe(ctx.rows()[1]!.id);
+
+    // Backspace at the start of the line below never merges it into the code.
+    ctx.controller.attachRoot(null);
+    ctx.edit(ctx.rows()[1]!.id, 0);
+    await ctx.press('Backspace');
+    expect(ctx.rows()).toHaveLength(1);
+    expect(ctx.rows()[0]!.text).toBe('x');
+
+    ctx.store.outline.replaceText(id, { text: '', mentions: [] });
+    ctx.edit(id, 0);
+    await ctx.press('Backspace');
+    expect(ctx.rows()[0]!.block).toBeUndefined();
+    ctx.done();
+  });
+
+  it('a pasted Today link of this workspace becomes a mention labelled with the node text', async () => {
+    const ctx = await mount('target\nhere');
+    const [target, here] = ctx.rows();
+    ctx.edit(here!.id, 'end');
+    const web = `https://lody.ai/acme/today?member=me&date=2026-12-17&workspace=ws1&focus=${encodeURIComponent(target!.id)}`;
+    await ctx.paste(web);
+    expect(ctx.rows()[1]!.mentions).toEqual([
+      {
+        start: 4,
+        kind: 'today',
+        id: `lody://today/me/2026-12-17?workspace=ws1&focus=${encodeURIComponent(target!.id)}`,
+        label: 'target',
+      },
+    ]);
+
+    ctx.done();
+  });
+
+  it('Copy link writes the https address in a cloud workspace and the lody link in a local one', async () => {
+    const ctx = await mount('Plan <b>');
+    const [row] = ctx.rows();
+    ctx.controller.webLinks = true;
+    const cloud = ctx.controller.nodeLink(ctx.store, row!.id)!;
+    expect(cloud.label).toBe('Plan <b>');
+    expect(cloud.url).toMatch(
+      /^https?:\/\/[^/]+\/acme\/today\?member=me&date=2026-12-17&workspace=ws1&focus=/
+    );
+    ctx.controller.webLinks = false;
+    expect(ctx.controller.nodeLink(ctx.store, row!.id)!.url).toBe(
+      `lody://today/me/2026-12-17?workspace=ws1&focus=${encodeURIComponent(row!.id)}`
+    );
+    ctx.done();
+  });
+});

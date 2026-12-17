@@ -8777,5 +8777,10 @@
   "settings.about.syncDiagnostics.exportLabel": "Экспорт локальных журналов синхронизации",
   "settings.about.syncDiagnostics.exportHelper": "Сохранить сжатые локальные журналы трассировки синхронизации (.jsonl.zst) для автономного анализа без отправки.",
   "settings.about.syncDiagnostics.exportAction": "Экспортировать журналы",
-  "settings.about.syncDiagnostics.exportFailed": "Не удалось экспортировать локальные журналы синхронизации."
+  "settings.about.syncDiagnostics.exportFailed": "Не удалось экспортировать локальные журналы синхронизации.",
+  "today.turnIntoCode": "Превратить в блок кода",
+  "today.turnIntoText": "Превратить в текст",
+  "today.nodeLinkOpen": "Открыть {{label}} в Today",
+  "today.code.showAll": "Показать все строки ({{count}})",
+  "today.code.showLess": "Свернуть"
 }

@@ -59,6 +59,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - Canonical Today deep links accept optional `focus` (`TodayFocus`: `'day'` or `TodayNodeId`),
   validated via `@lody/shared`'s `parseTodayFocus` and forwarded through `useOpenToday`,
   `__root.tsx`, `today.tsx`, and `todayPinnedTargetAtom`.
+- Code and table nodes ([contract](../../../../../.agents/docs/today-rich-nodes.md)) render as static
+  rows like any other node; only the code node being edited mounts the one editor, inside the same frame.
+  A table is never edited as text: activating it selects the node. Text never merges into a block.
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
   CLI/MCP stay single-source.

@@ -8634,5 +8634,10 @@
   "settings.about.syncDiagnostics.exportLabel": "Export local sync logs",
   "settings.about.syncDiagnostics.exportHelper": "Save compressed local sync trace logs (.jsonl.zst) for offline inspection without uploading.",
   "settings.about.syncDiagnostics.exportAction": "Export logs",
-  "settings.about.syncDiagnostics.exportFailed": "Failed to export local sync logs."
+  "settings.about.syncDiagnostics.exportFailed": "Failed to export local sync logs.",
+  "today.turnIntoCode": "Turn into code block",
+  "today.turnIntoText": "Turn into text",
+  "today.nodeLinkOpen": "Open {{label}} in Today",
+  "today.code.showAll": "Show all {{count}} lines",
+  "today.code.showLess": "Show less"
 }
