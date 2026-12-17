@@ -548,10 +548,20 @@ function TodayStaticOutline(props: {
         }}
       />
     ) : null;
+  const last = snapshot.visible.at(-1)!;
+  // Desktop: a "+" where the next node would go, once the last node holds something.
+  const appendRow =
+    !mobile && controller && (last.text || last.block || last.image || last.todo) ? (
+      <TodayAddRow
+        label={t('today.addNode', 'Add a node')}
+        onAdd={() => controller.appendNode(store)}
+      />
+    ) : null;
   if (snapshot.visible.length >= TODAY_VIRTUALIZE_FROM) {
     return (
       <>
         <TodayVirtualOutline store={store} />
+        {appendRow}
         {appendZone}
       </>
     );
@@ -565,6 +575,7 @@ function TodayStaticOutline(props: {
           {...rowState(controller, store, snapshot.visible, index)}
         />
       ))}
+      {appendRow}
       {appendZone}
     </div>
   );
@@ -634,14 +645,26 @@ function TodayAddChild(props: { store: TodayPageStore; parentId: TodayNodeId }) 
   const { t } = useTranslation();
   const controller = useTodayEditor();
   return (
+    <TodayAddRow
+      label={t('today.addChild', 'Add a child')}
+      child
+      onAdd={() => controller?.startPage(props.store, props.parentId)}
+    />
+  );
+}
+
+/** A "+" in a bullet's place, shown while the surface is hovered; a click adds that node. */
+function TodayAddRow(props: { label: string; child?: boolean; onAdd: () => void }) {
+  return (
     <button
       type="button"
       {...stylex.props(styles.row, styles.addChild)}
-      aria-label={t('today.addChild', 'Add a child')}
+      aria-label={props.label}
       tabIndex={-1}
-      data-today-add-child
+      data-today-add-child={props.child ? '' : undefined}
+      data-today-add-node={props.child ? undefined : ''}
       onPointerDown={(event) => event.preventDefault()}
-      onClick={() => controller?.startPage(props.store, props.parentId)}
+      onClick={props.onAdd}
     >
       <span {...stylex.props(styles.foldSpace)} />
       <span {...stylex.props(styles.bullet)}>
@@ -817,7 +840,15 @@ const TodayRow = memo(function TodayRow(props: {
             edit: (edit) => {
               controller.editTable(store, nodeId, edit);
             },
+            takePendingCell: () => controller.takePendingTableCell(store, nodeId),
           }
+        : undefined,
+    [controller, nodeId, block?.kind, mobile, store]
+  );
+  const onLangChange = useMemo(
+    () =>
+      controller && nodeId && block?.kind === 'code' && !mobile
+        ? (lang: string) => controller.setCodeLang(store, nodeId, lang)
         : undefined,
     [controller, nodeId, block?.kind, mobile, store]
   );
@@ -1262,7 +1293,7 @@ const TodayRow = memo(function TodayRow(props: {
         {active && controller ? (
           <>
             {block?.kind === 'code' ? (
-              <TodayCodeFrame code={node?.text ?? ''} lang={block.lang}>
+              <TodayCodeFrame code={node?.text ?? ''} lang={block.lang} onLangChange={onLangChange}>
                 {editorElement}
               </TodayCodeFrame>
             ) : (
@@ -1284,7 +1315,9 @@ const TodayRow = memo(function TodayRow(props: {
               if (event.altKey) return;
               // A block's controls (copy, "Show all") handle their own presses.
               if (block && (event.target as Element).closest('button')) return;
-              // A table cell edits itself (TodayTableView).
+              // Presses in a block's portaled popups (cell menu, language list) arrive
+              // here through the React tree; a table cell edits itself (TodayTableView).
+              if (!event.currentTarget.contains(event.target as Node)) return;
               if (tableEditing && (event.target as Element).closest('[data-today-table-cell]')) {
                 return;
               }
@@ -1303,7 +1336,7 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             {node && block?.kind === 'code' ? (
-              <TodayCodeView code={node.text} lang={block.lang} />
+              <TodayCodeView code={node.text} lang={block.lang} onLangChange={onLangChange} />
             ) : node && block?.kind === 'table' ? (
               <TodayTableView text={node.text} editing={tableEditing} />
             ) : node ? (

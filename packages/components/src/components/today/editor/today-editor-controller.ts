@@ -26,6 +26,8 @@ import {
   normalizeTodayCodeLang,
   moveTodayNodesBetweenPages,
   parseTodayTable,
+  diffIntoLoroText,
+  serializeTodayTable,
   sliceTodayRich,
   type FocusIntent,
   type TodayMoveTarget,
@@ -185,6 +187,20 @@ type CaretTarget =
  * The page holding the caret is pinned so scrolling never releases it.
  * Behavior: specs/today-outline.md (Outline editing).
  */
+/** The cells of a typed GFM header row (`| a | b |`, two or more cells), else null. */
+export function todayTypedTableHeader(text: string): string[] | null {
+  const line = text.trim();
+  if (line.includes('\n') || !/^\|.*\|$/u.test(line) || line.length < 3) return null;
+  const cells = line
+    .slice(1, -1)
+    .split(/(?<!\\)\|/u)
+    .map((cell) => cell.trim().replaceAll('\\|', '|'));
+  return cells.length >= 2 && cells.some((cell) => cell) ? cells : null;
+}
+
+/** The table an empty node turns into: a header and one body row, two columns. */
+const TODAY_EMPTY_TABLE = '|  |  |\n| --- | --- |\n|  |  |';
+
 /** A table cell by row (0 = header) and column. */
 export type TodayTableCell = { row: number; col: number };
 
@@ -1822,6 +1838,14 @@ export class TodayEditorController {
     this.apply(store, focus);
   }
 
+  /** The "+" after a day's last node: a new empty top-level node at the page end, editing. */
+  appendNode(store: TodayPageStore) {
+    const focus = store.undo.structural(() =>
+      store.outline.paste({ kind: 'page-end' }, [{ text: '', children: [] }])
+    );
+    this.apply(store, focus);
+  }
+
   /**
    * The selection as offsets. The browser moves the DOM caret before Lexical
    * hears `selectionchange` (e.g. Home then Backspace): read the live DOM
@@ -2008,9 +2032,11 @@ export class TodayEditorController {
 
   /**
    * Keys inside a code block (.agents/docs/today-rich-nodes.md §4): Enter
-   * inserts a line, Tab indents, Mod+Enter (or ↓ on the last line of the
-   * page's last row) leaves for a new sibling, Backspace in an empty block
-   * turns it back into text. Null hands the key to the outline keys.
+   * inserts a line, Tab indents; Mod+Enter, a third Enter on two empty
+   * trailing lines, and (on the page's last row) ↓ on the last line or → at
+   * the very end leave for a new sibling; Esc leaves for the node selected;
+   * Backspace in an empty block turns it back into text. Null hands the key to
+   * the outline keys.
    */
   private onCodeKey(
     event: KeyboardEvent,
@@ -2043,6 +2069,13 @@ export class TodayEditorController {
       );
     if (event.key === 'Enter' && !mod && !event.altKey) {
       event.preventDefault();
+      const value =
+        collapsed && state.anchor === state.length ? store.outline.getText(nodeId) : null;
+      // A third Enter on two empty trailing lines takes them out and leaves the block.
+      if (value && value.toString().endsWith('\n\n')) {
+        later(() => this.exitCode(store, nodeId, 2));
+        return true;
+      }
       insert('\n');
       return true;
     }
@@ -2066,12 +2099,12 @@ export class TodayEditorController {
       return true;
     }
     if (
-      event.key === 'ArrowDown' &&
+      ((event.key === 'ArrowDown' && onLastLine) ||
+        (event.key === 'ArrowRight' && state.anchor === state.length)) &&
       !mod &&
       !event.altKey &&
       !event.shiftKey &&
-      collapsed &&
-      onLastLine
+      collapsed
     ) {
       const rows = this.rowsOf(store);
       if (rows.at(-1)?.id !== nodeId) return null;
@@ -2097,13 +2130,25 @@ export class TodayEditorController {
     return null;
   }
 
-  /** Leave a code block for a new text node right after it. */
-  private exitCode(store: TodayPageStore, nodeId: TodayNodeId) {
+  /**
+   * Leave a code block for a new text node right after it, first taking
+   * `trailing` characters (triple Enter's blank lines) off its end; one undo step.
+   */
+  private exitCode(store: TodayPageStore, nodeId: TodayNodeId, trailing = 0) {
     this.apply(
       store,
-      store.undo.structural(() =>
-        store.outline.paste({ kind: 'after', nodeId }, [{ text: '', children: [] }])
-      )
+      store.undo.structural(() => {
+        const text = store.outline.getText(nodeId);
+        if (text && trailing > 0) text.delete(text.length - trailing, trailing);
+        return store.outline.paste({ kind: 'after', nodeId }, [{ text: '', children: [] }]);
+      })
+    );
+  }
+
+  /** A code block's language (`''` = plain text), as one undo step. */
+  setCodeLang(store: TodayPageStore, nodeId: TodayNodeId, lang: string) {
+    store.undo.structural(() =>
+      store.outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(lang) })
     );
   }
 
@@ -2112,6 +2157,55 @@ export class TodayEditorController {
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, kind === 'code' ? { kind: 'code', lang: '' } : undefined)
     );
+  }
+
+  /** A table cell the next mounted table view of that node starts editing. */
+  private pendingTableCell: {
+    store: TodayPageStore;
+    nodeId: TodayNodeId;
+    cell: TodayTableCell;
+  } | null = null;
+
+  /** The cell a freshly made table should edit first, taken once. */
+  takePendingTableCell(store: TodayPageStore, nodeId: TodayNodeId): TodayTableCell | null {
+    const pending = this.pendingTableCell;
+    if (!pending || pending.store !== store || pending.nodeId !== nodeId) return null;
+    this.pendingTableCell = null;
+    return pending.cell;
+  }
+
+  /**
+   * The node menu's "Turn into" (.agents/docs/today-rich-nodes.md §4). Text
+   * and code keep the node's text; a table takes GFM text as its table, an
+   * empty node as an empty 2×2 table (its first header cell then edits), and
+   * other text as its first header cell. One undo step, except a block turned
+   * into a to-do (block off, then the to-do state).
+   */
+  turnInto(store: TodayPageStore, nodeId: TodayNodeId, kind: 'text' | 'todo' | 'code' | 'table') {
+    const node = store.outline.getNode(nodeId);
+    if (!node) return;
+    const outline = store.outline;
+    if (kind === 'text') {
+      store.undo.structural(() =>
+        node.block ? outline.setBlock(nodeId, undefined) : outline.setTodo([nodeId], undefined)
+      );
+    } else if (kind === 'todo') {
+      if (node.block) store.undo.structural(() => outline.setBlock(nodeId, undefined));
+      store.undo.structural(() => outline.setTodo([nodeId], 'todo'));
+    } else if (kind === 'code') {
+      store.undo.structural(() => outline.setBlock(nodeId, { kind: 'code', lang: '' }));
+    } else {
+      const empty = !node.text.trim();
+      // A table is never edited as text: the editor leaves the node first.
+      if (this.isActive(store, nodeId)) this.deactivate(false);
+      store.undo.structural(() => {
+        // Written uncommitted: `setBlock` builds the structure from it and commits once.
+        if (empty) diffIntoLoroText(outline.getText(nodeId)!, TODAY_EMPTY_TABLE);
+        return outline.setBlock(nodeId, { kind: 'table' });
+      });
+      if (empty) this.pendingTableCell = { store, nodeId, cell: { row: 0, col: 0 } };
+    }
+    this.notify();
   }
 
   /** One structural table change (`TodayOutline.editTable`), one undo step. */
@@ -2208,6 +2302,26 @@ export class TodayEditorController {
             outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(fence[1]) });
           });
           return this.activate(store, nodeId, 0);
+        }
+        // A typed GFM header row (`| a | b |`) + Enter becomes a table with one empty
+        // body row, its first body cell editing.
+        const header =
+          node && !node.block && !node.hasChildren && !node.mentions.length
+            ? todayTypedTableHeader(node.text)
+            : null;
+        if (header && end === offset && offset === node!.text.length) {
+          const table = serializeTodayTable({
+            header,
+            align: header.map(() => null),
+            rows: [header.map(() => '')],
+          });
+          this.deactivate(false);
+          store.undo.structural(() => {
+            diffIntoLoroText(outline.getText(nodeId)!, table);
+            return outline.setBlock(nodeId, { kind: 'table' });
+          });
+          this.pendingTableCell = { store, nodeId, cell: { row: 1, col: 0 } };
+          return this.notify();
         }
         // Enter over a selection replaces it, as typing would: one undo step.
         return this.apply(

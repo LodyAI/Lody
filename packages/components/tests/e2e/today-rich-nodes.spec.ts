@@ -1,0 +1,236 @@
+import { expect, test, type Page } from '@playwright/test';
+
+/**
+ * Today code blocks and tables in real layout, on the `Today/Day stream ›
+ * Code tables and node links` story (.agents/docs/today-rich-nodes.md §4).
+ */
+const STORY = '/iframe.html?id=today-day-stream--code-tables-and-node-links&viewMode=story';
+
+async function open(page: Page) {
+  await page.goto(STORY);
+  const table = page.locator('[data-today-table]').first();
+  await table.waitFor();
+  await table.scrollIntoViewIfNeeded();
+  return table;
+}
+
+/** Every cell's box, rounded to the pixel. */
+function cellBoxes(page: Page) {
+  return page.$$eval('[data-today-table] [data-today-table-cell]', (cells) =>
+    cells.map((cell) => {
+      const box = cell.getBoundingClientRect();
+      return [
+        (cell as HTMLElement).dataset.todayTableCell,
+        Math.round(box.left),
+        Math.round(box.top),
+        Math.round(box.width),
+        Math.round(box.height),
+      ];
+    })
+  );
+}
+
+test('editing a table cell keeps every cell where it was', async ({ page }) => {
+  const table = await open(page);
+  const resting = await cellBoxes(page);
+  const tableBox = await table.boundingBox();
+
+  await page.locator('[data-today-table-cell="2:0"]').click();
+  await expect(page.locator('[data-today-table] textarea')).toBeFocused();
+  expect(await cellBoxes(page)).toEqual(resting);
+
+  await page.keyboard.press('Tab');
+  await expect(page.locator('[data-today-table-cell="2:1"] textarea')).toBeFocused();
+  expect(await cellBoxes(page)).toEqual(resting);
+
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-today-table] textarea')).toHaveCount(0);
+  expect(await cellBoxes(page)).toEqual(resting);
+  expect(await table.boundingBox()).toEqual(tableBox);
+});
+
+test('a table cell edits in place: Enter writes it, Tab on the last cell adds a row', async ({
+  page,
+}) => {
+  await open(page);
+  await page.locator('[data-today-table-cell="1:1"]').click();
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.type('40 ms');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-today-table-cell="1:1"]')).toHaveText('40 ms');
+  await expect(page.locator('[data-today-table] textarea')).toHaveCount(0);
+
+  await page.locator('[data-today-table-cell="2:2"]').click();
+  await page.keyboard.press('Tab');
+  await expect(page.locator('[data-today-table-cell="3:0"] textarea')).toBeFocused();
+  await page.keyboard.type('ap-south');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-today-table-cell="3:0"]')).toHaveText('ap-south');
+});
+
+test('the "+" after a day ending in a code block adds an empty node and edits it', async ({
+  page,
+}) => {
+  await open(page);
+  const rows = page.locator('[data-today-date] [data-today-node]');
+  const before = await rows.count();
+  const add = page.locator('[data-today-add-node]');
+  await add.scrollIntoViewIfNeeded();
+  await add.click();
+  await expect(rows).toHaveCount(before + 1);
+  const editor = rows.last().locator('[contenteditable="true"]');
+  await expect(editor).toBeFocused();
+  await expect(rows.last().locator('[data-today-code-editor]')).toHaveCount(0);
+  await page.keyboard.type('next step');
+  await expect(rows.last()).toContainText('next step');
+  // The new node is empty until typed into, so no second "+" waits under it.
+  await expect(add).toHaveCount(1);
+});
+
+/** Edit the day's last node, a code block, with the caret at its very end. */
+async function editLastCode(page: Page) {
+  await open(page);
+  const rows = page.locator('[data-today-date] [data-today-node]');
+  const code = rows.last().locator('pre');
+  await code.scrollIntoViewIfNeeded();
+  await code.click();
+  const editor = page.locator('[data-today-code-editor]');
+  await expect(editor).toBeFocused();
+  await page.keyboard.press('ControlOrMeta+End');
+  return { rows, count: await rows.count(), editor };
+}
+
+for (const [name, keys] of [
+  ['Mod+Enter', ['ControlOrMeta+Enter']],
+  ['ArrowDown on the last line', ['ArrowDown']],
+  ['ArrowRight at the very end', ['ArrowRight']],
+  ['Enter on an empty trailing line twice', ['Enter', 'Enter', 'Enter']],
+] as const) {
+  test(`${name} leaves the last code block for a new text node`, async ({ page }) => {
+    const { rows, count } = await editLastCode(page);
+    const code = await rows
+      .nth(count - 1)
+      .locator('[data-today-code-editor]')
+      .innerText();
+    for (const key of keys) await page.keyboard.press(key);
+    await expect(rows).toHaveCount(count + 1);
+    await expect(rows.last().locator('[contenteditable="true"]')).toBeFocused();
+    await expect(rows.last().locator('pre')).toHaveCount(0);
+    // Triple Enter takes its two blank lines back out of the code.
+    const lines = code.replace(/\n$/, '').split('\n').length;
+    await expect(rows.nth(count - 1)).toContainText(`Show all ${lines} lines`);
+  });
+}
+
+test('Esc leaves a code block for its node selected', async ({ page }) => {
+  const { rows, count } = await editLastCode(page);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-today-code-editor]')).toHaveCount(0);
+  await expect(rows).toHaveCount(count);
+  await expect(rows.last()).toHaveAttribute('aria-selected', 'true');
+});
+
+/** Open a row's "⋯" menu and pick `kind` in its Turn into group. */
+async function turnInto(page: Page, row: ReturnType<Page['locator']>, kind: string) {
+  await row.hover();
+  await row.locator('[data-today-more]').first().click();
+  await page
+    .getByRole('group', { name: 'Turn into' })
+    .getByRole('menuitem', { name: kind, exact: true })
+    .click();
+}
+
+test('Turn into › Table makes an empty node a 2×2 table editing its first header cell', async ({
+  page,
+}) => {
+  await open(page);
+  const add = page.locator('[data-today-add-node]');
+  await add.scrollIntoViewIfNeeded();
+  await add.click();
+  const rows = page.locator('[data-today-date] [data-today-node]');
+  const row = rows.last();
+  await page.keyboard.press('Escape');
+  await turnInto(page, row, 'Table');
+  await expect(row.locator('[data-today-table-cell]')).toHaveCount(4);
+  await expect(row.locator('[data-today-table-cell="0:0"] textarea')).toBeFocused();
+  await page.keyboard.type('Owner');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Due');
+  await page.keyboard.press('Enter');
+  await expect(row.locator('[data-today-table-cell="0:0"]')).toHaveText('Owner');
+  await expect(row.locator('[data-today-table-cell="0:1"]')).toHaveText('Due');
+
+  // Back to text keeps the table's Markdown.
+  await turnInto(page, row, 'Text');
+  await expect(row.locator('[data-today-table]')).toHaveCount(0);
+  await expect(row).toContainText('| Owner | Due |');
+});
+
+test('Turn into › Table takes GFM text as the table, and other text as its first header cell', async ({
+  page,
+}) => {
+  await open(page);
+  const rows = page.locator('[data-today-date] [data-today-node]');
+  const results = rows.filter({ hasText: 'Results' }).first();
+  await turnInto(page, results, 'Table');
+  await expect(results.locator('[data-today-table-cell]')).toHaveCount(1);
+  await expect(results.locator('[data-today-table-cell="0:0"]')).toHaveText('Results');
+});
+
+test('typing a GFM header row and Enter makes a table, editing its first body cell', async ({
+  page,
+}) => {
+  await open(page);
+  const add = page.locator('[data-today-add-node]');
+  await add.scrollIntoViewIfNeeded();
+  await add.click();
+  const row = page.locator('[data-today-date] [data-today-node]').last();
+  await page.keyboard.type('| Owner | Due |');
+  await page.keyboard.press('Enter');
+  await expect(row.locator('[data-today-table-cell="0:0"]')).toHaveText('Owner');
+  await expect(row.locator('[data-today-table-cell="0:1"]')).toHaveText('Due');
+  await expect(row.locator('[data-today-table-cell="1:0"] textarea')).toBeFocused();
+  await page.keyboard.type('Ada');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('Fri');
+  await page.keyboard.press('Enter');
+  await expect(row.locator('[data-today-table-cell="1:1"]')).toHaveText('Fri');
+
+  // The row/column actions sit on the clicked cell, with no hover needed.
+  await row.locator('[data-today-table-cell="1:0"]').click();
+  await page.keyboard.press('Escape');
+  await expect(row.locator('[data-today-table-cell="1:0"] button')).toHaveCount(0);
+  await row.locator('[data-today-table-cell="1:0"]').click();
+  await row
+    .locator('[data-today-table-cell="1:0"]')
+    .getByRole('button', { name: 'Row and column actions' })
+    .click();
+  await page.getByRole('menuitem', { name: 'Insert row below' }).click();
+  await expect(row.locator('[data-today-table-cell]')).toHaveCount(6);
+});
+
+test('a code block language can be picked, typed freely, and cleared to plain text', async ({
+  page,
+}) => {
+  await open(page);
+  const row = page.locator('[data-today-date] [data-today-node]').filter({ hasText: 'migrate' });
+  const language = row.getByRole('combobox', { name: 'Code language' });
+  await expect(language).toHaveText(/sh/);
+
+  await language.click();
+  await page.getByRole('option', { name: 'python', exact: true }).click();
+  await expect(language).toHaveText(/python/);
+
+  await language.click();
+  await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toBeFocused();
+  await page.keyboard.type('zig');
+  await page.getByRole('option', { name: 'zig', exact: true }).click();
+  await expect(language).toHaveText(/zig/);
+
+  // While the block is being edited too.
+  await row.locator('pre').click();
+  await expect(page.locator('[data-today-code-editor]')).toBeFocused();
+  await row.getByRole('combobox', { name: 'Code language' }).click();
+  await page.getByRole('option', { name: 'Plain text' }).click();
+  await expect(row.getByRole('combobox', { name: 'Code language' })).toHaveText(/Plain text/);
+});

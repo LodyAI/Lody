@@ -3313,6 +3313,101 @@ describe('Today code blocks and node links in the editor', () => {
     ctx.done();
   });
 
+  it('Turn into makes text, to-dos, code and tables, each conversion one undo step', async () => {
+    const ctx = await mount('Owner');
+    ctx.controller.appendNode(ctx.store);
+    ctx.store.undo.clear();
+    const [word, empty] = ctx.rows();
+    // An empty node becomes a 2×2 table whose first header cell edits next.
+    ctx.controller.turnInto(ctx.store, empty!.id, 'table');
+    expect(parseTodayTable(ctx.store.outline.getNode(empty!.id)!.text)).toEqual({
+      header: ['', ''],
+      align: [null, null],
+      rows: [['', '']],
+    });
+    expect(ctx.controller.takePendingTableCell(ctx.store, empty!.id)).toEqual({ row: 0, col: 0 });
+    expect(ctx.controller.takePendingTableCell(ctx.store, empty!.id)).toBeNull();
+    ctx.store.undo.undo();
+    expect(ctx.store.outline.getNode(empty!.id)).toMatchObject({ text: '' });
+    expect(ctx.store.outline.getNode(empty!.id)!.block).toBeUndefined();
+
+    // Other text becomes the first header cell; back to text keeps the projection.
+    ctx.controller.turnInto(ctx.store, word!.id, 'table');
+    expect(parseTodayTable(ctx.store.outline.getNode(word!.id)!.text)?.header).toEqual(['Owner']);
+    ctx.controller.turnInto(ctx.store, word!.id, 'text');
+    expect(ctx.store.outline.getNode(word!.id)).toMatchObject({ text: '| Owner |\n| --- |' });
+    ctx.store.undo.undo();
+    expect(ctx.store.outline.getNode(word!.id)!.block).toEqual({ kind: 'table' });
+
+    ctx.controller.turnInto(ctx.store, word!.id, 'code');
+    expect(ctx.store.outline.getNode(word!.id)!.block).toEqual({ kind: 'code', lang: '' });
+    ctx.controller.setCodeLang(ctx.store, word!.id, 'Python script');
+    expect(ctx.store.outline.getNode(word!.id)!.block).toEqual({ kind: 'code', lang: 'python' });
+    ctx.store.undo.undo();
+    expect(ctx.store.outline.getNode(word!.id)!.block).toEqual({ kind: 'code', lang: '' });
+    ctx.controller.turnInto(ctx.store, word!.id, 'todo');
+    expect(ctx.store.outline.getNode(word!.id)).toMatchObject({ todo: 'todo' });
+    expect(ctx.store.outline.getNode(word!.id)!.block).toBeUndefined();
+    ctx.done();
+  });
+
+  it('a typed GFM header row and Enter becomes a table in one undo step', async () => {
+    const { todayTypedTableHeader } =
+      await import('../src/components/today/editor/today-editor-controller');
+    expect(todayTypedTableHeader('| Owner | Due |')).toEqual(['Owner', 'Due']);
+    expect(todayTypedTableHeader('| a \\| b | c |')).toEqual(['a | b', 'c']);
+    expect(todayTypedTableHeader('| one |')).toBeNull();
+    expect(todayTypedTableHeader('a | b')).toBeNull();
+    const ctx = await mount('| Owner | Due |');
+    const id = ctx.rows()[0]!.id;
+    ctx.edit(id, 'end');
+    await ctx.press('Enter');
+    expect(ctx.rows()).toHaveLength(1);
+    expect(parseTodayTable(ctx.rows()[0]!.text)).toEqual({
+      header: ['Owner', 'Due'],
+      align: [null, null],
+      rows: [['', '']],
+    });
+    expect(ctx.controller.getActive()).toBeNull();
+    expect(ctx.controller.takePendingTableCell(ctx.store, id)).toEqual({ row: 1, col: 0 });
+    ctx.store.undo.undo();
+    expect(ctx.rows()[0]).toMatchObject({ text: '| Owner | Due |' });
+    expect(ctx.rows()[0]!.block).toBeUndefined();
+    ctx.done();
+  });
+
+  it('a third Enter on two blank trailing lines leaves the code block in one undo step', async () => {
+    const ctx = await mount('x');
+    const id = ctx.rows()[0]!.id;
+    ctx.store.outline.setBlock(id, { kind: 'code', lang: '' });
+    ctx.store.undo.clear();
+    ctx.edit(id, 'end');
+    await ctx.press('Enter');
+    await ctx.press('Enter');
+    expect(ctx.rows()).toHaveLength(1);
+    await ctx.press('Enter');
+    expect(ctx.rows().map((row) => [row.text, row.block?.kind ?? 'text'])).toEqual([
+      ['x', 'code'],
+      ['', 'text'],
+    ]);
+    expect(ctx.controller.getActive()?.nodeId).toBe(ctx.rows()[1]!.id);
+    ctx.store.undo.undo();
+    expect(ctx.rows().map((row) => row.text)).toEqual(['x\n\n']);
+    ctx.done();
+  });
+
+  it('the "+" after the last node adds an empty top-level node and edits it', async () => {
+    const ctx = await mount('a\n  b');
+    ctx.controller.appendNode(ctx.store);
+    expect(ctx.rows().map((row) => [row.text, row.depth])).toEqual([
+      ['a', 0],
+      ['b', 1],
+      ['', 0],
+    ]);
+    expect(ctx.controller.getActive()?.nodeId).toBe(ctx.rows()[2]!.id);
+    ctx.done();
+  });
+
   it('Markdown in text/plain wins over the HTML a chat UI puts beside it', async () => {
     const ctx = await mount('here');
     ctx.edit(ctx.rows()[0]!.id, 'end');

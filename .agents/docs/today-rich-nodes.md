@@ -204,15 +204,32 @@ UniFFI.
   crop from the top with a bottom fade and "Expand"; expanded shows the full height. Tap/click
   opens a viewer with zoom and pan. Load lazily near the viewport; reserve the box from
   `width/height` so rows do not jump, filled with the ThumbHash when present.
-- Table editing (desktop/Web): click a cell to edit it in place (Enter commits, Tab moves to
-  the next cell, adding a row after the last); a row/column menu inserts, deletes, moves and
-  aligns. Each action is one `editTable` call and one undo step.
+- Table editing (desktop/Web): click a cell to edit it in place (Enter commits, Shift+Enter
+  breaks the line, Tab / Shift+Tab move, Tab on the last cell adds a row, Esc cancels). The
+  editor overlays the cell at the same geometry, so editing never resizes the table. The edited
+  cell carries a visible "⋯" (no hover needed) whose menu inserts, deletes, moves and aligns rows
+  and columns. Each action is one `editTable` call and one undo step.
+- Making blocks (desktop/Web): the node menu's "Turn into" offers Text, To-do, Code block and
+  Table. Text and code keep the node's text (a table turned into text keeps its GFM
+  projection). Into a table: an empty node becomes an empty 2×2 table (header and one body
+  row) with its first header cell editing; GFM text becomes that table; other text becomes the
+  first header cell. Typing a GFM header row (`| a | b |`, two or more cells) and Enter makes
+  that header plus one empty body row, its first body cell editing. A code block's language
+  label is a combobox of common languages that also takes any typed word; "Plain text" clears
+  it; each change is one `setBlock` and one undo step.
+- After the day's last node, when it holds anything, desktop/Web shows a "+" where the next
+  node would go; it adds an empty top-level node and edits it (also after a code block or a
+  table).
 - Editing (desktop/Web): a corner handle resizes with locked aspect, Shift unlocks; the
   write sets `displayWidth` (and `displayHeight` only when unlocked) as one undo step.
   Paste or drop of image files inserts into an empty current node or new sibling nodes.
   Typing ` ``` ` + Enter in an empty node, or a fenced paste, makes a code node; in a
-  code node Enter inserts a line, Tab indents, `Mod+Enter` / ↓ on the last line exits to a new
-  sibling.
+  code node Enter inserts a line and Tab indents. Leaving it (the common pattern of block
+  editors: Tiptap `exitOnTripleEnter` / `exitOnArrowDown`, ProseMirror `exitCode` on
+  Mod-Enter, Lexical's triple Enter): `Mod+Enter`, or a third Enter on two empty trailing
+  lines (which are taken out), makes a new text sibling right after it; on the page's last
+  row, ↓ on the last line or → at the very end does the same, and elsewhere they move into the
+  next row as in text; Esc leaves editing with the node selected. Each is one undo step.
 
 ## 5. Markdown import and export
 

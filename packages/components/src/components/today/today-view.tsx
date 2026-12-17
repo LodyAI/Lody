@@ -16,6 +16,7 @@ import {
   Pin,
   Square,
   SquareCheck,
+  Table2,
   Trash2,
   Type,
 } from 'lucide-react';
@@ -892,6 +893,7 @@ function TodayNodeMenu(props: {
 }) {
   const { t } = useTranslation();
   const { store, nodeId, controller, anchor } = props;
+  const madeTable = useRef(false);
   const node = store.outline.getNode(nodeId);
   const positioned = useMemo(
     () =>
@@ -904,16 +906,17 @@ function TodayNodeMenu(props: {
   );
   if (!node) return null;
   const canConvert = node.text.replaceAll(TODAY_MENTION_CHAR, '').trim().length > 0;
-  const todo =
-    node.todo === undefined
-      ? { icon: <Square size={16} />, label: t('today.todo.make', 'Turn into to-do') }
-      : node.todo === 'todo'
-        ? { icon: <SquareCheck size={16} />, label: t('today.todo.markDone', 'Mark as done') }
-        : { icon: <Type size={16} />, label: t('today.todo.clear', 'Back to plain text') };
+  const current = node.block?.kind ?? (node.todo ? 'todo' : 'text');
   const isMacPlatform = isMac();
   return (
     <Menu.Root open onOpenChange={(open) => !open && props.onClose(false)}>
-      <Menu.Content anchor={positioned} side="bottom" align="start">
+      <Menu.Content
+        anchor={positioned}
+        side="bottom"
+        align="start"
+        // A table just made edits its first cell: closing must not take focus back.
+        finalFocus={() => !madeTable.current}
+      >
         <Menu.Item
           icon={<Maximize2 size={16} />}
           shortcut={isMacPlatform ? '⌥→' : 'Alt+→'}
@@ -924,31 +927,45 @@ function TodayNodeMenu(props: {
         >
           {t('today.zoomIn', 'Zoom in')}
         </Menu.Item>
-        {node.block ? null : (
+        {node.todo === 'todo' ? (
           <Menu.Item
-            icon={todo.icon}
+            icon={<SquareCheck size={16} />}
             shortcut={formatKeyBinding('Mod+Enter')}
             onClick={() => {
               store.undo.structural(() => store.outline.cycleTodo([nodeId]));
               props.onClose(false);
             }}
           >
-            {todo.label}
+            {t('today.todo.markDone', 'Mark as done')}
           </Menu.Item>
-        )}
-        {node.block?.kind === 'table' ? null : (
-          <Menu.Item
-            icon={node.block ? <Type size={16} /> : <Code2 size={16} />}
-            onClick={() => {
-              controller.setNodeBlockKind(store, nodeId, node.block ? 'text' : 'code');
-              props.onClose(false);
-            }}
-          >
-            {node.block
-              ? t('today.turnIntoText', 'Turn into text')
-              : t('today.turnIntoCode', 'Turn into code block')}
-          </Menu.Item>
-        )}
+        ) : null}
+        {/* A group, not a submenu: Base UI closes an anchored root menu as a "sibling" when its submenu opens. */}
+        <Menu.Separator />
+        <Menu.Group>
+          <Menu.GroupLabel>{t('today.turnInto', 'Turn into')}</Menu.GroupLabel>
+          {(
+            [
+              ['text', <Type size={16} />, t('today.turnInto.text', 'Text')],
+              ['todo', <Square size={16} />, t('today.turnInto.todo', 'To-do')],
+              ['code', <Code2 size={16} />, t('today.turnInto.code', 'Code block')],
+              ['table', <Table2 size={16} />, t('today.turnInto.table', 'Table')],
+            ] as const
+          ).map(([kind, icon, label]) => (
+            <Menu.Item
+              key={kind}
+              icon={icon}
+              disabled={kind === current}
+              onClick={() => {
+                madeTable.current = kind === 'table';
+                props.onClose(false);
+                controller.turnInto(store, nodeId, kind);
+              }}
+            >
+              {label}
+            </Menu.Item>
+          ))}
+        </Menu.Group>
+        <Menu.Separator />
         <Menu.Item
           icon={<MessageSquarePlus size={16} />}
           disabled={!canConvert}

@@ -8778,8 +8778,6 @@
   "settings.about.syncDiagnostics.exportHelper": "Сохранить сжатые локальные журналы трассировки синхронизации (.jsonl.zst) для автономного анализа без отправки.",
   "settings.about.syncDiagnostics.exportAction": "Экспортировать журналы",
   "settings.about.syncDiagnostics.exportFailed": "Не удалось экспортировать локальные журналы синхронизации.",
-  "today.turnIntoCode": "Превратить в блок кода",
-  "today.turnIntoText": "Превратить в текст",
   "today.nodeLinkOpen": "Открыть {{label}} в Today",
   "today.code.showAll": "Показать все строки ({{count}})",
   "today.code.showLess": "Свернуть",
@@ -8798,5 +8796,14 @@
   "today.table.deleteColumn": "Удалить столбец",
   "today.table.alignLeft": "По левому краю",
   "today.table.alignCenter": "По центру",
-  "today.table.alignRight": "По правому краю"
+  "today.table.alignRight": "По правому краю",
+  "today.addNode": "Добавить узел",
+  "today.turnInto": "Превратить в",
+  "today.turnInto.text": "Текст",
+  "today.turnInto.todo": "Задача",
+  "today.turnInto.code": "Блок кода",
+  "today.turnInto.table": "Таблица",
+  "today.code.plainText": "Обычный текст",
+  "today.code.language": "Язык кода",
+  "today.code.languageSearch": "Язык"
 }

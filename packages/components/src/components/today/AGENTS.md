@@ -64,8 +64,13 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - Code and table nodes ([contract](../../../../../.agents/docs/today-rich-nodes.md)) render as static
   rows like any other node; only the code node being edited mounts the one editor, inside the same frame.
   A table is never edited as text: activating the node selects it, and a cell edits in place in
-  `TodayTableView`, every cell write and row/column action being one `TodayOutline.editTable` call
-  inside `undo.structural`. Text never merges into a block.
+  `TodayTableView`, its editor overlaying the cell at the same geometry, every cell write and
+  row/column action being one `TodayOutline.editTable` call inside `undo.structural`. Text never
+  merges into a block. Blocks are made through `TodayEditorController.turnInto` (the node menu's
+  "Turn into" group) or the typed shortcuts in the contract's §4.
+- A row's handlers ignore presses whose target is outside the row's DOM: React bubbles presses
+  in portaled popups (a cell's menu, the language list) through the row, and handling them
+  remounts the popup before its click lands.
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
   CLI/MCP stay single-source.

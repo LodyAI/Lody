@@ -1,11 +1,17 @@
 import * as stylex from '@stylexjs/stylex';
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { Textarea } from '@lody/ui/textarea';
+import { Combobox } from '@lody/ui/combobox';
 import { useTranslation } from 'react-i18next';
-import { parseTodayTable, type TodayTableAlign, type TodayTableEdit } from '@lody/shared';
+import {
+  normalizeTodayCodeLang,
+  parseTodayTable,
+  type TodayTableAlign,
+  type TodayTableEdit,
+} from '@lody/shared';
 import type { TodayTableCell } from './editor/today-editor-controller';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -106,18 +112,120 @@ const styles = stylex.create({
     outlineOffset: -2,
   },
   cellMenuButton: { position: 'absolute', top: 0, right: 0 },
+  cellGhost: { visibility: 'hidden' },
+  /** Exactly over the cell's own text box: same padding, font and wrapping. */
+  cellInput: {
+    position: 'absolute',
+    inset: 0,
+    width: '100%',
+    height: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: space[1],
+    paddingInline: space[2],
+    fontWeight: 'inherit',
+    lineHeight: 'inherit',
+    letterSpacing: 'inherit',
+    textAlign: 'inherit',
+    whiteSpace: 'pre-wrap',
+    overflowWrap: 'anywhere',
+    overflow: 'hidden',
+  },
 });
 
 /** The frame around a code block: language label and copy button above the code. */
-export function TodayCodeFrame(props: { code: string; lang: string; children: ReactNode }) {
+export function TodayCodeFrame(props: {
+  code: string;
+  lang: string;
+  /** Set when the language can be changed here (desktop/Web). */
+  onLangChange?: (lang: string) => void;
+  children: ReactNode;
+}) {
   return (
     <div {...stylex.props(styles.frame)} data-today-code="">
       <div {...stylex.props(styles.header)} contentEditable={false}>
-        <span {...stylex.props(styles.lang)}>{props.lang || 'text'}</span>
+        {props.onLangChange ? (
+          <TodayCodeLangPicker lang={props.lang} onChange={props.onLangChange} />
+        ) : (
+          <span {...stylex.props(styles.lang)}>{props.lang || 'text'}</span>
+        )}
         <CodeBlockCopyButton code={props.code} />
       </div>
       {props.children}
     </div>
+  );
+}
+
+/** Languages offered first; any other word can be typed. */
+export const TODAY_CODE_LANGS = [
+  'bash',
+  'c',
+  'cpp',
+  'csharp',
+  'css',
+  'diff',
+  'go',
+  'html',
+  'java',
+  'javascript',
+  'json',
+  'kotlin',
+  'markdown',
+  'python',
+  'ruby',
+  'rust',
+  'sh',
+  'sql',
+  'swift',
+  'toml',
+  'ts',
+  'tsx',
+  'typescript',
+  'yaml',
+] as const;
+
+/**
+ * The code block's language: a combobox of common languages that also takes
+ * any typed word; "Plain text" clears it. `''` is plain text.
+ */
+function TodayCodeLangPicker(props: { lang: string; onChange: (lang: string) => void }) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState('');
+  const typed = normalizeTodayCodeLang(query);
+  const items = useMemo(() => {
+    const matches = TODAY_CODE_LANGS.filter((lang) => lang.includes(typed));
+    const extra = typed && !TODAY_CODE_LANGS.includes(typed as never) ? [typed] : [];
+    return ['', ...extra, ...matches];
+  }, [typed]);
+  const plain = t('today.code.plainText', 'Plain text');
+  return (
+    <Combobox.Root
+      items={items}
+      filter={null}
+      value={props.lang}
+      inputValue={query}
+      onInputValueChange={(value: string) => setQuery(value)}
+      itemToStringLabel={(lang: string) => lang || plain}
+      onValueChange={(lang: string | null) => {
+        props.onChange(lang ?? '');
+        setQuery('');
+      }}
+    >
+      <Combobox.Button aria-label={t('today.code.language', 'Code language')} size="small" />
+      <Combobox.Content
+        search={
+          <Combobox.Search
+            aria-label={t('today.code.languageSearch', 'Language')}
+            placeholder={t('today.code.languageSearch', 'Language')}
+          />
+        }
+      >
+        {(lang: string) => (
+          <Combobox.Item key={lang || 'plain'} value={lang}>
+            {lang || plain}
+          </Combobox.Item>
+        )}
+      </Combobox.Content>
+    </Combobox.Root>
   );
 }
 
@@ -128,6 +236,7 @@ export const todayCodeEditorProps = () => stylex.props(styles.code);
 export function TodayCodeView(props: {
   code: string;
   lang: string;
+  onLangChange?: (lang: string) => void;
   onPointerDown?: (event: React.PointerEvent<HTMLElement>) => void;
 }) {
   const { t } = useTranslation();
@@ -136,7 +245,7 @@ export function TodayCodeView(props: {
   const folded = !expanded && lines.length > TODAY_CODE_FOLD_LINES;
   const shown = folded ? lines.slice(0, TODAY_CODE_FOLD_LINES) : lines;
   return (
-    <TodayCodeFrame code={props.code} lang={props.lang}>
+    <TodayCodeFrame code={props.code} lang={props.lang} onLangChange={props.onLangChange}>
       <pre {...stylex.props(styles.code)} dir="ltr" onPointerDown={props.onPointerDown}>
         {shown.length === 0 ? <span {...stylex.props(styles.line)}>{'\u200b'}</span> : null}
         {shown.map((line, index) => (
@@ -186,6 +295,8 @@ export type TodayTableEditing = {
   ) => TodayTableCell | null;
   /** One row/column action, one undo step. */
   edit: (edit: TodayTableEdit) => void;
+  /** A cell to start editing as the table appears (a table just made from an empty node). */
+  takePendingCell?: () => TodayTableCell | null;
 };
 
 /**
@@ -205,10 +316,17 @@ export function TodayTableView(props: {
   const [cell, setCell] = useState<TodayTableCell | null>(null);
   const [typing, setTyping] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  /** The edited cell's text: drawn hidden under the textarea so the cell sizes to it. */
+  const [draft, setDraft] = useState('');
   const scrollRef = useRef<HTMLDivElement>(null);
   /** The textarea already wrote (Enter/Tab/Escape): its blur must not write again. */
   const settled = useRef(false);
   const editing = props.editing;
+  const startRef = useRef<((at: TodayTableCell) => void) | null>(null);
+  useEffect(() => {
+    const pending = editing?.takePendingCell?.();
+    if (pending) startRef.current?.(pending);
+  }, [editing]);
   if (!table) return <>{props.text}</>;
   const align = (index: number) => {
     const value = table.align[index];
@@ -220,9 +338,11 @@ export function TodayTableView(props: {
   const startTyping = (at: TodayTableCell) => {
     editing?.begin();
     settled.current = false;
+    setDraft(rows[at.row]?.[at.col] ?? '');
     setCell(at);
     setTyping(true);
   };
+  startRef.current = startTyping;
   const finish = (value: string, move: 'next' | 'previous' | 'none') => {
     if (!editing || !cell) return;
     settled.current = true;
@@ -255,6 +375,8 @@ export function TodayTableView(props: {
           editing
             ? (event) => {
                 if (event.button !== 0 || isEditing) return;
+                // React bubbles the cell menu's portaled presses through here too.
+                if (!event.currentTarget.contains(event.target as Node)) return;
                 if ((event.target as Element).closest('button')) return;
                 event.preventDefault();
                 startTyping(at);
@@ -263,42 +385,50 @@ export function TodayTableView(props: {
         }
       >
         {isEditing ? (
-          <Textarea
-            appearance="bare"
-            resize="none"
-            autoFocus
-            rows={1}
-            defaultValue={value}
-            aria-label={t('today.table.cell', 'Table cell')}
-            onKeyDown={(event) => {
-              event.stopPropagation();
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-              const target = event.currentTarget;
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                finish(target.value, 'none');
-              } else if (event.key === 'Tab') {
-                event.preventDefault();
-                finish(target.value, event.shiftKey ? 'previous' : 'next');
-              } else if (event.key === 'Escape') {
-                event.preventDefault();
-                settled.current = true;
+          <>
+            {/* The hidden draft keeps the cell's size; the textarea overlays it exactly. */}
+            <span aria-hidden {...stylex.props(styles.cellGhost)}>
+              {draft.endsWith('\n') || draft === '' ? `${draft}\u200b` : draft}
+            </span>
+            <Textarea
+              appearance="bare"
+              resize="none"
+              autoFocus
+              rows={1}
+              defaultValue={value}
+              xstyle={styles.cellInput}
+              onInput={(event) => setDraft(event.currentTarget.value)}
+              aria-label={t('today.table.cell', 'Table cell')}
+              onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                const target = event.currentTarget;
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
+                  finish(target.value, 'none');
+                } else if (event.key === 'Tab') {
+                  event.preventDefault();
+                  finish(target.value, event.shiftKey ? 'previous' : 'next');
+                } else if (event.key === 'Escape') {
+                  event.preventDefault();
+                  settled.current = true;
+                  setTyping(false);
+                  setCell(null);
+                }
+              }}
+              onBlur={(event) => {
+                const keep =
+                  event.relatedTarget instanceof Node &&
+                  scrollRef.current?.contains(event.relatedTarget);
+                if (!settled.current) {
+                  settled.current = true;
+                  editing?.commit(at, event.currentTarget.value, 'none');
+                }
                 setTyping(false);
-                setCell(null);
-              }
-            }}
-            onBlur={(event) => {
-              const keep =
-                event.relatedTarget instanceof Node &&
-                scrollRef.current?.contains(event.relatedTarget);
-              if (!settled.current) {
-                settled.current = true;
-                editing?.commit(at, event.currentTarget.value, 'none');
-              }
-              setTyping(false);
-              if (!keep) setCell(null);
-            }}
-          />
+                if (!keep) setCell(null);
+              }}
+            />
+          </>
         ) : (
           value
         )}

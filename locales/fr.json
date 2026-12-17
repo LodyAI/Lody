@@ -8638,8 +8638,6 @@
   "settings.about.syncDiagnostics.exportHelper": "Enregistre les journaux locaux compressés de trace de synchronisation (.jsonl.zst) pour une inspection hors ligne sans envoi.",
   "settings.about.syncDiagnostics.exportAction": "Exporter les journaux",
   "settings.about.syncDiagnostics.exportFailed": "Échec de l'exportation des journaux locaux de synchronisation.",
-  "today.turnIntoCode": "Transformer en bloc de code",
-  "today.turnIntoText": "Transformer en texte",
   "today.nodeLinkOpen": "Ouvrir {{label}} dans Today",
   "today.code.showAll": "Afficher les {{count}} lignes",
   "today.code.showLess": "Afficher moins",
@@ -8658,5 +8656,14 @@
   "today.table.deleteColumn": "Supprimer la colonne",
   "today.table.alignLeft": "Aligner à gauche",
   "today.table.alignCenter": "Centrer",
-  "today.table.alignRight": "Aligner à droite"
+  "today.table.alignRight": "Aligner à droite",
+  "today.addNode": "Ajouter un nœud",
+  "today.turnInto": "Transformer en",
+  "today.turnInto.text": "Texte",
+  "today.turnInto.todo": "Tâche",
+  "today.turnInto.code": "Bloc de code",
+  "today.turnInto.table": "Tableau",
+  "today.code.plainText": "Texte brut",
+  "today.code.language": "Langage du code",
+  "today.code.languageSearch": "Langage"
 }

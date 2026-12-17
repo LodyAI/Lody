@@ -8638,8 +8638,6 @@
   "settings.about.syncDiagnostics.exportHelper": "Guarda registros locales comprimidos de trazas de sincronización (.jsonl.zst) para inspección sin conexión y sin subirlos.",
   "settings.about.syncDiagnostics.exportAction": "Exportar registros",
   "settings.about.syncDiagnostics.exportFailed": "No se pudieron exportar los registros locales de sincronización.",
-  "today.turnIntoCode": "Convertir en bloque de código",
-  "today.turnIntoText": "Convertir en texto",
   "today.nodeLinkOpen": "Abrir {{label}} en Today",
   "today.code.showAll": "Mostrar las {{count}} líneas",
   "today.code.showLess": "Mostrar menos",
@@ -8658,5 +8656,14 @@
   "today.table.deleteColumn": "Eliminar columna",
   "today.table.alignLeft": "Alinear a la izquierda",
   "today.table.alignCenter": "Centrar",
-  "today.table.alignRight": "Alinear a la derecha"
+  "today.table.alignRight": "Alinear a la derecha",
+  "today.addNode": "Añadir un nodo",
+  "today.turnInto": "Convertir en",
+  "today.turnInto.text": "Texto",
+  "today.turnInto.todo": "Tarea",
+  "today.turnInto.code": "Bloque de código",
+  "today.turnInto.table": "Tabla",
+  "today.code.plainText": "Texto sin formato",
+  "today.code.language": "Lenguaje del código",
+  "today.code.languageSearch": "Lenguaje"
 }

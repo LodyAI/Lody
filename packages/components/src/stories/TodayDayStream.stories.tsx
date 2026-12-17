@@ -82,9 +82,10 @@ function useDemoCache() {
               const outline = openTodayOutline(doc);
               outline.paste({ kind: 'page-start' }, parseTodayPaste(seed));
               if (docId === getTodayDocId(USER, RICH_DAY)) {
-                // A link to the first node, as a pasted node link renders.
-                const [first] = outline.getAllNodes();
-                outline.paste({ kind: 'page-end' }, [
+                // A link to the first node, as a pasted node link renders; the
+                // day still ends in a code block.
+                const [first, second] = outline.getAllNodes();
+                outline.paste({ kind: 'after', nodeId: second!.id }, [
                   {
                     text: `See ${TODAY_MENTION_CHAR}`,
                     mentions: [
