@@ -11,7 +11,9 @@
 import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { getCliHttpFetch } from '../src/utils/http-transport';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
+import { writeUsageSharing } from '@lody/shared/node/usage-sharing';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -212,10 +214,19 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const cliProcess of [...openProcesses]) await closeCliProcess(cliProcess);
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
   else process.env.LODY_DATA_DIR = originalDataDir;
   await fs.rm(dataDir, { recursive: true, force: true });
 });
+
+function enableTestStreamsAttribution() {
+  vi.stubEnv('LODY_PLATFORM', 'cloud');
+  vi.stubEnv('DO_NOT_TRACK', '0');
+  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'false');
+  expect(getLodyDataDir('cloud')).toBe(path.resolve(dataDir));
+  writeUsageSharing(true);
+}
 
 const launchReader = (docId: string, mode: string) =>
   runCommandTextLegacy({
@@ -308,6 +319,7 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
   it.each(['slow', 'stalled', 'trickle', 'fixed'])(
     'bounds a %s command bootstrap and reopens safely',
     async (mode) => {
+      enableTestStreamsAttribution();
       const docId = 'session-read';
       const remote = new LoroDoc();
       remote.getText('t').insert(0, 'complete');
@@ -431,6 +443,7 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
   });
 
   it('backs off unchanged pending updates across command restarts and recovers the missing prefix', async () => {
+    enableTestStreamsAttribution();
     const id = 'session-missing';
     const base = new LoroDoc();
     base.getText('t').insert(0, 'base');
