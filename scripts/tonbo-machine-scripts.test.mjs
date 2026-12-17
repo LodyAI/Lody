@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1124,14 +1125,14 @@ esac
       'bash',
       [
         '-c',
-        'exec 9>"$1"; flock 9; touch "$2"; while [ ! -f "$3" ]; do sleep 0.02; done',
+        'exec 9>"$1"; flock 9; touch "$2"; read -r _',
         '_',
         lockPath,
         path.join(stateDir, 'lock-held'),
-        path.join(stateDir, 'release-lock'),
       ],
-      { env: pollEnv }
+      { env: pollEnv, stdio: ['pipe', 'ignore', 'ignore'] }
     );
+    const holdLockExited = once(holdLock, 'exit');
     t.after(() => holdLock.kill('SIGKILL'));
     await waitForFile(path.join(stateDir, 'lock-held'));
 
@@ -1141,8 +1142,8 @@ esac
     );
     assert.equal(syncUnderLifecycleLock.code, 0);
 
-    await writeFile(path.join(stateDir, 'release-lock'), '1');
-    await new Promise((resolve) => holdLock.once('exit', resolve));
+    holdLock.stdin.end();
+    await holdLockExited;
 
     await writeFile(path.join(stateDir, 'ready-gate'), '1');
     const [resA, resB] = await Promise.all([callerA, callerB]);

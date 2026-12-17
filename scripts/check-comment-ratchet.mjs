@@ -103,7 +103,7 @@ export function scanComments(source) {
     }
     if (state === 'code') {
       if (c === "'") {
-        stack.push("sq");
+        stack.push('sq');
       } else if (c === '"') {
         stack.push('dq');
       } else if (c === '`') {
@@ -121,7 +121,9 @@ export function scanComments(source) {
             startLine,
             endLine: line,
             text,
-            directive: text.startsWith('/') ? /^\/ <(reference|types)\b/.test(text) : isDirective(text),
+            directive: text.startsWith('/')
+              ? /^\/ <(reference|types)\b/.test(text)
+              : isDirective(text),
           });
           i = end;
           continue;
@@ -297,8 +299,7 @@ function readSource(source, rel, root) {
 }
 
 export function collectCounts(root = repoRoot, source = resolveScanSource(root)) {
-  const files = listTrackedFiles(root).filter(
-    (rel) => {
+  const files = listTrackedFiles(root).filter((rel) => {
     const ext = path.extname(rel);
     if (!scanExtensions.has(ext)) return false;
     if (!scanRoots.some((r) => rel === r || rel.startsWith(`${r}/`))) return false;
@@ -333,6 +334,32 @@ function loadBaseline() {
   } catch {
     return { version: 1, scopes: {} };
   }
+}
+
+/**
+ * Lines `--update` leaves above a tightened scope's count. Changes are checked
+ * alone but land together in the merge queue: without headroom, a change that
+ * tightens a scope to its exact count makes every concurrently queued change
+ * that adds a comment there fail once combined.
+ */
+export function commentHeadroom(count) {
+  return Math.ceil(count * 0.005);
+}
+
+/**
+ * Baseline scopes after `--update`: lowered to the count plus headroom, never
+ * raised above the previous entry except to record comments moved into a scope.
+ */
+export function updatedBaselineScopes(previous, counts) {
+  const next = {};
+  for (const [scope, count] of [...counts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const prior = previous[scope];
+    next[scope] =
+      prior === undefined
+        ? count
+        : Math.max(count, Math.min(prior, count + commentHeadroom(count)));
+  }
+  return next;
 }
 
 function main() {
@@ -374,10 +401,8 @@ function main() {
   }
 
   if (args.includes('--update')) {
-    const baseline = { version: 1, scopes: {} };
-    for (const [scope, entry] of [...scopes.entries()].sort()) {
-      baseline.scopes[scope] = entry.counted;
-    }
+    const counts = new Map([...scopes].map(([scope, entry]) => [scope, entry.counted]));
+    const baseline = { version: 1, scopes: updatedBaselineScopes(loadBaseline().scopes, counts) };
     writeFileSync(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`);
     process.stdout.write(`Updated ${path.relative(repoRoot, baselinePath)}\n`);
     return;
@@ -397,7 +422,8 @@ function main() {
     }
     if (entry.counted > allowed)
       failures.push(`${scope}: ${entry.counted} comment lines exceeds baseline ${allowed}`);
-    else if (entry.counted < allowed) shrunk.push(`${scope}: ${entry.counted} < ${allowed}`);
+    else if (entry.counted + commentHeadroom(entry.counted) < allowed)
+      shrunk.push(`${scope}: ${entry.counted} < ${allowed}`);
   }
   if (shrunk.length > 0)
     process.stdout.write(

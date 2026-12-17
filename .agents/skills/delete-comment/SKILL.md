@@ -46,4 +46,5 @@ annotations, triple-slash, `@dec:`). The scanner marks these exempt.
   literals (GLSL shaders, embedded docs) are false positives.
 - After each file, syntax-check: `git diff` review plus a parse of the file.
 - Then `node scripts/check-comment-ratchet.mjs --update` to tighten the
-  baseline; re-run with no args to verify the ratchet passes.
+  baseline (it keeps 0.5% headroom for concurrently queued changes); re-run
+  with no args to verify the ratchet passes.
