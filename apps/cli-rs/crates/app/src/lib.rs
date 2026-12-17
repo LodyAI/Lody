@@ -1722,4 +1722,17 @@ pub trait ApplicationService: Send + Sync {
             )),
         }
     }
+
+    /// Handles extended Code Collab and File Preview v3 RPCs (`file/list-dir`, `file/preview`,
+    /// `file/download-chunk`, `code-collab/open-{current,all-changes,turn}-diff`).
+    fn code_collab_extended_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _owner_session_id_hint: Option<&str>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("codeCollabRpc"))
+    }
 }
