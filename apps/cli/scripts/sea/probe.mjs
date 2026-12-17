@@ -18,8 +18,6 @@ try {
   } finally {
     db.close();
   }
-  const keyring = require('@napi-rs/keyring');
-  if (typeof keyring.AsyncEntry !== 'function') throw new Error('Keyring binding unavailable');
   if (typeof require('@lydell/node-pty').spawn !== 'function')
     throw new Error('PTY binding unavailable');
   require('@loro-dev/roost-node/native');

@@ -3,21 +3,21 @@ use lody_ports::{ControlPlanePort, MachineId, UserId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
 #[path = "mcp_mounts_local_rpc.rs"]
 pub(crate) mod local_rpc;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const SERVICE: &str = "Lody MCP Authentication";
+const MCP_AUTH_DIR_NAME: &str = "mcp-auth";
 
-/// Read-only access to the OS vault used by the TypeScript MCP authentication service.
+/// Read-only access to the local private file store shared with the TypeScript MCP authentication service.
 pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
     fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure>;
 }
 
-/// Read-write access to the same vault, for the local `mcp/authentication` RPC.
+/// Read-write access to the same local store, for the local `mcp/authentication` RPC.
 /// The caller verifies the requesting account before any write or removal.
 pub(crate) trait LocalMcpCredentialStore: LocalMcpCredentialResolver {
     fn write(&self, key: &str, value: &[u8]) -> Result<(), CredentialFailure>;
@@ -28,6 +28,7 @@ pub(crate) trait LocalMcpCredentialStore: LocalMcpCredentialResolver {
 pub(super) struct SystemMcpCredentialResolver<'a> {
     pub(super) account: &'a UserId,
     pub(super) backend: &'a dyn ControlPlanePort,
+    pub(super) data_dir: Option<PathBuf>,
     pub(super) verified: OnceLock<bool>,
 }
 
@@ -38,11 +39,16 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
         }) {
             return Err(CredentialFailure::AccountUnverified);
         }
-        system_vault::read(key)
+        let dir = self
+            .data_dir
+            .as_deref()
+            .ok_or(CredentialFailure::Unavailable)?
+            .join(MCP_AUTH_DIR_NAME);
+        file_vault::read(&dir, key)
     }
 }
 
-/// The OS vault without an account check; callers verify the account first.
+/// Owner-only private file store without an account check; callers verify the account first.
 #[cfg_attr(
     test,
     allow(
@@ -50,26 +56,42 @@ impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
         reason = "integration tests include this module without the daemon composition"
     )
 )]
-pub(crate) struct SystemMcpCredentialStore;
+pub(crate) struct SystemMcpCredentialStore {
+    root: PathBuf,
+}
+
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "integration tests include this module without the daemon composition"
+    )
+)]
+impl SystemMcpCredentialStore {
+    pub(crate) fn from_data_dir(data_dir: &Path) -> Self {
+        Self {
+            root: data_dir.join(MCP_AUTH_DIR_NAME),
+        }
+    }
+}
 
 impl LocalMcpCredentialResolver for SystemMcpCredentialStore {
     fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        system_vault::read(key)
+        file_vault::read(&self.root, key)
     }
 }
 
 impl LocalMcpCredentialStore for SystemMcpCredentialStore {
     fn write(&self, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
-        system_vault::write(key, value)
+        file_vault::write(&self.root, key, value)
     }
 
     fn remove(&self, key: &str) -> Result<(), CredentialFailure> {
-        system_vault::remove(key)
+        file_vault::remove(&self.root, key)
     }
 }
 
-/// The same entries `@napi-rs/keyring` uses: Keychain generic passwords on macOS and
-/// Secret Service items on Linux. Secret values never appear on a command line.
+/// Owner-only private file storage shared with the TS CLI (`<LodyDataDir>/mcp-auth/<sha256(key)>.secret`).
 #[cfg_attr(
     test,
     allow(
@@ -77,153 +99,294 @@ impl LocalMcpCredentialStore for SystemMcpCredentialStore {
         reason = "integration tests include this module without the daemon composition"
     )
 )]
-mod system_vault {
+mod file_vault {
     use super::CredentialFailure;
+    use sha2::{Digest, Sha256};
+    use std::fs::{self, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::path::{Path, PathBuf};
     use zeroize::Zeroizing;
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn read(key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        match security_framework::passwords::get_generic_password(super::SERVICE, key) {
-            Ok(value) => Ok(Some(Zeroizing::new(value))),
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-            Err(_) => Err(CredentialFailure::Unavailable),
-        }
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    const MAX_SECRET_BYTES: usize = 1024 * 1024;
+
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+    #[cfg(all(
+        unix,
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+    #[cfg(all(
+        unix,
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const UNIX_O_NOFOLLOW: i32 = 0x20000;
+
+    fn secret_file_name(key: &str) -> String {
+        format!("{}.secret", hex::encode(Sha256::digest(key.as_bytes())))
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn write(key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
-        security_framework::passwords::set_generic_password(super::SERVICE, key, value)
-            .map_err(|_| CredentialFailure::Unavailable)
+    fn secret_file_path(dir: &Path, key: &str) -> PathBuf {
+        dir.join(secret_file_name(key))
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn remove(key: &str) -> Result<(), CredentialFailure> {
-        match security_framework::passwords::delete_generic_password(super::SERVICE, key) {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
-            Err(_) => Err(CredentialFailure::Unavailable),
-        }
+    fn is_not_found(err: &std::io::Error) -> bool {
+        err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory
     }
 
-    #[cfg(target_os = "macos")]
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-
-    #[cfg(target_os = "linux")]
-    const SECRET_TOOL: &str = "/usr/bin/secret-tool";
-
-    /// Run `secret-tool` on the calling blocking thread's Tokio handle.
-    #[cfg(target_os = "linux")]
-    fn secret_tool(
-        args: &[&str],
-        stdin: Option<&[u8]>,
-    ) -> Result<std::process::Output, CredentialFailure> {
-        use std::process::Stdio;
-        use std::time::Duration;
-        use tokio::io::AsyncWriteExt;
-
-        let runtime =
-            tokio::runtime::Handle::try_current().map_err(|_| CredentialFailure::Unavailable)?;
-        runtime.block_on(async {
-            let mut command = tokio::process::Command::new(SECRET_TOOL);
-            command
-                .args(args)
-                .stdin(if stdin.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stderr(Stdio::piped())
-                .stdout(Stdio::piped())
-                .kill_on_drop(true);
-            let run = async {
-                let mut child = command.spawn().ok()?;
-                if let Some(input) = stdin {
-                    let mut pipe = child.stdin.take()?;
-                    pipe.write_all(input).await.ok()?;
-                    pipe.shutdown().await.ok()?;
-                    drop(pipe);
-                }
-                child.wait_with_output().await.ok()
-            };
-            tokio::time::timeout(Duration::from_secs(30), run)
-                .await
-                .ok()
-                .flatten()
-                .ok_or(CredentialFailure::Unavailable)
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn read(key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        let output = secret_tool(
-            &["lookup", "service", super::SERVICE, "username", key],
-            None,
-        )?;
-        let raw = Zeroizing::new(output.stdout);
-        if output.status.success() {
-            return Ok(Some(raw));
-        }
-        if output.status.code() == Some(1) && output.stderr.is_empty() {
-            Ok(None)
-        } else {
-            Err(CredentialFailure::Unavailable)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn write(key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
-        // Clear every item the TS keyring could have created for this key, then store one
-        // item carrying the keyring attribute set so both readers find the same secret.
-        remove(key)?;
-        let label = format!("{key}@{}:default", super::SERVICE);
-        let output = secret_tool(
-            &[
-                "store",
-                "--label",
-                &label,
-                "service",
-                super::SERVICE,
-                "username",
-                key,
-                "target",
-                "default",
-                "application",
-                "rust-keyring",
-            ],
-            Some(value),
-        )?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(CredentialFailure::Unavailable)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn remove(key: &str) -> Result<(), CredentialFailure> {
-        let output = secret_tool(&["clear", "service", super::SERVICE, "username", key], None)?;
-        // `clear` exits 1 without output when nothing matched.
-        if output.status.success() || (output.status.code() == Some(1) && output.stderr.is_empty())
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn check_owner_only(meta: &fs::Metadata) -> Result<(), CredentialFailure> {
+        #[cfg(unix)]
         {
+            if (meta.permissions().mode() & 0o077) != 0
+                || meta.uid() != rustix::process::getuid().as_raw()
+            {
+                return Err(CredentialFailure::Unavailable);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_existing_dir(dir: &Path) -> Result<bool, CredentialFailure> {
+        if !dir.is_absolute() {
+            return Err(CredentialFailure::Unavailable);
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CredentialFailure::Unavailable);
+                }
+                check_owner_only(&meta)?;
+                Ok(true)
+            }
+            Err(err) if is_not_found(&err) => Ok(false),
+            Err(_) => Err(CredentialFailure::Unavailable),
+        }
+    }
+
+    #[cfg(windows)]
+    fn apply_windows_owner_acl(dir: &Path) -> Result<(), CredentialFailure> {
+        use base64::Engine as _;
+        use std::process::{Command, Stdio};
+
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(dir.to_string_lossy().as_bytes());
+        let script = format!(
+            concat!(
+                "$ErrorActionPreference = 'Stop'\n",
+                "$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))\n",
+                "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User\n",
+                "$a = New-Object Security.AccessControl.DirectorySecurity\n",
+                "$a.SetOwner($sid)\n",
+                "$a.SetAccessRuleProtection($true, $false)\n",
+                "$r = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')\n",
+                "$a.AddAccessRule($r)\n",
+                "Set-Acl -LiteralPath $p -AclObject $a\n"
+            ),
+            encoded = encoded,
+        );
+        let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let encoded_command = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+                &encoded_command,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| CredentialFailure::Unavailable)?;
+        if status.success() {
             Ok(())
         } else {
             Err(CredentialFailure::Unavailable)
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn read(_key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        Err(CredentialFailure::Unavailable)
+    fn ensure_private_dir(dir: &Path) -> Result<(), CredentialFailure> {
+        if validate_existing_dir(dir)? {
+            return Ok(());
+        }
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|_| CredentialFailure::Unavailable)?;
+        #[cfg(unix)]
+        {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|_| CredentialFailure::Unavailable)?;
+        }
+        #[cfg(windows)]
+        {
+            apply_windows_owner_acl(dir)?;
+        }
+        if !validate_existing_dir(dir)? {
+            return Err(CredentialFailure::Unavailable);
+        }
+        Ok(())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn write(_key: &str, _value: &[u8]) -> Result<(), CredentialFailure> {
-        Err(CredentialFailure::Unavailable)
+    pub(super) fn read(
+        dir: &Path,
+        key: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+        if !validate_existing_dir(dir)? {
+            return Ok(None);
+        }
+        let path = secret_file_path(dir, key);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CredentialFailure::Unavailable);
+                }
+                check_owner_only(&meta)?;
+            }
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(_) => return Err(CredentialFailure::Unavailable),
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        let file = match opts.open(&path) {
+            Ok(file) => file,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(_) => return Err(CredentialFailure::Unavailable),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| CredentialFailure::Unavailable)?;
+        if !meta.is_file() || meta.len() > MAX_SECRET_BYTES as u64 {
+            return Err(CredentialFailure::Unavailable);
+        }
+        check_owner_only(&meta)?;
+
+        let mut raw = Zeroizing::new(Vec::new());
+        let read_len = file
+            .take(MAX_SECRET_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| CredentialFailure::Unavailable)?;
+        if read_len > MAX_SECRET_BYTES {
+            return Err(CredentialFailure::Unavailable);
+        }
+        Ok(Some(raw))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn remove(_key: &str) -> Result<(), CredentialFailure> {
-        Err(CredentialFailure::Unavailable)
+    pub(super) fn write(dir: &Path, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
+        if value.len() > MAX_SECRET_BYTES {
+            return Err(CredentialFailure::Unavailable);
+        }
+        ensure_private_dir(dir)?;
+        let file_name = secret_file_name(key);
+        let path = dir.join(&file_name);
+
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CredentialFailure::Unavailable);
+                }
+                check_owner_only(&meta)?;
+            }
+            Err(err) if is_not_found(&err) => {}
+            Err(_) => return Err(CredentialFailure::Unavailable),
+        }
+
+        let tmp_path = dir.join(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|_| CredentialFailure::Unavailable)?;
+        if file
+            .write_all(value)
+            .and_then(|()| file.sync_all())
+            .is_err()
+        {
+            drop(file);
+            if let Err(_cleanup) = fs::remove_file(&tmp_path) {
+                // Best-effort temp cleanup on failed write.
+            }
+            return Err(CredentialFailure::Unavailable);
+        }
+        drop(file);
+        #[cfg(unix)]
+        if fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).is_err() {
+            if let Err(_cleanup) = fs::remove_file(&tmp_path) {
+                // Best-effort temp cleanup on failed chmod.
+            }
+            return Err(CredentialFailure::Unavailable);
+        }
+        if fs::rename(&tmp_path, &path).is_err() {
+            if let Err(_cleanup) = fs::remove_file(&tmp_path) {
+                // Best-effort temp cleanup on failed rename.
+            }
+            return Err(CredentialFailure::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(dir: &Path, key: &str) -> Result<(), CredentialFailure> {
+        if !validate_existing_dir(dir)? {
+            return Ok(());
+        }
+        let path = secret_file_path(dir, key);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CredentialFailure::Unavailable);
+                }
+                check_owner_only(&meta)?;
+            }
+            Err(err) if is_not_found(&err) => return Ok(()),
+            Err(_) => return Err(CredentialFailure::Unavailable),
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_found(&err) => Ok(()),
+            Err(_) => Err(CredentialFailure::Unavailable),
+        }
     }
 }
 
@@ -249,7 +412,7 @@ pub(crate) struct LocalAuth<'a> {
     pub(crate) resolver: &'a dyn LocalMcpCredentialResolver,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CredentialFailure {
     Missing,
     Expired,

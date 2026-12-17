@@ -703,15 +703,18 @@ pub(crate) async fn resolve_external_mcp_for_turn(
     let workspace_id = workspace_id.clone();
     let session_id = session_id.clone();
     match tokio::task::spawn_blocking(move || {
-        let host = match HostEnv::from_process() {
-            Ok(host) => MountEnv(host.automation_command_env()),
+        let (host, data_dir) = match HostEnv::from_process() {
+            Ok(host) => {
+                let data_dir = host.data_dir.clone();
+                (MountEnv(host.automation_command_env()), Some(data_dir))
+            }
             Err(_) => {
                 lody_telemetry::tracing::warn!(
                     workspace_id = %workspace_id.0,
                     session_id = %session_id.0,
                     "could not read daemon environment for external MCP servers"
                 );
-                MountEnv(BTreeMap::new())
+                (MountEnv(BTreeMap::new()), None)
             }
         };
         let resolver =
@@ -721,6 +724,7 @@ pub(crate) async fn resolve_external_mcp_for_turn(
                 .map(|account| SystemMcpCredentialResolver {
                     account: &account.requester,
                     backend: account.backend.control_plane(),
+                    data_dir: data_dir.clone(),
                     verified: Default::default(),
                 });
         let now_ms = || {

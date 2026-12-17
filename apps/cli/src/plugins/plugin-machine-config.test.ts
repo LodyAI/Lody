@@ -1,9 +1,13 @@
 import { identityPluginVault, eraseIdentityPluginCustody } from './identity-plugin-vault';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
-import { resolveProjectConfig, machineConfig } from './plugin-machine-config';
+import {
+  createFileMachineConfigVault,
+  resolveProjectConfig,
+  machineConfig,
+} from './plugin-machine-config';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 it('hydrates private values only from the workspace-specific credential entry', async () => {
   const store = new Map<string, string>();
@@ -106,4 +110,38 @@ it('does not hydrate project values into the process-wide context', async () => 
   expect(resolveProjectConfig(manifest, { name: 'project', token: 'wrong' })).toEqual({
     name: 'project',
   });
+});
+
+it('persists machine config and encrypted identity plugin custody in owner-only private files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'plugin-config-file-vault-'));
+  try {
+    const vaultDir = join(dir, 'plugin-config');
+    const vault = createFileMachineConfigVault(vaultDir);
+    const identityRoot = join(dir, 'identity', 'plugins');
+
+    await identityPluginVault(identityRoot, vault).write('plugin-a', 'synthetic-token');
+    expect(await identityPluginVault(identityRoot, vault).read('plugin-a')).toBe('synthetic-token');
+
+    const entries = await readdir(vaultDir);
+    expect(entries).toHaveLength(1);
+    const keyFile = join(vaultDir, entries[0]!);
+    if (process.platform !== 'win32') {
+      expect((await stat(vaultDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(keyFile)).mode & 0o777).toBe(0o600);
+    }
+
+    await eraseIdentityPluginCustody(identityRoot, vault);
+    expect(await readdir(vaultDir)).toEqual([]);
+    expect(await identityPluginVault(identityRoot, vault).read('plugin-a')).toBeUndefined();
+
+    // Symlink target is rejected instead of being followed.
+    const decoy = join(dir, 'decoy');
+    await writeFile(decoy, 'decoy', { mode: 0o600 });
+    await symlink(decoy, keyFile);
+    await expect(
+      vault.read(JSON.stringify(['encrypted-plugin-config', identityRoot]))
+    ).rejects.toThrow('symlink');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

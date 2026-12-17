@@ -5,10 +5,10 @@ import { systemMachineConfigVault, type MachineConfigVault } from './plugin-mach
 
 const wrappingKey = (root: string) => JSON.stringify(['encrypted-plugin-config', root]);
 
-/** Delete the exact credential before its on-disk ownership marker; a locked vault is retryable. */
+/** Delete the exact credential before its on-disk ownership marker; a storage error is retryable. */
 export async function eraseIdentityPluginCustody(
   root: string,
-  os: Pick<typeof systemMachineConfigVault, 'remove'> = systemMachineConfigVault
+  vault: Pick<typeof systemMachineConfigVault, 'remove'> = systemMachineConfigVault
 ) {
   const used = await stat(join(root, 'settings')).then(
     () => true,
@@ -17,24 +17,24 @@ export async function eraseIdentityPluginCustody(
       throw error;
     }
   );
-  if (used) await os.remove(wrappingKey(root));
+  if (used) await vault.remove(wrappingKey(root));
   await rm(root, { recursive: true, force: true });
 }
-/** Only the wrapping key lives in the OS vault; revoking this identity erases its ciphertext. */
+/** Only the wrapping key lives in the local private vault; revoking this identity erases its ciphertext. */
 export function identityPluginVault(
   root: string,
-  os: MachineConfigVault = systemMachineConfigVault
+  vault: MachineConfigVault = systemMachineConfigVault
 ): MachineConfigVault {
   const directory = join(root, 'settings');
   const namespace = wrappingKey(root);
   const file = (key: string) => join(directory, createHash('sha256').update(key).digest('hex'));
   let opening: Promise<Buffer> | undefined;
   async function open(create: boolean) {
-    const retained = await os.read(namespace);
+    const retained = await vault.read(namespace);
     if (retained) return Buffer.from(retained, 'base64');
     if (!create) throw Error('Plugin configuration wrapping key unavailable');
     const bytes = randomBytes(32);
-    await os.write(namespace, bytes.toString('base64'));
+    await vault.write(namespace, bytes.toString('base64'));
     return bytes;
   }
   const wrapping = (create: boolean) =>

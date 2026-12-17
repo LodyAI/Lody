@@ -385,7 +385,7 @@ servers, and **Custom** takes any stdio or Streamable HTTP server. Adding an off
 an ordinary workspace server, and you choose whether new sessions select it by default. Every
 added server appears in one list; an official one shows this machine's state (its tool count, or
 the sign-in or token it still needs) and on which of your machines it is ready. Sign-ins and
-tokens are stored only in each machine's system credential store; machines share a
+tokens are stored only in each machine's local private credential store; machines share a
 credential-free readiness summary, never a token.
 
 The CLI offers the same catalog, and sign-in for machines without a desktop (SSH, containers,

@@ -9,6 +9,7 @@ use lody_runtime::McpStdioMountBuilder;
 use mcp_mounts::auth_local::local_rpc::{LocalMcpRpc, list_http_tools};
 use mcp_mounts::auth_local::{
     CredentialFailure, LocalAuth, LocalMcpCredentialResolver, LocalMcpCredentialStore,
+    SystemMcpCredentialStore, credential_key,
 };
 use mcp_mounts::{
     McpMountContext, McpTurnAdmission, McpTurnContext, McpWorkspaceBinding, MountEnv,
@@ -881,4 +882,95 @@ fn local_authentication_fails_closed_for_other_accounts_and_malformed_input() {
         json!({"type":"mcp/authentication","status":"error","hasCredentials":false,"reason":"unsupported"})
     );
     assert!(vault.0.lock().is_empty());
+}
+
+#[test]
+fn file_backed_mcp_credential_store_matches_ts_layout_and_enforces_owner_only_files() {
+    use sha2::{Digest, Sha256};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let store = SystemMcpCredentialStore::from_data_dir(data_dir.path());
+    let key = credential_key(
+        &MachineId("mcp-host".into()),
+        &WorkspaceId("ws-1".into()),
+        &UserId("user-1".into()),
+        "docs-mcp",
+    )
+    .expect("credential key");
+    let expected_name = format!("{}.secret", hex::encode(Sha256::digest(key.as_bytes())));
+    let expected_path = data_dir.path().join("mcp-auth").join(&expected_name);
+
+    assert!(store.read(&key).expect("missing read").is_none());
+    store
+        .write(&key, br#"{"mode":"manual","token":"first"}"#)
+        .expect("write");
+    assert_eq!(
+        std::fs::read(&expected_path).expect("raw file"),
+        br#"{"mode":"manual","token":"first"}"#
+    );
+    assert_eq!(
+        store
+            .read(&key)
+            .expect("read")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(br#"{"mode":"manual","token":"first"}"#.as_slice())
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(data_dir.path().join("mcp-auth"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&expected_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&expected_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            store.read(&key),
+            Err(CredentialFailure::Unavailable)
+        ));
+        std::fs::set_permissions(&expected_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::fs::remove_file(&expected_path).unwrap();
+        let decoy = data_dir.path().join("decoy.txt");
+        std::fs::write(&decoy, b"decoy").unwrap();
+        std::os::unix::fs::symlink(&decoy, &expected_path).unwrap();
+        assert!(matches!(
+            store.read(&key),
+            Err(CredentialFailure::Unavailable)
+        ));
+        assert!(matches!(
+            store.write(&key, b"new"),
+            Err(CredentialFailure::Unavailable)
+        ));
+        std::fs::remove_file(&expected_path).unwrap();
+    }
+
+    store
+        .write(&key, br#"{"mode":"manual","token":"second"}"#)
+        .expect("atomic overwrite");
+    assert_eq!(
+        store
+            .read(&key)
+            .expect("read")
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(br#"{"mode":"manual","token":"second"}"#.as_slice())
+    );
+    store.remove(&key).expect("remove");
+    store.remove(&key).expect("idempotent remove");
+    assert!(store.read(&key).expect("after remove").is_none());
 }

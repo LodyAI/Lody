@@ -13,7 +13,7 @@ import {
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
-import { SystemCodexCredentialVault, type CodexCredentialVault } from './codex-credential-vault';
+import { FileCodexCredentialVault, type CodexCredentialVault } from './codex-credential-vault';
 import {
   reconcileProfileProcesses,
   registerProfileProcess,
@@ -77,7 +77,9 @@ export class CodexProfileStore {
 
   constructor(
     private readonly root = path.join(getLodyDataDir(), 'codex-profiles'),
-    private readonly vault: CodexCredentialVault = new SystemCodexCredentialVault(),
+    private readonly vault: CodexCredentialVault = new FileCodexCredentialVault(
+      path.join(root, 'credentials')
+    ),
     private readonly logout: (
       profile: ResolvedCodexProfile,
       lease: ProfileProcessUsage

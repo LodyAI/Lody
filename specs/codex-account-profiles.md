@@ -19,9 +19,11 @@ normalized endpoint. New ChatGPT profiles use Codex's native credential-storage
 default inside their private home; a machine without a keyring can store
 `auth.json` there. Existing keyring-backed profiles keep using keyring so an
 upgrade does not disconnect them. Lody never swaps or copies a global auth file
-between profiles. API keys use the host system credential store and fail closed
-when it is unavailable or locked. Existing providers without a profile keep
-their native behavior and history.
+between profiles. API keys are stored in owner-only private files (`0700`
+directory, `0600` atomic files, non-symlink verification, Windows owner-only
+DACL) under the host's Codex profile directory and fail closed when storage
+checks fail. Existing providers without a profile keep their native behavior
+and history.
 
 Remote secret input uses the existing request-bound encrypted Machine RPC. No
 hosted credential service or model proxy is introduced. OSS composition remains

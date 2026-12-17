@@ -31,30 +31,34 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Run a local-only MCP RPC against the OS vault as this machine's authenticated account.
+/// Run a local-only MCP RPC against the private local credential store as this machine's authenticated account.
 fn local_mcp_rpc<T>(
-    deps: &crate::DaemonDependencies,
+    runtime: &DaemonRuntime,
     workspace: &WorkspaceId,
     run: impl FnOnce(&local_rpc::LocalMcpRpc<'_>) -> PortResult<T>,
 ) -> PortResult<T> {
+    let deps = &runtime.deps;
     let owner = deps
         .backend
         .as_ref()
         .map(|backend| backend.control_plane().authenticated_user_id())
         .transpose()?
         .flatten();
-    let host = MountEnv(
-        HostEnv::from_process()
-            .map_err(|err| PortError::new(PortErrorKind::Internal, err))?
-            .automation_command_env(),
-    );
+    let host_env =
+        HostEnv::from_process().map_err(|err| PortError::new(PortErrorKind::Internal, err))?;
+    let data_dir = runtime
+        .project_catalog_data_dir
+        .clone()
+        .unwrap_or_else(|| host_env.data_dir.clone());
+    let host = MountEnv(host_env.automation_command_env());
+    let store = SystemMcpCredentialStore::from_data_dir(&data_dir);
     let clock = Arc::clone(&deps.clock);
     let now_ms = move || clock.now_epoch_ms().0;
     run(&local_rpc::LocalMcpRpc {
         machine: &deps.machine_id,
         workspace,
         owner: owner.as_ref(),
-        store: &SystemMcpCredentialStore,
+        store: &store,
         host: &host,
         now_ms: &now_ms,
     })
@@ -509,13 +513,12 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         params: Value,
     ) -> PortResult<Value> {
-        local_mcp_rpc(&self.deps, workspace_id, |rpc| rpc.authentication(&params))
+        local_mcp_rpc(self, workspace_id, |rpc| rpc.authentication(&params))
     }
 
     fn mcp_list_tools(&self, workspace_id: &WorkspaceId, params: Value) -> PortResult<Value> {
-        let (url, headers) = local_mcp_rpc(&self.deps, workspace_id, |rpc| {
-            rpc.list_tools_target(&params)
-        })?;
+        let (url, headers) =
+            local_mcp_rpc(self, workspace_id, |rpc| rpc.list_tools_target(&params))?;
         self.block_on_sync(
             "tokio runtime unavailable",
             local_rpc::list_http_tools(&url, &headers),

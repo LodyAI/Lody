@@ -5,10 +5,11 @@ import {
   cpSync,
   readdirSync,
   readFileSync,
+  rmSync,
   existsSync,
   statSync,
 } from 'node:fs';
-import { execFileSync, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { resolve, relative } from 'node:path';
@@ -448,24 +449,9 @@ try {
             .update(JSON.stringify([record.workspaceId, record.machineId, record.configId]))
             .digest('hex');
           for (const generation of record.generations) {
-            try {
-              execFileSync(
-                '/usr/bin/security',
-                [
-                  'delete-generic-password',
-                  '-s',
-                  'Lody Codex Profiles',
-                  '-a',
-                  `${owner}:${record.profile.profileId}:${generation}`,
-                ],
-                { stdio: 'pipe' }
-              );
-            } catch (error) {
-              if ((error as { status?: number }).status !== 44) {
-                removed = false;
-                process.exitCode = 1;
-              }
-            }
+            const credentialId = `${owner}:${record.profile.profileId}:${generation}`;
+            const fileName = `${createHash('sha256').update(credentialId, 'utf8').digest('hex')}.secret`;
+            rmSync(resolve(profileRoot, 'credentials', fileName), { force: true });
           }
           if (record.profile.mode === 'chatgpt') {
             await promisify(execFile)(

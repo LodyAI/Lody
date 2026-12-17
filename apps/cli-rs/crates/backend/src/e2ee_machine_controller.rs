@@ -237,7 +237,7 @@ pub trait E2eeWipeFencePort: Send + Sync {
 /// Configures how [`E2eeMachineLifecycleController`] wraps workspace KEKs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControllerCustodyMode {
-    /// Production custody via [`MachineCustody`] (OS keystore + private file fallback).
+    /// Production custody via [`MachineCustody`] (owner-only private file protection).
     #[default]
     OsOrFile,
     /// Deterministic test-only KEK custody backed by `lody-core/dev-custody`.
