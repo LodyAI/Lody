@@ -29,13 +29,9 @@ export type LandingCopy = {
     skip: string;
     replay: string;
   };
-  team: FeatureCopy & {
-    session: string;
-    diff: string;
-    preview: FeatureCopy;
-    annotation: string;
-    permissions: FeatureCopy;
-  };
+  github: string;
+  community: string;
+  mobileApp: { title: string; body: string; alt: string };
   workflow: {
     title: string;
     previous: string;
@@ -96,23 +92,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '“Before we ship, compare app launch times with the last release on Windows, macOS and Linux”',
       link: 'See how agents collaborate',
     },
-    team: {
-      link: 'How session handoff works',
-      title: 'Collaborate with your team',
-      body: 'Share a read-only link or invite a teammate to keep working in the same session',
-      session: 'Pick up the same session',
-      diff: 'With edit access, a teammate can review the diff on their phone and ask the agent to make changes',
-      preview: {
-        title: 'Point out a change',
-        body: 'Click any element in the live preview to leave a note for the agent',
-        link: 'Annotate a preview',
-      },
-      annotation: 'Show last week as a dashed line for comparison',
-      permissions: {
-        title: 'Private by default',
-        body: 'Choose read-only or edit access. Other sessions on the same machine may also be visible',
-        link: 'Team permissions',
-      },
+    github: 'View on GitHub',
+    community: 'From the community',
+    mobileApp: {
+      title: 'Pick up on your phone',
+      body: 'Pair the desktop and mobile apps for the simplest, most reliable way to switch devices. Your computer keeps working while you review changes, approve requests or reply on your phone.',
+      alt: 'Rerunning a Windows startup test from the Lody iOS app',
     },
     workflow: {
       title: 'More features',
@@ -126,7 +111,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Ask @reviewer to check code against your team’s guidelines',
       ],
       checks: ['Git checks', 'Have an agent fix failing CI checks'],
-      genui: ['GenUI', 'Adjust the autosave interval with a slider the agent builds in chat'],
+      genui: [
+        'GenUI',
+        'Adjust daily requests in chat and see how caching changes your monthly API bill',
+      ],
       automation: [
         'Lody Automation',
         'Let an agent fix failing checks and resolve merge conflicts',
@@ -137,7 +125,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['Connect your tools', 'Link Linear and Sentry through MCP'],
       repositories: ['GitHub and GitLab', 'Work across repositories in one session'],
       switching: ['Try another agent', 'Switch mid-chat or fork from an earlier turn'],
-      usage: ['Track team usage', 'Compare token usage by member and model'],
+      usage: [
+        'Track team usage',
+        'See total tokens and estimated cost in USD for the selected period',
+      ],
     },
     pricing: 'Compare plans',
     copyCommand: 'Copy command',
@@ -189,23 +180,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       example: '「发版前，帮我对比新旧版本在 Windows、macOS 和 Linux 上的启动耗时」',
       link: '了解 Agent 如何协作',
     },
-    team: {
-      link: '了解如何交接会话',
-      title: '支持多人协作',
-      body: '分享只读链接，或邀请队友在同一会话里接着开发',
-      session: '在同一个会话里接着做',
-      diff: '有编辑权限的队友可以在手机上查看改动，直接告诉 Agent 哪里还要改',
-      preview: {
-        title: '一起看运行中的页面',
-        body: '点选页面元素，把批注发给 Agent',
-        link: '了解网页批注',
-      },
-      annotation: '用虚线标出上周同期的数据',
-      permissions: {
-        title: '设备默认私有',
-        body: '可设为只读或可编辑，同一设备上的其他会话也可能对团队可见',
-        link: '了解团队权限',
-      },
+    github: '在 GitHub 查看源码',
+    community: '社区评价',
+    mobileApp: {
+      title: '在手机上接着做',
+      body: '桌面端搭配手机 App，跨设备接手最方便、最稳定。任务在电脑上继续跑，你可以在手机上看改动、批权限、回消息。',
+      alt: '在 Lody iOS 客户端让 Agent 重新测试 Windows 启动耗时',
     },
     workflow: {
       title: '更多功能',
@@ -216,7 +196,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       worktrees: ['并行开发', '每个任务独享工作树，审查时可共享'],
       roles: ['@ 任意自定义 Agent', '比如让 @reviewer 按团队规范审查代码'],
       checks: ['Git 检查', 'CI 检查失败时，让 Agent 修复'],
-      genui: ['GenUI', '让 Agent 在对话里生成滑块，直接调整自动保存间隔'],
+      genui: ['GenUI', '在对话里调整请求量，看看开启缓存能省多少 API 费用'],
       automation: ['Lody Automation', '让 Agent 自动修复失败的 CI 检查，解决合并冲突'],
       mobile: ['测试移动应用', '在对话旁操作 iOS 或 Android 模拟器'],
       schedule: ['定时审查', '让 Agent 每天早上检查新提交'],
@@ -224,7 +204,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['接入常用工具', '通过 MCP 连接 Linear 和 Sentry'],
       repositories: ['GitHub 和 GitLab', '在同一会话里同时修改多个仓库'],
       switching: ['换个 Agent 试试', '在对话中切换，或从之前某一轮分叉'],
-      usage: ['查看团队用量', '按成员和模型查看 Token 消耗'],
+      usage: ['查看团队用量', '按时间段查看 Token 总用量和预估总费用（美元）'],
     },
     pricing: '查看价格',
     copyCommand: '复制命令',
@@ -276,23 +256,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       example: '「發版前，幫我比較新舊版本在 Windows、macOS 和 Linux 上的啟動時間」',
       link: '瞭解 Agent 如何協作',
     },
-    team: {
-      link: '瞭解如何交接工作階段',
-      title: '支援多人協作',
-      body: '分享唯讀連結，或邀請隊友在同一個對話中接手開發',
-      session: '接手同一個工作階段',
-      diff: '有編輯權限的隊友可以在手機上檢視變更，直接告訴 Agent 哪裡還要改',
-      preview: {
-        title: '一起看執行中的網頁',
-        body: '點選網頁元素，將註解傳給 Agent',
-        link: '瞭解網頁註解',
-      },
-      annotation: '用虛線標出上週同期的數據',
-      permissions: {
-        title: '預設僅自己可見',
-        body: '可設為唯讀或可編輯，同一裝置上的其他對話也可能對團隊可見',
-        link: '瞭解團隊權限',
-      },
+    github: '在 GitHub 查看原始碼',
+    community: '社群回饋',
+    mobileApp: {
+      title: '用手機接著做',
+      body: '桌面版搭配手機 App，跨裝置接手最方便、最穩定。任務繼續在電腦上執行，你可以用手機查看變更、核准請求、回覆訊息。',
+      alt: '在 Lody iOS 版請 Agent 重新測試 Windows 啟動時間',
     },
     workflow: {
       title: '更多功能',
@@ -303,7 +272,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       worktrees: ['平行開發', '各項任務使用獨立工作樹，審查時也能共用'],
       roles: ['@ 任意自訂 Agent', '例如請 @reviewer 依團隊規範審查程式碼'],
       checks: ['Git 檢查', 'CI 檢查失敗時，交給 Agent 修復'],
-      genui: ['GenUI', '讓 Agent 在對話中產生滑桿，直接調整自動儲存間隔'],
+      genui: ['GenUI', '在對話裡調整請求量，看看開啟快取能省下多少 API 費用'],
       automation: ['Lody Automation', '讓 Agent 自動修復失敗的 CI 檢查並解決合併衝突'],
       mobile: ['測試行動應用程式', '在對話旁操作 iOS 或 Android 模擬器'],
       schedule: ['排程審查', '讓 Agent 每天早上檢查新提交'],
@@ -311,7 +280,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['連接常用工具', '透過 MCP 連接 Linear 和 Sentry'],
       repositories: ['GitHub 和 GitLab', '在同一個對話中修改多個儲存庫'],
       switching: ['換個 Agent 試試', '在對話中切換，或從先前的回合分支'],
-      usage: ['查看團隊用量', '依成員和模型查看 Token 用量'],
+      usage: ['查看團隊用量', '依時段查看 Token 總用量與預估總費用（美元）'],
     },
     pricing: '查看價格',
     copyCommand: '複製指令',
@@ -359,23 +328,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '「リリース前に、Windows、macOS、Linux でアプリの起動時間を前のバージョンと比較して」',
       link: 'エージェントの連携を見る',
     },
-    team: {
-      link: 'セッションを引き継ぐ方法',
-      title: 'チームで共同開発',
-      body: '閲覧専用リンクを共有したり、同じセッションにチームメンバーを招いて作業を引き継いだりできます',
-      session: '同じセッションで作業を引き継ぐ',
-      diff: '編集権限があれば、スマホで差分を確認し、その場でエージェントに修正を依頼できます',
-      preview: {
-        title: 'プレビューを一緒に確認',
-        body: '画面の要素を選び、コメントをエージェントに送信',
-        link: 'プレビューに注釈を付ける',
-      },
-      annotation: '先週の同じ期間を破線で重ねて',
-      permissions: {
-        title: '初期設定は非公開',
-        body: '閲覧か編集を選べます。同じ端末の他の会話も見える場合があります',
-        link: 'チームの権限',
-      },
+    github: 'GitHub で見る',
+    community: 'コミュニティの声',
+    mobileApp: {
+      title: '続きをスマホで',
+      body: 'デスクトップ版とモバイルアプリの併用が、最も手軽で安定した方法です。PC で作業を続けながら、スマホで変更の確認や承認、返信ができます。',
+      alt: 'iOS 版 Lody から Windows の起動テストを再実行',
     },
     workflow: {
       title: 'その他の機能',
@@ -389,7 +347,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'たとえば @reviewer にチームの基準でコードレビューを依頼',
       ],
       checks: ['Git チェック', 'CI の失敗をエージェントに修正してもらえます'],
-      genui: ['GenUI', 'エージェントが会話内に作ったスライダーで自動保存の間隔を調整'],
+      genui: ['GenUI', 'チャットでリクエスト数を変え、キャッシュによる API 料金の節約額を試算'],
       automation: ['Lody Automation', 'CI の失敗やマージの競合をエージェントが自動で修正'],
       mobile: ['モバイルの動作確認', '会話の横で iOS や Android をシミュレート'],
       schedule: ['レビューを予約', '毎朝、新しいコミットの確認を依頼'],
@@ -397,7 +355,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['ツール連携', 'MCP 経由で Linear と Sentry に接続'],
       repositories: ['GitHub と GitLab', '1 つのセッションで複数のリポジトリを編集'],
       switching: ['別のエージェントを試す', '会話の途中で切り替えたり、過去の発言から分岐'],
-      usage: ['チームの使用量', 'メンバー別、モデル別にトークン数を比較'],
+      usage: ['チームの使用量', '期間ごとの合計トークン数と推定費用（米ドル）を確認'],
     },
     pricing: 'プランを比較',
     copyCommand: 'コマンドをコピー',
@@ -444,23 +402,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       example: '“출시 전에 Windows, macOS, Linux에서 앱 실행 시간을 이전 버전과 비교해 줘”',
       link: '에이전트 협업 방식 보기',
     },
-    team: {
-      link: '세션 인계 방법',
-      title: '팀과 함께 개발하기',
-      body: '읽기 전용 링크를 공유하거나 팀원을 초대해 같은 세션에서 작업을 이어 가세요',
-      session: '같은 세션에서 작업 이어받기',
-      diff: '편집 권한이 있는 팀원은 휴대폰에서 변경 사항을 확인하고 에이전트에게 수정을 요청할 수 있어요',
-      preview: {
-        title: '실시간 미리보기 함께 확인하기',
-        body: '화면 요소를 선택해 에이전트에게 의견을 보내세요',
-        link: '미리보기에 주석 달기',
-      },
-      annotation: '지난주 같은 기간을 점선으로 표시해 줘',
-      permissions: {
-        title: '기본은 비공개',
-        body: '읽기 전용 또는 편집 권한을 선택하세요. 같은 기기의 다른 세션도 보일 수 있습니다',
-        link: '팀 권한 알아보기',
-      },
+    github: 'GitHub에서 보기',
+    community: '커뮤니티 후기',
+    mobileApp: {
+      title: '휴대폰에서 이어서 작업하기',
+      body: '데스크톱 앱과 모바일 앱을 함께 쓰면 가장 쉽고 안정적으로 기기를 전환할 수 있어요. 컴퓨터에서 작업이 진행되는 동안 휴대폰에서 변경 사항을 검토하고 요청을 승인하거나 답장하세요.',
+      alt: 'Lody iOS 앱에서 Windows 시작 테스트 다시 실행하기',
     },
     workflow: {
       title: '더 많은 기능',
@@ -471,7 +418,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       worktrees: ['병렬 개발', '작업별로 트리를 나누고 검토할 때는 공유하세요'],
       roles: ['맞춤 에이전트 멘션', '@reviewer에게 팀 기준에 맞춰 코드 검토를 맡겨 보세요'],
       checks: ['Git 검사', 'CI 검사가 실패하면 에이전트에게 수정을 맡기세요'],
-      genui: ['GenUI', '에이전트가 대화에 만든 슬라이더로 자동 저장 간격을 조정하세요'],
+      genui: ['GenUI', '채팅에서 요청 수를 조절하고 캐시로 API 비용을 얼마나 절약할지 확인하세요'],
       automation: ['Lody Automation', 'CI 검사 실패와 병합 충돌을 에이전트가 자동으로 해결합니다'],
       mobile: ['모바일 테스트', '대화 옆에서 iOS와 Android 앱을 테스트하세요'],
       schedule: ['검토 예약', '매일 아침 새 커밋 검토를 맡기세요'],
@@ -479,7 +426,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['도구 연결', 'MCP로 Linear와 Sentry를 연결하세요'],
       repositories: ['GitHub 및 GitLab', '한 세션에서 여러 저장소를 수정하세요'],
       switching: ['다른 에이전트 사용', '대화 도중 전환하거나 이전 턴에서 분기하세요'],
-      usage: ['팀 사용량', '멤버와 모델별 토큰 사용량을 비교하세요'],
+      usage: ['팀 사용량', '기간별 총 토큰 사용량과 예상 총비용(USD)을 확인하세요'],
     },
     pricing: '요금제 비교',
     copyCommand: '명령 복사',
@@ -528,23 +475,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '«Compara el tiempo de arranque de la app con la versión anterior en Windows, macOS y Linux»',
       link: 'Ver cómo colaboran los agentes',
     },
-    team: {
-      link: 'Cómo pasar el relevo',
-      title: 'Colabora en equipo',
-      body: 'Comparte un enlace de solo lectura o invita a alguien del equipo a continuar en la misma sesión',
-      session: 'Retoma la misma sesión',
-      diff: 'Con permiso de edición, un compañero puede revisar los cambios desde el móvil y pedirle ajustes al agente',
-      preview: {
-        title: 'Revisad juntos la vista previa',
-        body: 'Selecciona un elemento y envía tu comentario al agente',
-        link: 'Anotar la vista previa',
-      },
-      annotation: 'Añade la semana pasada con una línea discontinua',
-      permissions: {
-        title: 'Privado por defecto',
-        body: 'Elige lectura o edición. También podrían verse otras sesiones del mismo equipo',
-        link: 'Permisos del equipo',
-      },
+    github: 'Ver en GitHub',
+    community: 'Opiniones de la comunidad',
+    mobileApp: {
+      title: 'Continúa desde el móvil',
+      body: 'Combina las apps de escritorio y móvil para cambiar de dispositivo de la forma más sencilla y fiable. Revisa cambios, aprueba solicitudes o responde desde el móvil mientras el equipo sigue trabajando.',
+      alt: 'Repetición de una prueba de inicio de Windows desde Lody para iOS',
     },
     workflow: {
       title: 'Más funciones',
@@ -563,7 +499,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Comprobaciones de Git', 'Pide al agente que corrija los fallos de CI'],
       genui: [
         'GenUI',
-        'Ajusta el intervalo de guardado con un control que el agente crea en el chat',
+        'Ajusta las solicitudes en el chat y calcula cuánto ahorras en la API con la caché',
       ],
       automation: [
         'Lody Automation',
@@ -578,7 +514,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Prueba otro agente',
         'Cambia de agente o bifurca el chat desde un turno anterior',
       ],
-      usage: ['Consumo del equipo', 'Compara los tokens por persona y modelo'],
+      usage: [
+        'Consumo del equipo',
+        'Consulta el total de tokens y el coste estimado en USD del periodo elegido',
+      ],
     },
     pricing: 'Comparar planes',
     copyCommand: 'Copiar comando',
@@ -627,23 +566,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '« Compare le temps de démarrage de l’appli avec la version précédente sous Windows, macOS et Linux »',
       link: 'Découvrir la collaboration entre agents',
     },
-    team: {
-      link: 'Comment passer le relais',
-      title: 'Collaborez en équipe',
-      body: 'Partagez un lien en lecture seule ou invitez un collègue à poursuivre le travail dans la même session',
-      session: 'Reprenez la même session',
-      diff: 'Avec les droits de modification, un collègue peut relire les changements sur son téléphone et demander des corrections à l’agent',
-      preview: {
-        title: 'Vérifiez ensemble l’aperçu en direct',
-        body: 'Sélectionnez un élément et envoyez votre remarque à l’agent',
-        link: 'Annoter un aperçu',
-      },
-      annotation: 'Ajoute la semaine dernière en pointillés',
-      permissions: {
-        title: 'Privé par défaut',
-        body: 'Choisissez la lecture ou la modification. D’autres sessions de la machine peuvent aussi être visibles',
-        link: 'Droits de l’équipe',
-      },
+    github: 'Voir sur GitHub',
+    community: 'Avis de la communauté',
+    mobileApp: {
+      title: 'Continuez sur votre téléphone',
+      body: 'Associez les applications de bureau et mobile pour passer d’un appareil à l’autre en toute simplicité et fiabilité. Vérifiez les modifications, validez les demandes et répondez pendant que votre ordinateur poursuit la tâche.',
+      alt: 'Relance d’un test de démarrage de Windows depuis Lody sur iOS',
     },
     workflow: {
       title: 'Autres fonctionnalités',
@@ -662,7 +590,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Vérifications Git', 'Confiez à un agent la correction des erreurs de CI'],
       genui: [
         'GenUI',
-        'Réglez la fréquence des sauvegardes avec un curseur créé par l’agent dans le chat',
+        'Ajustez le nombre de requêtes dans le chat pour estimer les économies liées au cache',
       ],
       automation: [
         'Lody Automation',
@@ -674,7 +602,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['Connectez vos outils', 'Reliez Linear et Sentry via MCP'],
       repositories: ['GitHub et GitLab', 'Modifiez plusieurs dépôts dans une même session'],
       switching: ['Essayez un autre agent', 'Changez d’agent ou repartez d’un échange précédent'],
-      usage: ['Consommation de l’équipe', 'Comparez les tokens par membre et par modèle'],
+      usage: [
+        'Consommation de l’équipe',
+        'Consultez le total des tokens et le coût estimé en USD pour la période choisie',
+      ],
     },
     pricing: 'Comparer les offres',
     copyCommand: 'Copier la commande',
@@ -721,23 +652,12 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       example: '«Сравни время запуска приложения с прошлой версией в Windows, macOS и Linux»',
       link: 'Как агенты работают вместе',
     },
-    team: {
-      link: 'Как передать сеанс коллеге',
-      title: 'Совместная работа',
-      body: 'Отправьте ссылку для чтения или пригласите коллегу продолжить работу в том же сеансе',
-      session: 'Продолжайте в том же сеансе',
-      diff: 'С правами на редактирование коллега может проверить изменения на телефоне и попросить агента внести правки',
-      preview: {
-        title: 'Проверьте страницу вместе',
-        body: 'Выберите элемент страницы и отправьте замечание агенту',
-        link: 'Как отметить элемент',
-      },
-      annotation: 'Покажи прошлую неделю пунктиром',
-      permissions: {
-        title: 'По умолчанию доступ только у вас',
-        body: 'Выберите чтение или правку. Другие сеансы на этой машине тоже могут стать видны команде',
-        link: 'Права команды',
-      },
+    github: 'Код на GitHub',
+    community: 'Отзывы сообщества',
+    mobileApp: {
+      title: 'Продолжайте с телефона',
+      body: 'Удобнее и надёжнее всего использовать приложения для компьютера и телефона вместе. Пока задача выполняется на компьютере, проверяйте изменения, одобряйте запросы и отвечайте с телефона.',
+      alt: 'Повторный тест запуска Windows в Lody для iOS',
     },
     workflow: {
       title: 'Другие возможности',
@@ -753,7 +673,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Проверки Git', 'Поручите агенту исправить ошибки CI'],
       genui: [
         'GenUI',
-        'Настройте интервал автосохранения с помощью ползунка, который агент создаст в чате',
+        'Меняйте число запросов в чате и смотрите, сколько сэкономите на API с кешем',
       ],
       automation: [
         'Lody Automation',
@@ -765,7 +685,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       mcp: ['Подключение сервисов', 'Подключите Linear и Sentry через MCP'],
       repositories: ['GitHub и GitLab', 'Меняйте несколько репозиториев в одном сеансе'],
       switching: ['Другой агент', 'Смените агента или создайте ветку с прошлого хода'],
-      usage: ['Расход токенов', 'Сравните расход по участникам и моделям'],
+      usage: [
+        'Расход токенов',
+        'Смотрите общее число токенов и примерную стоимость в долларах США за выбранный период',
+      ],
     },
     pricing: 'Сравнить тарифы',
     copyCommand: 'Скопировать команду',

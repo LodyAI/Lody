@@ -103,7 +103,8 @@ void main() {
   dark = mix(dark, mix(vec3(.032,.044,.048),vec3(.092,.128,.14),row)+side*.018, focus);
   vec3 pale = vec3(.85,.892,.912)+vec3(.113,.086,.073)*side;
   pale += row*.036;
-  vec3 c = mix(dark,pale,daylight);
+  vec3 baseColor = mix(dark,pale,daylight);
+  vec3 c = baseColor;
   c += (top*.065 + lip*.078 + .047*beam(drift+.33,45.))*vec3(.85,.93,1.);
   c += vec3(.9,.94,1.)*(.073*glow+.32*glimmer);
   vec3 spectrum = vec3(beam(stripe-.007,6600.),beam(stripe,5900.),beam(stripe+.009,5200.));
@@ -122,6 +123,7 @@ void main() {
   c += ((.18+.52*glint)*inner-.135*lip)*(1.-row)*highlight;
   c += (1.-daylight)*glint*top*vec3(.2,.205,.21);
   c -= daylight*(.23+.11*glint)*line*vec3(1.,.73,.55);
+  c = mix(baseColor, c, .42);
   float grain = fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))));
   c += (grain-.5)*.017;
   float alpha = mask*(.91+.07*lip);

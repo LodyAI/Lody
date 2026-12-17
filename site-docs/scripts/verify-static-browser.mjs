@@ -716,13 +716,13 @@ async function navigation() {
           async () => {
             const page = await context.newPage();
             await page.goto(origin + (prefix || '/'));
-            // Before platform detection, the only hero action must still lead to a usable download.
+            // Without platform detection, keep the download first and the public source link available.
             const intro = page.locator('main section').first();
             assert.deepEqual(
               await intro
                 .getByRole('link')
                 .evaluateAll((links) => links.map((a) => a.getAttribute('href'))),
-              [`${prefix}/download/`]
+              [`${prefix}/download/`, 'https://github.com/LodyAI/Lody']
             );
             assert.equal(await page.locator('main a[href="/login"]').count(), 0);
             assert.equal(await page.locator('footer a[href="/login"]').count(), 1);

@@ -87,10 +87,6 @@ narrower only the phone appears. The foreground handset starts at 1024px.
 The macOS window controls and outer frames are CSS decoration. Preserve the
 aspect ratios and the desktop image's `sizes` when refreshing captures.
 
-Run the capture command below with `annotation` for the live preview example.
-It clicks the active users chart in the `AnnotateChart` Browser story, fills
-the product comment composer and captures the unsent draft in all eight
-locales and both themes. Check that the graph and send button are fully visible.
 Compare the frosted navigation over the dark hero and the machine menu in both themes.
 
 ## More ways to work
@@ -99,17 +95,30 @@ Run `pnpm --filter @lody/site-docs exec node scripts/capture-workflow.mjs http:/
 against the product Storybook. Append one or more feature keys such as
 `mobile schedule` to refresh just those scenes. The script captures individual
 product panels with fictional data in English, Simplified Chinese and Traditional
-Chinese. Except for `annotation`, other site locales use the English images.
+Chinese. Other site locales use the English images.
 The workflow script captures both themes by default. Append `--light` to
-refresh only light mode. The simulator viewer displays the matching native
+refresh only light mode. The [feature stories](../../packages/components/src/stories/SiteFeaturePreviews.stories.tsx)
+show Automation, the simulator and GenUI within full desktop conversations.
+Keep the question, response and composer visible in each capture.
+The simulator viewer displays the matching native
 `handset-*.webp` fixture in place of its test clock.
 Refresh the mobile scene whenever the native screenshots change. The Today
 card uses the separate `capture-landing.mjs --notes` capture above.
 
-Review the cards at `#workflow` and open each screenshot at full size. Check
+The native iOS captures in `continuation-*.webp` show the follow-up to the
+Windows launch regression. Keep the same example timings as the parent session
+report. Capture the phone at 402 × 874 points, then resize to 680 pixels wide.
+
+Review the list at `#workflow` and open each preview at full size. Record the
+GenUI and StatsSettings LongRange stories with the same crops as the stills
+in each capture language and theme. In GenUI, double daily requests from 20k
+to 40k, then enable caching. The monthly estimate should change from $600 to
+$1,200 and back to $600. For usage, start on All, switch to 30 days, then
+return to All. Keep total tokens and estimated USD cost visible together.
+Export silent H.264 MP4s beside the WebP posters. Verify that video downloads start only after opening the preview. Check
 panel crops and example text after story changes, especially translated catalog
 rows and scheduled tasks. Test arrow keys and Escape in the dialog and
-horizontal scrolling with JavaScript disabled.
+feature selection with JavaScript disabled.
 
 ## Machine selection, agent dispatch and light
 
@@ -159,5 +168,4 @@ and survives a failed module load or lost rendering context.
    without JavaScript. None should tilt or prompt for sensor access.
 4. Confirm the hero offers one download action and the Web App, X and Discord
    links are in the footer. Copy the command from `#connect` and compare it
-   with the CLI installer. Check the collaboration, encryption,
-   and sharing links. Open the Today card in the feature list.
+   with the CLI installer. Check the agent collaboration and encryption links. Open the Today card in the feature list.

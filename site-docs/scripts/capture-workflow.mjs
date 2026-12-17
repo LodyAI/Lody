@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { LANDING_COPY } from '../components/landing-copy.ts';
 
 const origin = new URL(process.argv[2] ?? 'http://127.0.0.1:6006');
 const requested = process.argv.slice(3).filter((arg) => arg !== '--light');
@@ -15,35 +14,21 @@ const languages = [
   ['zh', 'zh_CN', 'zh-CN'],
   ['zh-hant', 'zh_Hant', 'zh-TW'],
 ];
-const annotationLanguages = [
-  ...languages,
-  ['ja', 'ja', 'ja-JP'],
-  ['ko', 'ko', 'ko-KR'],
-  ['es', 'es', 'es-ES'],
-  ['fr', 'fr', 'fr-FR'],
-  ['ru', 'ru', 'ru-RU'],
-];
 // Keep the controls at desktop size, framing just the relevant panel.
 const scenes = [
   ['machines', 'site-workflows--machines', 600, 520],
-  ['annotation', 'sessions-browser-preview-states--annotate-chart', 486, 304],
-  ['genui', 'ai-gui-genui-surface--interactive', 350, 200],
-  ['automation', 'sessions-sessionautodelivery--automation-menu-on', 430, 540],
-  ['mobile', 'sessions-ios-simulator-panel--previewing-local', 460, 728],
+  ['genui', 'site-feature-previews--genui', 768, 584],
+  ['automation', 'site-feature-previews--automation', 768, 598],
+  ['mobile', 'site-feature-previews--mobile', 912, 584],
   ['schedule', 'workspace-schedules--list', 500, 305],
   ['mcp', 'settings-mcpofficialcatalog--gallery', 616, 442],
   ['repositories', 'sessions-sessionprojectmemberschip--mixed', 520, 388],
   ['switching', 'sessions-sessionforkdestinationmenu--available', 370, 350],
-  ['usage', 'settings-usagecalendarvisualization--default', 704, 480],
+  ['usage', 'settings-statssettings--long-range', 720, 820],
 ];
 
 // Several stories ship English-only examples, independent of the Storybook locale.
 const examples = {
-  genui: [
-    ['Progress', '自动保存间隔（秒）', '自動儲存間隔（秒）', 'Autosave interval (seconds)'],
-    ['On', '已开启', '已開啟'],
-    ['Reset', '重置', '重設'],
-  ],
   schedule: [
     ['Check dependencies for advisories', '检查依赖更新', '檢查相依套件更新'],
     ['Post the standup summary', '发送晨会摘要', '傳送晨會摘要'],
@@ -53,24 +38,8 @@ const examples = {
 };
 
 async function prepare(page, name, language, variant) {
-  if (name === 'annotation') {
-    // Select the chart through the live inspector. The draft stays unsent.
-    const preview = page.frameLocator('[data-lody-managed-preview-frame]');
-    await preview.locator('[data-lody-visual-annotation-interaction-layer]').waitFor();
-    const chart = await preview.locator('#active-users').boundingBox();
-    await page.mouse.click(chart.x + chart.width / 2, chart.y + chart.height / 2);
-    const draft = page.locator('[data-lody-visual-comment-draft]');
-    const [locale] = annotationLanguages[language];
-    await draft.locator('textarea').fill(LANDING_COPY[locale].team.annotation);
-    await draft.getByText('figure#active-users', { exact: true }).waitFor();
-  }
-  if (name === 'genui') {
-    const slider = page.getByRole('slider');
-    await slider.press('Home');
-    for (let i = 0; i < 5; i++) await slider.press('ArrowRight');
-    await slider.blur();
-    await page.getByText('5', { exact: true }).waitFor();
-  }
+  if (name === 'genui') await page.getByRole('slider').waitFor();
+  if (name === 'automation') await page.getByRole('table').waitFor();
   if (name === 'mobile') {
     const phone = readFileSync(
       new URL('../handset-' + languages[language][0] + variant + '.webp', out)
@@ -117,24 +86,12 @@ async function catalogClip(page) {
   return { x: 24, y: Math.floor(top.y) - 14, width: 568, height: Math.round(bottom.y - top.y) };
 }
 
-// Focus on the three delivery actions. The rows above wrap differently by locale.
-async function deliveryClip(page) {
-  const title = await page.getByText(/^(Auto delivery|自动交付|自動交付)$/).boundingBox();
-  const last = await page.getByText('Rebase', { exact: true }).boundingBox();
-  return {
-    x: 45,
-    y: Math.floor(title.y) - 11,
-    width: 340,
-    height: Math.round(last.y + last.height - title.y) + 24,
-  };
-}
-
 const browser = await chromium.launch({
   channel: process.env.BROWSER_CHANNEL ?? 'chromium',
   args: ['--force-device-scale-factor=2'],
 });
 try {
-  for (const [index, [suffix, language, locale]] of annotationLanguages.entries()) {
+  for (const [index, [suffix, language, locale]] of languages.entries()) {
     const context = await browser.newContext({
       locale,
       deviceScaleFactor: 2,
@@ -145,7 +102,6 @@ try {
     const page = await context.newPage();
     await page.clock.setFixedTime(new Date('2026-12-08T02:25:30Z'));
     for (const [name, id, width, height] of scenes) {
-      if (name !== 'annotation' && index >= languages.length) continue;
       if (requested.length && !requested.includes(name)) continue;
       for (const theme of themes) {
         console.log(suffix, name, theme);
@@ -176,12 +132,10 @@ try {
         }[name];
         if (panel) await panel.waitFor();
         const clip = {
-          genui: { x: 0, y: 8, width: 350, height: 158 },
-          automation: name === 'automation' ? await deliveryClip(page) : undefined,
           switching: { x: 92, y: 54, width: 256, height: 172 },
           repositories: { x: 40, y: 61, width: 440, height: 276 },
           mcp: name === 'mcp' ? await catalogClip(page) : undefined,
-          usage: { x: 24, y: 24, width: 656, height: 342 },
+          usage: { x: 0, y: 0, width: 720, height: 464 },
         }[name] ?? { x: 0, y: 0, width, height };
         const input = panel
           ? await panel.screenshot({

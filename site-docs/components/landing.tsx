@@ -3,6 +3,7 @@ import {
   Check,
   CircleCheck,
   CornerDownLeft,
+  Download,
   GitBranch,
   GitPullRequest,
   LockKeyhole,
@@ -11,15 +12,21 @@ import {
   RotateCcw,
   SkipForward,
   TriangleAlert,
-  Users,
 } from 'lucide-react';
 import { useEffect, useRef, type CSSProperties, type ReactNode, type PointerEvent } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
 import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
+import { PlatformIcon } from './platform-icon';
+import {
+  APP_STORE_URL,
+  APP_STORE_CN_URL,
+  ANDROID_APK,
+  GOOGLE_PLAY_URL,
+} from './landing-platform-download';
 import { LandingDownloads } from './landing-hero-download';
-import { CopyCommand, FeatureRail, ThemedCapture } from './landing-interactions';
+import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interactions';
 import { canUseRichEffects } from '@site/lib/site-effects';
 import { WaterControls } from './landing-water';
 import { LightRibbon } from './landing-ribbon';
@@ -292,68 +299,51 @@ function Feature({
   );
 }
 
-function Handoff({ locale, language }: { locale: SiteLocale; language: ScreenshotLanguage }) {
-  const t = LANDING_COPY[locale].team;
+function MobileApp({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
+  const t = copy.mobileApp;
   return (
-    <section id="team" className="landing-handoff">
-      <header>
+    <section className="landing-feature" id="mobile">
+      <div className="landing-feature__copy">
         <h2>{t.title}</h2>
         <p>{t.body}</p>
-      </header>
-      <div className="landing-handoff__steps">
-        <div>
-          <div className="landing-handoff__scene">
-            <div className="landing-review">
-              <ThemedCapture base={`/landing/review-${language}`} width={370} height={164} />
-              <ThemedCapture
-                className="landing-review__reply"
-                base={`/landing/reply-${language}`}
-                width={352}
-                height={116}
-              />
-            </div>
-          </div>
-          <h3>{t.session}</h3>
-          <p>{t.diff}</p>
-          <SiteAnchor
+        <div className="landing-stores">
+          <a
             className="landing-text-link"
-            href={localizeSitePath('/docs/session-handoff', locale)}
+            href={language === 'zh' ? APP_STORE_CN_URL : APP_STORE_URL}
           >
-            {t.link}
-            <ArrowRight aria-hidden="true" size={16} />
-          </SiteAnchor>
-        </div>
-        <div>
-          <div className="landing-handoff__scene">
-            <ThemedCapture
-              className="landing-capture"
-              base={`/landing/workflow/annotation-${locale}`}
-              width={486}
-              height={304}
-              alt={t.annotation}
+            <img
+              src={language === 'zh' ? '/landing/app-store-cn.svg' : '/landing/app-store.svg'}
+              alt=""
+              width={135}
+              height={135}
+              loading="lazy"
             />
-          </div>
-          <h3>{t.preview.title}</h3>
-          <p>{t.preview.body}</p>
-          <SiteAnchor
-            className="landing-text-link"
-            href={localizeSitePath('/docs/preview', locale)}
-          >
-            {t.preview.link}
-            <ArrowRight aria-hidden="true" size={16} />
-          </SiteAnchor>
+            <span>
+              <PlatformIcon platform="ios" />
+              App Store
+            </span>
+          </a>
+          <a className="landing-text-link" href={GOOGLE_PLAY_URL}>
+            <img src="/landing/google-play.svg" alt="" width={135} height={135} loading="lazy" />
+            <span>
+              <PlatformIcon platform="android" />
+              Google Play
+            </span>
+          </a>
+          <a className="landing-text-link landing-apk" href={ANDROID_APK}>
+            <Download size={15} aria-hidden="true" />
+            {copy.labels.android}
+          </a>
         </div>
       </div>
-      <div className="landing-handoff__access">
-        <Users aria-hidden="true" size={21} />
-        <div>
-          <h3>{t.permissions.title}</h3>
-          <p>{t.permissions.body}</p>
-        </div>
-        <SiteAnchor className="landing-text-link" href={localizeSitePath('/docs/team', locale)}>
-          {t.permissions.link}
-          <ArrowRight aria-hidden="true" size={16} />
-        </SiteAnchor>
+      <div className="landing-mobile-screen">
+        <ThemedCapture
+          className="landing-capture"
+          base={'/landing/continuation-' + language}
+          width={680}
+          height={1479}
+          alt={t.alt}
+        />
       </div>
     </section>
   );
@@ -429,25 +419,28 @@ function ChecksDiagram() {
   );
 }
 
-function AgentWorkflow({ locale }: { locale: SiteLocale }) {
-  const t = LANDING_COPY[locale].workflow;
-  const entries = [
-    [t.worktrees, BranchDiagram],
-    [t.roles, RoleDiagram],
-    [t.checks, ChecksDiagram],
-  ] as const;
+// Publish only attributed quotes with a link to the original post.
+const communityQuotes: { locale: SiteLocale; author: string; quote: string; url: string }[] = [];
+function Community({ locale }: { locale: SiteLocale }) {
+  const quotes = communityQuotes.filter((item) => item.locale === locale);
+  if (!quotes.length) return null;
   return (
-    <ul className="landing-flow">
-      {entries.map(([[title, body], Diagram]) => (
-        <li key={title}>
-          <div className="flow-diagram" aria-hidden="true">
-            <Diagram />
-          </div>
-          <h3>{title}</h3>
-          <p>{body}</p>
-        </li>
+    <section id="community" className="landing-community">
+      <header>
+        <h2>{LANDING_COPY[locale].community}</h2>
+      </header>
+      {quotes.map(({ author, quote, url }) => (
+        <figure key={url}>
+          <blockquote>{quote}</blockquote>
+          <figcaption>
+            <a className="landing-text-link" href={url}>
+              {author}
+              <ArrowRight size={16} />
+            </a>
+          </figcaption>
+        </figure>
       ))}
-    </ul>
+    </section>
   );
 }
 
@@ -526,9 +519,17 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
             <Dispatch locale={locale} />
           </Feature>
-          <Handoff locale={locale} language={language} />
-          <FeatureRail copy={t.workflow} language={language} />
-          <AgentWorkflow locale={locale} />
+          <MobileApp copy={t} language={language} />
+          <FeatureExplorer
+            copy={t.workflow}
+            language={language}
+            diagrams={{
+              worktrees: <BranchDiagram />,
+              roles: <RoleDiagram />,
+              checks: <ChecksDiagram />,
+            }}
+          />
+          <Community locale={locale} />
         </div>
         <section className="landing-close">
           <img

@@ -4,6 +4,7 @@ import { SiteAnchor } from '@site/components/site-anchor';
 import { SITE_LOCALE_META, type SiteLocale } from '@site/src/site-pages/shared';
 
 import { Download, ExternalLink } from 'lucide-react';
+import { GOOGLE_PLAY_URL } from './landing-platform-download';
 import { PlatformIcon } from './platform-icon';
 import { useEffect, useMemo, useState } from 'react';
 
@@ -49,7 +50,6 @@ const APP_STORE_HREF_EN = 'https://apps.apple.com/us/app/lody-run-code-agent-any
 const APP_STORE_HREF_ZH =
   'https://apps.apple.com/cn/app/lody-%E9%9A%8F%E6%97%B6%E9%9A%8F%E5%9C%B0%E8%BF%90%E8%A1%8C-code-agent/id6761373528';
 const IOS_NATIVE_TESTFLIGHT_HREF = 'https://testflight.apple.com/join/unptfXM3';
-const GOOGLE_PLAY_HREF = 'https://play.google.com/store/apps/details?id=ai.lody.android';
 
 type DownloadCopy = {
   title: string;
@@ -439,7 +439,7 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         downloads: [
           {
             label: 'Google Play',
-            href: GOOGLE_PLAY_HREF,
+            href: GOOGLE_PLAY_URL,
             action: 'open',
             target: '_blank',
           },

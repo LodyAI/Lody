@@ -1,6 +1,6 @@
 import { makeGlass } from './landing-dispatch-glass';
 
-// Run one story, then leave the report readable until the visitor replays it.
+const reportHoldMs = 3000;
 const duration = 8.9;
 const playbackRate = 1.6;
 const finish = [3.67, 4.26, 4.87];
@@ -63,6 +63,8 @@ export function mountDispatch(host: HTMLDivElement) {
     frame = 0,
     last = 0,
     seconds = 0;
+  let replayTimer: number | undefined;
+  let holdReport = false;
   let disposed = false;
 
   // CSS and WebGL use the same perspective, with the origin at the stage centre.
@@ -154,12 +156,25 @@ export function mountDispatch(host: HTMLDivElement) {
     last = now;
     draw(seconds);
     if (seconds < duration) frame = requestAnimationFrame(render);
+    else sync();
+  }
+  function stop() {
+    cancelAnimationFrame(frame);
+    window.clearTimeout(replayTimer);
+    last = 0;
   }
   function sync() {
-    cancelAnimationFrame(frame);
-    last = 0;
-    if (visible && !document.hidden && width > 0 && height > 0 && !disposed)
+    stop();
+    if (!visible || document.hidden || !width || !height || disposed) return;
+    if (seconds < duration) {
       frame = requestAnimationFrame(render);
+    } else if (!holdReport) {
+      // Leave the report on screen without rendering idle frames.
+      replayTimer = window.setTimeout(() => {
+        seconds = 0;
+        sync();
+      }, reportHoldMs);
+    }
   }
   const viewport = new IntersectionObserver(
     ([entry]) => {
@@ -181,18 +196,20 @@ export function mountDispatch(host: HTMLDivElement) {
     sync();
   });
   const theme = new MutationObserver(() => {
-    if (!visible && width > 0 && height > 0) draw(seconds);
+    if (width > 0 && height > 0) draw(seconds);
     sync();
   });
   function skipOrReplay() {
-    seconds = seconds >= duration ? 0 : duration;
+    // An explicit skip lets the visitor read until they choose Replay.
+    holdReport = seconds < duration;
+    seconds = holdReport ? duration : 0;
     draw(seconds);
     sync();
   }
   function dispose() {
     if (disposed) return;
     disposed = true;
-    cancelAnimationFrame(frame);
+    stop();
     size.disconnect();
     theme.disconnect();
     viewport.disconnect();

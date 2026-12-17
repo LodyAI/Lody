@@ -10,6 +10,7 @@ const MIME_TYPES = {
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
+  '.mp4': 'video/mp4',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.txt': 'text/plain; charset=utf-8',
@@ -78,6 +79,28 @@ export function createStaticHost({ root, port = 4173, host = '127.0.0.1' }) {
       const ext = path.extname(file);
       res.statusCode = 200;
       res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
+      if (ext === '.mp4') {
+        // WebKit probes the first bytes of videos before starting playback.
+        const size = statSync(file).size;
+        res.setHeader('Accept-Ranges', 'bytes');
+        const range = /^bytes=(\d+)-(\d*)$/u.exec(req.headers.range ?? '');
+        if (range) {
+          const start = Number(range[1]);
+          const end = Math.min(Number(range[2] || size - 1), size - 1);
+          if (start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            'Content-Range': `bytes ${start}-${end}/${size}`,
+            'Content-Length': end - start + 1,
+          });
+          createReadStream(file, { start, end }).pipe(res);
+          return;
+        }
+        res.setHeader('Content-Length', size);
+      }
       createReadStream(file).pipe(res);
       return;
     }

@@ -1,7 +1,26 @@
 'use client';
 
-import { Check, Copy, ChevronLeft, ChevronRight, Maximize2, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  Boxes,
+  GitFork,
+  ChartColumn,
+  GitBranch,
+  AtSign,
+  ListChecks,
+  Rocket,
+  Smartphone,
+  Clock,
+  Notebook,
+  Repeat,
+  SlidersHorizontal,
+  Check,
+  Copy,
+  ChevronLeft,
+  ChevronRight,
+  Maximize2,
+  X,
+} from 'lucide-react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useHydrated } from '@tanstack/react-router';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import type { LandingCopy } from './landing-copy';
@@ -45,6 +64,9 @@ const tools = [
   'mcp',
   'repositories',
   'usage',
+  'worktrees',
+  'roles',
+  'checks',
   'automation',
   'mobile',
   'schedule',
@@ -53,10 +75,31 @@ const tools = [
   'genui',
 ] as const;
 
-export function FeatureRail({
+const icons = {
+  mcp: Boxes,
+  repositories: GitFork,
+  usage: ChartColumn,
+  worktrees: GitBranch,
+  roles: AtSign,
+  checks: ListChecks,
+  automation: Rocket,
+  mobile: Smartphone,
+  schedule: Clock,
+  today: Notebook,
+  switching: Repeat,
+  genui: SlidersHorizontal,
+};
+type Tool = (typeof tools)[number];
+function hasDemo(key: Tool) {
+  return key === 'usage' || key === 'genui';
+}
+
+export function FeatureExplorer({
+  diagrams,
   copy,
   language,
 }: {
+  diagrams: Record<'roles' | 'checks' | 'worktrees', ReactNode>;
   language: string;
   copy: LandingCopy['workflow'];
 }) {
@@ -66,9 +109,9 @@ export function FeatureRail({
   const active = index === null ? null : tools[index];
   const { resolvedTheme } = useTheme();
   const light = useHydrated() && resolvedTheme === 'light';
-  const base = (key: (typeof tools)[number]) =>
-    `/landing/${key === 'today' ? '' : 'workflow/'}${key}-${language}`;
-  const src = (key: (typeof tools)[number]) => `${base(key)}${light ? '-light' : ''}.webp`;
+  const base = (key: Tool) => `/landing/${key === 'today' ? '' : 'workflow/'}${key}-${language}`;
+  const src = (key: Tool, extension = 'webp') =>
+    `${base(key)}${light ? '-light' : ''}.${extension}`;
 
   useEffect(() => {
     if (active && !dialog.current?.open) dialog.current?.showModal();
@@ -80,92 +123,88 @@ export function FeatureRail({
     );
   }
 
-  const list = useRef<HTMLUListElement>(null);
-  const [edges, setEdges] = useState({ start: true, end: true });
-  useEffect(() => {
-    const el = list.current!;
-    function sync() {
-      const start = el.scrollLeft <= 1;
-      const end = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
-      setEdges((old) => (old.start === start && old.end === end ? old : { start, end }));
+  function preview(key: Tool, enlarged = false) {
+    if (key === 'roles' || key === 'checks' || key === 'worktrees') {
+      return (
+        <div className="flow-diagram" aria-hidden="true">
+          {diagrams[key]}
+        </div>
+      );
     }
-    sync();
-    const observer = new ResizeObserver(sync);
-    observer.observe(el);
-    el.addEventListener('scroll', sync, { passive: true });
-    return () => {
-      el.removeEventListener('scroll', sync);
-      observer.disconnect();
-    };
-  }, []);
-  function move(direction: number) {
-    const el = list.current!;
-    const [first, second] = el.children;
-    if (!second) return;
-    const step = second.getBoundingClientRect().left - first.getBoundingClientRect().left;
-    if (step <= 0) return;
-    const current = Math.round(el.scrollLeft / step);
-    const count = Math.max(1, Math.round(el.clientWidth / step));
-    el.scrollTo({ left: (current + direction * count) * step });
+    if (enlarged) {
+      return hasDemo(key) ? (
+        <video
+          controls
+          playsInline
+          muted
+          autoPlay
+          src={src(key, 'mp4')}
+          poster={src(key)}
+          aria-label={copy[key][0]}
+        />
+      ) : (
+        <img key={key} src={src(key)} alt={copy[key][0]} />
+      );
+    }
+    return (
+      <a
+        href={hasDemo(key) ? src(key, 'mp4') : src(key)}
+        aria-haspopup="dialog"
+        aria-label={hasDemo(key) ? copy[key][0] : copy[key][0] + ' — ' + copy.inspect}
+        onClick={(event) => {
+          if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey ||
+            !dialog.current?.showModal
+          )
+            return;
+          event.preventDefault();
+          setIndex(tools.indexOf(key));
+        }}
+      >
+        <ThemedCapture base={base(key)} />
+        <Maximize2 size={17} aria-hidden="true" />
+      </a>
+    );
   }
   return (
     <section className="landing-tools" id="workflow" aria-labelledby="workflow-title">
-      <header>
-        <h2 id="workflow-title">{title}</h2>
-        <div hidden={edges.start && edges.end}>
-          <button
-            type="button"
-            aria-label={previous}
-            aria-controls="workflow-list"
-            disabled={edges.start}
-            onClick={() => move(-1)}
-          >
-            <ChevronLeft size={20} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            aria-label={next}
-            aria-controls="workflow-list"
-            disabled={edges.end}
-            onClick={() => move(1)}
-          >
-            <ChevronRight size={20} aria-hidden="true" />
-          </button>
-        </div>
-      </header>
-      <ul ref={list} id="workflow-list" tabIndex={0} aria-labelledby="workflow-title">
+      <h2 id="workflow-title">{title}</h2>
+      <ul
+        id="workflow-list"
+        aria-labelledby="workflow-title"
+        style={{ gridTemplateRows: 'repeat(' + tools.length + ',auto)' }}
+      >
         {tools.map((key, i) => {
+          const Icon = icons[key];
           const [heading, body] = copy[key];
           return (
             <li key={key}>
-              <a
-                href={src(key)}
-                aria-haspopup="dialog"
-                onClick={(event) => {
-                  if (
-                    event.metaKey ||
-                    event.ctrlKey ||
-                    event.shiftKey ||
-                    event.altKey ||
-                    !dialog.current?.showModal
-                  )
-                    return;
-                  event.preventDefault();
-                  setIndex(i);
+              <input
+                className="sr-only"
+                id={'tool-' + key}
+                name="landing-tool"
+                type="radio"
+                defaultChecked={i === 0}
+                onChange={(event) => {
+                  const label = event.currentTarget.labels?.[0];
+                  if (label && label.getBoundingClientRect().top < 90)
+                    label.scrollIntoView({ block: 'start' });
                 }}
-              >
+              />
+              <label htmlFor={'tool-' + key}>
+                <Icon size={18} aria-hidden="true" />
+                {heading}
+              </label>
+              <div className="tool-stage">
                 <div className="tool-shot" data-feature={key}>
-                  <ThemedCapture base={base(key)} />
+                  {preview(key)}
                 </div>
-                <h3>
-                  <span>
-                    {heading}
-                    <span className="sr-only"> — {copy.inspect}</span>
-                  </span>
-                  <Maximize2 size={16} aria-hidden="true" />
-                </h3>
+                <h3>{heading}</h3>
                 <p>{body}</p>
-              </a>
+              </div>
             </li>
           );
         })}
@@ -179,6 +218,7 @@ export function FeatureRail({
           if (event.target === event.currentTarget) dialog.current?.close();
         }}
         onKeyDown={(event) => {
+          if (event.target instanceof HTMLVideoElement) return;
           if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
             event.preventDefault();
             step(event.key === 'ArrowLeft' ? -1 : 1);
@@ -206,7 +246,7 @@ export function FeatureRail({
               </button>
             </div>
             <div className="tool-detail" aria-live="polite" aria-atomic="true">
-              <img key={active} src={src(active)} alt={copy[active][0]} />
+              {preview(active, true)}
               <h3 id="tool-title">{copy[active][0]}</h3>
               <p>{copy[active][1]}</p>
             </div>

@@ -1,3 +1,5 @@
+import { GITHUB_REPO_URL } from '@site/lib/github';
+import { GithubMark } from './github-mark';
 import { Download } from 'lucide-react';
 import { PlatformIcon } from './platform-icon';
 import { useEffect, useState } from 'react';
@@ -24,20 +26,34 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
 
   return (
     <div className="landing-downloads">
-      <SiteAnchor
-        className="landing-button"
-        href={primary.href}
-        title={hero ? undefined : primary.label}
-        download={primary.download}
-        {...(primary.external ? { target: '_blank', rel: 'noreferrer' } : {})}
-      >
-        {primary.key === 'browser' ? (
-          <Download aria-hidden="true" size={18} />
-        ) : (
-          <PlatformIcon platform={primary.key} />
+      <div className="landing-downloads__actions">
+        <SiteAnchor
+          className="landing-button"
+          href={primary.href}
+          title={hero ? undefined : primary.label}
+          download={primary.download}
+          {...(primary.external ? { target: '_blank', rel: 'noreferrer' } : {})}
+        >
+          {primary.key === 'browser' ? (
+            <Download aria-hidden="true" size={18} />
+          ) : (
+            <PlatformIcon platform={primary.key} />
+          )}
+          {hero ? primary.label : t.download}
+        </SiteAnchor>
+        {hero && (
+          <a
+            className="landing-button landing-source"
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={t.github}
+          >
+            <GithubMark />
+            GitHub
+          </a>
         )}
-        {hero ? primary.label : t.download}
-      </SiteAnchor>
+      </div>
       <div className="landing-downloads__more">
         {primary.key !== 'browser' && (
           <SiteAnchor href={allPlatforms.href}>{t.otherPlatforms}</SiteAnchor>

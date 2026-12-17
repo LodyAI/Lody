@@ -1931,7 +1931,8 @@ function MaybeQueueEdit({
 type SharedProjectExample = {
   history: SessionHistoryParsed[];
   authors: typeof usersById;
-  tabTitle: string;
+  tabTitle?: string;
+  deliveryNote?: ReactNode;
   machine: string;
   changes: { add: number; del: number };
   pr: SessionPullRequestMeta;
@@ -2726,7 +2727,11 @@ export function SessionConversationStoryHarness({
                         <SessionTabBar
                           variant="session"
                           parentSession={session}
-                          childSessions={shareImage ? [] : [childSession]}
+                          childSessions={
+                            shareImage || (sharedExample && !sharedExample.tabTitle)
+                              ? []
+                              : [childSession]
+                          }
                           draftTabs={[]}
                           archivedChildSessions={[]}
                           activeTabSessionId={session.id}
@@ -2791,6 +2796,7 @@ export function SessionConversationStoryHarness({
                               <div hidden={selection.active}>
                                 {/* Mirrors the production info bar (cluster + stage)
                               glued above the composer — desktop AND mobile. */}
+                                {sharedExample?.deliveryNote}
                                 <StoryInfoBar
                                   session={session}
                                   sharedExample={sharedExample}

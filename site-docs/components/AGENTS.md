@@ -37,13 +37,15 @@ Screenshot notes live in
 - Only the machine picker and parent session report tilt toward the mouse.
   Keep touch scrolling native and never request motion sensors. Render the
   complete report in HTML. Load the glass renderer on viewport entry. Draw
-  the picker on demand and play the session animation once. Keep the hero
-  light idle-loaded. Pause animations offscreen and preserve a static view
+  the picker on demand. Loop the session animation after a three-second
+  report hold. An explicit skip holds the report until replay.
+  Keep the hero light idle-loaded. Pause animations offscreen and preserve a static view
   on failure, reduced motion or data saving.
 - The hero and closing section share `landing-hero-download.tsx` and
   `landing-platform-download.ts`. The unhydrated primary link opens the
   localized all-platform page. Keep one download action, with other platforms
-  and Intel Mac as text links. GitHub stays in the header. Keep the Web App,
+  and Intel Mac as text links. Link to GitHub in the header and beside
+  the hero download. Keep the Web App,
   X and Discord links in the footer, and the install command at `#connect`.
 - Featured agent marks follow the order of `BUILTIN_OPTIONS` in the
   product's Agent settings. Change the selection in

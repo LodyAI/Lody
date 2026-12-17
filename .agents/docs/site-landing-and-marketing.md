@@ -39,15 +39,14 @@ hydration. The machine picker uses transparent Storybook captures with
 sample data in both themes. A parent chat dispatches three
 sub-conversations to Codex, Claude Code and DeepSeek Harness on separate
 machines, flags a Windows startup regression and marks them settled.
-The scrollable feature list starts with MCP integrations, GitHub and GitLab
-repositories, and team usage. GenUI comes last. The list works without
-JavaScript. The team section pairs screenshots of a shared
-conversation with a localized Browser preview of a teammate annotating a chart.
-Three inline diagrams show worktrees, custom agents and Git checks.
-The closing download links
-lead to the platform downloads and plan comparison. Each tool links to
-a lazy-loaded product screenshot. After hydration, the arrows page through the
-list and the links open a native dialog with keyboard navigation.
+The mobile section continues the Windows example in a native iOS capture.
+The feature list starts with MCP integrations,
+GitHub and GitLab repositories, then team usage. GenUI comes last. Native
+radio controls switch between screenshots, diagrams and video posters even
+before hydration. Opening a preview loads the selected media in a dialog
+with keyboard navigation. Community quotes appear only for locales that
+have attributed quotes with source links in `landing.tsx`.
+The closing download links lead to platform downloads and plan comparison.
 
 On capable desktops the hero loads one WebGL canvas after load and idle.
 `landing-light.ts` builds a repeating slope texture once and filters fine
@@ -55,16 +54,19 @@ reflections at the canvas resolution. The renderer follows the GenUI controls,
 targets 30 fps and pauses when both views are offscreen or the tab is hidden.
 Keep the compressed first frame in sync with the shader. Reduced motion, data
 saving and constrained hardware keep it still. Only the top of the page has
-a water surface. The feature sections and footer share one solid background.
-The closing logo has a small, local glow.
+a water surface. The feature sections keep a solid background. Static CSS
+gradients shine up from below the footer, with the same fine grain as the
+header to soften color bands. The light needs no extra images or rendering
+loop and stays behind the closing links in both themes.
 
 The previous homepage used a full-screen three.js point cloud, a terrain worker
 and scripted previews after the hero. Deferring those imports reduced contention
 for the first paint but still meant transferring a second renderer before the
 visitor could see the product. The machine picker and cross-platform report
 load their shared glass renderer on viewport entry. The picker draws once
-per size and theme. The report pauses offscreen, plays once and offers
-replay. A mouse can lift the near edge of either panel. CSS preserves both
+per size and theme. The report pauses offscreen and loops after three seconds
+on the result. Skipping holds the result until manual replay. A mouse can lift
+the near edge of either panel. CSS preserves both
 surfaces without scripting, with reduced motion or data saving, or on WebGL
 failure.
 The [capture guide](../../site-docs/context/landing-demos.md) covers refreshing

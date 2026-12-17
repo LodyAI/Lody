@@ -33,7 +33,7 @@ builds to `site-docs/out/client`. Binding rules live in
   for `/api/billing/public-promo`.
 - `components/landing-hero-download.tsx` renders a single download action in
   the hero and closing section. Unknown platforms open the localized download
-  page. GitHub stays in the top navigation. The footer links to the Web App,
+  page. The hero also links to the same GitHub repository as the top navigation. The footer links to the Web App,
   X and Discord.
 - `components/article-content.tsx` imports the browser MDX collections during
   article loading. `components/docs-page.tsx` renders the docs layout. The
@@ -65,6 +65,13 @@ do not move the screenshot. Check both themes and both screenshot shapes with
 the [capture and review guide](context/landing-demos.md). The
 [marketing internals](../.agents/docs/site-landing-and-marketing.md) describe
 when the optional hero and glass renderers load.
+
+The mobile section uses static QR codes in `public/landing/`. When a store
+URL changes in `components/landing-platform-download.ts`, regenerate the
+matching `app-store.svg`, `app-store-cn.svg` or `google-play.svg` with
+`qrcode` (version 5, correction M, four-module margin, dark #101419 on white).
+The 135 px display size gives each module three pixels. Decode screenshots in
+Chromium and WebKit and compare the results with the links, including `/zh/`.
 
 ## Updating screenshots and blog covers
 

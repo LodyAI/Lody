@@ -108,8 +108,8 @@ html.light .site-frame {
   @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .site-frame .site-nav[data-glass] {
       background-color: hsl(var(--landing-surface-1) / 0.52);
-      -webkit-backdrop-filter: blur(24px) saturate(1.6);
-      backdrop-filter: blur(24px) saturate(1.6);
+      -webkit-backdrop-filter: blur(18px) saturate(1.2);
+      backdrop-filter: blur(18px) saturate(1.2);
     }
     html.light .site-frame .site-nav[data-glass] {
       background-color: #ffffff91;
@@ -186,7 +186,7 @@ html.light .site-frame {
 }
 
 .landing-hero {
-  --landing-intro-top: clamp(82px, 40vh - 268px, 150px);
+  --landing-intro-top: clamp(106px, 23svh - 51px, 210px);
   position: relative;
   isolation: isolate;
   text-align: center;
@@ -194,7 +194,7 @@ html.light .site-frame {
 
 .landing-hero__intro {
   position: relative;
-  padding: var(--landing-intro-top) 20px clamp(24px, 3vh, 40px);
+  padding: var(--landing-intro-top) 20px clamp(44px, 8svh, 92px);
 }
 
 .landing-ribbon {
@@ -302,7 +302,7 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::after {
 
 .landing-hero__lead {
   max-width: 650px;
-  margin: 18px auto 0;
+  margin: 26px auto 0;
   font-size: clamp(17px, 1.38vw, 20px);
   letter-spacing: -0.008em;
   font-weight: 400;
@@ -325,6 +325,18 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::after {
   flex-direction: column;
   align-items: center;
   margin-top: 26px;
+}
+
+.landing-hero .landing-downloads {
+  margin-top: 34px;
+}
+
+.landing-downloads__actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 14px;
+  max-width: 100%;
 }
 
 .landing-button {
@@ -363,8 +375,25 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::after {
     0 0 25px hsl(var(--landing-ink) / 0.13);
 }
 
+.landing-source {
+  color: hsl(var(--landing-ink));
+  border-color: hsl(var(--landing-ink) / 0.15);
+  background: hsl(var(--landing-surface-1) / 0.58);
+  box-shadow: inset 0 1px 0 #ffffff0a;
+  transition: background-color 160ms;
+}
+.landing-source:hover {
+  background-color: hsl(var(--landing-surface-2) / 0.86);
+  box-shadow: none;
+}
+.landing-source svg {
+  width: 20px;
+  height: 20px;
+}
+
 .landing-downloads__more {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   min-height: 24px;
@@ -507,9 +536,9 @@ html:not(.light) .landing-window picture[data-theme='light'] {
     min(2.7vw, 36px) 0 #00ca4e;
 }
 
-@media (max-height: 800px) and (min-width: 769px) {
-  .landing-hero {
-    --landing-intro-top: 88px;
+@media (max-height: 700px) and (min-width: 769px) {
+  .landing-hero__intro {
+    padding-bottom: 36px;
   }
 
   .landing-hero__title {
@@ -521,7 +550,7 @@ html:not(.light) .landing-window picture[data-theme='light'] {
     margin-top: 16px;
   }
 
-  .landing-downloads {
+  .landing-hero .landing-downloads {
     margin-top: 24px;
   }
 }
@@ -561,10 +590,10 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   }
 
   .landing-hero {
-    --landing-intro-top: 83px;
+    --landing-intro-top: clamp(86px, 14svh, 132px);
   }
 
-  .landing-downloads {
+  .landing-hero .landing-downloads {
     margin-top: 26px;
   }
 
@@ -601,12 +630,13 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 
 @media (max-width: 620px) {
   .landing-hero__intro {
-    padding-bottom: 21px;
+    padding-bottom: clamp(32px, 5.8svh, 56px);
     padding-inline: 16px;
   }
 
   .landing-hero__lead {
     font-size: clamp(15px, 4.3vw, 16px);
+    margin-top: 20px;
     max-width: 410px;
     line-height: 1.48;
   }
@@ -619,10 +649,15 @@ html:not(.light) .landing-window picture[data-theme='light'] {
     font-size: clamp(14px, 4.05vw, 16px);
   }
 
-  .landing-hero .landing-downloads {
-    margin-top: 18px;
+  .landing-hero .landing-downloads__actions {
+    width: min(100%, 364px);
+    gap: 12px;
+    grid-auto-columns: minmax(0, 1fr);
   }
   .landing-hero .landing-button {
+    min-width: 0;
+    padding-inline: 6px;
+    text-wrap: balance;
     height: 44px;
   }
   .landing-hero .landing-downloads__more {
@@ -663,10 +698,6 @@ html:not(.light) .landing-window picture[data-theme='light'] {
 }
 
 @media (max-width: 375px) {
-  .landing-hero {
-    --landing-intro-top: 76px;
-  }
-
   .landing-button {
     font-size: 13px;
     padding-inline: 10px;
