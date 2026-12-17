@@ -43,6 +43,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+hex.workspace = true
 lody-engine.workspace = true
 loro.workspace = true
 tempfile.workspace = true

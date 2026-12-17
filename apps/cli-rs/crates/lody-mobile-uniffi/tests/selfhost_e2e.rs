@@ -1,14 +1,18 @@
 //! Tier-2 mobile end-to-end test against the single authoritative self-host backend
 //! (`apps/cli-rs/parity-e2e/mobile-selfhost-server.mts --split-origins`): real HTTPS
 //! Convex / Site / Streams origins, real sqlite-riverrun, real `lody` daemon and
-//! `lody-scripted-acp`, driven only through the exported UniFFI surface.
+//! `lody-scripted-acp`, driven through the production mobile client.
 //!
 //! `selfhost_e2e` owns the server process and re-runs this binary's ignored
-//! `selfhost_journey` with `SSL_CERT_FILE` pointing at the server's dev CA, because the
-//! production client trusts only platform roots. Missing Node or `pnpm install` output
-//! fails with a diagnostic instead of skipping. `LODY_SELFHOST_NODE` overrides `node`.
+//! `selfhost_journey` with `SSL_CERT_FILE` pointing at the server's dev CA for Streams.
+//! Apple control and RPC clients also need the CA passed explicitly. Missing Node or
+//! `pnpm install` output fails the test. `LODY_SELFHOST_NODE` overrides `node`.
 #![allow(clippy::disallowed_methods)]
 
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
     MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig, MobileTodayCommand,
@@ -242,12 +246,16 @@ impl Env {
         })
     }
 
-    fn open(&self, dir: &str, events: &Arc<Events>) -> Arc<MobileLodyClient> {
-        let client = open_mobile_lody_client_production(MobileProductionConfig {
+    fn data_dir(&self) -> PathBuf {
+        self.data.path().join("rust-repo")
+    }
+
+    fn config(&self, read_only_offline: bool) -> MobileProductionConfig {
+        MobileProductionConfig {
             server_id: String::new(),
-            base_data_dir: self.data.path().join(dir).to_string_lossy().into_owned(),
+            base_data_dir: self.data_dir().to_string_lossy().into_owned(),
             initial_workspace_id: None,
-            read_only_offline: false,
+            read_only_offline,
             instance_id: self.instance_id.clone(),
             control_api_url: self.url("convexUrl"),
             auth_issuer_url: self.url("siteUrl"),
@@ -258,7 +266,20 @@ impl Env {
                     .expect("uid")
                     .into(),
             ),
-        })
+        }
+    }
+
+    fn open(&self, events: &Arc<Events>, read_only_offline: bool) -> Arc<MobileLodyClient> {
+        let config = self.config(read_only_offline);
+        let client = if cfg!(target_vendor = "apple") && !read_only_offline {
+            // Apple's platform verifier ignores SSL_CERT_FILE for auth, control and RPC.
+            lody_mobile_uniffi::open_mobile_lody_client_with_ca(
+                config,
+                Some(self.url("caCertPath").into()),
+            )
+        } else {
+            open_mobile_lody_client_production(config)
+        }
         .expect("open production client");
         client
             .start(
@@ -284,13 +305,104 @@ fn call(client: &MobileLodyClient, method: &str, params: Value) -> Value {
     serde_json::from_str(&raw).expect("reply json")
 }
 
-fn e2ee(client: &MobileLodyClient, ws: &str, action: &str) -> Value {
-    let cmd = json!({ "schemaVersion": 1, "command": {
-        "domain": "e2ee", "action": action, "workspace_id": ws, "payload": {} } });
+fn command(client: &MobileLodyClient, command: Value) -> Value {
+    let cmd = json!({ "schemaVersion": 1, "command": command });
     let raw = client
         .execute_json(cmd.to_string())
-        .unwrap_or_else(|e| panic!("e2ee {action} failed: {e:?}"));
-    serde_json::from_str::<Value>(&raw).expect("e2ee reply")["reply"]["data"].clone()
+        .unwrap_or_else(|e| panic!("{} {} failed: {e:?}", command["domain"], command["action"]));
+    serde_json::from_str::<Value>(&raw).expect("command reply")["reply"]["data"].take()
+}
+
+fn scan_namespaces(
+    dir: &Path,
+    phase: &str,
+    plain_ws: &str,
+    encrypted_ws: &str,
+    nonce: &str,
+    secrets: [(&str, &str); 2],
+) {
+    let plain = format!("ns_{}.sqlite3", hex::encode(plain_ws));
+    let encrypted = format!("ns_{}.sqlite3", hex::encode(encrypted_ws));
+    let mut needles = Vec::new();
+    for (label, text) in secrets {
+        needles.push((label, "utf8", text.to_owned()));
+        needles.push((label, "hex", hex::encode(text)));
+        needles.push((label, "HEX", hex::encode_upper(text)));
+        // A canary may be embedded in a larger Base64 payload. Match full triples at
+        // all three alignments so surrounding bytes and padding cannot hide it.
+        for offset in 0..3 {
+            let bytes = &text.as_bytes()[offset..];
+            let triples = &bytes[..bytes.len() / 3 * 3];
+            let standard = STANDARD_NO_PAD.encode(triples);
+            let url = URL_SAFE_NO_PAD.encode(triples);
+            if url != standard {
+                needles.push((label, "base64url", url));
+            }
+            needles.push((label, "base64", standard));
+        }
+    }
+    let mut databases = 0;
+    let mut wals = 0;
+    let mut shms = 0;
+    let mut scanned = 0;
+    let mut encrypted_wal_bytes = 0;
+    let mut controls = 0;
+    let mut leaks = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("mobile namespaces") {
+        let path = entry.expect("namespace entry").path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("namespace filename");
+        if !name.starts_with("ns_") {
+            continue;
+        }
+        let db = name
+            .strip_suffix("-wal")
+            .or_else(|| name.strip_suffix("-shm"))
+            .unwrap_or(name);
+        if !db.ends_with(".sqlite3") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read namespace file");
+        scanned += bytes.len();
+        if name.ends_with("-wal") {
+            wals += 1;
+            if db == encrypted {
+                encrypted_wal_bytes = bytes.len();
+            }
+        } else if name.ends_with("-shm") {
+            shms += 1;
+        } else {
+            databases += 1;
+        }
+        if db == plain {
+            controls += bytes
+                .windows(nonce.len())
+                .filter(|w| *w == nonce.as_bytes())
+                .count();
+        }
+        for (label, encoding, needle) in &needles {
+            if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                leaks.push((name.to_owned(), label, encoding));
+            }
+        }
+    }
+    println!(
+        "R19 {phase}: db={databases} wal={wals} shm={shms} bytes={scanned} plaintext_control_hits={controls} encrypted_canary_hits={}",
+        leaks.len()
+    );
+    assert!(leaks.is_empty(), "R19 plaintext leaks: {leaks:?}");
+    if phase == "live" {
+        assert!(
+            encrypted_wal_bytes > 0,
+            "scan missed the live encrypted WAL"
+        );
+    }
+    for db in [plain, encrypted] {
+        assert!(dir.join(db).metadata().expect("workspace database").len() > 0);
+    }
+    assert!(controls > 0, "plaintext prompt absent from its namespace");
 }
 
 #[test]
@@ -352,11 +464,15 @@ fn selfhost_journey() {
     assert_eq!(status, 200, "{signed_in}");
     env.token = signed_in["token"].as_str().expect("token").into();
 
-    // Canaries: the E2EE secret must never reach the wire; the plaintext prompt nonce must,
-    // which proves the audit actually observes this client's traffic.
-    let secret = format!("selfhost-secret-{}", std::process::id());
+    // Seeing the plaintext nonce proves that the wire audit observes this client's traffic.
+    let today = format!("selfhost-today-{}", std::process::id());
+    let chat = format!("selfhost-chat-{}", std::process::id());
     let nonce = format!("selfhost-nonce-{}", std::process::id());
-    for (label, text) in [("e2ee-secret", &secret), ("plaintext-control", &nonce)] {
+    for (label, text) in [
+        ("e2ee-today", &today),
+        ("e2ee-chat", &chat),
+        ("plaintext-control", &nonce),
+    ] {
         let canary = json!({ "label": label, "text": text });
         let (status, _) = env.send(
             env.http
@@ -368,7 +484,7 @@ fn selfhost_journey() {
 
     // 2. Plaintext workspace: pin, catalog from the real daemon, and a scripted-acp round trip.
     let events = Arc::new(Events::default());
-    let client = env.open("device-a", &events);
+    let client = env.open(&events, false);
     let ws = env.url("workspaceId");
     let machine = env.url("machineId");
     client
@@ -453,7 +569,7 @@ fn selfhost_journey() {
     let unpinned = preview_status("ws-never-pinned", "unpinned").expect_err("unpinned workspace");
     assert_eq!(unpinned.kind, PortErrorKind::Forbidden);
 
-    // 3. E2EE: create, ledger sync, attach via a content grant, encrypted Today, attachments.
+    // 3. E2EE: create, ledger sync, attach via a content grant, chat, Today and attachments.
     let created = call(
         &client,
         "e2eeCreateWorkspace",
@@ -468,7 +584,10 @@ fn selfhost_journey() {
         call(&client, "e2eeStatus", json!({ "workspaceId": ews }))["state"],
         "unlocked"
     );
-    e2ee(&client, &ews, "sync_ledger");
+    command(
+        &client,
+        json!({"domain": "e2ee", "action": "sync_ledger", "workspace_id": ews}),
+    );
     attach(&client, &events, &ews, 2);
     events.wait_event("encrypted workspace attached", 0, |e| {
         e.contains("WorkspaceAttached") && e.contains(&ews) && e.contains("Encrypted")
@@ -477,13 +596,30 @@ fn selfhost_journey() {
         .as_str()
         .expect("uid")
         .to_string();
+    // The daemon belongs only to the plaintext workspace. Send a queued turn through
+    // the encrypted session document and sync it without granting the daemon access.
+    let encrypted_sid = "1fd1dd6c-54cd-4d70-84d1-792299f014f5";
+    command(
+        &client,
+        json!({
+            "domain": "session", "action": "create", "workspace_id": ews, "session_id": encrypted_sid,
+            "payload": {"title": "Encrypted chat"}
+        }),
+    );
+    command(
+        &client,
+        json!({
+            "domain": "session", "action": "send_message", "workspace_id": ews, "session_id": encrypted_sid,
+            "turn_id": "encrypted-turn", "payload": {"prompt": chat, "userId": user}
+        }),
+    );
     let date = "2026-12-16";
     client
         .today_open_page(ews.clone(), user.clone(), date.into(), None)
         .expect("open encrypted Today");
     let from = events.len();
     let insert = MobileTodayCommand::InsertFirst {
-        text: Some(secret.clone()),
+        text: Some(today.clone()),
         parent_id: None,
     };
     let written = client
@@ -498,7 +634,7 @@ fn selfhost_journey() {
         .e2ee_attachment_token(ews.clone())
         .expect("attachment grant");
     assert!(!grant.trim().is_empty());
-    let body = [secret.as_bytes(), &[7u8; 4096]].concat();
+    let body = [today.as_bytes(), &[7u8; 4096]].concat();
     let sealed = seal_encrypted_attachment(
         ews.clone(),
         sid.into(),
@@ -508,7 +644,7 @@ fn selfhost_journey() {
         body.clone(),
     )
     .expect("seal attachment");
-    let leaks = |c: &[u8]| c.windows(secret.len()).any(|w| w == secret.as_bytes());
+    let leaks = |c: &[u8]| c.windows(today.len()).any(|w| w == today.as_bytes());
     assert!(sealed.chunks.iter().all(|c| !leaks(&c.ciphertext)));
     let (manifest, chunks) = (sealed.manifest_json, sealed.chunks);
     let opened =
@@ -517,26 +653,28 @@ fn selfhost_journey() {
     let rebound = open_encrypted_attachment(ews.clone(), "other-session".into(), manifest, chunks);
     assert!(rebound.is_err(), "attachment AAD must bind the session");
 
-    // 4. Lifecycle: the repo lock is held while running and released by stop().
+    // 4. Scan while the WAL is live and after suspension checkpoints the databases.
+    let sync = command(
+        &client,
+        json!({"domain": "workspace", "action": "sync", "workspace_id": ews}),
+    );
+    assert_eq!(sync["blockedRooms"], 0, "{sync}");
+    let scan = |phase| {
+        scan_namespaces(
+            &env.data_dir().join("repo/namespaces"),
+            phase,
+            &ws,
+            &ews,
+            &nonce,
+            [("chat", &chat), ("today", &today)],
+        )
+    };
+    scan("live");
     client.suspend(5_000).expect("suspend");
+    scan("suspended");
     client.resume().expect("resume");
     client.trim_memory(1, 1).expect("trim");
-    let second = open_mobile_lody_client_production(MobileProductionConfig {
-        base_data_dir: env
-            .data
-            .path()
-            .join("device-a")
-            .to_string_lossy()
-            .into_owned(),
-        server_id: String::new(),
-        initial_workspace_id: None,
-        read_only_offline: false,
-        instance_id: env.instance_id.clone(),
-        control_api_url: convex.clone(),
-        auth_issuer_url: site.clone(),
-        streams_sync_url: None,
-        user_id: None,
-    });
+    let second = open_mobile_lody_client_production(env.config(false));
     assert!(
         second.is_err(),
         "a second open must fail while the first client holds the lock"
@@ -544,30 +682,61 @@ fn selfhost_journey() {
     client.stop().expect("stop");
     drop(client);
 
-    // 5. Cold restart: persisted pin + keychain unlock restore the encrypted Today entry.
-    let events = Arc::new(Events::default());
-    let client = env.open("device-a", &events);
-    e2ee(&client, &ews, "unlock");
-    assert_eq!(
-        call(&client, "e2eeStatus", json!({ "workspaceId": ews }))["state"],
-        "unlocked"
-    );
-    let page = client
-        .today_open_page(ews.clone(), user, date.into(), None)
-        .expect("reopen encrypted Today");
-    assert!(
-        page.visible.iter().any(|row| row.text == secret),
-        "{:?}",
-        page.visible
-    );
-    let downgrade = client.verify_plaintext_workspace(ews);
-    assert!(
-        downgrade.is_err(),
-        "the persisted encrypted pin must block a plaintext downgrade"
-    );
-    client.stop().expect("stop after restart");
+    // 5. First prove local recovery offline. Then keep custody and pins but set aside
+    // the closed repo so the same device must download the encrypted documents.
+    for offline in [true, false] {
+        if !offline {
+            std::fs::rename(
+                env.data_dir().join("repo"),
+                env.data.path().join("saved-repo"),
+            )
+            .expect("set aside closed local repo");
+        }
+        let events = Arc::new(Events::default());
+        let client = env.open(&events, offline);
+        command(
+            &client,
+            json!({"domain": "e2ee", "action": "unlock", "workspace_id": ews}),
+        );
+        assert_eq!(
+            call(&client, "e2eeStatus", json!({ "workspaceId": ews }))["state"],
+            "unlocked"
+        );
+        if !offline {
+            attach(&client, &events, &ews, 1);
+        }
+        let session = |workspace: &str, session: &str| {
+            command(
+                &client,
+                json!({
+                    "domain": "session", "action": "get", "workspace_id": workspace, "session_id": session
+                }),
+            )
+        };
+        assert_eq!(session(&ews, encrypted_sid)["doc"]["mq"][0]["task"], chat);
+        let page = client
+            .today_open_page(ews.clone(), user.clone(), date.into(), None)
+            .expect("reopen encrypted Today");
+        assert!(
+            page.visible.iter().any(|row| row.text == today),
+            "missing Today canary (offline={offline})"
+        );
+        if offline {
+            let plain = session(&ws, sid);
+            assert!(
+                plain["doc"]
+                    .to_string()
+                    .contains(&format!("Echo: Mobile selfhost turn [{nonce}]"))
+            );
+        }
+        assert!(
+            client.verify_plaintext_workspace(ews.clone()).is_err(),
+            "the persisted encrypted pin must block a plaintext downgrade"
+        );
+        client.stop().expect("stop after restart");
+    }
 
-    // 6. Wire canary: the plaintext control was seen, the E2EE secret never was.
+    // 6. Wire canary: the plaintext control was seen, the E2EE canaries never were.
     let violations = env.violations();
     let labels: Vec<_> = violations
         .as_array()
@@ -580,7 +749,7 @@ fn selfhost_journey() {
         "audit saw no client traffic"
     );
     assert!(
-        labels.iter().all(|l| *l != "e2ee-secret"),
+        labels.iter().all(|l| *l == "plaintext-control"),
         "E2EE plaintext leaked: {violations}"
     );
 }
