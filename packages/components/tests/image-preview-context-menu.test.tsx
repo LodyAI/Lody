@@ -407,6 +407,30 @@ describe('image preview context menu', () => {
     expect(document.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
   });
 
+  it('leaves no open-animation timer behind when a still-loading viewer unmounts', async () => {
+    vi.useFakeTimers();
+    root = createRoot(container!);
+    await act(async () => {
+      root!.render(
+        <ZoomableImageViewer
+          open
+          onClose={() => {}}
+          images={[{ key: 'loading', src: undefined }]}
+          index={0}
+        />
+      );
+    });
+    expect(document.querySelector('.PhotoView__PhotoBox')).not.toBeNull();
+
+    act(() => root!.unmount());
+    root = undefined;
+    // The focus manager returns focus to the opener on the next frame.
+    act(() => vi.advanceTimersToNextFrame());
+
+    // A leftover callback fires after jsdom teardown as `window is not defined`.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('exports data: URLs directly without calling fetch (Electron connect-src CSP)', async () => {
     vi.stubGlobal('Blob', NodeBlob);
     const dataUrl = `data:image/png;base64,${Buffer.from(PNG_BYTES).toString('base64')}`;

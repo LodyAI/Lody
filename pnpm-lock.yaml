@@ -235,7 +235,7 @@ patchedDependencies:
     hash: 58ba9bd9f128950c089b87f6fabc0d9d74013e7b3d023983303d48cf1b8c4c19
     path: patches/pdfjs-dist@6.3.289.patch
   react-photo-view@1.2.7:
-    hash: 4ce33a84c4b7ec187b3cdd636a84064e6f7621f214bdbcf51946074d24322f59
+    hash: 976252d7c36f43db6645bda57ba1d3a76f863a711cf227cca45db12082ab8896
     path: patches/react-photo-view@1.2.7.patch
   remend@1.3.0:
     hash: 1dca30d74402e3a26ca417addef5ccc4f7b566116a0604122b032aa9744fa00c
@@ -1742,7 +1742,7 @@ importers:
         version: 10.1.0(@types/react@19.2.17)(react@19.2.0)
       react-photo-view:
         specifier: ^1.2.7
-        version: 1.2.7(patch_hash=4ce33a84c4b7ec187b3cdd636a84064e6f7621f214bdbcf51946074d24322f59)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
+        version: 1.2.7(patch_hash=976252d7c36f43db6645bda57ba1d3a76f863a711cf227cca45db12082ab8896)(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
       react-resizable-panels:
         specifier: ^3.0.3
         version: 3.0.6(react-dom@19.2.0(react@19.2.0))(react@19.2.0)
@@ -27558,7 +27558,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  react-photo-view@1.2.7(patch_hash=4ce33a84c4b7ec187b3cdd636a84064e6f7621f214bdbcf51946074d24322f59)(react-dom@19.2.0(react@19.2.0))(react@19.2.0):
+  react-photo-view@1.2.7(patch_hash=976252d7c36f43db6645bda57ba1d3a76f863a711cf227cca45db12082ab8896)(react-dom@19.2.0(react@19.2.0))(react@19.2.0):
     dependencies:
       react: 19.2.0
       react-dom: 19.2.0(react@19.2.0)
