@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import type { MachineLifecycleCapability, ManagedDaemonUpdateStatus } from '@lody/shared';
+import type {
+  MachineId,
+  MachineLifecycleCapability,
+  ManagedDaemonUpdateStatus,
+} from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Dialog } from '@/ui/dialog';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 import {
   deriveBatchRowStatus,
   planMachineBatchUpdate,
@@ -109,6 +114,7 @@ export function MachineBatchUpdateDialog({
   ) => Promise<void>;
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
   const [probeById, setProbeById] = useState<Map<string, ProbeResult>>(new Map());
   const [probeTargetIds, setProbeTargetIds] = useState<readonly string[]>([]);
   const [policy, setPolicy] = useState<SwitchPolicy>('when-idle');
@@ -407,6 +413,9 @@ export function MachineBatchUpdateDialog({
           <div {...stylex.props(styles.list)}>
             {plan.map((row) => {
               const status = statusOf(row);
+              const needsMachineAttention = status
+                ? TERMINAL.has(status.kind) && status.kind !== 'updated'
+                : row.kind === 'offline' || row.kind === 'unsupported';
               return (
                 <div
                   key={row.machineId}
@@ -456,6 +465,20 @@ export function MachineBatchUpdateDialog({
                           {t('common.retry', 'Retry')}
                         </Button>
                       ) : null}
+                    </div>
+                  ) : null}
+                  {needsMachineAttention ? (
+                    <div>
+                      <Button
+                        size="small"
+                        variant="secondary"
+                        onClick={() => {
+                          onOpenChange(false);
+                          openSettings('machines', { machineId: row.machineId as MachineId });
+                        }}
+                      >
+                        {t('settings.machines.batchUpdate.openMachine', 'Open machine')}
+                      </Button>
                     </div>
                   ) : null}
                 </div>

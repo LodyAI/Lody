@@ -6,6 +6,9 @@ const LODY_FALLBACK_ORIGIN = 'https://lody.ai';
 /** Public invite for the Lody Discord server (sidebar + About → Join community). */
 export const LODY_DISCORD_URL = 'https://discord.gg/E8mZtMu38s';
 
+/** Public source repository for Lody's open-source CLI and desktop client. */
+export const LODY_GITHUB_URL = 'https://github.com/LodyAI/Lody';
+
 /**
  * Resolve the origin to use for Lody marketing/site links (download page,
  * website, etc.). Borrows the current web origin when there is a real one so

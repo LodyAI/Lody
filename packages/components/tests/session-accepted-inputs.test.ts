@@ -1,6 +1,10 @@
 import { promptShortcutDatabaseName } from '../src/lib/prompt-shortcut-storage';
 import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
 import { createRoostHistoryCache, roostHistoryDatabase } from '../src/lib/roost-history-cache';
+import {
+  encryptedRoostReplicaDbName,
+  ROOST_HISTORY_REPLICA_DB_PREFIX,
+} from '../src/lib/roost-replica/db-names';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
@@ -234,7 +238,10 @@ async function workspaceHarness(options: {
       userId: 'source-user',
     });
   await repo.upsertDocMeta(getMachineRoomId(input.targetMachineId!), {
-    protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    protocolCapabilities: {
+      ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      e2eeRoostStreams: 1,
+    },
   });
   const handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
   const conversation = createConversationSession(handle.doc, {
@@ -348,7 +355,7 @@ describe('locally accepted Roost input', () => {
       },
     });
     await fixture.repo.upsertDocMeta(getMachineRoomId(fixture.input.targetMachineId!), {
-      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostHistory: 1 },
+      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostStreams: 1 },
     });
     const signer = encryptedDispatchSigner();
     const { runtime, pending } = fixture.makeRuntime(signer);
@@ -577,8 +584,14 @@ describe('locally accepted Roost input', () => {
         return fixture.owner.history.readTurn(id);
       };
       const { runtime, pending } = fixture.makeRuntime();
+      const cancelOptions: unknown[] = [];
+      runtime.requestSessionCancel = async (_machine, _session, _turn, options) => {
+        cancelOptions.push(options);
+        return { success: true };
+      };
       await acceptSessionUserTurn(runtime, fixture.sessionId, fixture.input.entry, {
         kind: 'dispatch',
+        interruptTurnId: 'assistant-active',
       });
       await when(pending, () => pending.getSnapshot()[0]?.inputState === 'unknown');
       expect(await fixture.owner.history.count()).toBe(1);
@@ -610,6 +623,11 @@ describe('locally accepted Roost input', () => {
       ).toBe(outcome === 'activate' ? fixture.input.id : undefined);
       expect(pending.getSnapshot()).toEqual([]);
       expect(fixture.delivered).toEqual(outcome === 'activate' ? [fixture.input.id] : []);
+      expect(cancelOptions).toEqual(
+        outcome === 'activate'
+          ? [{ timeoutMs: 2_000, cancelId: expect.any(String), pauseInbox: false }]
+          : []
+      );
       releaseRead.resolve();
     }
   );
@@ -943,6 +961,21 @@ describe('locally accepted Roost input', () => {
     await storage.close();
   });
 
+  it('persists interruptTurnId for recovered Roost inputs', async () => {
+    const storage = createSessionInputStorage('input-account', 'input-workspace', new IDBFactory());
+    await storage.save(
+      send('interrupt', {
+        delivery: { kind: 'dispatch', interruptTurnId: 'assistant-interrupt' },
+      })
+    );
+
+    expect((await storage.get('interrupt'))?.send.delivery).toEqual({
+      kind: 'dispatch',
+      interruptTurnId: 'assistant-interrupt',
+    });
+    await storage.close();
+  });
+
   it('keeps unsaved inputs visible across refresh and retries them in original admission order after storage recovers', async () => {
     const factory = new IDBFactory();
     const original = factory.open.bind(factory);
@@ -966,6 +999,106 @@ describe('locally accepted Roost input', () => {
     await when(h.owner, () => h.delivered.length === 2);
     expect(h.delivered).toEqual(['first', 'second']);
     expect((await h.storage.list()).map((row) => row.id)).toEqual(['first', 'second']);
+  });
+
+  it('reopens input storage after an unexpected IDBDatabase close so session cancellation and writes keep working', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    const openedDbs: IDBDatabase[] = [];
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      req.addEventListener('success', () => {
+        openedDbs.push(req.result);
+      });
+      return req;
+    });
+
+    const h = harness({ factory, paused: true });
+    await h.storage.save(send('before-close'));
+    expect(openedDbs).toHaveLength(1);
+
+    // Case 1: browser closes the connection before `onclose` fires (sync InvalidStateError on transaction()).
+    const firstDb = openedDbs[0]!;
+    firstDb.close();
+    await h.owner.cancelSessions(['input-session' as SessionId]);
+    expect(await h.storage.list()).toEqual([]);
+    expect(openedDbs).toHaveLength(2);
+
+    // Late `onclose` from the superseded connection must not evict the healthy reopened handle.
+    firstDb.onclose?.(new Event('close'));
+    await h.storage.save(send('after-reopen'));
+    expect(openedDbs).toHaveLength(2);
+
+    // Case 2: browser delivers `onclose` proactively before the next operation.
+    const secondDb = openedDbs[1]!;
+    secondDb.close();
+    secondDb.onclose?.(new Event('close'));
+    expect((await h.storage.list()).map((row) => row.id)).toEqual(['after-reopen']);
+    expect(openedDbs).toHaveLength(3);
+  });
+
+  it('bounds closing-connection retries under persistent InvalidStateError and recovers once storage stabilizes', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    let closeOnOpenRemaining = 2;
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      req.addEventListener('success', () => {
+        if (closeOnOpenRemaining > 0) {
+          closeOnOpenRemaining -= 1;
+          req.result.close();
+        }
+      });
+      return req;
+    });
+
+    const storage = createSessionInputStorage('input-account', 'input-workspace', factory);
+    cleanup.push(() => storage.close());
+
+    await expect(storage.list()).rejects.toMatchObject({ name: 'InvalidStateError' });
+    // Failure must not stay cached: the next call opens a fresh healthy connection.
+    await storage.save(send('after-transient-storm'));
+    expect((await storage.list()).map((row) => row.id)).toEqual(['after-transient-storm']);
+  });
+
+  it('reports explicit close instead of a closing-connection error when close() races an in-flight open', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    const openReady = gate();
+    let releaseOpen!: () => void;
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      const fakeReq = {
+        result: undefined as unknown as IDBDatabase,
+        error: null as DOMException | null,
+        onupgradeneeded: null as ((event: IDBVersionChangeEvent) => void) | null,
+        onsuccess: null as ((event: Event) => void) | null,
+        onerror: null as ((event: Event) => void) | null,
+        onblocked: null as ((event: Event) => void) | null,
+      };
+      req.onupgradeneeded = (event) => {
+        fakeReq.result = req.result;
+        fakeReq.onupgradeneeded?.(event);
+      };
+      req.onsuccess = (event) => {
+        fakeReq.result = req.result;
+        openReady.resolve();
+        releaseOpen = () => fakeReq.onsuccess?.(event);
+      };
+      req.onerror = (event) => {
+        fakeReq.error = req.error;
+        fakeReq.onerror?.(event);
+      };
+      return fakeReq as unknown as IDBOpenDBRequest;
+    });
+
+    const storage = createSessionInputStorage('input-account', 'input-workspace', factory);
+    const pendingList = storage.list();
+    await openReady.promise;
+    const closing = storage.close();
+    releaseOpen();
+    await closing;
+    await expect(pendingList).rejects.toThrow('Input storage is closed');
   });
 
   it('admits a new conversation before store acquisition and records its human receipt before owner history', async () => {
@@ -1459,7 +1592,16 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
       current.windowId,
       current
     );
-    for (const name of [identity.repoDbName, identity.remoteCursorDbName]) {
+    const originalRoostReplicaDb = encryptedRoostReplicaDbName(encryptedLocalInstance(original));
+    const currentRoostReplicaDb = encryptedRoostReplicaDbName(encryptedLocalInstance(current));
+    const plaintextRoostReplicaDb = `${ROOST_HISTORY_REPLICA_DB_PREFIX}${current.accountId}:${current.workspaceId}`;
+    for (const name of [
+      identity.repoDbName,
+      identity.remoteCursorDbName,
+      originalRoostReplicaDb,
+      currentRoostReplicaDb,
+      plaintextRoostReplicaDb,
+    ]) {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = factory.open(name, 1);
         request.onupgradeneeded = () => request.result.createObjectStore('content');
@@ -1490,6 +1632,9 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
       await reopened.resumeEncryptedWorkspaceCleanup(original);
     else await reopened.removeEncryptedWorkspaceLocalData(original);
     const names = (await factory.databases()).map((row) => row.name);
+    expect(names).not.toContain(originalRoostReplicaDb);
+    expect(names).toContain(currentRoostReplicaDb);
+    expect(names).toContain(plaintextRoostReplicaDb);
     expect(names).toContain(identity.repoDbName);
     expect(names).toContain(identity.remoteCursorDbName);
     for (const name of [identity.repoDbName, identity.remoteCursorDbName]) {
@@ -1514,3 +1659,23 @@ it.each(['another-account-after-restart', 'new-device', 'new-device-other-window
     expect((await inputs.list()).map((row) => row.id)).toEqual(['new-incarnation']);
   }
 );
+
+it('refuses encrypted Roost input admission before draft consumption when owner lacks e2eeRoostStreams', async () => {
+  const harness = await workspaceHarness({
+    accept: async (entry) => ({ status: 'accepted', turnId: entry.id, active: true }),
+  });
+  const signer = encryptedDispatchSigner();
+  const { runtime } = harness.makeRuntime(signer);
+  await harness.repo.upsertDocMeta(getMachineRoomId(harness.input.targetMachineId!), {
+    protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES },
+  });
+  await expect(
+    acceptSessionUserTurn(
+      runtime,
+      harness.input.sessionId,
+      harness.input.entry,
+      harness.input.delivery
+    )
+  ).rejects.toThrow(/encrypted Roost|Update Lody/i);
+  expect(runtime.pendingSends?.getSnapshot()).toEqual([]);
+});

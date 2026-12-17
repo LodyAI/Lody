@@ -9,7 +9,7 @@ import {
   fetch as directFetch,
 } from 'undici';
 import { WebSocket, WebSocketServer } from 'ws';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as S from '@lody/shared';
 import { createLocalCloudPort } from '@lody/platform';
 import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
@@ -30,11 +30,10 @@ vi.mock('./preview-tunnel-readiness', async (orig) => ({
   verifyPreviewTunnelRoundTrip: vi.fn(),
 }));
 
-const prevDispatcher = getGlobalDispatcher();
 const viewerDispatcher = new Agent({ connect: { lookup: previewTestLookup } });
-beforeAll(() => setGlobalDispatcher(viewerDispatcher));
+const viewerFetch: typeof directFetch = (input, init) =>
+  directFetch(input, { ...init, dispatcher: viewerDispatcher });
 afterAll(async () => {
-  setGlobalDispatcher(prevDispatcher);
   await viewerDispatcher.close();
 });
 
@@ -85,6 +84,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     metaOverrides?: Partial<S.SessionMeta>;
     verifySessionAccess?: SvcDeps['verifySessionAccess'];
     now?: () => number;
+    logger?: SvcDeps['logger'];
   }) {
     let preview: S.SessionPreviewDocState = {};
     let meta: S.SessionMeta = {
@@ -119,7 +119,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
             }),
           };
     const service = new PreviewService({
-      logger,
+      logger: opts?.logger ?? logger,
       machineId,
       workspaceId: opts?.workspace ?? workspaceId,
       userId,
@@ -342,6 +342,44 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     readGo.resolve();
     const [, current] = await Promise.all([oldRep, newRep]);
     expect(g.changes).toEqual([{ candidate: current.candidate }]);
+
+    // Unconfirmed / invalid createPreview must fail fast without waiting for slow background report preparation.
+    const bgDownloadStarted = Promise.withResolvers<AbortSignal | undefined>();
+    vi.mocked(ensureCloudflaredBinary).mockImplementationOnce(async ({ signal }) => {
+      bgDownloadStarted.resolve(signal);
+      return new Promise<string>((_resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      );
+    });
+    const slowBg = setup();
+    const bgReport = await slowBg.service.reportCandidate(
+      { ...req, type: 'session/preview-candidate-report' },
+      userId
+    );
+    expect(bgReport.success).toBe(true);
+    const bgSignal = await bgDownloadStarted.promise;
+    expect(bgSignal?.aborted).toBe(false);
+    const fastReject = await slowBg.service.createPreview({
+      ...req,
+      approval: undefined as unknown as S.PreviewTargetApproval,
+    });
+    expect(fastReject).toMatchObject({
+      success: false,
+      error: 'user_confirmation_required',
+    });
+    const wrongTargetReject = await slowBg.service.createPreview({
+      ...req,
+      approval: { ...req.approval, target: { ...req.target, port: port + 1 } },
+    });
+    expect(wrongTargetReject).toMatchObject({
+      success: false,
+      error: 'target_changed',
+    });
+    expect(bgSignal?.aborted).toBe(false);
+    expect(
+      (await slowBg.service.revokePreview({ ...req, type: 'session/preview-revoke' })).success
+    ).toBe(true);
+    expect(bgSignal?.aborted).toBe(true);
   });
 
   it('shares machine slot limit across workspaces and releases slots on revoke and failed creation', async () => {
@@ -424,7 +462,9 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     );
     expect(stopTargetProcess).not.toHaveBeenCalled();
     await expect(fetch(proxyOrigin)).rejects.toThrow();
-    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+    expect(await (await viewerFetch(local.endpoint?.viewerUrl ?? '')).text()).toBe(
+      'development server'
+    );
 
     expect(
       (await service.revokePreview({ ...req, type: 'session/preview-revoke', stopProcess: true }))
@@ -432,9 +472,10 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     ).toBe(true);
     expect(state().connection?.status).toBe('closed');
     expect(stopTargetProcess).toHaveBeenCalledWith(
-      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
+      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port }),
+      sessionId
     );
-    await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
+    await expect(viewerFetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
   });
 
   it('observes status without extending, renews matching endpoint for authorized callers, permits restart, and expires', async () => {
@@ -569,6 +610,67 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     expect(state().connection?.status).toBe('closed');
   });
 
+  it('returns compatibility __lody_preview_token only to legacy callers while keeping doc state and v2 responses tokenless', async () => {
+    const seenUrls: string[] = [];
+    await new Promise<void>((r) => server.close(() => r()));
+    server = http.createServer((req, res) => {
+      seenUrls.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('development server');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    port = (server.address() as import('node:net').AddressInfo).port;
+
+    const { service, state } = setup();
+    const req = createReq();
+    const legacyCreated = await service.createPreview(req, {
+      skipAccessCheck: true,
+      includeLegacyToken: true,
+    });
+    expect(legacyCreated.success).toBe(true);
+    const endpointId = legacyCreated.connection?.endpointId;
+    expect(endpointId).toBeTruthy();
+
+    const legacyUrl = new URL(legacyCreated.connection?.publicUrl ?? '');
+    expect(legacyUrl.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBe(endpointId);
+
+    // Persisted Session doc connection stays tokenless.
+    const storedUrl = new URL(state().connection?.publicUrl ?? '');
+    expect(storedUrl.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)).toBeNull();
+
+    // v2 reuse & status stay tokenless; legacy reuse & status return the same compat token.
+    const v2Reused = await service.createPreview(req, { skipAccessCheck: true });
+    expect(
+      new URL(v2Reused.connection?.publicUrl ?? '').searchParams.get(
+        S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM
+      )
+    ).toBeNull();
+    const legacyReused = await service.createPreview(req, {
+      skipAccessCheck: true,
+      includeLegacyToken: true,
+    });
+    expect(legacyReused.connection?.publicUrl).toBe(legacyCreated.connection?.publicUrl);
+
+    const statusReq = { ...req, type: 'session/preview-status' as const };
+    const v2Status = await service.getStatus(statusReq, { skipAccessCheck: true });
+    expect(
+      new URL(v2Status.connection?.publicUrl ?? '').searchParams.get(
+        S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM
+      )
+    ).toBeNull();
+    const legacyStatus = await service.getStatus(statusReq, {
+      skipAccessCheck: true,
+      includeLegacyToken: true,
+    });
+    expect(legacyStatus.connection?.publicUrl).toBe(legacyCreated.connection?.publicUrl);
+
+    // Real proxy accepts the legacy-decorated URL and strips __lody_preview_token before upstream.
+    const proxied = await fetch(`${proxyOrigin}/app${legacyUrl.search}&tab=1`);
+    expect(proxied.status).toBe(200);
+    expect(await proxied.text()).toBe('development server');
+    expect(seenUrls.at(-1)).toBe('/app?tab=1');
+  });
+
   it.each(['127.0.0.1', '::1'] as const)(
     'pins localhost HTTP and WS to probed %s without global transport',
     async (address) => {
@@ -626,4 +728,48 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
       }
     }
   );
+
+  it('logs warning diagnostics when tunnel creation fails or disconnects unexpectedly', async () => {
+    const warnings: string[] = [];
+    const testLogger = {
+      ...logger,
+      warn: (msg: string) => {
+        warnings.push(msg);
+      },
+    } as SvcDeps['logger'];
+
+    vi.mocked(startCloudflaredProcess).mockRejectedValueOnce(
+      new CloudflaredError(
+        'connection',
+        'cloudflared exited (1): quick tunnel provisioning failed with status 429'
+      )
+    );
+    const failed = setup({ logger: testLogger });
+    const res = await failed.service.createPreview(createReq());
+    expect(res.success).toBe(false);
+    expect(
+      warnings.some((w) => w.includes('status 429') && w.includes(`http://127.0.0.1:${port}`))
+    ).toBe(true);
+
+    const exited = Promise.withResolvers<CloudflaredError | null>();
+    vi.mocked(startCloudflaredProcess).mockImplementationOnce(async (options) => {
+      proxyOrigin = options.proxyOrigin;
+      return {
+        origin: 'https://synthetic-preview.trycloudflare.com',
+        registered: Promise.resolve(),
+        closed: exited.promise,
+        stop: async () => exited.resolve(null),
+      };
+    });
+    const live = setup({ logger: testLogger });
+    expect((await live.service.createPreview(createReq())).success).toBe(true);
+    exited.resolve(new CloudflaredError('connection', 'cloudflared exited (1): edge unavailable'));
+    await vi.waitFor(() => {
+      expect(
+        warnings.some((w) =>
+          w.includes('Preview disconnected: cloudflared exited (1): edge unavailable')
+        )
+      ).toBe(true);
+    });
+  });
 });

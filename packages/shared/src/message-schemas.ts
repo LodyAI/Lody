@@ -4,6 +4,7 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
 import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
@@ -36,7 +37,7 @@ import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
-import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
@@ -469,6 +470,7 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
   .extend({
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
     _lodyAutomation: automationOriginSchema.optional(),
+    _lodyStandaloneCreate: z.literal(true).optional(),
   })
   .strip();
 
@@ -617,6 +619,10 @@ export const normalizeSessionTurnInputConfig = (
     normalized._lodyDeliveryKind = deliveryKind;
   }
 
+  if (record._lodyStandaloneCreate === true) {
+    normalized._lodyStandaloneCreate = true;
+  }
+
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);
   if (!looseParsed.success && Object.keys(normalized).length === 0) {
     return undefined;
@@ -624,6 +630,8 @@ export const normalizeSessionTurnInputConfig = (
 
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 };
+
+export { RemoteRepoRefSchema };
 
 export const ProjectRefSchema = z.discriminatedUnion('kind', [
   z
@@ -635,10 +643,18 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('gitlab'),
+      remoteRepo: GitLabRepoRefSchema,
+      branch: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
+      remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
     })
     .strict(),
@@ -1592,8 +1608,8 @@ export const MachineAcpAuthenticationProgressMessageSchema = z
       .optional(),
     userCode: z.string().trim().min(1).max(128).optional(),
     acceptsAuthorizationCode: z.boolean().optional(),
-    authorizationCodePublicKey: AnyRpcSecretPublicKeySchema.optional(),
-    authenticationInputPublicKey: AnyRpcSecretPublicKeySchema.optional(),
+    authorizationCodePublicKey: RpcSecretPublicKeyV2Schema.optional(),
+    authenticationInputPublicKey: RpcSecretPublicKeyV2Schema.optional(),
     requiresAuthorizationConsent: z.boolean().optional(),
     expiresInSeconds: z.number().int().positive().optional(),
     stream: z.enum(['stdout', 'stderr']).optional(),
@@ -1660,6 +1676,7 @@ export const MachineAcpBinaryStatusRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     agentType: SharedTrimmedNonEmptyStringSchema,
+    includeRuntimeUpdate: z.literal(true).optional(),
   })
   .strict();
 
@@ -1681,6 +1698,21 @@ export const MachineAcpBinaryStatusResponseSchema = z
     platformArch: SharedOptionalStringSchema,
     installPath: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
+    runtimeUpdate: z
+      .object({
+        targetVersion: SharedTrimmedNonEmptyStringSchema,
+        phase: z.enum([
+          'available',
+          'downloading',
+          'verifying',
+          'extracting',
+          'publishing',
+          'failed',
+        ]),
+        percent: z.number().min(0).max(100).optional(),
+      })
+      .strict()
+      .optional(),
     current: SharedOptionalStringSchema,
     required: SharedOptionalStringSchema,
     error: SharedOptionalStringSchema,
@@ -2752,6 +2784,7 @@ export const LocalProjectListSkillsRequestSchema = z
     localProjectId: LocalProjectIdSchema,
     skillDirs: z.array(SharedTrimmedNonEmptyStringSchema),
     knownFingerprint: SharedOptionalStringSchema,
+    includeDisplayNames: z.boolean().optional(),
     requestedByUserId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -2763,6 +2796,7 @@ export const LocalProjectListGlobalSkillsRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     knownFingerprint: SharedOptionalStringSchema,
+    includeDisplayNames: z.boolean().optional(),
     requestedByUserId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -2959,6 +2993,7 @@ const ProjectSkillSchema = z
   .object({
     id: SharedStringSchema,
     name: SharedStringSchema,
+    displayName: SharedOptionalStringSchema,
     description: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
     author: SharedOptionalStringSchema,
@@ -3033,6 +3068,8 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       currentBranch: z.string().nullable(),
       defaultBranch: z.string().nullable(),
       githubRepoFullName: z.string().nullable(),
+      remoteRepo: RemoteRepoRefSchema.nullable().optional(),
+      unmatchedRemoteHost: z.string().nullable().optional(),
       workingTree: z
         .object({
           upstream: z
@@ -3172,6 +3209,7 @@ const LocalProjectControlErrorCodeSchema = z.enum([
   'workspace_required',
   'workspace_not_found',
   'daemon_unavailable',
+  'local_agent_disabled',
   'access_denied',
   'local_project_not_found',
   'path_invalid',
@@ -3782,6 +3820,7 @@ export const ResumeFromExternalChatHistoryMetaSchema = z.object({
 export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
+  branch: SharedOptionalStringSchema,
 });
 
 export const MessageItemActorSchema = z.object({
@@ -3912,6 +3951,8 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_internal_error',
   'acp_upstream_api_error',
   'acp_provider_overloaded',
+  'acp_quota_exhausted',
+  'acp_billing_exhausted',
   'acp_session_storage_incompatible',
   'acp_resource_not_found',
   'acp_request_cancelled',
@@ -3989,6 +4030,8 @@ export const ToolCallMessageSchema = z.object({
   toolName: SharedOptionalStringSchema,
   schedulingTimeZone: SharedOptionalStringSchema,
   recordedAtMs: z.number().optional(),
+  startedAtMs: z.number().optional(),
+  endedAtMs: z.number().optional(),
   permissionRequest: PermissionRequestInfoSchema.optional(),
 });
 
@@ -4137,6 +4180,31 @@ export const SessionForkOriginMetaSchema = z.object({
   sourceTitle: SharedStringSchema,
 });
 
+export const MAX_SESSION_SETTLED_TARGETS = 100;
+
+const SessionSettledTitleSchema = SharedStringSchema.trim()
+  .max(500)
+  .transform((value) => value || undefined)
+  .optional();
+
+export const SessionSettledTargetSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+  settledAt: z.number().finite().positive(),
+  deferred: z.boolean().optional(),
+});
+
+export const SessionSettledSourceSessionSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+});
+
+export const SessionSettledMetaSchema = z.object({
+  targets: z.array(SessionSettledTargetSchema).min(1).max(MAX_SESSION_SETTLED_TARGETS),
+  sourceSession: SessionSettledSourceSessionSchema.optional(),
+  sourceTurnId: SharedTrimmedNonEmptyStringSchema.optional(),
+});
+
 export const AgentSwitchedMetaSchema = z.object({
   fromAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
   fromCliType: AgentConfigCliTypeSchema.optional(),
@@ -4209,6 +4277,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('agent_switched'),
     meta: AgentSwitchedMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('session_settled'),
+    meta: SessionSettledMetaSchema.optional(),
   }),
 ]);
 
@@ -4485,6 +4558,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
   const localGitHubRepoFullName = projectRecord
     ? getTrimmedString(projectRecord.githubRepoFullName)
     : undefined;
+  const localRemoteRepo = projectRecord?.remoteRepo;
   const localUseWorktree = projectRecord?.useWorktree;
   const branch = explicitBranch ?? (repoFullName ? LEGACY_DEFAULT_BRANCH : undefined);
 
@@ -4496,6 +4570,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
       localProjectId,
       ...(branch ? { branch } : {}),
       ...(localGitHubRepoFullName ? { githubRepoFullName: localGitHubRepoFullName } : {}),
+      ...(localRemoteRepo !== undefined ? { remoteRepo: localRemoteRepo } : {}),
       ...(typeof localUseWorktree === 'boolean' ? { useWorktree: localUseWorktree } : {}),
     };
   }

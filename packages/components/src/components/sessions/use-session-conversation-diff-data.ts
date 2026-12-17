@@ -21,6 +21,7 @@ import type { SessionFileProvider } from '@/lib/session-file-provider';
 import { sessionFileProviderDiffResultToFileDiffData } from '@/lib/session-file-provider-diff';
 
 const MAX_CACHE_ENTRIES = 8;
+const MAX_RESOLVED_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_ERROR_RETRIES = 2;
 const RETRY_DELAY_MS = 800;
 const MAX_CONCURRENT_DIFF_LOADS = 4;
@@ -30,8 +31,24 @@ const SMALL_DIFF_MAX_CONCURRENT_DIFF_LOADS = 4;
 const SMALL_DIFF_MAX_PENDING_DIFF_LOADS_PER_EFFECT = 4;
 const DIFF_LOAD_START_DELAY_MS = 1200;
 const DIFF_LOAD_IDLE_TIMEOUT_MS = 1000;
-const resolvedDiffCache = new Map<string, Record<string, FileDiffData>>();
+const resolvedDiffCache = new Map<
+  string,
+  { readonly data: Record<string, FileDiffData>; readonly bytes: number }
+>();
+let resolvedDiffCacheBytes = 0;
 const EMPTY_RESOLVED_DIFFS: Record<string, FileDiffData> = {};
+
+function estimateFileDiffDataBytes(data: FileDiffData): number {
+  if (data.status === 'ready') {
+    const oldLen = data.oldSnapshot.kind === 'text' ? data.oldSnapshot.text.length : 0;
+    const newLen = data.newSnapshot.kind === 'text' ? data.newSnapshot.text.length : 0;
+    return (oldLen + newLen) * 2 + 256;
+  }
+  if (data.status === 'ready-parsed') {
+    return data.oldTextLength + data.newTextLength + 1024;
+  }
+  return 256;
+}
 
 export function getDiffDataLoadScheduling(targetLoadCount: number): {
   maxConcurrentLoads: number;
@@ -127,14 +144,17 @@ const readCachedResolvedData = (
     return {};
   }
 
-  const cached = resolvedDiffCache.get(cacheKey);
-  if (!cached) {
+  const cachedEntry = resolvedDiffCache.get(cacheKey);
+  if (!cachedEntry) {
     return {};
   }
+  // LRU touch
+  resolvedDiffCache.delete(cacheKey);
+  resolvedDiffCache.set(cacheKey, cachedEntry);
 
   const next: Record<string, FileDiffData> = {};
   for (const filePath of normalizedPaths) {
-    const data = cached[filePath];
+    const data = cachedEntry.data[filePath];
     if (data && isCacheableResolvedFileDiffData(data)) {
       next[filePath] = data;
     }
@@ -150,26 +170,35 @@ const writeCachedResolvedData = (
     return;
   }
 
+  const existing = resolvedDiffCache.get(cacheKey);
+  if (existing) {
+    resolvedDiffCacheBytes -= existing.bytes;
+    resolvedDiffCache.delete(cacheKey);
+  }
+
   const readyOnly: Record<string, FileDiffData> = {};
+  let entryBytes = 0;
   for (const [filePath, data] of Object.entries(resolvedByPath)) {
     if (isCacheableResolvedFileDiffData(data)) {
       readyOnly[filePath] = data;
+      entryBytes += estimateFileDiffDataBytes(data);
     }
   }
 
-  if (Object.keys(readyOnly).length === 0) {
-    resolvedDiffCache.delete(cacheKey);
+  if (Object.keys(readyOnly).length === 0 || entryBytes > MAX_RESOLVED_CACHE_BYTES) {
     return;
   }
 
-  resolvedDiffCache.set(cacheKey, readyOnly);
-  if (resolvedDiffCache.size <= MAX_CACHE_ENTRIES) {
-    return;
-  }
-
-  const oldestKey = resolvedDiffCache.keys().next().value;
-  if (oldestKey) {
-    resolvedDiffCache.delete(oldestKey);
+  resolvedDiffCache.set(cacheKey, { data: readyOnly, bytes: entryBytes });
+  resolvedDiffCacheBytes += entryBytes;
+  while (
+    resolvedDiffCache.size > MAX_CACHE_ENTRIES ||
+    resolvedDiffCacheBytes > MAX_RESOLVED_CACHE_BYTES
+  ) {
+    const oldest = resolvedDiffCache.entries().next().value;
+    if (!oldest) break;
+    resolvedDiffCache.delete(oldest[0]);
+    resolvedDiffCacheBytes -= oldest[1].bytes;
   }
 };
 

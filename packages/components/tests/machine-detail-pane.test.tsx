@@ -14,15 +14,27 @@ import {
   type ProviderSetupTask,
   type WorkspaceId,
 } from '@lody/shared';
-import { currentWorkspaceIdAtom } from '../src/atoms';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms';
+import {
+  cloudMachinesBetaEnabledAtom,
+  developerModeEnabledAtom,
+  requestMachinePairingDialogAtom,
+  settingsDialogOpenAtom,
+} from '../src/atoms/settings';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
-  useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
   useFlushPendingCloudMachineSendWakes,
 } from '../src/hooks/use-ensure-cloud-machine-awake';
+import { useWorkspaceCloudMachineProvisionNotifications } from '../src/hooks/use-workspace-cloud-machines';
+import { CloudMachinesBetaPanel } from '../src/components/settings/cloud-machines-beta-panel';
+import { WorkspaceMachineFleetRow } from '../src/components/settings/workspace-machine-accordion';
+import { DesktopMachineMenu } from '../src/components/sessions/desktop-run-config-menu';
+import { toast } from '../src/lib/toast';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import {
   MachineDetailPane,
@@ -32,9 +44,43 @@ import {
 import { initI18n } from '../src/i18n';
 import { Tooltip } from '@lody/ui/tooltip';
 
+const betaPanelMocks = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  openSettings: vi.fn(),
+  role: 'member' as 'owner' | 'admin' | 'member',
+}));
+
+vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => betaPanelMocks.navigate,
+}));
+
+vi.mock('../src/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: betaPanelMocks.openSettings }),
+}));
+
+vi.mock('../src/hooks/useOrganization', () => ({
+  useOrganization: () => ({
+    activeOrganization: {
+      id: 'ws-beta',
+      slug: 'acme',
+      members: [{ userId: 'user-1', role: betaPanelMocks.role }],
+    },
+  }),
+}));
+
+vi.mock('../src/hooks/useStableSession', () => ({
+  useStableSession: () => ({ data: { user: { id: 'user-1' } } }),
+}));
+
 vi.mock('../src/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({ requestAuthRecovery: vi.fn() }),
+  useOptionalAuthenticatedConvex: () => ({ isAuthenticated: true, isLoading: false }),
 }));
+
+vi.mock('../src/components/settings/settings-tabs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/settings/settings-tabs')>();
+  return { ...actual, useVisibleSettingsTabs: () => [] };
+});
 
 const machine: MachineViewMeta = {
   id: 'machine-test' as MachineId,
@@ -450,6 +496,9 @@ describe('provider setup rows beside published configs', () => {
     env: {},
     prompt: '',
   });
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: true, machineId: machine.id });
+  const current = { ...machine, protocolCapabilities: { machineAgentConfig: 1 } };
   // A setup publishes its config under the setup's own id.
   const setup: ProviderSetupTask = {
     v: 1,
@@ -464,23 +513,126 @@ describe('provider setup rows beside published configs', () => {
   const setupRowCount = () =>
     (container.textContent ?? '').split('to finish this provider setup.').length - 1;
 
+  it('updates a shared harness from the list without opening the editor or including path overrides', async () => {
+    const scoped = createStore();
+    const workspaceId = 'ws-runtime' as WorkspaceId;
+    const transfer = Promise.withResolvers<void>();
+    const requests: string[] = [];
+    let reachable = false;
+    let installed = false;
+    scoped.set(localProbeResultAtom, { ok: true, machineId: machine.id });
+    scoped.set(currentWorkspaceIdAtom, workspaceId);
+    scoped.set(runtimeAtom, {
+      workspaceId,
+      getMachineAcpBinaryProgress: () => null,
+      subscribeMachineAcpBinaryProgress: () => () => {},
+      sendControl: (request: {
+        type: string;
+        agentType: string;
+        machineId: string;
+        includeRuntimeUpdate?: true;
+      }) => {
+        expect(request.machineId).toBe(machine.id);
+        expect(request.agentType).toBe('devin');
+        if (request.type === 'machine/acp-binary-status')
+          expect(request.includeRuntimeUpdate).toBe(true);
+        requests.push(request.type);
+      },
+      waitForMachineAcpBinaryStatusResponse: async () =>
+        reachable
+          ? {
+              success: true,
+              status: 'installed',
+              version: installed ? '1.2.0' : '1.1.0',
+              runtimeUpdate: installed ? undefined : { phase: 'available', targetVersion: '1.2.0' },
+            }
+          : null,
+      waitForMachineAcpBinaryInstallResponse: async () => {
+        await transfer.promise;
+        installed = true;
+        return { success: true };
+      },
+    } as unknown as WorkspaceRuntime);
+    const rows: AgentConfigMeta[] = [
+      { ...config('a', 'Work'), usesManagedRuntime: true },
+      { ...config('b', 'Personal'), usesManagedRuntime: true },
+      config('override', 'Custom binary'),
+      { ...config('review', 'Unconfirmed'), usesManagedRuntime: true, needsReview: true },
+    ];
+    let editorOpened = false;
+    await act(async () => {
+      root.render(
+        <Provider store={scoped}>
+          <Tooltip.Provider>
+            <MachineProvidersSection
+              bare
+              machine={{
+                ...current,
+                protocolCapabilities: { machineAgentConfig: 1, managedRuntimeUpdates: 1 },
+              }}
+              configs={rows}
+              onAddConfig={() => {}}
+              onEditConfig={() => {
+                editorOpened = true;
+              }}
+            />
+          </Tooltip.Provider>
+        </Provider>
+      );
+    });
+    expect(requests).toEqual([]);
+    await act(async () => scoped.set(localCliStartingAtom, false));
+    const row = (id: string) =>
+      container.querySelector<HTMLElement>(`[data-agent-config-id="${id}"]`)!;
+    expect(requests).toEqual(['machine/acp-binary-status']);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('Could not check');
+    const retry = [...row('b').querySelectorAll('button')].find(
+      (button) => button.textContent === 'Retry'
+    );
+    if (!retry) throw new Error('Expected a status retry in the list');
+    reachable = true;
+    await click(retry);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('Devin 1.1.0');
+    for (const id of ['override', 'review']) expect(row(id).textContent).not.toContain('1.1.0');
+    const update = [...row('a').querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Update to 1.2.0')
+    );
+    if (!update) throw new Error('Expected an update action in the list');
+    await click(update);
+    expect(editorOpened).toBe(false);
+    for (const id of ['a', 'b']) expect(row(id).textContent).toContain('1.2.0 · Downloading');
+    await act(async () => transfer.resolve());
+    for (const id of ['a', 'b']) {
+      expect(row(id).textContent).toContain('Devin 1.2.0');
+      expect(row(id).textContent).not.toContain('Downloading');
+    }
+    expect(requests).toEqual([
+      'machine/acp-binary-status',
+      'machine/acp-binary-status',
+      'machine/acp-binary-install',
+      'machine/acp-binary-status',
+    ]);
+  });
+
   it.each(['list', 'card', 'mobile-list'] as const)(
     'removes a setup row that briefly coexisted with its published config (%s)',
     async (view) => {
       const render = (configs: AgentConfigMeta[], setups: ProviderSetupTask[]) =>
         act(async () =>
           root.render(
-            <Tooltip.Provider>
-              <MachineProvidersSection
-                machine={machine}
-                configs={configs}
-                setups={setups}
-                bare={view === 'card'}
-                variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
-                onAddConfig={vi.fn()}
-                onEditConfig={vi.fn()}
-              />
-            </Tooltip.Provider>
+            <Provider store={store}>
+              <Tooltip.Provider>
+                <MachineProvidersSection
+                  machine={current}
+                  configs={configs}
+                  setups={setups}
+                  bare={view === 'card'}
+                  variant={view === 'mobile-list' ? 'mobile-list' : 'default'}
+                  onAddConfig={vi.fn()}
+                  onEditConfig={vi.fn()}
+                />
+              </Tooltip.Provider>
+            </Provider>
           )
         );
       const published = config('devin-setup', 'Devin');
@@ -850,9 +1002,608 @@ describe('MachineDetailPane Cloud Compute section', () => {
     );
     expect(container.textContent).not.toContain('internal provider sandbox failed');
   });
+
+  it('shows provisioning progress without power/spec/remove/monitor controls and enforces member vs admin permission matrix on error and ready states', async () => {
+    const onRetry = vi.fn(async () => {});
+    const onRemove = vi.fn(async () => {});
+    const onWake = vi.fn(async () => {});
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud', ownerUserId: 'svc_ws_ws-1' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isRealOnline={false}
+            cloudMachine={{
+              ...cloudMachineSummary,
+              lifecycleState: 'provisioning',
+              powerState: 'waking',
+              provisionStage: 'booting_daemon',
+            }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWake}
+            onRetryCloudMachineProvision={onRetry}
+            onRemoveCloudMachine={onRemove}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Starting Lody daemon…');
+    expect(container.textContent).toContain('Usually takes 30–90 seconds');
+    expect(container.textContent).not.toContain('Stays awake while an agent is running');
+    expect(container.textContent).not.toContain('Resource monitoring');
+    expect(
+      Array.from(container.querySelectorAll('button')).some((b) =>
+        ['Wake', 'Sleep now', 'Remove', 'Retry creation'].includes(b.textContent?.trim() ?? '')
+      )
+    ).toBe(false);
+
+    const errorCloud = {
+      ...cloudMachineSummary,
+      lifecycleState: 'error' as const,
+      powerState: 'unknown' as const,
+      lastError: 'Daemon startup timed out.',
+    };
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud', ownerUserId: 'svc_ws_ws-1' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isRealOnline={false}
+            cloudMachine={errorCloud}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWake}
+            onRetryCloudMachineProvision={onRetry}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Cloud machine creation failed');
+    expect(container.textContent).toContain('Daemon startup timed out.');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (b) => b.textContent?.trim() === 'Remove'
+      )
+    ).toBe(false);
+    const retryBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Retry creation'
+    );
+    expect(retryBtn).toBeDefined();
+    await click(retryBtn!);
+    expect(onRetry).toHaveBeenCalledWith(errorCloud);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud', ownerUserId: 'svc_ws_ws-1' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isRealOnline={false}
+            cloudMachine={errorCloud}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWake}
+            onRetryCloudMachineProvision={onRetry}
+            onRemoveCloudMachine={onRemove}
+          />
+        </Tooltip.Provider>
+      );
+    });
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (b) => b.textContent?.trim() === 'Remove'
+      )
+    ).toBe(true);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud', ownerUserId: 'svc_ws_ws-1' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isRealOnline={false}
+            cloudMachine={{ ...cloudMachineSummary, lifecycleState: 'ready', powerState: 'asleep' }}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWake}
+          />
+        </Tooltip.Provider>
+      );
+    });
+    expect(
+      Array.from(container.querySelectorAll('button')).some((b) => b.textContent?.trim() === 'Wake')
+    ).toBe(true);
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (b) =>
+          b.textContent?.trim() === 'Sleep now' ||
+          b.textContent?.trim() === 'Remove' ||
+          b.textContent?.includes('8 vCPU · 16 GB')
+      )
+    ).toBe(false);
+  });
+
+  it('renders disabled provisioning cloud machine placeholder in DesktopMachineMenu', async () => {
+    const onChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <DesktopMachineMenu
+            value={null}
+            options={[
+              {
+                value: 'cloud-prov-1' as MachineId,
+                label: 'New Cloud Box',
+                disabled: true,
+                cloud: {
+                  shape: 'm-4',
+                  region: 'iad',
+                  displayState: 'provisioning',
+                  provisionStage: 'creating_machine',
+                },
+              },
+            ]}
+            onChange={onChange}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="chat-machine-trigger"]'
+    );
+    expect(trigger).not.toBeNull();
+    await click(trigger!);
+
+    const option = document.body.querySelector<HTMLElement>('[data-machine-id="cloud-prov-1"]');
+    expect(option).not.toBeNull();
+    expect(option!.textContent).toContain('New Cloud Box');
+    expect(option!.textContent).toContain('Creating…');
+    expect(option!.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('renders inline Error label and provisioning stage in WorkspaceMachineFleetRow subtitle', async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <div>
+            <WorkspaceMachineFleetRow
+              meta={{
+                machine: {
+                  ...machine,
+                  id: 'cloud-err' as MachineId,
+                  name: 'Broken Cloud',
+                  hostType: 'cloud',
+                },
+                isOnline: false,
+                isLocal: false,
+                isPrivate: false,
+                owner: null,
+                directoryCount: 0,
+                agentCount: 0,
+                cloudDisplay: {
+                  shape: 'm-4',
+                  region: 'iad',
+                  displayState: 'error',
+                  provisionStage: null,
+                },
+              }}
+              isOwn={false}
+              onOpen={vi.fn()}
+            />
+            <WorkspaceMachineFleetRow
+              meta={{
+                machine: {
+                  ...machine,
+                  id: 'cloud-prov' as MachineId,
+                  name: 'Creating Cloud',
+                  hostType: 'cloud',
+                },
+                isOnline: false,
+                isLocal: false,
+                isPrivate: false,
+                owner: null,
+                directoryCount: 0,
+                agentCount: 0,
+                cloudDisplay: {
+                  shape: 'm-8',
+                  region: 'iad',
+                  displayState: 'provisioning',
+                  provisionStage: 'booting_daemon',
+                },
+              }}
+              isOwn={false}
+              onOpen={vi.fn()}
+            />
+          </div>
+        </Tooltip.Provider>
+      );
+    });
+
+    const errRow = container.querySelector<HTMLElement>('[data-settings-machine-id="cloud-err"]');
+    expect(errRow).not.toBeNull();
+    const errMatches = errRow!.textContent?.match(/Error/g) ?? [];
+    expect(errMatches.length).toBeGreaterThanOrEqual(2);
+
+    const provRow = container.querySelector<HTMLElement>('[data-settings-machine-id="cloud-prov"]');
+    expect(provRow).not.toBeNull();
+    expect(provRow!.textContent).toContain('Starting Lody daemon…');
+    expect(provRow!.textContent).toContain('Creating…');
+  });
 });
 
-describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
+describe('useWorkspaceCloudMachineProvisionNotifications', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('fires ready and error notifications with settings actions and survives transient null auth flickers', async () => {
+    const store = createStore();
+    const onOpenSettings = vi.fn();
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '');
+    const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '');
+
+    function Harness() {
+      useWorkspaceCloudMachineProvisionNotifications({ onOpenSettings });
+      return null;
+    }
+
+    const baseCloud = {
+      id: 'cm-notify-1',
+      workspaceId: 'ws-notify',
+      lodyMachineId: 'cloud-notify-1',
+      displayName: 'Notify Cloud',
+      shape: 'm-4' as const,
+      appliedShape: null,
+      lifecycleState: 'provisioning' as const,
+      powerState: 'waking' as const,
+      provisionStage: 'booting_daemon' as const,
+      provisionStartedAt: 1,
+      region: 'iad',
+      lastWokenAt: null,
+      lastError: null,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-notify',
+      machines: [baseCloud],
+    });
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+    expect(successSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: null,
+        machines: [],
+      });
+    });
+
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-notify',
+        machines: [
+          { ...baseCloud, lifecycleState: 'ready', powerState: 'awake', appliedShape: 'm-4' },
+        ],
+      });
+    });
+    expect(successSpy).toHaveBeenCalledTimes(1);
+    const successOpts = successSpy.mock.calls[0]?.[1] as
+      | { action?: { label: string; onClick: () => void } }
+      | undefined;
+    expect(successOpts?.action?.label).toBe('Configure agents');
+    successOpts?.action?.onClick();
+    expect(onOpenSettings).toHaveBeenCalledWith('agents', { machineId: 'cloud-notify-1' });
+
+    const secondCloud = {
+      ...baseCloud,
+      id: 'cm-notify-2',
+      lodyMachineId: 'cloud-notify-2',
+      displayName: 'Second Cloud',
+      lifecycleState: 'provisioning' as const,
+    };
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-notify',
+        machines: [secondCloud],
+      });
+    });
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-notify',
+        machines: [{ ...secondCloud, lifecycleState: 'error', lastError: 'Boot timed out.' }],
+      });
+    });
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const errorOpts = errorSpy.mock.calls[0]?.[1] as
+      | { description?: string; action?: { label: string; onClick: () => void } }
+      | undefined;
+    expect(errorOpts?.description).toBe('Boot timed out.');
+    expect(errorOpts?.action?.label).toBe('View & retry');
+    errorOpts?.action?.onClick();
+    expect(onOpenSettings).toHaveBeenCalledWith('machines', { machineId: 'cloud-notify-2' });
+  });
+});
+
+describe('CloudMachinesBetaPanel active lifecycle views', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    betaPanelMocks.navigate.mockReset();
+    betaPanelMocks.openSettings.mockReset();
+    betaPanelMocks.role = 'member';
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('renders empty, provisioning, error (member vs admin), and ready views without auto-creating', async () => {
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'acme');
+    store.set(settingsDialogOpenAtom, true);
+    store.set(developerModeEnabledAtom, true);
+    store.set(cloudMachinesBetaEnabledAtom, true);
+
+    const actionCalls: Array<{ name: string; args: unknown }> = [];
+    const activeAccess = {
+      workspaceId: 'ws-beta',
+      supported: true,
+      status: 'active' as const,
+      maxMachines: 1,
+      activeMachineCount: 0,
+      readyMachineCount: 0,
+      provisioningMachineCount: 0,
+      defaultShape: 'm-4' as const,
+      allowedShapes: ['m-4' as const, 'm-8' as const],
+      region: 'iad',
+      activatedAt: 1,
+    };
+
+    const cloudApi: CloudApi = {
+      ...TEST_CLOUD_PLATFORM.cloudApi!,
+      useQuery: (() => activeAccess) as CloudApi['useQuery'],
+      useQueryState: (() => ({
+        data: activeAccess,
+        error: null,
+        retry: vi.fn(),
+      })) as CloudApi['useQueryState'],
+      useMutation: (() => async () => ({
+        ok: true,
+        access: activeAccess,
+      })) as CloudApi['useMutation'],
+      useAction: ((op: { name: string }) => async (args: unknown) => {
+        actionCalls.push({ name: op.name, args });
+        return {
+          machine: {
+            id: 'cm-retry',
+            workspaceId: 'ws-beta',
+            lodyMachineId: 'cloud-retry',
+            displayName: 'Alpha Cloud',
+            shape: 'm-8',
+            appliedShape: null,
+            lifecycleState: 'provisioning',
+            powerState: 'waking',
+            provisionStage: 'creating_volume',
+            provisionStartedAt: 10,
+            region: 'iad',
+            lastWokenAt: null,
+            lastError: null,
+            createdAt: 10,
+            updatedAt: 10,
+          },
+        };
+      }) as CloudApi['useAction'],
+    };
+
+    const workspacesSnapshot = {
+      status: 'ready' as const,
+      workspaces: [{ id: 'ws-beta', name: 'Acme', slug: 'acme', role: 'member' }],
+    };
+
+    const platform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi,
+      workspaces: {
+        ...TEST_CLOUD_PLATFORM.workspaces,
+        state: {
+          get: () => workspacesSnapshot,
+          subscribe: () => () => {},
+        },
+      },
+    };
+
+    const renderPanel = async () => {
+      await act(async () => {
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <CloudMachinesBetaPanel />
+            </Provider>
+          </PlatformContext.Provider>
+        );
+      });
+    };
+
+    store.set(setWorkspaceCloudMachinesAtom, { workspaceId: 'ws-beta', machines: [] });
+    await renderPanel();
+    expect(container.textContent).toContain('Quota: 0/1');
+    expect(actionCalls).toHaveLength(0);
+    const createBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Create cloud machine')
+    );
+    expect(createBtn).toBeDefined();
+    await act(async () => {
+      createBtn!.click();
+    });
+    expect(store.get(requestMachinePairingDialogAtom)).toBe(false);
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(actionCalls).toHaveLength(0);
+    expect(document.body.textContent).toContain('Machine name');
+
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-beta',
+      machines: [
+        {
+          id: 'cm-1',
+          workspaceId: 'ws-beta',
+          lodyMachineId: 'cloud-1',
+          displayName: 'Alpha Cloud',
+          shape: 'm-8',
+          appliedShape: null,
+          lifecycleState: 'provisioning',
+          powerState: 'waking',
+          provisionStage: 'booting_daemon',
+          provisionStartedAt: 1,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      ],
+    });
+    await renderPanel();
+    expect(container.textContent).toContain('Creating Alpha Cloud…');
+    expect(container.textContent).toContain('Starting Lody daemon…');
+    expect(container.textContent).not.toContain('Manage cloud machine');
+    expect(container.textContent).not.toContain('Quota: 1/1');
+
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-beta',
+      machines: [
+        {
+          id: 'cm-1',
+          workspaceId: 'ws-beta',
+          lodyMachineId: 'cloud-1',
+          displayName: 'Alpha Cloud',
+          shape: 'm-8',
+          appliedShape: null,
+          lifecycleState: 'error',
+          powerState: 'unknown',
+          provisionStage: null,
+          provisionStartedAt: null,
+          region: 'iad',
+          lastWokenAt: null,
+          lastError: 'Daemon timed out.',
+          createdAt: 1,
+          updatedAt: 3,
+        },
+      ],
+    });
+    await renderPanel();
+    expect(container.textContent).toContain('Cloud machine creation failed');
+    expect(container.textContent).toContain('Daemon timed out.');
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (b) => b.textContent?.trim() === 'Remove'
+      )
+    ).toBe(false);
+    const retryBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Retry creation'
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+    });
+    expect(actionCalls).toEqual([
+      {
+        name: 'cloudMachines:startProvision',
+        args: { workspaceId: 'ws-beta', displayName: 'Alpha Cloud', shape: 'm-8' },
+      },
+    ]);
+
+    betaPanelMocks.role = 'admin';
+    await renderPanel();
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (b) => b.textContent?.trim() === 'Remove'
+      )
+    ).toBe(true);
+
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-beta',
+      machines: [
+        {
+          id: 'cm-1',
+          workspaceId: 'ws-beta',
+          lodyMachineId: 'cloud-1',
+          displayName: 'Alpha Cloud',
+          shape: 'm-8',
+          appliedShape: 'm-8',
+          lifecycleState: 'ready',
+          powerState: 'awake',
+          provisionStage: null,
+          provisionStartedAt: null,
+          region: 'iad',
+          lastWokenAt: 5,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 5,
+        },
+      ],
+    });
+    await renderPanel();
+    expect(container.textContent).toContain('Manage cloud machine');
+  });
+});
+
+describe('useEnsureCloudMachineAwake & useFlushPendingCloudMachineSendWakes', () => {
   let root: Root;
   let container: HTMLDivElement;
 
@@ -872,11 +1623,11 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
     container.remove();
   });
 
-  it('wakes once on intent and catalog catch-up without looping on heartbeat expiry, and keeps send callback ref-fresh', async () => {
+  it('keeps sleeping cloud machines asleep until an explicit send or manual wake, keeps the callback ref-fresh, and flushes deferred sends once ready', async () => {
     const store = createStore();
-    const machineId = 'cloud-intent-1' as MachineId;
-    const instanceId = 'inst-intent-1' as LodyPresenceInstanceId;
-    store.set(currentWorkspaceIdAtom, 'ws-intent' as WorkspaceId);
+    const machineId = 'cloud-send-1' as MachineId;
+    const instanceId = 'inst-send-1' as LodyPresenceInstanceId;
+    store.set(currentWorkspaceIdAtom, 'ws-send' as WorkspaceId);
     store.set(setLodyPresenceStatesAtom, {});
 
     const actionCalls: unknown[] = [];
@@ -884,14 +1635,16 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       actionCalls.push(args);
       return { status: 'waking', powerState: 'waking' };
     };
+    const reportMilestone = vi.fn(async () => null);
     const testCloudApi: CloudApi = {
       ...TEST_CLOUD_PLATFORM.cloudApi!,
       useAction: () => stableAction,
+      useMutation: (() => reportMilestone) as CloudApi['useMutation'],
     };
     const capturedCallbacks: Array<
       (
         machineId: MachineId | string | null | undefined,
-        options?: { force?: boolean }
+        options?: { reason?: 'send' | 'manual'; force?: boolean }
       ) => Promise<void>
     > = [];
 
@@ -900,14 +1653,7 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       return null;
     }
 
-    function Harness({
-      intentKey,
-      targetMachineId,
-    }: {
-      intentKey: string | null;
-      targetMachineId: MachineId | null;
-    }) {
-      useAutoWakeCloudMachineOnIntent({ intentKey, machineId: targetMachineId });
+    function Harness() {
       const ensureAwake = useEnsureCloudMachineAwake();
       useEffect(() => {
         capturedCallbacks.push(ensureAwake);
@@ -915,33 +1661,27 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       return null;
     }
 
-    const renderHarness = async (
-      intentKey: string | null,
-      targetMachineId: MachineId | null,
-      mountChat = true
-    ) => {
+    const renderHarness = async (mountChat = true) => {
       await act(async () => {
         root.render(
           <PlatformContext.Provider value={{ ...TEST_CLOUD_PLATFORM, cloudApi: testCloudApi }}>
             <Provider store={store}>
               <SyncHost />
-              {mountChat ? (
-                <Harness intentKey={intentKey} targetMachineId={targetMachineId} />
-              ) : null}
+              {mountChat ? <Harness /> : null}
             </Provider>
           </PlatformContext.Provider>
         );
       });
     };
 
-    await renderHarness('sess-1:cloud-intent-1', machineId);
+    await renderHarness();
     expect(actionCalls).toHaveLength(0);
 
     const cloudSummary = {
-      id: 'cm-intent-1',
-      workspaceId: 'ws-intent',
+      id: 'cm-send-1',
+      workspaceId: 'ws-send',
       lodyMachineId: machineId,
-      displayName: 'Intent Cloud',
+      displayName: 'Send Cloud',
       shape: 'm-4' as const,
       appliedShape: 'm-4' as const,
       lifecycleState: 'ready' as const,
@@ -952,13 +1692,14 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       createdAt: 1,
       updatedAt: 1,
     };
+    // Loading the catalog or observing presence/power transitions never wakes a cloud machine.
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [cloudSummary],
       });
     });
-    expect(actionCalls).toHaveLength(1);
+    expect(actionCalls).toHaveLength(0);
 
     await act(async () => {
       vi.advanceTimersByTime(10_000);
@@ -971,88 +1712,77 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
         },
       });
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, powerState: 'awake' }],
       });
     });
+
+    const initialEnsureAwake = capturedCallbacks[0]!;
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send', skipIfRealOnline: true });
+    });
+    expect(actionCalls).toHaveLength(0);
+
     await act(async () => {
       vi.advanceTimersByTime(10_000);
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, powerState: 'asleep' }],
       });
       store.set(setLodyPresenceStatesAtom, {});
     });
-    expect(actionCalls).toHaveLength(1);
+    expect(actionCalls).toHaveLength(0);
 
-    const initialEnsureAwake = capturedCallbacks[0]!;
     expect(capturedCallbacks[capturedCallbacks.length - 1]).toBe(initialEnsureAwake);
     await act(async () => {
-      await initialEnsureAwake(machineId, { force: true });
+      await initialEnsureAwake(machineId, { reason: 'send' });
+    });
+    expect(actionCalls).toHaveLength(1);
+
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'manual', force: true });
     });
     expect(actionCalls).toHaveLength(2);
 
     vi.advanceTimersByTime(10_000);
-    await renderHarness('sess-2:cloud-intent-1', machineId);
-    expect(actionCalls).toHaveLength(3);
-
-    vi.advanceTimersByTime(10_000);
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
-        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec' }],
-      });
-    });
-    await renderHarness('sess-3:cloud-intent-1', machineId);
-    expect(actionCalls).toHaveLength(3);
-
-    await act(async () => {
-      store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
-        machines: [{ ...cloudSummary, lifecycleState: 'ready' }],
-      });
-    });
-    expect(actionCalls).toHaveLength(4);
-
-    vi.advanceTimersByTime(10_000);
-    await act(async () => {
-      store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
       });
     });
     await act(async () => {
       await initialEnsureAwake(machineId, { reason: 'send' });
     });
-    expect(actionCalls).toHaveLength(4);
+    expect(actionCalls).toHaveLength(2);
 
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
       });
     });
-    expect(actionCalls).toHaveLength(5);
+    expect(actionCalls).toHaveLength(3);
 
     vi.advanceTimersByTime(10_000);
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
       });
     });
     await act(async () => {
       await initialEnsureAwake(machineId, { reason: 'send' });
     });
-    expect(actionCalls).toHaveLength(5);
+    expect(actionCalls).toHaveLength(3);
 
-    await renderHarness(null, null, false);
+    await renderHarness(false);
     await act(async () => {
       store.set(setWorkspaceCloudMachinesAtom, {
-        workspaceId: 'ws-intent',
+        workspaceId: 'ws-send',
         machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
       });
     });
-    expect(actionCalls).toHaveLength(6);
+    expect(actionCalls).toHaveLength(4);
   });
 });

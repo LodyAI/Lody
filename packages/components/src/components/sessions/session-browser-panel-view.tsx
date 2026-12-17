@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactNode } from 'react';
+import type { ComponentProps, ReactNode, Ref } from 'react';
 import { Globe2, ShieldAlert } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -11,7 +11,32 @@ import * as Status from './preview-connection-status';
 
 const s = stylex.create({
   ml: { marginLeft: 'auto' },
-  root: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 },
+  root: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: '100%',
+    minHeight: 0,
+    outlineStyle: 'none',
+  },
+  viewportFrame: {
+    display: 'flex',
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    flexDirection: 'column',
+    borderWidth: 2,
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    transitionProperty: 'border-color',
+    transitionDuration: {
+      default: '160ms',
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  viewportFrameFocused: {
+    borderColor: 'color-mix(in oklab, hsl(var(--primary)) 48%, transparent)',
+  },
   bg: { backgroundColor: colors.background },
   t12: { fontSize: 12, lineHeight: '16px' },
   err: { display: 'flex', alignItems: 'flex-start', gap: 8, paddingInline: 12, paddingBlock: 8 },
@@ -40,9 +65,12 @@ const PHASES: Record<ManagedNavigationPhase, readonly [string, string]> = {
 };
 
 export function SessionBrowserPanelView(p: {
+  panelRootRef?: Ref<HTMLDivElement>;
   className?: string;
   toolbar: ComponentProps<typeof SessionBrowserToolbar>;
   previewStatus?: Status.PreviewConnectionStatusProps;
+  previewFocused?: boolean;
+  onExitPreviewFocus?: () => void;
   error?: string | null;
   onDismissError: () => void;
   navigationPhase?: ManagedNavigationPhase | null;
@@ -76,16 +104,26 @@ export function SessionBrowserPanelView(p: {
     'Page content passes through the tunnel service as plaintext; this preview is not end-to-end encrypted.'
   );
   return (
-    <div {...root} className={[root.className, p.className].filter(Boolean).join(' ')}>
+    <div
+      ref={p.panelRootRef}
+      tabIndex={-1}
+      data-lody-preview-focused={p.previewFocused ? 'true' : undefined}
+      {...root}
+      className={[root.className, p.className].filter(Boolean).join(' ')}
+    >
       <SessionBrowserToolbar
         {...p.toolbar}
+        previewFocused={p.previewFocused}
+        onExitPreviewFocus={p.onExitPreviewFocus}
         previewStatus={ps ? { ...ps, hidePopoverActions: !has } : undefined}
       />
       {p.tunnelDisclosure && <p {...stylex.props(s.t12, s.note)}>{discMsg}</p>}
       {showErr && (
         <div role="alert" {...stylex.props(s.t12, s.err, s.errB, s.errC, s.errBg)}>
           <ShieldAlert size={14} {...stylex.props(s.errI)} />
-          <span {...stylex.props(s.errT)}>{p.error}</span>
+          <span data-text-selectable {...stylex.props(s.errT)}>
+            {p.error}
+          </span>
           <Button
             type="button"
             variant="ghost"
@@ -102,16 +140,20 @@ export function SessionBrowserPanelView(p: {
           <Spinner label={null} size="small" />
           <span>{phaseMsg}</span>
         </div>
+      ) : has ? (
+        <div
+          {...stylex.props(s.viewportFrame, p.previewFocused && s.viewportFrameFocused)}
+          data-testid="preview-viewport-frame"
+        >
+          {p.children}
+        </div>
+      ) : ps ? (
+        <Status.PreviewConnectionPlaceholder {...ps} />
       ) : (
-        (p.children ??
-        (ps ? (
-          <Status.PreviewConnectionPlaceholder {...ps} />
-        ) : (
-          <div {...stylex.props(s.pane, s.muted, s.bg, s.empty)}>
-            <Globe2 size={28} {...stylex.props(s.dim)} aria-hidden />
-            <p {...stylex.props(s.t12, s.emptyT)}>{emptyText}</p>
-          </div>
-        )))
+        <div {...stylex.props(s.pane, s.muted, s.bg, s.empty)}>
+          <Globe2 size={28} {...stylex.props(s.dim)} aria-hidden />
+          <p {...stylex.props(s.t12, s.emptyT)}>{emptyText}</p>
+        </div>
       )}
     </div>
   );

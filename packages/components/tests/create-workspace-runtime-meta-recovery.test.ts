@@ -770,12 +770,9 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     await runtime.dispose();
   });
 
-  it.each([
-    { caps: { rpcSecretV2: 1 }, expected: 2 },
-    { caps: {}, expected: 1 },
-  ])(
-    'starts remote ACP authentication with rpc-secret v$expected for machine $caps',
-    async ({ caps, expected }) => {
+  it.each([{ caps: { rpcSecretV2: 1 } }])(
+    'starts remote ACP authentication for a machine with rpcSecretV2 ($caps)',
+    async ({ caps }) => {
       vi.useRealTimers();
       const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
       const repo = await RealRepo.create({});
@@ -808,11 +805,9 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
           configId: 'config',
           requestId: '01234567-89ab-4cde-8fab-0123456789ab',
         } as never);
-        // The ordinary client receives the negotiated version and puts it on the wire only for 2.
         expect(await called.promise).toMatchObject({
           action: 'start',
           configId: 'config',
-          rpcSecretVersion: expected,
         });
       } finally {
         await runtime.dispose();
@@ -1968,6 +1963,112 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       });
     } finally {
       await dualHttpRuntime.dispose();
+    }
+  });
+
+  it('rebinds an already-joined session syncTracker from cloud to local when local machine identity resolves', async () => {
+    enableElectronLocalDataPlane();
+    const { LoroDoc } = await import('loro-crdt');
+    const sessionId = 'session-route-rebind' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    const localMachineId = 'machine-local-rebind' as MachineId;
+
+    const cloudListeners = new Set<(status: string) => void>();
+    const localListeners = new Set<(status: string) => void>();
+    const cloudFirstSync = new Promise<void>(() => {});
+    const localBinding = {
+      transportId: 'local',
+      status: 'joined' as const,
+      firstSyncedWithRemote: Promise.resolve(),
+      onStatusChange: (cb: (status: string) => void) => {
+        localListeners.add(cb);
+        return () => localListeners.delete(cb);
+      },
+      waitUntilSynced: vi.fn(async () => {}),
+      waitFor: vi.fn(async () => ({ status: 'ok' })),
+    };
+    const cloudBinding = {
+      transportId: 'cloud',
+      status: 'connecting' as const,
+      firstSyncedWithRemote: cloudFirstSync,
+      onStatusChange: (cb: (status: string) => void) => {
+        cloudListeners.add(cb);
+        return () => cloudListeners.delete(cb);
+      },
+      waitUntilSynced: vi.fn(async () => {}),
+      waitFor: vi.fn(async () => ({ status: 'timeout' })),
+    };
+    const docSub = {
+      subscription: (transportId: string) =>
+        transportId === 'local' ? localBinding : cloudBinding,
+      unsubscribe: vi.fn(),
+    };
+    const doc = new LoroDoc();
+    mocks.repoOverride = {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: vi.fn(async (docId: string) =>
+        docId === roomId
+          ? { meta: { id: sessionId, machineId: localMachineId, historyBackend: 'loro' } }
+          : undefined
+      ),
+      observeDocs: vi.fn(() => ({
+        snapshot: [
+          {
+            docId: roomId,
+            meta: { id: sessionId, machineId: localMachineId, historyBackend: 'loro' },
+          },
+        ],
+        unsubscribe: vi.fn(),
+      })),
+      openPersistedDoc: vi.fn(async () => ({
+        doc,
+        joinRoom: vi.fn(async () => docSub),
+      })),
+      unloadDoc: vi.fn(async () => {}),
+      watch: mocks.watch,
+      joinMetaRoom: mocks.joinMetaRoom,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+    } as unknown as LoroRepo;
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-route-rebind' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+    });
+
+    try {
+      await flushPromises();
+      const store = await runtime.acquireSessionStore(sessionId);
+      const releaseSync = store.acquireSync();
+      // Let prepareSessionTarget hit its 5s identity wait timeout so the room
+      // joins while local machine identity is still unknown (pure cloud route).
+      await vi.advanceTimersByTimeAsync(5_500);
+      await flushPromises();
+
+      expect(store.getSyncState()).toBe('connecting');
+
+      // Local machine identity arrives: notifyTargetRouteChange must rebind
+      // syncTracker from the stalled cloud binding onto the joined local binding.
+      runtime.setLocalMachineId(localMachineId);
+      await flushPromises();
+
+      expect(store.getSyncState()).toBe('synced');
+      releaseSync();
+      runtime.releaseSessionStoreRef(sessionId);
+    } finally {
+      await runtime.dispose();
     }
   });
 });

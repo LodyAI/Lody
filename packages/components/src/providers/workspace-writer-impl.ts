@@ -1,13 +1,22 @@
 import { commitSessionState } from '@/lib/session-store-commit';
+import type { SignPermissionResponseInput } from '@lody/platform';
 import { RemoteWriteRejectedError } from '@lody/shared/session-data';
 import {
   applyPreviewVisualCommentMutation,
+  canonicalizePermissionResponsePrompt,
+  findPermissionResponsePromptInEntries,
   getServerNow,
   getSessionRoomId,
+  permissionResponsePromptKey,
+  stripPermissionOutcomeE2eeIntent,
   type MessageQueueItem,
+  type PermissionOutcome,
+  type PermissionResponsePromptBinding,
   type PreviewVisualCommentDocInput,
+  type SessionMeta,
 } from '@lody/shared';
 import type { SessionId } from '@lody/shared/ids';
+import type { SessionTurn } from '@lody/shared/session-data';
 import type { LoroRepo } from 'loro-repo';
 import type { LoroDoc } from 'loro-crdt';
 import type {
@@ -30,11 +39,74 @@ const QUEUE_SIGNAL_FAILURE = 'Queued input was written but its signal failed';
 /** Deps the writer needs from the runtime (repo + session stores). */
 export type DirectWorkspaceWriterDeps = {
   repo: LoroRepo;
+  protectedContent?: boolean;
+  signPermissionResponse?: (input: SignPermissionResponseInput) => Promise<string>;
   acquireSessionStore: (sessionId: SessionId) => Promise<SessionDocStore>;
   releaseSessionStoreRef: (sessionId: SessionId) => void;
   acquirePreviewVisualCommentStore: (sessionId: SessionId) => Promise<PreviewVisualCommentDocStore>;
   releasePreviewVisualCommentStoreRef: (sessionId: SessionId) => void;
 };
+
+type ResolvedPermissionPrompt = {
+  readonly prompt: PermissionResponsePromptBinding;
+  readonly turnId?: string;
+};
+
+function matchPermissionPromptInTurns(
+  entries: readonly SessionTurn[],
+  requestId: string
+): ResolvedPermissionPrompt | undefined {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    const prompt = findPermissionResponsePromptInEntries([entry], requestId);
+    if (prompt) return { prompt, turnId: entry.id };
+  }
+  return undefined;
+}
+
+async function resolvePermissionPrompt(
+  history: SessionDocStore['sessionData']['history'],
+  requestId: string,
+  turnId?: string
+): Promise<ResolvedPermissionPrompt | undefined> {
+  if (turnId) {
+    const read = await history.readTurn(turnId);
+    return read.state === 'ready'
+      ? matchPermissionPromptInTurns([read.turn], requestId)
+      : undefined;
+  }
+  const pageSize = 40;
+  if (history.readLatestDirectoryPage) {
+    let page = await history.readLatestDirectoryPage(pageSize);
+    for (;;) {
+      const candidateIds = page.rows
+        .filter((row) => row.turnId && (!row.scalars || row.scalars.role === 'assistant'))
+        .map((row) => row.turnId!);
+      if (candidateIds.length > 0) {
+        const reads = history.readTurns
+          ? await history.readTurns(candidateIds)
+          : await Promise.all(candidateIds.map((id) => history.readTurn(id)));
+        const readyTurns = reads.flatMap((read) => (read.state === 'ready' ? [read.turn] : []));
+        const found = matchPermissionPromptInTurns(readyTurns, requestId);
+        if (found) return found;
+      }
+      if (!page.hasMoreOlder || !page.cursor || !history.readOlderDirectoryPage) {
+        return undefined;
+      }
+      page = await history.readOlderDirectoryPage(page.cursor, pageSize);
+    }
+  }
+  const total = await history.count();
+  if (total <= 0) return undefined;
+  for (let end = total; end > 0; end -= pageSize) {
+    const start = Math.max(0, end - pageSize);
+    const reads = await history.readRange(start, end);
+    const readyTurns = reads.flatMap((read) => (read.state === 'ready' ? [read.turn] : []));
+    const found = matchPermissionPromptInTurns(readyTurns, requestId);
+    if (found) return found;
+  }
+  return undefined;
+}
 
 /**
  * Direct-mode writer (web/cloud): applies each mutation to the renderer's own
@@ -185,8 +257,62 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
     },
 
     async respondSessionPermission(sessionId, requestId, outcome, options) {
+      let nextOutcome = stripPermissionOutcomeE2eeIntent(outcome);
+      let targetMachineId: string | undefined;
+      if (deps.protectedContent) {
+        if (!deps.signPermissionResponse) {
+          throw new Error('Encrypted permission response signing is unavailable');
+        }
+        const metaDoc = await deps.repo.getDocMeta(getSessionRoomId(sessionId as SessionId));
+        const machineId = (metaDoc?.meta as SessionMeta | undefined)?.machineId;
+        if (typeof machineId !== 'string' || !machineId.trim()) {
+          throw new Error('Session execution machine is unavailable for permission response');
+        }
+        targetMachineId = machineId;
+      }
       await withSessionStore(sessionId, async (store) => {
-        if (!(await store.sessionData.commands.respondPermission(requestId, outcome, options)))
+        let respondOptions: { turnId?: string } | undefined =
+          options?.turnId !== undefined ? { turnId: options.turnId } : undefined;
+        if (deps.protectedContent) {
+          const hasExplicitPrompt = options !== undefined && 'prompt' in options;
+          const renderedPrompt = hasExplicitPrompt
+            ? canonicalizePermissionResponsePrompt(options.prompt)
+            : undefined;
+          const renderedPromptKey = renderedPrompt
+            ? permissionResponsePromptKey(renderedPrompt)
+            : undefined;
+          if (hasExplicitPrompt && (!renderedPrompt || !renderedPromptKey)) {
+            throw new Error('Permission prompt is invalid');
+          }
+          const matched = store.sessionData?.history
+            ? await resolvePermissionPrompt(store.sessionData.history, requestId, options?.turnId)
+            : undefined;
+          if (!matched) {
+            throw new Error('Permission request not found');
+          }
+          if (renderedPromptKey && permissionResponsePromptKey(matched.prompt) !== renderedPromptKey) {
+            throw new Error('Permission prompt changed before response');
+          }
+          const promptToSign = renderedPrompt ?? matched.prompt;
+          const e2eeIntent = await deps.signPermissionResponse!({
+            targetMachineId: targetMachineId!,
+            sessionId,
+            requestId,
+            outcome: nextOutcome,
+            prompt: promptToSign,
+          });
+          nextOutcome = Object.assign({}, nextOutcome, { e2eeIntent }) as PermissionOutcome;
+          if (!respondOptions?.turnId && matched.turnId) {
+            respondOptions = { ...respondOptions, turnId: matched.turnId };
+          }
+        }
+        if (
+          !(await store.sessionData.commands.respondPermission(
+            requestId,
+            nextOutcome,
+            respondOptions
+          ))
+        )
           throw new Error('Permission request not found');
       });
     },

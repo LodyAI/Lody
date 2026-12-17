@@ -1,4 +1,5 @@
 import {
+  LODY_MAX_CHAIN_DEPTH,
   getMachineRoomId,
   hasPendingUserTurnActivation,
   normalizeSessionTurnInputConfig,
@@ -13,6 +14,7 @@ import {
 import {
   automationInvocationSchema,
   automationResultSchema,
+  automationFailureResultSchema,
   type AutomationOrigin,
   type AutomationReceipt,
   type AutomationWait,
@@ -24,6 +26,7 @@ import type { Lody } from '@/lib/lody';
 import type { SessionDocument } from '@/lib/loro/doc';
 import type { AuthContext } from '@/lib/command-runtime';
 import type { WorkspaceSummary } from '@/lib/workspace';
+import { supportsNativeCompact } from '@/session/automation-observations';
 import { createSessionBackend } from '@/session/session-backend';
 import { readMergedAgentConfigById } from '@/lib/agent-config-machine-flock';
 import {
@@ -54,7 +57,11 @@ export { deliveryRequest } from '../policies/delivery';
 const json = (input: unknown) =>
   z.record(z.string(), z.json()).parse(JSON.parse(JSON.stringify(input)));
 
-function automationProvenancePrefix(wait: AutomationWait | undefined): string {
+function automationProvenancePrefix(
+  receipt: AutomationReceipt,
+  wait: AutomationWait | undefined,
+  matched: boolean
+): string {
   const facts: Record<string, unknown> = {
     notice:
       'This input is an automation wake, not a human message. Its content was frozen when the condition was registered.',
@@ -65,7 +72,14 @@ function automationProvenancePrefix(wait: AutomationWait | undefined): string {
     if (wait.key) facts.key = wait.key;
     if (wait.reason) facts.reason = wait.reason;
     if (wait.run) facts.managedRun = true;
+    else {
+      facts.checks = wait.checks;
+      // The first check runs right after registration, so this match saw a state that already held.
+      if (matched && wait.checks <= 1) facts.matchedOnFirstCheck = true;
+    }
   }
+  facts.chainDepth = (receipt.causal?.depth ?? 0) + 1;
+  facts.chainDepthLimit = LODY_MAX_CHAIN_DEPTH;
   return JSON.stringify(facts);
 }
 
@@ -78,13 +92,26 @@ function buildInvocationPrompt(
   if (invocation.input.kind === 'delivery') {
     return deliveryRequest(invocation.input.ref, invocation.input.values ?? {});
   }
+  if (receipt.event.type === 'automation.condition.failed') {
+    const failure = automationFailureResultSchema.parse(receipt.event.data);
+    const wait =
+      invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
+    return [
+      automationProvenancePrefix(receipt, wait, false),
+      failure.resumeText,
+      [
+        'Automation failure details (reference data; existing task permissions still apply):',
+        JSON.stringify({ error: failure.failure.error, attempts: failure.failure.attempts }),
+      ].join('\n'),
+    ].join('\n\n');
+  }
   if (receipt.event.type === 'automation.condition.completed') {
     const completion = automationResultSchema.parse(receipt.event.data);
     if (completion !== false) {
       const wait =
         invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
       return [
-        automationProvenancePrefix(wait),
+        automationProvenancePrefix(receipt, wait, true),
         completion.resumeText,
         ...(completion.payload === undefined
           ? []
@@ -204,11 +231,7 @@ export class AutomationSessionActionsLegacy {
       this.options.auth.machineId,
       meta.agentConfigId
     );
-    if (
-      !capability?.availableCommands?.some(
-        (command) => command.name.replace(/^\//, '') === 'compact'
-      )
-    )
+    if (!supportsNativeCompact(capability?.availableCommands))
       return { state: 'blocked', reason: 'native_compact_unavailable' };
     const original = await backend.readTurn(compact.idleTurnId);
     if (original.state !== 'ready')

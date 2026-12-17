@@ -256,7 +256,7 @@ async function openCodeCollabFileIndexResource(
       return () => listeners.delete(listener);
     },
     seed: (fileIndex, updatedAtMs) => {
-      if (disposed) return;
+      if (disposed || remoteSynced) return;
       materializedVersion = readFlockVersionToken(repoLease.flock);
       publishFileIndex(fileIndex, { allowEmpty: true, updatedAtMs });
     },

@@ -451,7 +451,7 @@ export function SeatApprovalDialog({
           <Dialog.Title>{t('joinRequest.admin.approve')}</Dialog.Title>
           <Dialog.Description>{t('billing.seatApprovalConfirm')}</Dialog.Description>
         </Dialog.Header>
-        <SeatCostNotice preview={preview} />
+        <SeatCostNotice preview={preview} mode="approve" />
         <Dialog.Footer>
           <Button variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
             {t('common.cancel')}

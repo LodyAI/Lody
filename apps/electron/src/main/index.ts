@@ -1,7 +1,8 @@
 import './desktop-bootstrap'
 import { app, dialog } from 'electron'
+import { resolveSelfhost } from './e2e-selfhost'
 import { beginDesktopRunRecord } from './desktop-log'
-import { isLocalPlatform, desktopInstallationProfile } from './platform'
+import { mainPlatformKind, isLocalPlatform, desktopInstallationProfile } from './platform'
 import { extractDeepLinkFromArgv, parseDeepLinkArg } from './deep-link-url'
 import { publishDeepLinkToPrimary, startDeepLinkIpcListener } from './deep-link-ipc'
 import {
@@ -21,6 +22,8 @@ import {
   describeDesktopHostConflict,
   type DesktopExecutionHost
 } from './services/desktop-execution-host'
+
+declare const __LODY_BUILD_ENDPOINTS__: Readonly<Record<string, string>>
 
 const isolatedE2E = !app.isPackaged && process.env.LODY_E2E === '1'
 const launches = createDesktopLaunchBuffer()
@@ -114,9 +117,15 @@ async function start(): Promise<void> {
     }
     executionHost = borrowDesktopExecutionHost(result.lease)
   }
+  const selfhost = resolveSelfhost(mainPlatformKind, app.isPackaged, process.env)
+  if (typeof __LODY_BUILD_ENDPOINTS__ !== 'undefined') {
+    Object.defineProperty(globalThis, '__LODY_CLOUD_ENDPOINTS__', {
+      value: Object.freeze(selfhost ?? __LODY_BUILD_ENDPOINTS__)
+    })
+  }
   // Auth/settings modules open stores at evaluation. Keep this import lazy.
   const application = await import('./application')
-  application.startApplication(executionHost)
+  application.startApplication(executionHost, selfhost)
   launches.bind(application.handleDesktopLaunch)
   launchAdmission.markReady()
 }

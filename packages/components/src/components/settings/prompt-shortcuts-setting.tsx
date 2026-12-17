@@ -1,3 +1,4 @@
+import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
@@ -49,6 +50,8 @@ import {
   type ShortcutScopeOptions,
 } from './prompt-shortcut-form';
 import { ScopePills } from './prompt-shortcut-scope';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import {
   settingsEditorDialogStyles,
   SETTINGS_EDITOR_DIALOG_WIDTH,
@@ -58,14 +61,99 @@ import {
 import { settingsType as type } from './type.stylex';
 
 const styles = stylex.create({
-  rowMainTop: { alignItems: 'flex-start', paddingBlock: '10px' },
-  actionsTop: { alignSelf: 'flex-start', paddingBlock: space[1.5] },
-  body: { gap: space[1] },
-  titleLine: { rowGap: space[1] },
+  page: { paddingTop: space[3] },
+  rowMain: {
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    columnGap: space[3],
+    rowGap: space[1],
+    minHeight: '40px',
+    paddingInlineStart: space[4],
+    paddingInlineEnd: space[1.5],
+    paddingBlock: space[2],
+    borderRadius: '0px',
+  },
+  content: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: space[2],
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '220px',
+    minWidth: 0,
+  },
+  command: {
+    flexShrink: 0,
+    maxWidth: '100%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: uiText.subheadlineSize,
+    fontWeight: type.headingWeight,
+    lineHeight: type.leading,
+    color: colors.label,
+  },
+  readOnlyCommand: {
+    fontSize: uiText.bodySize,
+  },
+  slash: {
+    fontWeight: 400,
+    color: colors.secondaryLabel,
+    marginInlineEnd: '1px',
+  },
+  summary: {
+    display: 'inline-flex',
+    alignItems: 'baseline',
+    gap: space[1.5],
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  name: {
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: uiText.footnoteSize,
+    fontWeight: 400,
+    lineHeight: type.leading,
+    color: `color-mix(in oklab, ${colors.label} 76%, transparent)`,
+  },
+  nameWithDescription: {
+    maxWidth: '45%',
+  },
+  separator: {
+    flexShrink: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: type.leading,
+    color: colors.tertiaryLabel,
+  },
+  rowDescription: {
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: uiText.footnoteSize,
+    fontWeight: 400,
+    lineHeight: type.leading,
+    color: colors.secondaryLabel,
+  },
+  badges: {
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1.5],
+    flexShrink: 0,
+    maxWidth: '100%',
+    minWidth: 0,
+  },
   /**
    * Deleting is the row's second action, so it waits for the pointer or the
    * keyboard to reach the row; a touch screen has no hover and always shows it.
-   * The slot keeps its width on every row, so the scope column never shifts.
+   * The slot keeps its width on every row, so trailing badges never shift.
    */
   reveal: {
     opacity: {
@@ -74,48 +162,41 @@ const styles = stylex.create({
       [stylex.when.ancestor(':focus-within')]: 1,
       '@media (hover: none)': 1,
     },
+    pointerEvents: {
+      default: 'none',
+      [stylex.when.ancestor(':hover')]: 'auto',
+      [stylex.when.ancestor(':focus-within')]: 'auto',
+      '@media (hover: none)': 'auto',
+    },
     transitionProperty: 'opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
-  deleteSlot: { display: 'flex', justifyContent: 'center', width: '28px' },
-  slug: {
-    flexShrink: 0,
-    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
-    fontSize: uiText.footnoteSize,
-    color: colors.secondaryLabel,
-  },
-  scope: { flexShrink: 0, marginInlineStart: 'auto' },
-  warning: {
-    flexShrink: 0,
-    fontSize: uiText.footnoteSize,
-    lineHeight: type.leading,
-    color: colors.warning,
-  },
-  /** The read-only view's identity line: the name and the command. */
+  actions: { paddingInlineEnd: space[2] },
+  deleteSlot: { display: 'flex', justifyContent: 'center', width: '24px' },
+  /** The read-only view's identity line: the command, optional name, and badge. */
   identity: {
     display: 'flex',
     flexWrap: 'wrap',
-    alignItems: 'center',
+    alignItems: 'baseline',
     columnGap: space[2],
     rowGap: space[1],
     minWidth: 0,
   },
-  identityName: {
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    fontSize: '14px',
-    color: colors.label,
+  identityBadge: { alignSelf: 'center' },
+  description: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: type.leading,
+    textWrap: 'pretty',
+    color: colors.secondaryLabel,
   },
-  description: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
   /** A saved prompt read back: the region rung, the editor's own type, no edge. */
   promptText: {
     whiteSpace: 'pre-wrap',
     overflowWrap: 'break-word',
-    fontSize: '14px',
-    lineHeight: '24px',
+    fontSize: uiText.bodySize,
+    lineHeight: 1.6,
     color: colors.label,
   },
   /**
@@ -151,12 +232,26 @@ const styles = stylex.create({
     padding: 0,
     borderWidth: 0,
     outline: 'none',
-    fontSize: '14px',
-    lineHeight: '24px',
+    fontSize: uiText.bodySize,
+    lineHeight: 1.6,
     color: colors.label,
     '::placeholder': { color: colors.tertiaryLabel },
   },
 });
+
+/**
+ * Returns whether the human-readable name conveys something beyond the command
+ * slug itself (e.g. CJK titles or distinct aliases vs. `Fact Check` / `fact-check`).
+ */
+export function hasDistinctPromptName(name: string, slug: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return normalized !== slug.toLowerCase();
+}
 
 /** The row the delete action waits on: its hover and focus reveal it. */
 const ROW_MARKER = stylex.props(stylex.defaultMarker()).className;
@@ -240,7 +335,7 @@ function PromptShortcutsSettingContent({
     create();
   });
   return (
-    <div {...stylex.props(surface.container)}>
+    <div {...stylex.props(surface.container, styles.page)}>
       <SettingsPageLead>
         {t('settings.promptShortcuts.intro', 'Saved Prompts you can call with a slash command.')}
       </SettingsPageLead>
@@ -415,28 +510,31 @@ export function PromptShortcutsList({
   onDelete: (entry: PromptShortcutIndexEntry) => void;
 }) {
   const { t } = useTranslation();
+  const sortedEntries = useMemo(
+    () => [...entries].sort((a, b) => a.slug.localeCompare(b.slug)),
+    [entries]
+  );
   const addLabel = t('settings.promptShortcuts.new', 'New Prompt');
-  const showEmpty = entries.length === 0 && !loading;
+  const showEmpty = sortedEntries.length === 0 && !loading;
   const addButton = (
     <Button size="small" variant="secondary" disabled={!canCreate || busy} onClick={onCreate}>
-      <Plus {...stylex.props(catalog.icon)} />
+      <Plus {...stylex.props(catalog.icon)} size={14} strokeWidth={1.75} absoluteStrokeWidth />
       {addLabel}
     </Button>
   );
   return (
     <>
-      {/* The page is named for this list, so the list takes no heading of its own. */}
       <SettingsPageActions>
         {loading ? (
           <span role="status" {...stylex.props(catalog.syncing)}>
             <Spinner size="small" aria-hidden="true" />
-            {t('common.loading', 'Loading...')}
+            {t('common.loading', 'Loading…')}
           </span>
         ) : null}
         {showEmpty ? null : addButton}
       </SettingsPageActions>
 
-      {entries.length === 0 ? (
+      {sortedEntries.length === 0 ? (
         showEmpty ? (
           <SettingsEmptyState
             title={t('settings.promptShortcuts.empty', 'No saved Prompts yet')}
@@ -445,7 +543,7 @@ export function PromptShortcutsList({
         ) : null
       ) : (
         <div {...stylex.props(settingsRecordsCard)}>
-          {entries.map((entry, index) => (
+          {sortedEntries.map((entry, index) => (
             <div key={entry.id} {...stylex.props(surface.line, index > 0 && surface.lineRuled)}>
               <PromptShortcutRow
                 entry={entry}
@@ -466,10 +564,9 @@ export function PromptShortcutsList({
 /**
  * One catalog row: a line of the catalog's card, not a card of its own.
  *
- * States what the author decided — the command, where it applies, how many
- * values a caller has to fill in — and, separately, anything that stops it
- * working. Scope pills are the author's intent; the status line below them is
- * a fact about right now, and the two never merge.
+ * Leads with the `/command` a caller types, paired with a distinct human name
+ * and one-line description when present, and trailing badges for scope,
+ * read-only ownership, or out-of-scope reference warnings.
  */
 export function PromptShortcutRow({
   entry,
@@ -487,12 +584,13 @@ export function PromptShortcutRow({
   onDelete: () => void;
 }) {
   const { t } = useTranslation();
-  // Derived from the index alone: the saved dependencies against the saved
-  // scope. It is not live availability — that needs the machine and the body —
-  // so the row says what to repair rather than claiming a Shortcut is ready.
   const outOfScope = entry.dependencySummary.some(
     (target) => getShortcutMentionScopeIssues(entry.scope, target).length > 0
   );
+  const hasScope = Boolean(entry.scope.project || entry.scope.machineId || entry.scope.providerKey);
+  const hasBadges = !canManage || outOfScope || hasScope;
+  const showName = hasDistinctPromptName(entry.name, entry.slug);
+  const description = entry.description?.trim();
   return (
     <div {...withClassName(stylex.props(catalog.row, surface.pressableLine), ROW_MARKER)}>
       <button
@@ -500,61 +598,85 @@ export function PromptShortcutRow({
         onClick={onOpen}
         disabled={busy}
         aria-label={canManage ? t('common.edit', 'Edit') : t('common.view', 'View')}
-        {...stylex.props(catalog.rowMain, styles.rowMainTop)}
+        {...stylex.props(catalog.rowMain, styles.rowMain)}
       >
-        {/* Identity reads down the left and the scope sits against the right
-            edge. Both wrap instead of relying on a viewport breakpoint —
-            settings render in a panel far narrower than the window. */}
-        <span {...stylex.props(catalog.body, styles.body)}>
-          <span {...stylex.props(catalog.titleLine, styles.titleLine)}>
-            <span {...stylex.props(catalog.name)}>{entry.name}</span>
-            <span {...stylex.props(styles.slug)}>/{entry.slug}</span>
-            {/* Owned by someone else: the missing delete button is the only
-                other sign, and an absence is not a signal. */}
+        <span {...stylex.props(styles.content)}>
+          <span {...stylex.props(styles.command)}>
+            <span {...stylex.props(styles.slash)}>/</span>
+            <bdi>{entry.slug}</bdi>
+          </span>
+          {showName || description ? (
+            <span {...stylex.props(styles.summary)}>
+              {showName ? (
+                <span
+                  {...stylex.props(styles.name, Boolean(description) && styles.nameWithDescription)}
+                  title={entry.name}
+                >
+                  <bdi>{entry.name}</bdi>
+                </span>
+              ) : null}
+              {showName && description ? (
+                <span aria-hidden="true" {...stylex.props(styles.separator)}>
+                  ·
+                </span>
+              ) : null}
+              {description ? (
+                <span {...stylex.props(styles.rowDescription)} title={description}>
+                  {description}
+                </span>
+              ) : null}
+            </span>
+          ) : null}
+        </span>
+        {hasBadges ? (
+          <span {...stylex.props(styles.badges)}>
+            {outOfScope ? (
+              <Badge tone="warning">
+                {t('settings.promptShortcuts.needsAttention', 'A reference is outside this scope')}
+              </Badge>
+            ) : null}
             {canManage ? null : (
               <Badge>{t('settings.promptShortcuts.readOnly', 'Read-only')}</Badge>
             )}
-            {/* The one status worth a row: the Shortcut's own references no
-                longer fit the scope it was saved with, which only its author
-                can repair. It sits with the name it is about. Publication
-                state is deliberately absent — a local save is already durable
-                and the runtime retries on its own. */}
-            {outOfScope ? (
-              <span {...stylex.props(styles.warning)}>
-                {t('settings.promptShortcuts.needsAttention', 'A reference is outside this scope')}
-              </span>
-            ) : null}
-            {/* Only a narrowed scope earns a pill; "anywhere" is the default
-                and needs no mark on every row. */}
-            <span {...stylex.props(styles.scope)}>
-              <ScopePills scope={entry.scope} options={options} />
-            </span>
+            {hasScope ? <ScopePills scope={entry.scope} options={options} /> : null}
           </span>
-          {entry.description ? (
-            <span {...stylex.props(catalog.meta)}>
-              <span {...stylex.props(catalog.truncate)}>{entry.description}</span>
-            </span>
-          ) : null}
-        </span>
+        ) : null}
       </button>
-      <div {...stylex.props(catalog.actions, styles.actionsTop)}>
+      <div {...stylex.props(catalog.actions, styles.actions)}>
         <span {...stylex.props(styles.deleteSlot, styles.reveal)}>
-          {canManage ? (
-            <Button
-              type="button"
-              size="small"
-              icon
-              variant="ghost"
-              disabled={busy}
-              aria-label={t('settings.promptShortcuts.delete', 'Delete Prompt')}
-              onClick={onDelete}
-            >
-              <Trash2 {...stylex.props(catalog.icon)} />
-            </Button>
-          ) : null}
+          {canManage ? <DeletePromptButton disabled={busy} onDelete={onDelete} /> : null}
         </span>
       </div>
     </div>
+  );
+}
+
+/**
+ * Row delete button: neutral on row hover and destructive only when the
+ * pointer or focus reaches the delete button itself.
+ */
+function DeletePromptButton({ disabled, onDelete }: { disabled: boolean; onDelete: () => void }) {
+  const { t } = useTranslation();
+  const [armed, setArmed] = useState(false);
+  const label = t('settings.promptShortcuts.delete', 'Delete Prompt');
+  return (
+    <Button
+      type="button"
+      size="mini"
+      icon
+      variant="ghost"
+      tone={armed ? 'destructive' : 'neutral'}
+      disabled={disabled}
+      aria-label={label}
+      title={label}
+      onPointerEnter={() => setArmed(true)}
+      onPointerLeave={() => setArmed(false)}
+      onFocus={() => setArmed(true)}
+      onBlur={() => setArmed(false)}
+      onClick={onDelete}
+    >
+      <Trash2 {...stylex.props(catalog.icon)} size={14} strokeWidth={1.6} absoluteStrokeWidth />
+    </Button>
   );
 }
 
@@ -577,19 +699,55 @@ export function PromptShortcutReadOnlyView({
   className?: string;
 }) {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const showName = hasDistinctPromptName(shortcut.name, shortcut.slug);
   return (
     <div {...withClassName(stylex.props(catalog.editorForm), className)}>
       <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
         <div {...stylex.props(styles.identity)}>
-          <span {...stylex.props(styles.identityName)}>{shortcut.name}</span>
-          <span {...stylex.props(styles.slug)}>/{shortcut.slug}</span>
-          <Badge>{t('settings.promptShortcuts.readOnly', 'Read-only')}</Badge>
+          <span {...stylex.props(styles.command, styles.readOnlyCommand)}>
+            <span {...stylex.props(styles.slash)}>/</span>
+            <bdi>{shortcut.slug}</bdi>
+          </span>
+          {showName ? (
+            <span {...stylex.props(styles.name)} title={shortcut.name}>
+              <bdi>{shortcut.name}</bdi>
+            </span>
+          ) : null}
+          <Badge className={stylex.props(styles.identityBadge).className}>
+            {t('settings.promptShortcuts.readOnly', 'Read-only')}
+          </Badge>
         </div>
         {shortcut.description ? (
           <p {...stylex.props(styles.description)}>{shortcut.description}</p>
         ) : null}
         <Section title={t('settings.promptShortcuts.scope', 'Applies to')}>
-          <ScopePills scope={shortcut.scope} options={options} showUnscoped />
+          <ScopePills
+            scope={shortcut.scope}
+            options={options}
+            showUnscoped
+            onOpen={{
+              project: (project) => {
+                if (project.kind === 'local') {
+                  openSettings('projects', {
+                    machineId: project.machineId as MachineId,
+                    projectKey: getLocalProjectVisibilityKey(
+                      project.machineId as MachineId,
+                      project.id
+                    ),
+                  });
+                } else {
+                  openSettings('projects', { projectKey: getGithubProjectKey(project.repository) });
+                }
+              },
+              machine: (machineId) =>
+                openSettings('machines', { machineId: machineId as MachineId }),
+              agent: () =>
+                openSettings('agents', {
+                  machineId: (shortcut.scope.machineId as MachineId | undefined) ?? undefined,
+                }),
+            }}
+          />
         </Section>
         <Section title={t('settings.promptShortcuts.prompt', 'Prompt')}>
           {/* Same type as the editor's own prompt field: one Shortcut should not

@@ -25,7 +25,10 @@ export function resolveDesktopInviteDeepLinkPath(deepLinkUrl: string): string | 
     const encodedOffer = parsed.searchParams.get('memberOffer');
     if (encodedOffer !== null) {
       const offer = parseMemberOffer(encodedOffer);
-      return offer ? memberJoinPath(offer) : null;
+      const linkSecret = parsed.hash
+        ? (new URLSearchParams(parsed.hash.slice(1)).get('s') ?? undefined)
+        : undefined;
+      return offer ? memberJoinPath(offer, linkSecret) : null;
     }
     const invitationId = parsed.searchParams.get('invitationId')?.trim();
     if (!invitationId) {

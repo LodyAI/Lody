@@ -7,6 +7,7 @@ import { validateNightlyBuildIdentity } from '../electron/nightly-candidate.mjs'
 import { validateNightlyVersion } from '../electron/nightly-version.mjs';
 import { isLoroStreamsWebSocketEnabled } from '../../packages/shared/src/loro-streams-websocket';
 import { devinRuntimeContractPlugin } from './scripts/devin-runtime-contract.mjs';
+import { minimaxRuntimeContractPlugin } from './scripts/minimax-runtime-contract.mjs';
 import { externalWasmPlugin } from './scripts/external-wasm.mjs';
 import { inlinePackageManifestPlugin } from './scripts/inline-package-manifest.mjs';
 import { workspaceModuleSideEffects } from './scripts/workspace-module-side-effects.mjs';
@@ -92,6 +93,7 @@ const explicitlyExternal = new Set([
   '@loro-dev/loro-repo-engine',
   '@napi-rs/keyring',
   'better-sqlite3',
+  'loro-crdt',
   '@lydell/node-pty',
   '@sqlite.org/sqlite-wasm',
   'broadcast-channel',
@@ -133,6 +135,7 @@ const adapterEntries = {
   'deepseek-acp': path.resolve(__dirname, 'src/deepseek-acp-entry.ts'),
   'devin-acp': path.resolve(__dirname, 'src/devin-acp-entry.ts'),
   'grok-acp': path.resolve(__dirname, 'src/grok-acp-entry.ts'),
+  'minimax-acp': path.resolve(__dirname, 'src/minimax-acp-entry.ts'),
 };
 
 export default defineConfig(({ mode }) => ({
@@ -144,6 +147,7 @@ export default defineConfig(({ mode }) => ({
     externalWasmPlugin(),
     inlinePackageManifestPlugin(),
     devinRuntimeContractPlugin(),
+    minimaxRuntimeContractPlugin(),
     {
       name: 'lody-cli-desktop-provenance',
       generateBundle() {
@@ -160,20 +164,13 @@ export default defineConfig(({ mode }) => ({
   define: inlineEnv,
   resolve: {
     alias: [
-      // loro-crdt >=1.13 routes the `node` condition to its CJS nodejs entry,
-      // which locates loro_wasm_bg.wasm via __dirname + fs and cannot be inlined
-      // into this ESM bundle (rejected: externalizing — the electron-embedded CLI
-      // ships dist/ only, with no node_modules to resolve loro-crdt from).
-      // Pin the ESM bundler entry so vite-plugin-wasm embeds the wasm like 1.12.x.
-      // Exact match: `loro-crdt/bundler/*` subpaths must resolve unchanged.
-      { find: /^loro-crdt$/, replacement: 'loro-crdt/bundler' },
       { find: '@/pkg', replacement: path.resolve(__dirname, 'package.json') },
       { find: '@', replacement: path.resolve(__dirname, 'src') },
       { find: 'src', replacement: path.resolve(__dirname, 'src') },
     ],
   },
   ssr: {
-    external: ['bufferutil', 'utf-8-validate', 'typescript', '@loro-dev/roost-node'],
+    external: ['bufferutil', 'utf-8-validate', 'typescript', '@loro-dev/roost-node', 'loro-crdt'],
     noExternal: true,
   },
   build: {

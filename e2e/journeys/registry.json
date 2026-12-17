@@ -929,6 +929,57 @@
       "estimatedMinutes": 4
     },
     {
+      "id": "LODY-QUEUE-002",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Force interrupt active turn and dispatch follow-up when steer is unsupported",
+      "owner": "session-message-queue",
+      "feature": "src/specs/session-queue.spec.ts",
+      "fixture": "file-signaled-scripted-acp",
+      "fingerprint": "1dec6e466bea23ce612cf224d7f7f5a7017680326c57602d50fb91975cd7cec5",
+      "ownerPaths": [
+        "apps/cli/src/session/session-dispatch-watcher.ts",
+        "packages/components/src/components/settings/general-setting.tsx",
+        "packages/components/src/components/sessions/session-message-submit-route.ts",
+        "packages/components/src/lib/session-send-delivery.ts"
+      ],
+      "actions": [
+        {
+          "id": "settings.enableSteerForceInterrupt"
+        },
+        {
+          "id": "session.createHeld"
+        },
+        {
+          "id": "session.sendFollowUpDuringHeldTurn"
+        }
+      ],
+      "checkpoints": [
+        "active turn receives session/cancel and ends with stopReason cancelled",
+        "follow-up dispatches automatically without pausing the inbox",
+        "follow-up reply renders and no pending queue items remain"
+      ],
+      "cleanup": ["owned ACP process exits with the isolated desktop"],
+      "coverage": {
+        "renderer": "Steer force-interrupt setting and composer interrupt-and-queue route",
+        "electronIpc": "Real window, cancel RPC, and Session dispatch RPC",
+        "bundledCli": "Durable interrupt cancellation policy forwarding and follow-up dispatch",
+        "durableState": "Control-doc cancelRequest with pauseInbox: false and pending turn activation",
+        "externalWire": "File-signaled scripted ACP without native steer"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 5,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": ["session"],
+      "blockedReason": null,
+      "estimatedMinutes": 4
+    },
+    {
       "id": "LODY-MCP-002",
       "state": "active",
       "priority": "P1",

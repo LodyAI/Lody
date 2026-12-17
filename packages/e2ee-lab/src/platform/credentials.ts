@@ -1,10 +1,9 @@
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { openSqliteStore } from '@lody/e2ee-core/internal';
-import { randomBytes } from 'node:crypto';
+import { createPublicKey, randomBytes, verify as verifyCrypto } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { verifySignature } from '@lody/e2ee-core/protocol';
 import { type LedgerView } from '@lody/e2ee-core';
 import { contentPermissions } from '@lody/e2ee-core/protocol';
 import { makeLabOperations } from './operation-scope';
@@ -12,6 +11,31 @@ import { makeLabOperations } from './operation-scope';
 const MAX_LEASE_MS = 15 * 60 * 1000,
   CHALLENGE_TTL_MS = 60_000,
   APP = 0x4c454843;
+const P384_SPKI_PREFIX = Buffer.from('3076301006072a8648ce3d020106052b81040022036200', 'hex');
+export const LAB_POSSESSION_DOMAIN = new TextEncoder().encode('lody-e2ee/lab-possession/v2\0');
+export function verifyLabPossessionSignature(
+  signingPublicKey: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array
+): boolean {
+  if (signingPublicKey.length !== 97 || signingPublicKey[0] !== 4 || signature.length !== 96)
+    return false;
+  try {
+    const key = createPublicKey({
+      key: Buffer.concat([P384_SPKI_PREFIX, signingPublicKey]),
+      format: 'der',
+      type: 'spki',
+    });
+    return verifyCrypto(
+      'sha384',
+      Buffer.concat([LAB_POSSESSION_DOMAIN, message]),
+      { key, dsaEncoding: 'ieee-p1363' },
+      signature
+    );
+  } catch {
+    return false;
+  }
+}
 export class LabCredentialError extends Data.TaggedError('LabCredentialError')<{
   readonly code: 'invalid-input' | 'unauthorized' | 'closed' | 'storage' | 'corrupt';
 }> {}
@@ -76,7 +100,7 @@ export function makeLabCredentials(input: {
       version: 1,
       error: fail,
       initialize: (connection) => {
-        connection.exec(`CREATE TABLE credential_challenges(nonce TEXT PRIMARY KEY,account TEXT NOT NULL,device_hex TEXT NOT NULL,expires_at INTEGER NOT NULL) STRICT;
+        connection.exec(`CREATE TABLE credential_challenges(nonce TEXT PRIMARY KEY,account TEXT NOT NULL,device_hex TEXT NOT NULL,signing_public_key_hex TEXT NOT NULL,expires_at INTEGER NOT NULL) STRICT;
           CREATE TABLE credentials(token TEXT PRIMARY KEY,account TEXT NOT NULL,device_hex TEXT NOT NULL,genesis_hex TEXT,issued_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,invalidated INTEGER NOT NULL DEFAULT 0) STRICT;`);
       },
     });
@@ -153,7 +177,11 @@ export function makeLabCredentials(input: {
         throw fail('unauthorized');
       return Object.freeze(value);
     };
-    const member = (device: Bytes.SigningPublicKey, genesis: Bytes.GenesisHash) =>
+    const member = (
+      device: Bytes.SigningPublicKey,
+      genesis: Bytes.GenesisHash,
+      signingPublicKey?: Uint8Array
+    ) =>
       Effect.gen(function* () {
         const view = yield* Effect.uninterruptible(ledger(genesis, operations.signal));
         // Genuine public query first, never request-supplied structural state.
@@ -163,33 +191,48 @@ export function makeLabCredentials(input: {
         if (
           !view.genesis.equals(genesis) ||
           !active ||
-          !state.members.has(hex(active.membershipId.toBytes()))
+          !state.members.has(hex(active.membershipId.toBytes())) ||
+          (signingPublicKey !== undefined &&
+            !Buffer.from(active.keyBundle.signingPublicKey).equals(Buffer.from(signingPublicKey)))
         )
           yield* fail('unauthorized');
       });
     return Object.freeze({
-      issueChallenge: (account: string, device: Bytes.SigningPublicKey) =>
+      issueChallenge: (
+        account: string,
+        device: Bytes.SigningPublicKey,
+        signingPublicKey: Uint8Array
+      ) =>
         sql(() => {
           guard();
+          if (signingPublicKey.length !== 97 || signingPublicKey[0] !== 4)
+            throw fail('invalid-input');
           const nonce = hex(randomBytes(32)),
             timestamp = time();
           Result.getOrThrow(labPossessionMessage(account, device, nonce));
           const deviceHex = hex(device.toBytes());
+          const signingPublicKeyHex = hex(signingPublicKey);
           db.transaction(() => {
             db.prepare(
-              'INSERT INTO credential_challenges(nonce,account,device_hex,expires_at) VALUES(?,?,?,?)'
-            ).run(nonce, account, deviceHex, timestamp + CHALLENGE_TTL_MS);
+              'INSERT INTO credential_challenges(nonce,account,device_hex,signing_public_key_hex,expires_at) VALUES(?,?,?,?,?)'
+            ).run(nonce, account, deviceHex, signingPublicKeyHex, timestamp + CHALLENGE_TTL_MS);
             const row = db
               .prepare(
-                'SELECT account,device_hex,expires_at FROM credential_challenges WHERE nonce=?'
+                'SELECT account,device_hex,signing_public_key_hex,expires_at FROM credential_challenges WHERE nonce=?'
               )
               .get(nonce) as
-              | { account: string; device_hex: string; expires_at: number }
+              | {
+                  account: string;
+                  device_hex: string;
+                  signing_public_key_hex: string;
+                  expires_at: number;
+                }
               | undefined;
             if (
               !row ||
               row.account !== account ||
               row.device_hex !== deviceHex ||
+              row.signing_public_key_hex !== signingPublicKeyHex ||
               row.expires_at !== timestamp + CHALLENGE_TTL_MS
             )
               throw fail('storage');
@@ -200,7 +243,7 @@ export function makeLabCredentials(input: {
         readonly account: string;
         readonly device: Bytes.SigningPublicKey;
         readonly nonce: string;
-        readonly signature: Bytes.Signature;
+        readonly signature: Uint8Array;
         readonly genesis: Bytes.GenesisHash | null;
         readonly ttlMs?: number;
       }) =>
@@ -210,7 +253,9 @@ export function makeLabCredentials(input: {
               guard();
               const { account, nonce, ttlMs = MAX_LEASE_MS } = request;
               const device = Result.getOrThrow(Bytes.signingPublicKey(request.device.toBytes()));
-              const signature = Result.getOrThrow(Bytes.signature(request.signature.toBytes()));
+              if (!(request.signature instanceof Uint8Array) || request.signature.length !== 96)
+                throw fail('invalid-input');
+              const signature = new Uint8Array(request.signature);
               const borrowedAnchor = request.genesis;
               const genesis =
                 borrowedAnchor === null
@@ -224,10 +269,15 @@ export function makeLabCredentials(input: {
                 .transaction(() => {
                   const deleted = db
                     .prepare(
-                      'DELETE FROM credential_challenges WHERE nonce=? RETURNING account,device_hex,expires_at'
+                      'DELETE FROM credential_challenges WHERE nonce=? RETURNING account,device_hex,signing_public_key_hex,expires_at'
                     )
                     .get(nonce) as
-                    | { account: string; device_hex: string; expires_at: number }
+                    | {
+                        account: string;
+                        device_hex: string;
+                        signing_public_key_hex: string;
+                        expires_at: number;
+                      }
                     | undefined;
                   if (db.prepare('SELECT 1 FROM credential_challenges WHERE nonce=?').get(nonce))
                     throw fail('storage');
@@ -243,11 +293,15 @@ export function makeLabCredentials(input: {
                 timestamp >= row.expires_at
               )
                 throw fail('unauthorized');
-              if (Result.isFailure(verifySignature(device.toBytes(), message, signature.toBytes())))
+              const signingPublicKey = new Uint8Array(
+                Buffer.from(row.signing_public_key_hex, 'hex')
+              );
+              if (!verifyLabPossessionSignature(signingPublicKey, message, signature))
                 throw fail('unauthorized');
-              return { account, device, genesis, timestamp, ttlMs };
+              return { account, device, signingPublicKey, genesis, timestamp, ttlMs };
             });
-            if (captured.genesis !== null) yield* member(captured.device, captured.genesis);
+            if (captured.genesis !== null)
+              yield* member(captured.device, captured.genesis, captured.signingPublicKey);
             return yield* sql(() => {
               guard();
               const token = hex(randomBytes(32)),

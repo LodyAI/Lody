@@ -1697,4 +1697,113 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     // Forward probe must find record 261 without scanning back to checkpoint 129.
     expect(requestedStarts).not.toContain(129);
   }, 60_000);
+
+  it('deduplicates readRecords across joinWorkspaceFromAdmission and skips redundant trailing probe at tip', async () => {
+    const f = await buildCheckpointedLedger();
+    const snapshots = new Map<string, Uint8Array>([
+      [toHex(f.stateDigest.toBytes()), f.snapshotBytes],
+    ]);
+    const calls: Array<{ fromIndex: number; limit: number }> = [];
+    const source = LedgerJoinSource.of({
+      readRecords: (fromIndex, limit) => {
+        calls.push({ fromIndex, limit });
+        const slice = f.records.slice(fromIndex, Math.min(f.records.length, fromIndex + limit));
+        return Effect.succeed({
+          records: slice.map((r) => new Uint8Array(r)),
+          tip: { length: f.records.length, head: f.view.head },
+          nextOffset: `offset/${fromIndex + slice.length}`,
+        });
+      },
+      readSnapshot: (digest) => {
+        const bytes = snapshots.get(toHex(digest.toBytes()));
+        return bytes ? Effect.succeed(new Uint8Array(bytes)) : Effect.fail(new LedgerLogError({}));
+      },
+    });
+
+    const joined = await Effect.runPromise(
+      joinWorkspaceFromAdmission({
+        genesis: f.genesis,
+        admissionRecordHash: hashRecordBytes(f.admissionRecord),
+      }).pipe(Effect.provide(Layer.succeed(LedgerJoinSource, source)))
+    );
+
+    expect(joined.view.length).toBe(f.records.length);
+    expect(joined.view.head.equals(f.view.head)).toBe(true);
+    expect(joined.origin.kind).toBe('checkpoint');
+    if (joined.origin.kind === 'checkpoint') {
+      expect(joined.origin.checkpoint.offset).toBe('offset/130');
+      expect(joined.origin.checkpoint.suffix?.offset).toBe(`offset/${f.records.length}`);
+    }
+    expect(calls).toEqual([
+      { fromIndex: 0, limit: 1 },
+      { fromIndex: 129, limit: f.records.length - 129 },
+      { fromIndex: 129, limit: 2 },
+      { fromIndex: 129, limit: 1 },
+    ]);
+
+    const { LedgerFeed } = await import('@lody/e2ee-core');
+    const { LedgerFeedSource, LedgerFeedStore, LedgerPinStore, WorkspaceScope } =
+      await import('@lody/e2ee-core/services');
+    let stored: {
+      origin: Uint8Array;
+      originCount: number;
+      tail: { head: Uint8Array; count: number; offset: string };
+      records: Uint8Array[];
+    } | null = null;
+    const feedState = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const feed = yield* LedgerFeed;
+          return yield* feed.current();
+        }).pipe(
+          Effect.provide(
+            LedgerFeed.layer({
+              origin: joined.origin,
+              expected: { head: joined.view.head, length: joined.view.length },
+              budget: { maxRecords: 1000, maxBytes: 10 * 1024 * 1024 },
+            }).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(WorkspaceScope, { genesis: f.genesis }),
+                  Layer.succeed(LedgerFeedStore, {
+                    tail: () => Effect.succeed(stored ? stored.tail : null),
+                    load: () => Effect.succeed(stored),
+                    initialize: (
+                      origin: Uint8Array,
+                      originCount: number,
+                      tail: { head: Uint8Array; count: number; offset: string }
+                    ) =>
+                      Effect.sync(() => {
+                        stored = { origin, originCount, tail, records: [] };
+                      }),
+                    append: () => Effect.void,
+                  } as never),
+                  Layer.succeed(LedgerFeedSource, {
+                    readAfter: () =>
+                      Effect.succeed({
+                        requestOffset: `offset/${f.records.length}`,
+                        nextOffset: `offset/${f.records.length}`,
+                        records: [],
+                        upToDate: true,
+                      }),
+                  }),
+                  Layer.succeed(LedgerPinStore, {
+                    read: () => Effect.succeed(null),
+                    write: () => Effect.void,
+                    upgradeRequired: {
+                      read: () => Effect.succeed(null),
+                      record: () => Effect.void,
+                      clear: () => Effect.void,
+                    },
+                  })
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+    expect(feedState.view.length).toBe(f.records.length);
+    expect(feedState.offset).toBe(`offset/${f.records.length}`);
+  });
 });

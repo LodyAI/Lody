@@ -8,10 +8,11 @@ import {
   clearSessionPrMergeStatus,
   sessionPrMergeStatusesAtom,
 } from '../src/atoms/session-pr-merge-status';
-import type {
-  GitHubCheckRunsSummary,
-  GitHubMergeResult,
-  GitHubPullRequestDetails,
+import {
+  GitHubMergeError,
+  type GitHubCheckRunsSummary,
+  type GitHubMergeResult,
+  type GitHubPullRequestDetails,
 } from '@lody/shared';
 
 const githubMocks = vi.hoisted(() => ({
@@ -19,6 +20,9 @@ const githubMocks = vi.hoisted(() => ({
   githubCompareCommits: vi.fn(),
   githubCreatePRIssueComment: vi.fn(),
   githubDeleteBranch: vi.fn(),
+  githubDequeuePullRequest: vi.fn(),
+  githubDisablePullRequestAutoMerge: vi.fn(),
+  githubEnablePullRequestAutoMerge: vi.fn(),
   githubFetchCheckRuns: vi.fn(),
   githubFetchFileBytesAtCommit: vi.fn(),
   githubFetchPRIssueComments: vi.fn(),
@@ -130,6 +134,9 @@ vi.mock('@lody/shared', async (importOriginal) => {
     githubCompareCommits: githubMocks.githubCompareCommits,
     githubCreatePRIssueComment: githubMocks.githubCreatePRIssueComment,
     githubDeleteBranch: githubMocks.githubDeleteBranch,
+    githubDequeuePullRequest: githubMocks.githubDequeuePullRequest,
+    githubDisablePullRequestAutoMerge: githubMocks.githubDisablePullRequestAutoMerge,
+    githubEnablePullRequestAutoMerge: githubMocks.githubEnablePullRequestAutoMerge,
     githubFetchCheckRuns: githubMocks.githubFetchCheckRuns,
     githubFetchFileBytesAtCommit: githubMocks.githubFetchFileBytesAtCommit,
     githubFetchPRIssueComments: githubMocks.githubFetchPRIssueComments,
@@ -798,7 +805,11 @@ describe('useGitHubPrDetails target isolation', () => {
       enqueued = await currentResult?.mergePullRequest('merge');
     });
     expect(enqueued).toBe('enqueued');
-    expect(currentResult?.data?.pullRequest).toMatchObject({ state: 'open', merged: false });
+    expect(currentResult?.data?.pullRequest).toMatchObject({
+      state: 'open',
+      merged: false,
+      mergeQueue: { enabled: true, inQueue: true },
+    });
 
     githubMocks.githubMergePullRequest.mockResolvedValueOnce({
       sha: 'merged-sha',
@@ -811,6 +822,70 @@ describe('useGitHubPrDetails target isolation', () => {
     });
     expect(merged).toBe(true);
     expect(currentResult?.data?.pullRequest.merged).toBe(true);
+  });
+
+  it('resolves allowed merge method for auto-merge and falls back to enqueue on clean status', async () => {
+    githubMocks.githubFetchPullRequestDetails.mockImplementation(
+      async (_token: string, _repoFullName: string, prNumber: number) =>
+        createPullRequest(prNumber, {
+          mergeableState: 'blocked',
+          allowedMergeMethods: ['squash'],
+          mergeQueue: { enabled: true, inQueue: false, mergeMethod: 'squash', entry: null },
+          autoMerge: {
+            enabled: false,
+            mergeMethod: null,
+            allowed: true,
+            viewerCanEnable: true,
+            viewerCanDisable: false,
+          },
+        })
+    );
+    await renderHook({ workspaceId: 'workspace-1', repoFullName: 'loro-dev/lody', prNumber: 1 });
+    await waitForResult((result) => result.state === 'ready' && !result.isRevalidating);
+
+    githubMocks.githubEnablePullRequestAutoMerge.mockResolvedValueOnce({
+      enabled: true,
+      queued: false,
+      mergeMethod: 'squash',
+    });
+    let autoMergeResult: unknown;
+    await act(async () => {
+      autoMergeResult = await currentResult?.enableAutoMerge('merge');
+    });
+    expect(autoMergeResult).toBe('auto-merge-enabled');
+    expect(githubMocks.githubEnablePullRequestAutoMerge).toHaveBeenCalledWith(
+      'github-token',
+      'PR_1',
+      { method: 'squash', expectedHeadOid: 'sha-1' }
+    );
+    expect(currentResult?.data?.pullRequest.autoMerge).toMatchObject({
+      enabled: true,
+      viewerCanEnable: false,
+      viewerCanDisable: true,
+    });
+
+    githubMocks.githubEnablePullRequestAutoMerge.mockRejectedValueOnce(
+      new GitHubMergeError({ status: 422, message: 'Pull request is in clean status' })
+    );
+    githubMocks.githubMergePullRequest.mockResolvedValueOnce({
+      merged: false,
+      queued: true,
+      message: 'Enqueued',
+    });
+    await act(async () => {
+      autoMergeResult = await currentResult?.enableAutoMerge('merge');
+    });
+    expect(autoMergeResult).toBe('enqueued');
+    expect(githubMocks.githubMergePullRequest).toHaveBeenCalledWith(
+      'github-token',
+      'loro-dev/lody',
+      1,
+      { method: 'squash', sha: 'sha-1', mergeQueue: true }
+    );
+    expect(currentResult?.data?.pullRequest.mergeQueue).toMatchObject({
+      enabled: true,
+      inQueue: true,
+    });
   });
 
   it('reports ready-for-review as not done when the PR cannot be addressed', async () => {

@@ -219,6 +219,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.removeMember(...args)),
         rotate: () => call(raw.rotate()),
         updateKeys: () => call(raw.updateKeys()),
+        revokeDeviceAndRotate: (...args: Parameters<RawSession['revokeDeviceAndRotate']>) =>
+          call(raw.revokeDeviceAndRotate(...args)),
         abandonEpoch: (baseEpoch: number) => call(raw.abandonEpoch(baseEpoch)),
         recoverHistory: () => call(raw.recoverHistory()),
         resumeRotation: () => call(raw.resumeRotation()),
@@ -277,6 +279,10 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.prepareDispatch(...args)),
         signScheduleDeclaration: (...args: Parameters<RawSession['signScheduleDeclaration']>) =>
           call(raw.signScheduleDeclaration(...args)),
+        signForkClaimResolution: (...args: Parameters<RawSession['signForkClaimResolution']>) =>
+          call(raw.signForkClaimResolution(...args)),
+        signPermissionResponse: (...args: Parameters<RawSession['signPermissionResponse']>) =>
+          call(raw.signPermissionResponse(...args)),
         acceptResponse: (...args: Parameters<RawSession['acceptResponse']>) =>
           call(raw.acceptResponse(...args)),
         prepareFeature: (...args: Parameters<RawSession['prepareFeature']>) =>

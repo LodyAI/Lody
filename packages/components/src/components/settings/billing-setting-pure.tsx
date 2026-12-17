@@ -1,10 +1,15 @@
-import type { PromoCheckoutOffer, ReferralCheckoutOffer, ReferralPolicy } from '@lody/cloud-api';
+import type {
+  MonthlyDiscount,
+  PromoCheckoutOffer,
+  ReferralCheckoutOffer,
+  ReferralPolicy,
+} from '@lody/cloud-api';
 import { control, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { FREE_SESSION_LIMIT_PER_WORKSPACE, FREE_WORKSPACE_MEMBER_LIMIT } from '@lody/shared';
-import { ArrowLeftRight, Check } from 'lucide-react';
+import { AlertCircle, ArrowLeftRight, Check } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -47,7 +52,21 @@ const styles = stylex.create({
     paddingBlock: space[3],
   },
   bannerMark: { marginTop: '2px', color: colors.accent },
+  bannerMarkDanger: {
+    width: '16px',
+    height: '16px',
+    flexShrink: 0,
+    marginTop: '2px',
+    color: colors.destructive,
+  },
   bannerText: { flexGrow: 1, minWidth: 0 },
+  bannerActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    flexShrink: 0,
+  },
 
   planHeading: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
   planName: { margin: 0, fontSize: '1.125em', lineHeight: type.leading, color: colors.label },
@@ -103,6 +122,22 @@ const styles = stylex.create({
     fontSize: 'inherit',
     cursor: { default: 'pointer', ':disabled': 'default' },
     opacity: { default: 1, ':hover': 0.8, ':disabled': control.disabledOpacity },
+  },
+  metricLink: {
+    display: 'flex',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: space[2],
+    width: '100%',
+    margin: 0,
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: 'inherit',
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
   },
   glyphSmall: { width: '12px', height: '12px', flexShrink: 0 },
   danger: { color: colors.destructive },
@@ -263,6 +298,7 @@ export type BillingInterval = 'month' | 'year';
 export type BillingPendingAction = 'checkout' | 'portal' | 'billing_details' | null;
 
 export interface BillingOverviewData {
+  monthlyDiscount?: MonthlyDiscount;
   billingAccountId: string | null;
   /** Backend capability fence for rolling frontend/backend deployments. */
   giftStackingSupported: boolean;
@@ -396,6 +432,8 @@ export interface BillingSettingsViewProps {
   switchIntervalPending: boolean;
   /** Opens the Stripe payment-method-only Portal. */
   onPaymentMethod?: () => void;
+  onOpenPeopleSettings?: () => void;
+  onOpenUsageSettings?: () => void;
   /** Opens the restricted Stripe billing-details-only Portal (`flow: "billing_details"`). */
   onBillingDetails?: () => void;
   /** Opens the cancel-at-period-end confirmation dialog (container-owned). */
@@ -403,6 +441,7 @@ export interface BillingSettingsViewProps {
   /** Undoes a scheduled cancel-at-period-end. */
   onResumeSubscription: () => void;
   onRedeemCode: (code: string) => void;
+  onExchangeCampaign?: () => void;
   onRetryInvoices: () => void;
   onViewInvoice?: (invoice: BillingInvoice) => void;
   onCancelExternalCheckout?: () => void;
@@ -566,10 +605,13 @@ export function BillingSettingsView({
   onSwitchInterval,
   switchIntervalPending,
   onPaymentMethod,
+  onOpenPeopleSettings,
+  onOpenUsageSettings,
   onBillingDetails,
   onCancelSubscription,
   onResumeSubscription,
   onRedeemCode,
+  onExchangeCampaign,
   onRetryInvoices,
   onViewInvoice,
   onCancelExternalCheckout,
@@ -611,6 +653,15 @@ export function BillingSettingsView({
   // owner never briefly reads "you can't upgrade this workspace".
   const permissionBlocked = !canManage && canManageBillingKnown;
   const isPastDue = overview.subscriptionStatus === 'past_due';
+  const openInvoices = (invoices ?? []).filter(
+    (invoice) => invoice.status === 'open' && (invoiceDisplayAmount(invoice) ?? 0) > 0
+  );
+  const primaryOpenInvoice = openInvoices[0] ?? null;
+  const primaryOpenInvoicePayUrl = primaryOpenInvoice?.hostedInvoiceUrl?.startsWith('https://')
+    ? primaryOpenInvoice.hostedInvoiceUrl
+    : null;
+  const showOpenInvoiceBanner =
+    canManage && openInvoices.length > 0 && !externalCheckoutPending && !paymentProcessing;
   const isPromotional = overview.entitlementSource === 'stripe_gift';
   const giftEnd = overview.giftEndsAt ?? overview.promotionalEntitlementEndsAt;
   const hasGiftTimeline = giftEnd !== null && giftEnd > Date.now();
@@ -644,6 +695,9 @@ export function BillingSettingsView({
     sessionLimit > 0 &&
     sessionCount / sessionLimit >= 0.8;
 
+  const monthly = overview.monthlyDiscount;
+  const exchangePercent =
+    interval === 'month' ? monthly?.exchangeOffer?.monthly : monthly?.exchangeOffer?.yearly;
   const monthlyPrice = formatUsd(overview.pricing.monthlyAmountCents);
   const yearlyPerMonthPrice = formatUsd(Math.round(overview.pricing.yearlyAmountCents / 12));
   const selectedOfferLabel =
@@ -667,7 +721,11 @@ export function BillingSettingsView({
     effectivePromoPercent > 0 &&
     (canScheduleAfterGift || !referralOffer || effectivePromoPercent > referralPercent);
   const showReferralOffer =
-    Boolean(referralOffer) && !selectedOfferKey && !canScheduleAfterGift && !showPromoOffer;
+    !monthly &&
+    Boolean(referralOffer) &&
+    !selectedOfferKey &&
+    !canScheduleAfterGift &&
+    !showPromoOffer;
   const activeFirstDiscountPercent = showPromoOffer
     ? effectivePromoPercent
     : showReferralOffer
@@ -696,6 +754,7 @@ export function BillingSettingsView({
       : overview.pricing.monthlyAmountCents) * Math.max(1, overview.seatCount);
   const creditCents = Math.min(referralCreditCents, firstPaymentCents);
   const showReferralCredit =
+    !monthly &&
     creditCents > 0 &&
     !showPromoOffer &&
     !showReferralOffer &&
@@ -900,6 +959,58 @@ export function BillingSettingsView({
         </CompactSection>
       ) : null}
 
+      {/* Open / unpaid invoices — surface a direct pay action even when the
+          subscription itself is active (e.g. standalone seat or settled mixed invoices). */}
+      {showOpenInvoiceBanner && primaryOpenInvoice ? (
+        <CompactSection>
+          <div role="status" {...stylex.props(styles.banner)}>
+            <AlertCircle aria-hidden="true" {...stylex.props(styles.bannerMarkDanger)} />
+            <div {...stylex.props(styles.bannerText)}>
+              <p {...stylex.props(surface.rowLabel)}>
+                {openInvoices.length === 1
+                  ? t('billing.openInvoiceBannerTitle')
+                  : t('billing.openInvoicesBannerTitle', { count: openInvoices.length })}
+              </p>
+              <p {...stylex.props(surface.rowHelper)}>
+                {openInvoices.length === 1
+                  ? t('billing.openInvoiceBannerDescription', {
+                      amount: formatInvoiceAmount(
+                        invoiceDisplayAmount(primaryOpenInvoice),
+                        primaryOpenInvoice.currency
+                      ),
+                    })
+                  : t('billing.openInvoicesBannerDescription', { count: openInvoices.length })}
+              </p>
+            </div>
+            <div {...stylex.props(styles.bannerActions)}>
+              {onViewInvoice ? (
+                <Button
+                  variant={
+                    primaryOpenInvoicePayUrl && openInvoices.length === 1 ? 'secondary' : 'primary'
+                  }
+                  size="small"
+                  onClick={() => onViewInvoice(primaryOpenInvoice)}
+                >
+                  {t('billing.openInvoiceView')}
+                </Button>
+              ) : null}
+              {openInvoices.length === 1 && primaryOpenInvoicePayUrl ? (
+                <Button
+                  variant="primary"
+                  size="small"
+                  nativeButton={false}
+                  render={
+                    <a href={primaryOpenInvoicePayUrl} target="_blank" rel="noopener noreferrer" />
+                  }
+                >
+                  {t('billing.invoicePay')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </CompactSection>
+      ) : null}
+
       {/* One plan card for gift, paid and free states: identity and narrative
           on the left, the one dated fact a subscriber acts on on the right.
           Pending and past-due states keep their status copy in the narrative. */}
@@ -962,7 +1073,17 @@ export function BillingSettingsView({
                 </span>
               ) : null}
               {showInlinePlanStatusDetail ? (
-                <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
+                isPastDue && onPaymentMethod ? (
+                  <button
+                    type="button"
+                    onClick={onPaymentMethod}
+                    {...stylex.props(styles.inlineAction, styles.danger)}
+                  >
+                    {planStatusDetail}
+                  </button>
+                ) : (
+                  <span {...stylex.props(isPastDue && styles.danger)}>{planStatusDetail}</span>
+                )
               ) : showGiftFocus ? (
                 <span>
                   {overview.autoRenewAfterGift
@@ -1032,18 +1153,41 @@ export function BillingSettingsView({
             {sessionLimit !== null ? (
               <p {...stylex.props(styles.helper)}>{t('billing.sessionsHelp')}</p>
             ) : null}
+            {onOpenUsageSettings ? (
+              <Button type="button" size="mini" variant="link" onClick={onOpenUsageSettings}>
+                {t('billing.viewUsage', 'View usage')}
+              </Button>
+            ) : null}
           </div>
           <div {...stylex.props(styles.block)}>
             <div {...stylex.props(styles.metric)}>
-              <p {...stylex.props(surface.rowLabel)}>{t('billing.members')}</p>
-              <span {...stylex.props(styles.metricValue)}>
-                <span {...stylex.props(styles.metricStrong)}>{overview.seatCount}</span>
-                {overview.seatBilling
-                  ? ` / ${overview.seatBilling.capacity}`
-                  : !entitled
-                    ? ` / ${FREE_WORKSPACE_MEMBER_LIMIT}`
-                    : null}
-              </span>
+              {(() => {
+                const membersValue = (
+                  <span {...stylex.props(styles.metricValue)}>
+                    <span {...stylex.props(styles.metricStrong)}>{overview.seatCount}</span>
+                    {overview.seatBilling
+                      ? ` / ${overview.seatBilling.capacity}`
+                      : !entitled
+                        ? ` / ${FREE_WORKSPACE_MEMBER_LIMIT}`
+                        : null}
+                  </span>
+                );
+                return onOpenPeopleSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenPeopleSettings}
+                    {...stylex.props(styles.metricLink)}
+                  >
+                    <span {...stylex.props(surface.rowLabel)}>{t('billing.members')}</span>
+                    {membersValue}
+                  </button>
+                ) : (
+                  <>
+                    <p {...stylex.props(surface.rowLabel)}>{t('billing.members')}</p>
+                    {membersValue}
+                  </>
+                );
+              })()}
             </div>
             {overview.seatBilling ? (
               <p {...stylex.props(styles.helper)}>
@@ -1097,9 +1241,11 @@ export function BillingSettingsView({
                   <Tabs.List>
                     <Tabs.Tab value="year">
                       {t('billing.yearly')}
-                      <span {...stylex.props(styles.tabSaveTag)}>
-                        {t('billing.yearlySaveBadge')}
-                      </span>
+                      {!monthly && (
+                        <span {...stylex.props(styles.tabSaveTag)}>
+                          {t('billing.yearlySaveBadge')}
+                        </span>
+                      )}
                     </Tabs.Tab>
                     <Tabs.Tab value="month">{t('billing.monthly')}</Tabs.Tab>
                   </Tabs.List>
@@ -1303,6 +1449,36 @@ export function BillingSettingsView({
       overview.effectivePlanTier !== 'enterprise' &&
       (!isPaid || overview.giftStackingSupported) ? (
         <CompactSection>
+          {monthly && (
+            <CompactRow
+              label={t('billing.monthly70')}
+              info={
+                monthly.pending
+                  ? t('billing.monthlyProcessing')
+                  : t('billing.monthlyTerms', {
+                      price: monthlyPrice,
+                      date: formatDate(monthly.startsAt),
+                    })
+              }
+            >
+              {exchangePercent &&
+              onExchangeCampaign &&
+              !checkoutInProgress &&
+              monthly.exchangeOffer &&
+              monthly.exchangeOffer.endsAt > Date.now() ? (
+                <Button
+                  variant="ghost"
+                  size="small"
+                  disabled={redeemPending || pendingAction !== null}
+                  onClick={onExchangeCampaign}
+                >
+                  {t('billing.compareOffer', {
+                    interval: t(interval === 'month' ? 'billing.monthly' : 'billing.yearly'),
+                  })}
+                </Button>
+              ) : null}
+            </CompactRow>
+          )}
           <CompactRow label={t('billing.redeemTitle')} info={t('billing.redeemSubtitle')}>
             <label htmlFor="billing-redemption-code" {...stylex.props(styles.srOnly)}>
               {t('billing.redeemLabel')}

@@ -46,6 +46,10 @@ must not itself block termination, and a failed flush must not be reported as sa
 A timeout on a waiter does not terminate a writer: cancellation/drain or termination
 of its execution owner must prevent late writes before a replacement starts.
 
+A paired CLI fences execution when its workspace subscription refuses access.
+It verifies device revocation or membership removal with its own credential and waits
+for the recorded erasure result before exit. The receipt preserves cleanup across restarts.
+
 Recovery beyond workspace disposal is optional and needs an explicitly named,
 longer-lived owner that accepts the Repo, storage and outstanding work. Bound its
 retained resources, retry attempts and lifetime, and end recovery at terminal

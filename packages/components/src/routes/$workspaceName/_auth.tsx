@@ -47,7 +47,11 @@ import {
 import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
 import { useFlushPendingCloudMachineSendWakes } from '../../hooks/use-ensure-cloud-machine-awake';
-import { useWorkspaceCloudMachinesSync } from '../../hooks/use-workspace-cloud-machines';
+import {
+  useWorkspaceCloudMachineProvisionNotifications,
+  useWorkspaceCloudMachinesSync,
+} from '../../hooks/use-workspace-cloud-machines';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 
 const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
@@ -368,6 +372,8 @@ function WorkspaceCloudMachinesWakeFlushHost() {
 /** Keeps ready cloud machines always-online and flushes pending wakes for every workspace member. */
 function WorkspaceCloudMachinesSyncHost() {
   useWorkspaceCloudMachinesSync();
+  const { openSettings } = useOpenSettings();
+  useWorkspaceCloudMachineProvisionNotifications({ onOpenSettings: openSettings });
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   const convexAuth = useOptionalAuthenticatedConvex();
   if (!cloudAccountAvailable || !convexAuth?.isAuthenticated) {

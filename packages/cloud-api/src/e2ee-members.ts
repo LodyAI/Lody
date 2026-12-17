@@ -46,12 +46,14 @@ export type E2eeMemberRequest = {
   /** The relay's copy of the invitation this request answered. Approvers trust it only
    * after verifying its endorsement signature; `source` is a display label. */
   offer: E2eeMemberOffer;
+  /** Optional 64-hex HMAC-SHA256 authenticated by the invitation link's out-of-band #fragment secret. */
+  requestMac?: string;
 };
 
 export type E2eeMemberRequests = {
   createInvitation: E2eeDeviceAccess & { offer: E2eeMemberOffer; email?: string };
   preview: { token: string };
-  submit: { token: string; keyPackageHex: string };
+  submit: { token: string; keyPackageHex: string; requestMac?: string };
   retire: { token: string; keyPackageHex: string };
   pending: E2eeDeviceAccess;
   read: E2eeDeviceAccess & { requestId: string };

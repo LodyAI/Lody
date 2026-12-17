@@ -241,20 +241,31 @@ The approved scope covers:
 
 The same message asked that later steps of this program proceed without further approval requests unless a new, undecided major decision arises. The exact byte layouts of phase 1 are a separate draft. Approval records intent only, not implementation, deployment, the external audit or real-device acceptance.
 
-## Encrypted workspaces out of system backups
+## Encrypted workspaces out of system backups (superseded 2026-12-06)
+
+> Superseded on 2026-12-06 by [Encrypted workspaces kept in system backups](#encrypted-workspaces-kept-in-system-backups) below.
 
 On 2026-12-05, owner Zixuan Chen (zxch3n) approved the native engine Spec's §6 revision in [PR #3885](https://github.com/LodyAI/Lody/pull/3885), in the [coordinating session](lody://session/b7a0d88b-afb5-4367-b00a-b44d020ef809?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `00d6f423-6c07-4882-9840-148538ac90dd` at `2026-12-05T10:34:35.554Z`, “都按推荐” (all as recommended). It answered assistant message `assistant:47c16774-6336-4704-8e14-2787b7771f31`, whose decision 3 recommended approving #3885. That decision included its stated cost.
 
-The approved scope covers:
+The approved scope covered:
 
-1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md).** "Local plaintext" includes SQLite write-ahead logs and system backups. An encrypted workspace's local stores are kept out of system backups on macOS. Local workspaces are never excluded. Stores that share a directory with other data are listed as not yet covered.
-2. **The accepted cost.** An encrypted workspace's edits that have not reached the server are no longer in any system backup, so a disk failure before they upload loses them.
+1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md).** "Local plaintext" included SQLite write-ahead logs and system backups. An encrypted workspace's local stores were excluded from system backups on macOS. Local workspaces were never excluded.
+2. **The accepted cost.** An encrypted workspace's edits that had not reached the server were no longer in any system backup, so a disk failure before upload lost them.
 
-Ordinary cloud workspaces stay backed up as recommended. The layout changes for the stores not yet covered are follow-ups, listed in the [backup exclusion explanation](../../../docs/e2ee-backup-exclusion.md#to-do). Approval records intent only, not implementation or real-device acceptance.
+Ordinary cloud workspaces stayed backed up as recommended. The follow-up layout changes originally recorded in PR #3885 were cancelled when the decision was reversed on 2026-12-06.
 
 ## Native engine Prompt Shortcuts, Code Collab and Today
 
 On 2026-12-06, owner Zixuan Chen (zxch3n) approved §9 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md#9-prompt-shortcuts-the-code-collab-file-index-and-today-pages) at revision `b866c7b857607469164425d6def351a6e6860f25` (English blob `20daa87a419b493cf0ca6fac329371d9710230f2`, Chinese blob `88d18a9831cc1d0925b4b61dc05dac4c3b470f3e`) in the [handover coordinating session](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `adad1feb-c193-4085-83c0-d2be77f52234` at `2026-12-06T05:10:09.661Z`, “都批准” (approve both), replying to `assistant:inbox:completion:2855`.
 
 The approved scope covers §9 of the native engine Spec: moving Prompt Shortcuts, the Code Collab file index, and Today pages onto the native engine under the same default-off switch, keeping existing stream IDs and wire formats for Web/mobile interoperability, preserving workspace-member read and write-role checks in main, keeping device-local Shortcut rooms local with handoff-file write-back, enforcing 180-day file index room expiry, and routing Today pages via fixed-tail stream mapping. Approval records intent only; user-facing enablement switches and default-on rollout remain gated separately.
+
+## Encrypted workspaces kept in system backups
+
+On 2026-12-06, owner Zixuan Chen (zxch3n) reversed the 2026-12-05 system backup exclusion requirement in the [handover coordinating session](lody://session/887b3ffa-0af5-4c5f-9c07-21a476caa773?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm). Lody history verified human message `7ef14b3f-c4f2-4544-b8af-6b949d1d7701` at `2026-12-06T14:22:16.107Z`, stating that E2EE's primary goal is protecting data in transit and against cloud compromise or MITM rather than compromised user devices, that local data availability outweighs backup-leak threat models, and that encrypted workspace local stores should remain in OS system backups.
+
+The approved scope covers:
+
+1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md)** and **[conversation search Spec](../../../../specs/conversation-search.md)**: local stores and search indexes (including encrypted workspaces) are not excluded from OS system backups such as Time Machine.
+2. **Code and roadmap cleanup**: removing the macOS Time Machine exclusion mechanism added in PR #3885 (while retaining PR #3885's separate `session/file-send-local` plaintext handoff guard) and cancelling the per-namespace backup-exclusion layout follow-ups (`M6.20` in `loro-dev/loro-repo`, plus schedules/automations backup-exclusion splits).
 

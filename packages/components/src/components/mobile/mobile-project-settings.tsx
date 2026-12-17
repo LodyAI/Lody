@@ -22,6 +22,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import {
+  CloudMachineSharedBadge,
   getHistoryProviderLabel,
   ProjectHistoryImportPanel,
   type MultiRepoProjectRow,
@@ -439,7 +440,7 @@ export function MobileProjectSettings({
 
   const githubConnection =
     githubSubpage.length > 0 ? (
-      <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>
+      <MobileSettingsSection title={t('settings.subpages.gitIntegrations', 'Git integrations')}>
         <SettingsSubpageRow tabId="github" />
       </MobileSettingsSection>
     ) : null;
@@ -644,16 +645,21 @@ function MobileProjectRow({
 
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
-  const shareControl = legacyQueriesEnabled ? (
+  const { sharing } = row;
+  const shareControl = !legacyQueriesEnabled ? null : sharing.kind === 'workspace_cloud_shared' ? (
     <div {...stylex.props(styles.shareControl)}>
-      {row.isUpdating ? (
+      <CloudMachineSharedBadge />
+    </div>
+  ) : (
+    <div {...stylex.props(styles.shareControl)}>
+      {sharing.kind === 'toggleable' && sharing.isUpdating ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" {...stylex.props(styles.spinnerMuted)} />
       ) : null}
       <Switch
-        checked={row.sharedWithTeam}
-        disabled={row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange}
+        checked={sharing.sharedWithTeam}
+        disabled={sharing.kind !== 'toggleable' || sharing.isUpdating || !onSharedWithTeamChange}
         title={
-          row.canUpdateSharing
+          sharing.kind === 'toggleable'
             ? undefined
             : t(
                 'workspace.projects.sharePreparing',
@@ -668,7 +674,7 @@ function MobileProjectRow({
         }}
       />
     </div>
-  ) : null;
+  );
 
   return (
     <div {...stylex.props(hasDivider && styles.rowDivider)}>

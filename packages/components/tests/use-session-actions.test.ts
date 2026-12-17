@@ -1169,6 +1169,10 @@ describe('useSessionActions', () => {
       ] as never;
     });
     const runtime = createRuntime({ repo: metaRepo.repo });
+    const flush = vi.fn(async () => {
+      throw new Error('indexeddb quota exceeded');
+    });
+    runtime.repo.flush = flush;
     runtime.withSessionStore = async (_id, fn) =>
       fn({ ...control, sessionData: sessionDataOver([]) } as never);
     const rpcOptions: unknown[] = [];
@@ -1180,16 +1184,36 @@ describe('useSessionActions', () => {
       const actions = await renderActions(runtime);
       await actions.requestSessionCancel(sessionId, 'assistant-running', { interrupt: true });
 
-      expect(rpcOptions).toEqual([{ timeoutMs: 2_000, pauseInbox: false }]);
-      expect(control.getState().cancelRequest?.id).toBeUndefined();
+      const cancelRequest = control.getState().cancelRequest;
+      expect(cancelRequest).toMatchObject({
+        turnId: 'assistant-running',
+        pauseInbox: false,
+      });
+      expect(cancelRequest?.id).toEqual(expect.any(String));
+      expect(rpcOptions).toEqual([
+        { timeoutMs: 2_000, cancelId: cancelRequest!.id, pauseInbox: false },
+      ]);
       expect(control.getState().mq?.[0]?.paused).not.toBe(true);
-      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe('assistant-running');
+      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
+        getSessionCancelRequestMarker(cancelRequest!.id)
+      );
+      expect(flush).not.toHaveBeenCalled();
+
+      // Older daemon lacking sessionCancelPolicy receives RPC only (no durable Stop marker).
+      metaRepo.setMeta(getMachineRoomId('machine-1'), {
+        protocolCapabilities: { operationInbox: 2 },
+      });
+      await actions.requestSessionCancel(sessionId, 'assistant-legacy', { interrupt: true });
+      expect(control.getState().cancelRequest?.turnId).toBe('assistant-running');
+      expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
+        getSessionCancelRequestMarker(cancelRequest!.id)
+      );
     } finally {
       control.dispose();
     }
   });
 
-  it('persists Stop details before publishing only its marker, and reuses the request on RPC', async () => {
+  it('persists Stop details and reuses the request on RPC', async () => {
     const sessionId = 'session-stop-control' as SessionId;
     const metaRepo = createSessionMetaRepo([
       {
@@ -1234,17 +1258,24 @@ describe('useSessionActions', () => {
       ] as never;
     });
     const runtime = createRuntime({ repo: metaRepo.repo });
+    const flush = vi.fn(async () => {
+      throw new Error('indexeddb quota exceeded');
+    });
+    runtime.repo.flush = flush;
     runtime.withSessionStore = async (_id, fn) =>
       fn({ ...control, sessionData: sessionDataOver([]) } as never);
-    const flushEntered = createDeferred();
-    const durable = createDeferred();
-    let holdFlush = true;
-    runtime.repo.flush = async () => {
-      if (holdFlush) {
-        flushEntered.resolve();
-        await durable.promise;
+    const controlCommitEntered = createDeferred();
+    const finishControlCommit = createDeferred();
+    let holdControlCommit = true;
+    const baseWithSessionStore = runtime.sendResources.withSessionStore;
+    vi.spyOn(runtime.sendResources, 'withSessionStore').mockImplementation(async (...args) => {
+      const result = await baseWithSessionStore(...args);
+      if (holdControlCommit) {
+        controlCommitEntered.resolve();
+        await finishControlCommit.promise;
       }
-    };
+      return result;
+    });
     const rpcReceipts: { turnId: string; cancelId?: string }[] = [];
     runtime.requestSessionCancel = async (_machine, _session, turnId, options) => {
       rpcReceipts.push({ turnId, cancelId: options?.cancelId });
@@ -1253,18 +1284,12 @@ describe('useSessionActions', () => {
     try {
       const actions = await renderActions(runtime);
       const stopped = actions.requestSessionCancel(sessionId, 'assistant-stop');
-      await flushEntered.promise;
+      await controlCommitEntered.promise;
       expect(control.getState().cancelRequest?.turnId).toBe('assistant-stop');
       expect(control.getState().mq?.[0]).toMatchObject({ task: 'queued B', paused: true });
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBeUndefined();
-      expect(rpcReceipts).toEqual([
-        {
-          turnId: 'assistant-stop',
-          cancelId: control.getState().cancelRequest!.id,
-        },
-      ]);
-      holdFlush = false;
-      durable.resolve();
+      holdControlCommit = false;
+      finishControlCommit.resolve();
       await stopped;
       const first = control.getState().cancelRequest!;
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
@@ -1301,8 +1326,9 @@ describe('useSessionActions', () => {
       } finally {
         reopenedControl.dispose();
       }
+      expect(flush).not.toHaveBeenCalled();
     } finally {
-      durable.resolve();
+      finishControlCommit.resolve();
       control.dispose();
     }
   });

@@ -12,10 +12,10 @@ import { E2eeRecoveryHostContext, useRecoveryPort } from './recovery-port';
 
 export { E2eeRecoveryHostContext, type E2eeRecoveryHost } from './recovery-port';
 
-/** The Recovery tab's content for this host: the shared section over the host's
+/** The recovery section for this host: the shared section over the host's
  * recovery port (desktop's is its main-process vault), a host-owned section, or
- * undefined when the host has neither or the recovery switch is off, so the console
- * shows its own explanation instead of an empty tab. */
+ * undefined when the host has neither or the recovery switch is off, so the page
+ * shows its own explanation instead of an empty section. */
 export function useE2eeRecoverySection(): ComponentType<{ accountId?: string | null }> | undefined {
   const host = useContext(E2eeRecoveryHostContext);
   const port = useRecoveryPort();
@@ -43,8 +43,7 @@ const styles = stylex.create({
 
 /**
  * Account recovery page for a host whose recovery port is its own (desktop main's vault):
- * Settings > Account opens it from encrypted workspaces through the router's `recoveryPage`,
- * and the route itself renders the same section as the encryption console's Recovery tab.
+ * the same section as Settings > Encryption, reachable without an encrypted workspace.
  * Without a cloud account, a signed-in user or a recovery section (switch off), it says
  * recovery is unavailable and calls nothing.
  */

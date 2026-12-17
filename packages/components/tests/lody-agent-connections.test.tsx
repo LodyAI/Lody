@@ -109,6 +109,17 @@ describe('LodyAgentConnections', () => {
     expect(container.textContent).not.toContain('oauth');
   });
 
+  it('draws a brand glyph for a known provider and the generic key for an unknown one', async () => {
+    await render({
+      credentials: [...props.credentials, { providerId: 'bespoke', type: 'api-key' }],
+    });
+    // Simple Icons' OpenRouter mark is a single path on a 24x24 grid.
+    expect(row('openrouter').querySelector('svg[viewBox="0 0 24 24"] path')).not.toBeNull();
+    expect(row('anthropic').querySelector('svg[viewBox="0 0 16 16"] path')).not.toBeNull();
+    // An account the brand table does not know keeps the key glyph.
+    expect(row('bespoke').querySelector('svg circle')).not.toBeNull();
+  });
+
   it('keeps the last list on screen while it refreshes', async () => {
     await render({ status: 'loading' });
     expect(row('Acme Gateway')).toBeTruthy();

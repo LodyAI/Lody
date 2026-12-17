@@ -18,9 +18,9 @@ export function pickIndexInputConfig(value: unknown): TurnIndexInputConfig | und
     out.cliType = value.cliType as TurnIndexInputConfig['cliType'];
   }
   if (typeof value.agentType === 'string') out.agentType = value.agentType;
-  return {
-    ...out,
-    ...normalizeSessionTurnInputConfig({
+  let normalized: Record<string, unknown> | undefined;
+  try {
+    normalized = normalizeSessionTurnInputConfig({
       agentConfigId: value.agentConfigId,
       memory: value.memory,
       agentRoleId: value.agentRoleId,
@@ -28,7 +28,24 @@ export function pickIndexInputConfig(value: unknown): TurnIndexInputConfig | und
       agentRoleSnapshot: value.agentRoleSnapshot,
       mcpServerIds: value.mcpServerIds,
       configOptionValues: value.configOptionValues,
-    }),
+    }) as Record<string, unknown> | undefined;
+  } catch {
+    try {
+      normalized = normalizeSessionTurnInputConfig({
+        agentConfigId: value.agentConfigId,
+        agentRoleId: value.agentRoleId,
+        agentRoleRevision: value.agentRoleRevision,
+        agentRoleSnapshot: value.agentRoleSnapshot,
+        mcpServerIds: value.mcpServerIds,
+        configOptionValues: value.configOptionValues,
+      }) as Record<string, unknown> | undefined;
+    } catch {
+      normalized = undefined;
+    }
+  }
+  return {
+    ...out,
+    ...normalized,
   };
 }
 

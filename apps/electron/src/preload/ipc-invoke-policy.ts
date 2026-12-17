@@ -13,6 +13,7 @@ export const IPC_INVOKE_SERVICE_GROUPS = [
   'publicBrowser',
   'sessionControl',
   'storageGuard',
+  'syncLogs',
   'terminal',
   'updater',
   'workspaceBundle'
@@ -63,9 +64,9 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'prepareFeatureRpc',
       'acceptFeatureRpcResponse',
       'signForkClaimResolution',
-      'prepareForkClaimResolutionRpc',
       'prepareDispatch',
       'signScheduleDeclaration',
+      'signPermissionResponse',
       'irohReady',
       'irohPath',
       'irohCall',

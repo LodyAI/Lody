@@ -3,7 +3,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import type { CodexProfileExecution } from './codex-profile-runtime';
+import type { ManagedProfileExecution } from './managed-profile';
 import type { StartLocalAcpAgentOptions } from './acp-runner';
 
 import type { SessionId } from '@lody/shared';
@@ -435,25 +435,28 @@ describe('fetchAcpCapabilities', () => {
     const home = await mkdtemp(path.join(os.tmpdir(), 'lody-test-profile-'));
     probeDirectories.add(home);
     await writeFile(path.join(home, 'auth.json'), 'synthetic credentials');
-    const codexProfile: CodexProfileExecution = {
+    const managedProfile = {
+      kind: 'codex-api-key',
       profile: {
         workspaceId: 'workspace',
         machineId: 'machine',
         configId: 'config',
+        profileDir: path.dirname(home),
         home,
         authStore: 'codex-default',
+        shareHostAssets: false,
         profile: {
           mode: 'api-key',
           profileId: '00000000-0000-4000-8000-000000000001',
           baseUrl: 'https://example.invalid/v1',
         },
       },
-    };
+    } as ManagedProfileExecution;
     let workdir = '';
     mocks.startLocalAcpAgent.mockImplementation(async (options: StartLocalAcpAgentOptions) => {
       workdir = options.workdir;
       probeDirectories.add(workdir);
-      expect(options.codexProfile).toBe(codexProfile);
+      expect(options.managedProfile).toBe(managedProfile);
       expect(workdir).not.toBe(home);
       return createSuccessfulStartupResult();
     });
@@ -465,7 +468,7 @@ describe('fetchAcpCapabilities', () => {
         undefined,
         undefined,
         undefined,
-        { codexProfile, verifyCodexCredential: true }
+        { managedProfile, verifyCodexCredential: true }
       )
     ).rejects.toThrow('Codex credential verification requires a candidate key');
     expect(existsSync(workdir)).toBe(false);
@@ -785,5 +788,44 @@ describe('fetchAcpCapabilities model option read', () => {
 
     expect(switched).toEqual([]);
     expect(result.modelConfigOptions).toBeUndefined();
+  });
+
+  it('consumes inline _meta.lody.modelConfigOptions in O(1) without sequential model switches', async () => {
+    const switched: string[] = [];
+    const startup = createSuccessfulStartupResult({
+      sessionId: 'acp-session-1',
+      configOptions: [model('mimo'), effort(['low', 'high'])],
+      _meta: {
+        lody: {
+          modelConfigOptions: {
+            mimo: [model('mimo'), effort(['low', 'high'])],
+            qwen: [model('qwen'), effort(['high'])],
+          },
+        },
+      },
+    });
+    Object.assign(startup.client, {
+      setSessionConfigOption: async (_session: unknown, _configId: string, value: string) => {
+        switched.push(value);
+        return answers[value];
+      },
+    });
+    mocks.startLocalAcpAgent.mockResolvedValue(startup);
+
+    const result = await fetchAcpCapabilities(
+      'builtin',
+      'sorbet',
+      createSilentLogger(),
+      undefined,
+      undefined,
+      undefined,
+      { readModelOptions: {} }
+    );
+
+    expect(switched).toEqual([]);
+    expect(result.modelConfigOptions).toEqual({
+      mimo: [model('mimo'), effort(['low', 'high'])],
+      qwen: [model('qwen'), effort(['high'])],
+    });
   });
 });

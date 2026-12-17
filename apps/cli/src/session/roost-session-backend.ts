@@ -77,6 +77,7 @@ export type RoostSessionBackendServices = {
   readonly readLatestUserId?: () => Promise<string | undefined>;
   readonly agentWrites: SessionAgentWrites;
   readonly adoptPermissionOutcome?: SessionBackend['adoptPermissionOutcome'];
+  readonly readPermissionResponses?: SessionBackend['readPermissionResponses'];
   readonly setPlan: (entries: readonly SessionPlanEntry[]) => Promise<void>;
   readonly readDispatchHistory?: (
     includeTurnIds: readonly string[]
@@ -250,7 +251,13 @@ export class RoostSessionBackend implements SessionBackend {
     const entries = await this.history.readAll();
     return entries.map((entry) => ({
       ...entry,
-      inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+      inputConfig: (() => {
+        try {
+          return normalizeSessionTurnInputConfig(entry.inputConfig);
+        } catch {
+          return undefined;
+        }
+      })(),
     })) as SessionHistoryInput[];
   }
 
@@ -372,6 +379,15 @@ export class RoostSessionBackend implements SessionBackend {
     options?: { readonly turnId?: string }
   ): Promise<boolean> {
     return this.services.sessionData.commands.respondPermission(requestId, outcome, options);
+  }
+
+  readPermissionResponses(
+    requestId: string,
+    options?: { readonly turnId?: string }
+  ): Promise<PermissionOutcome[]> {
+    return this.services.readPermissionResponses
+      ? this.services.readPermissionResponses(requestId, options)
+      : Promise.resolve([]);
   }
 
   adoptPermissionOutcome(
@@ -538,13 +554,16 @@ export class RoostSessionBackend implements SessionBackend {
     await this.sessionDoc.flushLocalWrites();
   }
 
-  /** The local Node owner currently has no remote Roost transport. */
   async waitUntilSynced(options?: { timeoutMs?: number }): Promise<boolean> {
-    const [historySynced, controlSynced] = await Promise.all([
-      this.services.waitUntilSynced?.(options) ?? Promise.resolve(true),
-      this.sessionDoc.waitUntilSynced(options),
-    ]);
-    return historySynced && controlSynced;
+    await this.services.flushLocalWrites?.();
+    if (this.services.waitUntilSynced) {
+      const [historySynced, controlSynced] = await Promise.all([
+        this.services.waitUntilSynced(options),
+        this.sessionDoc.waitUntilSynced({ ...options, skipRoostHistory: true }),
+      ]);
+      return historySynced && controlSynced;
+    }
+    return await this.sessionDoc.waitUntilSynced(options);
   }
 
   async dispose(): Promise<void> {

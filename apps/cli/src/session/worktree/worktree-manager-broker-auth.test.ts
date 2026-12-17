@@ -247,7 +247,7 @@ process.stdout.write(input);
           {
             ...options,
             env: { ...options.env, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` },
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
           }
         );
       networkCalls++;
@@ -388,14 +388,12 @@ process.exit(result.status ?? 1);
       );
       expect(readFileSync(path.join(info.hostPath, 'README.md'), 'utf8')).toBe('fixture content');
       expect(info.headSha).toBe(fixture.head);
-      expect(fixture.calls()).toBe(needsClone ? 2 : 1);
-      expect(fixture.contexts()).toEqual(
-        Array.from({ length: needsClone ? 2 : 1 }, () => 'requester-a')
-      );
+      expect(fixture.calls()).toBe(1);
+      expect(fixture.contexts()).toEqual(['requester-a']);
       if (mode === 'restore-cache') expect(info.branch).toBe('fixture-base');
       // Existing checkout restores offline, without authenticating or fetching.
       expect((await manager.createWorktree(sessionId)).headSha).toBe(fixture.head);
-      expect(fixture.calls()).toBe(needsClone ? 2 : 1);
+      expect(fixture.calls()).toBe(1);
     }
   );
 
@@ -560,7 +558,7 @@ process.exit(result.status ?? 1);
     expect(isGitExecutableNotFoundError(failure)).toBe(true);
   });
 
-  it.each(['remote', 'fetch', 'rev-parse'])(
+  it.each(['remote', 'fetch'])(
     'propagates %s infrastructure failure instead of best-effort success',
     async (verb) => {
       const normal = spawnImpl;
@@ -580,6 +578,23 @@ process.exit(result.status ?? 1);
       expect(manager.hasWorktree('failed-fetch' as SessionId)).toBe(false);
     }
   );
+
+  it('propagates rev-parse infrastructure failure during worktree creation instead of best-effort success', async () => {
+    const normal = spawnImpl;
+    spawnImpl = (command, args, options) => {
+      if (args[0] !== 'rev-parse') return normal(command, args, options);
+      const child = new EventEmitter();
+      queueMicrotask(() =>
+        child.emit('error', Object.assign(new Error('git access denied'), { code: 'EACCES' }))
+      );
+      return child as unknown as ChildProcess;
+    };
+    const manager = await newManager();
+    await expect(manager.createWorktree('failed-rev-parse' as SessionId)).rejects.toMatchObject({
+      _tag: 'WorktreeGitExecutionFailed',
+      cause: { _tag: 'SpawnFailed' },
+    });
+  });
 
   it('force removal preserves files when Git cannot start', async () => {
     const sessionId = 'preserved-on-failure' as SessionId;
@@ -619,5 +634,98 @@ process.exit(result.status ?? 1);
       'origin',
       '--prune',
     ]);
+  });
+
+  it('allocates a non-conflicting branch name when an ancestor or descendant D/F ref exists', async () => {
+    const fixture = nativeFixture();
+    fixture.seed();
+    const bareDir = path.join(dataDir, 'repos', REPO_ID, 'bare.git');
+    // Create an ancestor branch `session` that blocks `session/<shortId>` via Git D/F conflict.
+    fixture.nativeGit(['--git-dir', bareDir, 'branch', 'session', fixture.head]);
+    const manager = await newManager();
+    const ancestorWorktree = await manager.createWorktree(
+      'df-ancestor-1234' as SessionId,
+      undefined,
+      undefined,
+      undefined,
+      await fixture.auth('requester-a')
+    );
+    expect(ancestorWorktree.branch).toBe('session-2/df-ances');
+    expect(readFileSync(path.join(ancestorWorktree.hostPath, 'README.md'), 'utf8')).toBe(
+      'fixture content'
+    );
+
+    // Also verify descendant ref `session/<shortId>/nested` is detected before `worktree add`.
+    fixture.nativeGit(['--git-dir', bareDir, 'branch', '-D', 'session']);
+    fixture.nativeGit(['--git-dir', bareDir, 'branch', 'session/df-desce/nested', fixture.head]);
+    const descendantWorktree = await manager.createWorktree(
+      'df-descendant-56' as SessionId,
+      undefined,
+      undefined,
+      undefined,
+      await fixture.auth('requester-a')
+    );
+    expect(descendantWorktree.branch).toBe('session/df-desce-2');
+  });
+
+  it('falls back to git fetch when local bare-clone origin ref mirroring fails, and propagates infrastructure errors', async () => {
+    const fixture = nativeFixture();
+    const bareDir = path.join(dataDir, 'repos', REPO_ID, 'bare.git');
+    const normal = spawnImpl;
+    let failUpdateRefOnce = true;
+    spawnImpl = (command, args, options) => {
+      if (failUpdateRefOnce && args[0] === 'update-ref') {
+        failUpdateRefOnce = false;
+        return makeChild('', 'fatal: synthetic update-ref lock error\n', 1);
+      }
+      return normal(command, args, options);
+    };
+
+    const manager = await newManager();
+    const info = await manager.createWorktree(
+      'mirror-fallback' as SessionId,
+      undefined,
+      undefined,
+      undefined,
+      await fixture.auth('requester-a')
+    );
+    expect(readFileSync(path.join(info.hostPath, 'README.md'), 'utf8')).toBe('fixture content');
+    // Both clone and fallback fetch ran so refs/remotes/origin/* are populated.
+    expect(fixture.calls()).toBe(2);
+    expect(spawnCalls.some(({ args }) => args[0] === 'fetch')).toBe(true);
+    expect(
+      fixture.nativeGit([
+        '--git-dir',
+        bareDir,
+        'show-ref',
+        '--verify',
+        'refs/remotes/origin/fixture-base',
+      ])
+    ).toContain(fixture.head);
+
+    // Infrastructure failure during symbolic-ref in local mirroring must propagate, not be swallowed.
+    rmSync(bareDir, { recursive: true, force: true });
+    spawnImpl = (command, args, options) => {
+      if (args[0] === 'symbolic-ref') {
+        const child = new EventEmitter();
+        queueMicrotask(() =>
+          child.emit('error', Object.assign(new Error('git access denied'), { code: 'EACCES' }))
+        );
+        return child as unknown as ChildProcess;
+      }
+      return normal(command, args, options);
+    };
+    await expect(
+      manager.createWorktree(
+        'mirror-infra-fail' as SessionId,
+        undefined,
+        undefined,
+        undefined,
+        await fixture.auth('requester-a')
+      )
+    ).rejects.toMatchObject({
+      _tag: 'WorktreeGitExecutionFailed',
+      cause: { _tag: 'SpawnFailed' },
+    });
   });
 });

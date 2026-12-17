@@ -1,0 +1,1093 @@
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Effect } from 'effect';
+import { afterEach, describe, expect, it } from 'vitest';
+import { startDevServer } from '@loro-dev/sqlite-riverrun';
+import { LoroRepo } from 'loro-repo';
+import { SqliteRepoStore } from 'loro-repo/storage/sqlite';
+import { Identity } from '@loro-dev/roost';
+import { RoostNativeClient } from '@loro-dev/roost-node';
+import { getLoroSessionHistoryStreamId, type SessionId, type WorkspaceId } from '@lody/shared';
+import { isNativeMigrationDeferred } from '@lody/shared/native-legacy-backlog';
+import {
+  connectNativeRepo,
+  isLegacyRoomPublished,
+  nativeNamespaceRemote,
+  nativeSupportsRoost,
+  setNativeNamespaceEncryption,
+  setNativeNamespaceWriter,
+  setNativeWriterState,
+  type NativeRoostRepoClient,
+} from '@lody/shared/node/native-repo';
+import { attachNativeCloudWorkspace } from '@lody/shared/node/native-cloud-workspace';
+import {
+  attachNativeEncryptedWorkspace,
+  nativeLocalIdentities,
+  nativePendingWipeMarker,
+} from '@lody/shared/node/native-encrypted-workspace';
+import { getDefaultLogger } from '@/utils/logger';
+import { encodeRoostContentText } from './roost-history-port';
+import { ROOST_HISTORY_GENERATION_NEXT_KEY } from './roost-history-generation';
+import {
+  discoverLegacyRoostStreamIds,
+  exportLegacyTurnUpdatesAdaptive,
+  exportNativeRoostStreamsToLegacy,
+  importLegacyRoostStreams,
+} from './roost-native-migration';
+import { RepoRoostNativeClient } from './roost-native-repo-adapter';
+import { RoostStreamsSyncLegacy } from './roost-streams-sync';
+import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
+
+const hostScript = fileURLToPath(
+  new URL('../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+);
+const launcher = () => ({ command: process.execPath, args: [hostScript] });
+
+const cleanups: Array<() => Promise<unknown>> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!().catch(() => undefined);
+  }
+});
+
+async function readHostPid(dataDir: string): Promise<number> {
+  const raw = JSON.parse(await readFile(join(dataDir, 'engine.json'), 'utf8')) as { pid: number };
+  return raw.pid;
+}
+
+async function openRealNativeHost(tag: string): Promise<{
+  readonly dataDir: string;
+  readonly client: NativeRoostRepoClient;
+  readonly close: () => Promise<void>;
+}> {
+  const dataDir = await mkdtemp(join(tmpdir(), `lody-roost-mig-host-${tag}-`));
+  const connection = await connectNativeRepo({ dataDir, launcher });
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    const pid = await readHostPid(dataDir).catch(() => undefined);
+    await connection.close().catch(() => undefined);
+    if (pid) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {}
+    }
+    await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+  };
+  cleanups.push(close);
+  expect(await nativeSupportsRoost(connection.client)).toBe(true);
+  return { dataDir, client: connection.client as NativeRoostRepoClient, close };
+}
+
+async function startRealStreamsServer(buckets: readonly string[]) {
+  const dir = await mkdtemp(join(tmpdir(), 'lody-roost-mig-riverrun-'));
+  const dbPath = join(dir, 'riverrun.sqlite');
+  const server = await startDevServer({
+    host: '127.0.0.1',
+    port: 0,
+    dbPath,
+    protocol: 'http1',
+  });
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  cleanups.push(() => server.close());
+  for (const bucket of buckets) {
+    const res = await fetch(`${server.baseUrl}/ds/${bucket}`, { method: 'PUT' });
+    expect(res.ok || res.status === 409).toBe(true);
+  }
+  return { baseUrl: server.baseUrl as string, dbPath };
+}
+
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 15_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+const canonicalJson = (value: unknown): string => encodeRoostContentText(value);
+
+describe('Zero-mock bidirectional legacy Roost migration (real NAPI host + real RoostNativeClient + real sqlite-riverrun)', () => {
+  it('losslessly migrates confirmed vs unconfirmed cloud turns, foreign authorship, >4 MiB chunked streams, rotated generations, and rollback write-back', async () => {
+    const streams = await startRealStreamsServer(['lody']);
+    const hostA = await openRealNativeHost('cloud-a');
+    const hostB = await openRealNativeHost('cloud-b');
+    const workDir = await mkdtemp(join(tmpdir(), 'lody-roost-mig-work-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const workspaceId = 'ws-mig-roost' as WorkspaceId;
+    const localSeed = new Uint8Array(32).fill(0x41);
+    const foreignSeed = new Uint8Array(32).fill(0x42);
+    const legacyDbPath = join(workDir, 'legacy-roost.sqlite3');
+    const foreignDbPath = join(workDir, 'foreign-roost.sqlite3');
+    const rollbackDbPath = join(workDir, 'rollback-roost.sqlite3');
+    await loadRoostOwnerSeedLegacy(legacyDbPath, localSeed);
+    await loadRoostOwnerSeedLegacy(foreignDbPath, foreignSeed);
+
+    const sessCloud = 'sess-mig-cloud' as SessionId;
+    const streamCloud = getLoroSessionHistoryStreamId(workspaceId, sessCloud);
+    const sessChunked = 'sess-mig-chunked' as SessionId;
+    const streamChunked = getLoroSessionHistoryStreamId(workspaceId, sessChunked);
+    const sessGen = 'sess-mig-gen' as SessionId;
+    const streamGenRoot = getLoroSessionHistoryStreamId(workspaceId, sessGen);
+    const streamGenChild = `${streamGenRoot}:generation:gen-2`;
+
+    const foreignLegacy = new RoostNativeClient({
+      dbPath: foreignDbPath,
+      seed: foreignSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    const legacy = new RoostNativeClient({
+      dbPath: legacyDbPath,
+      seed: localSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await Promise.all([foreignLegacy.ready, legacy.ready]);
+
+    let foreignTurnId!: Uint8Array;
+    let confirmedLocalTurnId!: Uint8Array;
+    let unconfirmedLocalTurnId!: Uint8Array;
+    let unconfirmedSealHash!: Uint8Array;
+    let chunkedTurnIds: Uint8Array[] = [];
+    let childTurnId!: Uint8Array;
+
+    try {
+      const fStream = foreignLegacy.stream(streamCloud);
+      const fCreated = await fStream.create(
+        [],
+        canonicalJson({ role: 'foreign', text: 'from-peer' })
+      );
+      foreignTurnId = fCreated.updates[0]!.turnId;
+      await fStream.seal(foreignTurnId, 1n);
+      const foreignBatch = await fStream.exportUpdates(foreignTurnId, 0n, 16n);
+
+      const lStream = legacy.stream(streamCloud);
+      await lStream.importPartialBatch(foreignBatch);
+      const fHdr = await lStream.readTurnHeader(foreignTurnId);
+      expect(fHdr.kind).toBe('found');
+      const foreignParent = {
+        id: foreignTurnId,
+        hash: fHdr.kind === 'found' ? fHdr.turn.sealed! : new Uint8Array(),
+      };
+
+      const confirmedCreated = await lStream.create(
+        [foreignParent],
+        canonicalJson({ role: 'local', text: 'confirmed-via-legacy-streams' })
+      );
+      confirmedLocalTurnId = confirmedCreated.updates[0]!.turnId;
+      await lStream.seal(confirmedLocalTurnId, 1n);
+      const cHdr = await lStream.readTurnHeader(confirmedLocalTurnId);
+      expect(cHdr.kind).toBe('found');
+
+      const legacySync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: streams.baseUrl,
+        bucketId: 'lody',
+        acquireOwner: async () => ({
+          client: legacy,
+          owner: Identity.fromSeed(localSeed).owner(),
+          release: async () => undefined,
+        }),
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('mig-tok'),
+        isOwned: async () => true,
+        isSessionActive: () => true,
+        logger: getDefaultLogger(),
+      });
+      try {
+        expect(await legacySync.syncSession(sessCloud, { timeoutMs: 15_000 })).toBe(true);
+      } finally {
+        await legacySync.close();
+      }
+
+      const unconfirmedCreated = await lStream.create(
+        [
+          {
+            id: confirmedLocalTurnId,
+            hash: cHdr.kind === 'found' ? cHdr.turn.sealed! : new Uint8Array(),
+          },
+        ],
+        canonicalJson({ role: 'local', text: 'offline-unconfirmed-local' })
+      );
+      unconfirmedLocalTurnId = unconfirmedCreated.updates[0]!.turnId;
+      await lStream.seal(unconfirmedLocalTurnId, 1n);
+      const uHdr = await lStream.readTurnHeader(unconfirmedLocalTurnId);
+      expect(uHdr.kind).toBe('found');
+      unconfirmedSealHash = uHdr.kind === 'found' ? uHdr.turn.sealed! : new Uint8Array();
+
+      const chunkStream = legacy.stream(streamChunked);
+      for (let i = 0; i < 5; i += 1) {
+        const bigText = randomBytes(500 * 1024).toString('hex'); // 1 MiB hex per turn => > 5 MiB total
+        const created = await chunkStream.create([], canonicalJson({ idx: i, blob: bigText }));
+        const turnId = created.updates[0]!.turnId;
+        await chunkStream.seal(turnId, 1n);
+        chunkedTurnIds.push(turnId);
+      }
+
+      const gRoot = legacy.stream(streamGenRoot);
+      const actCreated = await gRoot.create(
+        [],
+        canonicalJson({ version: 1, previous: streamGenRoot, next: streamGenChild })
+      );
+      const actTurnId = actCreated.updates[0]!.turnId;
+      await gRoot.seal(actTurnId, 1n);
+      await gRoot.compareAndWriteIndex(
+        [{ ...ROOST_HISTORY_GENERATION_NEXT_KEY, value: null }],
+        [{ ...ROOST_HISTORY_GENERATION_NEXT_KEY, value: actTurnId }]
+      );
+      const gChild = legacy.stream(streamGenChild);
+      const childCreated = await gChild.create([], canonicalJson({ text: 'rotated-gen-turn' }));
+      childTurnId = childCreated.updates[0]!.turnId;
+      await gChild.seal(childTurnId, 1n);
+    } finally {
+      await Promise.all([foreignLegacy.close(), legacy.close()]);
+    }
+
+    expect(discoverLegacyRoostStreamIds(legacyDbPath, workspaceId)).toEqual(
+      [streamCloud, streamChunked, streamGenRoot, streamGenChild].sort()
+    );
+
+    const attachCloud = (client: NativeRoostRepoClient) =>
+      attachNativeCloudWorkspace({
+        client,
+        workspaceId,
+        streamsToken: async () => ({
+          token: 'mig-tok',
+          expiresIn: 600,
+          gatewayBaseUrl: streams.baseUrl,
+          bucketId: 'lody',
+        }),
+        webSocket: false,
+      });
+    const cloudA = await attachCloud(hostA.client);
+    const cloudB = await attachCloud(hostB.client);
+    cleanups.push(async () => {
+      cloudA.close();
+      cloudB.close();
+    });
+
+    const imported = await importLegacyRoostStreams({
+      client: hostA.client,
+      workspaceId,
+      roostDbPath: legacyDbPath,
+      isCloudSynced: true,
+      isEncrypted: false,
+      source: 'cli-sqlite',
+    });
+    expect(imported).toBe(4);
+
+    expect(
+      await importLegacyRoostStreams({
+        client: hostA.client,
+        workspaceId,
+        roostDbPath: legacyDbPath,
+        isCloudSynced: true,
+        isEncrypted: false,
+        source: 'cli-sqlite',
+      })
+    ).toBe(0);
+
+    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, localSeed);
+    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, foreignSeed);
+    cleanups.push(() => adapterA.closeAsync());
+    cleanups.push(() => adapterB.closeAsync());
+
+    const nativeForeignHdr = await adapterA.stream(streamCloud).readTurnHeader(foreignTurnId);
+    expect(nativeForeignHdr.kind).toBe('found');
+    if (nativeForeignHdr.kind === 'found') {
+      expect(Buffer.from(nativeForeignHdr.turn.owner).toString('hex')).toBe(
+        Buffer.from(Identity.fromSeed(foreignSeed).owner()).toString('hex')
+      );
+    }
+
+    for (const turnId of chunkedTurnIds) {
+      expect((await adapterA.stream(streamChunked).readTurnHeader(turnId)).kind).toBe('found');
+    }
+
+    await hostA.client.syncNamespace(workspaceId);
+    await hostB.client.createRoom(
+      workspaceId,
+      { kind: 'roost_stream', id: streamCloud },
+      'plaintext'
+    );
+    await hostB.client.syncRooms(
+      workspaceId,
+      [{ kind: 'roost_stream', id: streamCloud }],
+      nativeNamespaceRemote(hostB.client, workspaceId)!,
+      { pullOnly: true }
+    );
+    const peerConfirmedHdr = await adapterB
+      .stream(streamCloud)
+      .readTurnHeader(confirmedLocalTurnId);
+    expect(peerConfirmedHdr.kind).toBe('found');
+    const peerUnconfirmedHdr = await adapterB
+      .stream(streamCloud)
+      .readTurnHeader(unconfirmedLocalTurnId);
+    expect(peerUnconfirmedHdr.kind).toBe('found');
+    if (peerUnconfirmedHdr.kind === 'found') {
+      expect(Buffer.from(peerUnconfirmedHdr.turn.sealed!).toString('hex')).toBe(
+        Buffer.from(unconfirmedSealHash).toString('hex')
+      );
+    }
+
+    const extraNative = await adapterA
+      .stream(streamCloud)
+      .create([], JSON.stringify({ role: 'native-new', text: 'written-natively' }));
+    const extraNativeTurnId = extraNative.updates[0]!.turnId;
+    await adapterA.stream(streamCloud).seal(extraNativeTurnId, 1n);
+
+    const legacyRepoStore = new SqliteRepoStore({ path: join(workDir, 'rollback-repo.sqlite3') });
+    const legacyRepo = await LoroRepo.create({
+      storageAdapter: legacyRepoStore.storage,
+      metaDebounceCommitMs: 0,
+    });
+    cleanups.push(async () => {
+      await legacyRepo.destroy();
+      legacyRepoStore.close();
+    });
+
+    const exportedCount = await exportNativeRoostStreamsToLegacy({
+      client: hostA.client,
+      workspaceId,
+      legacyRepo,
+      roostDbPath: rollbackDbPath,
+    });
+    expect(exportedCount).toBe(4);
+
+    const verifyLegacy = new RoostNativeClient({
+      dbPath: rollbackDbPath,
+      seed: localSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await verifyLegacy.ready;
+    try {
+      const rbCloud = verifyLegacy.stream(streamCloud);
+      expect((await rbCloud.readTurnHeader(foreignTurnId)).kind).toBe('found');
+      expect((await rbCloud.readTurnHeader(confirmedLocalTurnId)).kind).toBe('found');
+      expect((await rbCloud.readTurnHeader(unconfirmedLocalTurnId)).kind).toBe('found');
+      expect((await rbCloud.readTurnHeader(extraNativeTurnId)).kind).toBe('found');
+      for (const turnId of chunkedTurnIds) {
+        expect((await verifyLegacy.stream(streamChunked).readTurnHeader(turnId)).kind).toBe(
+          'found'
+        );
+      }
+      const [rbNextPtr] = await verifyLegacy
+        .stream(streamGenRoot)
+        .readIndex([ROOST_HISTORY_GENERATION_NEXT_KEY]);
+      expect(rbNextPtr).not.toBeNull();
+      expect((await verifyLegacy.stream(streamGenChild).readTurnHeader(childTurnId)).kind).toBe(
+        'found'
+      );
+    } finally {
+      await verifyLegacy.close();
+    }
+  }, 60_000);
+
+  it('fails closed on encrypted unconfirmed turns when writer is pending, read-only, or retired, while allowing foreign-only read-only import and retrying cleanly once bound', async () => {
+    const streams = await startRealStreamsServer(['lody-ec']);
+    const hostA = await openRealNativeHost('enc-mig-a');
+    const hostB = await openRealNativeHost('enc-mig-b');
+    const workDir = await mkdtemp(join(tmpdir(), 'lody-roost-enc-mig-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const workspaceId = 'ws-enc-mig' as WorkspaceId;
+    const localSeed = new Uint8Array(32).fill(0x71);
+    const foreignSeed = new Uint8Array(32).fill(0x72);
+    const unconfirmedDb = join(workDir, 'unconfirmed-enc.sqlite3');
+    const foreignOnlyDb = join(workDir, 'foreign-only-enc.sqlite3');
+    const foreignSrcDb = join(workDir, 'foreign-src-enc.sqlite3');
+    await loadRoostOwnerSeedLegacy(unconfirmedDb, localSeed);
+    await loadRoostOwnerSeedLegacy(foreignOnlyDb, localSeed);
+    await loadRoostOwnerSeedLegacy(foreignSrcDb, foreignSeed);
+
+    const unconfirmedStreamId = getLoroSessionHistoryStreamId(
+      workspaceId,
+      'sess-enc-unconfirmed' as SessionId
+    );
+    const foreignOnlyStreamId = getLoroSessionHistoryStreamId(
+      workspaceId,
+      'sess-enc-foreign-only' as SessionId
+    );
+    const secretPayload = 'ENCRYPTED_MIGRATED_OFFLINE_TURN_SECRET_777';
+
+    const srcClient = new RoostNativeClient({
+      dbPath: foreignSrcDb,
+      seed: foreignSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    const uncClient = new RoostNativeClient({
+      dbPath: unconfirmedDb,
+      seed: localSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    const fOnlyClient = new RoostNativeClient({
+      dbPath: foreignOnlyDb,
+      seed: localSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await Promise.all([srcClient.ready, uncClient.ready, fOnlyClient.ready]);
+    let unconfirmedTurnId!: Uint8Array;
+    let foreignTurnId!: Uint8Array;
+    try {
+      const fCreated = await srcClient
+        .stream(foreignOnlyStreamId)
+        .create([], canonicalJson({ author: 'peer', text: 'foreign-encrypted-turn' }));
+      foreignTurnId = fCreated.updates[0]!.turnId;
+      await srcClient.stream(foreignOnlyStreamId).seal(foreignTurnId, 1n);
+      const foreignBatch = await srcClient
+        .stream(foreignOnlyStreamId)
+        .exportUpdates(foreignTurnId, 0n, 16n);
+      await fOnlyClient.stream(foreignOnlyStreamId).importPartialBatch(foreignBatch);
+
+      const uCreated = await uncClient
+        .stream(unconfirmedStreamId)
+        .create([], canonicalJson({ author: 'local', text: secretPayload }));
+      unconfirmedTurnId = uCreated.updates[0]!.turnId;
+      await uncClient.stream(unconfirmedStreamId).seal(unconfirmedTurnId, 1n);
+      // Also store an alphabetically-earlier foreign-only stream in the same DB to verify
+      // atomic deferral writes zero MIGRATIONS_ROOM markers before deferring on the local stream.
+      const earlierForeignStreamId = getLoroSessionHistoryStreamId(
+        workspaceId,
+        'sess-aaa-foreign-before-local' as SessionId
+      );
+      const efCreated = await srcClient
+        .stream(earlierForeignStreamId)
+        .create([], canonicalJson({ author: 'peer', text: 'earlier-foreign-turn' }));
+      await srcClient.stream(earlierForeignStreamId).seal(efCreated.updates[0]!.turnId, 1n);
+      const efBatch = await srcClient
+        .stream(earlierForeignStreamId)
+        .exportUpdates(efCreated.updates[0]!.turnId, 0n, 16n);
+      await uncClient.stream(earlierForeignStreamId).importPartialBatch(efBatch);
+    } finally {
+      await Promise.all([srcClient.close(), uncClient.close(), fOnlyClient.close()]);
+    }
+
+    setNativeNamespaceEncryption(hostA.client, workspaceId, 'encrypted');
+    setNativeNamespaceWriter(hostA.client, workspaceId, 'machine:writer-a');
+
+    setNativeWriterState(hostA.client, workspaceId, 'pending');
+    await expect(
+      importLegacyRoostStreams({
+        client: hostA.client,
+        workspaceId,
+        roostDbPath: unconfirmedDb,
+        isCloudSynced: true,
+        isEncrypted: true,
+        source: 'cli',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'keys_not_installed'
+    );
+    expect(
+      await isLegacyRoomPublished(
+        hostA.client,
+        workspaceId,
+        { kind: 'roost_stream', id: unconfirmedStreamId },
+        'cli'
+      )
+    ).toBe(false);
+
+    setNativeWriterState(hostA.client, workspaceId, 'read-only');
+    await expect(
+      importLegacyRoostStreams({
+        client: hostA.client,
+        workspaceId,
+        roostDbPath: unconfirmedDb,
+        isCloudSynced: true,
+        isEncrypted: true,
+        source: 'cli',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'writer_not_bound'
+    );
+    expect(
+      await isLegacyRoomPublished(
+        hostA.client,
+        workspaceId,
+        { kind: 'roost_stream', id: unconfirmedStreamId },
+        'cli'
+      )
+    ).toBe(false);
+    expect(
+      await isLegacyRoomPublished(
+        hostA.client,
+        workspaceId,
+        {
+          kind: 'roost_stream',
+          id: getLoroSessionHistoryStreamId(
+            workspaceId,
+            'sess-aaa-foreign-before-local' as SessionId
+          ),
+        },
+        'cli'
+      )
+    ).toBe(false);
+
+    setNativeWriterState(hostA.client, workspaceId, 'retired');
+    await expect(
+      importLegacyRoostStreams({
+        client: hostA.client,
+        workspaceId,
+        roostDbPath: unconfirmedDb,
+        isCloudSynced: true,
+        isEncrypted: true,
+        source: 'cli',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => isNativeMigrationDeferred(err) && err.reason === 'writer_not_bound'
+    );
+    expect(
+      await isLegacyRoomPublished(
+        hostA.client,
+        workspaceId,
+        { kind: 'roost_stream', id: unconfirmedStreamId },
+        'cli'
+      )
+    ).toBe(false);
+
+    setNativeWriterState(hostA.client, workspaceId, 'read-only');
+    expect(
+      await importLegacyRoostStreams({
+        client: hostA.client,
+        workspaceId,
+        roostDbPath: foreignOnlyDb,
+        isCloudSynced: true,
+        isEncrypted: true,
+        source: 'cli',
+      })
+    ).toBe(1);
+    const adapterCheck = new RepoRoostNativeClient(hostA.client, workspaceId, localSeed);
+    cleanups.push(() => adapterCheck.closeAsync());
+    const foreignHdr = await adapterCheck.stream(foreignOnlyStreamId).readTurnHeader(foreignTurnId);
+    expect(foreignHdr.kind).toBe('found');
+    if (foreignHdr.kind === 'found') {
+      expect(Buffer.from(foreignHdr.turn.owner).toString('hex')).toBe(
+        Buffer.from(Identity.fromSeed(foreignSeed).owner()).toString('hex')
+      );
+    }
+
+    const genesis = new Uint8Array(32).fill(0x88);
+    const genesisHash = Buffer.from(genesis).toString('hex');
+    const epochKey = new Uint8Array(32).fill(0x99);
+    const keyA = generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
+    const keyB = generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
+    const pkcs8A = new Uint8Array(keyA.privateKey.export({ format: 'der', type: 'pkcs8' }));
+    const pkcs8B = new Uint8Array(keyB.privateKey.export({ format: 'der', type: 'pkcs8' }));
+    const pubA = new Uint8Array(keyA.publicKey.export({ format: 'der', type: 'spki' })).subarray(
+      -97
+    );
+    const pubB = new Uint8Array(keyB.publicKey.export({ format: 'der', type: 'spki' })).subarray(
+      -97
+    );
+    const devA = new Uint8Array(32).fill(0xaa);
+    const devB = new Uint8Array(32).fill(0xbb);
+    const admitted = [
+      { deviceId: devA, publicKey: pubA },
+      { deviceId: devB, publicKey: pubB },
+    ];
+    const attachEnc = (
+      host: Awaited<ReturnType<typeof openRealNativeHost>>,
+      writer: string,
+      deviceId: Uint8Array,
+      pkcs8: Uint8Array
+    ) =>
+      attachNativeEncryptedWorkspace({
+        client: host.client,
+        workspaceId,
+        genesisHash,
+        writer,
+        contentToken: async () => ({
+          token: 'enc-mig-tok',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: streams.baseUrl,
+          expiresIn: 600,
+        }),
+        syncKeyring: async () => {
+          await host.client.keyringConfigure(workspaceId, genesis, { contentVersion: 1 });
+          await host.client.keyringAdmitDevices(workspaceId, admitted);
+          await host.client.keyringInstallEpoch(workspaceId, 0, epochKey);
+          await host.client.keyringSetDeviceSigner(workspaceId, writer, deviceId, pkcs8);
+          await host.client.keyringSetSealEpoch(workspaceId, 0);
+          return { mayWrite: true };
+        },
+        pendingWipe: nativePendingWipeMarker(host.dataDir, workspaceId),
+        identities: nativeLocalIdentities(host.dataDir, workspaceId),
+        webSocket: false,
+      });
+    const handleA = await attachEnc(hostA, 'machine:writer-a', devA, pkcs8A);
+    const handleB = await attachEnc(hostB, 'machine:writer-b', devB, pkcs8B);
+    cleanups.push(async () => {
+      handleA.close();
+      handleB.close();
+    });
+    await waitForCondition(() => nativeNamespaceRemote(hostA.client, workspaceId) !== undefined);
+    await waitForCondition(() => nativeNamespaceRemote(hostB.client, workspaceId) !== undefined);
+
+    expect(
+      await importLegacyRoostStreams({
+        client: hostA.client,
+        workspaceId,
+        roostDbPath: unconfirmedDb,
+        isCloudSynced: true,
+        isEncrypted: true,
+        source: 'cli',
+      })
+    ).toBe(2);
+
+    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, localSeed);
+    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, foreignSeed);
+    cleanups.push(() => adapterA.closeAsync());
+    cleanups.push(() => adapterB.closeAsync());
+    expect(await adapterA.syncStream(unconfirmedStreamId, { timeoutMs: 15_000 })).toBe(true);
+    expect(
+      await adapterB.syncStream(unconfirmedStreamId, { pullOnly: true, timeoutMs: 15_000 })
+    ).toBe(true);
+    const peerTurn = await adapterB.stream(unconfirmedStreamId).readTurn(unconfirmedTurnId);
+    expect(peerTurn.kind).toBe('found');
+    if (peerTurn.kind === 'found') {
+      expect(peerTurn.turn.contentJson).toContain(secretPayload);
+    }
+    const dbBytes = await readFile(streams.dbPath);
+    expect(dbBytes.includes(Buffer.from(secretPayload))).toBe(false);
+  }, 60_000);
+
+  it('hydrates >500 KiB cloud-confirmed parent turns before staging so unconfirmed children upload without re-uploading confirmed parents', async () => {
+    const streams = await startRealStreamsServer(['lody']);
+    const hostA = await openRealNativeHost('mig-confirmed-parent-a');
+    const hostB = await openRealNativeHost('mig-confirmed-parent-b');
+    const workDir = await mkdtemp(join(tmpdir(), 'lody-roost-mig-confirmed-parent-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const workspaceId = 'ws-roost-mig-confirmed-parent' as WorkspaceId;
+    const sessionId = 'sess-big-parent' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const roostDbPath = join(workDir, 'roost-history.sqlite3');
+    const seedA = new Uint8Array(32).fill(0x71);
+    const seedB = new Uint8Array(32).fill(0x72);
+    await loadRoostOwnerSeedLegacy(roostDbPath, seedA);
+
+    const legacyClient = new RoostNativeClient({
+      dbPath: roostDbPath,
+      seed: seedA,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacyClient.ready;
+    let parentId!: Uint8Array;
+    let childId!: Uint8Array;
+    try {
+      const s = legacyClient.stream(streamId);
+      const pCreated = await s.create(
+        [],
+        encodeRoostContentText(`PARENT:${randomBytes(240 * 1024).toString('base64')}`)
+      );
+      parentId = pCreated.updates[0]!.turnId;
+      await s.seal(parentId, 1n);
+      const pHeader = await s.readTurnHeader(parentId);
+      if (pHeader.kind !== 'found' || !pHeader.turn.sealed) {
+        throw new Error('expected sealed parent P');
+      }
+
+      const legacySync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: streams.baseUrl,
+        bucketId: 'lody',
+        acquireOwner: async () => ({
+          client: legacyClient,
+          owner: Identity.fromSeed(seedA).owner(),
+          release: async () => undefined,
+        }),
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-legacy'),
+        isOwned: async () => true,
+        isSessionActive: () => true,
+        logger: getDefaultLogger(),
+      });
+      try {
+        expect(await legacySync.syncSession(sessionId, { timeoutMs: 15_000 })).toBe(true);
+        const p2Created = await s.create(
+          [],
+          encodeRoostContentText(`TAIL:${randomBytes(240 * 1024).toString('base64')}`)
+        );
+        await s.seal(p2Created.updates[0]!.turnId, 1n);
+        expect(await legacySync.syncSession(sessionId, { timeoutMs: 15_000 })).toBe(true);
+      } finally {
+        await legacySync.close();
+      }
+
+      const uCreated = await s.create(
+        [{ id: parentId, hash: pHeader.turn.sealed }],
+        encodeRoostContentText('CHILD_AFTER_BIG_PARENT_U')
+      );
+      childId = uCreated.updates[0]!.turnId;
+      await s.seal(childId, 1n);
+    } finally {
+      await legacyClient.close();
+    }
+
+    const getStreamBytes = async () => {
+      const res = await fetch(
+        `${streams.baseUrl}/ds/lody/${encodeURIComponent(streamId)}?offset=-1`
+      );
+      expect(res.ok).toBe(true);
+      return (await res.arrayBuffer()).byteLength;
+    };
+    const bytesBefore = await getStreamBytes();
+    expect(bytesBefore).toBeGreaterThan(500 * 1024);
+
+    const imported = await importLegacyRoostStreams({
+      client: hostA.client,
+      workspaceId,
+      roostDbPath,
+      isCloudSynced: true,
+      isEncrypted: false,
+      source: 'cli-sqlite',
+    });
+    expect(imported).toBe(1);
+
+    const cloudA = await attachNativeCloudWorkspace({
+      client: hostA.client,
+      workspaceId,
+      streamsToken: async () => ({
+        token: 'tok-a',
+        expiresIn: 300,
+        gatewayBaseUrl: streams.baseUrl,
+        bucketId: 'lody',
+      }),
+      webSocket: false,
+    });
+    const cloudB = await attachNativeCloudWorkspace({
+      client: hostB.client,
+      workspaceId,
+      streamsToken: async () => ({
+        token: 'tok-b',
+        expiresIn: 300,
+        gatewayBaseUrl: streams.baseUrl,
+        bucketId: 'lody',
+      }),
+      webSocket: false,
+    });
+    cleanups.push(
+      async () => cloudA.close(),
+      async () => cloudB.close()
+    );
+
+    const adapterA = new RepoRoostNativeClient(hostA.client, workspaceId, seedA, {
+      expectsCloudSync: true,
+    });
+    const adapterB = new RepoRoostNativeClient(hostB.client, workspaceId, seedB, {
+      expectsCloudSync: true,
+    });
+    cleanups.push(
+      () => adapterA.closeAsync(),
+      () => adapterB.closeAsync()
+    );
+
+    expect(await adapterA.syncStream(streamId, { timeoutMs: 15_000 })).toBe(true);
+    const bytesAfter = await getStreamBytes();
+    expect(bytesAfter - bytesBefore).toBeGreaterThan(0);
+    expect(bytesAfter - bytesBefore).toBeLessThan(64 * 1024);
+    expect(await adapterB.syncStream(streamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(true);
+    const readU = await adapterB.stream(streamId).readTurn(childId);
+    expect(readU.kind).toBe('found');
+    if (readU.kind === 'found') {
+      expect(readU.turn.contentJson).toContain('CHILD_AFTER_BIG_PARENT_U');
+    }
+  }, 60_000);
+
+  it('never enqueues or requires an encrypted writer for retired root generation streams', async () => {
+    const streams = await startRealStreamsServer(['lody']);
+    const hostEnc = await openRealNativeHost('mig-retired-enc');
+    const hostPlain = await openRealNativeHost('mig-retired-plain');
+    const hostPeer = await openRealNativeHost('mig-retired-peer');
+    const workDir = await mkdtemp(join(tmpdir(), 'lody-roost-mig-retired-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const wsEnc = 'ws-roost-mig-retired-enc' as WorkspaceId;
+    const wsPlain = 'ws-roost-mig-retired-plain' as WorkspaceId;
+    const sess = 'sess-retired-root' as SessionId;
+    const encStream = getLoroSessionHistoryStreamId(wsEnc, sess);
+    const plainStream = getLoroSessionHistoryStreamId(wsPlain, sess);
+    const roostDbPath = join(workDir, 'roost-retired.sqlite3');
+    const seed = new Uint8Array(32).fill(0x73);
+    await loadRoostOwnerSeedLegacy(roostDbPath, seed);
+
+    const legacyClient = new RoostNativeClient({
+      dbPath: roostDbPath,
+      seed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacyClient.ready;
+    try {
+      for (const streamId of [encStream, plainStream]) {
+        const s = legacyClient.stream(streamId);
+        const created = await s.create([], encodeRoostContentText('RETIRED_OLD_HISTORY'));
+        const tid = created.updates[0]!.turnId;
+        await s.seal(tid, 1n);
+        const act = await s.create([], JSON.stringify({ next: `${streamId}:generation:2` }));
+        const actId = act.updates[0]!.turnId;
+        await s.seal(actId, 1n);
+        await s.compareAndWriteIndex(
+          [{ ...ROOST_HISTORY_GENERATION_NEXT_KEY, value: null }],
+          [{ ...ROOST_HISTORY_GENERATION_NEXT_KEY, value: actId }]
+        );
+      }
+    } finally {
+      await legacyClient.close();
+    }
+
+    setNativeNamespaceEncryption(hostEnc.client, wsEnc, 'encrypted');
+    setNativeWriterState(hostEnc.client, wsEnc, 'read-only');
+    expect(
+      await importLegacyRoostStreams({
+        client: hostEnc.client,
+        workspaceId: wsEnc,
+        roostDbPath,
+        isCloudSynced: true,
+        isEncrypted: true,
+        source: 'cli-sqlite',
+      })
+    ).toBe(1);
+
+    const cloudPlain = await attachNativeCloudWorkspace({
+      client: hostPlain.client,
+      workspaceId: wsPlain,
+      streamsToken: async () => ({
+        token: 'tok-plain',
+        expiresIn: 300,
+        gatewayBaseUrl: streams.baseUrl,
+        bucketId: 'lody',
+      }),
+      webSocket: false,
+    });
+    const cloudPeer = await attachNativeCloudWorkspace({
+      client: hostPeer.client,
+      workspaceId: wsPlain,
+      streamsToken: async () => ({
+        token: 'tok-peer',
+        expiresIn: 300,
+        gatewayBaseUrl: streams.baseUrl,
+        bucketId: 'lody',
+      }),
+      webSocket: false,
+    });
+    cleanups.push(
+      async () => cloudPlain.close(),
+      async () => cloudPeer.close()
+    );
+    expect(
+      await importLegacyRoostStreams({
+        client: hostPlain.client,
+        workspaceId: wsPlain,
+        roostDbPath,
+        isCloudSynced: true,
+        isEncrypted: false,
+        source: 'cli-sqlite',
+      })
+    ).toBe(1);
+    const adapterPlain = new RepoRoostNativeClient(hostPlain.client, wsPlain, seed, {
+      expectsCloudSync: true,
+    });
+    const adapterPeer = new RepoRoostNativeClient(
+      hostPeer.client,
+      wsPlain,
+      new Uint8Array(32).fill(0x74),
+      { expectsCloudSync: true }
+    );
+    cleanups.push(
+      () => adapterPlain.closeAsync(),
+      () => adapterPeer.closeAsync()
+    );
+    expect(await adapterPlain.syncStream(plainStream, { timeoutMs: 10_000 })).toBe(true);
+    expect(await adapterPeer.syncStream(plainStream, { pullOnly: true, timeoutMs: 10_000 })).toBe(
+      true
+    );
+    expect(await adapterPeer.stream(plainStream).turnHeadersAfter(null, 10n)).toEqual([]);
+  }, 60_000);
+
+  it('adaptively halves export page limit on oversized turns in both forward migration and rollback', async () => {
+    const host = await openRealNativeHost('mig-adaptive-page');
+    const workDir = await mkdtemp(join(tmpdir(), 'lody-roost-mig-adaptive-'));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const workspaceId = 'ws-roost-mig-adaptive' as WorkspaceId;
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, 'sess-big-turn' as SessionId);
+    const srcRoostDb = join(workDir, 'src-roost.sqlite3');
+    const dstRoostDb = join(workDir, 'dst-roost.sqlite3');
+    const seed = new Uint8Array(32).fill(0x75);
+    await loadRoostOwnerSeedLegacy(srcRoostDb, seed);
+
+    const legacyClient = new RoostNativeClient({
+      dbPath: srcRoostDb,
+      seed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await legacyClient.ready;
+    let bigTurnId!: Uint8Array;
+    try {
+      const s = legacyClient.stream(streamId);
+      const created = await s.create(
+        [],
+        JSON.stringify({ text: randomBytes(330 * 1024).toString('base64') })
+      );
+      bigTurnId = created.updates[0]!.turnId;
+      for (let i = 1; i < 12; i += 1) {
+        await s.edit(bigTurnId, BigInt(i), [
+          {
+            kind: 'appendText',
+            path: [{ key: 'text' }],
+            text: randomBytes(330 * 1024).toString('base64'),
+          },
+        ]);
+      }
+      await s.seal(bigTurnId, 12n);
+    } finally {
+      await legacyClient.close();
+    }
+
+    const importBatchSizes: number[] = [];
+    const origImport = host.client.importRoomState.bind(host.client);
+    const wrappedClient = new Proxy(host.client, {
+      get(target, prop, receiver) {
+        if (prop === 'importRoomState') {
+          return async (ns: string, room: unknown, opts: { updates?: Uint8Array[] }) => {
+            for (const u of opts.updates ?? []) importBatchSizes.push(u.byteLength);
+            return origImport(ns, room as never, opts as never);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    }) as NativeRoostRepoClient;
+
+    expect(
+      await importLegacyRoostStreams({
+        client: wrappedClient,
+        workspaceId,
+        roostDbPath: srcRoostDb,
+        isCloudSynced: false,
+        isEncrypted: false,
+        source: 'cli-sqlite',
+      })
+    ).toBe(1);
+    expect(importBatchSizes.length).toBeGreaterThanOrEqual(2);
+    expect(Math.max(...importBatchSizes)).toBeLessThanOrEqual(4 * 1024 * 1024);
+
+    const rollbackLimits: number[] = [];
+    const origRoostRead = host.client.roostRead.bind(host.client);
+    const rollbackClient = new Proxy(host.client, {
+      get(target, prop, receiver) {
+        if (prop === 'roostRead') {
+          return async (ns: string, room: unknown, query: { kind: string; limit?: number }) => {
+            if (query.kind === 'export_updates' && typeof query.limit === 'number') {
+              rollbackLimits.push(query.limit);
+              if (query.limit > 4) {
+                const { RepoRpcError } = await import('@loro-dev/loro-repo-client');
+                throw new RepoRpcError(
+                  'invalid_patch',
+                  'Roost result exceeds frame budget; select a smaller batch'
+                );
+              }
+            }
+            return origRoostRead(ns, room as never, query as never);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    }) as NativeRoostRepoClient;
+
+    const repoStore = new SqliteRepoStore(join(workDir, 'rollback-meta.sqlite'));
+    const legacyRepo = await LoroRepo.create({ storageAdapter: repoStore.storageAdapter });
+    cleanups.push(async () => {
+      await legacyRepo.close();
+      repoStore.close();
+    });
+    expect(
+      await exportNativeRoostStreamsToLegacy({
+        client: rollbackClient,
+        workspaceId,
+        legacyRepo,
+        roostDbPath: dstRoostDb,
+      })
+    ).toBe(1);
+    expect(rollbackLimits.some((l) => l > 4)).toBe(true);
+    expect(rollbackLimits.some((l) => l <= 4)).toBe(true);
+
+    const verifyClient = new RoostNativeClient({
+      dbPath: dstRoostDb,
+      seed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 40 * 1024 * 1024,
+    });
+    await verifyClient.ready;
+    try {
+      const turn = await verifyClient.stream(streamId).readTurn(bigTurnId);
+      expect(turn.kind).toBe('found');
+      if (turn.kind === 'found') {
+        expect(turn.turn.nextSeq).toBe(13n);
+        expect(turn.turn.sealed).not.toBeNull();
+        expect(turn.turn.contentJson.length).toBeGreaterThan(12 * 420 * 1024);
+      }
+
+      const realStream = verifyClient.stream(streamId);
+      const observedLegacyLimits: bigint[] = [];
+      const guardedStream = {
+        exportUpdates: async (tid: Uint8Array, fromSeq: bigint, limit: bigint) => {
+          observedLegacyLimits.push(limit);
+          if (limit > 4n) {
+            throw Object.assign(new Error('invalid'), {
+              name: 'RoostHostError',
+              code: 'invalid',
+            });
+          }
+          return realStream.exportUpdates(tid, fromSeq, limit);
+        },
+      } as ReturnType<RoostNativeClient['stream']>;
+      const adaptiveBatches = await exportLegacyTurnUpdatesAdaptive(guardedStream, bigTurnId, 13n);
+      expect(observedLegacyLimits.some((l) => l > 4n)).toBe(true);
+      expect(observedLegacyLimits.some((l) => l <= 4n)).toBe(true);
+      expect(adaptiveBatches.length).toBeGreaterThanOrEqual(4);
+
+      const alwaysInvalidStream = {
+        exportUpdates: async () => {
+          throw Object.assign(new Error('invalid'), {
+            name: 'RoostHostError',
+            code: 'invalid',
+          });
+        },
+      } as unknown as ReturnType<RoostNativeClient['stream']>;
+      await expect(
+        exportLegacyTurnUpdatesAdaptive(alwaysInvalidStream, bigTurnId, 4n)
+      ).rejects.toMatchObject({ name: 'RoostHostError', code: 'invalid' });
+    } finally {
+      await verifyClient.close();
+    }
+  }, 60_000);
+});

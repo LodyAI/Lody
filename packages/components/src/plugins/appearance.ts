@@ -9,11 +9,9 @@ import { pluginSafeMode } from './safe-mode';
 type Palette = {
   theme: LodyResolvedVSCodeTheme;
   tokens?: PluginThemeTokens;
-  mountStyles(): HTMLStyleElement[];
 };
 const listeners = new Set<() => void>();
 const palettes = new Map<string, Palette>();
-let selectedStyles: HTMLStyleElement[] = [];
 let selected: Palette | undefined;
 export const getActivePluginPalette = () => selected;
 export function subscribePluginPalette(fn: () => void) {
@@ -24,9 +22,6 @@ export function subscribePluginPalette(fn: () => void) {
 }
 function select(value?: Palette) {
   if (value === selected) return;
-  const next = value?.mountStyles() ?? [];
-  for (const node of selectedStyles) node.remove();
-  selectedStyles = next;
   selected = value;
   for (const fn of listeners) fn();
 }
@@ -105,20 +100,9 @@ export function createPluginAppearance(
             })
         : (p) => decoder.decode(files(p)),
     });
-    const css = (spec.styles ?? []).map((path) => decoder.decode(files(path)));
     const palette = {
       theme,
       tokens: spec.tokens,
-      mountStyles() {
-        const nodes: HTMLStyleElement[] = [];
-        try {
-          for (const text of css) nodes.push(mountStyle(text));
-          return nodes;
-        } catch (error) {
-          for (const node of nodes) node.remove();
-          throw error;
-        }
-      },
     };
     owned.set(id, palette);
     palettes.set(id, palette);

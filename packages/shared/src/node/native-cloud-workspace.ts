@@ -8,9 +8,11 @@ import {
 import {
   MIGRATIONS_ROOM,
   nativeRoomEncryption,
+  nativeSupportsRoost,
   setNativeNamespaceCloudSynced,
   setNativeNamespaceEncryption,
   setNativeNamespaceRemote,
+  withNativeRoostRoute,
 } from './native-repo';
 import { nativeLiveRooms } from './native-encrypted-workspace';
 import { recordNativeNamespace } from './native-diagnostics';
@@ -30,6 +32,7 @@ export interface NativeCloudWorkspaceOptions {
   readonly scheduleRetry?: (retry: () => void, delayMs: number) => () => void;
   readonly onRemoteConfigureFailure?: (error: unknown) => void;
   readonly webSocket?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export const NATIVE_CLOUD_REMOTE_ID = 'cloud-streams';
@@ -57,6 +60,23 @@ async function cloudRemoteStatuses(client: RepoClient, workspaceId: string) {
     .catch(() => [] as Awaited<ReturnType<RepoClient['getRemoteStatus']>>);
 }
 
+/**
+ * Records that a plaintext cloud namespace has local/migrated state before any
+ * `cloud-streams` remote is configured (e.g. `--offline` startup), so
+ * {@link nativeCloudPendingUpload} preserves backlog visibility until a remote attaches.
+ */
+export async function markNativeCloudRemoteUnconfigured(
+  client: RepoClient,
+  workspaceId: string
+): Promise<void> {
+  if ((await cloudRemoteStatuses(client, workspaceId)).length === 0) {
+    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
+    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
+    ]);
+  }
+}
+
 export async function nativeCloudPendingUpload(
   dataDir: string,
   workspaceId: string,
@@ -81,92 +101,198 @@ export interface NativeCloudWorkspace {
 }
 
 type TokenSource = NativeCloudWorkspaceOptions['streamsToken'];
-const tokenSlots = new WeakMap<RepoClient, Map<string, { source?: TokenSource }>>();
-async function serveCloudTokens(client: RepoClient, workspaceId: string, source: TokenSource) {
+const tokenSlots = new WeakMap<
+  RepoClient,
+  Map<string, { readonly slot: { source?: TokenSource }; readonly ready: Promise<void> }>
+>();
+async function serveCloudTokens(
+  client: RepoClient,
+  workspaceId: string,
+  source: TokenSource,
+  isAborted: () => boolean,
+  onSlotBound: (slot: { source?: TokenSource }) => void
+): Promise<{ source?: TokenSource } | undefined> {
   let slots = tokenSlots.get(client);
   if (!slots) tokenSlots.set(client, (slots = new Map()));
-  const known = slots.get(workspaceId);
-  if (known) {
-    known.source = source;
-    return known;
+  for (;;) {
+    if (isAborted()) return undefined;
+    const known = slots.get(workspaceId);
+    if (known) {
+      known.slot.source = source;
+      onSlotBound(known.slot);
+      try {
+        await known.ready;
+      } catch {
+        if (known.slot.source === source) known.slot.source = undefined;
+        if (isAborted()) return undefined;
+        continue;
+      }
+      if (isAborted()) {
+        if (known.slot.source === source) known.slot.source = undefined;
+        return undefined;
+      }
+      return known.slot;
+    }
+    const slot: { source?: TokenSource } = { source };
+    onSlotBound(slot);
+    const ready = client
+      .registerAuthProvider({
+        domains: [workspaceId],
+        remoteIds: [NATIVE_CLOUD_REMOTE_ID],
+        priority: CLOUD_TOKEN_PRIORITY,
+        getToken: async ({ rejectedToken }) => {
+          if (!slot.source) throw new Error('native_cloud_token_unavailable');
+          const grant = await slot.source(rejectedToken ?? undefined);
+          return { token: grant.token, expiresInMs: grant.expiresIn * 1000 };
+        },
+      })
+      .catch((error) => {
+        if (slots.get(workspaceId)?.slot === slot) slots.delete(workspaceId);
+        throw error;
+      });
+    slots.set(workspaceId, { slot, ready });
+    try {
+      await ready;
+    } catch (error) {
+      if (slot.source === source) slot.source = undefined;
+      if (isAborted()) return undefined;
+      throw error;
+    }
+    if (isAborted()) {
+      if (slot.source === source) slot.source = undefined;
+      return undefined;
+    }
+    return slot;
   }
-  const slot: { source?: TokenSource } = { source };
-  slots.set(workspaceId, slot);
-  await client.registerAuthProvider({
-    domains: [workspaceId],
-    remoteIds: [NATIVE_CLOUD_REMOTE_ID],
-    priority: CLOUD_TOKEN_PRIORITY,
-    getToken: async ({ rejectedToken }) => {
-      if (!slot.source) throw new Error('native_cloud_token_unavailable');
-      const grant = await slot.source(rejectedToken ?? undefined);
-      return { token: grant.token, expiresInMs: grant.expiresIn * 1000 };
-    },
-  });
-  return slot;
 }
 
 export async function attachNativeCloudWorkspace(
   options: NativeCloudWorkspaceOptions
 ): Promise<NativeCloudWorkspace> {
   const { client, workspaceId } = options;
-  setNativeNamespaceEncryption(client, workspaceId, 'plaintext');
-  setNativeNamespaceCloudSynced(client, workspaceId, true);
-  if ((await cloudRemoteStatuses(client, workspaceId)).length === 0) {
-    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
-    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
-      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
-    ]);
+  if (options.signal?.aborted) {
+    return { refresh: () => Promise.resolve(), close: () => {} };
   }
-
+  const owner = Symbol('native-cloud-workspace');
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
   let remoteConfigured = false;
+  let configuredRoostRoute: boolean | undefined;
+  let roostCapabilityChecked = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
+  let offState: (() => void) | undefined;
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
+
+  const stopServing = () => {
+    if (closed) return;
+    closed = true;
+    options.signal?.removeEventListener('abort', onAbort);
+    remoteConfigured = false;
+    configuredRoostRoute = undefined;
+    roostCapabilityChecked = false;
+    cancelRetry?.();
+    cancelRetry = undefined;
+    offState?.();
+    offState = undefined;
+    if (slot?.source === options.streamsToken) slot.source = undefined;
+    setNativeNamespaceRemote(client, workspaceId, undefined, owner);
+    setNativeNamespaceCloudSynced(client, workspaceId, false, owner);
+    void interest?.then((held) => held?.release()).catch(() => {});
+    interest = undefined;
+  };
+  const onAbort = () => stopServing();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    setNativeNamespaceEncryption(client, workspaceId, 'plaintext');
+    setNativeNamespaceCloudSynced(client, workspaceId, true, owner);
+    await markNativeCloudRemoteUnconfigured(client, workspaceId);
+  } catch (error) {
+    stopServing();
+    throw error;
+  }
+  if (closed) {
+    return { refresh: () => Promise.resolve(), close: stopServing };
+  }
 
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
-    for (const room of rooms)
+    for (const room of rooms) {
+      if (closed) return undefined;
       await client.createRoom(workspaceId, room, nativeRoomEncryption(client, workspaceId));
-    return client.holdRoomInterest(workspaceId, rooms);
+    }
+    if (closed) return undefined;
+    const held = await client.holdRoomInterest(workspaceId, rooms);
+    if (closed) {
+      void held.release().catch(() => {});
+      return undefined;
+    }
+    return held;
   };
 
-  const configureCloudRemote = async () => {
+  const configureCloudRemote = async (includeRoost: boolean) => {
+    if (closed) return;
     const grant = await options.streamsToken();
+    if (closed) return;
     await client.configureRemote(workspaceId, {
       remote_id: NATIVE_CLOUD_REMOTE_ID,
       base_url: grant.gatewayBaseUrl,
       bucket: grant.bucketId ?? LORO_STREAMS_BUCKET_ID,
       encrypted: false,
       snapshot_zstd: true,
-      routes: createLodyWorkspaceRoutes(workspaceId, {
-        excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
-        excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
-      }),
+      routes: withNativeRoostRoute(
+        workspaceId,
+        createLodyWorkspaceRoutes(workspaceId, {
+          excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
+          excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
+        }),
+        includeRoost
+      ),
     });
+    if (closed) return;
     remoteConfigured = true;
+    configuredRoostRoute = includeRoost;
     await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
       { op: 'delete', key: REMOTE_UNCONFIGURED_KEY },
     ]);
-    if (!closed) setNativeNamespaceRemote(client, workspaceId, NATIVE_CLOUD_REMOTE_ID);
+    if (!closed) setNativeNamespaceRemote(client, workspaceId, NATIVE_CLOUD_REMOTE_ID, owner);
   };
 
   const install = async () => {
+    if (closed) return;
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_CLOUD_SNAPSHOT_POLICY,
       enabled: true,
     });
-    if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
+    if (closed) return;
+    if (options.webSocket === false) {
+      await client.setLiveTransport(workspaceId, { mode: 'sse' });
+      if (closed) return;
+    }
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
-    if (!closed) slot ??= await serveCloudTokens(client, workspaceId, options.streamsToken);
-    if (!closed && !remoteConfigured)
-      await configureCloudRemote().catch((error: unknown) =>
+    const boundSlot = await serveCloudTokens(
+      client,
+      workspaceId,
+      options.streamsToken,
+      () => closed,
+      (bound) => {
+        slot = bound;
+      }
+    );
+    if (!boundSlot || closed) return;
+    slot = boundSlot;
+    const includeRoost = await nativeSupportsRoost(client);
+    if (closed) return;
+    roostCapabilityChecked = true;
+    if (!remoteConfigured || configuredRoostRoute !== includeRoost)
+      await configureCloudRemote(includeRoost).catch((error: unknown) =>
         options.onRemoteConfigureFailure?.(error)
       );
-    if (!closed && remoteConfigured)
+    if (closed) return;
+    if (remoteConfigured)
       interest ??= holdLiveRooms().catch(() => {
         interest = undefined;
         return undefined;
@@ -180,7 +306,7 @@ export async function attachNativeCloudWorkspace(
   };
 
   const armRetry = () => {
-    if (closed || remoteConfigured || cancelRetry) return;
+    if (closed || (remoteConfigured && roostCapabilityChecked) || cancelRetry) return;
     const delay = retryDelay;
     retryDelay = Math.min(retryDelay * 2, REMOTE_RETRY_MAX_MS);
     cancelRetry = scheduleRetry(() => {
@@ -191,25 +317,24 @@ export async function attachNativeCloudWorkspace(
 
   const reinstall = () => run(install).finally(armRetry);
 
-  const stopServing = () => {
-    closed = true;
-    cancelRetry?.();
-    cancelRetry = undefined;
-    offState();
-    if (slot?.source === options.streamsToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
-    setNativeNamespaceCloudSynced(client, workspaceId, false);
-    void interest?.then((held) => held?.release()).catch(() => {});
-    interest = undefined;
-  };
-
   await run(install).catch((error: unknown) => options.onRemoteConfigureFailure?.(error));
+  if (closed) {
+    return { refresh: () => Promise.resolve(), close: stopServing };
+  }
   armRetry();
 
-  const offState = client.onConnectionStateChange((state) => {
-    if (closed || state !== 'connected') return;
+  offState = client.onConnectionStateChange((state) => {
+    if (closed) return;
+    if (state !== 'connected') {
+      roostCapabilityChecked = false;
+      return;
+    }
     void reinstall().catch((error: unknown) => options.onRemoteConfigureFailure?.(error));
   });
+  if (closed) {
+    offState();
+    offState = undefined;
+  }
 
   return {
     refresh: () => {

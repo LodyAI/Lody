@@ -16,8 +16,8 @@ import { Bytes } from '@lody/e2ee-core/protocol';
 import { commitEpochKey, sealHistoryPacket } from '../../src/internal/keys/history';
 import { contentPermissions } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from './fixture';
-import { extendLedger } from '@lody/e2ee-core/protocol';
-import { issueWorkspaceInvitation, verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import { extendLedger, hashRecordBytes, verifyCheckpointJoin } from '@lody/e2ee-core/protocol';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 const ok = Result.getOrThrow;
 const dirs: string[] = [];
 const file = () => {
@@ -32,7 +32,7 @@ const wiped = (buffers: Uint8Array[]) =>
   expect(buffers.every((b) => b.every((x) => x === 0))).toBe(true);
 const config = (f: ReturnType<typeof envelopeFixture>, protector: NativeEpochProtector) => ({
   genesis: f.context.genesis,
-  recipient: f.phone.publicKey,
+  recipient: f.phone.deviceId,
   ledger: f.ledger,
   protector,
 });
@@ -106,7 +106,7 @@ describe('host-only epoch protection', () => {
           const blob = yield* host.seal(0, f.secret);
           const wrongRecipient = yield* makeHostEpochProtection({
             ...config(f, native.protector),
-            recipient: f.owner.publicKey,
+            recipient: f.owner.deviceId,
           });
           expect(Exit.isFailure(yield* Effect.exit(wrongRecipient.open(0, blob)))).toBe(true);
           const other = envelopeFixture(0, 101);
@@ -588,25 +588,20 @@ it.each(['read', 'recover'] as const)(
 
 it('separates a missing pre-snapshot key from an unauthorized device on an endorsed snapshot', async () => {
   const { f, keys } = rotatedHistoryFixture();
-  const before = f.view();
-  let saved: Effect.Success<ReturnType<typeof issueWorkspaceInvitation>>['receipt'] | null = null;
-  const issued = await Effect.runPromise(
-    issueWorkspaceInvitation({
-      workspaceId: 'workspace-A',
-      signer: f.owner.signer,
-      ledger: () => Effect.succeed(before),
-      offset: () => Effect.succeed('opaque-origin'),
-      requestId: ok(Bytes.requestId(new Uint8Array(16).fill(9))),
-      mailbox: {
-        put: (_id, receipt) =>
-          Effect.sync(() => {
-            saved = { ...receipt, snapshot: new Uint8Array(receipt.snapshot) };
-          }),
-        read: () => Effect.succeed(saved),
-      },
+  while (f.records().length < 129) f.append([9, [1, 2]]);
+  const archive = ok(buildSnapshotArchive(f.view()));
+  f.append([9, [1, 2]]);
+  const checkpointRecord = f.records()[129]!;
+  const snapshot = ok(
+    verifyCheckpointJoin({
+      genesis: f.context.genesis,
+      position: 129,
+      checkpointRecord,
+      checkpointHash: hashRecordBytes(checkpointRecord),
+      snapshot: archive.snapshotBytes,
+      budget: 130 * 4096,
     })
   );
-  const snapshot = ok(verifyWorkspaceInvitationSnapshot(issued.pin, issued.receipt)).view;
   expect(snapshot.verification).toBe('endorsed-snapshot');
   let selected = snapshot;
   const ledger = () => Effect.succeed(selected);
@@ -635,7 +630,7 @@ it('separates a missing pre-snapshot key from an unauthorized device on an endor
         f.append([5, f.phone.deviceId.toBytes()]);
         const after = f.view();
         selected = ok(
-          extendLedger(snapshot, f.records().slice(before.length), {
+          extendLedger(snapshot, f.records().slice(snapshot.length), {
             head: after.head,
             length: after.length,
           })
@@ -1191,6 +1186,166 @@ describe('protected store repair and read-only authority pins', () => {
         })
       )
     );
+    wiped(native.plains);
+  });
+
+  it('avoids duplicate unwraps on fresh saveAndReload and caches recovered history epochs until invalidated', async () => {
+    const f = envelopeFixture(),
+      native = synthetic(),
+      dbPath = file();
+    const key1 = ok(Bytes.epochKey(new Uint8Array(32).fill(181))),
+      key2 = ok(Bytes.epochKey(new Uint8Array(32).fill(182)));
+    f.append([
+      7,
+      1,
+      ok(commitEpochKey(f.context.genesis, 1, key1)).toBytes(),
+      ok(
+        sealHistoryPacket({
+          genesis: f.context.genesis,
+          epoch: 1,
+          currentKey: key1,
+          previousKey: f.secret,
+        })
+      ),
+    ]);
+    f.append([
+      7,
+      2,
+      ok(commitEpochKey(f.context.genesis, 2, key2)).toBytes(),
+      ok(
+        sealHistoryPacket({
+          genesis: f.context.genesis,
+          epoch: 2,
+          currentKey: key2,
+          previousKey: key1,
+        })
+      ),
+    ]);
+    let unprotectCalls = 0;
+    const countingProtector: NativeEpochProtector = {
+      ...native.protector,
+      unprotect: async (blob) => {
+        unprotectCalls++;
+        return native.protector.unprotect(blob);
+      },
+    };
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const store = yield* makeSqliteProtectedEpochKeys({
+              ...config(f, countingProtector),
+              path: dbPath,
+              mode: 'create',
+            });
+            yield* store.saveAndReload(2, key2);
+            expect(unprotectCalls).toBe(1);
+
+            unprotectCalls = 0;
+            const history = yield* makeInstalledEpochHistory({
+              genesis: f.context.genesis,
+              ledger: f.ledger,
+              installed: store,
+            });
+            const k0 = yield* history.read(0);
+            expect(ok(commitEpochKey(f.context.genesis, 0, k0))).toEqual(
+              ok(commitEpochKey(f.context.genesis, 0, f.secret))
+            );
+            disposeEpochKey(k0);
+            expect(unprotectCalls).toBe(3);
+
+            const k1 = yield* history.read(1);
+            const k0Again = yield* history.read(0);
+            expect(ok(commitEpochKey(f.context.genesis, 1, k1))).toEqual(
+              ok(commitEpochKey(f.context.genesis, 1, key1))
+            );
+            expect(ok(commitEpochKey(f.context.genesis, 0, k0Again))).toEqual(
+              ok(commitEpochKey(f.context.genesis, 0, f.secret))
+            );
+            disposeEpochKey(k1);
+            disposeEpochKey(k0Again);
+            expect(unprotectCalls).toBe(3);
+
+            history.invalidate();
+            const k0AfterInvalidate = yield* history.read(0);
+            disposeEpochKey(k0AfterInvalidate);
+            expect(unprotectCalls).toBe(4);
+          })
+        )
+      );
+      wiped(native.plains);
+    } finally {
+      disposeEpochKey(key1);
+      disposeEpochKey(key2);
+    }
+  });
+
+  it('binds InstalledEpochKeyBody and installed_key_meta to deviceId(32) and rejects transportPubkey(32)', async () => {
+    const f = envelopeFixture(),
+      native = synthetic(),
+      dbPath = file();
+    const prefixLen = new TextEncoder().encode('lody-e2ee/local-epoch-key/v1\0').length;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* makeHostEpochProtection(config(f, native.protector));
+          const blob = yield* host.seal(0, f.secret);
+          const plain = yield* Effect.promise(() => native.protector.unprotect(blob));
+          try {
+            expect(plain.subarray(prefixLen + 32, prefixLen + 64)).toEqual(
+              f.phone.deviceId.toBytes()
+            );
+            expect(plain.subarray(prefixLen + 32, prefixLen + 64)).not.toEqual(
+              f.phone.publicKey.toBytes()
+            );
+            plain.set(f.phone.publicKey.toBytes(), prefixLen + 32);
+            const misboundBlob = yield* Effect.promise(() => native.protector.protect(plain));
+            expect((yield* Effect.flip(host.open(0, misboundBlob))).reason).toBe(
+              'binding-mismatch'
+            );
+          } finally {
+            plain.fill(0);
+          }
+
+          const misboundHost = yield* makeHostEpochProtection({
+            ...config(f, native.protector),
+            recipient: ok(Bytes.deviceId(f.phone.publicKey.toBytes())),
+          });
+          expect((yield* Effect.flip(misboundHost.seal(0, f.secret))).reason).toBe('unauthorized');
+
+          const store = yield* makeSqliteProtectedEpochKeys({
+            ...config(f, native.protector),
+            path: dbPath,
+            mode: 'create',
+          });
+          yield* store.saveAndReload(0, f.secret);
+        })
+      )
+    );
+    const db = new Database(dbPath);
+    try {
+      const expectedHex = Buffer.from(f.phone.deviceId.toBytes()).toString('hex');
+      const transportHex = Buffer.from(f.phone.publicKey.toBytes()).toString('hex');
+      expect(db.prepare('SELECT recipient FROM installed_key_meta WHERE id=1').get()).toEqual({
+        recipient: expectedHex,
+      });
+      db.prepare('UPDATE installed_key_meta SET recipient=? WHERE id=1').run(transportHex);
+    } finally {
+      db.close();
+    }
+    const reopened = await Effect.runPromise(
+      Effect.scoped(
+        Effect.exit(
+          makeSqliteProtectedEpochKeys({
+            ...config(f, native.protector),
+            path: dbPath,
+            mode: 'open',
+          })
+        )
+      )
+    );
+    expect(Exit.isFailure(reopened)).toBe(true);
+    if (Exit.isFailure(reopened)) expect(JSON.stringify(reopened.cause)).toContain('incompatible');
     wiped(native.plains);
   });
 });

@@ -27,6 +27,7 @@ floor)`, never a stored next-poll time), `(workspace, repo)` batching, lane
   `rateLimit`. No review decision/threads/check-run details.
 - `github-graphql-client.ts` — pure parsing/mapping exports (CI, merge state,
   error taxonomy) + a thin fetch transport class.
+- `pr-poll-provider.ts` — shared polling DTOs and `PrPollProvider` adapters for GitHub and GitLab.
 - `pr-poll-writeback.ts` — deterministic current-PR selection (branch match →
   open/draft → updatedAt → number → array position), association planning,
   minimal meta patch (null = no write).
@@ -116,6 +117,10 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
 - **No turn-end hook.** `lastMessageAt` wakes terminal discovery. Persist the
   dispatched activity snapshot only after success; later activity remains due.
   Checkpoints outlive pruned targets. Never stamp fresh writeback activity.
+- **Provider-qualified scoping.** Targets carry required `remoteRepo`; match
+  with `remoteReposEqual` and `knownInstances` (never bare `repoFullName`), and
+  restrict `AssociatePullRequestArgs` to `GitHubRepoRef`. Serialize `wakeNow()`
+  through `this.enqueue`.
 - **Bounded initial sync.** Enumeration waits ≤60s for initial meta sync and
   retries outside the serialized scheduler chain; an unhealthy workspace must
   never stall healthy workspaces. After that one full projection, the metadata

@@ -35,6 +35,8 @@ export type MobileSessionRunConfigProps = {
    */
   allowedMachineIds?: MachineId[];
   agentLockMode?: AgentLockMode;
+  /** Offer "Refresh <Provider>" in the Agent list; see `MobileRunConfigSheet`. */
+  offerAgentRefresh?: boolean;
   onAgentConfigChange?: (selection: AgentSelection) => void;
   disabled?: boolean;
   modelOptions: ReadonlyArray<AcpSessionSelectOption>;
@@ -131,6 +133,7 @@ export function MobileSessionRunConfig(props: MobileSessionRunConfigProps) {
         agentSelection={agentSelection}
         allowedMachineIds={allowedMachineIds}
         agentLockMode={agentLockMode}
+        offerAgentRefresh={props.offerAgentRefresh}
         onAgentConfigChange={props.onAgentConfigChange}
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}

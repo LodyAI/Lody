@@ -191,6 +191,10 @@ describe('trusted-host encrypted dispatch originals', () => {
     expect(await Effect.runPromise(f.native('owner').prepareFeature(input))).toEqual(original);
     const opened = await Effect.runPromise(f.receiver.openFeature(f.machineId, original.frameHex));
     if (!opened) throw new Error('missing request');
+    const id = Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex');
+    expect(original.requesterDeviceId).toBe(id);
+    expect(original.requesterDevice).not.toBe(id);
+    expect(f.receiver.responseStream(opened)).toBe(`${f.workspaceId}:e2ee-rpc:res:${id}`);
     await Effect.runPromise(f.receiver.retainFeatureRequest(f.machineId, opened));
     await Effect.runPromise(f.receiver.retainFeatureRequest(f.machineId, opened));
     await expect(
@@ -1080,25 +1084,25 @@ it.each(['member', 'guest'] as const)(
       request: {
         workspaceId: f.workspaceId,
         machineId: f.machineId,
-        method: 'session/history-read' as const,
-        params: { sessionId: f.input.sessionId, query: { kind: 'count' as const } },
+        method: 'session/live-status' as const,
+        params: { sessionId: f.input.sessionId },
       },
     });
     const original = await Effect.runPromise(sender.prepareFeature(input));
     const reopened = f.native('teammate');
     expect(await Effect.runPromise(reopened.prepareFeature(input))).toEqual(original);
     const opened = await Effect.runPromise(f.receiver.openFeature(f.machineId, original.frameHex));
-    if (!opened) throw new Error('missing shared history request');
+    if (!opened) throw new Error('missing shared session-read request');
     expect(opened.input).toEqual(input);
     const result = {
       ok: true as const,
       result: {
-        type: 'session/history-read_response' as const,
+        type: 'session/live-status_response' as const,
+        machineId: f.machineId,
         sessionId: SessionIdSchema.parse(f.input.sessionId),
-        success: true,
-        result: 7,
-        historyRevision: 1,
-        historyCount: 7,
+        success: true as const,
+        state: 'idle' as const,
+        observedAtMs: 1000,
       },
     };
     const frames = await Effect.runPromise(
@@ -1114,11 +1118,10 @@ it.each(['member', 'guest'] as const)(
       request: {
         workspaceId: f.workspaceId,
         machineId: f.machineId,
-        method: 'session/history-write',
+        method: 'session/preview-status',
         params: {
           sessionId: f.input.sessionId,
-          operation: 'accept_input',
-          payload: { entry: { id: 'test-turn', role: 'user', e2eeIntent: 'synthetic' } },
+          requestedByUserId: 'teammate',
         },
       },
     });
@@ -1134,14 +1137,9 @@ it.each(['member', 'guest'] as const)(
       const result = {
         ok: true as const,
         result: {
-          type: 'session/history-write_response' as const,
-          operation: 'accept_input' as const,
+          type: 'session/preview-status_response' as const,
           sessionId: SessionIdSchema.parse(f.input.sessionId),
           success: true,
-          historyCount: 1,
-          historyRevision: 1,
-          historyChange: null,
-          result: { status: 'accepted', turnId: 'test-turn', active: true },
         },
       };
       const frames = await Effect.runPromise(
@@ -1411,8 +1409,8 @@ it.each([-600_000, -300_000, 300_000, 600_000])(
           params: { sessionId: f.input.sessionId, path: 'private.ts' },
         },
         {
-          method: 'session/history-read' as const,
-          params: { sessionId: f.input.sessionId, query: { kind: 'readMetadata' as const } },
+          method: 'session/live-status' as const,
+          params: { sessionId: f.input.sessionId },
         },
         {
           method: 'code-collab/save-text' as const,
@@ -1448,14 +1446,14 @@ it.each([-600_000, -300_000, 300_000, 600_000])(
         const result = LocalMachineRpcResponseSchema.parse({
           ok: true,
           result:
-            request.method === 'session/history-read'
+            request.method === 'session/live-status'
               ? {
-                  type: 'session/history-read_response',
+                  type: 'session/live-status_response',
+                  machineId: f.machineId,
                   sessionId: f.input.sessionId,
                   success: true,
-                  result: { title: 'Synthetic session' },
-                  historyRevision: 1,
-                  historyCount: 0,
+                  state: 'idle',
+                  observedAtMs: 1000,
                 }
               : request.method === 'file/preview'
                 ? {

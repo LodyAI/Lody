@@ -90,8 +90,6 @@ export {
 } from './client-custody';
 
 // Value types that appear in port signatures.
-export type { DeviceSigner } from '../internal/foundation/signing';
-export { nativeDeviceSigner } from '../internal/foundation/signing';
 export type { GenesisHash, SigningPublicKey } from '../internal/foundation/bytes';
 export type { LedgerTip, LedgerView } from '../internal/ledger';
 export { LedgerFeedError, type LedgerReadPage } from '../internal/ledger/feed-page';

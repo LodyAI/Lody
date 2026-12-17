@@ -14,6 +14,11 @@ Apply this to edit evidence as well as history, after terminal-output compaction
 
 ## Ownership is bound at enqueue time
 
+During run-config setup or without a target, `config_option_update` records passive option
+discovery only, and `current_mode_update` is ignored during setup; only
+`available_commands_update` patches out-of-turn. Buffered selections carry `configGeneration`
+so earlier batches never overwrite a newer confirmed patch.
+
 Negotiated Core subagent events retain root/run ownership through the shared
 history reducer. Enrich child tools per `(sessionId, runId, toolCallId)`; root
 permission mirrors must not duplicate child edit evidence. Child turn IDs never

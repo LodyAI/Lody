@@ -33,7 +33,10 @@ import { e2eeRpcResource } from '@lody/loro-streams-rpc/e2ee-resource';
 import { getLogger } from '../../utils/logger';
 import { encryptedMemberRequester, lazyExecutionJournal } from './agent-execution';
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '@lody/loro-streams-rpc/e2ee-native';
-import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
+import {
+  createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+} from '@lody/loro-streams-rpc';
 import {
   makeEncryptedRpcListener,
   makeEncryptedStreamsChannel,
@@ -49,7 +52,11 @@ import type {
   LocalMachineRpcRequest,
   LocalMachineRpcResponse,
 } from '@lody/shared/local-machine-rpc';
-import { makeVerifiedExecutionIntent } from './execution-intent-verification';
+import {
+  makeVerifiedExecutionIntent,
+  makeVerifiedPermissionResponse,
+  scoreEncryptedUserPrimaryContent,
+} from './execution-intent-verification';
 import { Bytes as IntentBytes } from '@lody/e2ee-core/protocol';
 import {
   E2EE_INTENT_KIND,
@@ -59,10 +66,12 @@ import {
 import type { LoroDoc } from 'loro-crdt';
 import { isCloudE2eeMemberRemoved, isCloudE2eeDeviceRevoked } from '../cloud-e2ee-errors';
 import {
+  getSessionRoomId,
   isNativeLoroStreamsWebSocketEnabled,
   isSessionDocRoomId,
   loroStreamsWebSocketOptions,
   type SessionId,
+  type WorkspaceId,
   type LoroStreamsTokenAuth,
 } from '@lody/shared';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
@@ -93,6 +102,7 @@ import {
 } from '@lody/e2ee-core/services';
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
+import { readTimeoutEnv } from '../loro/timeout-utils';
 import {
   attachNativeEncryptedWorkspace,
   nativeLocalIdentities,
@@ -102,10 +112,12 @@ import {
 } from '@lody/shared/node/native-encrypted-workspace';
 import { decodeEpochStagedGroup } from '@lody/e2ee-core/host';
 import {
+  encryptedRoostHistoryRoom,
   encryptedWorkspaceNamespace,
   encryptedWorkspaceResolver,
   encryptedWorkspaceRoom,
   createWorkspaceEpochTransitionLegacy,
+  type WorkspaceEpochPhase,
   type WorkspaceStreamsContent,
 } from '@lody/shared/workspace-streams-content';
 import { makeCliE2eeCustody, type MachineKeyring } from './custody';
@@ -118,7 +130,7 @@ import {
   roostDirectoryExists,
   wipeRevokedRoost,
 } from './removal-erasure';
-import { cliE2eeIdentityDirectory } from './retained-binding';
+import { CLI_E2EE_REMOTE_ACTIVATION_FILE, cliE2eeIdentityDirectory } from './retained-binding';
 export { cliE2eeIdentityDirectory };
 import { authorityStamp, type AuthorityStamp } from './authority-clock';
 import { makeCliE2eeRuntime } from './runtime';
@@ -615,6 +627,13 @@ export const activateCliE2eeWorkspace = Effect.fnUntraced(function* (options: Ac
           if (options.remotePairing !== false) {
             assertCanCommit(activeSignal);
             await pending.completeRemotePairing(options.pairingSessionId, activeSignal);
+            await rm(
+              join(
+                cliE2eeIdentityDirectory(options.accountId, options.workspaceId),
+                CLI_E2EE_REMOTE_ACTIVATION_FILE
+              ),
+              { force: true }
+            );
           }
         },
         catch: (error) => error,
@@ -893,7 +912,6 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   readonly credential: string;
   readonly getHistory: CloudE2eePort['getHistory'];
   readonly ledger: () => Effect.Effect<import('@lody/e2ee-core/protocol').LedgerView, unknown>;
-  readonly forkJournal?: () => import('./realtime-journal').RealtimeJournal;
   readonly pageLimit?: number;
   readonly signal?: AbortSignal;
 }) {
@@ -901,14 +919,25 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   return (position: number) =>
     Effect.gen(function* () {
       const view = yield* options.ledger();
+      const { Bytes, decodeRecord, hashRecordBytes, joinAnchorOf } = yield* Effect.promise(
+        () => import('@lody/e2ee-core/protocol')
+      );
+      const anchorResult = joinAnchorOf(view);
+      const anchor = Result.isSuccess(anchorResult) ? anchorResult.success : null;
+      if (anchor !== null && position === anchor.position) {
+        return anchor.head;
+      }
+      const stopLength =
+        anchor !== null && position < anchor.position ? anchor.position + 1 : view.length;
+      const expectedStopHash =
+        anchor !== null && position < anchor.position
+          ? hex(anchor.head.toBytes())
+          : hex(view.head.toBytes());
       let nextIndex = position;
       let cursor: string | null = null;
       let targetHash: string | undefined;
       let priorHash: string | undefined;
-      const { Bytes, decodeRecord, hashRecordBytes } = yield* Effect.promise(
-        () => import('@lody/e2ee-core/protocol')
-      );
-      for (let pageCount = 0; pageCount < 256 && nextIndex < view.length; pageCount++) {
+      while (nextIndex < stopLength) {
         const historyPage = yield* Effect.tryPromise({
           try: () =>
             options.getHistory(
@@ -933,7 +962,7 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
         }
         for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
           const pos = nextIndex + idx;
-          if (pos >= view.length) break;
+          if (pos >= stopLength) break;
           const raw = bytes(historyPage.recordsHex[idx]!);
           const actual = hex(hashRecordBytes(raw).toBytes());
           if (pos === position) {
@@ -951,11 +980,11 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
           }
           priorHash = actual;
         }
-        nextIndex = Math.min(view.length, nextIndex + historyPage.recordsHex.length);
+        nextIndex = Math.min(stopLength, nextIndex + historyPage.recordsHex.length);
         cursor = historyPage.nextCursor;
-        if (nextIndex < view.length && !cursor) break;
+        if (nextIndex < stopLength && !cursor) break;
       }
-      if (nextIndex < view.length || !targetHash || priorHash !== hex(view.head.toBytes())) {
+      if (nextIndex < stopLength || !targetHash || priorHash !== expectedStopHash) {
         return null;
       }
       return Result.getOrThrow(Bytes.recordHash(bytes(targetHash)));
@@ -1088,6 +1117,7 @@ async function openWorkspaceOwned(
   let clientLossAuthority:
     | { view: import('@lody/e2ee-core/protocol').LedgerView; generation: number }
     | undefined;
+  let latestVerifiedLedgerState: import('@lody/e2ee-core/protocol').LedgerState | undefined;
   let onUnknownClaimHook: (() => void) | undefined;
   let onVerifiedLedgerRetryHook: (() => void) | undefined;
   const opened = await run(
@@ -1483,6 +1513,7 @@ async function openWorkspaceOwned(
           view: import('@lody/e2ee-core/protocol').LedgerView,
           generation: number
         ) => {
+          latestVerifiedLedgerState = view.inspectState();
           if (daemonLossProbeEnabled) {
             clientLossAuthority = { view, generation };
             daemonLossObserver.changed();
@@ -1569,6 +1600,7 @@ async function openWorkspaceOwned(
         }
       }
       let sharing: Effect.Success<ReturnType<typeof makeLazyMachineSharingHost>> | undefined;
+      const authorizedSharedSigners = new Set<string>();
       const sharingRemote = options.cloud.machineSharing
         ? sharingRemoteFromTransport(options.cloud.machineSharing)
         : undefined;
@@ -1591,7 +1623,6 @@ async function openWorkspaceOwned(
           credential,
           getHistory: (input, signal) => options.cloud.getHistory(input, signal),
           ledger: () => runtime.executionLedger(),
-          forkJournal,
           signal: options.signal,
         }),
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>
@@ -1633,12 +1664,15 @@ async function openWorkspaceOwned(
                 const machine = deviceByTransportKey(state, device.publicKey);
                 if (!sharing || machine?.kind !== 'machine' || !machine.machineId)
                   return { allowed: false };
-                return yield* sharing.authorize(
+                const result = yield* sharing.authorize(
                   machine.machineId,
                   requester,
                   localProjectId,
                   sharingRemote
                 );
+                if (result.allowed) authorizedSharedSigners.add(requester);
+                else if (localProjectId === undefined) authorizedSharedSigners.delete(requester);
+                return result;
               })
           : undefined,
       });
@@ -1658,11 +1692,13 @@ async function openWorkspaceOwned(
       return {
         sharing,
         sharingRemote,
+        authorizedSharedSigners,
         runtime,
         executionAuthorization,
         credential,
         custody,
         signingPublicKey: hex(device.publicKey.toBytes()),
+        deviceId: hex(device.deviceId),
         preConfirmedPairing,
         preConfirmedTip,
         preConfirmedReadStartedAt,
@@ -1677,9 +1713,33 @@ async function openWorkspaceOwned(
   const tokensInUse = new Set<
     Awaited<Effect.Success<ReturnType<NonNullable<CloudE2eePort['createContentTokenProvider']>>>>
   >();
+  const epochReadyListeners = new Set<() => void>();
+  const notifyEpochReady = () => {
+    if (closed || epochReadyListeners.size === 0) return;
+    for (const listener of [...epochReadyListeners]) {
+      try {
+        listener();
+      } catch {}
+    }
+  };
+  let sawPendingKeyOpen = false;
+  let lastEpochPhase: WorkspaceEpochPhase | 'initial-non-ready' = initialStatus.hasCurrentKey
+    ? 'ready'
+    : 'initial-non-ready';
+  let lastReadyEpoch = initialStatus.writeEpoch ?? initialStatus.epoch;
   const epochTransition = createWorkspaceEpochTransitionLegacy({
     ...initialStatus,
-    epoch: initialStatus.writeEpoch ?? initialStatus.epoch,
+    epoch: lastReadyEpoch,
+    onPhase: (phase) => {
+      const previousPhase = lastEpochPhase;
+      lastEpochPhase = phase;
+      const currentEpoch = epochTransition.epoch();
+      if (phase === 'ready' && (previousPhase !== 'ready' || currentEpoch !== lastReadyEpoch)) {
+        lastReadyEpoch = currentEpoch;
+        sawPendingKeyOpen = false;
+        notifyEpochReady();
+      }
+    },
     // Select the epoch a slow key install finished, through a fresh verified read.
     onLateInstallation: () => void refreshInBackground(false),
   });
@@ -1776,7 +1836,10 @@ async function openWorkspaceOwned(
   const contentCatchUp = makeContentLedgerCatchUp({
     isClosed: () => closed,
     keyPending: (epoch, unknownAuthority) =>
-      run(opened.runtime.keyPending(epoch, unknownAuthority)),
+      run(opened.runtime.keyPending(epoch, unknownAuthority)).then((pendingKey) => {
+        if (pendingKey) sawPendingKeyOpen = true;
+        return pendingKey;
+      }),
     catchUp: async () => {
       // Join an older round without extending it; if that round left the current
       // key missing, run at most one follow-up inside this spaced reception.
@@ -1808,6 +1871,7 @@ async function openWorkspaceOwned(
           return yield* makeEncryptedStreamsChannel<FeatureCall, LocalMachineRpcResponse>({
             workspaceId: options.workspaceId,
             requesterDevice: opened.signingPublicKey,
+            requesterDeviceId: opened.deviceId,
             client,
             acceptResponse: async (_prepared, call, frame) =>
               (await run(dispatchNative.acceptFeatureResponse(call.input, frame))) ?? undefined,
@@ -1837,6 +1901,74 @@ async function openWorkspaceOwned(
         }
       )
     );
+  const makeProtectedRoomProvider = (
+    descriptor: { readonly resource: string; readonly model: 'loro' | 'flock' | 'roost' },
+    evidenceRoomId?: string
+  ): PayloadProtectionProvider => {
+    const protectedProvider = epochTransition.provider((writeEpoch) => {
+      const getForEpoch = () => {
+        const key = `${descriptor.resource}:${writeEpoch}`;
+        let value = bindings.get(key);
+        if (!value) {
+          value = run(opened.runtime.binding(descriptor.resource, descriptor.model, writeEpoch));
+          bindings.set(key, value);
+          value.catch(() => {
+            if (bindings.get(key) === value) bindings.delete(key);
+          });
+        }
+        return value;
+      };
+      return {
+        maxSealOverheadBytes: 4096,
+        seal: async (input) => run((await getForEpoch()).seal(input)),
+        open: async (input) => {
+          const originalFrame = {
+            ...input,
+            context: { ...input.context },
+            sealed: Uint8Array.from(input.sealed),
+            header: Uint8Array.from(input.header),
+            additionalData: Uint8Array.from(input.additionalData),
+          };
+          const result = await contentCatchUp.openWithCatchUp(
+            descriptor.model,
+            originalFrame,
+            async () => run((await getForEpoch()).openAuthenticated(originalFrame))
+          );
+          if (originalFrame.context.kind === 'update_batch') {
+            if (
+              descriptor.model === 'loro' &&
+              descriptor.resource.startsWith('doc:') &&
+              (isSessionDocRoomId(descriptor.resource.slice(4)) ||
+                getScheduleIdFromRoomId(descriptor.resource.slice(4)))
+            ) {
+              // A remote change to a session or schedule may carry a waiting input.
+              notifyExecutionEvidence(descriptor.resource.slice(4));
+            } else if (descriptor.model === 'roost' && evidenceRoomId) {
+              notifyExecutionEvidence(evidenceRoomId);
+            }
+          }
+          return result.plaintext;
+        },
+      } satisfies PayloadProtectionProvider;
+    });
+    return {
+      ...protectedProvider,
+      seal: async (input) => {
+        // A seal runs inside the SDK save queue. Request recovery without
+        // awaiting it here: the queue must exit before any refresh can finish.
+        if (ledgerBlocked) {
+          retryLedger();
+          throw new Error('e2ee_invalid_ledger');
+        }
+        return protectedProvider.seal(input);
+      },
+    };
+  };
+  const resolveRoostProvider = (sessionId: SessionId): PayloadProtectionProvider =>
+    makeProtectedRoomProvider(
+      encryptedRoostHistoryRoom(options.workspaceId as WorkspaceId, sessionId),
+      getSessionRoomId(sessionId)
+    );
   const content: WorkspaceStreamsContent = {
     mode: 'protected',
     namespace: encryptedWorkspaceNamespace(binding.genesisHash),
@@ -1848,64 +1980,9 @@ async function openWorkspaceOwned(
       minBytesSinceRemoteSnapshot: 1024 * 1024,
       maxBytesSinceRemoteSnapshot: 4 * 1024 * 1024,
     },
-    resolve: encryptedWorkspaceResolver(options.workspaceId, (room) => {
-      const descriptor = encryptedWorkspaceRoom(options.workspaceId, room);
-      const protectedProvider = epochTransition.provider((writeEpoch) => {
-        const getForEpoch = () => {
-          const key = `${descriptor.resource}:${writeEpoch}`;
-          let value = bindings.get(key);
-          if (!value) {
-            value = run(opened.runtime.binding(descriptor.resource, descriptor.model, writeEpoch));
-            bindings.set(key, value);
-            value.catch(() => {
-              if (bindings.get(key) === value) bindings.delete(key);
-            });
-          }
-          return value;
-        };
-        return {
-          maxSealOverheadBytes: 4096,
-          seal: async (input) => run((await getForEpoch()).seal(input)),
-          open: async (input) => {
-            const originalFrame = {
-              ...input,
-              context: { ...input.context },
-              sealed: Uint8Array.from(input.sealed),
-              header: Uint8Array.from(input.header),
-              additionalData: Uint8Array.from(input.additionalData),
-            };
-            const result = await contentCatchUp.openWithCatchUp(
-              descriptor.model,
-              originalFrame,
-              async () => run((await getForEpoch()).openAuthenticated(originalFrame))
-            );
-            if (
-              descriptor.model === 'loro' &&
-              descriptor.resource.startsWith('doc:') &&
-              (isSessionDocRoomId(descriptor.resource.slice(4)) ||
-                getScheduleIdFromRoomId(descriptor.resource.slice(4))) &&
-              originalFrame.context.kind === 'update_batch'
-            ) {
-              // A remote change to a session or schedule may carry a waiting input.
-              notifyExecutionEvidence(descriptor.resource.slice(4));
-            }
-            return result.plaintext;
-          },
-        } satisfies PayloadProtectionProvider;
-      });
-      return {
-        ...protectedProvider,
-        seal: async (input) => {
-          // A seal runs inside the SDK save queue. Request recovery without
-          // awaiting it here: the queue must exit before any refresh can finish.
-          if (ledgerBlocked) {
-            retryLedger();
-            throw new Error('e2ee_invalid_ledger');
-          }
-          return protectedProvider.seal(input);
-        },
-      };
-    }),
+    resolve: encryptedWorkspaceResolver(options.workspaceId, (room) =>
+      makeProtectedRoomProvider(encryptedWorkspaceRoom(options.workspaceId, room))
+    ),
   };
   const createTokenProvider = (rpcOnly?: true) =>
     Effect.gen(function* () {
@@ -1961,6 +2038,10 @@ async function openWorkspaceOwned(
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       return createLoroStreamsJsonStreamClient({
         bucketId,
         getBaseUrl: provider.getGatewayBaseUrl,
@@ -1972,6 +2053,7 @@ async function openWorkspaceOwned(
           `${options.workspaceId}:e2ee-rpc:${opened.signingPublicKey}`,
           createPresenceWebSocketAuthLegacy(authCallback)
         ),
+        timeout: { connectTimeoutMs: rpcConnectTimeoutMs },
         ...(signal
           ? {
               fetchImpl: (url: string, init?: RequestInit) => {
@@ -2010,6 +2092,7 @@ async function openWorkspaceOwned(
         writer: string;
       }
     | undefined;
+  let detachedNativeEngine: typeof nativeEngine = undefined;
   const enforceNativeHalt = () => {
     if (closed || !nativeEngine) return;
     void nativeEngine.handle.setHalted(true).catch((cause) => {
@@ -2022,7 +2105,11 @@ async function openWorkspaceOwned(
    * seals and opens this workspace's rooms with keys this verified runtime installs.
    * Called once by the document owner after this workspace opened (admission done).
    */
-  const attachNativeEngine = async (client: RepoClient, dataDir: string) => {
+  const attachNativeEngine = async (
+    client: RepoClient,
+    dataDir: string,
+    attachOptions?: { readonly offline?: boolean }
+  ) => {
     if (closed) throw new Error('e2ee_closed');
     if (opened.runtime.hasExternalUpgradeHalt()) throw new Error('e2ee_upgrade_required');
     if (nativeEngine) throw new Error('e2ee_native_engine_attached');
@@ -2063,6 +2150,7 @@ async function openWorkspaceOwned(
       workspaceId: ws,
       genesisHash: binding.genesisHash,
       writer: nativeWriter,
+      ...(attachOptions?.offline ? { offline: true } : {}),
       contentToken: async (rejectedToken) => {
         try {
           return await options.cloud.getContentToken({
@@ -2095,7 +2183,18 @@ async function openWorkspaceOwned(
       attached.close();
       throw new Error('e2ee_upgrade_required');
     }
+    detachedNativeEngine = undefined;
     nativeEngine = { handle: attached, dataDir, client, workspaceId: ws, writer: nativeWriter };
+  };
+  const detachNativeEngine = (): void => {
+    const current = nativeEngine;
+    nativeEngine = undefined;
+    if (!current) return;
+    detachedNativeEngine = current;
+    if (opened.runtime.hasExternalUpgradeHalt()) {
+      void current.handle.setHalted(true).catch(() => {});
+    }
+    current.handle.close();
   };
   let memberRemoved = false;
   let deviceRevoked = false;
@@ -2191,18 +2290,27 @@ async function openWorkspaceOwned(
     );
     ledgerRetryTimer.unref?.();
   };
+  const closeNativeEngine = () => {
+    if (!nativeEngine?.handle) return;
+    if (opened.runtime.hasExternalUpgradeHalt()) {
+      void nativeEngine.handle.setHalted(true).catch(() => {});
+    }
+    nativeEngine.handle.close();
+  };
   const startMemberRemoval = (reason: 'member-removed' | 'device-revoked' = 'member-removed') => {
     if (removalReceipt) return;
     memberRemoved = reason === 'member-removed';
     deviceRevoked = reason === 'device-revoked';
     closed = true;
     opened.executionAuthorization.invalidate();
+    opened.authorizedSharedSigners.clear();
     opened.sharing.stop();
     ledgerBlocked = true;
     clearLedgerRetry();
     clearRefreshRetry();
     clearAuthorityCheck();
     contentCatchUp.close();
+    closeNativeEngine();
     removalRecorded = (async (): Promise<boolean> => {
       if (!memberRemoved && !deviceRevoked) return false;
       const removedStatus = memberRemoved ? await run(opened.runtime.status()) : undefined;
@@ -2225,12 +2333,31 @@ async function openWorkspaceOwned(
       const failures: unknown[] = [];
       /** The engine failed (host down, drop busy): the marker finishes it later. */
       const nativeFailures: unknown[] = [];
-      const native = nativeEngine;
-      const retired = deviceRevoked
-        ? native?.handle.retireWriter().catch((cause: unknown) => {
-            nativeFailures.push(cause);
-          })
-        : undefined;
+      const activeNative = nativeEngine;
+      const native = activeNative ?? detachedNativeEngine;
+      const isDetachedNative = !activeNative && native !== undefined;
+      const wipeNative = async () => {
+        if (!native) return;
+        if (native.client.connectionState === 'closed') {
+          await finishPendingNativeWipe(options.workspaceId, native.dataDir, { force: true });
+        } else {
+          await native.handle.wipe();
+        }
+        if (detachedNativeEngine === native) detachedNativeEngine = undefined;
+      };
+      const retired =
+        deviceRevoked && native && native.client.connectionState !== 'closed'
+          ? native.handle.retireWriter().catch((cause: unknown) => {
+              const rpcCode =
+                cause &&
+                typeof cause === 'object' &&
+                (cause as { name?: unknown }).name === 'RepoRpcError'
+                  ? (cause as { code?: unknown }).code
+                  : undefined;
+              if (isDetachedNative && rpcCode === 'protection_blocked') return;
+              nativeFailures.push(cause);
+            })
+          : undefined;
       let recorded = false;
       try {
         recorded = await removalRecorded;
@@ -2265,16 +2392,27 @@ async function openWorkspaceOwned(
             .write()
             .catch((cause: unknown) => nativeFailures.push(cause));
       }
+      let onRemovedFailed = false;
       try {
         // Even a local persistence failure must stop the execution owner.
         await hooks.onRemoved?.(reason, recorded);
       } catch (cause) {
+        onRemovedFailed = true;
         if (!failures.includes(cause)) failures.push(cause);
       }
-      try {
-        await close();
-      } catch (cause) {
-        if (!failures.includes(cause)) failures.push(cause);
+      if (!onRemovedFailed) {
+        try {
+          await close();
+        } catch (cause) {
+          if (!failures.includes(cause)) failures.push(cause);
+        }
+      } else {
+        if (evidenceTimer !== undefined) clearImmediate(evidenceTimer);
+        evidenceTimer = undefined;
+        evidenceListeners.clear();
+        epochReadyListeners.clear();
+        await stopRpc().catch(() => undefined);
+        await epochTransition.close().catch(() => undefined);
       }
       if (failures.length === 0 && deviceRevoked && recorded) {
         try {
@@ -2300,10 +2438,9 @@ async function openWorkspaceOwned(
         }
       }
       if (failures.length === 0 && wipeRevoked)
-        await native?.handle.wipe().catch((cause: unknown) => nativeFailures.push(cause));
+        await wipeNative().catch((cause: unknown) => nativeFailures.push(cause));
       if (failures.length === 0 && memberRemoved) {
-        if (recorded)
-          await native?.handle.wipe().catch((cause: unknown) => nativeFailures.push(cause));
+        if (recorded) await wipeNative().catch((cause: unknown) => nativeFailures.push(cause));
         try {
           await eraseRemovedWorkspace({
             ...options,
@@ -2475,7 +2612,19 @@ async function openWorkspaceOwned(
             });
             if (!transitioned && !closed) waitingForKey = true;
           } else if (requireActivation || pairing) {
+            const beforeReceive = await run(opened.runtime.status());
             await run(opened.runtime.receiveKeys());
+            const afterReceive = await run(opened.runtime.status());
+            if (
+              !closed &&
+              afterReceive.hasCurrentKey &&
+              (!beforeReceive.hasCurrentKey || sawPendingKeyOpen)
+            ) {
+              sawPendingKeyOpen = false;
+              lastEpochPhase = 'ready';
+              lastReadyEpoch = afterReceive.writeEpoch ?? afterReceive.epoch;
+              notifyEpochReady();
+            }
           }
         }
         if (!closed) await nativeEngine?.handle.refresh();
@@ -2572,18 +2721,15 @@ async function openWorkspaceOwned(
     if (evidenceTimer !== undefined) clearImmediate(evidenceTimer);
     evidenceTimer = undefined;
     evidenceListeners.clear();
+    epochReadyListeners.clear();
     opened.executionAuthorization.invalidate();
+    opened.authorizedSharedSigners.clear();
     opened.sharing.stop();
     clearLedgerRetry();
     clearRefreshRetry();
     clearAuthorityCheck();
     contentCatchUp.close();
-    if (nativeEngine?.handle) {
-      if (opened.runtime.hasExternalUpgradeHalt()) {
-        void nativeEngine.handle.setHalted(true).catch(() => {});
-      }
-      nativeEngine.handle.close();
-    }
+    closeNativeEngine();
     return (closeReceipt ??= (async () => {
       await stopRpc();
       await epochTransition.close();
@@ -2652,6 +2798,16 @@ async function openWorkspaceOwned(
     isClosed: () => closed,
     readIncoming: (intent) => rpc.readIncoming({ ...intent, inputConfig: intent.inputConfig }),
     openDispatch: dispatchNative.openDispatch,
+    ledger: () => opened.runtime.executionLedger(),
+    refreshLedger: opened.executionAuthorization.refreshLedger,
+    authorizeExecution: opened.executionAuthorization.authorizeExecution,
+    checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
+  });
+  const verifyPermissionResponse = makeVerifiedPermissionResponse({
+    workspaceId: options.workspaceId,
+    genesis: intentGenesis,
+    selfDevice: opened.signingPublicKey,
+    isClosed: () => closed,
     ledger: () => opened.runtime.executionLedger(),
     refreshLedger: opened.executionAuthorization.refreshLedger,
     authorizeExecution: opened.executionAuthorization.authorizeExecution,
@@ -2793,6 +2949,7 @@ async function openWorkspaceOwned(
       readonly ownerOnly?: boolean;
     }) => run(opened.executionAuthorization.listForkConflicts(filter)),
     resolveVerifiedExecutionOriginal,
+    verifyPermissionResponse,
     ledgerIdentity: {
       ownsDevice: (device: string) =>
         opened.runtime.executionLedger().pipe(
@@ -3083,11 +3240,13 @@ async function openWorkspaceOwned(
     stopRpc,
     /** `null`: no verified reply within `timeoutMs`; the signed original stays retained. */
     requestFeature: async (
-      request: LocalMachineRpcRequest
+      request: LocalMachineRpcRequest,
+      onPrepared?: (requesterDevice: string) => void
     ): Promise<LocalMachineRpcResponse | null> => {
       if (closed) throw new Error('e2ee_closed');
       const input: E2eeFeatureInput = { requestId: randomBytes(16).toString('hex'), request };
       const prepared = await run(dispatchNative.prepareFeature(input));
+      onPrepared?.(prepared.requesterDevice);
       const channel = await openFeatureChannel();
       return await run(channel.send(prepared, { input }, request.timeoutMs ?? 30_000));
     },
@@ -3097,6 +3256,13 @@ async function openWorkspaceOwned(
       evidenceListeners.add(listener);
       return () => {
         evidenceListeners.delete(listener);
+      };
+    },
+    subscribeEpochReady: (listener: () => void) => {
+      if (closed) return () => {};
+      epochReadyListeners.add(listener);
+      return () => {
+        epochReadyListeners.delete(listener);
       };
     },
     readMachineSharing: (machineId: string) =>
@@ -3172,6 +3338,7 @@ async function openWorkspaceOwned(
         signal ?? options.signal
       ) ?? Promise.resolve(),
     content,
+    resolveRoostProvider,
     tokens,
     bucketId: () => {
       if (resolvedBucket) return resolvedBucket;
@@ -3197,7 +3364,44 @@ async function openWorkspaceOwned(
             epochPhase: epochTransition.phase(),
           })),
     refresh: () => refreshInBackground(),
+    verifyEncryptedUserPrimary: (input: {
+      readonly sessionId: string;
+      readonly businessId: string;
+      readonly content: Record<string, unknown>;
+      readonly targetMachineId?: string;
+    }): number => {
+      if (closed || !latestVerifiedLedgerState) return 0;
+      const selfMachineId =
+        deviceByTransportKey(latestVerifiedLedgerState, opened.signingPublicKey)?.machineId ??
+        options.machineId;
+      const targetMachineId = input.targetMachineId ?? selfMachineId;
+      if (!targetMachineId) return 0;
+      const isSelfTarget = selfMachineId !== undefined && targetMachineId === selfMachineId;
+      return scoreEncryptedUserPrimaryContent({
+        state: latestVerifiedLedgerState,
+        genesis: intentGenesis,
+        workspaceId: options.workspaceId,
+        targetMachineId,
+        sessionId: input.sessionId,
+        businessId: input.businessId,
+        content: input.content,
+        ...(isSelfTarget
+          ? {
+              selfDevice: opened.signingPublicKey,
+              isAuthorizedSigner: (signerKey: string) =>
+                opened.authorizedSharedSigners.has(signerKey),
+            }
+          : {}),
+      });
+    },
     attachNativeEngine,
+    detachNativeEngine,
+    settleRejectedMachineAccess: async () => {
+      opened.executionAuthorization.invalidate();
+      clearAuthorityCheck();
+      await refreshInBackground();
+      await removalReceipt;
+    },
     /** Actual terminal cleanup receipt; owner close itself never waits for its caller. */
     removalCleanup: () => removalReceipt ?? Promise.resolve(),
     close,
@@ -3219,15 +3423,82 @@ function withMachineBootstrapLease<A>(
     )
   );
 }
-/** Device-authenticated routing metadata, written only after verified current-key installation. */
+const RemoteActivationPointer = z
+  .object({ version: z.literal(1), pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/) })
+  .strict();
+
+/** The exact admitted pairing a daemon finishes in the background. */
+export type CliE2eeRemoteActivation = {
+  accountId: string;
+  workspaceId: string;
+  genesisHash: string;
+  machineId: string;
+  pairingSessionId: string;
+  approverDeviceId: string;
+  approverSigningPublicKey: string;
+  expectedDeviceId: string;
+  checkpointPosition: number;
+  checkpointHash: string;
+};
+
+/** Device-signed routing metadata, written at admission; `activation.json`, not this record,
+ * shows key installation. The pending record lets a daemon or restart finish that pairing. */
 export async function retainCliE2eeMachineBootstrapLegacy(
   input: z.infer<typeof MachineBootstrapV2DataSchema>,
-  keyring?: MachineKeyring
+  keyring?: MachineKeyring,
+  options: { pendingPairingSessionId?: string } = {}
 ) {
   const value = MachineBootstrapV2DataSchema.parse(input);
-  return withMachineBootstrapLease(value.accountId, value.workspaceId, () =>
-    retainMachineBootstrap(value, keyring)
-  );
+  const pointer =
+    options.pendingPairingSessionId === undefined
+      ? undefined
+      : RemoteActivationPointer.parse({
+          version: 1,
+          pairingSessionId: options.pendingPairingSessionId,
+        });
+  return withMachineBootstrapLease(value.accountId, value.workspaceId, async () => {
+    if (pointer)
+      await writeOwnerOnlyFile(
+        cliE2eeIdentityDirectory(value.accountId, value.workspaceId),
+        CLI_E2EE_REMOTE_ACTIVATION_FILE,
+        JSON.stringify(pointer)
+      );
+    await retainMachineBootstrap(value, keyring);
+  });
+}
+
+async function writeOwnerOnlyFile(directory: string, name: string, contents: string) {
+  const temporary = join(directory, `${name}-${randomBytes(16).toString('hex')}.pending`);
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    await file.writeFile(contents);
+    await file.sync();
+    await file.close();
+    await rename(temporary, join(directory, name));
+  } finally {
+    await file.close();
+    await unlink(temporary).catch(() => undefined);
+  }
+}
+
+async function readRemoteActivationPointer(directory: string) {
+  const file = await open(
+    join(directory, CLI_E2EE_REMOTE_ACTIVATION_FILE),
+    constants.O_RDONLY | constants.O_NOFOLLOW
+  ).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!file) return undefined;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 256) throw new Error('e2ee_pairing_required');
+    const parsed = RemoteActivationPointer.safeParse(JSON.parse(await file.readFile('utf8')));
+    if (!parsed.success) throw new Error('e2ee_pairing_required');
+    return parsed.data;
+  } finally {
+    await file.close();
+  }
 }
 async function retainMachineBootstrap(
   input: z.infer<typeof MachineBootstrapV2DataSchema>,
@@ -3258,20 +3529,14 @@ async function retainMachineBootstrap(
       })
     )
   );
-  const directory = cliE2eeIdentityDirectory(value.accountId, value.workspaceId);
-  const temporary = join(directory, `remote-bootstrap-${randomBytes(16).toString('hex')}.pending`);
-  const file = await open(temporary, 'wx', 0o600);
-  try {
-    await file.writeFile(JSON.stringify(value));
-    await file.sync();
-    await file.close();
-    await rename(temporary, join(directory, 'remote-bootstrap.json'));
-  } finally {
-    await file.close();
-    await unlink(temporary).catch(() => undefined);
-  }
+  await writeOwnerOnlyFile(
+    cliE2eeIdentityDirectory(value.accountId, value.workspaceId),
+    'remote-bootstrap.json',
+    JSON.stringify(value)
+  );
 }
-/** Reopen existing protected credentials only. The leased temporary owner closes before Fleet opens. */
+/** Reopen existing protected credentials only. The leased temporary owner closes before Fleet opens.
+ * An admitted machine still waiting for its key returns `pendingActivation`; the daemon finishes it. */
 export async function loadCliE2eeMachineBootstrapLegacy(
   reference: string,
   machineId: string,
@@ -3314,10 +3579,13 @@ async function loadMachineBootstrap(
     bootstrap.machineId !== machineId
   )
     throw new Error('e2ee_binding_conflict');
-  const marker = Activation.parse(
-    JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8'))
-  );
-  if (marker.genesisHash !== bootstrap.genesisHash) throw new Error('e2ee_pairing_required');
+  const pointer = await readRemoteActivationPointer(directory);
+  // While a pairing is pending, an older identity's marker may remain; activation replaces it.
+  const marker = pointer
+    ? undefined
+    : Activation.parse(JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8')));
+  if (marker && marker.genesisHash !== bootstrap.genesisHash)
+    throw new Error('e2ee_pairing_required');
   const original = await open(
     join(directory, 'custody', `${bootstrap.genesisHash}.machine.device`),
     constants.O_RDONLY | constants.O_NOFOLLOW
@@ -3336,7 +3604,7 @@ async function loadMachineBootstrap(
         const device = yield* custody.openDevice(genesis);
         if (
           hex(device.deviceId) !== bootstrap.deviceId ||
-          hex(device.publicKey.toBytes()) !== marker.signingPublicKey
+          (marker && hex(device.publicKey.toBytes()) !== marker.signingPublicKey)
         )
           return yield* Effect.fail(new Error('e2ee_binding_conflict'));
         const verified = yield* verifyMachineBootstrapV2(
@@ -3348,5 +3616,38 @@ async function loadMachineBootstrap(
       })
     )
   );
-  return { bootstrap, credential };
+  if (!pointer) return { bootstrap, credential };
+  const retained = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const journal = yield* openMachinePairingJournal(directory);
+        return yield* journal.retained(pointer.pairingSessionId);
+      })
+    )
+  ).catch((error: unknown) => {
+    if (error instanceof MachinePairingJournalError && error.code === 'conflict')
+      throw new Error('e2ee_pairing_required', { cause: error });
+    throw error;
+  });
+  if (
+    retained.expected.accountId !== bootstrap.accountId ||
+    retained.expected.workspaceId !== bootstrap.workspaceId ||
+    retained.expected.genesisHash !== bootstrap.genesisHash ||
+    retained.expected.machineId !== bootstrap.machineId ||
+    retained.material.deviceId !== bootstrap.deviceId
+  )
+    throw new Error('e2ee_binding_conflict');
+  const pendingActivation: CliE2eeRemoteActivation = {
+    accountId: bootstrap.accountId,
+    workspaceId: bootstrap.workspaceId,
+    genesisHash: bootstrap.genesisHash,
+    machineId: bootstrap.machineId,
+    pairingSessionId: pointer.pairingSessionId,
+    approverDeviceId: retained.expected.approverDeviceId,
+    approverSigningPublicKey: retained.expected.approverSigningPublicKey,
+    expectedDeviceId: bootstrap.deviceId,
+    checkpointPosition: retained.expected.checkpointPosition,
+    checkpointHash: retained.expected.checkpointHash,
+  };
+  return { bootstrap, credential, pendingActivation };
 }

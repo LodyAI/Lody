@@ -15,6 +15,7 @@ import {
   MLDSA65_PUBLIC_KEY_BYTES,
   MLDSA65_SIGNATURE_BYTES,
   SIGNATURE_SEED_BYTES,
+  pqSignatureWasmActive,
   wasmMlDsa65Sign,
   wasmMlDsa65Verify,
 } from './pq-signature-wasm';
@@ -137,6 +138,10 @@ const verifyOwnedComposite = (
       return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
     const representative = compositeMessageRepresentative(ctx, message);
     if (!representative) return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
+    if (!pqSignatureWasmActive() || !globalThis.crypto?.subtle)
+      return yield* Effect.fail(new NativeSignatureError({ code: 'native-unavailable' }));
+    const id = tupleId(controlPublicKey, ctx, message, signature);
+    if (verifiedComposites.has(id)) return undefined;
     const mldsa = wasmMlDsa65Verify(
       controlPublicKey.subarray(0, MLDSA65_PUBLIC_KEY_BYTES),
       signature.subarray(0, MLDSA65_SIGNATURE_BYTES),
@@ -151,7 +156,7 @@ const verifyOwnedComposite = (
       representative,
       signature.subarray(MLDSA65_SIGNATURE_BYTES)
     );
-    remember(tupleId(controlPublicKey, ctx, message, signature));
+    remember(id);
   });
 
 /**
@@ -179,6 +184,8 @@ export function verifyCompositeSync(
     return Result.fail(new ValidationError({ code: 'bad-signature' }));
   const representative = compositeMessageRepresentative(ctx, message);
   if (!representative) return Result.fail(new ValidationError({ code: 'bad-signature' }));
+  if (!pqSignatureWasmActive())
+    return Result.fail(new NativeSignatureError({ code: 'native-unavailable' }));
   if (verifiedComposites.has(tupleId(controlPublicKey, ctx, message, signature)))
     return Result.succeed(undefined);
   const mldsa = wasmMlDsa65Verify(

@@ -106,10 +106,14 @@ the reasoning behind those rules.
   Ended, Duration, and Last update for a running turn) and the live status
   line's "no output for N m" suffix. Durations reuse the "Worked for" resolvers.
   "Running" means presence reports the session active (`liveTurnActivity`),
-  never an unfinished history entry. The age reads `ConversationView.lastUpdateAt`,
-  an in-memory stamp of backend history notifications. It counts only inside the
-  live window from `hooks/use-history-live-window.ts`, which the session page
-  opens each time room sync becomes live. Otherwise the row states a reason:
+  never an unfinished history entry. The age combines `ConversationView.lastUpdateAt`
+  (in-memory stamp of backend history notifications, counting inside the live
+  window from `hooks/use-history-live-window.ts`, which preserves `since` across
+  remounts while sync stays live) with `LodySessionPresenceState.o`
+  (whole seconds since the daemon's last visible output, relative to `updatedAt`,
+  recorded in memory and piggybacked on existing presence heartbeats/transitions
+  so switching windows, reconnecting, or opening cold still shows the real
+  last-update time). Otherwise the row states a reason:
   syncing, disconnected, or waiting on the user. `view.tsx` passes all of this
   through `LiveTurnContext`. Thresholds are constants in the module.
   [Decision](../../../../../.agents/notes/implemented/feature/2026-10-15-turn-timing-liveness.md).
@@ -136,8 +140,7 @@ the reasoning behind those rules.
 - `chat-failed-error-report.ts` owns raw error extraction; `view.tsx`'s
   `AgentNoticeBanner` renders warnings and failures, and
   `build-chat-stream-items.ts` folds them onto the emitting turn. Invariants live
-  in [agent-notices.md](agent-notices.md). `chat-failed-detail-dialog.tsx` is the
-  retired modal, no longer reached from the conversation.
+  in [agent-notices.md](agent-notices.md).
   `terminal-component.tsx` / `terminal-preview.ts` own terminal output;
   `tool-call-detail.tsx` is an expanded tool step's sheet.
   `tool-call-command.ts` formats its command and suppresses text echoes whose
@@ -446,6 +449,15 @@ and CLI `tests/operation-progress-history.test.ts`. The latter uses real Loro Mi
 validation and snapshot reloads, because schema-free document fakes cannot detect
 a missing persisted-history message variant.
 
+`settled-session-list.tsx` renders `system_notice` (`name: "session_settled"`) records
+written by MCP `lody_session_manage(action="settle")`. In the calling conversation,
+settled child targets render in a Subagent Task-style panel with a green `CheckCircle2`
+header, clean title + agent/role rows (no per-row checkmarks, optional deferred label),
+and a centered bottom "Show more" / "Show less" disclosure row when more than five
+targets are present; consecutive pure settled rows coalesce in `buildChatVirtualRows`.
+In a settled child conversation (`sourceSession` present) or self-settle, it renders an
+inline dashed divider notice with clickable parent navigation and ellipsis truncation.
+
 ## Native text selection
 
 [`use-conversation-text-selection.ts`](../../hooks/use-conversation-text-selection.ts)
@@ -455,10 +467,14 @@ follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
 
-The chat quote action floats above the first visible selected line, centered on
-that line, and stays beneath modal backdrops and panels. It measures its rendered
-size, flips below the selection when there is
-no room above, and stays inside the conversation and safe viewport bounds. A
+The chat quote action floats above the first visible selected line on desktop,
+centered on that line, and stays beneath modal backdrops and panels. It measures
+its rendered size, flips below the selection when there is no room above, and
+stays inside the conversation and safe viewport bounds. On touch browsers it
+docks at the bottom edge of the message area to stay clear of the OS selection
+callout; in Capacitor native shells (`lodySelectionMenu` on iOS,
+`LodySelectionMenu` on Android) it injects Quote directly into the OS selection
+menu and hides the web floating button. A
 continuous selection may span text rows of the same turn when every intervening
 row is mounted and contains quoteable text. Other cross-region selections request
 separate quotes rather than capturing an incomplete or unrelated interval. The
@@ -470,7 +486,12 @@ Markdown from rendered content; it does not promise byte-identical source syntax
 Clicking Quote inserts directly at the composer's last used caret and returns focus
 there. Questions are typed in the main composer. Its height follows the committed
 editor layout; after reaching the row limit, internal scrolling keeps the caret
-visible. `Chat/MessageQuotes` includes caret/growth and scrollable-draft stories.
+visible. Clicking a sent quote chip reverse-matches earlier turns via
+`message-quote-navigation.ts`, expands folded work or collapsed user text when
+needed, scrolls to the original passage and highlights it transiently (via CSS
+Custom Highlight API with a block-level fallback), opening a read-only Markdown
+snapshot dialog/drawer only when the origin is absent. `Chat/MessageQuotes`
+includes caret/growth and scrollable-draft stories.
 
 The [decision note](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-conversation-text-selection.md)
 records lifecycle, alternatives, and platform verification limits.

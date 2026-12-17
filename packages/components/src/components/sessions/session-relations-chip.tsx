@@ -16,9 +16,14 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
-import { CircleStop, MessagesSquare } from 'lucide-react';
+import { CircleStop, GitBranchPlus, MessagesSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionLaunchConfigLegacyFields,
+  hasUnseenFailedLatestTurn,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
@@ -36,6 +41,7 @@ import {
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { useWorkingHandOver } from '@/ui/working-status-mark';
 import { PopoverActionChip } from './info-chip';
+import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
 
 // Branches meet a 28px pill's centre (2px gap + 2px row inset + 14px); the
 // trunk runs under the parent's agent icon (2px inset + 8px padding + 7px).
@@ -140,6 +146,11 @@ const styles = stylex.create({
   },
   label: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
   /** Muted until reached for; the confirmation carries the warning. */
+  headerActions: { display: 'flex', alignItems: 'center', gap: space[1] },
+  editParent: {
+    gap: space[1],
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+  },
   stop: {
     gap: space[1],
     // Button's `xstyle` accepts only flat conditions, not nested `@media`.
@@ -198,14 +209,24 @@ export function useHasSessionRelations(sessionId: SessionId): boolean {
  */
 export function CurrentSessionRelationsChip({
   sessionId,
+  readOnly = false,
   onOpenSession,
 }: {
   sessionId: SessionId;
+  readOnly?: boolean;
   onOpenSession: (target: SessionNavigationTarget) => void;
 }) {
   const sessions = useAtomValue(allActiveSessionsAtom);
   const { setTreeCollaborationStopped } = useSessionActions();
+  const openParentPicker = useOpenParentConversationPicker();
   const tree = useMemo(() => buildSessionRelationTree(sessions, sessionId), [sessions, sessionId]);
+  const currentSession = useMemo(
+    () => sessions.find((session) => session.id === sessionId) ?? null,
+    [sessions, sessionId]
+  );
+  const canEditParent = Boolean(
+    !readOnly && currentSession && !currentSession.parentSessionId && !currentSession.isArchived
+  );
   return tree ? (
     <SessionRelationsChip
       key={tree.session.id}
@@ -213,6 +234,15 @@ export function CurrentSessionRelationsChip({
       currentSessionId={sessionId}
       onOpenSession={onOpenSession}
       onSetCollaborationStopped={(stopped) => setTreeCollaborationStopped(tree.session.id, stopped)}
+      onEditParent={
+        canEditParent && currentSession
+          ? () =>
+              openParentPicker({
+                sessionId: currentSession.id,
+                sessionTitle: currentSession.title ?? '',
+              })
+          : undefined
+      }
     />
   ) : null;
 }
@@ -223,6 +253,7 @@ export function SessionRelationsChip({
   onOpenSession,
   defaultOpen,
   onSetCollaborationStopped,
+  onEditParent,
 }: {
   tree: SessionRelationTreeNode;
   currentSessionId: SessionId;
@@ -230,6 +261,7 @@ export function SessionRelationsChip({
   /** Storybook/testing aid. */
   defaultOpen?: boolean;
   onSetCollaborationStopped?: (stopped: boolean) => Promise<void>;
+  onEditParent?: () => void;
 }) {
   const { t } = useTranslation();
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -266,78 +298,91 @@ export function SessionRelationsChip({
             <span {...stylex.props(styles.label)}>
               {t('sessions.relations.label', 'Related sessions')}
             </span>
-            {onSetCollaborationStopped ? (
-              stopped ? (
+            <div {...stylex.props(styles.headerActions)}>
+              {onEditParent ? (
                 <Button
                   size="mini"
-                  variant="secondary"
-                  disabled={pending}
-                  onClick={() => void apply(false)}
+                  variant="ghost"
+                  xstyle={styles.editParent}
+                  onClick={onEditParent}
                 >
-                  {t('sessions.relations.resumeCollaboration', 'Restore collaboration')}
+                  <GitBranchPlus aria-hidden="true" {...stylex.props(styles.stopIcon)} />
+                  {t('sessions.relations.changeParent', 'Parent…')}
                 </Button>
-              ) : (
-                <Popover.Root
-                  open={confirmOpen}
-                  onOpenChange={(open) => {
-                    if (!pending) setConfirmOpen(open);
-                  }}
-                >
-                  <Popover.Trigger
-                    render={<Button size="mini" variant="ghost" xstyle={styles.stop} />}
+              ) : null}
+              {onSetCollaborationStopped ? (
+                stopped ? (
+                  <Button
+                    size="mini"
+                    variant="secondary"
+                    disabled={pending}
+                    onClick={() => void apply(false)}
                   >
-                    <CircleStop aria-hidden="true" {...stylex.props(styles.stopIcon)} />
-                    {t(
-                      'sessions.relations.stopCollaboration',
-                      'Stop all conversation collaboration'
-                    )}
-                  </Popover.Trigger>
-                  <Popover.Content side="top" align="end" initialFocus={cancelRef}>
-                    <div {...stylex.props(styles.confirmation)}>
-                      <Popover.Title>
-                        {t(
-                          'sessions.relations.stopConfirmation',
-                          'This will stop all conversations in the conversation tree.'
-                        )}
-                      </Popover.Title>
-                      <Popover.Description>
-                        {t(
-                          'sessions.relations.stopDetails',
-                          'Execution stays blocked until you restore collaboration. Offline machines stop after reconnecting.'
-                        )}
-                      </Popover.Description>
-                      {error ? (
-                        <p role="alert" {...stylex.props(styles.error)}>
+                    {t('sessions.relations.resumeCollaboration', 'Restore collaboration')}
+                  </Button>
+                ) : (
+                  <Popover.Root
+                    open={confirmOpen}
+                    onOpenChange={(open) => {
+                      if (!pending) setConfirmOpen(open);
+                    }}
+                  >
+                    <Popover.Trigger
+                      render={<Button size="mini" variant="ghost" xstyle={styles.stop} />}
+                    >
+                      <CircleStop aria-hidden="true" {...stylex.props(styles.stopIcon)} />
+                      {t(
+                        'sessions.relations.stopCollaboration',
+                        'Stop all conversation collaboration'
+                      )}
+                    </Popover.Trigger>
+                    <Popover.Content side="top" align="end" initialFocus={cancelRef}>
+                      <div {...stylex.props(styles.confirmation)}>
+                        <Popover.Title>
                           {t(
-                            'sessions.relations.controlFailed',
-                            'Could not update the whole tree. Check the connection and update all machines, then retry.'
+                            'sessions.relations.stopConfirmation',
+                            'This will stop all conversations in the conversation tree.'
                           )}
-                        </p>
-                      ) : null}
-                      <div {...stylex.props(styles.actions)}>
-                        <Button
-                          ref={cancelRef}
-                          size="small"
-                          variant="secondary"
-                          disabled={pending}
-                          onClick={() => setConfirmOpen(false)}
-                        >
-                          {t('sessions.relations.cancel', 'Cancel')}
-                        </Button>
-                        <Button
-                          size="small"
-                          variant="destructive"
-                          disabled={pending}
-                          onClick={() => void apply(true)}
-                        >
-                          {t('sessions.relations.confirm', 'Confirm')}
-                        </Button>
+                        </Popover.Title>
+                        <Popover.Description>
+                          {t(
+                            'sessions.relations.stopDetails',
+                            'Execution stays blocked until you restore collaboration. Offline machines stop after reconnecting.'
+                          )}
+                        </Popover.Description>
+                        {error ? (
+                          <p role="alert" {...stylex.props(styles.error)}>
+                            {t(
+                              'sessions.relations.controlFailed',
+                              'Could not update the whole tree. Check the connection and update all machines, then retry.'
+                            )}
+                          </p>
+                        ) : null}
+                        <div {...stylex.props(styles.actions)}>
+                          <Button
+                            ref={cancelRef}
+                            size="small"
+                            variant="secondary"
+                            disabled={pending}
+                            onClick={() => setConfirmOpen(false)}
+                          >
+                            {t('sessions.relations.cancel', 'Cancel')}
+                          </Button>
+                          <Button
+                            size="small"
+                            variant="destructive"
+                            disabled={pending}
+                            onClick={() => void apply(true)}
+                          >
+                            {t('sessions.relations.confirm', 'Confirm')}
+                          </Button>
+                        </div>
                       </div>
-                    </div>
-                  </Popover.Content>
-                </Popover.Root>
-              )
-            ) : null}
+                    </Popover.Content>
+                  </Popover.Root>
+                )
+              ) : null}
+            </div>
           </div>
           {stopped ? (
             <p role="status" {...stylex.props(styles.status)}>
@@ -486,7 +531,8 @@ function RelationPill({
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
   const title = session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const unread = !isCurrent && sessionHasUnreadMessages(session);
-  const working = useWorkingHandOver(liveStatus != null, unread);
+  const failedTurn = !isCurrent && hasUnseenFailedLatestTurn(session);
+  const working = useWorkingHandOver(liveStatus != null, unread, failedTurn);
   return (
     <button
       type="button"
@@ -503,10 +549,11 @@ function RelationPill({
         {...stylex.props(styles.agent)}
       />
       <span {...stylex.props(styles.title)}>{title}</span>
-      {/* `waiting > working > unread`, tested in that order. */}
+      {/* `waiting > working > failed > unread`, tested in that order. */}
       <SessionRowStatusIndicator
         isWaitingPermission={liveStatus?.type === 'requestPermission'}
         isWorking={working}
+        hasFailedTurn={failedTurn}
         hasUnreadMessages={unread}
       />
     </button>

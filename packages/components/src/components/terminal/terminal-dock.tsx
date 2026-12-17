@@ -11,7 +11,7 @@ import * as stylex from '@stylexjs/stylex';
 import { control, space } from '@lody/ui/tokens/scales.stylex';
 
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { LocalTerminalPanel } from './local-terminal-panel';
 import {
   terminalControllerAtom,

@@ -110,6 +110,7 @@ export const createCliPresenceRuntimeLegacy = async (
       sessionId: SessionId;
       machineId: MachineId | undefined;
       status: SessionStatus | undefined;
+      lastOutputAt?: number;
     }) => owner.replica.setSessionPresence(args, getServerNow()),
     clearSessionPresence: (sessionId: SessionId) => owner.replica.clearSessionPresence(sessionId),
   };

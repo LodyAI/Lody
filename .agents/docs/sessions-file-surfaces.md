@@ -16,8 +16,27 @@ session's workspace root; absolute/home paths need no root. Remote targets retai
 bounded Machine RPC reads. Indexing and saving still require the daemon. See the
 [implementation decision](../notes/implemented/bug-fix/2026-10-16-daemon-independent-local-file-preview.md).
 
-Conversation Markdown treats relative paths as candidates until the owning Session's
-index confirms an exact file; absolute paths need no index. Clicking opens the
+Conversation Markdown treats relative paths as candidates until the owning Session
+confirms an exact file; absolute paths need no index. When the target daemon advertises
+`codeCollabOnDemandQueries`, conversation Markdown batches candidate relative paths into
+`code-collab/check-paths` via `code-collab-on-demand.ts` (`createFileLinkPathCheckController`
+and `checkMultiRootSessionPaths`) without opening the `:fi:` Flock; older daemons fall back
+to the owning Session's file-index Flock. Quick Open, `@` file mentions, and the Files tree
+also use `code-collab/search-files`, `code-collab/list-dir`, and `code-collab/check-paths`
+on demand when supported, skipping eager `:fi:` Flock acquisition when only those queries
+are needed, while keeping one stable `CodeCollabSessionFileProvider` instance across updates
+(syncing Flock snapshots in `useIsomorphicLayoutEffect` before child `useEffect`s run).
+On-demand `searchFiles` and `initializeDirectory` reject explicitly on timeout or transport
+error instead of silently returning `[]` or falling through to Flock-only `initDirectory`,
+so mention caches stay retryable and the Files tree renders an explicit retry control.
+Multi-root on-demand search and path checks use `Promise.allSettled` and wire-limit chunking
+(`maxCheckPaths = 128`) so one unhealthy root never discards answers from healthy roots.
+In `SessionConversationDiffPanel`, `isPathExpanded` is the single source of truth for both
+`useDiffViewport` loading and controlled `DiffFileBlock` open state, preventing desync when
+focus/mode changes reset overrides. `diff-blob-client.ts` binds verified memory-cache skips
+to the exact `CodeCollabDiffBlobKey` (`WeakMap<Uint8Array, CodeCollabDiffBlobKey>`), and
+`DiffBlobCache` drops cached `IDBDatabase` handles on `InvalidStateError` so the next read
+reopens cleanly. Clicking opens the
 known target directly, without Git worktree discovery. Invalid targets copy the
 original path and show copy feedback. The context-menu Copy Path action also copies
 the authored path directly, independent of index/daemon availability. Line anchors
@@ -112,7 +131,8 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   the default container of every modal.
 - Multi-file diff panels keep filename shells and expansion state mounted, but
   load turn/deferred snapshots and mount code bodies only near the scrollport
-  (600px overscan, with an explicit file focus always included). Hidden panels
+  (600px overscan, with an explicit file focus always included); in All Changes (`base`)
+  mode, collapsed cards defer per-file diff loads until expanded. Hidden panels
   pause new reads. `use-diff-viewport.ts` preserves the visible file's offset when
   earlier bodies grow; at the bottom it anchors the last visible file. Measured
   body placeholders preserve space when code leaves the viewport. Bodies with
@@ -204,14 +224,17 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   memoized rows, so they must stay referentially stable, and only FILE rows get
   a menu (`item.children === undefined`; `hasChildren` is false for an empty
   directory too).
-- Videos use the static `SessionFileVideoPreview` with native controls and inline
-  mobile playback. `video-file-preview.ts` recognizes container candidates, not
-  codec guarantees. Provider bytes become typed object URLs; local resource URLs
-  go directly to the media element. Deactivation destroys the player and releases
-  its blob; document visibility pauses background playback without auto-resuming.
-  Media errors preserve the file-action notice. Remote binary limits still apply;
-  the player adds neither a transport nor transcoding. The mobile project file
-  browser shares the player. Intent: [local file links](../../specs/local-file-link-actions.md).
+- An active session viewer opts into [paid ranges](../notes/implemented/bug-fix/2026-10-26-paid-file-download.md)
+  on `too_large` for raster images, audio, video, PDFs and modern Office files.
+  The viewer passes `previewSignal` to `openFile` and aborts on hide or replacement.
+  The provider picks the limit from the resolved path. The collector checks the
+  actual size before allocation and discards late ranges. Binary and paged
+  results evict all text cache aliases. Markdown resources keep the single-response budget.
+  `SessionFileMediaPreview` uses native audio controls and the shared video
+  player. Both consume authorized resource URLs or complete typed blobs.
+  `useMediaSource` pauses playback in the background and releases the decoder on
+  unmount. The preview owns and revokes its blob URL. Decode failures
+  retain file actions. See [local file links](../../specs/local-file-link-actions.md).
 - Session PDFs use the PDF.js paged viewer. Electron's `lody-resource://` URL is a
   custom scheme; PDF.js's URL loader only enables its network range reader for
   HTTP(S), so passing that URL directly can consume the whole file. Use
@@ -219,8 +242,8 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   local resource service classifies `.pdf` paths as binary `application/pdf` and
   exposes `Accept-Ranges` and `Content-Range` to the cross-origin renderer. Do not
   copy local PDF bytes into a renderer snapshot. PDF.js virtualizes page rendering,
-  and the viewer caps each page canvas at 8 megapixels. Remote/provider binary
-  limits remain unchanged; parse and read failures return to the existing binary
+  and the viewer caps each page canvas at 8 megapixels. Remote PDFs use complete bytes.
+  Parse and read failures return to the existing binary
   notice with its file actions. The viewer starts at fit width and offers page
   thumbnails, direct page entry, quarter-turn rotation, zoom modes and percentages,
   and expandable search. Thumbnail rendering follows the visible sidebar range;
@@ -238,7 +261,9 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   return to read-only without discarding drafts; pending saves and conflicts stay
   actionable in either mode. Desktop viewers retain their existing editing default.
 - Markdown file viewers copy the latest complete source text (including unsaved
-  editor changes) from the top toolbar. On mobile, source mode uses the native
+  editor changes) from the top toolbar. Detached previews use the popup window
+  for both the Clipboard API and the selection fallback so the copy runs in the
+  focused document. On mobile, source mode uses the native
   text surface instead of Monaco so long-press keeps the OS selection menu;
   rendered Markdown is selectable through `MarkdownRenderer`'s
   `data-text-selectable` marker.
@@ -273,7 +298,7 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
 - DOCX, XLSX, and PPTX enter through the static `SessionFileOfficePreview` shell.
   An active preview schedules a bounded read at idle and then imports only that
   format's renderer and worker-backed engine. The local resource URL is read
-  into at most 25 MiB; remote providers must first pass their own binary limit.
+  into at most 25 MiB. Remote Office transfers enforce the same viewer limit.
   Hiding the panel aborts the read and discards a late import. XLSX uses a
   read-only virtual grid with a bottom worksheet tab bar and an all-sheets menu
   for multi-sheet workbooks, DOCX requires worker parsing, and PPTX virtualizes its

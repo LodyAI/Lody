@@ -455,3 +455,62 @@ it('does not turn cache rejection into sync success or re-download on unrelated 
   h.coordinator.stop();
   await tick();
 });
+
+it('coalesces synchronous activity bursts into one candidate-window reseed and keeps top-K priority', async () => {
+  let listCalls = 0;
+  const snapshots = new Map<SessionId, SessionActivitySnapshot>();
+  let listener: ((snap: SessionActivitySnapshot) => void) | null = null;
+  const time = createFakeTime();
+  const registry = createFakeRegistry();
+  const env = createFakeEnv();
+  const prefetcher = createFakePrefetcher();
+  const coordinator = createBackgroundSyncCoordinator({
+    activitySource: {
+      list: () => {
+        listCalls += 1;
+        return Array.from(snapshots.values());
+      },
+      subscribe: (onChange) => {
+        listener = onChange;
+        return () => {
+          if (listener === onChange) listener = null;
+        };
+      },
+    },
+    registry: registry.view,
+    prefetcher: prefetcher.port,
+    env: env.view,
+    clock: time.clock,
+    scheduler: time.scheduler,
+    policy: {
+      concurrency: 1,
+      batchSize: Number.POSITIVE_INFINITY,
+      batchCooldownMs: 0,
+      freshnessTtlMs: 15_000,
+      candidateWindow: 5,
+      prefetchTimeoutMs: 20_000,
+    },
+  });
+
+  coordinator.start();
+  await tick();
+  const baselineLists = listCalls;
+
+  for (let i = 0; i < 200; i += 1) {
+    const snap: SessionActivitySnapshot = {
+      sessionId: sid(`burst-${i}`),
+      lastMessageAt: i + 1,
+      isPinned: i === 42,
+    };
+    snapshots.set(snap.sessionId, snap);
+    listener?.(snap);
+  }
+  await tick();
+
+  expect(listCalls - baselineLists).toBe(1);
+  expect(prefetcher.calls).toEqual([sid('burst-42')]);
+  expect(new Set(coordinator.getState().queued)).toEqual(
+    new Set([sid('burst-199'), sid('burst-198'), sid('burst-197'), sid('burst-196')])
+  );
+  coordinator.stop();
+});

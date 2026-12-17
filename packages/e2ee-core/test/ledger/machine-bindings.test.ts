@@ -4,8 +4,6 @@ import { Deferred, Effect, Fiber, Result } from 'effect';
 import * as Protocol from '@lody/e2ee-core/protocol';
 import {
   decodeRetainedCbor,
-  decodeSnapshotCbor,
-  encodeSnapshotCbor,
   encodeRetainedCbor,
   type CborValue,
 } from '../../src/internal/foundation/cbor';
@@ -98,30 +96,8 @@ describe('signed machine bindings and current-only state', () => {
       head: hashRecordBytes(original),
       length: view.length + 1,
     });
-  const snapshot = (view: Protocol.LedgerView) => {
-    const proposal = ok(Protocol.prepareLedgerSnapshot(view, owner.publicKey));
-    return ok(
-      Protocol.verifyLedgerSnapshot({
-        snapshot: ok(
-          Protocol.encodeSignedSnapshot(
-            proposal.bodyBytes,
-            ok(Bytes.signature(owner.signBytes(proposal.signingBytes)))
-          )
-        ),
-        trust: {
-          source: 'external-confirmation',
-          genesis: view.genesis,
-          head: view.head,
-          length: view.length,
-          endorser: owner.publicKey,
-          membershipId: view.inspectState().owner,
-          kind: 'personal',
-          role: 'owner',
-          headSignature: ok(Bytes.signature(owner.signBytes(proposal.headAttestationSigningBytes))),
-        },
-      })
-    );
-  };
+  const snapshot = (view: Protocol.LedgerView) =>
+    ok(Protocol.restoreVerifiedState(ok(Protocol.exportVerifiedState(view))));
 
   it('keeps UTF-8 bytes exact without normalization, BOM stripping or surrogate repair', () => {
     for (const text of ['a'.repeat(256), 'é'.repeat(128), 'é', 'e\u0301', '\ufeffmachine', '\0']) {
@@ -349,37 +325,6 @@ describe('signed machine bindings and current-only state', () => {
           ...retained,
           stateDigest: undefined,
           bytes: ok(encodeRetainedCbor(root)),
-        })
-      )
-    ).toBe(true);
-    const proposal = ok(Protocol.prepareLedgerSnapshot(view, owner.publicKey));
-    const body = ok(decodeSnapshotCbor(proposal.bodyBytes)) as CborValue[];
-    const snapshotValue = ok(decodeRetainedCbor(body[5] as Uint8Array)) as CborValue[];
-    change(snapshotValue);
-    body[5] = ok(encodeRetainedCbor(snapshotValue));
-    const changed = ok(encodeSnapshotCbor(body));
-    expect(
-      Result.isFailure(
-        Protocol.verifyLedgerSnapshot({
-          snapshot: ok(
-            Protocol.encodeSignedSnapshot(
-              changed,
-              ok(Bytes.signature(owner.signBytes(Protocol.snapshotSigningBytes(changed))))
-            )
-          ),
-          trust: {
-            source: 'external-confirmation',
-            genesis: view.genesis,
-            head: view.head,
-            length: view.length,
-            endorser: owner.publicKey,
-            membershipId: view.inspectState().owner,
-            kind: 'personal',
-            role: 'owner',
-            headSignature: ok(
-              Bytes.signature(owner.signBytes(proposal.headAttestationSigningBytes))
-            ),
-          },
         })
       )
     ).toBe(true);

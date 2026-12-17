@@ -33,8 +33,9 @@ type SnapshotProbeOutcome = {
 };
 
 function covers(local: JsonObject, remote: JsonObject): boolean {
-  // Flock versions contain per-peer HLCs. Exact equality is conservative: any
-  // unknown shape or extra local peer keeps the existing incremental path.
+  // Flock versions contain per-peer HLCs. Every local peer clock must be at or
+  // behind the server lower-bound clock; any unknown shape, extra local peer,
+  // or local-ahead write keeps the incremental path.
   return Object.entries(local).every(([peer, clock]) => {
     const known = remote[peer];
     return (
@@ -46,8 +47,11 @@ function covers(local: JsonObject, remote: JsonObject): boolean {
       !Array.isArray(known) &&
       typeof clock.physicalTime === 'number' &&
       typeof clock.logicalCounter === 'number' &&
-      clock.physicalTime === known.physicalTime &&
-      clock.logicalCounter === known.logicalCounter
+      typeof known.physicalTime === 'number' &&
+      typeof known.logicalCounter === 'number' &&
+      (clock.physicalTime < known.physicalTime ||
+        (clock.physicalTime === known.physicalTime &&
+          clock.logicalCounter <= known.logicalCounter))
     );
   });
 }

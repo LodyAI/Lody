@@ -7,6 +7,12 @@ import {
 } from '@lody/shared';
 import { normalizeSessionLinksForExport } from '@lody/shared/session-link-export';
 import { restoreMessageQuoteDrafts, type PastedTextDraft } from '@/lib/pasted-text-draft';
+import {
+  reconstructComposerDraftFromAttachmentSpans,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
+import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
+import { formatFileSize } from '@/lib/session-file-presentation';
 
 export const USER_TEXT_RENDER_LINE_LIMIT = 10;
 export const USER_TEXT_RENDER_CHAR_LIMIT = 900;
@@ -97,30 +103,149 @@ export const getTextContentFromMessageItems = (items: MessageContent[]): string 
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
 
-export function getMessageQuoteEditDraft(items: MessageContent[]): {
+export function extractTurnAttachmentMentionItems(
+  items: readonly MessageContent[]
+): ComposerAttachmentMentionItem[] {
+  const attachments: ComposerAttachmentMentionItem[] = [];
+  for (const item of items) {
+    if (item.type === 'image') {
+      const attachmentIndex = attachments.length;
+      attachments.push({
+        id: `turn-att:${attachmentIndex}`,
+        kind: 'image',
+        name: item.fileName ?? `image-${attachmentIndex + 1}.png`,
+        sizeLabel: formatFileSize(item.sizeBytes),
+        ordinal: attachmentIndex + 1,
+        attachmentIndex,
+        source: 'restored',
+      });
+    } else if (item.type === 'image_group') {
+      for (const image of item.images) {
+        const attachmentIndex = attachments.length;
+        attachments.push({
+          id: `turn-att:${attachmentIndex}`,
+          kind: 'image',
+          name: image.fileName ?? `image-${attachmentIndex + 1}.png`,
+          sizeLabel: formatFileSize(image.sizeBytes),
+          ordinal: attachmentIndex + 1,
+          attachmentIndex,
+          source: 'restored',
+        });
+      }
+    } else if (item.type === 'file') {
+      const attachmentIndex = attachments.length;
+      attachments.push({
+        id: `turn-att:${attachmentIndex}`,
+        kind: 'file',
+        name: item.fileName,
+        sizeLabel: formatFileSize(item.sizeBytes),
+        ordinal: attachmentIndex + 1,
+        attachmentIndex,
+        source: 'restored',
+      });
+    } else if (
+      typeof item === 'object' &&
+      item !== null &&
+      'type' in item &&
+      (item as { type?: unknown }).type === 'local_attachment'
+    ) {
+      const local = item as unknown as {
+        kind: 'image' | 'file';
+        fileName: string;
+        sizeBytes: number;
+      };
+      const attachmentIndex = attachments.length;
+      attachments.push({
+        id: `turn-att:${attachmentIndex}`,
+        kind: local.kind,
+        name: local.fileName,
+        sizeLabel: formatFileSize(local.sizeBytes),
+        ordinal: attachmentIndex + 1,
+        attachmentIndex,
+        source: 'restored',
+      });
+    }
+  }
+  return attachments;
+}
+
+export function getMessageQuoteEditDraft(
+  items: MessageContent[],
+  options?: { restoreInlineAttachments?: boolean }
+): {
   text: string;
   drafts: PastedTextDraft[];
+  attachmentMentions: PersistedMentionRange[];
+  attachmentItems: ComposerAttachmentMentionItem[];
 } {
   let text = '';
   const drafts: PastedTextDraft[] = [];
+  const attachmentMentions: PersistedMentionRange[] = [];
+  const attachmentItems = options?.restoreInlineAttachments
+    ? extractTurnAttachmentMentionItems(items)
+    : [];
   for (const item of items) {
     const value = getCopyableItemText(item);
     if (!value.trim()) continue;
     if (text) text += '\n\n';
+    const rawSpans = item.type === 'text' ? sanitizeMessageTextSpans(value, item.spans) : undefined;
+    const attachmentReconstructed =
+      options?.restoreInlineAttachments && attachmentItems.length > 0
+        ? reconstructComposerDraftFromAttachmentSpans({
+            text: value,
+            spans: rawSpans,
+            attachments: attachmentItems,
+          })
+        : { text: value, attachmentMentions: [], remainingSpans: rawSpans };
+    const baseOffset = text.length;
+    attachmentMentions.push(
+      ...attachmentReconstructed.attachmentMentions.map((range) => ({
+        ...range,
+        start: range.start + baseOffset,
+        end: range.end + baseOffset,
+      }))
+    );
     const restored = restoreMessageQuoteDrafts(
-      value,
-      item.type === 'text' ? item.spans : undefined
+      attachmentReconstructed.text,
+      attachmentReconstructed.remainingSpans
     );
     drafts.push(
       ...restored.drafts.map((draft) => ({
         ...draft,
-        start: draft.start + text.length,
-        end: draft.end + text.length,
+        start: draft.start + baseOffset,
+        end: draft.end + baseOffset,
       }))
     );
+    // Shift attachmentMentions in this item if an earlier quote span inside the same item shrank
+    if (restored.drafts.length > 0 && attachmentReconstructed.attachmentMentions.length > 0) {
+      // Quote spans and attachment spans do not overlap; re-locate tokens if quote compression shifted offsets
+      const quoteSpans = (attachmentReconstructed.remainingSpans ?? []).filter(
+        (s) => s.kind === 'message_quote'
+      );
+      if (quoteSpans.length > 0) {
+        for (let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length; i < attachmentMentions.length; i += 1) {
+          const current = attachmentMentions[i]!;
+          const localStart = current.start - baseOffset;
+          let delta = 0;
+          quoteSpans.forEach((qs, qIdx) => {
+            const qDraft = restored.drafts[qIdx];
+            if (qDraft && qs.end <= localStart) {
+              delta += qDraft.displayText.length - (qs.end - qs.start);
+            }
+          });
+          if (delta !== 0) {
+            attachmentMentions[i] = {
+              ...current,
+              start: current.start + delta,
+              end: current.end + delta,
+            };
+          }
+        }
+      }
+    }
     text += restored.text;
   }
-  return { text, drafts };
+  return { text, drafts, attachmentMentions, attachmentItems };
 }
 
 /**

@@ -24,7 +24,8 @@ The additive `codeCollabDiffBlobs` v1 capability gates `open-diff-manifest` and
 methods do not start watches or mutate evidence. Encrypted manifest/blob calls now
 are session reads without execution claims or write-operation logs: the owner decided
 (2026-11-23) that a Guest with a current read grant for the Session may view its diffs,
-under the same revocable policy as `session/history-read`. Saves and every write-lane
+under the revocable `session-read` policy (previously shared with removed encrypted
+`session/history-read`). Saves and every write-lane
 diff method stay refused for Guests. This does not change shared-machine execution authority. The plaintext-cache and compatibility decisions are recorded
 for human review in the [draft Spec](../../../../specs/remote-diff-delivery.md).
 

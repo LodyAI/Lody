@@ -1,7 +1,7 @@
 export { splitDirectives, splitDirectivesPartial } from './directives.js';
 export type { SurfaceDirective, SplitSource } from './directives.js';
-export { callValue, evaluate, isInterpretedFunction } from './evaluate.js';
-export type { AstNode, EvaluateOptions } from './evaluate.js';
+export { callValue, evaluate, isEvaluatedElement, isInterpretedFunction } from './evaluate.js';
+export type { AstNode, EvaluatedElement, EvaluateOptions } from './evaluate.js';
 export { diagnosticOf, GenuiError } from './errors.js';
 export type { GenuiDiagnostic } from './errors.js';
 export { parseView } from './jsx.js';

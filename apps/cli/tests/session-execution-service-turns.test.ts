@@ -1521,7 +1521,10 @@ describe('SessionExecutionService', () => {
       error: new Error(
         'Error running remote compact task: Connection failed: error sending request'
       ),
-      expectedFailure: null,
+      expectedFailure: [
+        'acp_unknown_error',
+        'Error running remote compact task: Connection failed: error sending request',
+      ] as const,
     },
   ])('settles context compaction after a provider prompt rejects ($name)', async (testCase) => {
     const upsertDocMeta = vi.fn(async () => {});
@@ -1617,11 +1620,7 @@ describe('SessionExecutionService', () => {
       userEmail: 'user@example.com',
     });
 
-    if (testCase.expectedFailure) {
-      expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
-    } else {
-      expect(deps.recordChatFailure).not.toHaveBeenCalled();
-    }
+    expect(deps.recordChatFailure).toHaveBeenCalledWith(sessionDoc, ...testCase.expectedFailure);
     expect(history[0]).toMatchObject({
       finished: true,
       items: [expect.objectContaining({ toolCallId: 'compact-1', status: 'failed' })],

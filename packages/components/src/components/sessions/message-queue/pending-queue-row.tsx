@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useState } from 'react';
-import { CircleAlert, File as FileIcon, X } from 'lucide-react';
+import { CircleAlert, File as FileIcon, Pencil, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
@@ -107,14 +107,18 @@ function queuedText(record: PendingSessionSend): string {
 export function PendingQueueRow({
   record,
   index,
+  touch,
   busy,
   onRetry,
+  onEdit,
   onCancel,
 }: {
   record: PendingSessionSend;
   index: number;
+  touch?: boolean;
   busy: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
@@ -140,17 +144,19 @@ export function PendingQueueRow({
 
   return (
     <div {...rowProps} data-pending-queue-row={record.id} data-pending-queue-state={status.state}>
-      <div
-        aria-hidden="true"
-        {...stylex.props(
-          queueRowStyles.leadingBox,
-          queueRowStyles.leadingHeight(QUEUE_LINE),
-          queueRowStyles.leadingIndex,
-          queueRowStyles.leadingIndexMuted
-        )}
-      >
-        {index + 1}
-      </div>
+      {touch ? null : (
+        <div
+          aria-hidden="true"
+          {...stylex.props(
+            queueRowStyles.leadingBox,
+            queueRowStyles.leadingHeight(QUEUE_LINE),
+            queueRowStyles.leadingIndex,
+            queueRowStyles.leadingIndexMuted
+          )}
+        >
+          {index + 1}
+        </div>
+      )}
       <div {...stylex.props(queueRowStyles.rowBody)}>
         {inline.length > 0 ? (
           <div {...stylex.props(queueRowStyles.rowImages)}>
@@ -195,6 +201,15 @@ export function PendingQueueRow({
                 onRetry();
               }}
             />
+            {onEdit ? (
+              <IconAction
+                roomy={touch}
+                icon={Pencil}
+                label={t('sessions.editPendingSend')}
+                disabled={busy}
+                onClick={onEdit}
+              />
+            ) : null}
           </>
         ) : instant ? null : (
           <span role="status" {...stylex.props(styles.status)}>
@@ -203,6 +218,7 @@ export function PendingQueueRow({
           </span>
         )}
         <IconAction
+          roomy={touch}
           icon={X}
           label={t('sessions.cancelPendingSend')}
           destructive

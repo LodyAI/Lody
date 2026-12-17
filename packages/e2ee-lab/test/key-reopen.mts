@@ -88,7 +88,7 @@ if (installedOnly) {
           path: join(directory!, `${prefix}-keys.sqlite`),
           mode: 'open',
           genesis,
-          recipient: signer.publicKey,
+          recipient: ok(Bytes.deviceId(ledgerSigner.deviceId)),
           ledger: () => Effect.succeed(view),
           protector: labSyntheticProtector,
         });
@@ -114,7 +114,7 @@ if (installedOnly) {
     Effect.scoped(
       Effect.gen(function* () {
         const identity = yield* makeLabHttpIdentity({ baseUrl: baseUrl!, genesis });
-        const session = yield* identity.authenticate(signer);
+        const session = yield* identity.authenticate({ publicKey: signer.publicKey, ledgerSigner });
         const remote = yield* makeLabMailboxRemote(session);
         const receiver = yield* makeSqliteRecipientMailbox({
           path: join(directory!, `${prefix}-receive.sqlite`),
@@ -142,7 +142,7 @@ if (installedOnly) {
             path: join(directory!, `${prefix}-keys.sqlite`),
             mode: 'open',
             genesis,
-            recipient: signer.publicKey,
+            recipient: ok(Bytes.deviceId(ledgerSigner.deviceId)),
             ledger: () => Effect.succeed(view),
             protector: labSyntheticProtector,
           });

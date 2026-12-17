@@ -16,9 +16,10 @@ Relative paths use the calling process's working directory. `--prompt-file`
 still reads text; it does not attach a file. Attachment-only input is valid.
 
 Single MCP `lody_session_create` and `lody_session_chat` accept an optional
-`attachments: string[]`. Paths belong to the calling Session's machine and
-workspace, never the target. Canonical containment and no-follow opens enforce
-the existing agent upload boundary. These inputs require a durable `operationId`;
+`attachments: string[]`. Relative paths resolve against the calling Session's
+machine and workspace, never the target; absolute paths may reference any readable
+regular non-symlink file on the calling machine (`O_NOFOLLOW`), matching `lody_upload`.
+These inputs require a durable `operationId`;
 the legacy wait adapter and batch tools do not gain attachment support.
 
 At most eight attachments are accepted per input, each non-empty and at most

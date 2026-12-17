@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { ledgerSignerFor } from './ledger-signer';
 import { Cause, Effect, Exit, Fiber, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -72,6 +72,31 @@ function fixture(
     },
   };
 }
+it('bounds the wait for a live login without sending the request or reporting access loss', async () => {
+  const sent: string[] = [];
+  const call = async (ref: Parameters<typeof getFunctionName>[0]) => {
+    sent.push(getFunctionName(ref));
+  };
+  const network = makePersonalCloudNetwork({
+    scope,
+    client: {
+      query: call,
+      mutation: call,
+      action: call,
+    } as unknown as PersonalCloudConnection['client'],
+    currentAccount: () => Effect.never,
+  });
+  vi.useFakeTimers();
+  try {
+    const pending = Effect.runPromise(Effect.result(network.remote.exchange(request)));
+    await vi.advanceTimersByTimeAsync(30_000);
+    const outcome = await pending;
+    expect(Result.isFailure(outcome) && outcome.failure).toMatchObject({ reason: 'unavailable' });
+    expect(sent).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it.each(['exchange', 'history'] as const)(
   'rejects an account switch while an actual %s response is outstanding',
   async (operation) => {
@@ -1659,6 +1684,56 @@ it('populates withinRoundCache when consuming inlineMailboxStatuses after put', 
   expect(first).toEqual({ ...target, revision: 2, status: 'EnvelopeStored' });
   expect(second).toEqual(first);
   expect(calls).toEqual(['e2eeMailbox:put']);
+});
+
+it('caches batchStatus results and invalidates only the target device slot on mailbox.put', async () => {
+  const targetA = { genesis: hash, epoch: 1, recipient: '11'.repeat(32) };
+  const targetB = { genesis: hash, epoch: 1, recipient: '22'.repeat(32) };
+  const calls: string[] = [];
+  let revA = 1;
+  const { network } = fixture(async (name, args) => {
+    calls.push(name);
+    if (name === 'e2eeMailbox:batchStatus') {
+      const slots = (
+        args as { slots: Array<{ genesis: string; epoch: number; recipient: string }> }
+      ).slots;
+      return slots.map((s) => ({
+        ...s,
+        revision: s.recipient === targetA.recipient ? revA : 1,
+        status: 'NeedsEnvelope' as const,
+      }));
+    }
+    if (name === 'e2eeMailbox:put') {
+      revA = 2;
+      return {
+        frameHex: 'ab'.repeat(32),
+        slot: { ...targetA, revision: revA, status: 'EnvelopeStored' as const },
+      };
+    }
+    throw new Error(`unexpected call ${name}`);
+  });
+  const mailbox = network.mailbox('cc'.repeat(32));
+  const [statusA1, statusB1] = await Promise.all([
+    Effect.runPromise(mailbox.status(targetA)),
+    Effect.runPromise(mailbox.status(targetB)),
+  ]);
+  expect(statusA1.status).toBe('NeedsEnvelope');
+  expect(statusB1.status).toBe('NeedsEnvelope');
+  expect(calls).toEqual(['e2eeMailbox:batchStatus']);
+
+  // Second read of B hits withinRoundCache without a network call.
+  expect(await Effect.runPromise(mailbox.status(targetB))).toEqual(statusB1);
+  expect(calls).toEqual(['e2eeMailbox:batchStatus']);
+
+  // Putting to A invalidates only A; B remains cached with zero extra network queries.
+  await Effect.runPromise(mailbox.put('ee'.repeat(16), new Uint8Array(32).fill(0xab)));
+  expect(await Effect.runPromise(mailbox.status(targetB))).toEqual(statusB1);
+  expect(await Effect.runPromise(mailbox.status(targetA))).toEqual({
+    ...targetA,
+    revision: 2,
+    status: 'EnvelopeStored',
+  });
+  expect(calls).toEqual(['e2eeMailbox:batchStatus', 'e2eeMailbox:put']);
 });
 
 it('pages every feed read in position mode: genesis from index 0, a stored offset by after', async () => {

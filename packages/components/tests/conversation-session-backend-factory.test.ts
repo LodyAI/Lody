@@ -23,18 +23,8 @@ import type { SessionId, MachineId, RoostHistorySyncState, WorkspaceId } from '@
 import { createConversationSession } from '../src/lib/conversation-view/create-conversation-session';
 import {
   createLocalRoostSessionDataFactory,
-  createRemoteRoostSessionDataFactory,
   createRoostSessionDataFactoryForMachine,
 } from '../src/lib/roost-session-bridge';
-
-import {
-  createLoroStreamsJsonStreamClient,
-  encryptCodeCollabV2RpcPayload,
-  HISTORY_INPUT_RESPONSE_RECOVERY_MS,
-  LoroStreamsLiveModePolicy,
-  LoroStreamsMachineRpcClient,
-  LoroStreamsRpcResponseDispatcher,
-} from '@lody/loro-streams-rpc';
 
 import { createConversationViewFromReader } from '../src/lib/conversation-view/create-conversation-view-from-reader';
 import { resolveLocalSessionControlTimeoutMs } from '../../../apps/electron/src/main/services/local-session-control-budget';
@@ -276,7 +266,9 @@ describe('createConversationSession backend seam', () => {
         if (read.origin !== expected.origin || read.pathname !== expected.pathname) {
           throw new Error(`Unexpected cloud history transport: ${read.href}`);
         }
-        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : 'GET')
+        ).toUpperCase();
         if (method === 'PUT') {
           return Promise.resolve(
             new Response(null, {
@@ -525,13 +517,9 @@ describe('createConversationSession backend seam', () => {
     }
   );
 
-  it.each(
-    (['local', 'remote'] as const).flatMap((transport) =>
-      (['current', 'legacy', 'empty'] as const).map((format) => ({ transport, format }))
-    )
-  )(
-    'reads offline schedule metadata from a complete $format cache over $transport',
-    async ({ transport, format }) => {
+  it.each(['current', 'legacy', 'empty'] as const)(
+    'reads offline schedule metadata from a complete %s cache over local',
+    async (format) => {
       Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
       const workspaceId = 'offline-metadata-workspace' as WorkspaceId;
       const machineId = 'offline-metadata-machine' as MachineId;
@@ -567,14 +555,7 @@ describe('createConversationSession backend seam', () => {
       const offline = async (): Promise<never> => {
         throw new Error('Synthetic owner offline');
       };
-      const factory =
-        transport === 'local'
-          ? createLocalRoostSessionDataFactory({ ...options, sendControl: offline })
-          : createRemoteRoostSessionDataFactory({
-              ...options,
-              requestHistoryRead: offline,
-              requestHistoryWrite: offline,
-            });
+      const factory = createLocalRoostSessionDataFactory({ ...options, sendControl: offline });
       const data = factory({ sessionId, doc, backendKind: 'roost' });
       const getAll = IDBObjectStore.prototype.getAll;
       let bulkRead: ReturnType<typeof vi.spyOn> | undefined;
@@ -753,13 +734,12 @@ describe('createConversationSession backend seam', () => {
         if (condition === 'stale') await data.history.readAt(2);
         if (condition === 'read-failed') {
           const originalGet = IDBObjectStore.prototype.get;
-          cursorRead = vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(function (
-            this: IDBObjectStore,
-            key
-          ) {
-            if (this.name === 'rows') throw new Error('Synthetic cache read failure');
-            return originalGet.call(this, key);
-          });
+          cursorRead = vi
+            .spyOn(IDBObjectStore.prototype, 'get')
+            .mockImplementation(function (this: IDBObjectStore, key) {
+              if (this.name === 'rows') throw new Error('Synthetic cache read failure');
+              return originalGet.call(this, key);
+            });
         }
         expect(await readSessionHistoryMetadata(data.history)).toEqual([
           {
@@ -777,163 +757,6 @@ describe('createConversationSession backend seam', () => {
       }
     }
   );
-
-  it('receives an existing owner acceptance through the real SDK after a silent SSE stall', async () => {
-    vi.useFakeTimers();
-    const connected = Promise.withResolvers<void>();
-    const appended = Promise.withResolvers<void>();
-    const sessionId = 'synthetic-response-recovery' as SessionId;
-    const entry: SessionHistoryInput = {
-      id: 'synthetic-input',
-      role: 'user',
-      userId: 'synthetic-user',
-      timestamp: '2026-10-18T00:00:00Z',
-      status: 'pending',
-      items: [{ type: 'text', text: 'Synthetic input' }],
-    };
-    let response: unknown;
-    const requests: unknown[] = [];
-    const reads: Array<{ mode: string | null; offset: string | null }> = [];
-    const json = createLoroStreamsJsonStreamClient({
-      bucketId: 'synthetic-bucket',
-      getToken: async () => 'synthetic-token',
-      baseUrl: 'https://streams.example.com',
-      fetchImpl: async (input, init) => {
-        const url = new URL(input);
-        if (init?.method === 'PUT')
-          return new Response(null, {
-            status: 201,
-            headers: { 'Content-Type': 'application/json', 'Stream-Next-Offset': '0' },
-          });
-        if (init?.method === 'HEAD')
-          return new Response(null, {
-            headers: { 'Content-Type': 'application/json', 'Stream-Next-Offset': '42' },
-          });
-        if (init?.method === 'POST') {
-          const request = JSON.parse(await new Response(init.body).text());
-          requests.push(request);
-          response = {
-            jsonrpc: '2.0',
-            id: request.id,
-            method: request.method,
-            rpcVersion: '1',
-            machineId: 'synthetic-machine',
-            result: await encryptCodeCollabV2RpcPayload(sessionId, {
-              type: 'session/history-write_response',
-              sessionId,
-              operation: 'accept_input_and_dispatch',
-              success: true,
-              result: { status: 'accepted', turnId: entry.id, active: true },
-              historyRevision: 1,
-              historyCount: 1,
-              historyChange: null,
-            }),
-          };
-          return new Response(null, { status: 204, headers: { 'Stream-Next-Offset': '1' } });
-        }
-        reads.push({ mode: url.searchParams.get('live'), offset: url.searchParams.get('offset') });
-        if (reads.length === 1) {
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                controller.enqueue(
-                  new TextEncoder().encode(
-                    'event: control\ndata: {"streamNextOffset":"42","upToDate":true}\n\n'
-                  )
-                );
-                init?.signal?.addEventListener(
-                  'abort',
-                  () => {
-                    controller.error(new DOMException('Aborted', 'AbortError'));
-                  },
-                  { once: true }
-                );
-              },
-            }),
-            { headers: { 'Content-Type': 'text/event-stream' } }
-          );
-        }
-        if (reads.length === 2)
-          return new Response(JSON.stringify([response]), {
-            headers: {
-              'Content-Type': 'application/json',
-              'Stream-Next-Offset': '43',
-              'Stream-Up-To-Date': 'true',
-            },
-          });
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener(
-            'abort',
-            () => reject(new DOMException('Aborted', 'AbortError')),
-            { once: true }
-          );
-        });
-      },
-    });
-    const streamClient = {
-      ...json,
-      readJsonLive: (...args: Parameters<typeof json.readJsonLive>) =>
-        json.readJsonLive(
-          args[0],
-          args[1],
-          async (batch) => {
-            await args[2](batch);
-            if (batch.upToDate) connected.resolve();
-          },
-          args[3]
-        ),
-    };
-    const dispatcher = new LoroStreamsRpcResponseDispatcher({
-      workspaceId: 'synthetic-workspace',
-      streamClient,
-      liveModePolicy: new LoroStreamsLiveModePolicy(),
-    });
-    const rpc = new LoroStreamsMachineRpcClient({
-      workspaceId: 'synthetic-workspace',
-      machineId: 'synthetic-machine',
-      streamClient,
-      responseDispatcher: dispatcher,
-      trace: (event) => {
-        if (event === 'machine rpc transport append finished') appended.resolve();
-      },
-    });
-    const doc = new LoroDoc();
-    const session = createRemoteRoostSessionDataFactory({
-      workspaceId: 'synthetic-workspace' as WorkspaceId,
-      machineId: 'synthetic-machine' as MachineId,
-      requestHistoryRead: async () => {
-        throw new Error('Acceptance must not read history back');
-      },
-      requestHistoryWrite: async (request) => {
-        const result = await rpc.requestSessionHistoryWrite(request);
-        if (!result) throw new Error('Missing acceptance response');
-        return result;
-      },
-    })({ sessionId, doc, backendKind: 'roost' });
-    try {
-      let accepted = false;
-      const write = session.inputAcceptance!.acceptAndDispatch!(entry).then((receipt) => {
-        accepted = true;
-        return receipt;
-      });
-      void write.catch(() => undefined);
-      await Promise.all([connected.promise, appended.promise]);
-      expect(accepted).toBe(false);
-      await vi.advanceTimersByTimeAsync(HISTORY_INPUT_RESPONSE_RECOVERY_MS);
-      await expect(write).resolves.toEqual({ status: 'accepted', turnId: entry.id, active: true });
-      expect(reads.slice(0, 2)).toEqual([
-        { mode: 'sse', offset: '-1' },
-        { mode: 'long-poll', offset: '42' },
-      ]);
-      expect(requests).toHaveLength(1);
-      expect(doc.getList('history').length).toBe(0);
-    } finally {
-      dispatcher.stop();
-      session.dispose?.();
-      doc.free();
-      vi.useRealTimers();
-    }
-  });
 
   it.each([
     ['accept', 'accept_input'],
@@ -1212,22 +1035,25 @@ describe('createConversationSession backend seam', () => {
         duplicateStarted = () => resolve('duplicate');
       });
       let latestReads = 0;
-      const factory = createRemoteRoostSessionDataFactory({
+      const factory = createLocalRoostSessionDataFactory({
         workspaceId,
         machineId,
-        requestHistoryRead: async (
-          _machine,
-          _session,
-          query
-        ): Promise<SessionHistoryReadResponse> => {
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected history write');
+          const { query } = request;
           if (query.kind === 'readTurn') {
             return {
-              type: 'session/history-read_response',
-              sessionId,
-              success: true,
-              historyRevision: 3,
-              historyCount: history.length,
-              result: { state: 'ready', turn: history[0] },
+              ok: true,
+              responses: [
+                {
+                  type: 'session/history-read_response',
+                  sessionId,
+                  success: true,
+                  historyRevision: 3,
+                  historyCount: history.length,
+                  result: { state: 'ready', turn: history[0] },
+                },
+              ],
             };
           }
           if (query.kind !== 'readLatestPage') throw new Error('Unexpected history query');
@@ -1237,17 +1063,19 @@ describe('createConversationSession backend seam', () => {
             await duplicateGate;
           }
           return {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            historyRevision: 5,
-            historyCount: history.length,
-            result: page,
-            pageTurns: history.slice(80),
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                sessionId,
+                success: true,
+                historyRevision: 5,
+                historyCount: history.length,
+                result: page,
+                pageTurns: history.slice(80),
+              },
+            ],
           };
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected history write');
         },
       });
       const data = factory({ doc, sessionId, backendKind: 'roost' });
@@ -1334,31 +1162,34 @@ describe('createConversationSession backend seam', () => {
         timestamp: '2026-10-18T00:00:00Z',
         items: [{ type: 'text', text: `Owner revision ${atRevision}` }],
       });
-      const factory = createRemoteRoostSessionDataFactory({
+      const factory = createLocalRoostSessionDataFactory({
         incremental,
         workspaceId: 'synthetic-workspace' as WorkspaceId,
         machineId: 'synthetic-machine' as MachineId,
-        requestHistoryRead: async () => {
+        sendControl: async (request) => {
+          if (request.type !== 'session/history-read') throw new Error('Unexpected history write');
           const body = turn();
           return {
-            type: 'session/history-read_response',
-            sessionId,
-            success: true,
-            historyRevision: revision,
-            historyCount: 1,
-            result: {
-              ...(incremental ? { checkpoint: `checkpoint-${revision}` } : {}),
-              startPosition: 0,
-              totalCount: 1,
-              rows: [createRoostDirectoryRow(0, body)],
-              hasMoreOlder: false,
-              cursor: null,
-            },
-            pageTurns: [body],
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                sessionId,
+                success: true,
+                historyRevision: revision,
+                historyCount: 1,
+                result: {
+                  ...(incremental ? { checkpoint: `checkpoint-${revision}` } : {}),
+                  startPosition: 0,
+                  totalCount: 1,
+                  rows: [createRoostDirectoryRow(0, body)],
+                  hasMoreOlder: false,
+                  cursor: null,
+                },
+                pageTurns: [body],
+              },
+            ],
           };
-        },
-        requestHistoryWrite: async () => {
-          throw new Error('Unexpected history write');
         },
       });
       const data = factory({ doc, sessionId, backendKind: 'roost' });
@@ -1853,9 +1684,7 @@ it.each([1, 2, 3])(
             revision,
             {
               checkpoint: `reset-${revision}`,
-              rows: entries
-                .slice(40, 80)
-                .map((turn) => createRoostDirectoryRow(undefined, turn)),
+              rows: entries.slice(40, 80).map((turn) => createRoostDirectoryRow(undefined, turn)),
               hasMoreOlder: true,
               cursor: 'owner-40',
             },
@@ -1869,9 +1698,7 @@ it.each([1, 2, 3])(
           revision,
           {
             checkpoint: `reset-${revision}`,
-            rows: entries
-              .slice(80)
-              .map((turn) => createRoostDirectoryRow(undefined, turn)),
+            rows: entries.slice(80).map((turn) => createRoostDirectoryRow(undefined, turn)),
             hasMoreOlder: true,
             cursor: 'owner-80',
           },
@@ -2559,9 +2386,9 @@ it('rolls back incomplete cache repairs and removes a truncated suffix with its 
     });
     expect((await cache.readAllTurns())?.map((turn) => turn.id)).toEqual(['first']);
     expect(await cache.readAffected(['second', 'third'])).toEqual([]);
-    expect(
-      await cache.applyChanges(original, 6, 'stale-checkpoint', { changedTurns: [] })
-    ).toBe(false);
+    expect(await cache.applyChanges(original, 6, 'stale-checkpoint', { changedTurns: [] })).toBe(
+      false
+    );
     expect(await cache.getHead()).toMatchObject({
       revision: 5,
       turnIds: ['first'],
@@ -2658,52 +2485,6 @@ async function cachedRecoveryFixture(name: string, count: number, first = 0) {
   });
   return { sessionId, workspaceId, machineId, entries, cache, doc, publish, subscribeWake, reply };
 }
-
-it('refreshes an observed history from the owner when encrypted subscriptions are unavailable', async () => {
-  const h = await cachedRecoveryFixture('encrypted-poll', 1);
-  const timers = controlledRefreshTimers();
-  const updated = { ...h.entries[0]!, items: [{ type: 'text' as const, text: 'owner update' }] };
-  let changed = false;
-  const data = createRemoteRoostSessionDataFactory({
-    workspaceId: h.workspaceId,
-    machineId: h.machineId,
-    incremental: true,
-    pollIntervalMs: 5000,
-    requestHistoryRead: async (_machine, _session, query) => {
-      if (query.kind !== 'readChanges') throw new Error('Expected a checkpoint read');
-      return h.reply(
-        changed ? 2 : 1,
-        changed
-          ? {
-              state: 'ready',
-              checkpoint: 'checkpoint-2',
-              ids: [updated.id],
-              bodies: { changed: [updated], suffix: [] },
-            }
-          : { state: 'ready', checkpoint: 'checkpoint-1', ids: [] }
-      ).responses[0]!;
-    },
-    requestHistoryWrite: async () => {
-      throw new Error('Unexpected write');
-    },
-  })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
-  const observer = data.history.observe(() => {});
-  try {
-    await observer.initial;
-    (await timers.next()).callback();
-    const poll = await timers.next();
-    expect(poll.delay).toBe(5000);
-    changed = true;
-    poll.callback();
-    await timers.next();
-    expect(await h.cache.readTurn(updated.id)).toMatchObject(updated);
-  } finally {
-    observer.unsubscribe();
-    data.dispose?.();
-    h.cache.dispose();
-    timers.restore();
-  }
-});
 
 it('renews an idle local subscription from the applied checkpoint and closes it with its observer', async () => {
   const h = await cachedRecoveryFixture('idle-subscription', 1);
@@ -3356,7 +3137,10 @@ it('rejects a late reset window after another tab advances the durable cache', a
         prior
       )
     ).toBe(false);
-    expect(await h.cache.getHead()).toMatchObject({ checkpoint: 'checkpoint-3', hasMoreOlder: false });
+    expect(await h.cache.getHead()).toMatchObject({
+      checkpoint: 'checkpoint-3',
+      hasMoreOlder: false,
+    });
     expect(await h.cache.readTurn(next.id)).toEqual(next);
   } finally {
     h.cache.dispose();
@@ -3369,7 +3153,10 @@ it('retries a timed-out changed turn and commits the exact repair despite a newe
   const repairTurnStarted = Promise.withResolvers<void>();
   const releaseRepairTurn = Promise.withResolvers<void>();
   const nextCommitted = Promise.withResolvers<void>();
-  const updatedFirst = { ...h.entries[0]!, items: [{ type: 'text' as const, text: 'rev-2-first' }] };
+  const updatedFirst = {
+    ...h.entries[0]!,
+    items: [{ type: 'text' as const, text: 'rev-2-first' }],
+  };
   const updatedSecond = {
     ...h.entries[1]!,
     items: [{ type: 'text' as const, text: 'rev-2-second' }],
@@ -3385,56 +3172,60 @@ it('retries a timed-out changed turn and commits the exact repair despite a newe
     ...h.reply(revision, result).responses[0]!,
     historyCount: 2,
   });
-  const data = createRemoteRoostSessionDataFactory({
+  const data = createLocalRoostSessionDataFactory({
     incremental: true,
     workspaceId: h.workspaceId,
     machineId: h.machineId,
-    requestHistoryRead: async (_owner, _session, query) => {
+    sendControl: async (request) => {
+      if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+      const { query } = request;
       if (query.kind === 'readChanges') {
         if (query.checkpoint === 'checkpoint-1') {
-          return reply(2, {
-            state: 'ready',
-            checkpoint: 'checkpoint-2',
-            ids: [h.entries[0]!.id, h.entries[1]!.id],
-          });
+          return {
+            ok: true,
+            responses: [
+              reply(2, {
+                state: 'ready',
+                checkpoint: 'checkpoint-2',
+                ids: [h.entries[0]!.id, h.entries[1]!.id],
+              }),
+            ],
+          };
         }
         expect(query.checkpoint).toBe('checkpoint-2');
-        return reply(3, {
-          state: 'ready',
-          checkpoint: 'checkpoint-3',
-          ids: [h.entries[1]!.id],
-          bodies: { changed: [newTail], suffix: [] },
-        });
+        return {
+          ok: true,
+          responses: [
+            reply(3, {
+              state: 'ready',
+              checkpoint: 'checkpoint-3',
+              ids: [h.entries[1]!.id],
+              bodies: { changed: [newTail], suffix: [] },
+            }),
+          ],
+        };
       }
       if (query.kind === 'readTurn' && query.atCheckpoint === 'checkpoint-2') {
         readTurnIds.push(query.turnId);
         if (readTurnIds.length === 2) {
           repairTurnStarted.resolve();
           await releaseRepairTurn.promise;
-          return {
-            ...reply(2, undefined),
-            success: false,
-            error: 'History request timed out',
-            rpcFailure: {
-              source: 'transport',
-              code: 'response_timeout',
-              requestId: 'timed-out-turn',
-              machineId: h.machineId,
-            },
-          };
+          throw new DOMException('History request timed out', 'TimeoutError');
         }
-        return reply(2, {
-          state: 'ready',
-          turn: query.turnId === h.entries[0]!.id ? updatedFirst : updatedSecond,
-        });
+        return {
+          ok: true,
+          responses: [
+            reply(2, {
+              state: 'ready',
+              turn: query.turnId === h.entries[0]!.id ? updatedFirst : updatedSecond,
+            }),
+          ],
+        };
       }
       if (query.kind === 'readTurn' && query.turnId === uncachedTurn.id && !query.atCheckpoint) {
-        return reply(3, { state: 'ready', turn: uncachedTurn });
+        return { ok: true, responses: [reply(3, { state: 'ready', turn: uncachedTurn })] };
       }
       throw new Error(`Unexpected ${query.kind}`);
-    },
-    requestHistoryWrite: async () => {
-      throw new Error('Unexpected write');
     },
   })({ sessionId: h.sessionId, doc: h.doc, backendKind: 'roost' });
   const observation = data.history.observe(() => {
@@ -3586,40 +3377,43 @@ it('clamps directory page requests to the RPC schema limit across acquireDirecto
   const total = 1150;
   const h = await cachedRecoveryFixture('page-limit-clamp', total, total - 40);
   const directLimits: number[] = [];
-  const makeRemote = (sessionId: SessionId) =>
-    createRemoteRoostSessionDataFactory({
+  const makeLocal = (sessionId: SessionId) =>
+    createLocalRoostSessionDataFactory({
       workspaceId: h.workspaceId,
       machineId: h.machineId,
-      requestHistoryRead: async (_owner, _session, query) => {
-        const parsed = SessionHistoryReadQuerySchema.parse(query);
+      sendControl: async (request) => {
+        if (request.type !== 'session/history-read') throw new Error('Unexpected write');
+        const parsed = SessionHistoryReadQuerySchema.parse(request.query);
         if (parsed.kind === 'readLatestPage' || parsed.kind === 'readOlderPage') {
           directLimits.push(parsed.limit);
           const end = parsed.kind === 'readLatestPage' ? total : Number(parsed.cursor);
           const start = Math.max(0, end - parsed.limit);
           return {
-            type: 'session/history-read_response',
-            success: true,
-            sessionId,
-            historyRevision: 1,
-            historyCount: total,
-            result: {
-              rows: h.entries
-                .slice(start, end)
-                .map((entry) => createRoostDirectoryRow(undefined, entry as never)),
-              hasMoreOlder: start > 0,
-              cursor: start > 0 ? String(start) : null,
-            },
-            pageTurns: h.entries.slice(start, end),
+            ok: true,
+            responses: [
+              {
+                type: 'session/history-read_response',
+                success: true,
+                sessionId,
+                historyRevision: 1,
+                historyCount: total,
+                result: {
+                  rows: h.entries
+                    .slice(start, end)
+                    .map((entry) => createRoostDirectoryRow(undefined, entry as never)),
+                  hasMoreOlder: start > 0,
+                  cursor: start > 0 ? String(start) : null,
+                },
+                pageTurns: h.entries.slice(start, end),
+              },
+            ],
           };
         }
         throw new Error(`Unexpected direct ${parsed.kind}`);
       },
-      requestHistoryWrite: async () => {
-        throw new Error('Unexpected write');
-      },
     })({ sessionId, doc: new LoroDoc(), backendKind: 'roost' });
-  const direct = makeRemote(`${h.sessionId}-direct` as SessionId);
-  const coldLatest = makeRemote(`${h.sessionId}-latest` as SessionId);
+  const direct = makeLocal(`${h.sessionId}-direct` as SessionId);
+  const coldLatest = makeLocal(`${h.sessionId}-latest` as SessionId);
   const view = createConversationViewFromReader(direct.history, {
     sessionId: h.sessionId,
     tailKeep: 0,

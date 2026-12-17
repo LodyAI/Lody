@@ -10,6 +10,7 @@ import type { MachineVisibilityAccess } from '@/hooks/use-visible-machine-metas'
 import {
   buildCloudMachineDisplayInfo,
   formatCloudMachineDisplayStateLabel,
+  formatCloudMachineProvisionStage,
   type CloudMachineDisplayInfo,
 } from '@/lib/cloud-machines';
 import {
@@ -270,7 +271,9 @@ function DetailedMachineTab({
   const { t } = useTranslation();
   const cloudDisplay = item.cloudDisplay;
   const statusText = cloudDisplay
-    ? formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)
+    ? cloudDisplay.displayState === 'provisioning'
+      ? formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)
+      : formatCloudMachineDisplayStateLabel(cloudDisplay.displayState, t)
     : item.isOnline
       ? t('workspace.machines.online', 'Online')
       : t('workspace.machines.offline', 'Offline');

@@ -8,7 +8,9 @@ import {
 } from 'lexical';
 import { registerPlainText } from '@lexical/plain-text';
 import { LoroDoc } from 'loro-crdt';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
@@ -23,8 +25,16 @@ import { bindLoroText } from '../src/components/today/editor/loro-lexical-bindin
 import { TodayDaySection } from '../src/components/today/today-day-section';
 import { TodayEditorContext } from '../src/components/today/editor/today-editor-context';
 import { TodayOutlineSurface } from '../src/components/today/today-view';
+import {
+  TodayMentionStatusMenu,
+  type TodayMentionStatusActions,
+} from '../src/components/today/today-mention-status-menu';
 import { SessionMentionDropLayer } from '../src/components/sessions/session-mention-drop-layer';
 import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import {
+  AuthenticatedConvexContext,
+  type AuthenticatedConvexContextValue,
+} from '../src/hooks/use-authenticated-convex';
 import type { TodayPageStoreCache } from '../src/providers/today-page-store-cache';
 import { createTodayPageStore } from '../src/lib/today/today-page-store';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -1290,6 +1300,138 @@ describe('Today day section opening', () => {
     act(() => root.unmount());
     container.remove();
     store.dispose();
+  });
+
+  it('drops and unregisters a day when it leaves the viewport so an evicted store cannot take drops or mask reopen failure', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+
+    let observerCallback: IntersectionObserverCallback | undefined;
+    const previousObserver = globalThis.IntersectionObserver;
+    class FakeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback) {
+        observerCallback = callback;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+      readonly root = null;
+      readonly rootMargin = '';
+      readonly thresholds = [];
+    }
+    globalThis.IntersectionObserver =
+      FakeIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    const date = '2026-11-19' as never;
+    const firstDoc = new LoroDoc();
+    openTodayOutline(firstDoc).insertFirst('first version');
+    const reopenedDoc = new LoroDoc();
+    openTodayOutline(reopenedDoc).insertFirst('reopened version');
+
+    let openCount = 0;
+    let rejectReopen: ((error: Error) => void) | null = null;
+    const unloaded: string[] = [];
+    const cache = createTodayPageStoreCache({
+      repo: {
+        openDoc: async () => {
+          openCount += 1;
+          if (openCount === 1) {
+            return { doc: firstDoc, joinRoom: async () => null };
+          }
+          if (openCount === 2) {
+            await new Promise<void>((_, reject) => {
+              rejectReopen = reject;
+            });
+          }
+          return { doc: reopenedDoc, joinRoom: async () => null };
+        },
+        isRegistered: async () => false,
+        upsertDocMeta: async () => {},
+        unloadDoc: async (id) => {
+          unloaded.push(id);
+        },
+        observeDocs: () => ({ docIds: [], unsubscribe: () => {} }),
+      },
+      releaseDelayMs: 60_000,
+      idleCap: 10,
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+    });
+
+    const controller = new TodayEditorController(cache);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const i18n = createTestI18n();
+    const setIntersecting = (isIntersecting: boolean) =>
+      act(async () => {
+        observerCallback?.(
+          [{ isIntersecting } as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        );
+      });
+
+    try {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(
+              TodayEditorContext.Provider,
+              { value: controller },
+              createElement(TodayDaySection, {
+                cache,
+                userId: 'u1',
+                date,
+                today: '2026-11-20' as never,
+                isTop: false,
+                onEmptyChange: () => {},
+              })
+            ),
+            i18n
+          )
+        )
+      );
+      expect(container.textContent).not.toContain('first version');
+
+      await setIntersecting(true);
+      expect(container.textContent).toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(true);
+
+      await setIntersecting(false);
+      expect(container.textContent).not.toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(false);
+
+      await cache.releaseIdle();
+      expect(unloaded).toEqual(['today-u1-2026-11-19']);
+
+      await setIntersecting(true);
+      expect(container.textContent).not.toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(false);
+
+      await act(async () => {
+        rejectReopen?.(new Error('storage offline'));
+      });
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toContain("Couldn't open this day.");
+      expect(container.textContent).not.toContain('first version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(false);
+
+      await act(async () => alert!.querySelector('button')!.click());
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain('reopened version');
+      expect((controller as unknown as { days: Map<string, unknown> }).days.has(date)).toBe(true);
+    } finally {
+      act(() => root.unmount());
+      controller.dispose();
+      await cache.disposeAll();
+      container.remove();
+      globalThis.IntersectionObserver = previousObserver;
+    }
   });
 });
 
@@ -2778,5 +2920,226 @@ describe('Today links and embeds', () => {
       'https://youtu.be/dQw4w9WgXcQ'
     );
     ctx.done();
+  });
+});
+
+describe('Today mention status menu', () => {
+  class MousePointerEvent extends MouseEvent {
+    readonly pointerType: string;
+    readonly pointerId = 1;
+    constructor(type: string, init: MouseEventInit & { pointerType?: string } = {}) {
+      super(type, init);
+      this.pointerType = init.pointerType ?? '';
+    }
+  }
+
+  it('keeps the Later submenu open when the pointer crosses from Later into the submenu', async () => {
+    vi.useFakeTimers();
+    const prevActEnv = (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
+      .IS_REACT_ACT_ENVIRONMENT;
+    (
+      globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
+    const prevPointerEvent = globalThis.PointerEvent;
+    Object.defineProperty(globalThis, 'PointerEvent', {
+      configurable: true,
+      value: MousePointerEvent,
+    });
+    const prevScrollIntoView = Element.prototype.scrollIntoView;
+    if (!Element.prototype.scrollIntoView) {
+      Element.prototype.scrollIntoView = () => {};
+    }
+
+    const container = document.createElement('div');
+    const anchor = document.createElement('button');
+    anchor.type = 'button';
+    container.append(anchor);
+    document.body.append(container);
+    const root = createRoot(container);
+
+    const snoozed: Array<{ sessionId: string; until: number }> = [];
+    const actions: TodayMentionStatusActions = {
+      markRead: () => {},
+      markUnread: () => {},
+      snooze: (sessionId, until) => {
+        snoozed.push({ sessionId, until });
+      },
+      settle: () => {},
+      moveToFocus: () => {},
+    };
+
+    const platform = createLocalPlatformProvider({
+      session: createStaticStore({
+        status: 'authenticated',
+        user: { id: 'u1', name: 'Test', email: 'test@lody.local' },
+      }),
+      workspaces: createStaticStore({
+        status: 'ready',
+        workspaces: [{ id: 'w1', slug: 'local', name: 'Local', role: 'owner' }],
+        activeWorkspaceId: 'w1',
+      }),
+    });
+
+    const jotai = createStore();
+    jotai.set(sessionMetaCacheAtom, {
+      [getSessionRoomId('s1')]: {
+        id: 's1',
+        title: 'Weekly review',
+        lastMessageAt: 1_000,
+        lastReadAt: 2_000,
+      } as never,
+    });
+    jotai.set(docMetaCacheReadyAtom, true);
+
+    const cache = {
+      acquire: async () => {
+        throw new Error('unused');
+      },
+      releaseRef: () => {},
+    } as unknown as TodayPageStoreCache;
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const controller = new TodayEditorController(cache);
+
+    const flush = async () => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+    };
+
+    const convexAuth: AuthenticatedConvexContextValue = {
+      isReady: false,
+      isAuthenticated: false,
+      isLoading: false,
+      authSessionId: null,
+      confirmedUnauthenticated: false,
+      isRecovering: false,
+      claimAutomaticCommand: () => false,
+      requestAuthRecovery: () => {},
+    };
+
+    try {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            createElement(
+              PlatformContext.Provider,
+              { value: platform },
+              createElement(
+                AuthenticatedConvexContext.Provider,
+                { value: convexAuth },
+                createElement(
+                  Provider,
+                  { store: jotai },
+                  createElement(
+                    TodayEditorContext.Provider,
+                    { value: controller },
+                    createElement(TodayMentionStatusMenu, { actions })
+                  )
+                )
+              )
+            ),
+            createTestI18n()
+          )
+        );
+      });
+
+      await act(async () => {
+        controller.onMentionMenu?.('s1', anchor);
+      });
+      await flush();
+
+      const outerMenu = document.querySelector<HTMLElement>('[role="menu"]');
+      expect(outerMenu).not.toBeNull();
+      const laterRow = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes('Later')
+      );
+      expect(laterRow).toBeDefined();
+
+      // Open the Later submenu by hovering the Later row.
+      await act(async () => {
+        outerMenu!.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+        laterRow!.dispatchEvent(
+          new MousePointerEvent('pointerenter', { bubbles: true, pointerType: 'mouse' })
+        );
+        laterRow!.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
+        laterRow!.dispatchEvent(
+          new MousePointerEvent('pointermove', { bubbles: true, pointerType: 'mouse' })
+        );
+        laterRow!.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
+      });
+      await flush();
+
+      const menus = [...document.querySelectorAll<HTMLElement>('[role="menu"]')];
+      expect(menus).toHaveLength(2);
+      const submenu = menus[1]!;
+      const submenuPositioner = submenu.parentElement!;
+      const oneHourRow = [...submenu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (el) => el.textContent?.includes('In 1 hour')
+      );
+      expect(oneHourRow).toBeDefined();
+
+      // Give the Later trigger and submenu realistic side-by-side rects (4px gap)
+      // so safePolygon checks the exact horizontal crossing into the submenu.
+      laterRow!.getBoundingClientRect = () => new DOMRect(139, 116, 192, 28);
+      submenuPositioner.getBoundingClientRect = () => new DOMRect(335, 116, 200, 157);
+      submenu.getBoundingClientRect = () => new DOMRect(335, 116, 200, 157);
+
+      // Leaving Later toward the submenu blurs Later back to the outer menu popup
+      // (Base UI's useListNavigation onPointerLeave) while the pointer enters the 4px gap.
+      // Without a FloatingTree parent node ID on the outer menu, FloatingFocusManager
+      // treats the outer menu popup as unrelated and closes the submenu on focus-out.
+      await act(async () => {
+        laterRow!.focus();
+        laterRow!.dispatchEvent(
+          new MousePointerEvent('pointerleave', {
+            bubbles: false,
+            pointerType: 'mouse',
+            clientX: 333,
+            clientY: 130,
+          })
+        );
+        outerMenu!.focus();
+        laterRow!.dispatchEvent(
+          new MouseEvent('mouseleave', {
+            bubbles: false,
+            clientX: 333,
+            clientY: 130,
+            relatedTarget: outerMenu!.parentElement,
+          })
+        );
+      });
+      await flush();
+
+      expect(submenu.hasAttribute('data-open')).toBe(true);
+      expect(document.querySelectorAll('[role="menu"]')).toHaveLength(2);
+
+      // Selecting a preset inside the submenu snoozes the conversation and closes both menus.
+      await act(async () => {
+        oneHourRow!.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })
+        );
+      });
+      await flush();
+
+      expect(snoozed).toHaveLength(1);
+      expect(snoozed[0]?.sessionId).toBe('s1');
+      expect(document.querySelectorAll('[role="menu"]')).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      controller.dispose();
+      container.remove();
+      Object.defineProperty(globalThis, 'PointerEvent', {
+        configurable: true,
+        value: prevPointerEvent,
+      });
+      (
+        globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+      ).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+      Element.prototype.scrollIntoView = prevScrollIntoView;
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // The embedded CLI bundle (resources/cli/index.js) keeps native addons external
 // so the packaged app must ship those packages plus their runtime require-chain
@@ -43,7 +44,6 @@ const CLI_RUNTIME_PACKAGE_CHAIN = [
   { name: '@lydell/node-pty', from: 'cli' },
   // tinypool drives the diff line-count worker pool; it stays external because it
   // resolves its own entry/worker.js relative to its package dir. Pure JS, no deps.
-  { name: '@lody/plugin-sdk', from: 'cli' },
   { name: 'esbuild', from: 'cli' },
   { name: 'zod', from: 'cli' },
   { name: 'tinypool', from: 'cli' }
@@ -400,7 +400,7 @@ function loadEsbuild(sourceRoot) {
 }
 
 function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
-  const required = ['stdio-cli.js', 'acp-service.js', 'managed-worker.js', 'index.js']
+  const required = ['stdio-cli.js', 'acp-service.js', 'index.js']
   const entryPoints = {}
   for (const file of required) {
     const fullPath = path.join(sorbetDir, 'dist', file)
@@ -430,21 +430,158 @@ function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
     }
   }
 
-  const picaDir = resolveInstalledPackageDir('@earendil-works/pi-coding-agent', sorbetDir)
-  const resizeWorkerPath = picaDir && path.join(picaDir, 'dist', 'utils', 'image-resize-worker.js')
-  if (resizeWorkerPath && fs.existsSync(resizeWorkerPath)) {
-    entryPoints['image-resize-worker'] = resizeWorkerPath
+  return { entryPoints }
+}
+
+const JS_IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
+const SORBET_SINGLETON_PACKAGES = new Set(['@earendil-works/pi-ai', 'openai', 'undici'])
+const SORBET_DUPLICATE_CHUNK_MIN_BYTES = 4096
+
+function isCommonJsFile(filePath) {
+  if (filePath.endsWith('.cjs')) return true
+  if (filePath.endsWith('.mjs')) return false
+  if (!filePath.endsWith('.js')) return false
+  let dir = path.dirname(filePath)
+  while (true) {
+    const manifestPath = path.join(dir, 'package.json')
+    if (fs.existsSync(manifestPath)) {
+      return JSON.parse(fs.readFileSync(manifestPath, 'utf8')).type !== 'module'
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) return true
+    dir = parent
+  }
+}
+
+function discoverCjsNamedExports(realPath, cache) {
+  if (cache.has(realPath)) return cache.get(realPath)
+  const probe = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      'const mod = await import(process.argv[1]); process.stdout.write(JSON.stringify(Object.keys(mod)));',
+      pathToFileURL(realPath).href
+    ],
+    { encoding: 'utf8', timeout: 15000 }
+  )
+  if (probe.error || probe.status !== 0) {
+    const detail = [probe.error?.message, probe.stderr, probe.stdout].filter(Boolean).join('\n')
+    throw new Error(`Failed to inspect CJS dynamic-import exports for ${realPath}:\n${detail}`)
+  }
+  const names = JSON.parse(probe.stdout).filter(
+    (name) =>
+      name !== 'default' &&
+      name !== 'module.exports' &&
+      name !== '__esModule' &&
+      JS_IDENTIFIER_PATTERN.test(name)
+  )
+  cache.set(realPath, names)
+  return names
+}
+
+function createCjsDynamicImportInteropPlugin() {
+  const exportsCache = new Map()
+  return {
+    name: 'sorbet-cjs-dynamic-import-interop',
+    setup(build) {
+      build.onResolve({ filter: /.*/ }, async (args) => {
+        if (args.kind !== 'dynamic-import') return null
+        if (args.pluginData?.cjsInterop) return null
+        const resolved = await build.resolve(args.path, {
+          kind: 'dynamic-import',
+          resolveDir: args.resolveDir,
+          importer: args.importer,
+          pluginData: { ...args.pluginData, cjsInterop: true }
+        })
+        if (resolved.errors.length > 0 || resolved.external || !resolved.path) return null
+        if (!isCommonJsFile(resolved.path)) return null
+        return {
+          path: `${resolved.path}?cjs-dyn-interop.mjs`,
+          namespace: 'cjs-dyn-interop',
+          pluginData: { realPath: resolved.path }
+        }
+      })
+      build.onLoad({ filter: /.*/, namespace: 'cjs-dyn-interop' }, (args) => {
+        const realPath = args.pluginData.realPath
+        const names = discoverCjsNamedExports(realPath, exportsCache)
+        const lines = [
+          `import * as __ns from ${JSON.stringify(realPath)};`,
+          'export default ("default" in __ns && __ns.default !== void 0 ? __ns.default : __ns);',
+          ...names.map((name) => `export const ${name} = __ns[${JSON.stringify(name)}];`)
+        ]
+        return { contents: lines.join('\n'), loader: 'js', resolveDir: path.dirname(realPath) }
+      })
+    }
+  }
+}
+
+function assertSorbetBundleMetafile(metafile, outDistDir) {
+  for (const info of Object.values(metafile.outputs)) {
+    for (const imp of info.imports) {
+      if (imp.kind !== 'dynamic-import' || imp.external) continue
+      const target = metafile.outputs[imp.path]
+      const entryPoint = target?.entryPoint
+      if (entryPoint && metafile.inputs[entryPoint]?.format === 'cjs') {
+        throw new Error(
+          `[sorbet] unwrapped CJS dynamic-import chunk ${path.basename(imp.path)} (${entryPoint}) loses named exports under esbuild ESM splitting`
+        )
+      }
+    }
   }
 
-  return { entryPoints, picaDir }
+  const packageRoots = new Map()
+  for (const inputPath of Object.keys(metafile.inputs)) {
+    if (inputPath.includes(':') && !/^[A-Za-z]:[\\/]/u.test(inputPath)) continue
+    const normalized = inputPath.replaceAll('\\', '/')
+    const match = normalized.match(/^(.*\/node_modules\/(@[^/]+\/[^/]+|[^/]+))\//u)
+    if (!match) continue
+    const [, pkgRoot, pkgName] = match
+    if (!SORBET_SINGLETON_PACKAGES.has(pkgName)) continue
+    let roots = packageRoots.get(pkgName)
+    if (!roots) {
+      roots = new Set()
+      packageRoots.set(pkgName, roots)
+    }
+    roots.add(pkgRoot)
+  }
+  for (const [pkgName, roots] of packageRoots) {
+    if (roots.size > 1) {
+      throw new Error(
+        `[sorbet] duplicate physical instances of ${pkgName} in esbuild graph (${roots.size}):\n  ${[...roots].join('\n  ')}`
+      )
+    }
+  }
+
+  const chunksByHash = new Map()
+  for (const entry of fs.readdirSync(outDistDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.js')) continue
+    const filePath = path.join(outDistDir, entry.name)
+    const content = fs.readFileSync(filePath)
+    if (content.length < SORBET_DUPLICATE_CHUNK_MIN_BYTES) continue
+    const digest = createHash('sha256').update(content).digest('hex')
+    let group = chunksByHash.get(digest)
+    if (!group) {
+      group = []
+      chunksByHash.set(digest, group)
+    }
+    group.push({ name: entry.name, size: content.length })
+  }
+  const duplicateGroups = [...chunksByHash.values()].filter((group) => group.length > 1)
+  if (duplicateGroups.length > 0) {
+    const summary = duplicateGroups
+      .map((group) => `${group.map((item) => item.name).join(' == ')} (${group[0].size} bytes)`)
+      .join('; ')
+    throw new Error(`[sorbet] duplicate bundled output chunks detected: ${summary}`)
+  }
 }
 
 /**
  * Bundles `@sorbetai/acp` entrypoints with esbuild and stages only the minimal
- * external packages (`effect`, bundled `@anthropic-ai/sandbox-runtime`,
- * `@silvia-odwyer/photon-node`, and `quickjs-wasi`) as dereferenced real files.
+ * external packages (`effect`, bundled `@anthropic-ai/sandbox-runtime`, and
+ * `@silvia-odwyer/photon-node`) as dereferenced real files.
  */
-export function stageSorbetRuntimePackage(
+export async function stageSorbetRuntimePackage(
   sourceRoot = cliAppRoot,
   destinationRoot = stagedNodeModulesDir
 ) {
@@ -472,6 +609,8 @@ export function stageSorbetRuntimePackage(
       fs.copyFileSync(path.join(srcDistDir, entry.name), path.join(outDistDir, entry.name))
     }
   }
+
+  copyFileIfPresent(path.join(srcDistDir, 'build-id'), path.join(outDistDir, 'build-id'))
 
   // Standalone `node:*` worker with a dead `./koffi-ZW8Bi2Jc.js` dynamic import that fails bundling.
   const fsWorkerSrc = path.join(srcDistDir, 'filesystem-worker.js')
@@ -505,8 +644,8 @@ export function stageSorbetRuntimePackage(
     throw new Error('@sorbetai/acp staged plugin/codemode.js is missing')
   }
 
-  const { entryPoints, picaDir } = collectSorbetEntryPoints(sorbetDir, sorbetPkg)
-  esbuild.buildSync({
+  const { entryPoints } = collectSorbetEntryPoints(sorbetDir, sorbetPkg)
+  const buildResult = await esbuild.build({
     entryPoints,
     outdir: outDistDir,
     bundle: true,
@@ -515,17 +654,20 @@ export function stageSorbetRuntimePackage(
     platform: 'node',
     target: 'node22',
     minify: true,
+    metafile: true,
     define: { PI_BUNDLED_NODE: 'true' },
     external: [
       'effect',
       'effect/*',
       'typescript',
+      '@earendil-works/pi-coding-agent',
+      '@earendil-works/pi-coding-agent/*',
+      '@earendil-works/pi-tui',
+      '@earendil-works/pi-tui/*',
       'esbuild',
       '@esbuild/*',
       '@anthropic-ai/sandbox-runtime',
       '@silvia-odwyer/photon-node',
-      'quickjs-wasi',
-      'quickjs-wasi/*',
       '@sorbetai/acp-*',
       '@koromix/*',
       'koffi',
@@ -537,23 +679,10 @@ export function stageSorbetRuntimePackage(
     banner: {
       js: 'import { createRequire as __sorbetCreateRequire } from "node:module"; const require = __sorbetCreateRequire(import.meta.url);'
     },
+    plugins: [createCjsDynamicImportInteropPlugin()],
     logLevel: 'warning'
   })
-
-  const codemodeWorkerSrc =
-    picaDir && path.join(picaDir, 'dist', 'extensions', 'codemode', 'worker.js')
-  if (codemodeWorkerSrc && fs.existsSync(codemodeWorkerSrc)) {
-    esbuild.buildSync({
-      entryPoints: [codemodeWorkerSrc],
-      outfile: path.join(outDistDir, 'codemode-worker.js'),
-      bundle: true,
-      format: 'esm',
-      platform: 'node',
-      target: 'node22',
-      minify: true,
-      logLevel: 'warning'
-    })
-  }
+  assertSorbetBundleMetafile(buildResult.metafile, outDistDir)
 
   // Keep `effect` external so NodePluginPackageLoader resolves one shared plugin instance.
   const effectDir = resolveInstalledPackageDir('effect', sorbetDir)
@@ -604,31 +733,6 @@ export function stageSorbetRuntimePackage(
     fs.copyFileSync(path.join(photonDir, file), path.join(outPhotonDir, file))
   }
   copyFileIfPresent(path.join(photonDir, 'LICENSE'), path.join(outPhotonDir, 'LICENSE'))
-
-  const qjsDir =
-    (picaDir ? resolveInstalledPackageDir('quickjs-wasi', picaDir) : undefined) ??
-    resolveInstalledPackageDir('quickjs-wasi', sorbetDir)
-  if (qjsDir) {
-    const qjsWasm = path.join(qjsDir, 'quickjs.wasm')
-    if (!fs.existsSync(qjsWasm)) {
-      throw new Error(`Missing quickjs.wasm in ${qjsDir}`)
-    }
-    const outQjsDir = path.join(outNmDir, 'quickjs-wasi')
-    fs.mkdirSync(outQjsDir, { recursive: true })
-    fs.copyFileSync(path.join(qjsDir, 'package.json'), path.join(outQjsDir, 'package.json'))
-    fs.copyFileSync(qjsWasm, path.join(outQjsDir, 'quickjs.wasm'))
-    copyFileIfPresent(path.join(qjsDir, 'LICENSE'), path.join(outQjsDir, 'LICENSE'))
-    for (const subDir of ['dist', 'extensions']) {
-      const subSrc = path.join(qjsDir, subDir)
-      if (fs.existsSync(subSrc)) {
-        copyDirDereferenced(
-          subSrc,
-          path.join(outQjsDir, subDir),
-          (file) => !PRUNED_CLOSURE_FILE_PATTERN.test(path.basename(file))
-        )
-      }
-    }
-  }
 }
 
 function clearStagedSorbetConnectors(scopeDir, keepName) {
@@ -755,9 +859,9 @@ export function installSorbetTargetBinaries(
   }
 }
 
-export function stageCliRuntimePackages() {
+export async function stageCliRuntimePackages() {
   fs.rmSync(stagedNodeModulesDir, { recursive: true, force: true })
-  stageSorbetRuntimePackage(cliAppRoot, stagedNodeModulesDir)
+  await stageSorbetRuntimePackage(cliAppRoot, stagedNodeModulesDir)
   const resolvedDirs = { cli: cliAppRoot }
   for (const { name, from, entry } of CLI_RUNTIME_PACKAGE_CHAIN) {
     const fromDir = resolvePackageDir(name, resolvedDirs[from], entry)

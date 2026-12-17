@@ -324,12 +324,44 @@ export const MachineOnly: Story = {
 export const MachineWithContext: Story = { args: { machine: LOCAL_MACHINE } };
 
 export const MachineDetails: Story = {
-  args: { machine: { ...LOCAL_MACHINE, isOwn: false, ownerName: 'Maya Chen' } },
+  args: {
+    machine: {
+      ...LOCAL_MACHINE,
+      isOwn: false,
+      ownerName: 'Maya Chen',
+      resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
+    },
+  },
   globals: { locale: 'en' },
   play: async ({ canvasElement }) => {
     await userEvent.click(
       await within(canvasElement).findByRole('button', {
         name: 'Machine details: MacBook-Pro.local',
+      })
+    );
+  },
+};
+
+export const CloudMachineDetails: Story = {
+  args: {
+    machine: {
+      machineId: 'story-cloud-machine' as SessionMachineInfo['machineId'],
+      name: 'Lody Cloud Machine',
+      isOwn: true,
+      onlineStatus: 'online',
+      cloud: {
+        shape: 'b-16',
+        region: 'ap-southeast-1',
+        displayState: 'awake',
+        provisionStage: null,
+      },
+      resources: { cp: 340, cc: 16, mu: 184, mt: 320, df: 4120, dt: 10240 },
+    },
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', {
+        name: /Lody Cloud Machine/,
       })
     );
   },

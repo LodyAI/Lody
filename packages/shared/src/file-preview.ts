@@ -26,7 +26,9 @@ import { z } from 'zod';
 export const FILE_PREVIEW_PROTOCOL_VERSION = 3;
 
 /**
- * Byte budgets for one preview response.
+ * Wire ceilings for one preview response. The machine further limits remote
+ * binary reads to 2 MiB without a confirmed paid plan. A capable paid viewer
+ * can request larger originals separately through file/download-chunk.
  *
  * `maxTextBytes` matches the Code Collab raw-text ceiling so a file that opens
  * in the editor also previews. `maxBinaryBytes` is smaller on purpose: binary
@@ -58,6 +60,26 @@ export const FILE_PREVIEW_V3_LIMITS = {
   maxCompressedBytes: 1024 * 1024,
 } as const;
 export type FilePreviewV3Limits = typeof FILE_PREVIEW_V3_LIMITS;
+
+const audioTypes = new Map(
+  Object.entries({
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    flac: 'audio/flac',
+    ogg: 'audio/ogg',
+    oga: 'audio/ogg',
+    opus: 'audio/ogg; codecs=opus',
+    weba: 'audio/webm',
+  })
+);
+
+/** Audio previews are binary even when the sniff window contains valid UTF-8. */
+export function getAudioMimeTypeForPath(path: string): string | undefined {
+  const extension = /\.([^./\\]+)$/u.exec(path)?.[1]?.toLowerCase();
+  return extension ? audioTypes.get(extension) : undefined;
+}
 
 export const FilePreviewV3DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
 export type FilePreviewV3Digest = z.infer<typeof FilePreviewV3DigestSchema>;

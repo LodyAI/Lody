@@ -88,22 +88,48 @@ function convertNode(node: AstNode): UiNode | undefined {
   }
 }
 
-/** JSX text rules: drop lines that are all whitespace, collapse the rest. */
+/**
+ * Standard JSX literal child whitespace normalization (React/Babel
+ * `cleanJSXElementLiteralChild`): tabs become spaces, leading spaces on lines
+ * after a newline and trailing spaces on lines before a newline are trimmed,
+ * empty lines drop, and remaining lines join with a single space. Inline
+ * spaces on a single line (e.g. around `{expr}`) are preserved.
+ */
+export function cleanJsxText(raw: string): string | undefined {
+  const lines = raw.split(/\r\n|\n|\r/);
+  let lastNonEmptyLine = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (/[^ \t]/.test(lines[i])) {
+      lastNonEmptyLine = i;
+    }
+  }
+  let out = '';
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].replace(/\t/g, ' ');
+    if (i > 0) line = line.replace(/^ +/, '');
+    if (i < lines.length - 1) line = line.replace(/ +$/, '');
+    if (line) {
+      if (i !== lastNonEmptyLine) line += ' ';
+      out += line;
+    }
+  }
+  return out === '' ? undefined : out;
+}
+
 export function convertText(raw: string): UiText | undefined {
-  const lines = raw.split('\n').map((line) => line.trim());
-  const text = lines.filter((line) => line !== '').join(' ');
-  if (text === '') return undefined;
+  const text = cleanJsxText(raw);
+  if (text === undefined) return undefined;
   return { kind: 'text', parts: [text] };
 }
 
-function nameOf(node: AstNode): string {
+export function jsxName(node: AstNode): string {
   switch (node.type) {
     case 'JSXIdentifier':
       return node.name as string;
     case 'JSXMemberExpression':
-      return `${nameOf(node.object as AstNode)}.${nameOf(node.property as AstNode)}`;
+      return `${jsxName(node.object as AstNode)}.${jsxName(node.property as AstNode)}`;
     case 'JSXNamespacedName':
-      return `${nameOf(node.namespace as AstNode)}:${nameOf(node.name as AstNode)}`;
+      return `${jsxName(node.namespace as AstNode)}:${jsxName(node.name as AstNode)}`;
     default:
       return 'unknown';
   }
@@ -121,7 +147,7 @@ function convertElement(node: AstNode): UiElement {
       });
       continue;
     }
-    const name = nameOf(attr.name as AstNode);
+    const name = jsxName(attr.name as AstNode);
     const value = attr.value as AstNode | null;
     if (value === null) {
       props.push({ name, value: { kind: 'literal', value: true } });
@@ -134,10 +160,12 @@ function convertElement(node: AstNode): UiElement {
       } else {
         props.push({ name, value: { kind: 'expr', node: expr } });
       }
+    } else if (value.type === 'JSXElement' || value.type === 'JSXFragment') {
+      props.push({ name, value: { kind: 'expr', node: value } });
     } else {
       throw new GenuiError('jsx', `unsupported attribute value on '${name}'`, value.start);
     }
   }
   const children = convertChildren((node.children as AstNode[]) ?? []);
-  return { kind: 'element', tag: nameOf(opening.name as AstNode), props, children };
+  return { kind: 'element', tag: jsxName(opening.name as AstNode), props, children };
 }

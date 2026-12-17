@@ -1,0 +1,1657 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { StoreError } from '@loro-dev/roost';
+import {
+  RoostCloudHistoryRequestError,
+  RoostCloudHistoryTransportError,
+  type MachineId,
+  type RoostHistorySyncState,
+  type SessionId,
+} from '@lody/shared';
+import {
+  createRoostDirectoryRow,
+  type RemoteSessionDocPort,
+  type SessionDataChange,
+  type SessionEntry,
+  type SessionHistoryDirectoryPage,
+  type SessionTurn,
+} from '@lody/shared/session-data';
+import { createNativeRemoteSessionStore } from './native-remote-session-store';
+import {
+  createRendererNativeRoostPort,
+  isRendererNativeRoostSupported,
+  type RendererNativeRoostPort,
+} from './native-workspace-meta';
+import { createManagedStoreCache } from './store-ref-tracker';
+import { awaitNativeSessionReaderMetadata } from './create-workspace-runtime';
+
+function createFakeControlPort(): RemoteSessionDocPort {
+  const roots: Record<string, unknown> = {
+    session: { id: 'sess-1' },
+    mq: [],
+    humanInputReceipts: {},
+  };
+  return {
+    readListFields: async () => ({ len: 0, start: 0, rows: [], roomTxId: 1 }),
+    readPathAt: async (path) => ({
+      value: path.length === 1 ? roots[String(path[0])] : undefined,
+      roomTxId: 1,
+    }),
+    readPath: async (path) => (path.length === 1 ? roots[String(path[0])] : undefined),
+    applyPatch: async () => ({ frontiers: [] }),
+    observePaths: (listener) => {
+      queueMicrotask(() => listener({ kind: 'reset' }));
+      return { ready: Promise.resolve(), close: () => {} };
+    },
+  };
+}
+
+function createFakeRoostPort(initialTurns: SessionEntry[]) {
+  const turns = [...initialTurns];
+  const listeners = new Set<(change: SessionDataChange) => void>();
+  let openObservations = 0;
+  const syncCalls: Array<{ pullOnly?: boolean; timeoutMs?: number }> = [];
+  const acceptedEntries: SessionTurn[] = [];
+
+  const port: RendererNativeRoostPort = {
+    readPage: async ({ limit }): Promise<SessionHistoryDirectoryPage> => {
+      const slice = turns.slice(-limit);
+      return {
+        rows: slice.map((entry) => createRoostDirectoryRow(undefined, entry)),
+        hasMoreOlder: turns.length > slice.length,
+        cursor: turns.length > slice.length ? `id:${slice[0]!.id}` : null,
+      };
+    },
+    readTurns: async (turnIds) =>
+      turnIds.map((id) => {
+        const found = turns.find((entry) => entry.id === id);
+        return found
+          ? { state: 'ready' as const, turn: structuredClone(found) as SessionTurn }
+          : { state: 'missing' as const };
+      }),
+    readSnapshot: async () => structuredClone(turns),
+    readMetadata: async () => [],
+    count: async () => turns.length,
+    compareTurnOrder: async (left, right) => {
+      const a = turns.findIndex((entry) => entry.id === left);
+      const b = turns.findIndex((entry) => entry.id === right);
+      if (a < 0 || b < 0) return null;
+      return a < b ? -1 : a > b ? 1 : 0;
+    },
+    readTurnOutput: async (userTurnId) =>
+      turns.filter((entry) => entry.id === userTurnId || entry.userTurnId === userTurnId),
+    acceptUserTurn: async (entry) => {
+      acceptedEntries.push(entry);
+      turns.push(entry as SessionEntry);
+      for (const listener of listeners) listener({ kind: 'structure', ids: [entry.id] });
+      return { turnId: entry.id, active: true };
+    },
+    lookupUserTurn: async (entry) => {
+      const exists = turns.some((item) => item.id === entry.id);
+      return exists
+        ? { status: 'accepted', turnId: entry.id, active: true }
+        : { status: 'unobserved' };
+    },
+    replaceTurn: async (turnId, turn) => {
+      const idx = turns.findIndex((item) => item.id === turnId);
+      if (idx >= 0) turns[idx] = turn as SessionEntry;
+      for (const listener of listeners) listener({ kind: 'changed', ids: [turnId] });
+    },
+    respondPermission: async () => true,
+    sync: async (options) => {
+      syncCalls.push(options ?? {});
+      return true;
+    },
+    syncState: async () => ({ source: 'streams', phase: 'ready' }),
+    observe: (listener) => {
+      openObservations += 1;
+      listeners.add(listener);
+      return {
+        ready: Promise.resolve(),
+        close: () => {
+          if (listeners.delete(listener)) openObservations -= 1;
+        },
+      };
+    },
+  };
+
+  return {
+    port,
+    syncCalls,
+    acceptedEntries,
+    getOpenObservations: () => openObservations,
+    pushRemoteTurn: (entry: SessionEntry) => {
+      turns.push(entry);
+      for (const listener of listeners) listener({ kind: 'structure', ids: [entry.id] });
+    },
+  };
+}
+
+function createFakeIpcBridge() {
+  const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+  const invokeCalls: Array<{ channel: string; args: unknown[] }> = [];
+  let invokeImpl: (channel: string, ...args: unknown[]) => Promise<unknown> = async () => undefined;
+
+  const ipc = {
+    nativeWorkspaceMeta: true,
+    invoke: (channel: string, ...args: unknown[]) => {
+      invokeCalls.push({ channel, args });
+      return invokeImpl(channel, ...args);
+    },
+    on: (channel: string, handler: (payload: unknown) => void) => {
+      let set = eventHandlers.get(channel);
+      if (!set) {
+        set = new Set();
+        eventHandlers.set(channel, set);
+      }
+      set.add(handler);
+      return () => {
+        set?.delete(handler);
+      };
+    },
+    send: () => {},
+  };
+
+  return {
+    ipc,
+    invokeCalls,
+    setInvoke: (fn: (channel: string, ...args: unknown[]) => Promise<unknown>) => {
+      invokeImpl = fn;
+    },
+    emit: (channel: string, payload: unknown) => {
+      for (const handler of [...(eventHandlers.get(channel) ?? [])]) {
+        handler(payload);
+      }
+    },
+    listenerCount: (channel: string) => eventHandlers.get(channel)?.size ?? 0,
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('createRendererNativeRoostPort', () => {
+  const originalWindow = globalThis.window;
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, 'window', {
+      value: originalWindow,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  it('rejects ready immediately on close() while roostObserve is in flight and releases cleanly when IPC settles', async () => {
+    const bridge = createFakeIpcBridge();
+    let resolveObserve!: () => void;
+    let capturedObservationId = '';
+    bridge.setInvoke((channel, arg) => {
+      if (channel === 'nativeWorkspaceMeta.roostObserve') {
+        capturedObservationId = (arg as { observationId: string }).observationId;
+        return new Promise<void>((resolve) => {
+          resolveObserve = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { ipc: bridge.ipc },
+      configurable: true,
+      writable: true,
+    });
+
+    const port = createRendererNativeRoostPort('ws-1', 'sess-inflight-close' as SessionId);
+    const changes: SessionDataChange[] = [];
+    const onInvalidated = vi.fn();
+    const obs = port.observe((change) => changes.push(change), onInvalidated);
+    const readPageSpy = vi.fn();
+    const chained = obs.ready.then(() => readPageSpy());
+
+    obs.close();
+
+    await expect(obs.ready).rejects.toThrow('native_roost_observation_closed');
+    await expect(chained).rejects.toThrow('native_roost_observation_closed');
+    expect(readPageSpy).not.toHaveBeenCalled();
+    expect(bridge.listenerCount('nativeWorkspaceMeta.roost')).toBe(0);
+    expect(
+      bridge.invokeCalls.filter((call) => call.channel === 'nativeWorkspaceMeta.release').length
+    ).toBe(1);
+
+    resolveObserve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      bridge.invokeCalls.filter((call) => call.channel === 'nativeWorkspaceMeta.release').length
+    ).toBe(2);
+    expect(onInvalidated).not.toHaveBeenCalled();
+
+    bridge.emit('nativeWorkspaceMeta.roost', {
+      observationId: capturedObservationId,
+      change: { kind: 'structure' },
+    });
+    expect(changes).toEqual([]);
+  });
+
+  it('handles invalidated IPC arriving before roostObserve resolves without issuing downstream readPage', async () => {
+    const bridge = createFakeIpcBridge();
+    let resolveObserve!: () => void;
+    let capturedObservationId = '';
+    bridge.setInvoke((channel, arg) => {
+      if (channel === 'nativeWorkspaceMeta.roostObserve') {
+        capturedObservationId = (arg as { observationId: string }).observationId;
+        return new Promise<void>((resolve) => {
+          resolveObserve = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { ipc: bridge.ipc },
+      configurable: true,
+      writable: true,
+    });
+
+    const port = createRendererNativeRoostPort('ws-1', 'sess-invalid-before-ready' as SessionId);
+    const onInvalidated = vi.fn();
+    const obs = port.observe(() => {}, onInvalidated);
+    const readPageSpy = vi.fn();
+    const chained = obs.ready.then(() => readPageSpy());
+
+    bridge.emit('nativeWorkspaceMeta.roost', {
+      observationId: capturedObservationId,
+      invalidated: true,
+    });
+    expect(onInvalidated).not.toHaveBeenCalled();
+
+    resolveObserve();
+    await expect(obs.ready).rejects.toThrow('native_roost_observation_invalidated');
+    await expect(chained).rejects.toThrow('native_roost_observation_invalidated');
+    expect(onInvalidated).toHaveBeenCalledOnce();
+    expect(readPageSpy).not.toHaveBeenCalled();
+  });
+
+  it('chunks readTurns by 256, checks roostSupported, and translates conflict/transport errors', async () => {
+    const bridge = createFakeIpcBridge();
+    const chunkSizes: number[] = [];
+    bridge.setInvoke(async (channel, arg) => {
+      if (channel === 'nativeWorkspaceMeta.roostSupported') return true;
+      if (channel === 'nativeWorkspaceMeta.roostReadTurns') {
+        const ids = (arg as { turnIds: string[] }).turnIds;
+        chunkSizes.push(ids.length);
+        return ids.map(() => ({ state: 'missing' as const }));
+      }
+      if (channel === 'nativeWorkspaceMeta.roostReplaceTurn') {
+        throw new Error('native_roost_conflict: concurrent write');
+      }
+      if (channel === 'nativeWorkspaceMeta.roostLookupUserTurn') {
+        throw new Error('native_roost_transport_unavailable');
+      }
+      return undefined;
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { ipc: bridge.ipc },
+      configurable: true,
+      writable: true,
+    });
+
+    expect(await isRendererNativeRoostSupported('ws-1')).toBe(true);
+    const port = createRendererNativeRoostPort('ws-1', 'sess-chunk' as SessionId);
+    const ids = Array.from({ length: 600 }, (_, i) => `t-${i}`);
+    const results = await port.readTurns(ids);
+    expect(results).toHaveLength(600);
+    expect(chunkSizes).toEqual([256, 256, 88]);
+
+    await expect(port.replaceTurn('t-1', {} as SessionTurn)).rejects.toBeInstanceOf(StoreError);
+    await expect(port.lookupUserTurn({} as SessionTurn)).rejects.toBeInstanceOf(
+      RoostCloudHistoryTransportError
+    );
+  });
+});
+
+describe('createNativeRemoteSessionStore (roost)', () => {
+  it('routes history, inputAcceptance, snapshots, and live changes through native Roost port without IndexedDB', async () => {
+    const u1 = {
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'first' }],
+    } as SessionEntry;
+    const fake = createFakeRoostPort([u1]);
+    let isLocal = true;
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-1' as SessionId,
+      roomId: 'session-sess-1',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-1' as MachineId,
+      isLocalTarget: () => isLocal,
+      controlPort: createFakeControlPort(),
+      roostPort: fake.port,
+    });
+
+    expect(store.historyBackend).toBe('roost');
+    expect(store.sessionData.inputAcceptance?.targetMachineId).toBe('machine-1');
+    expect(store.getHistorySync?.()).toEqual({ source: 'streams', phase: 'ready' });
+
+    const u2 = {
+      id: 'u-2',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:02.000Z',
+      items: [{ type: 'text', text: 'second local' }],
+    } as SessionTurn;
+    const localReceipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!(u2);
+    expect(localReceipt.status).toBe('accepted');
+    if (localReceipt.status === 'accepted') {
+      expect(localReceipt.localReplica).toBe(true);
+      expect(await localReceipt.waitForUploadAck?.(2_000)).toBe(true);
+    }
+    expect(fake.syncCalls).toEqual([]);
+
+    isLocal = false;
+    const u3 = {
+      id: 'u-3',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:03.000Z',
+      items: [{ type: 'text', text: 'third remote' }],
+    } as SessionTurn;
+    const remoteReceipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!(u3);
+    expect(remoteReceipt.status).toBe('accepted');
+    if (remoteReceipt.status === 'accepted') {
+      expect(await remoteReceipt.waitForUploadAck?.(3_000)).toBe(true);
+    }
+    expect(fake.syncCalls).toEqual([{ pullOnly: false, timeoutMs: 3_000 }]);
+
+    const captured = await store.sessionData.snapshots.capture();
+    expect(captured.history.map((item) => item.id)).toEqual(['u-1', 'u-2', 'u-3']);
+    expect(await store.sessionData.history.count()).toBe(3);
+
+    await store.history.ready;
+    let resolvePush!: () => void;
+    const readyAfterPush = new Promise<void>((resolve) => {
+      resolvePush = resolve;
+    });
+    const unsub = store.history.subscribe(() => {
+      if (store.history.turnCount === 4) resolvePush();
+    });
+    fake.pushRemoteTurn({
+      id: 'a-3',
+      role: 'assistant',
+      userTurnId: 'u-3',
+      timestamp: '2026-12-09T00:00:04.000Z',
+      items: [{ type: 'text', text: 'reply' }],
+    } as SessionEntry);
+    if (store.history.turnCount === 4) resolvePush();
+    await readyAfterPush;
+    expect(store.history.turnCount).toBe(4);
+    expect(store.history.index(3)?.id).toBe('a-3');
+    expect(fake.getOpenObservations()).toBe(1);
+
+    unsub();
+    store.dispose();
+    expect(fake.getOpenObservations()).toBe(0);
+  });
+
+  it('continues retrying non-scope transient transport errors past 12 attempts at 15s cadence and recovers on host return', async () => {
+    vi.useFakeTimers();
+    const u1 = {
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'initial' }],
+    } as SessionEntry;
+    const fake = createFakeRoostPort([u1]);
+    let observeAttempts = 0;
+    const attemptTimes: number[] = [];
+    const baseObserve = fake.port.observe;
+    const transportErrors = [
+      'ENGINE_STARTING',
+      'native_roost_closed',
+      'native_roost_meta_unpulled',
+    ];
+    const flakyPort: RendererNativeRoostPort = {
+      ...fake.port,
+      observe: (listener) => {
+        observeAttempts += 1;
+        attemptTimes.push(Date.now());
+        if (observeAttempts <= 15) {
+          const code = transportErrors[(observeAttempts - 1) % transportErrors.length]!;
+          return {
+            ready: Promise.reject(new Error(code)),
+            close: () => {},
+          };
+        }
+        return baseObserve(listener);
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-long-outage' as SessionId,
+      roomId: 'session-sess-long-outage',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-1' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: flakyPort,
+    });
+
+    await store.history.ready;
+    expect(observeAttempts).toBe(1);
+
+    const expectedDelays = [
+      200, 400, 800, 1_600, 3_200, 15_000, 15_000, 15_000, 15_000, 15_000, 15_000, 15_000, 15_000,
+      15_000, 15_000,
+    ];
+    for (let i = 0; i < expectedDelays.length; i += 1) {
+      await vi.advanceTimersByTimeAsync(expectedDelays[i]!);
+      expect(observeAttempts).toBe(i + 2);
+    }
+
+    expect(fake.getOpenObservations()).toBe(1);
+    const deltas = attemptTimes.slice(1).map((t, idx) => t - attemptTimes[idx]!);
+    expect(deltas.slice(0, 6)).toEqual([200, 400, 800, 1_600, 3_200, 15_000]);
+    expect(deltas.slice(5)).toEqual(Array(10).fill(15_000));
+
+    let resolveLive!: () => void;
+    const liveArrived = new Promise<void>((resolve) => {
+      resolveLive = resolve;
+    });
+    const unsub = store.history.subscribe(() => {
+      if (store.history.turnCount === 2) resolveLive();
+    });
+    fake.pushRemoteTurn({
+      id: 'a-1',
+      role: 'assistant',
+      userTurnId: 'u-1',
+      timestamp: '2026-12-09T00:00:05.000Z',
+      items: [{ type: 'text', text: 'recovered after long outage' }],
+    } as SessionEntry);
+    if (store.history.turnCount === 2) resolveLive();
+    await liveArrived;
+    expect(store.history.turnCount).toBe(2);
+
+    unsub();
+    store.dispose();
+    expect(fake.getOpenObservations()).toBe(0);
+  });
+
+  it('wakes slow transport retry immediately on online, visibilitychange, and historySync recovery and removes listeners on dispose', async () => {
+    vi.useFakeTimers();
+    const originalWindow = globalThis.window;
+    const originalDocument = globalThis.document;
+    const windowListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    let visibilityState: 'visible' | 'hidden' = 'hidden';
+
+    Object.defineProperty(globalThis, 'window', {
+      value: {
+        addEventListener: (event: string, fn: () => void) => {
+          let set = windowListeners.get(event);
+          if (!set) {
+            set = new Set();
+            windowListeners.set(event, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener: (event: string, fn: () => void) => {
+          windowListeners.get(event)?.delete(fn);
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener: (event: string, fn: () => void) => {
+          let set = docListeners.get(event);
+          if (!set) {
+            set = new Set();
+            docListeners.set(event, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener: (event: string, fn: () => void) => {
+          docListeners.get(event)?.delete(fn);
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const fake = createFakeRoostPort([]);
+      let observeAttempts = 0;
+      let shouldFail = true;
+      let currentSyncState: RoostHistorySyncState = { source: 'streams', phase: 'retrying' };
+      let triggerInvalidated: (() => void) | undefined;
+      const baseObserve = fake.port.observe;
+      const port: RendererNativeRoostPort = {
+        ...fake.port,
+        syncState: async () => currentSyncState,
+        observe: (listener, onInvalidated) => {
+          observeAttempts += 1;
+          if (shouldFail) {
+            return {
+              ready: Promise.reject(new Error('ENGINE_STARTING')),
+              close: () => {},
+            };
+          }
+          const inner = baseObserve(listener);
+          triggerInvalidated = () => {
+            inner.close();
+            onInvalidated?.();
+          };
+          return inner;
+        },
+      };
+
+      const store = await createNativeRemoteSessionStore({
+        sessionId: 'sess-wake' as SessionId,
+        roomId: 'session-sess-wake',
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-1' as MachineId,
+        controlPort: createFakeControlPort(),
+        roostPort: port,
+      });
+
+      await store.history.ready;
+      expect(windowListeners.get('online')?.size).toBe(1);
+      expect(docListeners.get('visibilitychange')?.size).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(200 + 400 + 800 + 1_600 + 3_200);
+      expect(observeAttempts).toBe(6);
+
+      visibilityState = 'hidden';
+      for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn();
+      expect(observeAttempts).toBe(6);
+
+      shouldFail = false;
+      for (const fn of [...(windowListeners.get('online') ?? [])]) fn();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(observeAttempts).toBe(7);
+      expect(fake.getOpenObservations()).toBe(1);
+
+      shouldFail = true;
+      triggerInvalidated?.();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(observeAttempts).toBe(8);
+
+      shouldFail = false;
+      visibilityState = 'visible';
+      for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(observeAttempts).toBe(9);
+      expect(fake.getOpenObservations()).toBe(1);
+
+      shouldFail = true;
+      currentSyncState = { source: 'streams', phase: 'retrying' };
+      triggerInvalidated?.();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(observeAttempts).toBe(10);
+
+      shouldFail = false;
+      currentSyncState = { source: 'streams', phase: 'ready' };
+      const unsubSync = store.subscribeHistorySync!(() => {});
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(observeAttempts).toBe(11);
+      expect(fake.getOpenObservations()).toBe(1);
+
+      unsubSync();
+      store.dispose();
+      expect(windowListeners.get('online')?.size).toBe(0);
+      expect(docListeners.get('visibilitychange')?.size).toBe(0);
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDocument,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('retries transient scope loss up to 12 times then latches refused and stops', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    let observeAttempts = 0;
+    const scopeErrors = [
+      'native_meta_scope_denied',
+      'native_access_lost',
+      'native_meta_view_denied',
+    ];
+    const scopePort: RendererNativeRoostPort = {
+      ...fake.port,
+      observe: () => {
+        observeAttempts += 1;
+        const code = scopeErrors[(observeAttempts - 1) % scopeErrors.length]!;
+        return {
+          ready: Promise.reject(new Error(code)),
+          close: () => {},
+        };
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-scope-exhaust' as SessionId,
+      roomId: 'session-sess-scope-exhaust',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: scopePort,
+    });
+
+    await store.history.ready;
+    expect(observeAttempts).toBe(1);
+    expect(store.getHistorySync?.()).toEqual({ source: 'streams', phase: 'retrying' });
+
+    await vi.advanceTimersByTimeAsync(41_200);
+    expect(observeAttempts).toBe(13);
+    expect(store.getHistorySync?.()).toEqual({
+      source: 'streams',
+      phase: 'refused',
+      httpStatus: 403,
+      writeBlocked: true,
+    });
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(observeAttempts).toBe(13);
+    store.dispose();
+  });
+
+  it('halts polling and retries on terminal e2ee_upgrade_required and native_roost_session_mismatch', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    let upgradeObserveAttempts = 0;
+    let upgradeSyncReads = 0;
+    const upgradePort: RendererNativeRoostPort = {
+      ...fake.port,
+      syncState: async () => {
+        upgradeSyncReads += 1;
+        return { source: 'streams', phase: 'retrying' };
+      },
+      observe: () => {
+        upgradeObserveAttempts += 1;
+        return {
+          ready: Promise.reject(new Error('e2ee_upgrade_required')),
+          close: () => {},
+        };
+      },
+    };
+
+    const haltedStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-halted' as SessionId,
+      roomId: 'session-sess-halted',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: upgradePort,
+    });
+
+    await haltedStore.history.ready;
+    const readsAfterHalt = upgradeSyncReads;
+    const unsubSync = haltedStore.subscribeHistorySync!(() => {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(upgradeObserveAttempts).toBe(1);
+    expect(upgradeSyncReads).toBe(readsAfterHalt);
+    expect(haltedStore.getHistorySync?.()).toEqual({
+      source: 'streams',
+      phase: 'refused',
+      httpStatus: 403,
+      writeBlocked: true,
+    });
+    unsubSync();
+    haltedStore.dispose();
+
+    let mismatchAttempts = 0;
+    const mismatchPort: RendererNativeRoostPort = {
+      ...fake.port,
+      observe: () => {
+        mismatchAttempts += 1;
+        return {
+          ready: Promise.reject(new Error('native_roost_session_mismatch')),
+          close: () => {},
+        };
+      },
+    };
+    const mismatchStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-mismatch' as SessionId,
+      roomId: 'session-sess-mismatch',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: mismatchPort,
+    });
+    await mismatchStore.history.ready;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mismatchAttempts).toBe(1);
+    mismatchStore.dispose();
+  });
+
+  it('sets upgradeHalted on e2ee_upgrade_required during waitForUploadAck and honors AbortSignal while syncState is pending', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    let syncStateCalls = 0;
+    let rejectPendingSyncState!: (error: unknown) => void;
+    let pendingSyncStateMode = false;
+    let throwUpgradeOnSyncState = false;
+    const port: RendererNativeRoostPort = {
+      ...fake.port,
+      sync: async () => false,
+      syncState: () => {
+        syncStateCalls += 1;
+        if (pendingSyncStateMode) {
+          return new Promise<RoostHistorySyncState>((_, reject) => {
+            rejectPendingSyncState = reject;
+          });
+        }
+        if (throwUpgradeOnSyncState) {
+          return Promise.reject(new Error('e2ee_upgrade_required'));
+        }
+        return Promise.resolve({ source: 'streams', phase: 'ready' });
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-ack-abort' as SessionId,
+      roomId: 'session-sess-ack-abort',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      isLocalTarget: () => false,
+      controlPort: createFakeControlPort(),
+      roostPort: port,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    await store.history.ready;
+
+    const receipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!({
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'abort during syncState' }],
+    } as SessionTurn);
+    expect(receipt.status).toBe('accepted');
+
+    let markSyncStateEntered!: () => void;
+    const syncStateEntered = new Promise<void>((resolve) => {
+      markSyncStateEntered = resolve;
+    });
+    port.syncState = () => {
+      syncStateCalls += 1;
+      if (pendingSyncStateMode) {
+        markSyncStateEntered();
+        return new Promise<RoostHistorySyncState>((_, reject) => {
+          rejectPendingSyncState = reject;
+        });
+      }
+      if (throwUpgradeOnSyncState) {
+        return Promise.reject(new Error('e2ee_upgrade_required'));
+      }
+      return Promise.resolve({ source: 'streams', phase: 'ready' });
+    };
+
+    pendingSyncStateMode = true;
+    const abortController = new AbortController();
+    const waitPromise =
+      receipt.status === 'accepted'
+        ? receipt.waitForUploadAck?.(5_000, abortController.signal)
+        : Promise.resolve(false);
+    await syncStateEntered;
+    abortController.abort();
+    await expect(waitPromise).resolves.toBe(false);
+    rejectPendingSyncState(new Error('late failure after abort'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    pendingSyncStateMode = false;
+    throwUpgradeOnSyncState = true;
+    if (receipt.status === 'accepted') {
+      await expect(receipt.waitForUploadAck?.(1_000)).rejects.toMatchObject({
+        name: 'RoostCloudHistoryRequestError',
+        status: 403,
+        retryable: false,
+      });
+    }
+    expect(store.getHistorySync?.()).toEqual({
+      source: 'streams',
+      phase: 'refused',
+      httpStatus: 403,
+      writeBlocked: true,
+    });
+
+    const readsAfterUpgradeHalt = syncStateCalls;
+    const unsubSync = store.subscribeHistorySync!(() => {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(syncStateCalls).toBe(readsAfterUpgradeHalt);
+    unsubSync();
+    store.dispose();
+  });
+
+  it('emits structure resync to existing observers when a second observer joins during invalidation backoff', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    let triggerInvalidated: (() => void) | undefined;
+    let resolveSecondObserve!: () => void;
+    let attempts = 0;
+    const baseObserve = fake.port.observe;
+    const port: RendererNativeRoostPort = {
+      ...fake.port,
+      observe: (listener, onInvalidated) => {
+        attempts += 1;
+        if (attempts === 1) {
+          const inner = baseObserve(listener);
+          triggerInvalidated = () => {
+            inner.close();
+            onInvalidated?.();
+          };
+          return inner;
+        }
+        const inner = baseObserve(listener);
+        return {
+          ready: new Promise<void>((resolve) => {
+            resolveSecondObserve = resolve;
+          }),
+          close: inner.close,
+        };
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-second-observer' as SessionId,
+      roomId: 'session-sess-second-observer',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: port,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    await store.history.ready;
+
+    const firstChanges: SessionDataChange[] = [];
+    const sub1 = store.sessionData.history.observe((change) => firstChanges.push(change));
+    await sub1.initial;
+    firstChanges.length = 0;
+
+    triggerInvalidated?.();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(attempts).toBe(1);
+
+    const secondChanges: SessionDataChange[] = [];
+    const sub2 = store.sessionData.history.observe((change) => secondChanges.push(change));
+    expect(attempts).toBe(2);
+
+    resolveSecondObserve();
+    await sub2.initial;
+    expect(firstChanges).toContainEqual({ kind: 'structure' });
+    expect(secondChanges).toContainEqual({ kind: 'structure' });
+
+    sub1.unsubscribe();
+    sub2.unsubscribe();
+    store.dispose();
+  });
+
+  it('issues zero readPage calls when dispose() or unsubscribe() runs while roostObserve is in flight', async () => {
+    const fake = createFakeRoostPort([]);
+    let readPageCalls = 0;
+    let rejectReady!: (error: unknown) => void;
+    const port: RendererNativeRoostPort = {
+      ...fake.port,
+      readPage: async (input) => {
+        readPageCalls += 1;
+        return fake.port.readPage(input);
+      },
+      observe: () => {
+        let settled = false;
+        const ready = new Promise<void>((_, reject) => {
+          rejectReady = (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+          };
+        });
+        return {
+          ready,
+          close: () => {
+            void ready.catch(() => {});
+            rejectReady(new Error('native_roost_observation_closed'));
+          },
+        };
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-dispose-inflight' as SessionId,
+      roomId: 'session-sess-dispose-inflight',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: port,
+    });
+
+    const sub = store.sessionData.history.observe(() => {});
+    sub.unsubscribe();
+    store.dispose();
+    await expect(sub.initialPage).rejects.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readPageCalls).toBe(0);
+  });
+
+  it('issues zero readPage IPCs through createRendererNativeRoostPort when store disposes while roostObserve is in flight', async () => {
+    const originalWindow = globalThis.window;
+    const bridge = createFakeIpcBridge();
+    let resolveObserve!: () => void;
+    bridge.setInvoke((channel) => {
+      if (channel === 'nativeWorkspaceMeta.roostObserve') {
+        return new Promise<void>((resolve) => {
+          resolveObserve = resolve;
+        });
+      }
+      if (channel === 'nativeWorkspaceMeta.roostSyncState') {
+        return Promise.resolve({ source: 'streams', phase: 'ready' });
+      }
+      return Promise.resolve(undefined);
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { ipc: bridge.ipc },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const port = createRendererNativeRoostPort('ws-1', 'sess-e2e-dispose' as SessionId);
+      const store = await createNativeRemoteSessionStore({
+        sessionId: 'sess-e2e-dispose' as SessionId,
+        roomId: 'session-sess-e2e-dispose',
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-remote' as MachineId,
+        controlPort: createFakeControlPort(),
+        roostPort: port,
+      });
+
+      store.dispose();
+      resolveObserve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(
+        bridge.invokeCalls.filter((call) => call.channel === 'nativeWorkspaceMeta.roostReadPage')
+      ).toEqual([]);
+      expect(
+        bridge.invokeCalls.filter((call) => call.channel === 'nativeWorkspaceMeta.release').length
+      ).toBeGreaterThanOrEqual(1);
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('skips readPage for an unsubscribed observer while still delivering initialPage to an active sibling observer', async () => {
+    const fake = createFakeRoostPort([
+      {
+        id: 'u-1',
+        role: 'user',
+        timestamp: '2026-12-09T00:00:00.000Z',
+        items: [{ type: 'text', text: 'hello' }],
+      } as SessionEntry,
+    ]);
+    let resolveObserve!: () => void;
+    let readPageCalls = 0;
+    const port: RendererNativeRoostPort = {
+      ...fake.port,
+      readPage: async (input) => {
+        readPageCalls += 1;
+        return fake.port.readPage(input);
+      },
+      observe: () => ({
+        ready: new Promise<void>((resolve) => {
+          resolveObserve = resolve;
+        }),
+        close: () => {},
+      }),
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-sibling-unsub' as SessionId,
+      roomId: 'session-sess-sibling-unsub',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: port,
+    });
+
+    const sub1 = store.sessionData.history.observe(() => {});
+    const sub2 = store.sessionData.history.observe(() => {});
+    sub2.unsubscribe();
+    resolveObserve();
+
+    const page1 = await sub1.initialPage;
+    expect(page1?.rows).toHaveLength(1);
+    await expect(sub2.initialPage).rejects.toThrow('Observation closed');
+    expect(readPageCalls).toBe(2);
+
+    sub1.unsubscribe();
+    store.dispose();
+  });
+
+  it('reopens invalidated observation on acceptAndDispatch and emits structure resync to active observers', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    let triggerInvalidated: (() => void) | undefined;
+    let attempts = 0;
+    const baseObserve = fake.port.observe;
+    const port: RendererNativeRoostPort = {
+      ...fake.port,
+      observe: (listener, onInvalidated) => {
+        attempts += 1;
+        const inner = baseObserve(listener);
+        triggerInvalidated = () => {
+          inner.close();
+          onInvalidated?.();
+        };
+        return inner;
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-accept-reopen' as SessionId,
+      roomId: 'session-sess-accept-reopen',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: port,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    await store.history.ready;
+
+    const seen: SessionDataChange[] = [];
+    const sub = store.sessionData.history.observe((change) => seen.push(change));
+    await sub.initial;
+    seen.length = 0;
+
+    triggerInvalidated?.();
+    await store.sessionData.inputAcceptance!.acceptAndDispatch!({
+      id: 'u-reopen',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:01.000Z',
+      items: [{ type: 'text', text: 'reopen via send' }],
+    } as SessionTurn);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts).toBe(2);
+    expect(seen).toContainEqual({ kind: 'structure' });
+
+    sub.unsubscribe();
+    store.dispose();
+  });
+
+  it('throws RoostCloudHistoryRequestError on cloud upload refusal while returning false on benign timeout', async () => {
+    const fake = createFakeRoostPort([]);
+    let currentSyncState: RoostHistorySyncState = {
+      source: 'streams',
+      phase: 'refused',
+      httpStatus: 403,
+      writeBlocked: true,
+    };
+    const refusingPort: RendererNativeRoostPort = {
+      ...fake.port,
+      sync: async () => false,
+      syncState: async () => currentSyncState,
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-refusal' as SessionId,
+      roomId: 'session-sess-refusal',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      isLocalTarget: () => false,
+      controlPort: createFakeControlPort(),
+      roostPort: refusingPort,
+    });
+
+    const receipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!({
+      id: 'u-refused',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'will be refused' }],
+    } as SessionTurn);
+    expect(receipt.status).toBe('accepted');
+    if (receipt.status === 'accepted') {
+      await expect(receipt.waitForUploadAck?.(1_000)).rejects.toBeInstanceOf(
+        RoostCloudHistoryRequestError
+      );
+    }
+
+    currentSyncState = { source: 'streams', phase: 'retrying' };
+    if (receipt.status === 'accepted') {
+      await expect(receipt.waitForUploadAck?.(1_000)).resolves.toBe(false);
+    }
+    expect(store.getHistorySync?.()).toEqual({ source: 'streams', phase: 'retrying' });
+    store.dispose();
+  });
+
+  it('refreshes idle historySync from syncing to ready and stops polling once ready', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    let syncStateReads = 0;
+    let currentSyncState: RoostHistorySyncState = { source: 'streams', phase: 'syncing' };
+    const warmingPort: RendererNativeRoostPort = {
+      ...fake.port,
+      syncState: async () => {
+        syncStateReads += 1;
+        return currentSyncState;
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-sync-refresh' as SessionId,
+      roomId: 'session-sess-sync-refresh',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: warmingPort,
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    await store.history.ready;
+    const syncNotifications = vi.fn();
+    const unsubSync = store.subscribeHistorySync!(syncNotifications);
+    expect(store.getHistorySync?.()).toEqual({ source: 'streams', phase: 'syncing' });
+
+    currentSyncState = { source: 'streams', phase: 'ready' };
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(store.getHistorySync?.()).toEqual({ source: 'streams', phase: 'ready' });
+    expect(syncNotifications).toHaveBeenCalled();
+
+    const readsAtReady = syncStateReads;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(syncStateReads).toBe(readsAtReady);
+
+    unsubSync();
+    store.dispose();
+  });
+
+  it('honors AbortSignal in waitUntilSynced while roost.sync is pending', async () => {
+    const fake = createFakeRoostPort([]);
+    let resolveSync!: (acked: boolean) => void;
+    let markSyncStarted!: () => void;
+    const syncStarted = new Promise<void>((resolve) => {
+      markSyncStarted = resolve;
+    });
+    const stalledPort: RendererNativeRoostPort = {
+      ...fake.port,
+      sync: () => {
+        markSyncStarted();
+        return new Promise<boolean>((resolve) => {
+          resolveSync = resolve;
+        });
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-abort-sync' as SessionId,
+      roomId: 'session-sess-abort-sync',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: stalledPort,
+    });
+
+    const controller = new AbortController();
+    const waiting = store.waitUntilSynced(controller.signal);
+    await syncStarted;
+    controller.abort();
+    await expect(waiting).resolves.toBeUndefined();
+
+    resolveSync(true);
+    store.dispose();
+  });
+
+  it('does not leak inFlightSyncRefreshes and preserves trailing refresh on streaming bursts', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeRoostPort([]);
+    const resolvers: Array<(state: RoostHistorySyncState) => void> = [];
+    let syncStateCalls = 0;
+    const streamingListeners = new Set<(change: SessionDataChange) => void>();
+    const port: RendererNativeRoostPort = {
+      ...fake.port,
+      sync: async () => false,
+      syncState: () => {
+        syncStateCalls += 1;
+        return new Promise<RoostHistorySyncState>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      observe: (listener) => {
+        streamingListeners.add(listener);
+        return {
+          ready: Promise.resolve(),
+          close: () => {
+            streamingListeners.delete(listener);
+          },
+        };
+      },
+    };
+
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-inflight' as SessionId,
+      roomId: 'session-sess-inflight',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      isLocalTarget: () => false,
+      controlPort: createFakeControlPort(),
+      roostPort: port,
+    });
+
+    await vi.advanceTimersByTimeAsync(50);
+    while (resolvers.length > 0) resolvers.shift()!({ source: 'streams', phase: 'ready' });
+    await store.history.ready;
+
+    const receipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!({
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:00.000Z',
+      items: [{ type: 'text', text: 'hello' }],
+    } as SessionTurn);
+    expect(receipt.status).toBe('accepted');
+    const acceptRefreshResolve = resolvers.shift()!;
+    const waitPromise = receipt.status === 'accepted' ? receipt.waitForUploadAck?.(500) : null;
+    await vi.advanceTimersByTimeAsync(0);
+    const waitRefreshResolve = resolvers.shift()!;
+    waitRefreshResolve({ source: 'streams', phase: 'ready' });
+    await waitPromise;
+    acceptRefreshResolve({ source: 'streams', phase: 'ready' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const callsBeforeBurst = syncStateCalls;
+    await vi.advanceTimersByTimeAsync(1_100);
+    for (let i = 0; i < 5; i += 1) {
+      for (const listener of streamingListeners) {
+        listener({ kind: 'changed', ids: ['a-1'] });
+      }
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(syncStateCalls).toBe(callsBeforeBurst + 1);
+    resolvers.shift()!({ source: 'streams', phase: 'ready' });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(syncStateCalls).toBe(callsBeforeBurst + 2);
+    while (resolvers.length > 0) resolvers.shift()!({ source: 'streams', phase: 'ready' });
+    store.dispose();
+  });
+
+  it('skips cloud roost.sync during waitUntilSynced when target is local', async () => {
+    const fake = createFakeRoostPort([]);
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-local-sync' as SessionId,
+      roomId: 'session-sess-local-sync',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-local' as MachineId,
+      isLocalTarget: () => true,
+      controlPort: createFakeControlPort(),
+      roostPort: fake.port,
+    });
+
+    await store.history.ready;
+    await store.waitUntilSynced();
+    expect(fake.syncCalls).toEqual([]);
+    store.dispose();
+  });
+
+  it('halts refreshHistorySync and subscribeHistorySync permanently on terminal session mismatch, read denial, and E2EE revocation', async () => {
+    vi.useFakeTimers();
+    const cases: Array<{
+      readonly id: string;
+      readonly initialPhase: 'retrying' | 'syncing';
+      readonly terminalError: string;
+      readonly expectRefused: boolean;
+    }> = [
+      {
+        id: 'sess-term-mismatch',
+        initialPhase: 'retrying',
+        terminalError: 'native_roost_session_mismatch',
+        expectRefused: false,
+      },
+      {
+        id: 'sess-term-removed',
+        initialPhase: 'retrying',
+        terminalError: 'e2ee_member_removed',
+        expectRefused: true,
+      },
+      {
+        id: 'sess-term-denied',
+        initialPhase: 'syncing',
+        terminalError: 'native_doc_read_denied',
+        expectRefused: true,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fake = createFakeRoostPort([]);
+      let syncStateCalls = 0;
+      let failTerminal = false;
+      const port: RendererNativeRoostPort = {
+        ...fake.port,
+        syncState: async () => {
+          syncStateCalls += 1;
+          if (failTerminal) throw new Error(testCase.terminalError);
+          return { source: 'streams', phase: testCase.initialPhase };
+        },
+      };
+
+      const store = await createNativeRemoteSessionStore({
+        sessionId: testCase.id as SessionId,
+        roomId: `session-${testCase.id}`,
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-remote' as MachineId,
+        controlPort: createFakeControlPort(),
+        roostPort: port,
+      });
+
+      await vi.advanceTimersByTimeAsync(50);
+      await store.history.ready;
+      expect(store.getHistorySync?.()?.phase).toBe(testCase.initialPhase);
+
+      failTerminal = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      const callsAfterTerminal = syncStateCalls;
+
+      if (testCase.expectRefused) {
+        expect(store.getHistorySync?.()).toEqual({
+          source: 'streams',
+          phase: 'refused',
+          httpStatus: 403,
+          writeBlocked: true,
+        });
+      } else {
+        expect(store.getHistorySync?.()?.phase).toBe(testCase.initialPhase);
+      }
+
+      const unsubSync = store.subscribeHistorySync!(() => {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(syncStateCalls).toBe(callsAfterTerminal);
+      expect(fake.getOpenObservations()).toBe(0);
+
+      unsubSync();
+      store.dispose();
+    }
+
+    const fake = createFakeRoostPort([]);
+    let observeMismatchSyncCalls = 0;
+    const mismatchAfterRetryingPort: RendererNativeRoostPort = {
+      ...fake.port,
+      syncState: async () => {
+        observeMismatchSyncCalls += 1;
+        return { source: 'streams', phase: 'retrying' };
+      },
+      observe: () => ({
+        ready: Promise.reject(new Error('native_roost_session_mismatch')),
+        close: () => {},
+      }),
+    };
+    const observeMismatchStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-observe-mismatch-no-poll' as SessionId,
+      roomId: 'session-sess-observe-mismatch-no-poll',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: mismatchAfterRetryingPort,
+    });
+    await vi.advanceTimersByTimeAsync(50);
+    await observeMismatchStore.history.ready;
+    const callsAfterObserveMismatch = observeMismatchSyncCalls;
+    const unsubObserveMismatch = observeMismatchStore.subscribeHistorySync!(() => {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(observeMismatchSyncCalls).toBe(callsAfterObserveMismatch);
+    unsubObserveMismatch();
+    observeMismatchStore.dispose();
+  });
+
+  it('latches refused and throws 403 in waitForUploadAck on e2ee_member_removed and e2ee_device_revoked', async () => {
+    vi.useFakeTimers();
+    for (const code of ['e2ee_member_removed', 'e2ee_device_revoked'] as const) {
+      const fake = createFakeRoostPort([]);
+      let syncStateCalls = 0;
+      let revoked = false;
+      const port: RendererNativeRoostPort = {
+        ...fake.port,
+        sync: async () => {
+          if (revoked) throw new Error(code);
+          return false;
+        },
+        syncState: async () => {
+          syncStateCalls += 1;
+          if (revoked) throw new Error(code);
+          return { source: 'streams', phase: 'ready' };
+        },
+      };
+
+      const store = await createNativeRemoteSessionStore({
+        sessionId: `sess-${code}` as SessionId,
+        roomId: `session-sess-${code}`,
+        workspaceId: 'ws-1',
+        historyBackend: 'roost',
+        targetMachineId: 'machine-remote' as MachineId,
+        isLocalTarget: () => false,
+        controlPort: createFakeControlPort(),
+        roostPort: port,
+      });
+      await vi.advanceTimersByTimeAsync(50);
+      await store.history.ready;
+
+      const receipt = await store.sessionData.inputAcceptance!.acceptAndDispatch!({
+        id: `u-${code}`,
+        role: 'user',
+        timestamp: '2026-12-09T00:00:00.000Z',
+        items: [{ type: 'text', text: code }],
+      } as SessionTurn);
+      expect(receipt.status).toBe('accepted');
+
+      revoked = true;
+      if (receipt.status === 'accepted') {
+        await expect(receipt.waitForUploadAck?.(1_000)).rejects.toMatchObject({
+          name: 'RoostCloudHistoryRequestError',
+          status: 403,
+          retryable: false,
+        });
+      }
+      expect(store.getHistorySync?.()).toEqual({
+        source: 'streams',
+        phase: 'refused',
+        httpStatus: 403,
+        writeBlocked: true,
+      });
+
+      const callsAfterRevoke = syncStateCalls;
+      const unsubSync = store.subscribeHistorySync!(() => {});
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(syncStateCalls).toBe(callsAfterRevoke);
+
+      unsubSync();
+      store.dispose();
+    }
+  });
+
+  it('returns consistent rejected initial and initialPage when reader.observe is called after dispose', async () => {
+    const fake = createFakeRoostPort([]);
+    const store = await createNativeRemoteSessionStore({
+      sessionId: 'sess-disposed-observe' as SessionId,
+      roomId: 'session-sess-disposed-observe',
+      workspaceId: 'ws-1',
+      historyBackend: 'roost',
+      targetMachineId: 'machine-remote' as MachineId,
+      controlPort: createFakeControlPort(),
+      roostPort: fake.port,
+    });
+    await store.history.ready;
+    store.dispose();
+
+    const sub = store.sessionData.history.observe(() => {});
+    expect(sub.initialPage).toBeDefined();
+    await expect(sub.initial).rejects.toThrow('Native Roost session store is disposed');
+    await expect(sub.initialPage).rejects.toThrow('Native Roost session store is disposed');
+    sub.unsubscribe();
+  });
+});
+
+describe('createManagedStoreCache idleCap', () => {
+  it('evicts oldest idle entries above idleCap 24 while never evicting active entries', async () => {
+    const disposed: string[] = [];
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      idleCap: 24,
+      create: async (key: string) => ({
+        dispose() {
+          disposed.push(key);
+        },
+      }),
+    });
+
+    await cache.acquire('active-1');
+    await cache.acquire('active-2');
+    for (let i = 1; i <= 25; i += 1) {
+      await cache.acquire(`s-${i}`);
+    }
+    for (let i = 1; i <= 24; i += 1) {
+      cache.releaseRef(`s-${i}`);
+    }
+    expect(disposed).toEqual([]);
+
+    await cache.acquire('s-1');
+    cache.releaseRef('s-1');
+    cache.releaseRef('s-25');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(disposed).toEqual(['s-2']);
+    expect(cache.peek('active-1')).toBeDefined();
+    expect(cache.peek('active-2')).toBeDefined();
+    expect(cache.peek('s-1')).toBeDefined();
+    expect(cache.peek('s-25')).toBeDefined();
+    expect(cache.peek('s-2')).toBeUndefined();
+    await cache.disposeAll();
+  });
+});
+
+describe('awaitNativeSessionReaderMetadata', () => {
+  it('resolves immediately as legacy Loro for existing initial-snapshot rows without machineId', async () => {
+    const unsub = vi.fn();
+    const repo = {
+      observeDocs: vi.fn(() => ({
+        snapshot: [{ docId: 'session-legacy-1', deleted: false, meta: {} }],
+        unsubscribe: unsub,
+      })),
+    };
+    const abort = new AbortController();
+    const meta = await awaitNativeSessionReaderMetadata(
+      repo as never,
+      'session-legacy-1',
+      abort.signal
+    );
+    expect(meta).toEqual({});
+    expect(unsub).toHaveBeenCalledOnce();
+  });
+
+  it('waits for machineId on Roost rows and does not misclassify cold Roost sessions on bare existence', async () => {
+    let listener:
+      | ((event: {
+          kind: 'doc-metadata' | 'doc-existence-changed';
+          docId: string;
+          patch?: Record<string, unknown>;
+          to?: 'active' | 'deleted' | 'missing';
+        }) => void)
+      | undefined;
+    const unsub = vi.fn();
+    const repo = {
+      observeDocs: vi.fn((cb) => {
+        listener = cb;
+        return { snapshot: [], unsubscribe: unsub };
+      }),
+    };
+    const abort = new AbortController();
+    let resolved: unknown;
+    const pending = awaitNativeSessionReaderMetadata(
+      repo as never,
+      'session-cold-roost',
+      abort.signal
+    ).then((value) => {
+      resolved = value;
+      return value;
+    });
+
+    listener?.({ kind: 'doc-existence-changed', docId: 'session-cold-roost', to: 'active' });
+    await Promise.resolve();
+    expect(resolved).toBeUndefined();
+
+    listener?.({
+      kind: 'doc-metadata',
+      docId: 'session-cold-roost',
+      patch: { historyBackend: 'roost' },
+    });
+    await Promise.resolve();
+    expect(resolved).toBeUndefined();
+
+    listener?.({
+      kind: 'doc-metadata',
+      docId: 'session-cold-roost',
+      patch: { machineId: 'machine-1' },
+    });
+    expect(await pending).toEqual({ historyBackend: 'roost', machineId: 'machine-1' });
+    expect(unsub).toHaveBeenCalledOnce();
+  });
+
+  it('rejects when session is deleted or signal is aborted', async () => {
+    const deletedRepo = {
+      observeDocs: vi.fn(() => ({
+        snapshot: [{ docId: 'session-del', deleted: true, meta: {} }],
+        unsubscribe: vi.fn(),
+      })),
+    };
+    await expect(
+      awaitNativeSessionReaderMetadata(
+        deletedRepo as never,
+        'session-del',
+        new AbortController().signal
+      )
+    ).rejects.toThrow('Session was deleted');
+
+    const abort = new AbortController();
+    const hangingRepo = {
+      observeDocs: vi.fn(() => ({ snapshot: [], unsubscribe: vi.fn() })),
+    };
+    const waiting = awaitNativeSessionReaderMetadata(
+      hangingRepo as never,
+      'session-wait',
+      abort.signal
+    );
+    abort.abort();
+    await expect(waiting).rejects.toThrow('Runtime disposed');
+  });
+});

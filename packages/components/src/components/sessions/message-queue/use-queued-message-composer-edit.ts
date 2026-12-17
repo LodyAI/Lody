@@ -16,9 +16,17 @@ import {
   discardSessionRunConfigDraftAtom,
   type SessionRunConfigDraftScope,
 } from '@/atoms/session-run-config-drafts';
+import { currentWorkspaceIdAtom } from '@/atoms';
+import type { PersistedMentionRange } from '@/components/mentions/mention-persistence';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import {
+  extractPendingQueueEditDraft,
+  type RestoredPendingSendDraft,
+} from '@/lib/pending-send-draft-restore';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { toast } from '@/lib/toast';
 import type { UseSessionDocResult } from '@/hooks/use-session-doc';
+import { getComposerInlineAttachmentsPolicy } from '../../../plugins/composer-contributions';
 import {
   QUEUED_EDIT_RENEW_INTERVAL_MS,
   beginQueuedMessageEdit,
@@ -32,7 +40,14 @@ import {
 
 /** What the composer exposes for an edit; see `SessionChatInputAreaHandle`. */
 export type QueuedEditComposer = {
-  beginQueueEdit: (text: string) => void;
+  beginQueueEdit: (
+    text: string,
+    mentions?: readonly PersistedMentionRange[],
+    extra?: Pick<
+      RestoredPendingSendDraft,
+      'images' | 'files' | 'commentReferences' | 'visualAnnotationReferences'
+    >
+  ) => void;
   finishQueueEdit: (mode: 'restore' | 'keep') => void;
 };
 
@@ -131,12 +146,16 @@ export function useQueuedMessageComposerEdit({
         toast.error(t('sessions.queueEditError', 'Failed to edit message'));
         return;
       }
-      const next = beginQueuedMessageEdit(item);
+      const next = beginQueuedMessageEdit(item, {
+        restoreInlineAttachments: Boolean(
+          getComposerInlineAttachmentsPolicy(store.get(currentWorkspaceIdAtom))
+        ),
+      });
       setEdit(next);
-      composerRef.current?.beginQueueEdit(next.text);
+      composerRef.current?.beginQueueEdit(next.text, next.attachmentMentions);
       onEvent?.('session/queue_item_edit_started', { queue_item_id: item.$cid });
     },
-    [composerRef, edit, onEvent, setEdit, t, updateMessageQueueItem]
+    [composerRef, edit, onEvent, setEdit, store, t, updateMessageQueueItem]
   );
 
   /** The composer already restored its own draft. */
@@ -260,6 +279,46 @@ export function useQueuedMessageComposerEdit({
     [releaseLock]
   );
 
+  /** Return a failed held edit back to the composer with its unsaved changes. */
+  const resumeFailedSave = useCallback(
+    async (item: MessageQueueItem, pendingEdit: PendingSessionSend) => {
+      if (edit) return;
+      try {
+        const startedAt = getServerNow();
+        await updateMessageQueueItem(item.$cid, (current) => ({
+          ...current,
+          isEditing: true,
+          editingStartedAt: startedAt,
+        }));
+        lockedAtRef.current = startedAt;
+      } catch (error) {
+        console.error('Failed to resume editing queued message', error);
+        toast.error(t('sessions.queueEditError', 'Failed to edit message'));
+        return;
+      }
+      const restored = extractPendingQueueEditDraft(item, pendingEdit, {
+        restoreInlineAttachments: Boolean(
+          getComposerInlineAttachmentsPolicy(store.get(currentWorkspaceIdAtom))
+        ),
+      });
+      setEdit({
+        cid: item.$cid,
+        original: item,
+        text: restored.text,
+        keptBlocks: restored.keptBlocks,
+        ...(restored.mentions.length > 0 ? { attachmentMentions: restored.mentions } : {}),
+      });
+      composerRef.current?.beginQueueEdit(restored.text, restored.mentions, {
+        images: restored.images,
+        files: restored.files,
+        commentReferences: restored.commentReferences,
+        visualAnnotationReferences: restored.visualAnnotationReferences,
+      });
+      onEvent?.('session/queue_item_edit_started', { queue_item_id: item.$cid });
+    },
+    [composerRef, edit, onEvent, setEdit, store, t, updateMessageQueueItem]
+  );
+
   return {
     edit,
     editingItem,
@@ -269,5 +328,6 @@ export function useQueuedMessageComposerEdit({
     save,
     removeKeptBlock,
     discardPendingSave,
+    resumeFailedSave,
   };
 }

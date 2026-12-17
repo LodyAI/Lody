@@ -2195,6 +2195,7 @@ export class SessionDispatchWatcher {
         workspaceId: this.deps.workspaceId,
         turnId: action.turnId,
         cancelId: action.cancelId,
+        ...(action.policy === 'interrupt' ? { pauseInbox: false } : {}),
       },
       { pendingInput: 'preserve', prePromptSession: 'discard' }
     );
@@ -2371,7 +2372,6 @@ export class SessionDispatchWatcher {
     return (
       await resolveSessionLaunchConfig({
         workspaceDocument: this.deps.workspaceDocument,
-        workspaceId: this.deps.workspaceId,
         machineId: this.deps.machineId,
         sessionId: meta.id,
         sessionMeta: meta,

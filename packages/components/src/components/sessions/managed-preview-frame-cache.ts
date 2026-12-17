@@ -1,6 +1,9 @@
-import type { SessionId } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { LRUCache } from '@/lib/lru-cache';
+import {
+  moveNodePreservingState,
+  supportsStatePreservingMove,
+} from '@/lib/state-preserving-iframe-host';
 
 type Entry = {
   iframe: HTMLIFrameElement;
@@ -8,7 +11,6 @@ type Entry = {
   loaded: boolean;
   timer?: ReturnType<typeof setTimeout>;
 };
-type Movable = HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void };
 export type ExecutableHtmlPreviewSupport = 'automatic' | 'opt-in' | 'unsupported';
 export const MAX_MANAGED_PREVIEW_FRAMES = 5;
 export const MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -25,16 +27,14 @@ const s = stylex.create({
   hide: { position: 'fixed', left: -10000, top: 0, visibility: 'hidden', pointerEvents: 'none' },
   sz: { width: 'min(720px, 100vw)', height: '100vh' },
 });
-let preload: { id: SessionId; entry: Entry; dispose: () => void } | undefined;
+let preload: { id: string; entry: Entry; dispose: () => void } | undefined;
 let parkingLot: HTMLDivElement | null = null;
-const canMove = () =>
-  typeof HTMLElement !== 'undefined' &&
-  typeof (HTMLElement.prototype as Movable).moveBefore === 'function';
+const canMove = supportsStatePreservingMove;
 const destroy = (e: Entry) => (clearTimeout(e.timer), (e.timer = undefined), e.iframe.remove());
-const frames = new LRUCache<SessionId, Entry>(MAX_MANAGED_PREVIEW_FRAMES, {
+const frames = new LRUCache<string, Entry>(MAX_MANAGED_PREVIEW_FRAMES, {
   onEvict: (_id, e) => destroy(e),
 });
-const preloadFor = (id: SessionId) => (preload?.id === id ? preload : undefined);
+const preloadFor = (id: string) => (preload?.id === id ? preload : undefined);
 
 export const getExecutableHtmlPreviewSupport = (): ExecutableHtmlPreviewSupport => {
   if (typeof HTMLIFrameElement !== 'undefined' && 'credentialless' in HTMLIFrameElement.prototype)
@@ -44,8 +44,8 @@ export const getExecutableHtmlPreviewSupport = (): ExecutableHtmlPreviewSupport 
     ? 'opt-in'
     : 'unsupported';
 };
-export const canPrepareManagedPreviewFrame = (id: SessionId) => canMove() && !frames.has(id);
-export const getCachedManagedPreviewFrameUrl = (id: SessionId): string | null =>
+export const canPrepareManagedPreviewFrame = (id: string) => canMove() && !frames.has(id);
+export const getCachedManagedPreviewFrameUrl = (id: string): string | null =>
   canMove() ? (frames.get(id)?.viewerUrl ?? preloadFor(id)?.entry.viewerUrl ?? null) : null;
 const hiddenHost = (attr: string) => {
   const h = document.createElement('div');
@@ -56,18 +56,15 @@ const hiddenHost = (attr: string) => {
   return document.body.appendChild(h);
 };
 const moveFrame = (parent: HTMLElement, e: Entry) => {
-  const p = parent as Movable;
-  if (e.iframe.isConnected && parent.isConnected && typeof p.moveBefore === 'function') {
-    try {
-      return p.moveBefore(e.iframe, null);
-    } catch {
-      /* fall through */
-    }
-  }
-  (parent.appendChild(e.iframe), (e.loaded = false));
+  if (!moveNodePreservingState(parent, e.iframe)) e.loaded = false;
 };
-const createEntry = (viewerUrl: string, title: string, html?: string): Entry => {
-  const f = document.createElement('iframe');
+const createEntry = (
+  viewerUrl: string,
+  title: string,
+  html?: string,
+  ownerDocument: Document = document
+): Entry => {
+  const f = ownerDocument.createElement('iframe');
   const e: Entry = { iframe: f, viewerUrl, loaded: false };
   ((f.className = stylex.props(s.frame).className ?? ''),
     (f.title = title),
@@ -86,7 +83,7 @@ const createEntry = (viewerUrl: string, title: string, html?: string): Entry => 
 };
 
 export const prepareManagedPreviewFrame = (
-  id: SessionId,
+  id: string,
   viewerUrl: string,
   title: string
 ): (() => void) => {
@@ -104,7 +101,7 @@ export const prepareManagedPreviewFrame = (
   return ((preload = { id, entry, dispose }), dispose);
 };
 export const acquireManagedPreviewFrame = (o: {
-  sessionId: SessionId | null;
+  sessionId: string | null;
   viewerUrl: string;
   title: string;
   host: HTMLElement;
@@ -118,8 +115,11 @@ export const acquireManagedPreviewFrame = (o: {
     if (sup === 'opt-in' && !o.scriptsOptedIn)
       throw new Error('Static HTML preview scripts require an explicit opt-in on this engine.');
   }
-  if (o.documentHtml !== undefined || !canMove()) {
-    const e = createEntry(o.viewerUrl, o.title, o.documentHtml);
+  const ownerDocument = o.host.ownerDocument ?? document;
+  const isForeignDocument = ownerDocument !== document;
+  if (o.documentHtml !== undefined || !canMove() || isForeignDocument) {
+    if (isForeignDocument && o.sessionId !== null) clearManagedPreviewFrame(o.sessionId);
+    const e = createEntry(o.viewerUrl, o.title, o.documentHtml, ownerDocument);
     return (o.host.appendChild(e.iframe), { iframe: e.iframe, loaded: false });
   }
   if (o.sessionId === null) throw new Error('Managed application previews require a session.');
@@ -137,7 +137,7 @@ export const acquireManagedPreviewFrame = (o: {
   }
   return { iframe: e.iframe, loaded: e.loaded };
 };
-export const releaseManagedPreviewFrame = (id: SessionId | null, iframe: HTMLIFrameElement) => {
+export const releaseManagedPreviewFrame = (id: string | null, iframe: HTMLIFrameElement) => {
   const e = id === null ? undefined : frames.get(id);
   if (!e || e.iframe !== iframe) return iframe.remove();
   moveFrame(
@@ -152,7 +152,7 @@ export const releaseManagedPreviewFrame = (id: SessionId | null, iframe: HTMLIFr
     MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS
   );
 };
-export const clearManagedPreviewFrame = (id: SessionId) => {
+export const clearManagedPreviewFrame = (id: string) => {
   preloadFor(id)?.dispose();
   const e = frames.get(id);
   if (e) (frames.delete(id), destroy(e));

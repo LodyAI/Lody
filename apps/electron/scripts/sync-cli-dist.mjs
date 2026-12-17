@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   installEmbeddedNodePtyBinding,
@@ -12,12 +12,15 @@ import {
   installSorbetTargetBinaries,
   stageCliRuntimePackages
 } from './cli-native-deps.mjs'
+import { defaultRepoRoot, stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
-const sourceDir = path.resolve(__dirname, '../../cli/dist')
-const destDir = path.resolve(__dirname, '../resources/cli')
+const defaultSourceDir = path.resolve(__dirname, '../../cli/dist')
+const defaultDestDir = path.resolve(__dirname, '../resources/cli')
+const defaultCliPackagePath = path.resolve(__dirname, '../../cli/package.json')
+const defaultRoostDestDir = path.resolve(__dirname, '../resources/roost')
 
 function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true })
@@ -40,10 +43,8 @@ function copyDir(fromDir, toDir) {
   }
 }
 
-function writeCliPackageMetadata() {
-  const cliPackage = JSON.parse(
-    fs.readFileSync(path.resolve(__dirname, '../../cli/package.json'), 'utf8')
-  )
+function writeCliPackageMetadata(cliPackagePath, destDir) {
+  const cliPackage = JSON.parse(fs.readFileSync(cliPackagePath, 'utf8'))
   const metadata = {
     name: cliPackage.name || 'lody',
     version: cliPackage.version || '0.0.0',
@@ -54,29 +55,62 @@ function writeCliPackageMetadata() {
   fs.writeFileSync(path.join(destDir, 'package.json'), `${JSON.stringify(metadata, null, 2)}\n`)
 }
 
-if (!fs.existsSync(sourceDir)) {
-  throw new Error(
-    `CLI dist not found at ${sourceDir}. Run \`pnpm --dir apps/cli run build\` first.`
+export async function syncCliDist({
+  sourceDir = defaultSourceDir,
+  destDir = defaultDestDir,
+  cliPackagePath = defaultCliPackagePath,
+  roostDestDir = defaultRoostDestDir,
+  platform = process.platform,
+  arch = process.arch,
+  env = process.env,
+  repoRoot = defaultRepoRoot,
+  skipNativeDeps = false
+} = {}) {
+  if (!fs.existsSync(sourceDir)) {
+    throw new Error(
+      `CLI dist not found at ${sourceDir}. Run \`pnpm --dir apps/cli run build\` first.`
+    )
+  }
+
+  fs.rmSync(destDir, { recursive: true, force: true })
+  copyDir(sourceDir, destDir)
+  writeCliPackageMetadata(cliPackagePath, destDir)
+
+  // Stage the host Rust binary if built/available (non-fatal here because cross-arch
+  // builds only compile the target arch, which eb-before-pack stages per target).
+  const rustResult = stageRustCliBinaryForTarget({
+    platform,
+    arch,
+    destDir,
+    env,
+    repoRoot,
+    required: false,
+    allowDebugFallback: false
+  })
+
+  if (!skipNativeDeps) {
+    // The CLI bundle keeps native addons external, so the embedded copy needs
+    // resources/cli/node_modules plus the per-platform prebuilt bindings. The host
+    // platform/arch bindings staged here make local `electron-vite preview` and
+    // same-arch packaging work; electron-builder's beforePack hook re-stages bindings
+    // per packaging target (mac release builds both arm64 and x64).
+    fs.rmSync(roostDestDir, { recursive: true, force: true })
+    await stageCliRuntimePackages()
+    installSorbetTargetBinaries({ platform, arch })
+    installEmbeddedSqliteBinding({ platform, arch })
+    installEmbeddedNodePtyBinding({ platform, arch })
+    installEmbeddedKeyringBinding({ platform, arch })
+    installEmbeddedEsbuildBinary({ platform, arch })
+    installEmbeddedNativeRepoEngineBinding({ platform, arch })
+    installEmbeddedRoostBinding({ platform, arch })
+  }
+
+  console.log(
+    `Synced CLI dist to ${destDir}${rustResult.staged ? ` (with Rust CLI ${rustResult.binaryName})` : ''}`
   )
+  return { destDir, rustResult }
 }
 
-fs.rmSync(destDir, { recursive: true, force: true })
-copyDir(sourceDir, destDir)
-writeCliPackageMetadata()
-
-// The CLI bundle keeps native addons external, so the embedded copy needs
-// resources/cli/node_modules plus the per-platform prebuilt bindings. The host
-// platform/arch bindings staged here make local `electron-vite preview` and
-// same-arch packaging work; electron-builder's beforePack hook re-stages bindings
-// per packaging target (mac release builds both arm64 and x64).
-fs.rmSync(path.resolve(__dirname, '../resources/roost'), { recursive: true, force: true })
-stageCliRuntimePackages()
-installSorbetTargetBinaries({ platform: process.platform, arch: process.arch })
-installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch })
-installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
-installEmbeddedKeyringBinding({ platform: process.platform, arch: process.arch })
-installEmbeddedEsbuildBinary({ platform: process.platform, arch: process.arch })
-installEmbeddedNativeRepoEngineBinding({ platform: process.platform, arch: process.arch })
-installEmbeddedRoostBinding({ platform: process.platform, arch: process.arch })
-
-console.log(`Synced CLI dist to ${destDir}`)
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await syncCliDist()
+}

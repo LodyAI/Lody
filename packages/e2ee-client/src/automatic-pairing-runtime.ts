@@ -24,7 +24,12 @@ export const AutomaticPairingContextSchema = z
 export type AutomaticPairingContext = z.infer<typeof AutomaticPairingContextSchema>;
 
 type Hint = { workspaceId: string; name: string; genesisHash: string };
-type ApprovableWorkspace = { readonly workspaceId: string; readonly name: string };
+type ApprovableWorkspace = {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly deviceId?: string;
+  readonly admitted?: true;
+};
 /** The relay transports public announcements only. It never receives a pairing code. */
 export interface AutomaticPairingRelay {
   subscribe?(changed: () => void): () => void;
@@ -129,6 +134,7 @@ type VerifiedRequest = {
   readonly pairingString: string;
   readonly nativeRequestId: string;
   readonly deviceName: string;
+  readonly requestedAt: number;
   readonly workspaces: readonly ApprovableWorkspace[];
 };
 
@@ -481,6 +487,7 @@ export function makeAutomaticPairingRuntime(options: {
       ...(verified
         ? {
             requestId: verified.nativeRequestId,
+            requestedAt: verified.requestedAt,
             workspaces: verified.workspaces.map((item) => ({ ...item })),
           }
         : {}),
@@ -1136,12 +1143,16 @@ export function makeAutomaticPairingRuntime(options: {
           pairingString,
           nativeRequestId: preview.requestId,
           deviceName: preview.deviceName,
+          requestedAt: preview.requestedAt,
           workspaces: [
-            { workspaceId: own.workspaceId, name: own.name },
-            ...preview.workspaces
-              .filter((w) => w.workspaceId !== own.workspaceId)
-              .map((w) => ({ workspaceId: w.workspaceId, name: w.name })),
-          ],
+            own,
+            ...preview.workspaces.filter((w) => w.workspaceId !== own.workspaceId),
+          ].map(({ workspaceId, name, deviceId, admitted }) => ({
+            workspaceId,
+            name,
+            ...(deviceId ? { deviceId } : {}),
+            ...(admitted ? { admitted } : {}),
+          })),
         };
         advanceApprover(value, value.state._tag, { _tag: 'Verified', ...verified });
         return reviewApprover(value);

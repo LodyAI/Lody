@@ -18,10 +18,10 @@ File-by-file responsibilities: [README.md](README.md).
   reads them back through Machine RPC.
 - Turn-diff evidence unifies 3 ACP sources at turn end (`message-handler.ts`
   `persistCodeCollabTurnDiffs`): `fs/write_text_file`, standard `diff` blocks, and
-  edit-tool changes gap-filled with new text from disk and old text chained from
-  `getLatestText`. Resolve direct old evidence before loading a bounded path head.
-  ACP-covered paths skip gap-fill; missing pre-images fail loudly.
-  Badge and clickable content both derive from these exact events, never Git stats.
+  chronological edit-tool batches reverse-walked from post-turn disk text. Verify
+  `contentDiff`/`replacement` pairs against disk before trusting them; query
+  `getLatestText` only when direct evidence fails. ACP-covered paths skip gap-fill;
+  missing pre-images fail loudly. Badge and content derive solely from these events.
 - The mandatory production Worker `turn-diff-store-worker.ts` must exist: missing
   emitted workers are fatal. The diff-store adapter injects `getServerNow()` so
   worker startup, retention reads, and background/manual GC stay on the same
@@ -109,11 +109,15 @@ File-by-file responsibilities: [README.md](README.md).
 
 - Root-scoped file state shares the owner publication and physical-file save chains. Watch subscriptions include root identity; wire keys must be decoded before filesystem access.
 
-- Diff blob handlers are capability-gated reads. They do not start watches, initialize
-  a snapshot database or migrate it. Encrypted manifest/blob calls are session reads: a Guest needs a
+- Diff blob handlers and on-demand workspace queries (`code-collab/search-files`,
+  `code-collab/list-dir`, `code-collab/check-paths`, gated on `codeCollabOnDemandQueries`)
+  are capability-gated pure reads. They do not start watches, publish Flock, initialize
+  a snapshot database or migrate it. Encrypted manifest/blob/query calls are session reads: a Guest needs a
   current read grant for the Session, and saves stay refused; no execution claims or write-operation logs. Reauthorize each page and serve only session-issued handles;
   never resolve a caller's hash as global authority.
   Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
   Generation rows contain no content hashes. Disk identity and non-Git base metadata
   stay daemon-local and invalidate generations even when line counts are unchanged.
+  Read-only readers share the writer's `WorkspaceFileSearchCache` and
+  `getPublishedDiffGeneration` lookup.
   [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).

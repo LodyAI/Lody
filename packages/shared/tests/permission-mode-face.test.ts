@@ -6,6 +6,7 @@ describe('classifyPermissionModeFace', () => {
   it('hides the normal/default working mode of each built-in agent', () => {
     expect(classifyPermissionModeFace('agent')).toEqual({ kind: 'hidden' }); // Codex plain working mode
     expect(classifyPermissionModeFace('default')).toEqual({ kind: 'hidden' }); // Claude default
+    expect(classifyPermissionModeFace('ask')).toEqual({ kind: 'hidden' }); // Pi / Grok ask default
   });
 
   it('hides unknown / third-party modes so long names never hit the button face', () => {
@@ -24,6 +25,11 @@ describe('classifyPermissionModeFace', () => {
       render: 'icon',
     });
     expect(classifyPermissionModeFace('danger-full-access')).toEqual({
+      kind: 'full-access',
+      tone: 'warning',
+      render: 'icon',
+    });
+    expect(classifyPermissionModeFace('full-access')).toEqual({
       kind: 'full-access',
       tone: 'warning',
       render: 'icon',
@@ -57,10 +63,47 @@ describe('classifyPermissionModeFace', () => {
       tone: 'neutral',
       render: 'icon',
     });
-    expect(classifyPermissionModeFace('acceptEdits')).toMatchObject({
+    for (const modeId of ['acceptEdits', 'accept-edits']) {
+      expect(classifyPermissionModeFace(modeId)).toEqual({
+        kind: 'accept-edits',
+        tone: 'neutral',
+        render: 'icon',
+      });
+    }
+    expect(classifyPermissionModeFace('plan')).toMatchObject({ tone: 'neutral', render: 'icon' });
+  });
+
+  it('classifies the Antigravity kebab-case mode set consistently', () => {
+    expect(classifyPermissionModeFace('default')).toEqual({ kind: 'hidden' });
+    expect(classifyPermissionModeFace('accept-edits')).toEqual(
+      classifyPermissionModeFace('acceptEdits')
+    );
+    expect(classifyPermissionModeFace('auto')).toEqual({
+      kind: 'auto',
+      tone: 'neutral',
+      render: 'auto-label',
+    });
+    expect(classifyPermissionModeFace('plan')).toEqual({
+      kind: 'plan',
       tone: 'neutral',
       render: 'icon',
     });
-    expect(classifyPermissionModeFace('plan')).toMatchObject({ tone: 'neutral', render: 'icon' });
+  });
+
+  it('normalizes kebab-case spellings of Claude permission modes', () => {
+    expect(classifyPermissionModeFace('dont-ask')).toEqual(classifyPermissionModeFace('dontAsk'));
+    expect(classifyPermissionModeFace('dont-ask')).toEqual({
+      kind: 'deny',
+      tone: 'warning',
+      render: 'icon',
+    });
+    expect(classifyPermissionModeFace('bypass-permissions')).toEqual(
+      classifyPermissionModeFace('bypassPermissions')
+    );
+    expect(classifyPermissionModeFace('bypass-permissions')).toEqual({
+      kind: 'full-access',
+      tone: 'warning',
+      render: 'icon',
+    });
   });
 });

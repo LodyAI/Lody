@@ -297,9 +297,11 @@ export function InviteMemberDialog({
 export function SeatCostNotice({
   preview,
   onOpenBilling,
+  mode = 'invite',
 }: {
   preview?: SeatInvitePreview | null;
   onOpenBilling?: () => void;
+  mode?: 'invite' | 'approve';
 }) {
   const { t, i18n } = useTranslation();
   const [, refreshPromoBoundary] = useState(0);
@@ -363,6 +365,8 @@ export function SeatCostNotice({
     promoPercent > 0 &&
     preview.regularProratedAmount != null &&
     preview.regularProratedAmount > effectiveProratedAmount;
+  const paymentBlocked =
+    preview.paymentAction === 'payment_required' || preview.paymentAction === 'method_required';
   return (
     <div {...stylex.props(surface.formBlock)}>
       <div {...stylex.props(styles.costLine)}>
@@ -391,20 +395,6 @@ export function SeatCostNotice({
           </span>
         </span>
       </div>
-      {promoPercent > 0 && preview.promoEndsAt != null ? (
-        <p {...stylex.props(styles.costNote)}>
-          {t(
-            yearly
-              ? 'workspace.invite.seat.promoNoteYearlyUntil'
-              : 'workspace.invite.seat.promoNoteUntil',
-            {
-              ...discountBadgeValues(promoPercent),
-              date: formatDate(preview.promoEndsAt - 1),
-            }
-          )}
-        </p>
-      ) : null}
-      <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.acceptanceNote')}</p>
       {preview.paymentAction && (
         <p role="status" {...stylex.props(styles.costNote)}>
           {t(
@@ -421,40 +411,60 @@ export function SeatCostNotice({
           {t('workspace.invite.seat.manageBilling')}
         </Button>
       )}
-      {preview.currentPeriodEnd !== null && (
-        <p {...stylex.props(styles.costNote)}>
-          {t('workspace.invite.seat.serviceThrough', {
-            date: formatDate(preview.currentPeriodEnd),
-          })}
-        </p>
-      )}
-      {preview.invoiceAt != null && (
-        <p {...stylex.props(styles.costNote)}>
-          {t('workspace.invite.seat.collectionDate', { date: formatDate(preview.invoiceAt) })}
-        </p>
-      )}
-      <p {...stylex.props(styles.costNote)}>
-        {yearly
-          ? t('workspace.invite.seat.chargeNoteYear')
-          : t('workspace.invite.seat.chargeNoteMonth')}
-      </p>
-      {preview.nextRenewalAmount === null && (
-        <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.renewalUnknown')}</p>
-      )}
-      {preview.currentPeriodEnd !== null && preview.nextRenewalAmount !== null && (
-        <p {...stylex.props(styles.costNote, styles.renewal)}>
-          {yearly
-            ? t('workspace.invite.seat.renewalYear', {
+      {!paymentBlocked && (
+        <>
+          {promoPercent > 0 && preview.promoEndsAt != null ? (
+            <p {...stylex.props(styles.costNote)}>
+              {t(
+                yearly
+                  ? 'workspace.invite.seat.promoNoteYearlyUntil'
+                  : 'workspace.invite.seat.promoNoteUntil',
+                {
+                  ...discountBadgeValues(promoPercent),
+                  date: formatDate(preview.promoEndsAt - 1),
+                }
+              )}
+            </p>
+          ) : null}
+          {mode === 'invite' && (
+            <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.acceptanceNote')}</p>
+          )}
+          {preview.currentPeriodEnd !== null && (
+            <p {...stylex.props(styles.costNote)}>
+              {t('workspace.invite.seat.serviceThrough', {
                 date: formatDate(preview.currentPeriodEnd),
-                amount: formatAmount(preview.nextRenewalAmount),
-                seats: preview.nextSeatCount,
-              })
-            : t('workspace.invite.seat.renewalMonth', {
-                date: formatDate(preview.currentPeriodEnd),
-                amount: formatAmount(preview.nextRenewalAmount),
-                seats: preview.nextSeatCount,
               })}
-        </p>
+            </p>
+          )}
+          {preview.invoiceAt != null && (
+            <p {...stylex.props(styles.costNote)}>
+              {t('workspace.invite.seat.collectionDate', { date: formatDate(preview.invoiceAt) })}
+            </p>
+          )}
+          <p {...stylex.props(styles.costNote)}>
+            {yearly
+              ? t('workspace.invite.seat.chargeNoteYear')
+              : t('workspace.invite.seat.chargeNoteMonth')}
+          </p>
+          {preview.nextRenewalAmount === null && (
+            <p {...stylex.props(styles.costNote)}>{t('workspace.invite.seat.renewalUnknown')}</p>
+          )}
+          {preview.currentPeriodEnd !== null && preview.nextRenewalAmount !== null && (
+            <p {...stylex.props(styles.costNote, styles.renewal)}>
+              {yearly
+                ? t('workspace.invite.seat.renewalYear', {
+                    date: formatDate(preview.currentPeriodEnd),
+                    amount: formatAmount(preview.nextRenewalAmount),
+                    seats: preview.nextSeatCount,
+                  })
+                : t('workspace.invite.seat.renewalMonth', {
+                    date: formatDate(preview.currentPeriodEnd),
+                    amount: formatAmount(preview.nextRenewalAmount),
+                    seats: preview.nextSeatCount,
+                  })}
+            </p>
+          )}
+        </>
       )}
     </div>
   );

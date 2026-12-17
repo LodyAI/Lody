@@ -440,6 +440,59 @@ for (const backend of ['loro'] as const)
         data.dispose();
       }
     );
+    it('attaches a permission request to the active assistant turn even when a finished turn reused the same toolCallId', async () => {
+      const data = create();
+      await data.commands.appendTurn({
+        ...row('old-assistant'),
+        finished: true,
+        endedAt: 100,
+        items: [{ type: 'tool_call', toolCallId: 'reused-call', status: 'completed' }],
+      });
+      await data.commands.appendTurn(row('u2', 'user'));
+      await data.commands.appendTurn({ ...row('active-assistant'), items: [] });
+
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'reused-call', kind: 'execute' as const },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+      };
+      const outcome = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-turn-2',
+        request,
+      });
+      expect(outcome.matched).toBe(true);
+      const turns = await data.history.readAll();
+      expect(turns[0]?.items?.[0]).toEqual({
+        type: 'tool_call',
+        toolCallId: 'reused-call',
+        status: 'completed',
+      });
+      expect(turns[2]?.items).toMatchObject([
+        {
+          type: 'tool_call',
+          toolCallId: 'reused-call',
+          permissionRequest: { requestId: 'req-turn-2', options: request.options },
+        },
+      ]);
+
+      // In-turn updates on the active turn still enrich the existing active tool call.
+      const followUp = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-turn-2',
+        request: {
+          ...request,
+          toolCall: { toolCallId: 'reused-call', title: 'Updated active tool title' },
+        },
+      });
+      expect(followUp.matched).toBe(true);
+      expect((await data.history.readAll())[2]?.items?.[0]).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'reused-call',
+        title: 'Updated active tool title',
+      });
+      data.dispose();
+    });
     it('finishes only the requested assistant and preserves its original end time', async () => {
       const data = create();
       await seed(data);
@@ -623,6 +676,56 @@ describe('user status on duplicate turn copies', () => {
     ]);
     expect(data.history.readTurn('unreadable').state).not.toBe('missing');
     expect(data.history.readTurn('absent').state).toBe('missing');
+  });
+
+  it('still finds an invalid tail row after a tail-paged directory read', async () => {
+    const doc = new LoroDoc();
+    const data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t3', 'user'), status: 'handled' });
+    doc.getList('history').insertContainer(3, new LoroMap()).set('id', 'unreadable-tail');
+    doc.commit();
+
+    const page = await data.history.readLatestDirectoryPage(2);
+    expect(page.startPosition).toBe(2);
+    expect(page.rows.map((entry) => entry.state)).toEqual(['ready', 'invalid']);
+    expect(data.history.readTurn('unreadable-tail').state).not.toBe('missing');
+    expect(data.history.readTurn('t1').state).toBe('ready');
+  });
+
+  it('does not return a stale turn position to subscribers registered before createLoroSessionData', async () => {
+    const doc = new LoroDoc();
+    let observedOldState: string | undefined;
+    let observedNewState: string | undefined;
+    let data: ReturnType<typeof createLoroSessionData> | undefined;
+    let armCheck = false;
+
+    // Registered before createLoroSessionData (mirroring ConversationSession / SessionDocument).
+    doc.subscribe(() => {
+      if (!armCheck || !data) return;
+      observedOldState = data.history.readTurn('t3').state;
+      observedNewState = data.history.readTurn('t3-replaced').state;
+    });
+
+    data = createLoroSessionData({ sessionId: sid, doc });
+    await data.commands.appendTurn({ ...row('t1', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t2', 'user'), status: 'handled' });
+    await data.commands.appendTurn({ ...row('t3', 'user'), status: 'pending' });
+
+    // Seed tail positions without warming the full HistoryIdIndex.
+    expect((await data.history.readLatestDirectoryPage(2)).startPosition).toBe(1);
+
+    armCheck = true;
+    const list = doc.getList('history');
+    list.delete(2, 1);
+    const replacement = list.insertContainer(2, new LoroMap());
+    for (const [key, value] of Object.entries({ ...row('t3-replaced', 'user'), status: 'pending' }))
+      if (typeof value !== 'object') replacement.set(key, value as never);
+    doc.commit();
+
+    expect(observedOldState).toBe('missing');
+    expect(observedNewState).toBe('ready');
   });
 
   it('projects a steer verdict from the last copy onto steer-state copies only', async () => {

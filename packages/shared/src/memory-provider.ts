@@ -25,7 +25,14 @@ export type MemoryCreateInput = z.infer<typeof MemoryCreateInputSchema>;
  */
 export const MemoryAgentTargetsSchema = z.array(z.string().trim().min(1).max(100)).min(1).max(50);
 export const MemoryProviderRequestSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('list'), providerId: z.string().min(1).max(100) }).strict(),
+  z
+    .object({
+      action: z.literal('list'),
+      providerId: z.string().min(1).max(100),
+      /** An explicit refresh: a provider that caches its probe reads again. */
+      fresh: z.literal(true).optional(),
+    })
+    .strict(),
   z
     .object({
       action: z.enum(['create', 'update']),
@@ -83,11 +90,20 @@ export type MemoryAgentIntegration = z.infer<typeof MemoryAgentIntegrationSchema
  */
 export const MemoryAgentNoticeSchema = z.enum([
   'absent_on_machine',
+  /** Connected, but the provider's own check of this agent reports a failure. */
+  'check_failed',
   'cloud_disconnected',
   'connect_failed',
   'disconnect_failed',
+  /** The provider's CLI is too old for the step, e.g. one without a removal command. */
+  'provider_outdated',
+  /** Connected; the agent also needs the provider selected in its Lody settings. */
+  'select_extension',
 ]);
 export type MemoryAgentNotice = z.infer<typeof MemoryAgentNoticeSchema>;
+/** Notices that remind rather than warn; the panel shows them in its plain style. */
+export const isMemoryAgentReminder = (notice: MemoryAgentNotice): boolean =>
+  notice === 'select_extension';
 
 /** A local agent a provider can attach itself to. Still no memory contents. */
 export const MemoryAgentSchema = z
@@ -211,21 +227,43 @@ export const MemoryProviderResponseSchema = z
 export type MemoryProviderResponse = z.infer<typeof MemoryProviderResponseSchema>;
 
 /**
- * What a provider can do beyond listing identities. The three are independent:
- * a provider may be installable long before Lody can sign in to it, and a
- * hosted one may be signed in to without ever being installed.
+ * How a memory provider divides memory on a machine.
+ * - `role`: named identities bound per Agent Role (e.g. Nowledge Mem).
+ * - `global`: one machine/account-wide memory connected directly to Agent Providers (e.g. EverMe, PowerContext).
  */
-type MemoryProviderCapabilities = {
+export type MemoryProviderScope = 'role' | 'global';
+
+/**
+ * Single capability surface shared by every memory provider.
+ * The UI reads this descriptor instead of branching on provider IDs.
+ */
+export type MemoryProviderCapabilities = {
+  /** Whether memory is divided per Agent Role or shared globally across connected agents. */
+  readonly scope: MemoryProviderScope;
   /**
    * Attaches to the agents already on a machine instead of managing named
-   * identities: one account holds one memory, and connecting an agent only
-   * decides who may reach it. It renders an agent list, never an identity editor.
+   * identities: one account/server holds one memory, and connecting an agent only
+   * decides who may reach it.
    */
   readonly connectsAgents: boolean;
   /** Lody drives its sign-in, so a first-time user never has to leave for a terminal. */
   readonly signsIn: boolean;
   /** Lody can fetch it onto the machine, and remove it again, rather than only link to it. */
   readonly installs: boolean;
+  /**
+   * Every connect and disconnect asks first. A connection may predate Lody, so
+   * "already connected" says nothing about what the user agreed to here, and
+   * disconnecting removes it, with its stored credential, outside Lody too.
+   */
+  readonly confirmsEveryChange: boolean;
+};
+
+/** Unified UI descriptor for a memory provider; daemon adapters own commands and env mapping. */
+export type MemoryProviderDescriptor = MemoryProviderCapabilities & {
+  readonly id: string;
+  readonly name: string;
+  readonly installUrl?: string;
+  readonly createFields: readonly (keyof MemoryCreateInput)[];
 };
 
 /** UI metadata only. Commands and environment mapping belong to the daemon adapter. */
@@ -233,38 +271,62 @@ export const MEMORY_PROVIDERS = [
   {
     id: 'nowledge-mem',
     name: 'Nowledge Mem',
+    scope: 'role',
     installUrl: 'https://mem.nowledge.co/en',
     createFields: ['name', 'id', 'description', 'role'],
     connectsAgents: false,
     signsIn: false,
     installs: false,
+    confirmsEveryChange: false,
   },
   {
     id: 'everme',
     name: 'EverMe',
+    scope: 'global',
     installUrl: 'https://evermind.ai/everme',
     createFields: [],
     connectsAgents: true,
     signsIn: true,
     installs: true,
+    confirmsEveryChange: false,
   },
-] as const;
+  {
+    id: 'powercontext',
+    name: 'PowerContext',
+    scope: 'global',
+    installUrl: 'https://powercontext.oceanbase.io/en/docs/get-started/install-and-run/',
+    createFields: [],
+    connectsAgents: true,
+    signsIn: false,
+    installs: false,
+    confirmsEveryChange: true,
+  },
+] as const satisfies readonly MemoryProviderDescriptor[];
+
+export const getMemoryProvider = (providerId: string): MemoryProviderDescriptor | undefined =>
+  MEMORY_PROVIDERS.find((entry) => entry.id === providerId);
+
+export const getMemoryProviderScope = (providerId: string): MemoryProviderScope =>
+  getMemoryProvider(providerId)?.scope ?? 'role';
+
+export const isRoleScopedMemoryProvider = (providerId: string): boolean =>
+  getMemoryProviderScope(providerId) === 'role';
+
+export const isGlobalMemoryProvider = (providerId: string): boolean =>
+  getMemoryProviderScope(providerId) === 'global';
 
 const hasCapability = (
   providerId: string,
-  capability: keyof MemoryProviderCapabilities
-): boolean => {
-  const provider: MemoryProviderCapabilities | undefined = MEMORY_PROVIDERS.find(
-    (entry) => entry.id === providerId
-  );
-  return provider?.[capability] ?? false;
-};
+  capability: Exclude<keyof MemoryProviderCapabilities, 'scope'>
+): boolean => getMemoryProvider(providerId)?.[capability] ?? false;
 export const isAgentConnectProvider = (providerId: string): boolean =>
   hasCapability(providerId, 'connectsAgents');
 export const providerSignsIn = (providerId: string): boolean =>
   hasCapability(providerId, 'signsIn');
 export const providerInstalls = (providerId: string): boolean =>
   hasCapability(providerId, 'installs');
+export const providerConfirmsEveryChange = (providerId: string): boolean =>
+  hasCapability(providerId, 'confirmsEveryChange');
 
 /**
  * Providers set up only from the machine itself. Each reaches one person's

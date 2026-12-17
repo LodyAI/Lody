@@ -229,6 +229,50 @@ describe('SessionDocument status metadata', () => {
     expect(upsertDocMeta).not.toHaveBeenCalledWith(parentRoomId, expect.anything());
   });
 
+  it('snapshots prior unreadMessageAt on quiet turns and restores unread on later user turns', async () => {
+    const childRoomId = getSessionRoomId('session-status-1' as SessionId);
+    let storedMeta: Record<string, unknown> = { lastMessageAt: 1_000 };
+    const upsertDocMeta = vi.fn(async (_roomId: string, patch: Record<string, unknown>) => {
+      storedMeta = { ...storedMeta, ...patch };
+    });
+    const doc = createSessionDocument({
+      getDocMeta: vi.fn(async (roomId: string) =>
+        roomId === childRoomId ? { meta: storedMeta } : { meta: {} }
+      ),
+      upsertDocMeta,
+    });
+
+    await doc.setLastMessageAt(2_000, { alertUser: false });
+    expect(storedMeta).toEqual({ lastMessageAt: 2_000, unreadMessageAt: 1_000 });
+
+    await doc.setLastMessageAt(3_000, { alertUser: false });
+    expect(storedMeta).toEqual({ lastMessageAt: 3_000, unreadMessageAt: 1_000 });
+
+    await doc.setLastMessageAt(4_000, { alertUser: true });
+    expect(storedMeta).toEqual({ lastMessageAt: 4_000, unreadMessageAt: 4_000 });
+
+    await doc.setLastMessageAt(2_500, { alertUser: true });
+    expect(storedMeta).toEqual({ lastMessageAt: 4_000, unreadMessageAt: 4_000 });
+
+    // Atomic settleIfLatest keeps settledAt monotonic and never clobbers newer snoozes or activity.
+    storedMeta = { lastMessageAt: 4_000, settledAt: 5_000, snoozedUntil: 4_500 };
+    await doc.setLastMessageAt(4_600, { alertUser: false, settleIfLatest: true });
+    expect(storedMeta).toEqual({
+      lastMessageAt: 4_600,
+      unreadMessageAt: 4_000,
+      settledAt: 5_000,
+      snoozedUntil: undefined,
+    });
+
+    storedMeta = { lastMessageAt: 4_600, snoozedUntil: 9_000 };
+    await doc.setLastMessageAt(5_000, { alertUser: false, settleIfLatest: true });
+    expect(storedMeta).toEqual({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 4_600,
+      snoozedUntil: 9_000,
+    });
+  });
+
   it('resets initializing status to idle during destroy without publishing presence', async () => {
     const upsertDocMeta = vi.fn(async () => {});
     const unloadDoc = vi.fn(async () => {});

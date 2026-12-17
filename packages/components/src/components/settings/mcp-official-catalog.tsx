@@ -4,6 +4,7 @@ import { Monitor, Plus, RefreshCw } from 'lucide-react';
 import {
   officialMcpDescription,
   type OfficialMcpAuthentication,
+  type MachineId,
   type OfficialMcpTemplate,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
@@ -191,9 +192,11 @@ export function OfficialMcpGallery({
 export function MachineStack({
   machines,
   command,
+  onSelectMachine,
 }: {
   machines: McpMachineState[];
   command?: string;
+  onSelectMachine?: (machineId: MachineId) => void;
 }) {
   const { t } = useTranslation();
   const loaded = machines.filter((machine) => machine.state !== 'unknown');
@@ -210,11 +213,16 @@ export function MachineStack({
         <Tooltip.Root key={machine.id}>
           <Tooltip.Trigger
             render={
-              <span
-                tabIndex={0}
+              <Button
+                type="button"
+                variant="ghost"
+                size="mini"
                 aria-label={`${machine.name}: ${t(`settings.mcp.official.machineState.${machine.state}`)}`}
                 data-machine-state={machine.state}
-                {...stylex.props(styles.machine)}
+                xstyle={styles.machine}
+                onClick={
+                  onSelectMachine ? () => onSelectMachine(machine.id as MachineId) : undefined
+                }
               >
                 <Monitor {...stylex.props(styles.machineGlyph)} aria-hidden="true" />
                 <span
@@ -228,7 +236,7 @@ export function MachineStack({
                         : styles.dotAttention
                   )}
                 />
-              </span>
+              </Button>
             }
           />
           <Tooltip.Content side="top">
@@ -286,6 +294,9 @@ function MachineTip({ machine, command }: { machine: McpMachineState; command?: 
         {state}
         {tools}
       </span>
+      {machine.defaultEnabled ? (
+        <span {...stylex.props(styles.tipHint)}>{t('settings.mcp.machineDefaultEnabled')}</span>
+      ) : null}
       {command && !machine.local && machine.state !== 'ready' && machine.state !== 'authorized' ? (
         <span {...stylex.props(styles.tipHint)}>
           {t('settings.mcp.official.runOnMachine', { command })}

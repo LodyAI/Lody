@@ -206,6 +206,11 @@ resumePendingDeliveries()   outbox original, or encrypt once and save it
 results() / acknowledge()   finished tasks until acknowledged
 ```
 
+By default a sender schedules every device it has not served itself at the current
+revision. `reconcileCurrentEpoch(…, missingOnly)`, or `runWorkspaceKeyRound` with
+`missingOnly`, starts new tasks only where the mailbox reports `NeedsEnvelope`. That
+hint can only narrow the ledger's recipients. Already pending tasks still resume.
+
 The first ciphertext per recipient and epoch is kept forever and re-sent on
 every retry. A revision only triggers a retry, never a new ciphertext. Recovery
 devices receive keys but never send them. `Observed` means the mailbox returned
@@ -238,8 +243,8 @@ retry and `resume` path.
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
 their 32-item array limit. An endorsed snapshot has no fixed total size: the
-2 MiB of formats-v1 §7.2 limits each chunk. `verifyLedgerSnapshot`,
-`verifyWorkspaceInvitationSnapshot` and `decodeSnapshotV7` take the receiver's
+2 MiB of formats-v1 §7.2 limits each chunk. `verifyCheckpointJoin` and
+`decodeSnapshotV7` take the receiver's
 download `budget` (default: the bytes already held); a snapshot-origin `LedgerFeed`
 uses its `budget.maxBytes`; encoders accept an optional `budget`.
 
@@ -324,8 +329,15 @@ authentication with user verification and a 32-byte `results.first`; WebAuthn ne
 `enabled` at authentication. Every ceremony uses `vaultPrfInput()`, and `user.id` is
 `passkeyUserHandle(vaultId)`, so a new device without the file learns the vault from the
 ceremony. The encrypted index lists each passkey, and CAS references its wrap so the
-service cannot delete it as unreferenced. `makeWorkspaceRecovery` keeps one workspace's recovery entry
-current (setup, test, replace, skip) and performs a restore. `revokeOtherRecoveryDevices`
+service cannot delete it as unreferenced. Removing a passkey or the password wrap fails
+with `last-method` when the index it replaces would leave no file, passkey or password; the
+check reads the index the CAS replaces, so two devices that each remove one method cannot
+both succeed. `makeWorkspaceRecovery` keeps one workspace's recovery entry
+current (setup, test, replace, skip) and performs a restore. A setup whose envelope test
+is overtaken by a record that revokes R or replaces the key returns `Pending`; only the
+caller's own membership check reports lost access. `readWorkspaceRecoveryProgress` returns
+R's transport key once setup saw R admitted, and a host counts the backup only while that
+device is active in its verified ledger. `revokeOtherRecoveryDevices`
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device
@@ -430,7 +442,7 @@ commitment, disposing its temporary material instead of returning a secret to a 
 `executionIntentBytes`, `signExecutionIntent` and `verifyExecutionIntent` sign what an
 encrypted input will run (formats-v1 §14). The bytes are UTF-8
 `lody-e2ee/execution-intent/v2` followed by a zero byte, then the kind (1 member input,
-2 machine input, 3 schedule declaration), the pinned genesis (32 bytes), four
+2 machine input, 3 schedule declaration, 4 permission response), the pinned genesis (32 bytes), four
 u16be-length-prefixed UTF-8 fields (workspace ID, target machine ID, scope, message ID,
 each at most 1,024 bytes), the 32-byte SHA-256 of the canonical content, and the signer's
 40-byte verified ledger claim (`ledgerPosition` u64be in `0..2^53-1` followed by the

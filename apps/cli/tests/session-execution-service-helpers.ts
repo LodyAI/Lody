@@ -1834,8 +1834,11 @@ function quotaHarness(query = true, overrides: Partial<AgentConfigMeta> = {}) {
     fetchedAt: 1,
     rateLimits: { version: 1, ...(query ? { query: true } : {}) },
   });
-  deps.workspaceDocument.updateRateLimits = async (_machine, id, _cli, limit, guard) => {
-    if (!guard || guard()) rows.set(`${id}/${limit.limitId}`, limit);
+  deps.workspaceDocument.updateRateLimits = async (_machine, id, _cli, limits, guard) => {
+    if (guard && !guard()) return;
+    for (const limit of Array.isArray(limits) ? limits : [limits]) {
+      rows.set(`${id}/${limit.limitId}`, limit);
+    }
   };
   return {
     service: new SessionExecutionService(deps),

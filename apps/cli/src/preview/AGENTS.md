@@ -57,8 +57,12 @@
   the trusted local route without cloud authorization; no remote fallback.
 - Local and device-preview endpoints check token capabilities on every HTTP/WS
   request (`requireToken: true`). Remote Web Quick Tunnels use clean tokenless
-  random `trycloudflare.com` URLs (`requireToken: false`); local and remote
-  listeners never share credentials or ports. Proxied non-HTML responses preserve
+  random `trycloudflare.com` URLs (`requireToken: false`); legacy `previewControl`
+  v1 callers that send a control `proof` on `session/preview-create` or
+  `session/preview-status` receive a non-secret compatibility
+  `__lody_preview_token` query parameter on the RPC response only, keeping stored
+  Session doc URLs and v2 responses tokenless. Local and remote listeners never
+  share credentials or ports. Proxied non-HTML responses preserve
   conditional headers (`If-None-Match`/`If-Modified-Since`) and `Cache-Control`
   (rewritten with `private` remotely to block CDN caching while keeping browser
   cache/304), pass pre-compressed bodies zero-copy, and gzip uncompressed remote
@@ -115,3 +119,7 @@
   `local-preview-proxy.ts`): `terminate()` for 1006, code-less `close()` for 1005. Both
   directions, plus the local-socket `error` handler, which must not pre-empt that mirror once the
   connection is open.
+- `LocalPreviewProxyManager` keys listeners per `(sessionId, targetOrigin)` with an LRU cap of 8
+  per session so concurrent browser panels stay isolated. Serialize per-`(sessionId, origin)`
+  work through `KeyedSerializer`, fence acquires against `sessionGenerations`/`globalGeneration`,
+  and drain in-flight acquires on `closeSession` (`drainPrefix`) and `closeAll` (`drain`).

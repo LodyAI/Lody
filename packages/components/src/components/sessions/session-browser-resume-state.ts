@@ -17,7 +17,7 @@ export type BackgroundBrowserSessionEntry<T extends { id: S.SessionId } = { id: 
   readonly lastActiveAt: number;
 };
 type Bg<T extends { id: S.SessionId }> = BackgroundBrowserSessionEntry<T>;
-const states = new LRUCache<S.SessionId, SessionBrowserResumeState>(50);
+const states = new LRUCache<string, SessionBrowserResumeState>(80);
 const pos = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
 
 export const resolveRemotePreviewExpiresAt = (
@@ -31,12 +31,12 @@ export const isCachedRemotePreviewValid = (
 ): c is CachedRemotePreviewLink & {
   connection: S.PreviewConnection & { status: 'active'; publicUrl: string };
 } => Boolean(c && hasUsableManagedPreviewUrl(c.connection) && c.expiresAt > now);
-export const readSessionBrowserResumeState = (id: S.SessionId) => states.get(id) ?? null;
-export const clearSessionBrowserResumeState = (id: S.SessionId) => void states.delete(id);
+export const readSessionBrowserResumeState = (id: string) => states.get(id) ?? null;
+export const clearSessionBrowserResumeState = (id: string) => void states.delete(id);
 export const clearAllSessionBrowserResumeStates = () => states.clear();
 
 export const rememberSessionBrowserResumeState = (
-  id: S.SessionId,
+  id: string,
   patch: Partial<SessionBrowserResumeState>
 ) => {
   const prev = states.get(id);
@@ -50,7 +50,7 @@ export const rememberSessionBrowserResumeState = (
   states.set(id, next);
 };
 export const rememberSessionRemotePreview = (
-  id: S.SessionId,
+  id: string,
   conn: S.PreviewConnection | undefined,
   exp?: number,
   now = Date.now()

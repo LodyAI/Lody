@@ -485,7 +485,8 @@ export class ElectronHarness {
       this.page,
       'ambient',
       this.performanceSession ?? undefined,
-      this.rendererPaintCount
+      this.rendererPaintCount,
+      this.lodyDataDir ?? undefined
     );
     this.snapshots.push(snapshot);
     return snapshot;
@@ -514,7 +515,8 @@ export class ElectronHarness {
       this.app,
       this.page,
       this.performanceSession ?? undefined,
-      this.rendererPaintCount
+      this.rendererPaintCount,
+      this.lodyDataDir ?? undefined
     );
     this.snapshots.push(snapshot);
     return snapshot;
@@ -634,7 +636,7 @@ export class ElectronHarness {
         children.set(ppid, [...(children.get(ppid) ?? []), pid]);
       }
       const tree: number[] = [];
-      for (const queue = [rootPid]; queue.length > 0; ) {
+      for (const queue = [rootPid]; queue.length > 0;) {
         const pid = queue.shift()!;
         tree.push(pid);
         queue.push(...(children.get(pid) ?? []));
@@ -759,6 +761,7 @@ declare global {
         agentConfigs: Array<{ id: string; name: string; machineId: string; cliType: string }>;
         localProjects: Array<{ id: string; name: string; rootPath: string; machineId: string }>;
       };
+      isAgentStoreReady?: () => Promise<boolean>;
       seedCustomAgent(input: {
         id?: string;
         name: string;

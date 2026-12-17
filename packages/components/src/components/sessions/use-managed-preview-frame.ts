@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import type { SessionId } from '@lody/shared';
 import * as VA from '@lody/shared/visual-annotation-types';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import { buildManagedViewerUrlForLogicalUrl, toManagedLogicalUrl } from '@/lib/session-browser-url';
 import * as Cache from './managed-preview-frame-cache';
 
@@ -13,13 +13,14 @@ const isState = (v: unknown): v is VA.ManagedBrowserStateMessage['payload'] =>
 
 export type ManagedPreviewFrameOptions = {
   hostRef: RefObject<HTMLDivElement | null>;
-  sessionId: SessionId | null;
+  sessionId: string | null;
   viewerUrl: string;
   logicalUrl: string;
   documentHtml?: string;
   scriptsOptedIn?: boolean;
   title: string;
   annotationEnabled: boolean;
+  captureEscape?: boolean;
   command?: { id: number; action: VA.ManagedBrowserCommand };
   invalidRuntimeUrlMessage?: string;
   onAnnotationAvailabilityChange?: (available: boolean) => void;
@@ -27,11 +28,16 @@ export type ManagedPreviewFrameOptions = {
   onLoadingChange?: (loading: boolean) => void;
   onBrowserStateChange?: (state: VA.ManagedBrowserStateMessage['payload']) => void;
   onNavigationRequest?: (url: string) => void;
+  onFrameFocus?: () => void;
+  onFrameExitFocus?: () => void;
   onRuntimeMessage?: (data: unknown) => void;
 };
 type StaticPhase = 'pending' | 'reloading' | 'ready' | 'loaded' | 'retired';
 
 export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
+  const popupWindow = usePopupWindow();
+  const ownerWindow =
+    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const handledCmdRef = useRef(0);
   const staticPhaseRef = useRef<StaticPhase>('pending');
@@ -45,7 +51,13 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   const h = useRef({
     sendMode: () =>
       iframeRef.current?.contentWindow?.postMessage(
-        { type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE, enabled: optRef.current.annotationEnabled },
+        {
+          type: VA.SET_ANNOTATION_MODE_MESSAGE_TYPE,
+          enabled: optRef.current.annotationEnabled,
+          ...(optRef.current.captureEscape !== undefined
+            ? { captureEscape: optRef.current.captureEscape }
+            : {}),
+        },
         optRef.current.postOrigin
       ),
     setLoaded: (loaded: boolean) => (
@@ -106,7 +118,10 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
   }, [o.documentHtml, frameGen, o.hostRef, o.scriptsOptedIn, o.sessionId, o.viewerUrl, h]);
 
   useEffect(() => void (iframeRef.current && (iframeRef.current.title = o.title)), [o.title]);
-  useEffect(() => void (iframeLoaded && h.sendMode()), [o.annotationEnabled, iframeLoaded, h]);
+  useEffect(
+    () => void (iframeLoaded && h.sendMode()),
+    [o.annotationEnabled, o.captureEscape, iframeLoaded, h]
+  );
   useEffect(() => {
     const cmd = o.command;
     if (!cmd || cmd.id === handledCmdRef.current) return;
@@ -166,6 +181,8 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
         }
         return;
       }
+      if (tp === VA.MANAGED_BROWSER_FOCUS_MESSAGE_TYPE) return c.onFrameFocus?.();
+      if (tp === VA.MANAGED_BROWSER_EXIT_FOCUS_MESSAGE_TYPE) return c.onFrameExitFocus?.();
       if (
         tp === VA.MANAGED_BROWSER_NAVIGATION_REQUEST_MESSAGE_TYPE &&
         isRec(d!.payload) &&
@@ -174,8 +191,9 @@ export function useManagedPreviewFrame(o: ManagedPreviewFrameOptions) {
         return c.onNavigationRequest?.(d!.payload.url);
       c.onRuntimeMessage?.(ev.data);
     };
-    window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
-  }, [h]);
+    if (!ownerWindow) return undefined;
+    ownerWindow.addEventListener('message', onMsg);
+    return () => ownerWindow.removeEventListener('message', onMsg);
+  }, [h, ownerWindow]);
   return { iframeRef, iframeLoaded, postToPreview, mapRuntimeUrl };
 }

@@ -3,7 +3,6 @@ import { Effect, Exit, Fiber, Result } from 'effect';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import * as Public from '@lody/e2ee-core/protocol';
 import { copyEpochKeyBytes } from '../src/internal/foundation/epoch-key';
-import { setEd25519WasmEnabled } from '../src/internal/foundation/ed25519-wasm';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import { setXWingHpkeWasmEnabled } from '../src/internal/crypto/xwing-hpke-wasm';
 import vector from './hpke-vector.json';
@@ -13,8 +12,6 @@ const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const ok = <A, E>(value: Result.Result<A, E>) => Result.getOrThrow(value);
 const seed = () => bytes('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
 const signingPublic = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
-const signature =
-  'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b';
 const v = vector.epoch;
 const context: Public.EpochHpkeContext = {
   genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
@@ -46,13 +43,12 @@ const rejectNativeCurves = () => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  setEd25519WasmEnabled(true);
   setXWingHpkeWasmEnabled(true);
 });
 
 describe('opt-in browser curve capabilities', () => {
   it('hands the transport opener a wiped copy of its seed and refuses after close', async () => {
-    const { getPublicKey } = await import('@noble/ed25519');
+    const { ed25519 } = await import('@noble/curves/ed25519.js');
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -60,13 +56,11 @@ describe('opt-in browser curve capabilities', () => {
           let handed: Uint8Array | undefined;
           const endpointId = yield* d.withTransportSeed(async (seed) => {
             handed = seed;
-            return Buffer.from(getPublicKey(seed)).toString('hex');
+            return Buffer.from(ed25519.getPublicKey(seed)).toString('hex');
           });
-          // The opener derives the device's own ledger signing key (the iroh EndpointId).
+          // The opener derives the device's own transport public key (the iroh EndpointId).
           expect(endpointId).toBe(Buffer.from(d.publicKey.toBytes()).toString('hex'));
           expect(handed?.every((byte) => byte === 0)).toBe(true);
-          // The device keeps its own secret and still signs.
-          yield* d.sign(new Uint8Array([1]));
           yield* d.close;
           const refused = yield* Effect.exit(d.withTransportSeed(async () => 'opened'));
           expect(Exit.isFailure(refused)).toBe(true);
@@ -125,7 +119,6 @@ describe('opt-in browser curve capabilities', () => {
           encryption.fill(0);
           expect(hex(d.publicKey.toBytes())).toBe(signingPublic);
           expect(hex(d.enc.toBytes())).toBe(v.pkR);
-          expect(hex((yield* Public.signVerified(d, new Uint8Array())).toBytes())).toBe(signature);
           expect(d.encryption.privateKey.extractable).toBe(false);
           expect(Object.keys(d.encryption.privateKey).sort()).toEqual([
             'algorithm',
@@ -145,8 +138,7 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('signs, strictly verifies via JS, and seals/opens via X-Wing WASM while native Ed25519/X25519 are unavailable', async () => {
-    setEd25519WasmEnabled(false);
+  it('seals and opens via X-Wing WASM while native Ed25519/X25519 are unavailable', async () => {
     rejectNativeCurves();
     const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
     vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((target) => {
@@ -158,25 +150,6 @@ describe('opt-in browser curve capabilities', () => {
       Effect.scoped(
         Effect.gen(function* () {
           const d = yield* device();
-          const signed = yield* Public.signVerified(d, Uint8Array.of(71, 12, 21));
-          expect(
-            Result.isSuccess(
-              Public.verifySignature(
-                d.publicKey.toBytes(),
-                Uint8Array.of(71, 12, 21),
-                signed.toBytes()
-              )
-            )
-          ).toBe(true);
-          expect(
-            Result.isFailure(
-              Public.verifySignature(
-                d.publicKey.toBytes(),
-                Uint8Array.of(71, 12, 22),
-                signed.toBytes()
-              )
-            )
-          ).toBe(true);
           expect(yield* Public.sealEpochKeyHpke(d.enc, epochKey, context)).toEqual(payload());
           expect(
             hex(
@@ -290,13 +263,12 @@ describe('opt-in browser curve capabilities', () => {
     );
   });
 
-  it('closes admission synchronously and refuses subsequent sign and open calls', async () => {
+  it('closes admission synchronously and refuses subsequent open calls', async () => {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const d = yield* device();
           yield* d.close;
-          expect(Result.isFailure(yield* result(d.sign(new Uint8Array())))).toBe(true);
           expect(
             Result.isFailure(
               yield* result(Public.openEpochKeyHpke(d.encryption, d.enc, context, payload()))
@@ -310,7 +282,6 @@ describe('opt-in browser curve capabilities', () => {
 
   it('does not resume handles after Scope release and rejects invalid private input', async () => {
     const d = await Effect.runPromise(Effect.scoped(device()));
-    expect(Result.isFailure(await Effect.runPromise(result(d.sign(new Uint8Array()))))).toBe(true);
     expect(
       Result.isFailure(
         await Effect.runPromise(

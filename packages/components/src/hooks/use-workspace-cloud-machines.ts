@@ -1,5 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
+import { useTranslation } from 'react-i18next';
+import type { MachineId } from '@lody/shared';
 import { useCloudQuery, useCloudQueryState, usePlatformCapability } from '@lody/platform/react';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
@@ -7,12 +9,19 @@ import {
   setWorkspaceCloudMachinesAtom,
   workspaceCloudMachinesAtom,
   workspaceCloudMachinesByIdAtom,
+  workspaceCloudMachinesStateAtom,
 } from '@/atoms/cloud-machines';
 import { wakingCloudMachineIdsAtom } from '@/atoms/presence';
 import {
   canRunAuthedWorkspaceQuery,
   isAuthedWorkspaceQueryLoading,
 } from '@/lib/authed-convex-query';
+import {
+  createCloudMachineProvisionTrackerState,
+  detectCloudMachineProvisionTransitions,
+  formatCloudMachineLastError,
+} from '@/lib/cloud-machines';
+import { toast } from '@/lib/toast';
 import { useOptionalAuthenticatedConvex } from './use-authenticated-convex';
 import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
 import { useLegacyWorkspaceQueryStatus } from './use-workspace-feature';
@@ -54,6 +63,66 @@ export function useWorkspaceCloudMachinesSync(): void {
     }
     setCloudMachines({ workspaceId, machines: queriedMachines });
   }, [canQuery, queriedMachines, setCloudMachines, workspaceId]);
+}
+
+export function useWorkspaceCloudMachineProvisionNotifications(options?: {
+  onOpenSettings?: (tab: 'agents' | 'machines', target: { machineId: MachineId }) => void;
+}): void {
+  const { t } = useTranslation();
+  const state = useAtomValue(workspaceCloudMachinesStateAtom);
+  const trackerRef = useRef(createCloudMachineProvisionTrackerState());
+  const onOpenSettingsRef = useRef(options?.onOpenSettings);
+  onOpenSettingsRef.current = options?.onOpenSettings;
+
+  useEffect(() => {
+    const transitions = detectCloudMachineProvisionTransitions({
+      tracker: trackerRef.current,
+      workspaceId: state.workspaceId,
+      machines: state.workspaceId ? state.machines : undefined,
+    });
+    for (const transition of transitions) {
+      const machineId = transition.machine.lodyMachineId as MachineId;
+      if (transition.kind === 'ready') {
+        toast.success(
+          t('cloudMachines.notifications.readyTitle', '{{machine}} is ready', {
+            machine: transition.machine.displayName,
+          }),
+          {
+            description: t(
+              'cloudMachines.notifications.readyDescription',
+              'Your cloud machine is ready to use.'
+            ),
+            action: onOpenSettingsRef.current
+              ? {
+                  label: t('machinePairing.configureAgents', 'Configure agents'),
+                  onClick: () => onOpenSettingsRef.current?.('agents', { machineId }),
+                }
+              : undefined,
+          }
+        );
+      } else {
+        toast.error(
+          t('cloudMachines.notifications.failedTitle', '{{machine}} creation failed', {
+            machine: transition.machine.displayName,
+          }),
+          {
+            description:
+              formatCloudMachineLastError(transition.machine.lastError, t) ??
+              t(
+                'cloudMachines.notifications.failedDescription',
+                'Cloud machine creation failed. Open machine settings to retry.'
+              ),
+            action: onOpenSettingsRef.current
+              ? {
+                  label: t('cloudMachines.notifications.viewAndRetry', 'View & retry'),
+                  onClick: () => onOpenSettingsRef.current?.('machines', { machineId }),
+                }
+              : undefined,
+          }
+        );
+      }
+    }
+  }, [state.machines, state.workspaceId, t]);
 }
 
 export function useWorkspaceCloudMachines() {

@@ -21,10 +21,6 @@ Translation: current
 
 ## 尚未完成的集成
 
-[loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) 发布后，升级 Lab 的
-SQLite 依赖并删除 `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`。这个临时补丁直接修改
-已发布的 dist 文件，不作为永久分支维护。
-
 逐项去向归 [manifest](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/.agents/docs/e2ee-migration-manifest.json)。剩余是生产新鲜度／资格取得、有权限的历史保留读取、机器执行和其他产品消费者、实际 OS 钥匙串／平台验收与产品组装；桌面主进程保护器已实现但未启用。当前创建／宿主恢复、暂存发布、有限模型动作计划及原输入重放已实现，缺测明确为未测。教程只有 Spec，没有已迁应用源码。这些缺口并非全是新协议决定；已定工作可以推进，不能发明未定部分。
 
 本文不选择待定方案。Note、来源清单、合成测试或祖先 READY/CI，都不能代替人类批准或生产验收。

@@ -7,6 +7,7 @@ import { atomEffect } from 'jotai-effect';
 import type { LoroRepo } from 'loro-repo';
 import {
   isLoroRepoDocDeleted,
+  resolveSessionLogicalParentId,
   resolveSessionPullRequests,
   getSessionRoomId,
   isAgentConfigDocRoomId,
@@ -122,6 +123,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'status',
   'lastRunningSeen',
   'lastMessageAt',
+  'unreadMessageAt',
   'lastReadAt',
   'createdAt',
   'userId',
@@ -140,6 +142,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'project',
   'parentSessionId',
   'childSessionPlacement',
+  'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
   'latestUserMsgId',
@@ -481,7 +484,7 @@ export const archivedChildSessionsAtomFamily = createChildSessionsAtomFamily(
 export const openedSessionsAtomFamily = createChildSessionsAtomFamily(
   'opened',
   (session, openerId) =>
-    session.openedBySessionId === openerId &&
+    resolveSessionLogicalParentId(session) === openerId &&
     !session.parentSessionId &&
     session.id !== openerId &&
     !session.isArchived,

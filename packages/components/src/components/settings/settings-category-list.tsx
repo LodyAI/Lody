@@ -22,7 +22,7 @@ import { SettingsAccountEntry } from './settings-account-entry';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { settingsSurface as surface } from './surface';
 import { useMobileSettingsFold } from '@/components/mobile/mobile-settings-fold-context';
-import { useOptionalSettingsDataCache } from './settings-data-cache';
+import { useOptionalSettingsDataCache, useSettingsUsageTimeline } from './settings-data-cache';
 import { formatCompactNumber, formatUsdTight } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { computeUsageShareModelSlices } from './usage-share-stats';
@@ -282,7 +282,7 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
   const usageAvailable = useAppCapability('usageAnalytics');
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
   const settingsData = useOptionalSettingsDataCache();
-  const weekUsage = usageAvailable ? settingsData?.usageTimelineByRange.week : undefined;
+  const weekUsage = useSettingsUsageTimeline(fold && usageAvailable ? 'week' : null);
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const scopeId = useId();
   const navigate = useNavigate();
@@ -484,7 +484,7 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
                     <div {...stylex.props(styles.foldUsageCost)}>
                       {weekUsage
                         ? `${t('workspace.usage.cost')} · ${formatUsdTight(weekUsage.totals.costUSD, locale)}`
-                        : settingsData?.workspaceId
+                        : (settingsData?.workspaceId ?? activeOrganization?.id)
                           ? t('workspace.usage.loading', 'Loading usage data...')
                           : t('workspace.usage.empty', 'No usage data in this range')}
                     </div>

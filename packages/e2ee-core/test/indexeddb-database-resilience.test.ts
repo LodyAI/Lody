@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Effect, Result } from 'effect';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { Effect, Layer, Result } from 'effect';
 import { DatabaseOwner, type DatabaseLayout } from '../src/adapters/indexeddb/database';
+import { browserClientCustody, browserClientWriter } from '../src/adapters/browser-custody';
+import { indexedDbClientInstallationStore } from '../src/adapters/indexeddb/client-installation';
+import * as Bytes from '../src/internal/foundation/bytes';
+import { ClientInstallationStore, ClientKeyCustody } from '../src/services/client-custody';
+import { WorkspaceScope } from '../src/services/workspace';
 
 const scope = {
   accountId: 'acc-1',
@@ -14,7 +20,16 @@ const simpleLayout: DatabaseLayout = {
 };
 
 function makeFakeIdb() {
-  const stores = new Map<string, Map<string, Map<IDBValidKey, unknown>>>();
+  const stores = new Map<
+    string,
+    Map<
+      string,
+      {
+        rows: Map<IDBValidKey, unknown>;
+        indexes: Map<string, { keyPath: string | string[]; unique: boolean }>;
+      }
+    >
+  >();
   let blockedRemaining = 0;
   let openCalls = 0;
   const transactions: { mode: IDBTransactionMode; durability: unknown; metaGets: number }[] = [];
@@ -49,9 +64,12 @@ function makeFakeIdb() {
         handle.closed = true;
       },
       createObjectStore(name: string) {
-        const map = new Map<IDBValidKey, unknown>();
-        dbStores.set(name, map);
-        return makeObjectStore(map);
+        const entry = {
+          rows: new Map<IDBValidKey, unknown>(),
+          indexes: new Map<string, { keyPath: string | string[]; unique: boolean }>(),
+        };
+        dbStores.set(name, entry);
+        return makeObjectStore(entry);
       },
       transaction(
         tableNames: string[],
@@ -80,7 +98,8 @@ function makeFakeIdb() {
             if (!tableNames.includes(name) || !dbStores.has(name)) {
               throw new DOMException(`Missing store ${name}`, 'NotFoundError');
             }
-            const map = dbStores.get(name)!;
+            const entry = dbStores.get(name)!;
+            const map = entry.rows;
             const schedule = <T>(work: () => T): IDBRequest<T> => {
               pending++;
               const req = {
@@ -110,6 +129,13 @@ function makeFakeIdb() {
               return req;
             };
             return {
+              indexNames: {
+                get length() {
+                  return entry.indexes.size;
+                },
+                contains: (indexName: string) => entry.indexes.has(indexName),
+              },
+              index: (indexName: string) => entry.indexes.get(indexName),
               get: (key: IDBValidKey) => {
                 if (name === 'meta' && key === 0) record.metaGets++;
                 return schedule(() => map.get(key));
@@ -118,6 +144,33 @@ function makeFakeIdb() {
                 schedule(() => {
                   map.set(key, value);
                   return key;
+                }),
+              add: (value: unknown, key: IDBValidKey) =>
+                schedule(() => {
+                  if (map.has(key)) throw new DOMException('Key already exists', 'ConstraintError');
+                  map.set(key, value);
+                  return key;
+                }),
+              delete: (key: IDBValidKey) =>
+                schedule(() => {
+                  map.delete(key);
+                  return undefined;
+                }),
+              count: (range?: { lower: unknown; upper: unknown }) =>
+                schedule(() => {
+                  if (!range) return map.size;
+                  const match = (k: unknown) => {
+                    if (typeof range.lower === 'string' && typeof range.upper === 'string') {
+                      return typeof k === 'string' && k >= range.lower && k <= range.upper;
+                    }
+                    if (Array.isArray(range.lower) && Array.isArray(k)) {
+                      return range.lower.every((part, i) => k[i] === part);
+                    }
+                    return false;
+                  };
+                  let n = 0;
+                  for (const k of map.keys()) if (match(k)) n++;
+                  return n;
                 }),
             };
           },
@@ -130,13 +183,24 @@ function makeFakeIdb() {
     return db;
   };
 
-  function makeObjectStore(map: Map<IDBValidKey, unknown>) {
+  function makeObjectStore(entry: {
+    rows: Map<IDBValidKey, unknown>;
+    indexes: Map<string, { keyPath: string | string[]; unique: boolean }>;
+  }) {
     return {
       put: (value: unknown, key: IDBValidKey) => {
-        map.set(key, value);
+        entry.rows.set(key, value);
         return {} as IDBRequest;
       },
-      get: (key: IDBValidKey) => ({ result: map.get(key) }) as IDBRequest,
+      get: (key: IDBValidKey) => ({ result: entry.rows.get(key) }) as IDBRequest,
+      createIndex: (
+        indexName: string,
+        keyPath: string | string[],
+        options?: { unique?: boolean }
+      ) => {
+        entry.indexes.set(indexName, { keyPath, unique: Boolean(options?.unique) });
+        return {} as IDBIndex;
+      },
     };
   }
 
@@ -325,5 +389,82 @@ describe('DatabaseOwner multi-tab resilience', () => {
       { mode: 'readonly', durability: 'relaxed', metaGets: 1 },
       { mode: 'readwrite', durability: 'strict', metaGets: 2 },
     ]);
+  });
+
+  it('skips readwrite writable-probe transactions during read-only browserClientCustody.unwrap while keeping them on status and wrap', async () => {
+    const fake = makeFakeIdb();
+    vi.stubGlobal('indexedDB', fake.factory);
+    vi.stubGlobal('IDBKeyRange', {
+      bound: (lower: unknown, upper: unknown) => ({ lower, upper }),
+    });
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _options: unknown,
+          work: (lock: object) => Promise<unknown>
+        ) => work({}),
+      },
+    });
+    const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x11)));
+    const device = Result.getOrThrow(
+      Bytes.signingPublicKey(ed25519.getPublicKey(new Uint8Array(32).fill(0x33)))
+    );
+    const deviceId = Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(0x22)));
+    const binding = {
+      accountId: scope.accountId,
+      workspaceId: scope.workspaceId,
+      genesis,
+      device,
+      deviceId,
+      installationId: 'aa'.repeat(32),
+    };
+    const dbName = 'custody-readonly-unwrap-db';
+    const wsLayer = Layer.succeed(WorkspaceScope, { genesis });
+    const installLayer = indexedDbClientInstallationStore({
+      databaseName: dbName,
+      mode: 'create-or-open',
+      accountId: scope.accountId,
+      workspaceId: scope.workspaceId,
+    }).pipe(Layer.provide(wsLayer));
+    const writerLayer = browserClientWriter({
+      accountId: scope.accountId,
+      workspaceId: scope.workspaceId,
+    }).pipe(Layer.provide(wsLayer));
+    const custodyLayer = browserClientCustody({
+      databaseName: dbName,
+      mode: 'create-or-open',
+      binding,
+    }).pipe(Layer.provideMerge(Layer.mergeAll(wsLayer, installLayer, writerLayer)));
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const install = yield* ClientInstallationStore;
+          yield* install.compareAndSet(null, {
+            binding,
+            revision: 0,
+            phase: 'prepared',
+            wrapped: [],
+          });
+          const custody = yield* ClientKeyCustody;
+          yield* custody.create();
+          const secret = new Uint8Array(32).fill(0x5a);
+          const wrapped = yield* custody.wrap('installed-epoch-key', secret);
+
+          fake.transactions.length = 0;
+          const unwrapped = yield* custody.unwrap('installed-epoch-key', wrapped);
+          expect(unwrapped).toEqual(secret);
+          expect(fake.transactions.filter((tx) => tx.mode === 'readwrite')).toEqual([]);
+          expect(fake.transactions.length).toBeGreaterThan(0);
+
+          fake.transactions.length = 0;
+          expect(yield* custody.status()).toBe('available');
+          expect(
+            fake.transactions.some((tx) => tx.mode === 'readwrite' && tx.durability === 'strict')
+          ).toBe(true);
+        }).pipe(Effect.provide(custodyLayer))
+      )
+    );
   });
 });

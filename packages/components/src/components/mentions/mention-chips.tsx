@@ -2,7 +2,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as React from 'react';
 
-import { ClipboardList, MessagesSquare, UserRoundCog, Quote } from 'lucide-react';
+import { ClipboardList, MessagesSquare, Paperclip, UserRoundCog, Quote } from 'lucide-react';
 
 import { MonochromeFileIcon, MonochromeFolderIcon } from '@/components/icons/file-icons';
 import type { Mention, MentionChip, MentionChipResolver } from '@/ui/mention/index';
@@ -72,6 +72,7 @@ const CHIP_KINDS: ReadonlySet<string> = new Set([
   'mention',
   'pasted_text',
   'message_quote',
+  'attachment',
 ]);
 
 /**
@@ -96,6 +97,7 @@ export function getMentionKindIcon(
   if (kind === 'agent_role') return <UserRoundCog className={className} />;
   if (kind === 'pasted_text') return <ClipboardList className={className} aria-hidden="true" />;
   if (kind === 'message_quote') return <Quote className={className} aria-hidden="true" />;
+  if (kind === 'attachment') return <Paperclip className={className} aria-hidden="true" />;
   return null;
 }
 
@@ -133,6 +135,13 @@ const getMentionPath = (mention: Mention, text: string): string =>
 export const getComposerMentionChip: MentionChipResolver = (mention: Mention, text: string) => {
   const kind = mention.kind ?? 'mention';
   if (kind === 'pasted_text') return pastedTextChip(text);
+  if (kind === 'attachment') {
+    return {
+      ...pastedTextChip(text),
+      icon: getMentionKindIcon('attachment'),
+      className: MENTION_CHIP_CLASS_NAME,
+    };
+  }
   if (kind === 'message_quote')
     return {
       ...pastedTextChip(text),

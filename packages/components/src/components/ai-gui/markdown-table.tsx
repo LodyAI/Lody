@@ -3,7 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ExtraProps } from 'react-markdown';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -103,6 +103,9 @@ export function tableToMarkdown(table: HTMLTableElement): string {
 async function copyTable(table: HTMLTableElement): Promise<boolean> {
   const markdown = tableToMarkdown(table);
   if (!markdown) return false;
+  const ownerWindow = table.ownerDocument.defaultView;
+  if (!ownerWindow) return false;
+  const { navigator, ClipboardItem, Blob } = ownerWindow;
   if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
     try {
       await navigator.clipboard.write([
@@ -116,7 +119,7 @@ async function copyTable(table: HTMLTableElement): Promise<boolean> {
       // Fall back to plain text below.
     }
   }
-  return writeTextToClipboard(markdown);
+  return writeTextToClipboard(markdown, ownerWindow);
 }
 
 type HastElement = NonNullable<ExtraProps['node']>;

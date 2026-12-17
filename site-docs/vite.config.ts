@@ -1,3 +1,4 @@
+import stylex from '@stylexjs/unplugin';
 import { tanstackStart } from '@tanstack/react-start/plugin/vite';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { NodeRequest, sendNodeResponse } from 'srvx/node';
 import type { DevEnvironment, Plugin, RunnableDevEnvironment } from 'vite';
 import { defineConfig } from 'vite';
+import { stylexOptions } from '../packages/ui/stylex-options';
 import { resolveModulePreloadDependencies } from './lib/module-preload';
 import { collectSitePaths } from './scripts/site-paths.mjs';
 
@@ -75,10 +77,23 @@ export default defineConfig({
   },
   resolve: {
     alias,
-    dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'next-themes'],
+    dedupe: [
+      'react',
+      'react-dom',
+      'react/jsx-runtime',
+      'react/jsx-dev-runtime',
+      'next-themes',
+      'i18next',
+      'react-i18next',
+    ],
     tsconfigPaths: true,
   },
   plugins: [
+    stylex.vite({
+      ...stylexOptions,
+      cssInjectionTarget: (fileName: string) =>
+        /(^|\/)(?:index|global)(?:-[^/]+)?\.css$/.test(fileName),
+    }),
     tanstackStart({
       prerender: {
         enabled: true,
@@ -103,8 +118,13 @@ export default defineConfig({
     // Bundle React-peer packages into the SSR build so they render with the
     // same React instance as the app.
     noExternal: [
+      '@lody/ui',
+      '@lody/views',
+      '@base-ui/react',
       '@tanstack/router-core',
       'next-themes',
+      'i18next',
+      'react-i18next',
       '@number-flow/react',
       /^@number-flow\//,
       /^@radix-ui\//,

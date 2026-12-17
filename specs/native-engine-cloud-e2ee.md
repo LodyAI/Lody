@@ -1,7 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: approved · §6 system backup exclusion, approved by the owner on 2026-12-05 in the coordinating session ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#encrypted-workspaces-out-of-system-backups)) · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021) · §9 Prompt Shortcuts, Code Collab file index and Today pages, approved by the owner on 2026-12-06 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#native-engine-prompt-shortcuts-code-collab-and-today))
-Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: draft
 Translation: current
 
 [中文](native-engine-cloud-e2ee.zh.md)
@@ -52,10 +51,8 @@ formats**:
   catch-up;
 - for encrypted workspaces, LSCE v2 with provider headers `[3]`/`[4]`, the
   loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>`, and the
-  current E2EE content frame. That is content-v0 today;
-  [whitepaper 0.21](e2ee/whitepaper.md#42-content-updates) replaces it before
-  the format freeze with content frame v1 (deviceId signers, ECDSA-P384
-  signatures).
+  current [content frame v1](e2ee/formats-v1.md#11-content-frames-v1) with
+  deviceId signers and ECDSA-P384 signatures.
 
 No existing wire or persisted format changes. Nothing in this design requires
 one. The post-quantum revision changes the content frame for every client, not
@@ -324,22 +321,11 @@ channel.
 [Whitepaper §1.2](e2ee/whitepaper.md#12-scope-and-assumptions) keeps local
 content in existing storage, so this is not a new at-rest exposure.
 
-"Local plaintext" covers more than the database files. It includes SQLite
-write-ahead logs (`-wal`, `-shm`) and any system backup that copies them. A
-backup keeps content after it is deleted on the device, or after the device
-loses access. So an encrypted workspace's local stores are kept out of system
-backups (owner decision, approved on 2026-12-05):
-
-- **macOS.** Lody sets the sticky Time Machine exclusion on each store's
-  directory, so files created in it later are covered too.
-- **Windows and Linux.** There is no system-wide mechanism; their backup tools
-  keep their own exclusion lists.
-- **Local workspaces are never excluded.** On a device with no cloud copy, the
-  system backup is the only other copy.
-- **Stores that share a directory with other data cannot be excluded on their
-  own yet.** The renderer's IndexedDB is one example. The
-  [backup exclusion explanation](../.agents/docs/e2ee-backup-exclusion.md) lists
-  which stores are covered and the layout change that would cover the rest.
+**System backups.** Local stores — including encrypted workspaces — are **not**
+excluded from OS system backups such as Time Machine (owner decision on
+2026-12-06, superseding the 2026-12-05 exclusion). E2EE protects data in transit
+and against cloud compromise or MITM, not against a compromised user device;
+local data availability and recoverability from user backups take precedence.
 
 The design adds two local surfaces.
 
@@ -379,18 +365,55 @@ this on 2026-11-30.
 
 ### 7. Roost
 
-Roost and native cloud sync **coexist**; neither migrates into the other in
-this design.
+Roost history remains a distinct session history backend alongside native Loro
+rooms; neither format migrates into the other. Native Loro and Flock rooms carry
+Meta, catalogs, and the Session control document, while Roost session history
+stays on `{workspaceId}:sh:{sessionId}`.
 
-Roost history stays with its owner machine and is read through owner
-subscription and RPC. Native Streams rooms carry Meta, catalogs and the Session
-control document. LSCE does not cover Roost streams. The engine's own RoostStream
-rooms are not used by Lody here.
+Plaintext and encrypted Roost history streams both sync directly over workspace
+Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode, using the
+`encodeItems` batch framing and encryption contract locked in
+[Roost Streams format](roost-streams-format.md). Plaintext uses bucket `lody`;
+encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
+(`roost-update`, purpose code `10`, 51-byte `envelope_aad`, update batches
+only — never snapshots), with independent inner Roost author keys and signed
+`e2eeIntent` execution verification for both user turns (`entry.e2eeIntent`,
+kind `1`) and tool permission responses (`outcome.e2eeIntent`, kind `4`,
+binding the rendered prompt and outcome). Under workspace-wide epoch keys,
+Roost shares the same accepted shared-workspace content boundary as Loro
+([session access](session-access.md#accepted-trust-boundary-and-later-phases));
+cryptographic isolation against unshared members is enforced on execution and
+permission verification rather than per-session stream encryption. Encrypted
+Roost history RPC (`session/history-read` and `session/history-write`) is
+removed.
 
-Session read authority is backend independent. When Roost becomes the default
-history backend, and when E2EE gains Roost, both use the same
-[session read admission](session-access.md). This design adds no
-backend-specific grant.
+Under the native engine switch (`LODY_NATIVE_WORKSPACE_META` /
+`LODY_NATIVE_E2EE`), both the daemon/CLI (`apps/cli`) and Electron desktop
+(`apps/electron` via Main IPC and
+`@lody/shared/node/native-roost-{client,session}`) use the native engine's
+`RoostStream` (`roost_stream`) rooms when the host advertises the `roost_v04` +
+`roost_sync` capabilities, over that identical `{workspaceId}:sh:{sessionId}`
+stream and `encodeItems` + `LSCE v2` wire format:
+
+- **Crypto and author identity.** Encrypted desktop and daemon Roost rooms reuse
+  the host-resident engine keyring (§5). `e2eeIntent` (kind `1` / kind `4`)
+  signing and verification stay in Electron main and the daemon
+  (`@lody/e2ee-core`), and account-scoped desktop Ed25519 Roost author seeds
+  stay in main as atomic `0o600` files — never exposed to renderers.
+- **Switch-on adoption and rollback.** Turning the switch on adopts daemon
+  legacy Roost streams and replays unconfirmed legacy browser Roost IndexedDB
+  (`lody-roost-replica-v2:*`) offline backlog through main before Loro Session
+  `mq` deduplication (§4;
+  [design document](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions)).
+  Legacy desktop and CLI Roost JS transition paths (browser
+  `RoostHistoryReplica` and `@loro-dev/roost-node`) remain behind the switch-off
+  rollback path until Phase 3 default-on soak completes.
+- **Web and mobile interop.** Web and mobile webviews keep the JS
+  `RoostHistoryReplica` (§8) and interoperate over the identical wire format.
+
+Session read authority is backend independent. Plaintext and encrypted Roost
+both use the same [session read admission](session-access.md). This design adds
+no backend-specific grant.
 
 ### 8. Web and the mobile webview
 
@@ -487,6 +510,9 @@ None.
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.
+  - Section 7 native Roost adoption (Milestone 8): PRs #4022, #4024, #4099,
+    #4110, #4079 and #4130, [Roost Streams format](roost-streams-format.md), and
+    [Desktop native Roost sessions](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions).
   - loro-dev/loro-repo `main` @ `ad97aa3`:
     - `rust/packages/client`: remote, auth and status types;
     - `rust/npm/engine`: `ContentKeyring`;

@@ -1,0 +1,80 @@
+---
+title: GitLab et Git auto-hébergé
+description: Connectez gitlab.com et vos instances GitLab auto-hébergées par machine pour le suivi automatique des Merge Requests, l'état des pipelines et des identifiants strictement locaux.
+---
+
+# GitLab et Git auto-hébergé
+
+Lody prend en charge nativement, par machine, **gitlab.com** et les instances **GitLab auto-hébergées** : domaines privés, ports personnalisés, sous-chemins (`/gitlab`), sous-groupes imbriqués, alias SSH et certificats CA d'entreprise.
+
+Contrairement à l'[intégration GitHub App](/fr/docs/github), les hôtes GitLab sont configurés par machine et le démon Lody CLI local communique directement avec votre serveur GitLab. Les instances internes derrière un VPN fonctionnent immédiatement, y compris dans les builds locaux open source.
+
+<Callout type="info" title="Les identifiants restent sur la machine">
+  Les Personal Access Tokens sont stockés uniquement dans `~/.lody/git-host-credentials.json` (permissions `0600`). Ils ne sont jamais écrits dans les documents Loro ni synchronisés vers le cloud, et restent bloqués dans les aperçus de fichiers.
+</Callout>
+
+## Configuration dans les paramètres
+
+<Steps>
+  <Step>
+    ### Ouvrir Intégrations Git
+
+    Ouvrez **Paramètres → Intégrations Git** puis basculez sur l'onglet **GitLab**. Sélectionnez la machine cible en haut du panneau si votre espace en compte plusieurs.
+  </Step>
+  <Step>
+    ### Détection automatique des instances auto-hébergées
+
+    Lody détecte automatiquement les candidats GitLab depuis quatre sources locales :
+
+    - Les dépôts distants Git des [projets locaux](/fr/docs/local-project) enregistrés
+    - La configuration de `glab` CLI (`glab-cli/config.yml`)
+    - Les alias `Host` / `HostName` de `~/.ssh/config`
+    - La variable d'environnement `GITLAB_HOST`
+
+    Les hôtes détectés s'affichent sous **Détectés sur cette machine** avec leur état de connexion en direct et un bouton **Ajouter** en un clic.
+  </Step>
+  <Step>
+    ### Ajouter ou personnaliser manuellement
+
+    Cliquez sur **Ajouter un hôte** pour définir l'URL de base, les alias SSH, le mode d'authentification (`auto` / `pat` / `env` / `cli`), la variable d'environnement personnalisée et le fichier CA PEM ou l'exception TLS par instance. Utilisez **Tester** pour vérifier la connexion et le mode d'API.
+  </Step>
+</Steps>
+
+## Configuration via la CLI
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host list --probe
+```
+
+Voir la référence complète dans [Commandes CLI](/fr/docs/cli).
+
+## Suivi des Merge Requests dans les sessions
+
+Tout [projet local](/fr/docs/local-project) dont le dépôt distant correspond à un hôte GitLab configuré bénéficie automatiquement de :
+
+- **Badges d'état de MR (`!iid`)** avec icônes GitLab pour Open, Draft, Merged et Closed
+- **Association automatique des MR par branche** et suivi en direct des pipelines/CI
+- **Actions rapides** (**Créer une MR** / **Créer une MR brouillon**) et ouverture directe sur GitLab
+- **GraphQL avec repli automatique sur l'API REST v4** pour les versions plus anciennes de GitLab
+
+## Questions fréquentes
+
+### Le cloud Lody doit-il pouvoir accéder à mon GitLab interne ?
+
+Non. Toutes les requêtes vers l'API GitLab partent directement du démon Lody CLI sur votre machine, même derrière un VPN ou un réseau privé.
+
+### Où sont stockés mes tokens GitLab ?
+
+Uniquement sur la machine configurée dans `~/.lody/git-host-credentials.json` (`0600`). Ils ne sont jamais enregistrés dans les documents Loro ni envoyés dans le cloud.
+
+### Comment utiliser un certificat CA privé d'entreprise ?
+
+Indiquez le chemin du bundle PEM dans le champ certificat CA (ou `--ca-file` avec `lody git-host add`). Ce certificat s'applique uniquement à cette instance.

@@ -46,6 +46,8 @@ export type SessionContinuationView = {
   id: string;
   /** The Agent's own sentence. Empty means the note falls back to a generic title. */
   reason: string;
+  /** Host-frozen check error, present on a failed wait. */
+  lastError?: string;
   phase: SessionContinuationPhase;
   nextCheckAt?: number;
   checkedAt?: number;

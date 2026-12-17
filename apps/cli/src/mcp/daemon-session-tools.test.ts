@@ -1363,6 +1363,399 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(rooms[0]!.released).toBe(true);
   });
 
+  it('wakes sleeping Cloud Machines across create/chat while keeping discovery and status non-waking', async () => {
+    stubCreateOptionsReaders();
+    await seedCreateOptionsCatalog('proj-local' as LocalProjectId);
+    await persistRemoteCatalogReceipt();
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+
+    const cloudMachineId = 'cloud-machine-1' as MachineId;
+    const personalMachineId = 'personal-offline-1' as MachineId;
+    await manager.repo.upsertDocMeta(getMachineRoomId(cloudMachineId), {
+      id: cloudMachineId,
+      name: 'Cloud Worker',
+      ownerUserId,
+      hostType: 'cloud',
+    });
+    await manager.repo.upsertDocMeta(getMachineRoomId(personalMachineId), {
+      id: personalMachineId,
+      name: 'Personal Offline',
+      ownerUserId,
+      hostType: 'user',
+    });
+    const cloudAgentId = await manager.createAgentConfig(
+      'custom',
+      'claude',
+      cloudMachineId,
+      'Cloud Agent'
+    );
+    const personalAgentId = await manager.createAgentConfig(
+      'custom',
+      'claude',
+      personalMachineId,
+      'Personal Agent'
+    );
+    const cloudSessionId = await manager.createSession(cloudMachineId, 'custom', 'claude');
+    const personalSessionId = await manager.createSession(personalMachineId, 'custom', 'claude');
+    await manager.repo.flush();
+
+    vi.spyOn(manager, 'getMachinePresenceView').mockResolvedValue({
+      online: new Set([machineId]),
+      synced: true,
+    });
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockImplementation(async (ref) => {
+      if (getFunctionName(ref) === 'machines:canDelegateMachineUseFromCliToken') {
+        return { allowed: true };
+      }
+      throw new Error(`Unexpected query: ${getFunctionName(ref)}`);
+    });
+    const wakeMutations: Array<{ name: string; args: Record<string, unknown> }> = [];
+    vi.spyOn(ConvexHttpClient.prototype, 'mutation').mockImplementation(async (ref, args) => {
+      const name = getFunctionName(ref);
+      wakeMutations.push({ name, args: args as Record<string, unknown> });
+      if (name === 'cloudMachines:ensureAwakeForCli') {
+        return {
+          kind: 'cloud_machine',
+          wakeable: true,
+          wakeScheduled: true,
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+        };
+      }
+      throw new Error(`Unexpected mutation: ${name}`);
+    });
+
+    const optionsRes = await callTool('lody_session_create_options', {});
+    expect(optionsRes.isError, JSON.stringify(optionsRes)).not.toBe(true);
+    const optionsBody = JSON.parse(optionsRes.content[0]?.text ?? '{}');
+    expect(optionsBody.machines).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: machineId, online: true, onlineStatus: 'online' }),
+        expect.objectContaining({ id: cloudMachineId, online: false, onlineStatus: 'offline' }),
+      ])
+    );
+    expect(optionsBody.machines.map((m: { id: string }) => m.id)).not.toContain(personalMachineId);
+
+    const catalogRes = await callTool('lody_catalog', { action: 'machines' });
+    expect(catalogRes.isError, JSON.stringify(catalogRes)).not.toBe(true);
+    const catalogBody = JSON.parse(catalogRes.content[0]?.text ?? '{}');
+    expect(catalogBody.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: cloudMachineId,
+          onlineStatus: 'offline',
+          availability: { state: 'available', reason: 'cloud_machine_auto_wake' },
+        }),
+        expect.objectContaining({
+          id: personalMachineId,
+          onlineStatus: 'offline',
+          availability: { state: 'unavailable', reason: 'machine_offline' },
+        }),
+      ])
+    );
+
+    const statusRes = await callTool('lody_session_status_many', {
+      sessionIds: [cloudSessionId, personalSessionId],
+    });
+    expect(statusRes.isError, JSON.stringify(statusRes)).not.toBe(true);
+    const statusBody = JSON.parse(statusRes.content[0]?.text ?? '{}');
+    expect(statusBody.items).toEqual([
+      expect.objectContaining({
+        sessionId: cloudSessionId,
+        ok: true,
+        value: expect.objectContaining({
+          machine: { state: 'offline' },
+          actions: { chat: 'allowed' },
+        }),
+      }),
+      expect.objectContaining({
+        sessionId: personalSessionId,
+        ok: true,
+        value: expect.objectContaining({
+          machine: { state: 'offline' },
+          actions: {
+            chat: 'temporarily_blocked',
+            reason: expect.objectContaining({ code: 'MACHINE_OFFLINE' }),
+          },
+        }),
+      }),
+    ]);
+    expect(wakeMutations).toHaveLength(0);
+
+    const capturedCreateOpts: sessionCommands.CreateOptions[] = [];
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, _p, opts) => {
+        capturedCreateOpts.push(opts);
+        return {
+          sessionId: opts.sessionId!,
+          workspaceId,
+          machineId: (opts.machine ?? cloudMachineId) as MachineId,
+          userTurnId: opts.userTurnId!,
+          agentConfigId: opts.agentConfig ?? cloudAgentId,
+        } as never;
+      }
+    );
+
+    const singleCreateRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-single-create',
+      machineId: cloudMachineId,
+      agentConfigId: cloudAgentId,
+      mcpServerIds: [],
+      prompt: 'Run on sleeping cloud machine',
+    });
+    expect(singleCreateRes.isError, JSON.stringify(singleCreateRes)).not.toBe(true);
+    expect(JSON.parse(singleCreateRes.content[0]?.text ?? '{}')).toMatchObject({
+      state: 'active',
+      items: [expect.objectContaining({ status: 'active', inputDurable: true })],
+    });
+    expect(capturedCreateOpts[0]?.cloudMachineWakeSatisfied).toBe(true);
+    expect(wakeMutations).toEqual([
+      {
+        name: 'cloudMachines:ensureAwakeForCli',
+        args: {
+          cliToken: 'synthetic-token',
+          workspaceId,
+          lodyMachineId: cloudMachineId,
+          requesterUserId: 'synthetic-collaborator',
+          callerObservedOffline: true,
+        },
+      },
+    ]);
+
+    wakeMutations.length = 0;
+    capturedCreateOpts.length = 0;
+    const batchCreateRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-batch-create',
+      items: [
+        {
+          label: 'cloud-1',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 1',
+        },
+        {
+          label: 'cloud-2',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 2',
+        },
+        {
+          label: 'cloud-3',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 3',
+        },
+        {
+          label: 'personal-offline',
+          machineId: personalMachineId,
+          agentConfigId: personalAgentId,
+          mcpServerIds: [],
+          prompt: 'Item 4',
+        },
+      ],
+    });
+    expect(batchCreateRes.isError, JSON.stringify(batchCreateRes)).not.toBe(true);
+    const batchCreateBody = JSON.parse(batchCreateRes.content[0]?.text ?? '{}');
+    expect(batchCreateBody.items).toEqual([
+      expect.objectContaining({ label: 'cloud-1', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'cloud-2', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'cloud-3', status: 'active', inputDurable: true }),
+      expect.objectContaining({
+        label: 'personal-offline',
+        status: 'failed',
+        error: expect.objectContaining({ code: 'MACHINE_OFFLINE' }),
+      }),
+    ]);
+    expect(wakeMutations).toHaveLength(1);
+    expect(capturedCreateOpts).toHaveLength(3);
+    expect(capturedCreateOpts.every((o) => o.cloudMachineWakeSatisfied === true)).toBe(true);
+
+    await (
+      await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId))
+    ).appendHistoryTurn({
+      id: 'synthetic-turn',
+      role: 'user',
+      timestamp: '2026-11-28T02:00:00.000Z',
+      items: [{ type: 'text', text: 'Drive delegated work' }],
+      fileDiff: [],
+      finished: true,
+    });
+
+    vi.spyOn(sessionCommands, 'sendSessionChatResult').mockImplementation(
+      async (_a, _w, _m, sid, _p, _cfg, _out, _req, orch) =>
+        ({
+          sessionId: sid,
+          workspaceId,
+          machineId: cloudMachineId,
+          userTurnId: orch?.userTurnId ?? 'turn-1',
+          delivery: 'queued',
+        }) as never
+    );
+
+    wakeMutations.length = 0;
+    const singleChatRes = await callTool('lody_session_chat', {
+      operationId: 'op-cloud-single-chat',
+      sessionId: cloudSessionId,
+      prompt: 'Wake and chat',
+    });
+    expect(singleChatRes.isError, JSON.stringify(singleChatRes)).not.toBe(true);
+    expect(JSON.parse(singleChatRes.content[0]?.text ?? '{}')).toMatchObject({
+      state: 'active',
+      items: [expect.objectContaining({ status: 'active', inputDurable: true })],
+    });
+    expect(wakeMutations).toHaveLength(1);
+
+    wakeMutations.length = 0;
+    const batchChatRes = await callTool('lody_session_chat', {
+      operationId: 'op-cloud-batch-chat',
+      items: [
+        { label: 'chat-cloud-1', sessionId: cloudSessionId, prompt: 'First' },
+        { label: 'chat-cloud-2', sessionId: cloudSessionId, prompt: 'Second' },
+        { label: 'chat-personal', sessionId: personalSessionId, prompt: 'Offline' },
+      ],
+    });
+    expect(batchChatRes.isError, JSON.stringify(batchChatRes)).not.toBe(true);
+    expect(JSON.parse(batchChatRes.content[0]?.text ?? '{}').items).toEqual([
+      expect.objectContaining({ label: 'chat-cloud-1', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'chat-cloud-2', status: 'active', inputDurable: true }),
+      expect.objectContaining({
+        label: 'chat-personal',
+        status: 'failed',
+        error: expect.objectContaining({ code: 'MACHINE_OFFLINE' }),
+      }),
+    ]);
+    expect(wakeMutations).toHaveLength(1);
+
+    const deniedProjectId = '11111111-1111-4111-8111-111111111111' as LocalProjectId;
+    const allowedProjectId = '22222222-2222-4222-8222-222222222222' as LocalProjectId;
+    const cloudFlockHandle = await manager.repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, cloudMachineId)
+    );
+    writeMachineFlockRowToFlock(cloudFlockHandle.flock, {
+      key: machineFlockKeys.localProject(deniedProjectId),
+      value: {
+        id: deniedProjectId,
+        name: 'Denied Cloud Project',
+        rootPath: tempDir,
+        createdAtMs: 1,
+      },
+    });
+    writeMachineFlockRowToFlock(cloudFlockHandle.flock, {
+      key: machineFlockKeys.localProject(allowedProjectId),
+      value: {
+        id: allowedProjectId,
+        name: 'Allowed Cloud Project',
+        rootPath: tempDir,
+        createdAtMs: 2,
+      },
+    });
+    await manager.repo.flush();
+
+    vi.spyOn(ConvexHttpClient.prototype, 'mutation').mockImplementation(async (ref, args) => {
+      const name = getFunctionName(ref);
+      wakeMutations.push({ name, args: args as Record<string, unknown> });
+      if (name === 'cloudMachines:ensureAwakeForCli') {
+        if ((args as { localProjectId?: string }).localProjectId === deniedProjectId) {
+          throw new Error('not_authorized: project not shared');
+        }
+        return {
+          kind: 'cloud_machine',
+          wakeable: true,
+          wakeScheduled: true,
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+        };
+      }
+      throw new Error(`Unexpected mutation: ${name}`);
+    });
+
+    wakeMutations.length = 0;
+    const singleCreateDeniedRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-single-create-denied-project',
+      machineId: cloudMachineId,
+      agentConfigId: cloudAgentId,
+      mcpServerIds: [],
+      workContext: { kind: 'local', projectId: deniedProjectId },
+      prompt: 'Denied project wake',
+    });
+    expect(singleCreateDeniedRes.isError).toBe(true);
+    expect(JSON.parse(singleCreateDeniedRes.content[0]?.text ?? '{}')).toEqual({
+      ok: false,
+      error: expect.objectContaining({
+        code: 'COMMAND_REJECTED',
+        retryable: false,
+        message: expect.stringContaining('not_authorized'),
+      }),
+    });
+
+    const singleCreateOfflineRes = await callTool('lody_session_create', {
+      operationId: 'op-personal-single-create-offline',
+      machineId: personalMachineId,
+      agentConfigId: personalAgentId,
+      mcpServerIds: [],
+      prompt: 'Offline personal machine',
+    });
+    expect(singleCreateOfflineRes.isError).toBe(true);
+    expect(JSON.parse(singleCreateOfflineRes.content[0]?.text ?? '{}')).toEqual({
+      ok: false,
+      error: expect.objectContaining({
+        code: 'MACHINE_OFFLINE',
+        retryable: true,
+      }),
+    });
+
+    wakeMutations.length = 0;
+    capturedCreateOpts.length = 0;
+    const batchIsolatedMemoRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-batch-create-isolated-memo',
+      items: [
+        {
+          label: 'denied-proj',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          workContext: { kind: 'local', projectId: deniedProjectId },
+          prompt: 'Denied project item',
+        },
+        {
+          label: 'allowed-proj-1',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          workContext: { kind: 'local', projectId: allowedProjectId },
+          prompt: 'Allowed item 1',
+        },
+        {
+          label: 'allowed-proj-2',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          workContext: { kind: 'local', projectId: allowedProjectId },
+          prompt: 'Allowed item 2',
+        },
+      ],
+    });
+    expect(batchIsolatedMemoRes.isError, JSON.stringify(batchIsolatedMemoRes)).not.toBe(true);
+    expect(JSON.parse(batchIsolatedMemoRes.content[0]?.text ?? '{}').items).toEqual([
+      expect.objectContaining({
+        label: 'denied-proj',
+        status: 'failed',
+        error: expect.objectContaining({
+          code: 'INVALID_ITEM',
+          retryable: false,
+          message: expect.stringContaining('not_authorized'),
+        }),
+      }),
+      expect.objectContaining({ label: 'allowed-proj-1', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'allowed-proj-2', status: 'active', inputDurable: true }),
+    ]);
+    expect(wakeMutations).toHaveLength(2);
+    expect(capturedCreateOpts).toHaveLength(2);
+  });
+
   it('keeps standalone discovery sync failures explicit and offline reads available', async () => {
     await seedRoles();
     vi.spyOn(manager, 'syncMetaOrThrow').mockRejectedValue(new Error('Metadata unavailable'));
@@ -3157,6 +3550,424 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       });
       expect(opGetAgain.content).toHaveLength(1);
       expect(JSON.parse(opGetAgain.content[0]?.text ?? '{}').state).toBe('finished');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('routes lody_today, lody_today_edit, and lody_catalog(members) through the daemon with requester identity', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'member',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'syncDocOrThrow').mockResolvedValue();
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'member' },
+    });
+
+    const call = (name: string, args: Record<string, unknown>) =>
+      runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
+
+    // Default member resolves to the active Turn's requesterUserId ('synthetic-collaborator'), not daemon owner.
+    const added = await call('lody_today_edit', {
+      action: 'add',
+      arguments: {
+        date: '2026-12-07',
+        text: 'Check release pipeline',
+        todo: true,
+      },
+    });
+    expect(added.isError).not.toBe(true);
+    const addedBody = JSON.parse(added.content[0]?.text ?? '{}');
+    expect(addedBody.userId).toBe('synthetic-collaborator');
+    expect(addedBody.createdLinks).toHaveLength(1);
+    const nodeLink = addedBody.createdLinks[0] as string;
+    expect(nodeLink).toContain('lody://today/synthetic-collaborator/2026-12-07');
+
+    // Reading back returns the created todo node and canonical link.
+    const read = await call('lody_today', {
+      action: 'read',
+      arguments: { date: '2026-12-07' },
+    });
+    expect(read.isError).not.toBe(true);
+    const readBody = JSON.parse(read.content[0]?.text ?? '{}');
+    expect(readBody.userId).toBe('synthetic-collaborator');
+    expect(readBody.exists).toBe(true);
+    expect(readBody.nodes[0]).toMatchObject({
+      text: 'Check release pipeline',
+      todo: 'open',
+      link: nodeLink,
+    });
+
+    // All-member read/write (Decision 2B): collaborator can also write/read owner's Today page.
+    const ownerAdd = await call('lody_today_edit', {
+      action: 'add',
+      arguments: {
+        date: '2026-12-07',
+        member: ownerUserId,
+        text: 'Owner note from collaborator',
+      },
+    });
+    expect(ownerAdd.isError).not.toBe(true);
+    expect(JSON.parse(ownerAdd.content[0]?.text ?? '{}').userId).toBe(ownerUserId);
+
+    // lody_catalog(members) surfaces both members discovered from workspace metas.
+    const members = await call('lody_catalog', {
+      action: 'members',
+      arguments: {},
+    });
+    expect(members.isError).not.toBe(true);
+    const membersBody = JSON.parse(members.content[0]?.text ?? '{}');
+    const memberIds = (membersBody.members as Array<{ userId: string }>).map((m) => m.userId);
+    expect(memberIds).toEqual(expect.arrayContaining([ownerUserId, 'synthetic-collaborator']));
+  });
+
+  it('supports set_parent, settle, standalone fire-and-forget creates, parentConversation filters, and quiet agent unread', async () => {
+    vi.spyOn(commandRuntime, 'getAuthContextOrThrow').mockImplementation(createAuth);
+    vi.spyOn(commandRuntime, 'resolveWorkspaceOrThrow').mockResolvedValue({
+      id: workspaceId,
+      name: 'Synthetic',
+      slug: 'synthetic',
+      role: 'owner',
+    });
+    vi.spyOn(manager, 'syncMetaOrThrow').mockResolvedValue();
+    vi.spyOn(manager, 'waitUntilMetaSynced').mockResolvedValue(true);
+    const settledActiveTurns: SessionId[] = [];
+    daemon.host = {
+      readActiveTurnId: (id) => (id === childId ? 'active-child-turn' : undefined),
+      markTurnSettleOnCompletion: (id) => {
+        settledActiveTurns.push(id);
+      },
+      steerSession: async () => ({ delivered: false, reason: 'no_active_turn' }) as never,
+      dispatchSession: async () => {},
+    };
+    daemon.readInvocation = (id) => ({
+      type: 'session/active-invocation-context',
+      active: true,
+      sessionId: id,
+      requesterUserId: ownerUserId,
+      sourceTurnId: 'owner-turn',
+      inputConfig: { cliType: 'custom', agentType: 'claude' },
+    });
+    daemon.readAccess = () => ({
+      status: 'authorized',
+      workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
+    });
+
+    const childId = '22222222-1111-4333-8444-555555555551' as SessionId;
+    const standaloneExistingId = '22222222-1111-4333-8444-555555555552' as SessionId;
+    const tabId = '22222222-1111-4333-8444-555555555553' as SessionId;
+    for (const meta of [
+      {
+        id: childId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Child Work',
+        openedBySessionId: sessionId,
+        isArchived: false,
+        lastMessageAt: 5000,
+        snoozedUntil: 999_999_999_999,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: standaloneExistingId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Independent Thread',
+        isArchived: false,
+        lastMessageAt: 4000,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: tabId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Shared Tab',
+        parentSessionId: sessionId,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+    ] as SessionMeta[]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+
+    const call = (name: string, args: Record<string, unknown>) =>
+      runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
+
+    // 1. Detach child to standalone (parentConversationId: null) while preserving openedBySessionId.
+    const detachRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: childId, parentConversationId: null },
+    });
+    expect(detachRes.isError).not.toBe(true);
+    expect(JSON.parse(detachRes.content[0]?.text ?? '{}')).toEqual({
+      ok: true,
+      sessionId: childId,
+      parentConversationId: null,
+    });
+    const detachedMeta = (await manager.repo.getDocMeta(getSessionRoomId(childId)))
+      ?.meta as SessionMeta;
+    expect(detachedMeta.parentConversationId).toBeNull();
+    expect(detachedMeta.openedBySessionId).toBe(sessionId);
+
+    // 2. Attach standalone conversation under current session.
+    const attachRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: standaloneExistingId, parentConversationId: 'current' },
+    });
+    expect(attachRes.isError).not.toBe(true);
+    expect(JSON.parse(attachRes.content[0]?.text ?? '{}')).toEqual({
+      ok: true,
+      sessionId: standaloneExistingId,
+      parentConversationId: sessionId,
+    });
+
+    // 3. Reject cycle (attaching current under its own child), reparenting/settling a shared Tab,
+    //    and escaping or attaching under a collaborationStopped tree.
+    const cycleRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: 'current', parentConversationId: standaloneExistingId },
+    });
+    expect(cycleRes.isError).toBe(true);
+    const tabRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: tabId, parentConversationId: null },
+    });
+    expect(tabRes.isError).toBe(true);
+    const settleTabRes = await call('lody_session_manage', {
+      action: 'settle',
+      arguments: { sessionId: tabId },
+    });
+    expect(settleTabRes.isError).toBe(true);
+
+    const stoppedRootId = '22222222-1111-4333-8444-555555555554' as SessionId;
+    const stoppedInheritedChildId = '22222222-1111-4333-8444-555555555555' as SessionId;
+    const openedFromTabId = '22222222-1111-4333-8444-555555555556' as SessionId;
+    for (const meta of [
+      {
+        id: stoppedRootId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Stopped Root',
+        collaborationStopped: true,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: stoppedInheritedChildId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Stopped Child',
+        openedBySessionId: stoppedRootId,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+      {
+        id: openedFromTabId,
+        machineId,
+        userId: ownerUserId,
+        title: 'Opened From Tab',
+        openedBySessionId: tabId,
+        isArchived: false,
+        createdAt: '2026-12-04T00:00:00.000Z',
+      },
+    ] as SessionMeta[]) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+    }
+    const escapeStoppedRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: stoppedInheritedChildId, parentConversationId: null },
+    });
+    expect(escapeStoppedRes.isError).toBe(true);
+    expect(escapeStoppedRes.content[0]?.text).toContain('COLLABORATION_STOPPED');
+    const attachToStoppedRes = await call('lody_session_manage', {
+      action: 'set_parent',
+      arguments: { sessionId: childId, parentConversationId: stoppedRootId },
+    });
+    expect(attachToStoppedRes.isError).toBe(true);
+    expect(attachToStoppedRes.content[0]?.text).toContain('COLLABORATION_STOPPED');
+
+    // 4. Filter lody_session_list by mutable parentConversation ("current", "none", and short prefix,
+    //    resolving Tab-opened sub-conversations to their root).
+    const childrenList = JSON.parse(
+      (await call('lody_session_list', { parentConversation: 'current' })).content[0]?.text ?? '{}'
+    );
+    expect(childrenList.items.map((item: { id: string }) => item.id).sort()).toEqual(
+      [openedFromTabId, standaloneExistingId].sort()
+    );
+    const childrenByPrefix = JSON.parse(
+      (await call('lody_session_list', { parentConversation: sessionId.slice(0, 8) })).content[0]
+        ?.text ?? '{}'
+    );
+    expect(childrenByPrefix.items.map((item: { id: string }) => item.id).sort()).toEqual(
+      [openedFromTabId, standaloneExistingId].sort()
+    );
+    const standaloneList = JSON.parse(
+      (await call('lody_session_list', { parentConversation: 'none' })).content[0]?.text ?? '{}'
+    );
+    expect(standaloneList.items.map((item: { id: string }) => item.id)).toContain(childId);
+    expect(standaloneList.items.map((item: { id: string }) => item.id)).not.toContain(
+      standaloneExistingId
+    );
+
+    // 5. Settle marks settledAt, clears snoozedUntil, rejects duplicate aliases in batch, and arms active-turn completion.
+    const settleRes = await call('lody_session_manage', {
+      action: 'settle',
+      arguments: { sessionIds: [childId, standaloneExistingId] },
+    });
+    expect(settleRes.isError).not.toBe(true);
+    const settleBody = JSON.parse(settleRes.content[0]?.text ?? '{}');
+    expect(settleBody.items).toHaveLength(2);
+    expect(settleBody.items.every((item: { ok: boolean }) => item.ok)).toBe(true);
+    const settledChildMeta = (await manager.repo.getDocMeta(getSessionRoomId(childId)))
+      ?.meta as SessionMeta;
+    expect(settledChildMeta.settledAt).toBeGreaterThanOrEqual(5000);
+    expect(settledChildMeta.snoozedUntil).toBeUndefined();
+    expect(settledActiveTurns).toEqual([childId, standaloneExistingId]);
+
+    const parentHistory = await (
+      await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId))
+    ).readHistory();
+    const parentSettledNotices = parentHistory.filter(
+      (entry) =>
+        entry.role === 'system' &&
+        entry.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'session_settled'
+        )
+    );
+    expect(parentSettledNotices).toHaveLength(1);
+    expect(parentSettledNotices[0]?.items?.[0]).toMatchObject({
+      type: 'system_notice',
+      name: 'session_settled',
+      meta: {
+        targets: [
+          {
+            sessionId: childId,
+            title: 'Child Work',
+            settledAt: settledChildMeta.settledAt,
+            deferred: true,
+          },
+          {
+            sessionId: standaloneExistingId,
+            title: 'Independent Thread',
+          },
+        ],
+      },
+    });
+    const childHistory = await (
+      await createSessionBackend(await manager.getOrCreateSessionDoc(childId))
+    ).readHistory();
+    const childSettledNotice = childHistory.find(
+      (entry) =>
+        entry.role === 'system' &&
+        entry.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'session_settled'
+        )
+    );
+    expect(childSettledNotice?.items?.[0]).toMatchObject({
+      type: 'system_notice',
+      name: 'session_settled',
+      meta: {
+        targets: [{ sessionId: childId, title: 'Child Work', deferred: true }],
+        sourceSession: { sessionId },
+      },
+    });
+    expect(settledChildMeta.lastMessageAt).toBe(5000);
+
+    const dupSettleRes = await call('lody_session_manage', {
+      action: 'settle',
+      arguments: { sessionIds: ['current', sessionId] },
+    });
+    const dupSettleBody = JSON.parse(dupSettleRes.content[0]?.text ?? '{}');
+    expect(dupSettleBody.items[0]).toMatchObject({ ok: true, sessionId });
+    expect(dupSettleBody.items[1]).toMatchObject({
+      ok: false,
+      error: { code: 'DUPLICATE_SESSION' },
+    });
+
+    const coalescedParentNotices = (
+      await (
+        await createSessionBackend(await manager.getOrCreateSessionDoc(sessionId))
+      ).readHistory()
+    ).filter(
+      (entry) =>
+        entry.role === 'system' &&
+        entry.items?.some(
+          (item) => item.type === 'system_notice' && item.name === 'session_settled'
+        )
+    );
+    expect(coalescedParentNotices).toHaveLength(1);
+    const mergedNoticeItem = coalescedParentNotices[0]?.items?.[0] as {
+      meta?: { targets?: Array<{ sessionId: string; deferred?: boolean }> };
+    };
+    expect(mergedNoticeItem.meta?.targets?.map((t) => t.sessionId)).toEqual([
+      childId,
+      standaloneExistingId,
+      sessionId,
+    ]);
+    expect(
+      mergedNoticeItem.meta?.targets?.find((t) => t.sessionId === sessionId)?.deferred
+    ).toBeUndefined();
+
+    // 6. Standalone lody_session_create finishes immediately, persists terminal items_json, and skips Inbox wake.
+    vi.spyOn(sessionCommands, 'validateSessionCreateOptions').mockResolvedValue({
+      mcpServerIds: [],
+    } as never);
+    let capturedCreateOptions: sessionCommands.CreateOptions | undefined;
+    vi.spyOn(sessionCommands, 'createSessionResult').mockImplementation(
+      async (_a, _w, _m, _p, opts) => {
+        capturedCreateOptions = opts;
+        return {
+          sessionId: opts.sessionId!,
+          workspaceId,
+          machineId,
+          userTurnId: opts.userTurnId!,
+          agentConfigId: 'agent-1',
+          parentConversationId:
+            opts.conversationPlacement?.kind === 'standalone'
+              ? null
+              : opts.conversationPlacement?.parentConversationId,
+          openedBySessionId: sessionId,
+        };
+      }
+    );
+    const standaloneCreateRes = await call('lody_session_create', {
+      operationId: 'op-standalone-1',
+      prompt: 'Kick off standalone project',
+      standalone: true,
+    });
+    expect(standaloneCreateRes.isError).not.toBe(true);
+    expect(standaloneCreateRes.content).toHaveLength(1);
+    const standaloneBody = JSON.parse(standaloneCreateRes.content[0]?.text ?? '{}');
+    expect(standaloneBody.state).toBe('finished');
+    expect(standaloneBody.completion).toMatchObject({
+      type: 'result',
+      value: {
+        items: [
+          expect.objectContaining({
+            status: 'succeeded',
+            standalone: true,
+          }),
+        ],
+      },
+    });
+    expect(capturedCreateOptions?.conversationPlacement).toEqual({ kind: 'standalone' });
+
+    // Verify stored items_json is terminal (preventing Coordinator progress polling) and no Inbox wake exists.
+    const store = new LodyOperationStore(getLodyOperationStorePath(machineId));
+    try {
+      const storedOp = store.get(sessionId, 'op-standalone-1');
+      expect(storedOp.items).toEqual([
+        expect.objectContaining({ status: 'succeeded', standalone: true }),
+      ]);
+      expect(
+        store.inbox.unreadCompleted({ workspaceId, sessionId, userId: ownerUserId }, 50).total
+      ).toBe(0);
     } finally {
       store.close();
     }

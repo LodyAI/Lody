@@ -19,6 +19,7 @@ import {
   getServerNow,
   isStatusTierCollapsedByDefault,
   STATUS_VIEW_SETTLED_FOLD_THRESHOLD,
+  statusViewIdle,
   type PinSection,
   type StatusViewLayout,
   type StatusViewRow,
@@ -34,12 +35,16 @@ import {
   countOpenedByTreeRoots,
   pinnedFirstRootRank,
   placeOpenedSessionsWithOpeners,
+  resolveSidebarRowParentId,
 } from '@/lib/session-opened-by-tree';
 import {
   sidebarCollapsedOpenedBySessionsAtom,
   toggleSidebarCollapsedOpenedBySessionAtom,
 } from '@/atoms/focus-layer';
-import { buildSessionRowOpenedByTreeSlot } from '@/components/sidebar-row-shared';
+import {
+  buildFoldedChildrenActivityMap,
+  buildSessionRowOpenedByTreeSlot,
+} from '@/components/sidebar-row-shared';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -140,8 +145,7 @@ export const MOBILE_CHAT_PREVIEW_MAX_ROOTS = 5;
    that decides what renders. */
 const CHAT_OPENED_BY_TREE_ACCESSORS = {
   getId: (chat: MobileConversationItem) => chat.id,
-  getOpenedBySessionId: (chat: MobileConversationItem) =>
-    chat.openedByRowSessionId ?? chat.openedBySessionId,
+  getOpenedBySessionId: resolveSidebarRowParentId,
 } as const;
 
 /* Per-bucket preview state. Owned by `MobileChatList` (one flag per bucket id)
@@ -699,6 +703,8 @@ export type MobileChatListRowActions = {
      swipe drawer of the *archived* list. Omit to hide it. */
   onRestore?: (chatId: string) => void;
   onAddToToday?: (chatId: string) => void;
+  /** Attach, reparent or detach (`null`) a root conversation's logical parent (row menu). */
+  onSetParentConversation?: (chatId: string, parentId: string | null) => void | Promise<void>;
 };
 
 export function MobileChatListCard({
@@ -797,6 +803,12 @@ export function MobileChatListCard({
       }),
     [capped, chats, collapsedOpeners, maxRoots, preserveOrder, revealedRows]
   );
+  /* A folded opener reports its hidden opened Sessions the way the desktop
+     sidebar's folded rows do (Waiting > Working > Failed > Unread, with counts). */
+  const foldedActivityById = useMemo(
+    () => buildFoldedChildrenActivityMap(treeNodes, (chat) => chat),
+    [treeNodes]
+  );
   /* Gate the toggle on TOP-LEVEL rows, matching what the cap actually limits:
      five openers plus the Sessions they opened is not an overflowing bucket,
      so it must not sprout a "Show more" the tap would not change.
@@ -876,6 +888,7 @@ export function MobileChatListCard({
               onClick={() => onSelect?.(conversation.id)}
               archived={archived}
               treeSlot={treeSlot}
+              foldedActivity={foldedActivityById.get(conversation.id) ?? null}
               selectionMode={!conversation.readOnly && (selection?.active ?? false)}
               isSelected={selection?.isSelected(conversation.id) ?? false}
               onToggleSelect={
@@ -914,6 +927,7 @@ export function MobileChatListCard({
                  row content while it collapses. Canvas bg matches the
                  page so exit-collapse never flashes a seam. */
               {...stylex.props(styles.rowShell)}
+              data-chat-row-id={conversation.id}
               {...(status
                 ? {
                     'data-status-row-id': conversation.id,
@@ -1012,7 +1026,11 @@ const STATUS_ROW_TOUCH_STYLE = {
   WebkitTouchCallout: 'none',
 } as const;
 
-/** Trailing swipe per tier (note's phone table): Settle + Later, or Archive. */
+/**
+ * Trailing swipe per tier (note's phone table): Settle + Later, or Archive. A
+ * pinned row in a named pin section swipes to Settle, which unpins it, while the
+ * default Pinned section keeps Archive (the desktop hover slot's rule).
+ */
 function statusSwipeActions(
   status: MobileChatCardStatus,
   conversation: MobileConversationItem,
@@ -1022,7 +1040,14 @@ function statusSwipeActions(
     !conversation.readOnly && rowActions?.onArchive
       ? [{ id: 'archive' as const, onSelect: () => rowActions.onArchive!(conversation.id) }]
       : [];
-  if (status.area === 'settled' || status.area === 'pinned') return archive;
+  if (status.area === 'pinned') {
+    return status.sectionId !== null &&
+      conversation.isPinned === true &&
+      status.canManage(conversation.id)
+      ? [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }]
+      : archive;
+  }
+  if (status.area === 'settled') return archive;
   if (!status.canManage(conversation.id)) return archive;
   return [
     { id: 'settle', onSelect: () => status.onSettle(conversation.id) },
@@ -1146,6 +1171,11 @@ const bucketIdOfSection = (sectionId: string | null) =>
  *   of its topmost unpinned ancestor, so the tree there indents it, matching
  *   the desktop Workspace groups. In `date` mode that bucket is the tree's
  *   freshest update, the same time that ranks the opener.
+ * - in `none`, `project` and `date`, explicitly settled conversations (the
+ *   layout's Settled tier) leave their bucket for one Settled bucket at the
+ *   end, in the layout's order; `splitSettled: false` (the archived list)
+ *   keeps them in place. Rows outside the Status grouping carry the idle mark
+ *   from `statusViewIdle`; layout rows carry the layout's.
  *
  * Item order inside project / date buckets matches the input order.
  * `nowMs` is injectable for tests.
@@ -1161,14 +1191,23 @@ export function groupChats(
     sectionsLoaded,
     writable: true,
     nowMs,
-  })
+  }),
+  splitSettled = true
 ): MobileChatBucket[] {
   const byId = new Map(chats.map((chat) => [chat.id, chat]));
   const itemsOf = (rows: readonly StatusViewRow[]) =>
     flattenStatusViewRows(rows).flatMap((row) => {
       const item = byId.get(row.id);
       if (!item) return [];
-      return [row.unread && !item.hasUnreadMessages ? { ...item, hasUnreadMessages: true } : item];
+      const unread = row.unread && !item.hasUnreadMessages;
+      if (!unread && !row.idle) return [item];
+      return [
+        {
+          ...item,
+          ...(unread ? { hasUnreadMessages: true } : {}),
+          ...(row.idle ? { isIdle: true } : {}),
+        },
+      ];
     });
 
   const ordered: MobileChatBucket[] = [];
@@ -1202,12 +1241,40 @@ export function groupChats(
     return ordered;
   }
 
-  const unpinned = chats.filter((chat) => !pinnedIds.has(chat.id) && !chat.isPinned);
+  const settledRows = splitSettled ? flattenStatusViewRows(layout.settled) : [];
+  const settledIds = new Set(settledRows.map((row) => row.id));
+  const withIdle = (chat: MobileConversationItem): MobileConversationItem =>
+    statusViewIdle(
+      {
+        activityAt: chat.latestMessageAt ?? chat.lastMessageAt ?? null,
+        isWorking: chat.isWorking === true,
+        isWaitingPermission: chat.isWaitingPermission === true,
+        snoozedUntil: chat.snoozedUntil ?? null,
+        settledAt: chat.settledAt ?? null,
+        focusRestoredAt: chat.focusRestoredAt ?? null,
+      },
+      nowMs
+    )
+      ? { ...chat, isIdle: true }
+      : chat;
+  const unpinned = chats
+    .filter((chat) => !pinnedIds.has(chat.id) && !chat.isPinned && !settledIds.has(chat.id))
+    .map(withIdle);
+  /* One Settled section ends every non-status grouping. It mixes projects, so
+     its rows name their own (except in the flat list, which is one project's). */
+  const pushSettled = () => {
+    if (settledRows.length === 0) return;
+    const items = itemsOf(layout.settled).map((item) =>
+      groupBy !== 'none' && item.projectLabel ? { ...item, contextLabel: item.projectLabel } : item
+    );
+    ordered.push({ id: STATUS_BUCKET_SETTLED, items, tier: 'settled' });
+  };
 
   if (groupBy === 'none') {
     if (unpinned.length > 0) {
       ordered.push({ id: FLAT_UNPINNED_BUCKET_ID, items: unpinned });
     }
+    pushSettled();
     return ordered;
   }
 
@@ -1235,6 +1302,7 @@ export function groupChats(
       const items = buckets.get(id);
       if (items && items.length > 0) ordered.push({ id, items });
     }
+    pushSettled();
     return ordered;
   }
 
@@ -1257,6 +1325,7 @@ export function groupChats(
     const items = buckets.get(id);
     if (items && items.length > 0) ordered.push({ id, items });
   }
+  pushSettled();
   return ordered;
 }
 
@@ -1560,6 +1629,7 @@ export function MobileChatList({
     preferable: statusPreferable,
     scopeHiddenCounts,
     statusMode,
+    rowMenus: !archived,
     commands: archived ? undefined : statusCommands,
     rowActions,
     touchSurfaces: splitTargets ? [splitTargets.upper, splitTargets.lower] : undefined,
@@ -1738,7 +1808,8 @@ export function MobileChatList({
     undefined,
     pinSections,
     pinSectionsLoaded,
-    statusList.layout
+    statusList.layout,
+    !archived
   );
   const isBucketExpanded = (id: string, tier: StatusViewTier | undefined) =>
     collapsedBucketIds.has(id) === (tier ? isStatusTierCollapsedByDefault(tier) : false);
@@ -1751,8 +1822,10 @@ export function MobileChatList({
     const expanded = isBucketExpanded(id, tier);
     const isPinnedBucket = pinSectionId !== undefined;
     const dropTarget = statusList.dropTarget;
+    /* The Status grouping's lists, and outside it the one Settled section,
+       which keeps the Status grouping's Settled actions in every grouping. */
     const cardStatus: MobileChatCardStatus | undefined =
-      statusMode && statusCommands && (tier || isPinnedBucket)
+      statusCommands && !archived && (statusMode ? tier || isPinnedBucket : tier === 'settled')
         ? {
             area: tier ?? 'pinned',
             sectionId: pinSectionId ?? null,
@@ -1789,7 +1862,7 @@ export function MobileChatList({
     const bucketPreview: MobileChatPreviewState | undefined =
       !capGroupPreviews ||
       selectionToolbarActive ||
-      (groupBy === 'status' && id !== STATUS_BUCKET_SETTLED)
+      (tier !== undefined && id !== STATUS_BUCKET_SETTLED)
         ? undefined
         : {
             revealedRows: revealedRowsByBucket[id] ?? 0,

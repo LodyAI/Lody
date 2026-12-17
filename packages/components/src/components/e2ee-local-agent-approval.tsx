@@ -1,3 +1,5 @@
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
+import { currentE2eeDeviceLabel } from '@/lib/e2ee-device-profile';
 import { E2eeIdentityRecovery } from './pages/e2ee-identity-recovery';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -183,6 +185,13 @@ function LocalAgentApproval({
   const admit = async (material: Pairing, owner = ++attempt.current) => {
     approved.current = true;
     setPhase('admitting');
+    // Same computer, so this host's own name and system describe the agent too. A machine
+    // admitted earlier keeps whatever was recorded then.
+    if (!material.admitted)
+      rememberE2eeDeviceApproval(
+        [{ workspaceId, deviceId: material.deviceId }],
+        currentE2eeDeviceLabel()
+      );
     try {
       const result = await withinDeadline(admitLocalAgent(workspaceId, material.pairingSessionId));
       if (!current(owner)) return;

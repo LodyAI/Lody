@@ -23,6 +23,96 @@ const MAX_ADMISSION_FORWARD_WINDOWS = 16;
 const MAX_ADMISSION_SEARCH_WINDOWS = 16_384;
 const MAX_AUTHENTICATED_SUFFIX_PAGES = 16_384;
 const CHUNK_PAGE_MAX = 1_500_000;
+const MAX_CACHED_JOIN_RECORDS = 4_096;
+
+interface CachingJoinSourceHandle {
+  readonly source: LedgerJoinSource['Service'];
+  readonly latestTip: () =>
+    | { readonly head: Bytes.RecordHash; readonly length: number }
+    | undefined;
+  readonly clear: () => void;
+}
+
+const CACHING_JOIN_SOURCES = new WeakMap<LedgerJoinSource['Service'], CachingJoinSourceHandle>();
+
+const makeCachingJoinSource = (base: LedgerJoinSource['Service']): CachingJoinSourceHandle => {
+  const existing = CACHING_JOIN_SOURCES.get(base);
+  if (existing) return existing;
+
+  const recordsByIndex = new Map<number, Uint8Array>();
+  const offsetsByEnd = new Map<number, string>();
+  let latestTip: { readonly head: Bytes.RecordHash; readonly length: number } | undefined;
+
+  const remember = (
+    fromIndex: number,
+    records: readonly Uint8Array[],
+    nextOffset: string,
+    tip: { readonly head: Bytes.RecordHash; readonly length: number }
+  ) => {
+    if (!latestTip || tip.length >= latestTip.length) {
+      latestTip = tip;
+    }
+    if (records.length > 0) {
+      const end = fromIndex + records.length;
+      if (recordsByIndex.size + records.length <= MAX_CACHED_JOIN_RECORDS) {
+        for (let i = 0; i < records.length; i++) {
+          recordsByIndex.set(fromIndex + i, new Uint8Array(records[i]!));
+        }
+      }
+      if (nextOffset.length > 0) {
+        offsetsByEnd.set(end, nextOffset);
+      }
+    }
+  };
+
+  const source: LedgerJoinSource['Service'] = {
+    readSnapshot: (digest, budget) => base.readSnapshot(digest, budget),
+    readRecords: (fromIndex, limit) => {
+      if (latestTip && limit > 0 && fromIndex >= 0 && fromIndex < latestTip.length) {
+        const targetEnd = Math.min(fromIndex + limit, latestTip.length);
+        const cachedOffset = offsetsByEnd.get(targetEnd);
+        if (cachedOffset !== undefined && cachedOffset.length > 0) {
+          const cached: Uint8Array[] = [];
+          let complete = true;
+          for (let i = fromIndex; i < targetEnd; i++) {
+            const rec = recordsByIndex.get(i);
+            if (!rec) {
+              complete = false;
+              break;
+            }
+            cached.push(new Uint8Array(rec));
+          }
+          if (complete) {
+            return Effect.succeed({
+              records: cached,
+              nextOffset: cachedOffset,
+              tip: latestTip,
+            });
+          }
+        }
+      }
+      return base.readRecords(fromIndex, limit).pipe(
+        Effect.tap((page) =>
+          Effect.sync(() => {
+            remember(fromIndex, page.records, page.nextOffset, page.tip);
+          })
+        )
+      );
+    },
+  };
+
+  const handle: CachingJoinSourceHandle = {
+    source,
+    latestTip: () => latestTip,
+    clear: () => {
+      recordsByIndex.clear();
+      offsetsByEnd.clear();
+      latestTip = undefined;
+    },
+  };
+  CACHING_JOIN_SOURCES.set(source, handle);
+  return handle;
+};
 
 const findErrorCode = (error: unknown, codes: ReadonlySet<string>): string | null => {
   const seen = new Set<unknown>();
@@ -153,7 +243,8 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
   readonly anchor: JoinAnchor;
   readonly admissionPositionHint?: number;
 }): Effect.fn.Return<LedgerJoin, PersonalHostError, LedgerJoinSource> {
-  const source = yield* LedgerJoinSource;
+  const cached = makeCachingJoinSource(yield* LedgerJoinSource);
+  const source = cached.source;
   const maxAttempts = input.anchor.kind === 'first-use' ? MAX_FIRST_USE_REANCHORS + 1 : 1;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -162,7 +253,7 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
       input.admissionPositionHint === undefined
         ? {}
         : { admissionPositionHint: input.admissionPositionHint }
-    ).pipe(Effect.mapError(mapJoinFailure));
+    ).pipe(Effect.provideService(LedgerJoinSource, source), Effect.mapError(mapJoinFailure));
 
     const suffixBudget = joined.suffixBudget;
     const initialCheckpoint = LATEST_CHECKPOINT(joined.view.length);
@@ -178,8 +269,12 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
       joined.origin.kind === 'checkpoint'
         ? (joined.origin.checkpoint.suffix?.offset ?? joined.origin.checkpoint.offset)
         : (joined.origin.suffix?.offset ?? '');
-    let lastTipLength = view.length;
-    let caughtUp = false;
+    const observedTip = cached.latestTip();
+    let lastTipLength = Math.max(view.length, observedTip?.length ?? view.length);
+    let caughtUp =
+      observedTip !== undefined &&
+      view.length === observedTip.length &&
+      view.head.equals(observedTip.head);
     let shouldReanchor = false;
     const canReanchor = (tipLength: number) =>
       input.anchor.kind === 'first-use' &&
@@ -187,7 +282,7 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
       LATEST_CHECKPOINT(tipLength) > initialCheckpoint;
 
     const maxPages = suffixBudget ? 129 : MAX_AUTHENTICATED_SUFFIX_PAGES;
-    for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    for (let pageIndex = 0; !caughtUp && pageIndex < maxPages; pageIndex++) {
       let requestLimit = 129;
       if (suffixBudget) {
         const remaining = suffixBudget.maxRecords - totalRecords;
@@ -264,7 +359,10 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
       }
     }
 
-    if (shouldReanchor) continue;
+    if (shouldReanchor) {
+      cached.clear();
+      continue;
+    }
 
     if (!caughtUp || view.length < lastTipLength) {
       return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'invalid-input');
@@ -294,7 +392,8 @@ export const joinWorkspaceFromAdmission = Effect.fnUntraced(function* (input: {
   PersonalHostError,
   LedgerJoinSource
 > {
-  const source = yield* LedgerJoinSource;
+  const cached = makeCachingJoinSource(yield* LedgerJoinSource);
+  const source = cached.source;
   const first = yield* source.readRecords(0, 1).pipe(Effect.mapError(mapJoinFailure));
   const genesisRecord = first.records[0];
   if (
@@ -370,7 +469,7 @@ export const joinWorkspaceFromAdmission = Effect.fnUntraced(function* (input: {
       admissionRecordHash: input.admissionRecordHash,
     },
     admissionPositionHint,
-  });
+  }).pipe(Effect.provideService(LedgerJoinSource, source));
   return {
     ...joined,
     genesisRecord: new Uint8Array(genesisRecord),

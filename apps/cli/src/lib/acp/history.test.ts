@@ -13,9 +13,11 @@ import type { Logger } from '@/utils/logger';
 import { applyMessageContentsBatch, applyNotificationOnHistory } from './history-apply';
 import {
   clearThreadGoalFromHistory,
+  editEvidenceFromV2Diffs,
   handleACPUpdateMessage,
   upsertThreadGoalInHistory,
 } from './history';
+import { V2_LEGACY_DIFFS_META_KEY } from '@/agent/drivers/v2/v2-legacy-compat';
 import { ClaudeAcpAgent } from '../../../../../packages/acp-extension-claude/src/v1/acp-agent.js';
 import {
   mockSessionState,
@@ -166,13 +168,82 @@ describe('handleACPUpdateMessage', () => {
               [
                 expect.objectContaining({
                   path: '/new',
-                  contentOldText: 'before',
-                  contentNewText: 'after',
+                  contentDiff: { oldText: 'before', newText: 'after' },
                 }),
               ],
             ]
       );
     }
+  });
+
+  it('extracts fallback edit evidence from Sorbet rawInput edits across sparse completion updates', async () => {
+    const { doc } = createDoc();
+    const edits: unknown[] = [];
+    const callbacks = {
+      getCurrentSessionTurnId: () => 'turn-1',
+      editCallback: (value: unknown) => {
+        edits.push(value);
+      },
+    };
+    const send = async (update: unknown) =>
+      handleACPUpdateMessage(
+        doc,
+        parseSessionNotification({ sessionId: 'acp-session', update }),
+        callbacks
+      );
+
+    await send({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sorbet-edit-1',
+      title: 'Edit /repo/src/single.ts',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: {
+        path: '/repo/src/single.ts',
+        edits: [{ oldText: 'const a = 1;', newText: 'const a = 2;' }],
+      },
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sorbet-edit-1',
+      status: 'completed',
+    });
+
+    await send({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sorbet-edit-2',
+      title: 'Edit /repo/src/multi.ts',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: {
+        path: '/repo/src/multi.ts',
+        edits: [
+          { oldText: 'const a = 1;', newText: 'const a = 2;' },
+          { oldText: 'return a;', newText: 'return a + 1;' },
+        ],
+      },
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'sorbet-edit-2',
+      status: 'completed',
+    });
+
+    expect(edits).toEqual([
+      [
+        {
+          path: '/repo/src/single.ts',
+          changeType: 'update',
+          replacement: { oldText: 'const a = 1;', newText: 'const a = 2;' },
+        },
+      ],
+      [
+        {
+          path: '/repo/src/multi.ts',
+          changeType: 'update',
+        },
+      ],
+    ]);
   });
 
   it('keeps sparse title and list updates through live filtering across flushes', async () => {
@@ -778,11 +849,162 @@ describe('handleACPUpdateMessage', () => {
       {
         path: '/tmp/work/notes.md',
         changeType: 'update',
-        contentOldText: '# Notes\n\nalpha line one\nbeta line two',
-        contentNewText: '# Notes\n\nomega line one\nbeta line two',
-        oldString: 'alpha line one',
-        newString: 'omega line one',
+        contentDiff: {
+          oldText: '# Notes\n\nalpha line one\nbeta line two',
+          newText: '# Notes\n\nomega line one\nbeta line two',
+        },
+        replacement: {
+          oldText: 'alpha line one',
+          newText: 'omega line one',
+        },
       },
+    ]);
+  });
+
+  it('clears retained v2 diffs on an explicit empty content list', async () => {
+    const { doc } = createDoc();
+    const edits: unknown[] = [];
+    const callbacks = {
+      getCurrentSessionTurnId: () => 'turn-1',
+      editCallback: (value: unknown) => {
+        edits.push(value);
+      },
+    };
+    const send = async (update: unknown) =>
+      handleACPUpdateMessage(
+        doc,
+        parseSessionNotification({ sessionId: 'acp-session', update }),
+        callbacks
+      );
+
+    await send({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'v2-clear',
+      title: 'Editing files',
+      kind: 'edit',
+      status: 'in_progress',
+      _meta: {
+        [V2_LEGACY_DIFFS_META_KEY]: [
+          {
+            kind: 'git_patch',
+            patch:
+              'diff --git /ws/a.ts /ws/a.ts\n--- /ws/a.ts\n+++ /ws/a.ts\n@@ -1 +1 @@\n-a\n+b\n',
+            changes: [{ type: 'modify', path: '/ws/a.ts', oldText: '', newText: '' }],
+          },
+        ],
+      },
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'v2-clear',
+      content: [],
+    });
+    await send({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'v2-clear',
+      status: 'completed',
+    });
+
+    expect(edits).toEqual([]);
+  });
+});
+
+describe('editEvidenceFromV2Diffs', () => {
+  it('splits combined multi-file git_patch diffs with a/b prefixes, rootPath, and empty delete', () => {
+    const combinedPatch = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-oldA',
+      '+newA',
+      'diff --git a/src/empty.ts b/src/empty.ts',
+      'deleted file mode 100644',
+      'diff --git a/src/old.ts b/src/new.ts',
+      'rename from src/old.ts',
+      'rename to src/new.ts',
+      '--- a/src/old.ts',
+      '+++ b/src/new.ts',
+      '@@ -1 +1 @@',
+      '-before',
+      '+after',
+      '',
+    ].join('\n');
+
+    const result = editEvidenceFromV2Diffs([
+      {
+        kind: 'git_patch',
+        rootPath: '/workspace',
+        patch: combinedPatch,
+        changes: [
+          { type: 'modify', path: 'src/a.ts', oldText: '', newText: '' },
+          { type: 'delete', path: 'src/empty.ts', oldText: '' },
+          { type: 'rename', oldPath: 'src/old.ts', newPath: 'src/new.ts' },
+        ],
+      },
+    ]);
+
+    expect(result).toEqual([
+      expect.objectContaining({
+        changeType: 'update',
+        path: '/workspace/src/a.ts',
+        unifiedDiff: expect.stringContaining('-oldA\n+newA'),
+      }),
+      {
+        changeType: 'delete',
+        path: '/workspace/src/empty.ts',
+        unifiedDiff: 'diff --git a/src/empty.ts b/src/empty.ts\ndeleted file mode 100644\n',
+      },
+      expect.objectContaining({
+        changeType: 'move',
+        path: '/workspace/src/old.ts',
+        movePath: '/workspace/src/new.ts',
+        unifiedDiff: expect.stringContaining('-before\n+after'),
+      }),
+    ]);
+  });
+
+  it('infers operations from header-only git_patch diffs and maps structured changes', () => {
+    const headerOnly = [
+      'diff --git a/src/created.ts b/src/created.ts',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/src/created.ts',
+      '@@ -0,0 +1 @@',
+      '+export const created = 1;',
+      'diff --git a/src/removed.ts b/src/removed.ts',
+      'deleted file mode 100644',
+      '--- a/src/removed.ts',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-export const removed = 1;',
+      '',
+    ].join('\n');
+
+    const result = editEvidenceFromV2Diffs([
+      { kind: 'git_patch', rootPath: '/workspace', patch: headerOnly },
+      {
+        kind: 'changes',
+        changes: [
+          { type: 'modify', path: '/workspace/real.ts', oldText: 'old\n', newText: 'new\n' },
+          { type: 'modify', path: '/workspace/placeholder.ts', oldText: '', newText: '' },
+          { type: 'delete', path: '/workspace/del.ts', oldText: 'gone\n' },
+          { type: 'rename', oldPath: '/workspace/from.ts', newPath: '/workspace/to.ts' },
+        ],
+      },
+    ]);
+
+    expect(result).toEqual([
+      expect.objectContaining({ changeType: 'add', path: '/workspace/src/created.ts' }),
+      expect.objectContaining({ changeType: 'delete', path: '/workspace/src/removed.ts' }),
+      {
+        changeType: 'update',
+        path: '/workspace/real.ts',
+        contentDiff: { oldText: 'old\n', newText: 'new\n' },
+      },
+      { changeType: 'update', path: '/workspace/placeholder.ts' },
+      { changeType: 'delete', path: '/workspace/del.ts', deletedText: 'gone\n' },
+      { changeType: 'move', path: '/workspace/from.ts', movePath: '/workspace/to.ts' },
     ]);
   });
 });

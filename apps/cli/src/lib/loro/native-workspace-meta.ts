@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -45,13 +44,18 @@ import {
   isLegacyRoomPublished,
   isNativeEncryptedWorkspaceEnabled,
   nativeMetaWriteBackMarker,
+  nativeSupportsRoost,
   nativeWriterState,
   nativeRepoDataDir,
   readNativeMetaWriteBackMarker,
+  setNativeNamespaceCloudSynced,
+  setNativeNamespaceEncryption,
   type LegacyFlockBundle,
   type NativeRepoHostLauncher,
+  type NativeRoostRepoClient,
 } from '@lody/shared/node/native-repo';
 import { isNativeWorkspaceMetaEnabled } from '@lody/shared/node/installation-profile';
+import { finishPendingConversationSearchDrops } from '@lody/shared/node/native-conversation-search';
 import { createNativeFlockDocs } from '@lody/shared/node/native-flock-docs';
 import {
   finishNativeWipe,
@@ -59,7 +63,10 @@ import {
   nativeLocalIdentities,
   nativePendingWipeMarker,
 } from '@lody/shared/node/native-encrypted-workspace';
-import { nativeCloudPendingUpload } from '@lody/shared/node/native-cloud-workspace';
+import {
+  markNativeCloudRemoteUnconfigured,
+  nativeCloudPendingUpload,
+} from '@lody/shared/node/native-cloud-workspace';
 import {
   createNativeDocs,
   createNativeRemoteHistoryPort,
@@ -85,6 +92,12 @@ import {
 } from '@lody/shared/node/native-workspace-meta';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import {
+  assertLegacyRoostMigrationReady,
+  exportNativeRoostStreamsToLegacy,
+  importLegacyRoostStreams,
+} from '@/session/roost-native-migration';
+import { defaultRoostDatabasePath } from '@/session/roost-node-session';
 import type { Logger } from '@/utils/logger';
 import {
   collectNativeEngineDiagnostics,
@@ -119,66 +132,6 @@ export const usesNativeWorkspaceMeta = (encrypted: boolean) =>
     : getCliPlatformKind() === 'local' || getCliPlatformKind() === 'cloud');
 
 /**
- * Whether one workspace runs on the native engine: the switches. A cloud
- * workspace (encrypted or plaintext) switched off with rows its namespace never
- * uploaded runs legacy too: the start-up write-back
- * (`writeBackNativeWorkspaceMeta`) carries them into the legacy replica, which
- * uploads them. They stay in the namespace until then.
- */
-export async function usesNativeWorkspaceMetaFor(
-  workspaceId: string,
-  encrypted: boolean,
-  logger: Logger
-): Promise<boolean> {
-  if (usesNativeWorkspaceMeta(encrypted)) return true;
-  if (getCliPlatformKind() === 'cloud') {
-    const backlog = await nativeCloudBacklog(workspaceId, encrypted).catch(() => undefined);
-    if (backlog && backlog.pending > 0)
-      logger.warn(
-        `[${workspaceId}] Native engine switch is off with ${backlog.pending} rows not uploaded; ` +
-          `writing them back to the legacy replica (${backlog.detail})`
-      );
-  }
-  return false;
-}
-
-/** What a cloud namespace has not uploaded and why: counts, health and blocked rooms. */
-async function nativeCloudBacklog(workspaceId: string, encrypted: boolean) {
-  const dataDir = nativeRepoDataDir('cloud');
-  if (!existsSync(dataDir)) return undefined;
-  const pending = await (encrypted ? nativeEncryptedPendingUpload : nativeCloudPendingUpload)(
-    dataDir,
-    workspaceId,
-    connectCliNativeRepo
-  );
-  if (pending === 0) return { pending, detail: '' };
-  const { client } = await connectCliNativeRepo();
-  const statuses = await client.getRemoteStatus(workspaceId).catch(() => []);
-  const detail = statuses
-    .map((status) => {
-      const blocked = status.blockedRooms
-        .map(
-          (room) => `${room.room.kind}:${opaqueRoomId(room.room.id)} ${room.direction} ${room.kind}`
-        )
-        .join(', ');
-      return (
-        `remote ${status.remoteId}: health=${String(status.health)} pending=${status.pendingOutbox} ` +
-        `unsealed=${status.unsealedOutbox} sealed=${status.sealedOutbox}` +
-        (status.lastError ? ` lastError=${redactUrls(status.lastError).slice(0, 300)}` : '') +
-        (blocked ? ` blocked=[${blocked}]` : '')
-      );
-    })
-    .join('; ');
-  return { pending, detail };
-}
-
-/** Errors may quote request URLs; their queries can carry tokens. */
-const redactUrls = (text: string) => text.replace(/\?[^\s"']*/g, '?…');
-
-/** A short stable tag for a room id in logs; ids themselves name sessions and machines. */
-const opaqueRoomId = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 12);
-
-/**
  * The bug report's native engine section for `workspaceId`, only when this
  * process runs it on the engine (none otherwise): the switch this
  * process runs with, engine and workspace state from the connection it already
@@ -202,24 +155,111 @@ export async function nativeEngineBugReportPart(workspaceId: string) {
   };
 }
 
-/** This installation's engine: one per platform, shared with the desktop. */
-const connectCliNativeRepo = () =>
-  connectNativeRepo({
-    launcher: cliNativeRepoHostLauncher,
-    dataDir: nativeRepoDataDir(getCliPlatformKind()),
-  });
+type NativeConnectionLeaseState = {
+  count: number;
+  ownedByLeases: boolean;
+};
+
+const nativeConnectionLeases = new Map<string, NativeConnectionLeaseState>();
 
 /**
- * Finishes the native wipe of a member-removed workspace, which never attaches
- * again. Connects only when this workspace's pending-wipe marker exists.
+ * Tracks active CLI leases on the process-wide `RepoClient` per `dataDir` so
+ * transient callers (`writeBackNativeWorkspaceMeta`,
+ * `finishPendingNativeWipe`, deferral recovery) close the connection when they
+ * were the only users — never tearing down a shared connection held by an
+ * active native workspace, concurrent fleet startup, or external
+ * `connectNativeRepo` caller.
  */
-export async function finishPendingNativeWipe(workspaceId: string) {
-  const dataDir = nativeRepoDataDir(getCliPlatformKind());
+function acquireNativeConnectionLease(dataDir: string): (closeOnZero: boolean) => Promise<void> {
+  let state = nativeConnectionLeases.get(dataDir);
+  if (!state) {
+    state = { count: 0, ownedByLeases: !existingNativeRepoConnection(dataDir) };
+    nativeConnectionLeases.set(dataDir, state);
+  }
+  state.count += 1;
+  let released = false;
+  return async (closeOnZero: boolean) => {
+    if (released) return;
+    released = true;
+    const current = nativeConnectionLeases.get(dataDir);
+    if (!current) return;
+    if (!closeOnZero) current.ownedByLeases = false;
+    current.count = Math.max(0, current.count - 1);
+    if (current.count !== 0) return;
+    if (!current.ownedByLeases) {
+      nativeConnectionLeases.delete(dataDir);
+      return;
+    }
+    const pending = existingNativeRepoConnection(dataDir);
+    if (!pending) {
+      if (nativeConnectionLeases.get(dataDir) === current && current.count === 0) {
+        nativeConnectionLeases.delete(dataDir);
+      }
+      return;
+    }
+    const conn = await pending.catch(() => undefined);
+    if (
+      nativeConnectionLeases.get(dataDir) !== current ||
+      current.count !== 0 ||
+      !current.ownedByLeases
+    ) {
+      return;
+    }
+    nativeConnectionLeases.delete(dataDir);
+    if (conn) {
+      await conn.close().catch(() => {});
+    }
+  };
+}
+
+const cliSearchDropSwept = new Map<string, Promise<void>>();
+
+/** This installation's engine: one per platform, shared with the desktop. */
+const connectCliNativeRepo = async (dataDir = nativeRepoDataDir(getCliPlatformKind())) => {
+  const connection = await connectNativeRepo({
+    launcher: cliNativeRepoHostLauncher,
+    dataDir,
+  });
+  let sweep = cliSearchDropSwept.get(connection.dataDir);
+  if (!sweep) {
+    sweep = finishPendingConversationSearchDrops(connection.client, connection.dataDir).then(
+      (allSucceeded) => {
+        if (!allSucceeded && cliSearchDropSwept.get(connection.dataDir) === sweep) {
+          cliSearchDropSwept.delete(connection.dataDir);
+        }
+      },
+      () => {
+        if (cliSearchDropSwept.get(connection.dataDir) === sweep) {
+          cliSearchDropSwept.delete(connection.dataDir);
+        }
+      }
+    );
+    cliSearchDropSwept.set(connection.dataDir, sweep);
+  }
+  await sweep;
+  return connection;
+};
+
+/**
+ * Finishes the native wipe of a member-removed or revoked workspace, including a
+ * deferred workspace whose native handle was detached. Connects only when this
+ * workspace's pending-wipe marker exists unless `options.force` is set.
+ */
+export async function finishPendingNativeWipe(
+  workspaceId: string,
+  dataDir = nativeRepoDataDir(getCliPlatformKind()),
+  options?: { readonly force?: boolean }
+) {
   const pendingWipe = nativePendingWipeMarker(dataDir, workspaceId);
-  if (!(await pendingWipe.read())) return;
-  const { client } = await connectCliNativeRepo();
-  const identities = nativeLocalIdentities(dataDir, workspaceId);
-  await finishNativeWipe({ client, workspaceId, pendingWipe, identities });
+  if (!options?.force && !(await pendingWipe.read())) return;
+  const release = acquireNativeConnectionLease(dataDir);
+  try {
+    const { client } = await connectCliNativeRepo(dataDir);
+    const identities = nativeLocalIdentities(dataDir, workspaceId);
+    await finishNativeWipe({ client, workspaceId, pendingWipe, identities });
+  } finally {
+    await release(true);
+  }
 }
 
 const flockRoom = (id: string) => ({ kind: 'flock' as const, id });
@@ -240,7 +280,7 @@ export async function openNativeWorkspaceMeta(
 ): ReturnType<typeof openNativeWorkspaceMetaOnce> {
   try {
     const opened = await openNativeWorkspaceMetaOnce(...args);
-    if (!args[4]) recordNativeNamespace(args[0], 'none');
+    if (!args[4]?.attachNativeEngine) recordNativeNamespace(args[0], 'none');
     return opened;
   } catch (error) {
     if (!isNativeMigrationDeferred(error)) recordNativeEvent('migrationFailure');
@@ -260,97 +300,175 @@ async function openNativeWorkspaceMetaOnce(
    * legacy cursors' lower bounds, absent when a stream was never synced); the
    * rest is queued for upload, as the legacy client would have uploaded it next.
    * Nothing the remote already confirmed is re-uploaded or re-signed.
+   *
+   * `attachNativeEngine` may be omitted in offline/detached mode so cloud/E2EE
+   * migration still preserves `isCloudSynced` and `enqueueOutbox` without making
+   * any network requests.
    */
   remote?: {
     kind?: 'encrypted' | 'cloud';
-    attachNativeEngine(client: RepoClient, dataDir: string): Promise<void>;
+    attachNativeEngine?: (client: RepoClient, dataDir: string) => Promise<void>;
     confirmed: ReturnType<typeof legacyConfirmedVersions>;
+  },
+  options?: {
+    readonly isCloudSynced?: boolean;
   }
 ): Promise<{
+  client: RepoClient;
   meta: NativeWorkspaceMeta;
   flockDocs: ExternalFlockDocsAdapter;
   docs: ExternalDocsAdapter;
+  roost?: {
+    readonly client: NativeRoostRepoClient;
+    readonly dataDir: string;
+  };
 }> {
   const isEncrypted = remote !== undefined && (remote.kind ?? 'encrypted') === 'encrypted';
+  const isCloudSynced = options?.isCloudSynced ?? remote !== undefined;
   if (remote && !remote.confirmed.known()) throw new LegacyConfirmationUnavailableError();
-  const { client, dataDir } = await connectCliNativeRepo();
-  if (remote) await remote.attachNativeEngine(client, dataDir);
-  if (
-    isEncrypted &&
-    nativeWriterState(client, workspaceId) === 'pending' &&
-    !(await isLegacyRoomPublished(client, workspaceId, META_ROOM, CLI_SOURCE))
-  )
-    throw new NativeMigrationDeferredError('keys_not_installed');
-  const inventory = await legacyStorage.inventory?.();
-  const stored = inventory?.flockDocIds ?? [];
-  const loadLegacyDoc = async (docId: string) => {
-    const legacy = await legacyStorage.loadDoc(docId);
-    if (!legacy) return undefined;
-    return {
-      snapshot: legacy.export({ mode: 'snapshot' }),
-      version: Object.fromEntries(legacy.oplogVersion().toJSON()),
-      ...(remote ? { unsynced: unconfirmedDoc(legacy, await remote.confirmed.doc(docId)) } : {}),
+  const dataDir = nativeRepoDataDir(getCliPlatformKind());
+  const releaseLease = acquireNativeConnectionLease(dataDir);
+  try {
+    const { client } = await connectCliNativeRepo(dataDir);
+    if (remote?.attachNativeEngine) {
+      await remote.attachNativeEngine(client, dataDir);
+    } else if (isCloudSynced) {
+      setNativeNamespaceEncryption(client, workspaceId, isEncrypted ? 'encrypted' : 'plaintext');
+      setNativeNamespaceCloudSynced(client, workspaceId, true);
+      if (!isEncrypted) {
+        await markNativeCloudRemoteUnconfigured(client, workspaceId);
+      }
+    }
+    if (
+      isEncrypted &&
+      nativeWriterState(client, workspaceId) === 'pending' &&
+      !(await isLegacyRoomPublished(client, workspaceId, META_ROOM, CLI_SOURCE))
+    )
+      throw new NativeMigrationDeferredError('keys_not_installed');
+    const roostSupported = await nativeSupportsRoost(client);
+    const legacyRoostDbPath = isEncrypted
+      ? path.join(path.dirname(legacyDbPath), 'roost', 'history.sqlite3')
+      : defaultRoostDatabasePath();
+    if (roostSupported) {
+      await assertLegacyRoostMigrationReady({
+        client: client as NativeRoostRepoClient,
+        workspaceId,
+        roostDbPath: legacyRoostDbPath,
+        isCloudSynced,
+        isEncrypted,
+        source: CLI_SOURCE,
+      });
+    }
+    const inventory = await legacyStorage.inventory?.();
+    const stored = inventory?.flockDocIds ?? [];
+    const loadLegacyDoc = async (docId: string) => {
+      const legacy = await legacyStorage.loadDoc(docId);
+      if (!legacy) return undefined;
+      return {
+        snapshot: legacy.export({ mode: 'snapshot' }),
+        version: Object.fromEntries(legacy.oplogVersion().toJSON()),
+        ...(remote ? { unsynced: unconfirmedDoc(legacy, await remote.confirmed.doc(docId)) } : {}),
+      };
     };
-  };
-  /** A legacy Flock's state beyond what its stream's remote confirmed (cloud workspaces). */
-  const unsyncedFlock =
-    (load: () => Promise<{ flock: Flock; confirmed?: ConfirmedVersion } | undefined>) =>
-    async (): Promise<LegacyFlockBundle | undefined> => {
-      const replica = remote && (await load());
-      return replica
-        ? (unconfirmedFlock(replica.flock, replica.confirmed) as LegacyFlockBundle)
-        : undefined;
-    };
-  const results = [
-    await importLegacyRoom(
-      client,
-      workspaceId,
-      META_ROOM,
-      CLI_SOURCE,
-      async () => (await legacyStorage.loadMeta())?.exportJson() as LegacyFlockBundle | undefined,
-      unsyncedFlock(async () => remote?.confirmed.meta())
-    ),
-  ];
-  for (const id of ownedLegacyFlockDocIds(workspaceId, stored))
-    results.push(
+    /** A legacy Flock's state beyond what its stream's remote confirmed (cloud workspaces). */
+    const unsyncedFlock =
+      (load: () => Promise<{ flock: Flock; confirmed?: ConfirmedVersion } | undefined>) =>
+      async (): Promise<LegacyFlockBundle | undefined> => {
+        const replica = remote && (await load());
+        return replica
+          ? (unconfirmedFlock(replica.flock, replica.confirmed) as LegacyFlockBundle)
+          : undefined;
+      };
+    const results = [
       await importLegacyRoom(
         client,
         workspaceId,
-        flockRoom(id),
+        META_ROOM,
         CLI_SOURCE,
-        async () =>
-          (await legacyStorage.loadFlockDoc?.(id))?.exportJson() as LegacyFlockBundle | undefined,
-        unsyncedFlock(async () => remote?.confirmed.flock(id))
+        async () => (await legacyStorage.loadMeta())?.exportJson() as LegacyFlockBundle | undefined,
+        unsyncedFlock(async () => remote?.confirmed.meta())
+      ),
+    ];
+    for (const id of ownedLegacyFlockDocIds(workspaceId, stored))
+      results.push(
+        await importLegacyRoom(
+          client,
+          workspaceId,
+          flockRoom(id),
+          CLI_SOURCE,
+          async () =>
+            (await legacyStorage.loadFlockDoc?.(id))?.exportJson() as LegacyFlockBundle | undefined,
+          unsyncedFlock(async () => remote?.confirmed.flock(id))
+        )
+      );
+    let rendererDocsImported = 0;
+    const importsToday = !remote || (await nativeRoutesTodayPages(client));
+    for (const docId of inventory?.docIds ?? [])
+      if (
+        (isNativePreviewCommentDocId(docId) || (importsToday && isNativeTodayDocId(docId))) &&
+        (await importLegacyDoc(client, workspaceId, docId, CLI_SOURCE, () =>
+          loadLegacyDoc(docId)
+        )) === 'imported'
       )
+        rendererDocsImported += 1;
+    let roostStreamsImported = 0;
+    if (roostSupported) {
+      roostStreamsImported = await importLegacyRoostStreams({
+        client: client as NativeRoostRepoClient,
+        workspaceId,
+        roostDbPath: legacyRoostDbPath,
+        isCloudSynced,
+        isEncrypted,
+        source: CLI_SOURCE,
+      });
+    }
+    await writeFile(nativeMetaWriteBackMarker(path.dirname(legacyDbPath)), workspaceId);
+    const remoteLabel = isEncrypted
+      ? ' (encrypted, synced from the content bucket)'
+      : remote?.attachNativeEngine
+        ? ' (cloud, synced from Loro Streams)'
+        : isCloudSynced
+          ? ' (cloud, offline)'
+          : '';
+    logger.info(
+      `[${workspaceId}] Native Workspace Meta${remoteLabel}: ` +
+        `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported` +
+        (roostSupported ? `; ${roostStreamsImported} Roost streams imported` : '')
     );
-  let rendererDocsImported = 0;
-  const importsToday = !remote || (await nativeRoutesTodayPages(client));
-  for (const docId of inventory?.docIds ?? [])
-    if (
-      (isNativePreviewCommentDocId(docId) || (importsToday && isNativeTodayDocId(docId))) &&
-      (await importLegacyDoc(client, workspaceId, docId, CLI_SOURCE, () =>
-        loadLegacyDoc(docId)
-      )) === 'imported'
-    )
-      rendererDocsImported += 1;
-  await writeFile(nativeMetaWriteBackMarker(path.dirname(legacyDbPath)), workspaceId);
-  const remoteLabel = isEncrypted
-    ? ' (encrypted, synced from the content bucket)'
-    : remote
-      ? ' (cloud, synced from Loro Streams)'
-      : '';
-  logger.info(
-    `[${workspaceId}] Native Workspace Meta${remoteLabel}: ` +
-      `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported`
-  );
-  return nativeAdapters(client, workspaceId, { source: CLI_SOURCE, load: loadLegacyDoc });
+    const adapters = nativeAdapters(
+      client,
+      workspaceId,
+      { source: CLI_SOURCE, load: loadLegacyDoc },
+      importsToday
+    );
+    const baseClose = adapters.meta.close.bind(adapters.meta);
+    adapters.meta.close = async () => {
+      try {
+        await baseClose();
+      } finally {
+        await releaseLease(false);
+      }
+    };
+    return {
+      client,
+      ...adapters,
+      ...(roostSupported ? { roost: { client: client as NativeRoostRepoClient, dataDir } } : {}),
+    };
+  } catch (error) {
+    await releaseLease(true);
+    throw error;
+  }
 }
 
 function nativeAdapters(
   client: RepoClient,
   workspaceId: string,
-  legacy?: Parameters<typeof createNativeDocs>[3]
+  legacy?: Parameters<typeof createNativeDocs>[3],
+  includeToday = true
 ) {
+  const isOwnedDocId = includeToday
+    ? isNativeDocId
+    : (docId: string) => isNativeDocId(docId) && !isNativeTodayDocId(docId);
   return {
     meta: createNativeWorkspaceMeta(
       client,
@@ -367,7 +485,7 @@ function nativeAdapters(
           ? CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS
           : undefined
     ),
-    docs: createNativeDocs(client, workspaceId, isNativeDocId, legacy),
+    docs: createNativeDocs(client, workspaceId, isOwnedDocId, legacy),
   };
 }
 
@@ -446,7 +564,8 @@ export async function mergeNativeSourceIntoLegacyRepo(
   sourcePath: string,
   workspaceId: string,
   legacyRepo: LoroRepo,
-  legacyStorage: StorageAdapter
+  legacyStorage: StorageAdapter,
+  options?: { readonly roostDbPath?: string }
 ): Promise<boolean> {
   const repoDir = path.join(sourcePath, 'loro-repo', workspaceId);
   const owner = await readNativeMetaWriteBackMarker(repoDir);
@@ -458,11 +577,12 @@ export async function mergeNativeSourceIntoLegacyRepo(
       `Missing native engine data directory (${nativeDir}) for workspace ${workspaceId} with native-meta-published.`
     );
   }
-  const existing = existingNativeRepoConnection(nativeDir);
-  const connection = existing
-    ? await existing
-    : await connectNativeRepo({ dataDir: nativeDir, launcher: cliNativeRepoHostLauncher });
+  const release = acquireNativeConnectionLease(nativeDir);
   try {
+    const connection = await connectNativeRepo({
+      dataDir: nativeDir,
+      launcher: cliNativeRepoHostLauncher,
+    });
     await mergeNativeRoomsIntoLegacyRepo(
       connection.client,
       workspaceId,
@@ -473,12 +593,24 @@ export async function mergeNativeSourceIntoLegacyRepo(
         onlyBehind: false,
       }
     );
+    if (options?.roostDbPath && (await nativeSupportsRoost(connection.client))) {
+      await exportNativeRoostStreamsToLegacy({
+        client: connection.client as NativeRoostRepoClient,
+        workspaceId,
+        legacyRepo,
+        roostDbPath: options.roostDbPath,
+      });
+    }
     return true;
   } finally {
-    if (!existing) await connection.close();
+    await release(true);
   }
 }
 
+/**
+ * Required on local-only rollback. Cloud recovery stays separate from normal
+ * startup while the native rollout is paused, even for a published replica.
+ */
 export async function writeBackNativeWorkspaceMeta(
   workspaceId: string,
   legacyRepo: LoroRepo,
@@ -490,30 +622,33 @@ export async function writeBackNativeWorkspaceMeta(
   const repoDir = path.dirname(legacyDbPath);
   const marker = nativeMetaWriteBackMarker(repoDir);
   const isCloud = getCliPlatformKind() === 'cloud';
+  const nativeDataDir = nativeRepoDataDir(isCloud ? 'cloud' : 'local');
   if (isCloud) {
-    if (!existsSync(nativeRepoDataDir('cloud'))) return;
-    const pending = existsSync(marker)
-      ? 1
-      : await (encrypted ? nativeEncryptedPendingUpload : nativeCloudPendingUpload)(
-          nativeRepoDataDir('cloud'),
-          workspaceId,
-          connectCliNativeRepo
-        );
-    if (pending === 0 && !(await hasNativeShortcutRooms(workspaceId))) return;
+    if (!existsSync(nativeDataDir)) return;
   } else {
     if (encrypted) return;
     const owner = await readNativeMetaWriteBackMarker(repoDir);
     if (owner === null) return;
     if (owner !== workspaceId) throw new Error('native_meta_write_back_marker_mismatch');
-    const dataDir = nativeRepoDataDir();
-    const data = await stat(dataDir).catch((error: unknown) => {
+    const data = await stat(nativeDataDir).catch((error: unknown) => {
       throw new Error('native_meta_write_back_data_unavailable', { cause: error });
     });
     if (!data.isDirectory()) throw new Error('native_meta_write_back_data_unavailable');
   }
-  const connection = await connectCliNativeRepo();
+  const release = acquireNativeConnectionLease(nativeDataDir);
   try {
-    const { client } = connection;
+    const connect = () => connectCliNativeRepo(nativeDataDir);
+    if (isCloud) {
+      const pending = existsSync(marker)
+        ? 1
+        : await (encrypted ? nativeEncryptedPendingUpload : nativeCloudPendingUpload)(
+            nativeDataDir,
+            workspaceId,
+            connect
+          );
+      if (pending === 0 && !(await hasNativeShortcutRooms(workspaceId, nativeDataDir))) return;
+    }
+    const { client } = await connect();
     const written = await mergeNativeRoomsIntoLegacyRepo(
       client,
       workspaceId,
@@ -521,6 +656,18 @@ export async function writeBackNativeWorkspaceMeta(
       legacyStorage,
       { createMissingFlockRooms: !isCloud, onlyBehind: isCloud }
     );
+    let roostWritten = 0;
+    if (await nativeSupportsRoost(client)) {
+      const legacyRoostDbPath = encrypted
+        ? path.join(repoDir, 'roost', 'history.sqlite3')
+        : defaultRoostDatabasePath();
+      roostWritten = await exportNativeRoostStreamsToLegacy({
+        client: client as NativeRoostRepoClient,
+        workspaceId,
+        legacyRepo,
+        roostDbPath: legacyRoostDbPath,
+      });
+    }
     const handoffs = await writeNativeShortcutHandoffs(
       client,
       workspaceId,
@@ -530,19 +677,23 @@ export async function writeBackNativeWorkspaceMeta(
     forgetRecordedShortcutRooms(client, workspaceId);
     await rm(marker, { force: true });
     logger.info(
-      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents, ${handoffs.length} Prompt Shortcut handoffs)`
+      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents, ${roostWritten} Roost streams, ${handoffs.length} Prompt Shortcut handoffs)`
     );
   } finally {
-    await connection.close();
+    await release(true);
   }
 }
 
-async function hasNativeShortcutRooms(workspaceId: string) {
-  const connection = await connectCliNativeRepo();
+async function hasNativeShortcutRooms(
+  workspaceId: string,
+  dataDir = nativeRepoDataDir(getCliPlatformKind())
+) {
+  const release = acquireNativeConnectionLease(dataDir);
   try {
-    return (await listNativeShortcutRooms(connection.client, workspaceId)).length > 0;
+    const { client } = await connectCliNativeRepo(dataDir);
+    return (await listNativeShortcutRooms(client, workspaceId)).length > 0;
   } finally {
-    await connection.close();
+    await release(true);
   }
 }
 

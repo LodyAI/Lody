@@ -11,9 +11,6 @@ import { copyEpochKeyBytes } from '../src/epoch-key';
 import { hashRecordBytes, verifyLedger, verifyLedgerEffect } from '../src/ledger';
 import { prepareJoinRequest, prepareDeviceAdmission } from '../src/ledger/admission';
 import { makeSqliteLedgerFeed } from '../src/ledger/feed-sqlite';
-import { signLedgerSnapshot } from '../src/ledger/snapshot';
-import { makeSqliteSnapshotLedgerFeed } from '../src/ledger/snapshot-feed-sqlite';
-import { verifyWorkspaceInvitationSnapshot } from '../src/workspace/invitation';
 import { makeStreamsUpdateBinding } from '../src/content/streams';
 import { commitEpochKey, sealHistoryPacket } from '../src/keys/history';
 import { prepareEpochEnvelope } from '../src/keys/envelope';
@@ -200,49 +197,6 @@ async function ledgerBench(count: number) {
         return yield* feed.current();
       })
     )
-  );
-  const signed = await Effect.runPromise(
-    signLedgerSnapshot({ signer: h.f.owner.signer, ledger: () => Effect.succeed(h.view) })
-  );
-  const pin = {
-    workspaceId: 'bench-workspace',
-    genesis: h.f.context.genesis,
-    endorser: h.f.owner.publicKey,
-  };
-  const receipt = {
-    workspaceId: pin.workspaceId,
-    snapshot: signed.snapshot,
-    head: signed.head,
-    length: signed.length,
-    headSignature: signed.headSignature,
-    offset: 'bench/snapshot',
-  };
-  let sequence = 0;
-  await measured(
-    'ledger.snapshot-first.join',
-    {
-      prefixRecords: count,
-      snapshotBytes: signed.snapshot.length,
-      suffixRecords: 0,
-      includes: 'invitation pin verification + native SQLite snapshot origin creation',
-    },
-    () =>
-      run(
-        Effect.gen(function* () {
-          const qualified = yield* Effect.fromResult(
-            verifyWorkspaceInvitationSnapshot(pin, receipt)
-          );
-          const feed = yield* makeSqliteSnapshotLedgerFeed({
-            path: join(directory, `snapshot-${count}-${sequence++}.sqlite`),
-            mode: 'create',
-            genesis: pin.genesis,
-            snapshot: qualified.snapshot,
-            expected: h.checkpoint,
-            budget: { maxRecords: 100000, maxBytes: 64 * 1024 * 1024 },
-          });
-          return yield* feed.current();
-        })
-      )
   );
 }
 async function contentBench(size: number) {

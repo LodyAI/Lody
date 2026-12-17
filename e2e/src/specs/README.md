@@ -1,6 +1,6 @@
 # Desktop E2E specs
 
-The active suite contains 31 scenarios: 6 `@P0` smoke journeys and 25 `@P1` deeper journeys.
+The active suite contains 32 scenarios: 6 `@P0` smoke journeys and 26 `@P1` deeper journeys.
 
 Every spec runs against the real built OSS Electron desktop and bundled CLI via Playwright Test ([`playwright.config.ts`](../../playwright.config.ts)). Non-onboarding scenarios enter the workspace directly (`forceOnboarding: false`) and seed prerequisite agents/projects through the unpackaged `LODY_E2E=1` bridge (`window.__LODY_E2E_BRIDGE__`) backed by production atoms/commands, while simulating only external ACP wires through [`ScriptedAcpServer`](../harness/scripted-acp-server.ts).
 
@@ -21,7 +21,7 @@ Every spec runs against the real built OSS Electron desktop and bundled CLI via 
 | [`session-fork.spec.ts`](./session-fork.spec.ts)                           | `LODY-FORK-001` fork completed Session to an independent git worktree                       |
 | [`session-goal.spec.ts`](./session-goal.spec.ts)                           | `LODY-GOAL-001` Session goal state machine, controls, and isolation                         |
 | [`session-management.spec.ts`](./session-management.spec.ts)               | `LODY-SESSION-002`, `LODY-SESSION-004` metadata, archive/restore, opener/child relations    |
-| [`session-queue.spec.ts`](./session-queue.spec.ts)                         | `LODY-QUEUE-001` queue follow-up messages while a Turn runs and delete queued item          |
+| [`session-queue.spec.ts`](./session-queue.spec.ts)                         | `LODY-QUEUE-001`, `LODY-QUEUE-002` queue follow-up deletion and steer force-interrupt       |
 | [`session-read-state.spec.ts`](./session-read-state.spec.ts)               | `LODY-SESSION-003` mark Session unread and clear unread state on open                       |
 | [`settings-appearance.spec.ts`](./settings-appearance.spec.ts)             | `LODY-SETTINGS-001` preview, cancel, and commit appearance theme                            |
 | [`shortcuts.spec.ts`](./shortcuts.spec.ts)                                 | `LODY-SHORTCUT-001` (`@P0`), `LODY-SHORTCUT-002` rebinding, reload persistence, digit tabs  |

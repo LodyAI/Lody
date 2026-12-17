@@ -12,13 +12,20 @@ import {
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
+import type { ElectronCliState } from '@lody/shared';
 import {
+  enableLocalAgentAndWaitForReady,
+  type LocalAgentControlPort,
+} from '../src/lib/local-agent-enable';
+import {
+  LocalAgentDisabledError,
   pickProjectGroupFolder,
   prepareLocalProject,
   registerProjectGroupDirectories,
   prepareAndWriteLocalProject,
   selectAndWriteLocalProject,
   setLocalProjectStandaloneVisibility,
+  writeSelectedLocalProject,
 } from '../src/lib/local-project-import';
 
 const workspaceId = 'workspace-1' as WorkspaceId;
@@ -228,6 +235,162 @@ describe('local project registration and standalone display', () => {
     });
     expect(picked).toMatchObject({ kind: 'registered', localProjectId: 'project-1' });
     expect(runtime.read()).toMatchObject({ id: 'project-1', standaloneVisible: false });
+  });
+});
+
+function cliState(patch: Partial<ElectronCliState> = {}): ElectronCliState {
+  return {
+    phase: 'stopped',
+    desiredState: 'stopped',
+    localAgentEnabled: false,
+    updatedAtMs: 0,
+    preventSleepEnabled: false,
+    ...patch,
+  };
+}
+const readyState = cliState({
+  phase: 'running',
+  desiredState: 'running',
+  localAgentEnabled: true,
+  startupStage: 'ready',
+  runtime: { phase: 'running', machineId, pid: 1, updatedAtMs: 0, issues: [] } as never,
+});
+
+/** A desktop whose Run local agent switch is off until `setEnabled` is called. */
+function fakeLocalAgent(options: { toggle?: { ok: boolean; enabled?: boolean } } = {}) {
+  let state = cliState();
+  const listeners = new Set<(next: ElectronCliState) => void>();
+  let timer: { callback: () => void; delayMs: number } | null = null;
+  const port: LocalAgentControlPort = {
+    setEnabled: async () => {
+      const toggle = options.toggle ?? { ok: true, enabled: true };
+      if (toggle.ok && toggle.enabled !== false) {
+        state = cliState({ phase: 'starting', desiredState: 'running', localAgentEnabled: true });
+      }
+      return toggle;
+    },
+    getState: async () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    setTimer: (callback, delayMs) => {
+      timer = { callback, delayMs };
+      return () => {
+        timer = null;
+      };
+    },
+  };
+  return {
+    port,
+    push: (next: ElectronCliState) => {
+      state = next;
+      for (const listener of [...listeners]) listener(next);
+    },
+    expire: () => timer?.callback(),
+    get armedTimeoutMs() {
+      return timer?.delayMs ?? null;
+    },
+    get listenerCount() {
+      return listeners.size;
+    },
+  };
+}
+const settledNow = async () => {
+  for (let i = 0; i < 5; i += 1) await Promise.resolve();
+};
+
+describe('adding a folder while Run local agent is off', () => {
+  const disabledSelection = async () => ({
+    errorCode: 'local_agent_disabled',
+    message: 'The local agent is turned off.',
+    rootPath: '/repo/lody',
+  });
+
+  it('keeps the chosen folder, turns the agent on, and registers it once the agent is ready', async () => {
+    const runtime = runtimeWithResponse();
+    const error = await selectAndWriteLocalProject({
+      runtime,
+      selectDirectory: disabledSelection,
+      timeoutMessage: 'Timed out',
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(LocalAgentDisabledError);
+    expect(error).toMatchObject({ code: 'local_agent_disabled', rootPath: '/repo/lody' });
+    expect(runtime.rows.size).toBe(0);
+
+    const agent = fakeLocalAgent();
+    const waiting = enableLocalAgentAndWaitForReady(agent.port, { timeoutMs: 5_000 });
+    await settledNow();
+    // Enabled but still starting: not ready yet, and the wait stays bounded.
+    expect(agent.armedTimeoutMs).toBe(5_000);
+    agent.push(cliState({ phase: 'running', localAgentEnabled: true, startupStage: 'auth' }));
+    await settledNow();
+    agent.push(readyState);
+    const result = await waiting;
+    expect(result).toEqual({ ok: true, machineId });
+    expect(agent.listenerCount).toBe(0);
+    expect(agent.armedTimeoutMs).toBeNull();
+
+    if (!result.ok) throw new Error('unreachable');
+    await writeSelectedLocalProject({
+      runtime,
+      machineId: result.machineId,
+      rootPath: (error as LocalAgentDisabledError).rootPath,
+      timeoutMessage: 'Timed out',
+    });
+    expect(runtime.read()).toMatchObject({ id: 'project-1', rootPath: '/repo/lody' });
+  });
+
+  it('does not treat a ready snapshot from before the switch as the agent being up', async () => {
+    const agent = fakeLocalAgent();
+    const waiting = enableLocalAgentAndWaitForReady(agent.port, { timeoutMs: 5_000 });
+    agent.push({ ...readyState, localAgentEnabled: false });
+    agent.expire();
+    await expect(waiting).resolves.toEqual({ ok: false, reason: 'timeout' });
+    expect(agent.listenerCount).toBe(0);
+  });
+
+  it('reports a start that fails instead of waiting out the timeout', async () => {
+    const agent = fakeLocalAgent();
+    const waiting = enableLocalAgentAndWaitForReady(agent.port, { timeoutMs: 5_000 });
+    await settledNow();
+    // An offline phase that is scheduling a retry is still on its way up.
+    agent.push(cliState({ phase: 'offline', localAgentEnabled: true, retryInMs: 1_000 }));
+    await settledNow();
+    agent.push(
+      cliState({ phase: 'fatal', localAgentEnabled: true, message: 'Host refused this desktop' })
+    );
+    await expect(waiting).resolves.toEqual({
+      ok: false,
+      reason: 'failed',
+      message: 'Host refused this desktop',
+    });
+    expect(agent.armedTimeoutMs).toBeNull();
+  });
+
+  it('reports a switch that did not turn on', async () => {
+    const agent = fakeLocalAgent({ toggle: { ok: false, enabled: false } });
+    await expect(
+      enableLocalAgentAndWaitForReady(agent.port, { timeoutMs: 5_000 })
+    ).resolves.toEqual({ ok: false, reason: 'toggle_failed' });
+    expect(agent.listenerCount).toBe(0);
+    expect(agent.armedTimeoutMs).toBeNull();
+  });
+
+  it('surfaces other folder selection errors as plain failures', async () => {
+    const runtime = runtimeWithResponse();
+    await expect(
+      selectAndWriteLocalProject({
+        runtime,
+        selectDirectory: async () => ({
+          errorCode: 'daemon_unavailable',
+          message: 'The local agent is not running yet. Try again in a moment.',
+          rootPath: '/repo/lody',
+        }),
+        timeoutMessage: 'Timed out',
+      })
+    ).rejects.not.toBeInstanceOf(LocalAgentDisabledError);
+    expect(runtime.rows.size).toBe(0);
   });
 });
 

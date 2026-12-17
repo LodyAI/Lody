@@ -14,6 +14,7 @@ import { UserAvatar } from '@/components/user-avatar';
 import { withClassName } from '@/lib/stylex';
 import {
   formatCloudMachineDisplayStateLabel,
+  formatCloudMachineProvisionStage,
   type CloudMachineDisplayInfo,
 } from '@/lib/cloud-machines';
 import {
@@ -242,6 +243,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   fleetMetaSep: { paddingInline: space[1], color: colors.tertiaryLabel },
+  fleetMetaError: { color: colors.destructive },
   fleetMono: { fontFamily: 'var(--font-mono, ui-monospace, monospace)', fontSize: '0.95em' },
   fleetOwner: {
     display: 'flex',
@@ -594,6 +596,19 @@ export function WorkspaceMachineFleetRow({
           {cloudDisplay ? (
             <>
               <span>{t('cloudMachines.badgeLabel', 'Cloud Machine')}</span>
+              {cloudDisplay.displayState === 'provisioning' ? (
+                <>
+                  {sep}
+                  <span>{formatCloudMachineProvisionStage(cloudDisplay.provisionStage, t)}</span>
+                </>
+              ) : cloudDisplay.displayState === 'error' ? (
+                <>
+                  {sep}
+                  <span {...stylex.props(styles.fleetMetaError)}>
+                    {formatCloudMachineDisplayStateLabel('error', t)}
+                  </span>
+                </>
+              ) : null}
               {cloudDisplay.region ? (
                 <>
                   {sep}
@@ -668,7 +683,14 @@ export function WorkspaceMachineFleetRow({
             )}
           </Button>
         ) : (
-          <span {...stylex.props(styles.fleetStatusText)}>{statusLabel}</span>
+          <span
+            {...stylex.props(
+              styles.fleetStatusText,
+              cloudDisplay?.displayState === 'error' && styles.fleetMetaError
+            )}
+          >
+            {statusLabel}
+          </span>
         )}
       </div>
 

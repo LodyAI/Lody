@@ -7,17 +7,16 @@ import { Effect, Exit, Result, Scope } from 'effect'
 import {
   Bytes,
   authenticateDocument,
-  contentSigningBytes,
-  verifySignature,
+  verifyContentSignature,
   deriveContentKey,
   disposeContentKey,
   openContentAead,
   hashRecordBytes,
+  makeDeviceKeySigner,
   signGenesisRecord,
   verifyLedger,
   type ContentScope
 } from '@lody/e2ee-core/protocol'
-import { nativeDeviceSigner } from '@lody/e2ee-core/services'
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams'
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec'
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -56,22 +55,21 @@ async function main() {
     stage = 'prepare-native-binding'
     const key = randomBytes(32)
     const signing = await crypto.subtle.generateKey('Ed25519', false, ['sign', 'verify'])
-    const signer = Result.getOrThrow(
-      nativeDeviceSigner(
-        Result.getOrThrow(
-          Bytes.signingPublicKey(
-            new Uint8Array(await crypto.subtle.exportKey('raw', signing.publicKey))
-          )
-        ),
-        signing.privateKey
-      )
+    const transportPublicKey = new Uint8Array(
+      await crypto.subtle.exportKey('raw', signing.publicKey)
+    )
+    const encryptionPublicKey = new Uint8Array(1216).fill(22)
+    const signer = await Effect.runPromise(
+      makeDeviceKeySigner({
+        signatureSeed: new Uint8Array(randomBytes(32)),
+        encryptionPublicKey,
+        transportPublicKey
+      }).pipe(Scope.provide(scope))
     )
     const genesis = await Effect.runPromise(
       signGenesisRecord({
         signer,
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(new Uint8Array(1216).fill(22))
-        ),
+        encryptionPublicKey: Result.getOrThrow(Bytes.encryptionPublicKey(encryptionPublicKey)),
         initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(key))),
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(23))),
         userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(24)))
@@ -230,23 +228,20 @@ async function main() {
         for (let i = 0; i < 3; i++)
           Result.getOrThrow(authenticateDocument(view, contentScope, frame, frameAad))
         const authenticationMs = performance.now() - start
-        const signingBytes = Result.getOrThrow(
-          contentSigningBytes(contentScope, frame.subarray(0, -64), frameAad)
-        )
         start = performance.now()
         for (let i = 0; i < 3; i++)
-          Result.getOrThrow(
-            verifySignature(signer.publicKey.toBytes(), signingBytes, frame.subarray(-64))
+          await Effect.runPromise(
+            verifyContentSignature(frame, contentScope, signer.keyBundle.signingPublicKey, frameAad)
           )
         const strictVerificationMs = performance.now() - start
         start = performance.now()
-        // Update content-v0 has the fixed 39-byte prefix and 24-byte nonce.
+        // Update content-v1 has the fixed 40-byte prefix, 24-byte nonce, and 96-byte P-384 signature.
         const plaintext = Result.getOrThrow(
           openContentAead(
             leaf,
             authenticated.header,
-            frame.subarray(39, 63),
-            frame.subarray(63, -64),
+            frame.subarray(40, 64),
+            frame.subarray(64, -96),
             frameAad
           )
         )

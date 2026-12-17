@@ -3,9 +3,17 @@ import { scheduleDefinitionFingerprint } from './schedule-registry';
 import type { ScheduleDocument } from './schedule-types';
 import { queuedInputEvidence } from './session-input';
 import {
+  buildToolCallFromPermissionRequest,
+  mergeToolCallWithPermission,
+} from './session-data/permission-request';
+import {
   normalizeLegacyAcpSessionConfig,
+  PermissionOutcomeSchema,
   SessionHistoryInputConfigSchema,
 } from './message-schemas';
+import type { PermissionOutcome } from './message';
+
+type PermissionRequestInput = Parameters<typeof buildToolCallFromPermissionRequest>[1];
 
 /**
  * Encrypted execution intent (owner decision 2026-11-10). Every executable input
@@ -21,6 +29,8 @@ export const E2EE_INTENT_KIND = {
   machineInput: 2,
   /** A schedule's definition or manual run, signed by whoever set it. */
   scheduleDeclaration: 3,
+  /** A member's response to a pending tool permission or question request. */
+  permissionResponse: 4,
 } as const;
 export type E2eeIntentKind = (typeof E2EE_INTENT_KIND)[keyof typeof E2EE_INTENT_KIND];
 
@@ -171,12 +181,16 @@ export function turnExecutionContent(input: {
   // agent to the Session (a machine-prepared run) signs its own fields as written.
   const evidence = queuedInputEvidence(config);
   const { resume: _resume, ...chosen } = config as Record<string, unknown>;
-  return canonicalIntentJson({
-    v: 1,
-    input: evidence === undefined ? chosen : (JSON.parse(evidence) as unknown),
-    derivedFrom: input.derivedFrom,
-    scheduleRun: input.scheduleRun,
-  });
+  try {
+    return canonicalIntentJson({
+      v: 1,
+      input: evidence === undefined ? chosen : (JSON.parse(evidence) as unknown),
+      derivedFrom: input.derivedFrom,
+      scheduleRun: input.scheduleRun,
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -210,5 +224,302 @@ export function scheduleDeclarationSubject(
     scope: document.definition.scheduleId,
     messageId: scheduleDeclarationMessageId(manualRunKey),
     contentDigest: scheduleDefinitionFingerprint(document),
+  } as const;
+}
+
+export type PermissionResponsePromptOption = {
+  readonly optionId: string;
+  readonly name: string;
+  readonly kind?: string;
+  readonly description?: string;
+  readonly _meta?: Record<string, unknown>;
+};
+
+export type PermissionResponsePromptBinding = {
+  readonly toolCallId: string;
+  readonly title?: string;
+  readonly kind?: string;
+  readonly content?: readonly unknown[];
+  readonly locations?: readonly unknown[];
+  readonly rawInput?: Record<string, unknown>;
+  readonly options: readonly PermissionResponsePromptOption[];
+  readonly _meta?: Record<string, unknown>;
+};
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export function hasUnsafePrototypeOrProtoKey(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.some(hasUnsafePrototypeOrProtoKey);
+  }
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return true;
+    if (Object.hasOwn(value, '__proto__')) return true;
+    for (const item of Object.values(value)) {
+      if (hasUnsafePrototypeOrProtoKey(item)) return true;
+    }
+  }
+  return false;
+}
+
+const stripMirrorMetadata = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(stripMirrorMetadata);
+  if (isPlainRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key, item]) => key !== '$cid' && item !== undefined)
+        .map(([key, item]) => [key, stripMirrorMetadata(item)])
+    );
+  }
+  return value;
+};
+
+export function canonicalizePermissionResponsePrompt(
+  input: unknown
+): PermissionResponsePromptBinding | undefined {
+  if (!isPlainRecord(input) || hasUnsafePrototypeOrProtoKey(input)) return undefined;
+  const toolCallId =
+    typeof input.toolCallId === 'string' && input.toolCallId.trim().length > 0
+      ? input.toolCallId
+      : undefined;
+  if (!toolCallId || !Array.isArray(input.options)) return undefined;
+  if (input.title !== undefined && input.title !== null && typeof input.title !== 'string') {
+    return undefined;
+  }
+  if (input.kind !== undefined && input.kind !== null && typeof input.kind !== 'string') {
+    return undefined;
+  }
+  if (input.content !== undefined && input.content !== null && !Array.isArray(input.content)) {
+    return undefined;
+  }
+  if (
+    input.locations !== undefined &&
+    input.locations !== null &&
+    !Array.isArray(input.locations)
+  ) {
+    return undefined;
+  }
+  if (input.rawInput !== undefined && input.rawInput !== null && !isPlainRecord(input.rawInput)) {
+    return undefined;
+  }
+  if (input._meta !== undefined && input._meta !== null && !isPlainRecord(input._meta)) {
+    return undefined;
+  }
+  const options: PermissionResponsePromptOption[] = [];
+  for (const rawOption of input.options) {
+    if (!isPlainRecord(rawOption)) return undefined;
+    if (typeof rawOption.optionId !== 'string' || typeof rawOption.name !== 'string') {
+      return undefined;
+    }
+    if (
+      rawOption.kind !== undefined &&
+      rawOption.kind !== null &&
+      typeof rawOption.kind !== 'string'
+    ) {
+      return undefined;
+    }
+    if (
+      rawOption.description !== undefined &&
+      rawOption.description !== null &&
+      typeof rawOption.description !== 'string'
+    ) {
+      return undefined;
+    }
+    if (
+      rawOption._meta !== undefined &&
+      rawOption._meta !== null &&
+      !isPlainRecord(rawOption._meta)
+    ) {
+      return undefined;
+    }
+    options.push({
+      optionId: rawOption.optionId,
+      name: rawOption.name,
+      ...(typeof rawOption.kind === 'string' ? { kind: rawOption.kind } : {}),
+      ...(typeof rawOption.description === 'string' ? { description: rawOption.description } : {}),
+      ...(isPlainRecord(rawOption._meta)
+        ? { _meta: stripMirrorMetadata(rawOption._meta) as Record<string, unknown> }
+        : {}),
+    });
+  }
+  const content =
+    Array.isArray(input.content) && input.content.length > 0
+      ? (stripMirrorMetadata(input.content) as readonly unknown[])
+      : undefined;
+  const locations =
+    Array.isArray(input.locations) && input.locations.length > 0
+      ? (stripMirrorMetadata(input.locations) as readonly unknown[])
+      : undefined;
+  const rawInput = isPlainRecord(input.rawInput)
+    ? (stripMirrorMetadata(input.rawInput) as Record<string, unknown>)
+    : undefined;
+  const meta = isPlainRecord(input._meta)
+    ? (stripMirrorMetadata(input._meta) as Record<string, unknown>)
+    : undefined;
+  return {
+    toolCallId,
+    ...(typeof input.title === 'string' ? { title: input.title } : {}),
+    ...(typeof input.kind === 'string' ? { kind: input.kind } : {}),
+    ...(content ? { content } : {}),
+    ...(locations ? { locations } : {}),
+    ...(rawInput ? { rawInput } : {}),
+    options,
+    ...(meta ? { _meta: meta } : {}),
+  };
+}
+
+export function extractPermissionResponsePrompt(
+  toolCall: unknown
+): PermissionResponsePromptBinding | undefined {
+  if (!isPlainRecord(toolCall)) return undefined;
+  if (toolCall.type !== undefined && toolCall.type !== 'tool_call') return undefined;
+  const permissionRequest = toolCall.permissionRequest;
+  if (!isPlainRecord(permissionRequest)) return undefined;
+  return canonicalizePermissionResponsePrompt({
+    toolCallId: toolCall.toolCallId,
+    title: toolCall.title,
+    kind: toolCall.kind,
+    content: toolCall.content,
+    locations: toolCall.locations,
+    rawInput: toolCall.rawInput,
+    options: permissionRequest.options,
+    _meta: permissionRequest._meta,
+  });
+}
+
+export function applyPermissionRequestToToolCall(
+  requestId: string,
+  request: PermissionRequestInput,
+  priorToolCall?: unknown
+): Extract<import('./ai').MessageContent, { type: 'tool_call' }> {
+  if (
+    isPlainRecord(priorToolCall) &&
+    (priorToolCall.type === undefined || priorToolCall.type === 'tool_call') &&
+    priorToolCall.toolCallId === request.toolCall.toolCallId
+  ) {
+    return mergeToolCallWithPermission(
+      {
+        ...(priorToolCall as Extract<import('./ai').MessageContent, { type: 'tool_call' }>),
+        type: 'tool_call',
+        toolCallId: request.toolCall.toolCallId,
+      },
+      requestId,
+      request
+    );
+  }
+  return buildToolCallFromPermissionRequest(requestId, request);
+}
+
+export function extractPermissionResponsePromptFromRequest(
+  requestId: string,
+  request: PermissionRequestInput,
+  priorToolCall?: unknown
+): PermissionResponsePromptBinding | undefined {
+  return extractPermissionResponsePrompt(
+    applyPermissionRequestToToolCall(requestId, request, priorToolCall)
+  );
+}
+
+export function permissionResponsePromptKey(prompt: unknown): string | undefined {
+  const canonical = canonicalizePermissionResponsePrompt(prompt);
+  if (!canonical) return undefined;
+  try {
+    return canonicalIntentJson(canonical);
+  } catch {
+    return undefined;
+  }
+}
+
+export function findPermissionResponsePromptInEntries(
+  entries: readonly unknown[],
+  requestId: string
+): PermissionResponsePromptBinding | undefined {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!isPlainRecord(entry) || entry.role !== 'assistant' || !Array.isArray(entry.items)) {
+      continue;
+    }
+    for (const item of entry.items) {
+      if (!isPlainRecord(item) || item.type !== 'tool_call') continue;
+      const req = item.permissionRequest;
+      if (!isPlainRecord(req) || req.requestId !== requestId) continue;
+      return extractPermissionResponsePrompt(item);
+    }
+  }
+  return undefined;
+}
+
+/** Return a copy of a permission outcome without any attached `e2eeIntent` signature field. */
+export function stripPermissionOutcomeE2eeIntent<T extends PermissionOutcome>(outcome: T): T {
+  if (!outcome || typeof outcome !== 'object' || !Object.hasOwn(outcome, 'e2eeIntent'))
+    return outcome;
+  const { e2eeIntent: _e2eeIntent, ...rest } = outcome as T & { e2eeIntent?: unknown };
+  return rest as T;
+}
+
+/** Canonical content signed for a permission response: prompt binding + outcome minus `e2eeIntent`. */
+export function permissionResponseContent(input: {
+  readonly outcome: unknown;
+  readonly prompt: unknown;
+}): string | undefined {
+  if (!isPlainRecord(input) || hasUnsafePrototypeOrProtoKey(input.outcome)) return undefined;
+  const parsed = PermissionOutcomeSchema.safeParse(input.outcome);
+  if (!parsed.success) return undefined;
+  const prompt = canonicalizePermissionResponsePrompt(input.prompt);
+  if (!prompt) return undefined;
+  const clean = stripMirrorMetadata(
+    stripPermissionOutcomeE2eeIntent(parsed.data as PermissionOutcome)
+  );
+  try {
+    return canonicalIntentJson({ v: 1, outcome: clean, prompt });
+  } catch {
+    return undefined;
+  }
+}
+
+export function permissionResponseDigest(input: {
+  readonly outcome: unknown;
+  readonly prompt: unknown;
+}): string | undefined {
+  const content = permissionResponseContent(input);
+  return content === undefined ? undefined : sha256Hex(new TextEncoder().encode(content));
+}
+
+/**
+ * What a member signs when approving or cancelling a pending permission prompt.
+ * Binds the workspace (supplied by host), execution machine, session, request ID,
+ * canonical prompt, and canonical outcome without depending on transport or CRDT layout.
+ */
+export function permissionResponseSubject(input: {
+  readonly targetMachineId: string;
+  readonly sessionId: string;
+  readonly requestId: string;
+  readonly outcome: unknown;
+  readonly prompt: PermissionResponsePromptBinding;
+}) {
+  if (
+    !isPlainRecord(input) ||
+    typeof input.targetMachineId !== 'string' ||
+    !input.targetMachineId.trim() ||
+    typeof input.sessionId !== 'string' ||
+    !input.sessionId.trim() ||
+    typeof input.requestId !== 'string' ||
+    !input.requestId.trim()
+  ) {
+    throw new Error('e2ee_permission_response_invalid');
+  }
+  const contentDigest = permissionResponseDigest({
+    outcome: input.outcome,
+    prompt: input.prompt,
+  });
+  if (!contentDigest) throw new Error('e2ee_permission_response_invalid');
+  return {
+    kind: E2EE_INTENT_KIND.permissionResponse,
+    targetMachineId: input.targetMachineId,
+    scope: input.sessionId,
+    messageId: input.requestId,
+    contentDigest,
   } as const;
 }

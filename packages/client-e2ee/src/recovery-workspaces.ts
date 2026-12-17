@@ -1,7 +1,7 @@
 import { Deferred, Effect, Exit, Option, Result } from 'effect';
 import { readWorkspaceRecoveryProgress, type RecoveryVault } from '@lody/e2ee-core';
 import type { RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
-import { api, type E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
+import { api, type E2eeAppendRecordRequest, type E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import { accountPairingOffer, type PersonalPairingOffer } from '@lody/e2ee-client';
 import {
   persistedRecoveryLedgerWithOffset,
@@ -12,7 +12,9 @@ import {
 } from '@lody/e2ee-client/recovery-restore';
 import {
   recoveryFetchEnvelope,
+  recoveryWorkspaceStatus,
   type RecoveryVaultMethodsSummary,
+  type RecoveryWorkspaceStatus,
   type VaultReplacementWorkspace,
 } from '@lody/e2ee-client/vault-replacement';
 import {
@@ -51,12 +53,6 @@ export type RecoveryWorkspaceProgress = {
   waiting: boolean;
   pending: boolean;
 };
-/** This device's recovery state for one workspace, read from its own journal without V. */
-export type RecoveryWorkspaceStatus =
-  | { readonly kind: 'notSet' }
-  | { readonly kind: 'saved' }
-  | { readonly kind: 'verified'; readonly update: number }
-  | { readonly kind: 'unknown' };
 /** Non-secret account plan. `covered` workspaces have a usable identity on this device. */
 export type RecoveryWorkspacePlan = {
   readonly hasVault: boolean;
@@ -129,6 +125,17 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     });
   const rpc = <A>(work: () => Promise<A>) =>
     recoveryRpc(work, check).pipe(Effect.mapError(recoveryFailure));
+  /** A record that no longer extends the tail is refused by code, not answered `conflict`.
+   * Core re-signs only on the verified ledger, so any other cause of this code stays safe. */
+  const appendRecord = (request: E2eeAppendRecordRequest) =>
+    rpc(() =>
+      options.client.action(api.e2eeWorkspaces.appendRecord, request).catch((error: unknown) => {
+        const code = (error as { data?: { code?: unknown } } | null)?.data?.code;
+        if (code === 'e2ee_unauthorized_transition')
+          return { status: 'conflict' as const, historyPage: undefined };
+        throw error;
+      })
+    );
   const workspaceList = () => rpc(() => options.client.query(api.e2eeMembers.workspaces, {}));
   const readHistoryPage = (
     workspaceId: string,
@@ -192,15 +199,13 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
       registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null,
       evidence: Uint8Array | null
     ) =>
-      rpc(() =>
-        options.client.action(api.e2eeWorkspaces.appendRecord, {
-          workspaceId,
-          requestId: hex(hashRecordBytes(record).toBytes()),
-          recordHex: hex(record),
-          ...(evidence ? { evidenceHex: hex(evidence) } : {}),
-          ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
-        })
-      ).pipe(
+      appendRecord({
+        workspaceId,
+        requestId: hex(hashRecordBytes(record).toBytes()),
+        recordHex: hex(record),
+        ...(evidence ? { evidenceHex: hex(evidence) } : {}),
+        ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
+      }).pipe(
         Effect.map((reply) => {
           const parsed = historyPage.safeParse(reply.historyPage);
           return {
@@ -321,15 +326,13 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                         return { outcome: 'Committed' as const, record: new Uint8Array(record) };
                       }
                       const signerCredential = hex(borrowed);
-                      const reply = yield* rpc(() =>
-                        options.client.action(api.e2eeWorkspaces.appendRecord, {
-                          workspaceId: workspace.id,
-                          requestId: hex(hashRecordBytes(record).toBytes()),
-                          recordHex: hex(record),
-                          ...(evidence ? { evidenceHex: hex(evidence), credentialHash } : {}),
-                          signerCredential,
-                        })
-                      ).pipe(
+                      const reply = yield* appendRecord({
+                        workspaceId: workspace.id,
+                        requestId: hex(hashRecordBytes(record).toBytes()),
+                        recordHex: hex(record),
+                        ...(evidence ? { evidenceHex: hex(evidence), credentialHash } : {}),
+                        signerCredential,
+                      }).pipe(
                         Effect.ensuring(
                           Effect.sync(() => {
                             cachedPages = null;
@@ -579,15 +582,16 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
       }));
       return { passkeys, pending } satisfies RecoveryPasskeyState;
     });
-  // Same rule as the desktop plan: only a recoverable row with a tested key update is
-  // verified; an undecodable row is unknown rather than hiding every other workspace.
   const plan = (): Effect.Effect<RecoveryWorkspacePlan, unknown> =>
     Effect.scoped(
       Effect.gen(function* () {
-        const state = yield* rpc(() =>
-          options.client.query(api.e2eeRecoveryVault.replacementState, {})
+        const [state, visible] = yield* Effect.all(
+          [
+            rpc(() => options.client.query(api.e2eeRecoveryVault.replacementState, {})),
+            workspaceList(),
+          ],
+          { concurrency: 'unbounded' }
         );
-        const visible = yield* workspaceList();
         const local = yield* clientRecoveryJournal(options.accountId, check, options.platform);
         const progress = state.current
           ? yield* readWorkspaceRecoveryProgress(local, state.current)
@@ -610,24 +614,25 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             uncovered.push(row);
             continue;
           }
-          const found = progress.find((entry) => entry.genesis === workspace.genesisHash);
           covered.push({
             ...row,
-            status: !found
-              ? { kind: 'notSet' }
-              : found.stage === 'unknown'
-                ? { kind: 'unknown' }
-                : found.stage === 'recoverable' && found.testedEpoch !== null
-                  ? { kind: 'verified', update: found.testedEpoch }
-                  : { kind: 'saved' },
+            status: yield* recoveryWorkspaceStatus(
+              progress.find((entry) => entry.genesis === workspace.genesisHash),
+              Effect.tryPromise(() => options.commands.ledgerDevices(workspace.id)).pipe(
+                Effect.timeout(workspaceWait)
+              )
+            ),
           });
         }
-        const [methods, replacingMethods] = yield* Effect.all([
-          state.current ? recovery.methods(state.current, { local }) : Effect.succeed(undefined),
-          state.replacing
-            ? recovery.methods(state.replacing, { isReplacing: true, local })
-            : Effect.succeed(undefined),
-        ]);
+        const [methods, replacingMethods] = yield* Effect.all(
+          [
+            state.current ? recovery.methods(state.current, { local }) : Effect.succeed(undefined),
+            state.replacing
+              ? recovery.methods(state.replacing, { isReplacing: true, local })
+              : Effect.succeed(undefined),
+          ],
+          { concurrency: 'unbounded' }
+        );
         yield* Effect.try({ try: check, catch: recoveryFailure });
         const result: RecoveryWorkspacePlan = {
           ...(methods ? { methods } : {}),

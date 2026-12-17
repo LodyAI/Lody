@@ -25,16 +25,22 @@ import {
   setActiveTodayWorkspace,
   updateTodayCompanion
 } from '../../today-windows'
+import { prepareDetachedPanelWindow, updateDetachedPanelWindow } from '../../detached-panel-windows'
+import { windowShortcuts } from '../../window-shortcuts'
 import { openLinkInMainWindow } from '../../window'
 import { access } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { app, BrowserWindow, nativeTheme, shell, systemPreferences } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import {
+  DetachedPanelWindowActionSchema,
+  DetachedPanelWindowOptionsSchema,
   GLOBAL_SHORTCUT_DEFAULTS,
   IPC_PUSH_CHANNELS,
   PathLauncherRequestSchema,
   PathLauncherProbeSchema,
+  type DetachedPanelWindowAction,
+  type DetachedPanelWindowOptions,
   type NativeThemeSource,
   type RendererFatalErrorReport,
   type SetGlobalShortcutInput,
@@ -81,9 +87,13 @@ import { writeStartupThemeSource } from '../../theme-settings'
 import {
   collectDesktopNativeDiagnostics,
   nativeEngineSwitchView,
-  recordNativeEngineRemote,
   setNativeEngineSetting
 } from '../../native-engine-switch'
+import {
+  appServerCutoverSwitchView,
+  setAppServerCutoverSetting,
+  type AppServerCutoverModuleMap
+} from '../../app-server-cutover-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -93,6 +103,48 @@ import {
 } from '../../auto-launch-settings'
 
 const autoLaunchSupported = process.platform === 'darwin' || process.platform === 'win32'
+
+const CUTOVER_MODULE_KEYS = [
+  'workspaceMeta',
+  'roostSessions',
+  'todayBridge',
+  'e2eeRuntime'
+] as const
+
+function parseCutoverModuleMap(raw: unknown): Partial<AppServerCutoverModuleMap> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!CUTOVER_MODULE_KEYS.includes(key as (typeof CUTOVER_MODULE_KEYS)[number])) {
+      return undefined
+    }
+    if (record[key] !== undefined && typeof record[key] !== 'boolean') {
+      return undefined
+    }
+  }
+  return {
+    ...(typeof record.workspaceMeta === 'boolean' ? { workspaceMeta: record.workspaceMeta } : {}),
+    ...(typeof record.roostSessions === 'boolean' ? { roostSessions: record.roostSessions } : {}),
+    ...(typeof record.todayBridge === 'boolean' ? { todayBridge: record.todayBridge } : {}),
+    ...(typeof record.e2eeRuntime === 'boolean' ? { e2eeRuntime: record.e2eeRuntime } : {})
+  }
+}
+
+function parseSetCutoverInput(
+  raw: unknown
+): { enabled: boolean; modules?: Partial<AppServerCutoverModuleMap> } | null {
+  if (typeof raw === 'boolean') return { enabled: raw }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key !== 'enabled' && key !== 'modules') return null
+  }
+  if (typeof record.enabled !== 'boolean') return null
+  if (record.modules === undefined) return { enabled: record.enabled }
+  const modules = parseCutoverModuleMap(record.modules)
+  if (!modules) return null
+  return { enabled: record.enabled, modules }
+}
 
 function getAutoLaunchStatus() {
   if (!autoLaunchSupported) {
@@ -226,11 +278,7 @@ export class AppIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async prepareTodayCompanion(raw: { workspace: string; member?: string; date?: string }) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner) throw new Error('Missing Today companion owner')
-    return prepareTodayCompanion(owner, parseTodayWindowTarget(raw))
+    return prepareTodayCompanion(this.getSenderWindow(), parseTodayWindowTarget(raw))
   }
 
   @IpcMethod()
@@ -241,11 +289,8 @@ export class AppIpc extends ProductWindowIpcService {
       | { type: 'pin'; pinned: boolean }
       | { type: 'target'; target: { workspace: string; member?: string; date?: string } }
   ) {
-    const { event } = getIpcContext()
-    assertProductWindowSender(event)
-    const owner = BrowserWindow.fromWebContents(event.sender)
-    if (!owner || typeof name !== 'string' || !action)
-      throw new Error('Invalid Today companion action')
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !action) throw new Error('Invalid Today companion action')
     if (action.type === 'show') return updateTodayCompanion(owner, name, action)
     if (action.type === 'pin' && typeof action.pinned === 'boolean') {
       return updateTodayCompanion(owner, name, action)
@@ -257,6 +302,32 @@ export class AppIpc extends ProductWindowIpcService {
       })
     }
     throw new Error('Invalid Today companion action')
+  }
+
+  @IpcMethod()
+  async prepareDetachedPanelWindow(raw: DetachedPanelWindowOptions) {
+    return prepareDetachedPanelWindow(
+      this.getSenderWindow(),
+      DetachedPanelWindowOptionsSchema.parse(raw)
+    )
+  }
+
+  @IpcMethod()
+  async updateDetachedPanelWindow(name: string, rawAction: DetachedPanelWindowAction) {
+    const owner = this.getSenderWindow()
+    if (typeof name !== 'string' || !name) {
+      throw new Error('Invalid detached panel action')
+    }
+    return updateDetachedPanelWindow(owner, name, DetachedPanelWindowActionSchema.parse(rawAction))
+  }
+
+  /** Enables or disables docked preview shortcut passthrough for the calling window. */
+  @IpcMethod()
+  async setPreviewShortcutPassthrough(enabled: boolean): Promise<void> {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('Invalid preview shortcut passthrough value')
+    }
+    windowShortcuts.setDockedRendererFocus(this.getSenderWindow(), enabled)
   }
 
   /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */
@@ -773,13 +844,6 @@ export class AppIpc extends ProductWindowIpcService {
     return setNativeEngineSetting(enabledRaw)
   }
 
-  /** The remote switch a signed-in cloud window received; ignored by local builds. */
-  @IpcMethod()
-  async reportNativeEngineRemote(disabledRaw: boolean) {
-    if (typeof disabledRaw !== 'boolean') return nativeEngineSwitchView()
-    return recordNativeEngineRemote(disabledRaw)
-  }
-
   /** Counts-only native engine diagnostics for an encrypted workspace's bug report. */
   @IpcMethod()
   async collectNativeDiagnostics(workspaceId: unknown) {
@@ -791,6 +855,53 @@ export class AppIpc extends ProductWindowIpcService {
   /** Applies a changed native engine switch through the normal quit barrier. */
   @IpcMethod()
   async relaunchForNativeEngine(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
+  }
+
+  @IpcMethod()
+  async getAppServerCutoverSwitch() {
+    return appServerCutoverSwitchView()
+  }
+
+  /** Stores the D4-A cutover preference on Nightly/Canary; applies on restart. */
+  @IpcMethod()
+  async setAppServerCutoverEnabled(input: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    const parsed = parseSetCutoverInput(input)
+    if (!parsed) return appServerCutoverSwitchView()
+    return setAppServerCutoverSetting(parsed.enabled, parsed.modules)
+  }
+
+  @IpcMethod()
+  async getAppServerBridgeStatus() {
+    const { appServerRuntime } = getIpcServiceDeps()
+    if (appServerRuntime) {
+      return appServerRuntime.getStatus()
+    }
+    const view = appServerCutoverSwitchView()
+    return {
+      cutoverEnabled: view.enabled,
+      active: false,
+      bridgeReady: false,
+      hostControlActive: false,
+      accountEpoch: 0,
+      workspaceEpoch: 0,
+      source: view.source,
+      modules: view.modules,
+      ownership: 'none' as const,
+      serverInstanceId: null,
+      connectionEpoch: null,
+      upgradeState: 'idle' as const,
+      upgradeMessage: null,
+      activeAgentTurns: null,
+      runningServerVersion: null,
+      targetServerVersion: null
+    }
+  }
+
+  @IpcMethod()
+  async relaunchForAppServerCutover(): Promise<RelaunchQuitOutcome> {
     assertProductWindowSender(getIpcContext().event)
     return quitAndRelaunch()
   }

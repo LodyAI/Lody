@@ -84,11 +84,10 @@ content in the file (FTS5 `secure-delete` with SQLite `secure_delete`, then a
 truncating WAL checkpoint). The owner chose to enable SQLite `secure_delete` for
 both the index and the engine database.
 
-**System backups.** These are covered by the separate engine-level work, not by
-this Spec. Exclusion from system backups (Time Machine, iCloud, Android backup)
-applies only to plaintext stores of encrypted workspaces. A local workspace's
-data exists only on this computer, so the system backup may be the user's only
-copy, and it must not be excluded.
+**System backups.** Local stores and search indexes — including for encrypted
+workspaces — stay in OS system backups (Time Machine, etc.) and are not
+excluded, per the owner's 2026-12-06 decision in
+[§6 of the native engine Spec](native-engine-cloud-e2ee.md#6-plaintext-stays-on-the-device-new-surfaces).
 
 ## Open questions
 

@@ -34,6 +34,8 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentProfiles from '../agent/agent-profile-store';
+import * as agentSetting from '../agent/setting';
 import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
 import { useTestDataDirectory } from '../../tests/temporary-installation';
 
@@ -675,8 +677,8 @@ describe('SessionManager Codex provider binding', () => {
       );
       const freezeProfile = async (config: SessionConfig) =>
         await (
-          manager as unknown as { freezeCodexProfile(config: SessionConfig): Promise<void> }
-        ).freezeCodexProfile(config);
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
       const restoredConfig = () =>
         createSessionConfig({
           sessionId: 'codex-restore' as SessionId,
@@ -697,9 +699,12 @@ describe('SessionManager Codex provider binding', () => {
       getProvider.mockResolvedValue(provider);
       const validConfig = restoredConfig();
       await freezeProfile(validConfig);
-      expect(validConfig.codexProfile).toMatchObject({
-        configId: provider.id,
-        profile: provider.codexAuth,
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'codex-api-key',
+        profile: {
+          configId: provider.id,
+          profile: provider.codexAuth,
+        },
       });
       const profileFile = path.join(root, readyProfile.profile.profileId, 'profile.json');
       const original = readFileSync(profileFile, 'utf8');
@@ -719,6 +724,81 @@ describe('SessionManager Codex provider binding', () => {
       await expect(freezeProfile(restoredConfig())).rejects.toThrow('metadata could not be read');
       writeFileSync(profileFile, original);
       await expect(freezeProfile(restoredConfig())).resolves.toBeUndefined();
+    } finally {
+      storeSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('freezes managed non-Codex agent profiles and fails closed when the account reference is missing', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'lody-agent-freeze-test-'));
+    const store = new agentProfiles.AgentProfileStore(root, async () => {});
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const provider: AgentConfigMeta = {
+        id: 'claude-provider' as AgentConfigId,
+        machineId: 'machine-1' as MachineId,
+        name: 'Work Claude',
+        description: undefined,
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '31f7f0f4-7491-4582-b8b8-4382ef379619',
+        },
+        profileSharedAssets: true,
+      };
+      const readyProfile = await store.resolve('workspace-1', provider, true);
+      if (!readyProfile) throw new Error('Expected a managed agent profile');
+      await store.markReady(readyProfile);
+
+      const workspaceDocument = createWorkspaceDocument(new Map());
+      const getProvider = vi.mocked(workspaceDocument.getAgentConfigById);
+      const manager = new SessionManager(
+        createLogger(),
+        'test-token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      const freezeProfile = async (config: SessionConfig) =>
+        await (
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
+      const restoredConfig = () =>
+        createSessionConfig({
+          sessionId: 'claude-restore' as SessionId,
+          agentCliType: 'builtin',
+          agentType: 'claude',
+          agentConfigId: provider.id,
+          accountProfile: provider.accountProfile,
+        });
+
+      getProvider.mockResolvedValue(provider);
+      const validConfig = restoredConfig();
+      await freezeProfile(validConfig);
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'agent-oauth',
+        profile: {
+          configId: provider.id,
+          agentType: 'claude',
+          profile: provider.accountProfile,
+          shareHostAssets: true,
+        },
+      });
+
+      getProvider.mockResolvedValue({ ...provider, accountProfile: undefined });
+      await expect(
+        freezeProfile({ ...restoredConfig(), accountProfile: undefined })
+      ).rejects.toThrow('This provider account reference is missing');
+      await expect(freezeProfile(restoredConfig())).rejects.toThrow(
+        'This provider account is no longer available'
+      );
     } finally {
       storeSpy.mockRestore();
       rmSync(root, { recursive: true, force: true });
@@ -875,7 +955,10 @@ describe('SessionManager child session workdir resolution', () => {
       const createSpy = vi
         .spyOn(worktrees, 'createWorktree')
         .mockImplementation(async (...args) => {
-          if (args[4] !== auth) throw new Error('requester auth was lost at the creation boundary');
+          const gitAuth = args[4];
+          if (gitAuth?.kind !== 'github-broker' || gitAuth.broker !== auth) {
+            throw new Error('requester auth was lost at the creation boundary');
+          }
           return realCreate(...args);
         });
       try {
@@ -1267,8 +1350,8 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
-    const warnings: string[] = [];
-    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning.message));
+    const warnings: Array<{ message: string; source?: string; branch?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
 
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
@@ -1276,7 +1359,11 @@ describe('SessionManager worktree setup', () => {
     expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
     expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
     expect(warnings).toEqual([
-      'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+      {
+        message: 'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        source: 'localWorktreeBaseFromRemote',
+        branch: 'refs/remotes/origin/main',
+      },
     ]);
     docs.get(sessionId)!.setBaseBranch.mockClear();
     runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);
@@ -1915,5 +2002,312 @@ describe('SessionManager failed agent creation', () => {
       })
     );
     expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+  });
+
+  it('aborts overlapped runtime resolution and silences late progress events when startup fails early', async () => {
+    const tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-sm-abort-'));
+    try {
+      const docs = new Map<SessionId, FakeSessionDoc>();
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(docs),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+
+      let capturedSignal: AbortSignal | undefined;
+      let emitProgress:
+        | ((event: {
+            runtimeName: 'claude' | 'codex' | 'kimi' | 'pi';
+            phase: 'downloading' | 'extracting' | 'complete';
+            percent?: number;
+          }) => void)
+        | undefined;
+      vi.spyOn(agentSetting, 'resolveACPProcessLaunchAsync').mockImplementation(async (options) => {
+        capturedSignal = options.signal;
+        emitProgress = options.onManagedRuntimeProgress;
+        return await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+      });
+
+      const worktreeError = new Error('synthetic worktree failure');
+      vi.spyOn(
+        manager as unknown as { createSessionInner: () => Promise<never> },
+        'createSessionInner'
+      ).mockRejectedValueOnce(worktreeError);
+
+      const phases: Array<{ phase: string; detail?: string }> = [];
+      const sessionId = 'abort-prestart-session' as SessionId;
+      docs.set(sessionId, {
+        getMetaState: async () => ({}),
+        setACPSessionId: async () => undefined,
+      } as unknown as FakeSessionDoc);
+
+      await expect(
+        manager.createSession(
+          createSessionConfig({
+            sessionId,
+            agentCliType: 'builtin',
+            agentType: 'claude',
+            workdir: tempHome,
+            onPresencePhase: (phase, detail) => phases.push({ phase, detail }),
+          })
+        )
+      ).rejects.toBe(worktreeError);
+
+      expect(capturedSignal?.aborted).toBe(true);
+      emitProgress?.({ runtimeName: 'claude', phase: 'downloading', percent: 50 });
+      emitProgress?.({ runtimeName: 'claude', phase: 'complete' });
+      expect(phases.some((entry) => entry.phase === 'managed-runtime')).toBe(false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('SessionManager GitHub shim enrollment', () => {
+  const createHostedCloudPort = () => ({
+    ...createTestCloudPort(),
+    githubTokens: {
+      createTokenManager: () =>
+        ({
+          getWriteTokenForRepo: vi.fn(),
+          getCredentialCandidate: vi.fn(),
+          invalidate: vi.fn(),
+          stopAutoRefresh: vi.fn(),
+          shutdown: vi.fn(async () => undefined),
+        }) as never,
+    },
+  });
+
+  const prepareCredentials = async (
+    manager: SessionManager,
+    config: SessionConfig
+  ): Promise<import('./session-credentials').SessionCredentials> =>
+    await (
+      manager as unknown as {
+        prepareGitHubRepoSessionConfig(
+          config: SessionConfig
+        ): Promise<import('./session-credentials').SessionCredentials>;
+      }
+    ).prepareGitHubRepoSessionConfig(config);
+
+  it('uses native local gh without installing the managed shim for owner non-GitHub chat sessions on non-cloud hosts', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId: 'chat-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      if (credentials.mode === 'native') {
+        expect(credentials.ownerUserId).toBe('user-1');
+      }
+      expect(config.env?.LODY_GIT_CRED_CONTEXT_TOKEN).toBeUndefined();
+      expect(config.env?.GIT_EXEC_PATH).toBeUndefined();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('retires an owner-native non-GitHub chat session on ownership transfer so the new owner restarts isolated', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-transfer-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const sessionId = 'chat-transfer' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const workspaceDocument = createWorkspaceDocument(docs);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId,
+        requesterUserId: 'user-1',
+        workdir: temp,
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      const terminate = vi.fn(async () => undefined);
+      const fakeSession = {
+        sessionId,
+        getGitHubCredentials: () => credentials,
+        terminate,
+      } as unknown as ISession;
+      (manager as unknown as { sessions: Map<SessionId, ISession> }).sessions.set(
+        sessionId,
+        fakeSession
+      );
+
+      vi.mocked(workspaceDocument.repo.getDocMeta).mockResolvedValue({
+        meta: { userId: 'user-2' },
+      } as never);
+
+      await expect(
+        manager.validateSessionCredentials(fakeSession, 'user-2', 'replace-before-prompt')
+      ).resolves.toBe('retired');
+      expect(terminate).toHaveBeenCalledWith(true);
+      expect(manager.getSession(sessionId)).toBeNull();
+
+      const replacement = await prepareCredentials(manager, { ...config, resume: true });
+      expect(replacement.mode).toBe('managed');
+      if (replacement.mode === 'managed') {
+        expect(replacement.lease.allowLocalAuth).toBe(false);
+        expect(replacement.lease.context.requesterUserId).toBe('user-2');
+        await replacement.release();
+      }
+
+      // Without replace-before-prompt (e.g. live steer), ownership change terminates and throws.
+      terminate.mockClear();
+      await expect(manager.validateSessionCredentials(fakeSession, 'user-2')).rejects.toMatchObject(
+        { message: 'github_owner_changed' }
+      );
+      expect(terminate).toHaveBeenCalledWith(true);
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed isolation for non-owners and Cloud Machines in non-GitHub chat sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-managed-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const nonOwnerManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    const cloudManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+        cloudMachine: true,
+      }
+    );
+    try {
+      const nonOwnerConfig = createSessionConfig({
+        sessionId: 'chat-non-owner' as SessionId,
+        requesterUserId: 'user-2',
+      });
+      const nonOwnerCreds = await prepareCredentials(nonOwnerManager, nonOwnerConfig);
+      expect(nonOwnerCreds.mode).toBe('managed');
+      if (nonOwnerCreds.mode === 'managed') {
+        expect(nonOwnerCreds.lease.allowLocalAuth).toBe(false);
+        await nonOwnerCreds.release();
+      }
+
+      const cloudConfig = createSessionConfig({
+        sessionId: 'chat-cloud-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const cloudCreds = await prepareCredentials(cloudManager, cloudConfig);
+      expect(cloudCreds.mode).toBe('managed');
+      if (cloudCreds.mode === 'managed') {
+        expect(cloudCreds.lease.allowLocalAuth).toBe(true);
+        await cloudCreds.release();
+      }
+    } finally {
+      await nonOwnerManager.cleanUp();
+      await cloudManager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed credentials for GitHub project sessions and child tabs of GitHub sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-repo-session-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const parentId = 'gh-parent' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>([
+      [
+        parentId,
+        {
+          getMetaState: async () => ({
+            project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          }),
+          setACPSessionId: async () => undefined,
+        } as unknown as FakeSessionDoc,
+      ],
+    ]);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const repoConfig = createSessionConfig({
+        sessionId: parentId,
+        requesterUserId: 'user-1',
+        project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      });
+      const repoCreds = await prepareCredentials(manager, repoConfig);
+      expect(repoCreds.mode).toBe('managed');
+      await repoCreds.release();
+
+      const childConfig = createSessionConfig({
+        sessionId: 'gh-child' as SessionId,
+        parentSessionId: parentId,
+        requesterUserId: 'user-1',
+      });
+      const childCreds = await prepareCredentials(manager, childConfig);
+      expect(childCreds.mode).toBe('managed');
+      await childCreds.release();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
   });
 });

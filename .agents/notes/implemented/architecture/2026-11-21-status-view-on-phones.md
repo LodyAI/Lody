@@ -71,6 +71,7 @@ type StatusViewRow = {
   unread: boolean;
   snoozedUntil: number | null; // set while the row is in Later
   woken: boolean; // expired snooze floating at the top of Focus
+  idle: boolean; // Focus or pinned, quiet 7+ days, not working or waiting; display only
   canManage: boolean; // Later / Settle / Move to Focus / reorder in Focus
   canPrefer: boolean; // pin, unpin, pin placement
 };
@@ -78,6 +79,15 @@ type StatusViewRow = {
 
 Collapse state, "Show all" folding and countdown labels stay with each surface; the
 module exports the defaults and the countdown and preset formatters.
+
+Settled holds only conversations explicitly settled (`settledAt` with no newer
+message), newest settle first; quiet time alone never settles. A Focus or pinned
+row quiet for seven days instead carries `idle`, a display-only mark. Every
+surface takes a row's parent from `resolveStatusViewParentRowId`, with archived
+records in the lookup so an archived ancestor is passed over. Outside the Status
+grouping (desktop Workspace and Updated, every phone grouping) settled
+conversations leave their group for one collapsed Settled section at the end of
+the list ([spec](../../../../specs/sidebar-status-view.md#settled-in-every-organize-mode)).
 
 **Write planning** — `planStatusViewCommand(state, command, env) → writes`. `state`
 is the layout input, optionally with `related` rows the list does not show (another
@@ -146,14 +156,14 @@ tests and in the Android runtime tests.
 
 ### Phone interaction (WebView, iOS, Android)
 
-| Gesture                     | Result                                                             |
-| --------------------------- | ------------------------------------------------------------------ |
-| Tap                         | Open the conversation                                              |
-| Long press                  | The full action menu; moving while still pressed turns into a drag |
-| Trailing swipe              | Focus and Later rows: Settle, Later. Settled rows: Archive         |
-| Leading swipe               | Pin or unpin                                                       |
-| Section header ⋯            | New section, Rename, Move up, Move down, Delete                    |
-| Conversation page "…" sheet | Later, Settle, Move to Focus                                       |
+| Gesture                     | Result                                                                                                                                    |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Tap                         | Open the conversation                                                                                                                     |
+| Long press                  | The full action menu; moving while still pressed turns into a drag                                                                        |
+| Trailing swipe              | Focus and Later rows: Settle, Later. Settled rows: Archive. Rows in a named pin section: Settle; the default Pinned section keeps Archive |
+| Leading swipe               | Pin or unpin                                                                                                                              |
+| Section header ⋯            | New section, Rename, Move up, Move down, Delete                                                                                           |
+| Conversation page "…" sheet | Later, Settle, Move to Focus                                                                                                              |
 
 On native iOS and Android, swiping a Settled row also offers Focus.
 
@@ -163,7 +173,13 @@ list scrolls at its edges, holds the dropped order until the write reads back, a
 freezes incoming reorders during a drag. Every drag outcome is also a menu item and
 an accessibility action (Move up, Move down). Later opens a sheet with the four
 presets and a custom date and time; past times are refused. Settle and Later
-confirm with Undo, and the sub-conversation question matches desktop. Sections
+confirm with Undo (phone only; desktop has none, and Undo after settling a pinned
+row restores the pin), and the sub-conversation question matches desktop. The
+WebView menu also offers Settle on any pinned row, Set or Change parent
+conversation and Detach as standalone; a folded parent shows its hidden
+children's status (Waiting > Working > Failed > Unread, with counts in its label);
+nested child rows drag on their own. Outside the Status grouping, only rows in the
+Settled section have the long-press menu. Sections
 reorder with Move up and Move down, not by dragging headers. Collapse state and the
 chosen grouping stay device-local; Later and Settled start collapsed and Settled
 folds past 20 rows.
@@ -191,8 +207,11 @@ folds past 20 rows.
 - Native has no session presence channel. The runtime derives `isWorking` and
   `isWaitingPermission` from durable catalog state (`status`, `awaitingUserSince`),
   while desktop uses live presence. The lists can differ briefly for a snoozed or
-  settled conversation that is waiting for approval, and for a conversation silent
-  for seven days that is running.
+  settled conversation that is waiting for approval, and a quiet conversation that
+  is running can briefly show the idle mark.
+- The native clients run the shared modules at a pinned commit. Until that pin and
+  their lists are updated they still settle conversations silent for seven days,
+  have no idle mark and no Settled section outside the Status grouping.
 - Status actions use the full session-management guard. On the phone WebView in an
   encrypted workspace, the person's own conversations on another member's shared
   machine offer no status actions: the phone does not discover that machine
@@ -237,7 +256,10 @@ Verified:
   against the desktop and phone adapters in `packages/components`, in the iOS
   runtime tests and in the Android runtime tests.
 - Desktop: the Storybook end-to-end suite for Focus drops
-  (`packages/components/tests/e2e/sidebar-status-focus-drop.spec.ts`, 5 cases).
+  (`packages/components/tests/e2e/sidebar-status-focus-drop.spec.ts`, 5 cases when
+  this note was written; 7 now, with the hover end-slot case flaky at its base too).
+- Explicit-only Settled, the idle mark, the Settled section outside the Status
+  grouping and the WebView parity actions: unit tests and Storybook only (2026-12-13).
 - Phone WebView: the list, gestures, sheets and drag in Storybook, opened in Safari
   on the iOS Simulator and in Chrome on the Android emulator, and with real touch
   input in Chromium.

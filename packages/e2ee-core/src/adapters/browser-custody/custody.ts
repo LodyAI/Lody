@@ -73,7 +73,8 @@ const markerDecode = Schema.decodeUnknownSync(Marker, { onExcessProperty: 'error
   keyDecode = Schema.decodeUnknownSync(KeyRow, { onExcessProperty: 'error' }),
   wrappedDecode = Schema.decodeUnknownSync(Wrapped, { onExcessProperty: 'error' });
 const hex = (body: Uint8Array) => Array.from(body, (x) => x.toString(16).padStart(2, '0')).join('');
-const aad = (b: ClientCustodyBinding, purpose: ClientKeyPurpose) =>
+/** @internal Pinned by `test/device-local-binding-vector.json`; the device slot is `deviceId(32)`. */
+export const clientCustodyAad = (b: ClientCustodyBinding, purpose: ClientKeyPurpose) =>
   new Uint8Array(
     encode([
       DOMAIN,
@@ -259,7 +260,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
               {
                 name: 'AES-GCM',
                 iv: new Uint8Array(blob.subarray(1, 13)),
-                additionalData: aad(options.binding, purpose),
+                additionalData: clientCustodyAad(options.binding, purpose),
                 tagLength: 128,
               },
               k,
@@ -310,7 +311,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
           );
         });
       };
-      const available = (r: Effect.Success<ReturnType<typeof read>>) =>
+      const available = (r: Effect.Success<ReturnType<typeof read>>, requireWritable = true) =>
         Effect.gen(function* () {
           if (!r.marker) {
             if (r.key) return yield* fail('indeterminate');
@@ -322,7 +323,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
           yield* db.run<void>('ClientKeyCustody', ['nonces'], 'readonly', (tx, done) =>
             checkNonces(tx, r.marker!, () => done(undefined))
           );
-          yield* assertClientWritable(db);
+          if (requireWritable) yield* assertClientWritable(db);
           const probe = yield* open(r.key, 'device-credential', r.marker.probe);
           try {
             if (!bytesEqual(probe, PROBE)) return yield* fail('corrupt');
@@ -422,7 +423,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                       {
                         name: 'AES-GCM',
                         iv: nonce,
-                        additionalData: aad(options.binding, 'device-credential'),
+                        additionalData: clientCustodyAad(options.binding, 'device-credential'),
                         tagLength: 128,
                       },
                       k,
@@ -555,7 +556,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                                 {
                                   name: 'AES-GCM',
                                   iv: new Uint8Array(state.row.nonce),
-                                  additionalData: aad(options.binding, purpose),
+                                  additionalData: clientCustodyAad(options.binding, purpose),
                                   tagLength: 128,
                                 },
                                 state.key,
@@ -585,7 +586,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
                 return yield* fail('corrupt');
               const blob = new Uint8Array(inputBlob);
               yield* eligibility;
-              const k = yield* available(yield* read());
+              const k = yield* available(yield* read(), false);
               return yield* open(k, purpose, blob);
             })
           ),

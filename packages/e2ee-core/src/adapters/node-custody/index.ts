@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { Data, Effect, Layer, Result } from 'effect';
-import { Bytes, ContentError } from '../../protocol/index';
+import { Bytes } from '../../protocol/index';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../../internal/crypto/device-keys';
 import { openDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
 import { wasmP384Key } from '../../internal/crypto/pq-signature-wasm';
@@ -15,12 +15,7 @@ import {
   sealXWingHpkeBase,
 } from '../../internal/crypto/xwing';
 import { createEncryptionHandle } from '../../internal/foundation/encryption-handle';
-import {
-  CandidateProtector,
-  DeviceIdentity,
-  KeyProtector,
-  type DeviceSigner,
-} from '../../services/index';
+import { CandidateProtector, DeviceIdentity, KeyProtector } from '../../services/index';
 
 /** Promise-based protection calls, wrapped into ports by `KeyProtector.fromPromises`. */
 type NativeEpochProtector = Parameters<typeof KeyProtector.fromPromises>[0];
@@ -311,7 +306,9 @@ async function rewrapKek(
   }
 }
 /** Prepared local identity, retained under a genesis before publication. */
-export interface PreparedNodeE2eeDevice extends DeviceSigner {
+export interface PreparedNodeE2eeDevice {
+  /** Derived 32-byte Ed25519 transport public key (iroh endpoint identity); not a signing capability. */
+  readonly publicKey: Bytes.SigningPublicKey;
   readonly enc: Bytes.EncryptionPublicKey;
   /** Post-quantum key bundle derived from the retained seeds (formats-v1 §3.1); not yet used by the ledger. */
   readonly keyBundle: DeviceKeyBundle;
@@ -348,9 +345,6 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   const subtle = globalThis.crypto.subtle;
   const generate = subtle.generateKey.bind(subtle);
   const exportKey = subtle.exportKey.bind(subtle);
-  const importKey = subtle.importKey.bind(subtle);
-  const sign = subtle.sign.bind(subtle);
-  const verify = subtle.verify.bind(subtle);
   const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
   const active = new Set<Promise<unknown>>();
   const openedEncryptionClosers = new Set<() => Promise<void>>();
@@ -614,12 +608,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     try {
       const { deviceId, enc, keySet } = checkDevice(genesis, kind, opened);
       const key = keySet.bundle.transportPublicKey;
-      const ed = opened.body.slice(0, 48),
-        x = opened.body.slice(48, 80);
-      let signing: CryptoKey;
+      const x = opened.body.slice(48, 80);
       let managed: ReturnType<typeof createEncryptionHandle> | undefined;
       try {
-        signing = await importKey('pkcs8', ed, 'Ed25519', false, ['sign']);
         managed = createEncryptionHandle(x);
         if (Result.isFailure(managed))
           throw fail(managed.failure.code === 'wasm-unavailable' ? 'wasm-unavailable' : 'corrupt');
@@ -645,14 +636,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         if (managed && Result.isSuccess(managed)) await managed.success.closeAsync();
         throw cause;
       } finally {
-        ed.fill(0);
         x.fill(0);
       }
       try {
-        const publicSigning = await importKey('raw', key, 'Ed25519', true, ['verify']);
-        const proof = new Uint8Array([69, 50, 69, 69]);
-        if (!(await verify('Ed25519', publicSigning, await sign('Ed25519', signing, proof), proof)))
-          throw fail('corrupt');
         if (
           options?.expected &&
           (!equal(key, options.expected.publicKey) ||
@@ -691,21 +677,6 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         keyBundle: keySet.bundle,
         deviceId,
         ledgerSigner: ledger.success.signer,
-        sign: (message: Uint8Array) =>
-          Effect.suspend(() => {
-            const copied = bytes(message, 16 * 1024 * 1024);
-            return native(() =>
-              track(async () => {
-                try {
-                  return Result.getOrThrow(
-                    Bytes.signature(new Uint8Array(await sign('Ed25519', signing, copied)))
-                  );
-                } finally {
-                  copied.fill(0);
-                }
-              })
-            ).pipe(Effect.mapError(() => new ContentError({ code: 'sign-failed' })));
-          }),
         encryption: managed.success.encryption,
       });
     } finally {
@@ -753,23 +724,6 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         keyBundle: keySet.bundle,
         deviceId: new Uint8Array(keySet.deviceId),
         ledgerSigner: ledger.success.signer,
-        sign: (message: Uint8Array) =>
-          Effect.suspend(() =>
-            native(() =>
-              track(async () => {
-                const owned = preparedDevices.get(prepared);
-                if (!owned?.signing || owned.bound) throw fail('closed');
-                const copied = bytes(message, 16 * 1024 * 1024);
-                try {
-                  return Result.getOrThrow(
-                    Bytes.signature(new Uint8Array(await sign('Ed25519', owned.signing, copied)))
-                  );
-                } finally {
-                  copied.fill(0);
-                }
-              })
-            )
-          ).pipe(Effect.mapError(() => new ContentError({ code: 'sign-failed' }))),
       });
       preparedDevices.set(prepared, {
         kind,

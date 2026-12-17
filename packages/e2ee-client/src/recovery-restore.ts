@@ -14,12 +14,12 @@ import {
 } from '@lody/e2ee-core';
 import {
   exportVerifiedState,
-  extendLedger,
+  extendLedgerEffect,
   hashRecordBytes,
   hasVerifiedTip,
   requireLedgerContinuation,
   restoreVerifiedState,
-  verifyLedger,
+  verifyLedgerEffect,
   wipeRecoveryPackage,
 } from '@lody/e2ee-core/protocol';
 import { fromHex, toHex } from './bytes';
@@ -565,10 +565,14 @@ export const persistedRecoveryLedgerWithOffset =
                 head: hashRecordBytes(records.at(-1)!),
                 length: nextLength,
               };
-              const candidate = yield* Effect.fromResult(
+              const candidate = yield* (
                 view
-                  ? extendLedger(view, records, nextCheckpoint)
-                  : verifyLedger({ anchor: input.genesis, records, checkpoint: nextCheckpoint })
+                  ? extendLedgerEffect(view, records, nextCheckpoint)
+                  : verifyLedgerEffect({
+                      anchor: input.genesis,
+                      records,
+                      checkpoint: nextCheckpoint,
+                    })
               ).pipe(Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' })));
               if (
                 page.nextCursor === null &&
@@ -653,7 +657,7 @@ export const recoveryLedger =
         },
         catch: () => new RecoveryVaultError({ code: 'authentication' }),
       });
-      return yield* Effect.fromResult(verifyLedger({ anchor: input.genesis, records, checkpoint }));
+      return yield* verifyLedgerEffect({ anchor: input.genesis, records, checkpoint });
     }) as Effect.Effect<LedgerView, unknown>;
 
 const restoreProgressKey = (workspaceId: string) => `restore-progress/${workspaceId}`;
@@ -724,8 +728,9 @@ export interface RecoveryRestoreTarget {
   /** Connect only once the authenticated package names the workspace. */
   readonly connect: (anchor: VaultRestoreAnchor) => Effect.Effect<
     VaultRestorePorts & {
-      /** The new personal device: its transport signer, encryption key and ledger signer. */
-      readonly personal: import('@lody/e2ee-core/protocol').DeviceSigner & {
+      /** The new personal device: its transport identity, encryption key and ledger signer. */
+      readonly personal: {
+        readonly publicKey: Bytes.SigningPublicKey;
         readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
         readonly ledgerSigner: VaultRestorePorts['personalSigner'];
       };
@@ -767,6 +772,18 @@ export const restoreOutcome = (result: {
       ? { outcome: 'Committed', partialEpochKey: true }
       : { outcome: 'Committed' }
     : { outcome: result.outcome };
+
+/** Run a recovery workflow again after `Conflict`. Core signs a new original only once the
+ * verified ledger shows another record at its position, and then needs another run. */
+export const retryDisplacedOriginal = <A extends { readonly outcome: string }, E, R>(
+  work: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> =>
+  Effect.gen(function* () {
+    let result = yield* work;
+    for (let retries = 0; retries < 3 && result.outcome === 'Conflict'; retries++)
+      result = yield* work;
+    return result;
+  });
 
 /**
  * Restore every workspace a vault covers and this account can name. The genesis comes
@@ -839,10 +856,12 @@ export const restoreVaultWorkspaces = Effect.fnUntraced(function* (input: {
                   ),
               });
               const workflow = yield* makeWorkspaceRecovery(plan.workflow);
-              const result = yield* workflow.restoreFromRecovery({
-                personal: connected!.personal,
-                submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
-              });
+              const result = yield* retryDisplacedOriginal(
+                workflow.restoreFromRecovery({
+                  personal: connected!.personal,
+                  submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
+                })
+              );
               if (result.outcome === 'Committed') {
                 yield* connected!.adopt(connected!.recovered());
                 yield* marker.finish(result.partialEpochKey);

@@ -23,7 +23,13 @@ export interface PlatformUser {
 }
 
 export type PlatformSessionState =
-  | { status: 'loading' }
+  | {
+      status: 'loading';
+      /** The account this device's retained login last belonged to, while the server has
+       * neither confirmed nor refused it. Selects local encrypted data only; it never
+       * authenticates a network call. */
+      localAccountId?: string;
+    }
   | {
       status: 'unauthenticated';
       /** A transport failure is not confirmed logout. Ordinary cloud access

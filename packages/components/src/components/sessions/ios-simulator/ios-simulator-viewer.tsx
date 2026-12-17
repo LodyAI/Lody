@@ -4,6 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, space } from '@lody/ui/tokens/scales.stylex';
 import * as M from '@/lib/ios-simulator/ios-simulator-model';
+import { usePopupWindow } from '@/lib/popup-window-portal';
 import * as cache from './device-preview-cache';
 
 const s = stylex.create({
@@ -124,6 +125,11 @@ type ViewerProps = {
 };
 
 export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerProps>(function IosSimulatorViewer(p, ref) {
+  const popupWindow = usePopupWindow();
+  const ownerWindow =
+    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+  const ownerDocument =
+    popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const rot = p.rotateWithDevice ?? true;
   const stageRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -140,16 +146,18 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
     interVis: true,
     rot,
     p,
+    ownerWindow,
+    ownerDocument,
   });
   const [ui, setUi] = useState(() => ({
     loaded: false,
     exterior: undefined as cache.DevicePreviewExterior | undefined,
     aspect: null as number | null,
     fs: false,
-    docVis: typeof document === 'undefined' || document.visibilityState !== 'hidden',
+    docVis: !ownerDocument || ownerDocument.visibilityState !== 'hidden',
   }));
   const interVis = p.visible && ui.docVis;
-  Object.assign(r.current, { p, loaded: ui.loaded, docVis: ui.docVis, interVis, rot });
+  Object.assign(r.current, { p, loaded: ui.loaded, docVis: ui.docVis, interVis, rot, ownerWindow, ownerDocument });
 
   const post = (msg: Record<string, unknown>) =>
     r.current.port ? r.current.port.postMessage(msg) : r.current.entry?.iframe.contentWindow?.postMessage(msg, r.current.p.viewerOrigin);
@@ -180,8 +188,15 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
       const win = entry.iframe.contentWindow;
       if (!win) return;
       const init = { type: `${M.VIEWER_MSG}init`, operationId: p.operationId, visible, rotateWithDevice: r.current.rot };
-      if (window.location.protocol === 'file:' || window.origin === 'null') {
-        const ch = new MessageChannel();
+      const winObj = r.current.ownerWindow ?? window;
+      if (
+        winObj.location.protocol === 'file:' ||
+        winObj.origin === 'null' ||
+        winObj.location.href === 'about:blank'
+      ) {
+        const MessageChannelCtor =
+          (winObj as Window & typeof globalThis).MessageChannel ?? MessageChannel;
+        const ch = new MessageChannelCtor();
         bindPort(ch.port1);
         win.postMessage(init, p.viewerOrigin, [ch.port2]);
       } else win.postMessage(init, p.viewerOrigin);
@@ -204,9 +219,12 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
   }, [p.cacheKey, p.operationId, p.viewerOrigin, p.viewerUrl]);
 
   useEffect(() => {
-    const onVis = () => setUi((u) => ({ ...u, docVis: document.visibilityState !== 'hidden' }));
+    const doc = ownerDocument;
+    const win = ownerWindow;
+    if (!doc || !win) return undefined;
+    const onVis = () => setUi((u) => ({ ...u, docVis: doc.visibilityState !== 'hidden' }));
     const onFs = () => {
-      const fs = Boolean(stageRef.current) && document.fullscreenElement === stageRef.current;
+      const fs = Boolean(stageRef.current) && doc.fullscreenElement === stageRef.current;
       setUi((u) => ({ ...u, fs }));
       r.current.p.onFullscreenChange?.(fs);
     };
@@ -234,16 +252,16 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
     r.current.receive = receive;
     const onWin = (e: MessageEvent) =>
       !r.current.port && e.source === r.current.entry?.iframe.contentWindow && e.origin === p.viewerOrigin && receive(e);
-    document.addEventListener('visibilitychange', onVis);
-    document.addEventListener('fullscreenchange', onFs);
-    window.addEventListener('message', onWin);
+    doc.addEventListener('visibilitychange', onVis);
+    doc.addEventListener('fullscreenchange', onFs);
+    win.addEventListener('message', onWin);
     return () => {
       r.current.receive = () => {};
-      document.removeEventListener('visibilitychange', onVis);
-      document.removeEventListener('fullscreenchange', onFs);
-      window.removeEventListener('message', onWin);
+      doc.removeEventListener('visibilitychange', onVis);
+      doc.removeEventListener('fullscreenchange', onFs);
+      win.removeEventListener('message', onWin);
     };
-  }, [p.operationId, p.viewerOrigin]);
+  }, [ownerDocument, ownerWindow, p.operationId, p.viewerOrigin]);
 
   useEffect(() => {
     if (r.current.entry) r.current.entry.iframe.title = p.title;
@@ -271,7 +289,8 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
         if (done) return;
         done = true;
         clearTimeout(t);
-        (port ?? window).removeEventListener('message', onMsg as EventListener);
+        const targetWin = r.current.ownerWindow ?? window;
+        (port ?? targetWin).removeEventListener('message', onMsg as EventListener);
         r.current.pending.delete(cancel);
         resolve(res);
       };
@@ -283,7 +302,7 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
       const cancel = () => finish('unavailable');
       r.current.pending.add(cancel);
       const t = setTimeout(() => finish('timeout'), ms);
-      (port ?? window).addEventListener('message', onMsg as EventListener);
+      (port ?? (r.current.ownerWindow ?? window)).addEventListener('message', onMsg as EventListener);
       try {
         post({ type: `${M.VIEWER_MSG}${suffix}`, operationId: cur.operationId, requestId, ...payload });
       } catch {
@@ -310,7 +329,8 @@ export const IosSimulatorViewer = forwardRef<IosSimulatorViewerHandle, ViewerPro
       },
       toggleFullscreen: () => {
         const el = stageRef.current;
-        if (el) void (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen?.());
+        const doc = r.current.ownerDocument ?? document;
+        if (el) void (doc.fullscreenElement === el ? doc.exitFullscreen() : el.requestFullscreen?.());
       },
     }),
     []

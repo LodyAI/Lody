@@ -158,6 +158,9 @@ export interface ObservedToolCall {
   readonly locations: readonly ObservedToolLocation[];
   readonly rawInput?: ReadonlyJsonValue;
   readonly rawOutput?: ReadonlyJsonValue;
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  readonly activityKind?: 'context_compaction' | 'codex_retry';
 }
 
 export interface QueryDescriptor<
@@ -415,6 +418,7 @@ export interface SessionSummary {
   readonly agentRoleId?: string;
   readonly agentRoleRevision?: number;
   readonly cliType?: string;
+  readonly agentType?: string;
   readonly lastModel?: {
     readonly modelId?: string;
     readonly name?: string;
@@ -428,6 +432,14 @@ export interface SessionSummary {
   readonly snoozedUntil?: number;
   readonly settledAt?: number;
   readonly scheduleId?: string;
+  readonly awaitingUserSince?: number;
+  readonly failedLatestTurn?: boolean;
+  readonly unpublishedChanges?: boolean;
+  readonly diffStats?: {
+    readonly additions: number;
+    readonly deletions: number;
+    readonly files?: number;
+  };
   readonly contextWindowUsage?: {
     readonly usedTokens: number;
     readonly maxTokens?: number;
@@ -462,6 +474,11 @@ export interface SubagentRunSummary {
   readonly title: string;
   readonly status: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
   readonly latestStepPreview?: string;
+  readonly modelId?: string;
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  readonly toolCallCount?: number;
+  readonly errorCount?: number;
 }
 
 export interface SessionTurnRecord extends SessionTurnSummary {
@@ -471,6 +488,7 @@ export interface SessionTurnRecord extends SessionTurnSummary {
   readonly toolCalls: readonly ObservedToolCall[];
   readonly subagentRuns: readonly SubagentRunSummary[];
   readonly endedAt?: number;
+  readonly permissionWaitMs?: number;
 }
 
 export interface SubagentRunDetail extends SubagentRunSummary {
@@ -650,6 +668,16 @@ export interface ClientHostEventMap extends MachineHostEventMap {
     readonly workspace: WorkspaceRef;
     readonly commandId: string;
     readonly session?: SessionRef;
+  };
+  /**
+   * The composer's draft went from empty to non-empty, or back. Published only on that
+   * transition — never per keystroke — so a listener can wait out a pause before it
+   * does expensive work, without paying for typing.
+   */
+  readonly 'ui.composer.draft': {
+    readonly workspace: WorkspaceRef;
+    readonly session: SessionRef;
+    readonly hasText: boolean;
   };
 }
 

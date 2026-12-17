@@ -26,8 +26,14 @@ function TodayRoute() {
   const outcome = todayRouteOutcome({ pinned, compact: compact || isMobile });
   useEffect(() => {
     // Pinned beside the sidebar: the column shows the requested day instead.
-    if (outcome === 'to-column') setPinnedTarget({ member: search.member, date: search.date });
-  }, [outcome, search.date, search.member, setPinnedTarget]);
+    if (outcome === 'to-column') {
+      setPinnedTarget({
+        ...(search.member ? { member: search.member } : {}),
+        ...(search.date ? { date: search.date } : {}),
+        ...(search.focus ? { focus: search.focus } : {}),
+      });
+    }
+  }, [outcome, search.date, search.focus, search.member, setPinnedTarget]);
   useEffect(() => {
     if (!isMobile || outcome !== 'page') return;
     setMobileBaseContext((prev) => ({

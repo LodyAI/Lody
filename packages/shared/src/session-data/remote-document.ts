@@ -251,7 +251,6 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
     confirmed = next as S;
     project();
   };
-  const ready = reload(roots);
   const observation = port.observePaths((event) => {
     const touched =
       event.kind === 'reset'
@@ -261,7 +260,7 @@ export function createRemoteControlState<S extends Record<string, unknown>>(
   });
 
   return {
-    ready,
+    ready: observation.ready.then(() => serial(() => reload(roots))),
     getState: () => state,
     subscribe(listener) {
       listeners.add(listener);

@@ -17,10 +17,14 @@ import {
 import {
   createSessionBackend,
   disposeSessionBackend,
+  readHistoryEntry,
   registerSessionBackendFactory,
   SessionBackendUnavailableError,
   resolveSessionBackendKind,
   type SessionBackend,
+  type SessionControlPort,
+  type SessionHistoryReadPort,
+  type SessionHistoryWritePort,
 } from './session-backend';
 import {
   defineSessionBackendContract,
@@ -444,6 +448,72 @@ describe('session backend selection', () => {
       await sessionDoc.destroy({ preserveStatus: true });
     }
   });
+
+  it('retains the backend binding across failed disposal so retry releases it without opening a second writer', async () => {
+    const { sessionDoc } = createBackendHarness();
+    let disposeAttempts = 0;
+    let disposed = false;
+    const backend = {
+      kind: 'roost',
+      dispose: async () => {
+        disposeAttempts += 1;
+        if (disposeAttempts === 1) throw new Error('unconfirmed handle release');
+        disposed = true;
+      },
+    } as unknown as SessionBackend;
+    let factoryCalls = 0;
+    const unregister = registerSessionBackendFactory('roost', async () => {
+      factoryCalls += 1;
+      return backend;
+    });
+    try {
+      const opened = await createSessionBackend(sessionDoc, { historyBackend: 'roost' });
+      expect(opened).toBe(backend);
+      await expect(disposeSessionBackend(sessionDoc)).rejects.toThrow('unconfirmed handle release');
+      expect(disposed).toBe(false);
+      expect(await createSessionBackend(sessionDoc, { historyBackend: 'roost' })).toBe(backend);
+      expect(factoryCalls).toBe(1);
+      await disposeSessionBackend(sessionDoc);
+      expect(disposed).toBe(true);
+      expect(disposeAttempts).toBe(2);
+      await createSessionBackend(sessionDoc, { historyBackend: 'roost' });
+      expect(factoryCalls).toBe(2);
+    } finally {
+      unregister();
+    }
+  });
+
+  it('retains the backend binding when destruction races creation and auto-disposal fails', async () => {
+    const { sessionDoc } = createBackendHarness();
+    const mutableDoc = sessionDoc as unknown as { isDestroyed?: boolean };
+    const createdGate = Promise.withResolvers<void>();
+    let disposeAttempts = 0;
+    let disposed = false;
+    const backend = {
+      kind: 'roost',
+      dispose: async () => {
+        disposeAttempts += 1;
+        if (disposeAttempts === 1) throw new Error('drain incomplete');
+        disposed = true;
+      },
+    } as unknown as SessionBackend;
+    const unregister = registerSessionBackendFactory('roost', async () => {
+      await createdGate.promise;
+      return backend;
+    });
+    try {
+      const pending = createSessionBackend(sessionDoc, { historyBackend: 'roost' });
+      mutableDoc.isDestroyed = true;
+      createdGate.resolve();
+      await expect(pending).rejects.toThrow('drain incomplete');
+      expect(disposed).toBe(false);
+      await disposeSessionBackend(sessionDoc);
+      expect(disposed).toBe(true);
+      expect(disposeAttempts).toBe(2);
+    } finally {
+      unregister();
+    }
+  });
 });
 
 describe('Loro queue promotion', () => {
@@ -550,6 +620,9 @@ describe('Loro transcript reads', () => {
     );
     await sessionDoc.initOffline(undefined, { historyBackend: 'loro' });
     const backend = await createSessionBackend(sessionDoc, { historyBackend: 'loro' });
+    const controlPort: SessionControlPort = backend;
+    const readPort: SessionHistoryReadPort = backend;
+    const writePort: SessionHistoryWritePort = backend;
     const { commands } = sessionDoc.sessionData;
     try {
       for (let i = 0; i < 400; i++)
@@ -560,12 +633,15 @@ describe('Loro transcript reads', () => {
           items: [{ type: 'text', text: i % 5 === 0 ? '  ' : `body ${i}` }],
           ...(i % 2 === 0 ? {} : { userTurnId: `turn-${i - 1}` }),
         } as never);
-      const every = toSessionTranscriptEntries(await backend.readHistory());
-      expect(await readSessionTranscript(backend, { limit: 50 })).toEqual({
+      const every = toSessionTranscriptEntries(await readPort.readHistory());
+      expect(await readSessionTranscript(readPort, { limit: 50 })).toEqual({
         total: every.length,
         hasMore: true,
         entries: every.slice(-50),
       });
+      expect((await readHistoryEntry(readPort, 'turn-1'))?.id).toBe('turn-1');
+      expect(await controlPort.getMessageQueue()).toEqual([]);
+      await writePort.flushLocalWrites();
     } finally {
       await repo.destroy();
     }

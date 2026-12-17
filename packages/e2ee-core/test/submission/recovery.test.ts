@@ -19,9 +19,11 @@ import { createRecoveryVault } from '../../src/internal/recovery/vault';
 import { canonical, parseCanonical } from '../../src/internal/recovery/crypto';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '../../src/internal/ledger/admission';
 import { prepareLedgerRecord, signLedgerRecord } from '../../src/internal/ledger/signing';
-import { signLedgerSnapshot, type SnapshotTrust } from '@lody/e2ee-core/protocol';
+import { type CheckpointJoinInput } from '@lody/e2ee-core/protocol';
+import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
   decodeRecord,
+  extendLedger,
   verifyLedger,
   restoreVerifiedState,
   type LedgerView,
@@ -416,9 +418,52 @@ describe('durable submission', () => {
                 rows.set(key, canonical(legacy));
                 let snapOrigin!: {
                   view: LedgerView;
-                  bytes: Uint8Array;
-                  trust: SnapshotTrust;
+                  join: CheckpointJoinInput;
                 };
+                const insertRecord = f.remote.db.prepare('INSERT INTO records VALUES(?, ?)');
+                let curView = yield* input.ledger();
+                const pushRecord = (record: Uint8Array) => {
+                  const pos = curView.length;
+                  curView = ok(
+                    extendLedger(curView, [record], {
+                      head: hashRecordBytes(record),
+                      length: pos + 1,
+                    })
+                  );
+                  insertRecord.run(pos, record);
+                };
+                while (f.remote.read().length < 129) {
+                  pushRecord(
+                    yield* signLedgerRecord(
+                      ok(
+                        prepareLedgerCommand(curView, owner.deviceId, {
+                          _tag: 'DeclareCapabilities',
+                          capabilities: [1, 2],
+                        })
+                      ),
+                      owner.ledgerSigner
+                    )
+                  );
+                }
+                {
+                  const archive = ok(buildSnapshotArchive(curView));
+                  const checkpointRecord = yield* signLedgerRecord(
+                    ok(prepareLedgerCommand(curView, owner.deviceId, { _tag: 'Checkpoint' })),
+                    owner.ledgerSigner
+                  );
+                  pushRecord(checkpointRecord);
+                  snapOrigin = {
+                    view: curView,
+                    join: {
+                      genesis: anchor,
+                      position: 129,
+                      checkpointRecord,
+                      checkpointHash: hashRecordBytes(checkpointRecord),
+                      snapshot: archive.snapshotBytes,
+                      budget: 130 * 4096,
+                    },
+                  };
+                }
                 for (let n = 0; n < 34; n++) {
                   const device = keys(n + 3);
                   const { command: admission } = yield* prepareDeviceAdmission({
@@ -430,35 +475,12 @@ describe('durable submission', () => {
                   for (const command of n === 33
                     ? [admission]
                     : [admission, { _tag: 'RevokeDevice', target: device.deviceId } as const]) {
-                    const view = yield* input.ledger();
-                    f.remote.append(
+                    pushRecord(
                       yield* signLedgerRecord(
-                        ok(prepareLedgerCommand(view, owner.deviceId, command)),
+                        ok(prepareLedgerCommand(curView, owner.deviceId, command)),
                         owner.ledgerSigner
                       )
                     );
-                  }
-                  if (n === 0) {
-                    const snapView = yield* input.ledger();
-                    const endorsed = yield* signLedgerSnapshot({
-                      signer,
-                      ledger: () => Effect.succeed(snapView),
-                    });
-                    snapOrigin = {
-                      view: snapView,
-                      bytes: endorsed.snapshot,
-                      trust: {
-                        source: 'external-confirmation',
-                        genesis: anchor,
-                        head: snapView.head,
-                        length: snapView.length,
-                        endorser: signer.publicKey,
-                        membershipId: input.membershipId,
-                        role: 'owner',
-                        kind: 'personal',
-                        headSignature: endorsed.headSignature,
-                      },
-                    };
                   }
                 }
                 const stores = Layer.mergeAll(
@@ -474,10 +496,9 @@ describe('durable submission', () => {
                 const context = yield* Layer.build(
                   LedgerFeed.layer({
                     origin: {
-                      kind: 'snapshot',
-                      snapshot: {
-                        bytes: snapOrigin.bytes,
-                        trust: snapOrigin.trust,
+                      kind: 'checkpoint',
+                      checkpoint: {
+                        join: snapOrigin.join,
                         offset: 'retained:snap',
                       },
                     },

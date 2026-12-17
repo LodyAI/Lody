@@ -1,6 +1,7 @@
 import {
   buildStatusViewLayout,
   flattenStatusViewRows,
+  normalizeUnreadMessageAt,
   type PinSection,
   type SessionMeta,
   type StatusViewCommand,
@@ -9,6 +10,7 @@ import {
   type StatusViewRow,
   type StatusViewSession,
 } from '@lody/shared';
+import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
 import type { MobileConversationItem } from './mobile-project-screen';
 
 /** Phone rows ↔ the shared Status view contract: [README](./README.md#status-grouping). */
@@ -17,16 +19,28 @@ import type { MobileConversationItem } from './mobile-project-screen';
 export function mobileStatusFieldsOf(
   meta: Pick<
     SessionMeta,
-    'lastMessageAt' | 'lastReadAt' | 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'
+    | 'lastMessageAt'
+    | 'unreadMessageAt'
+    | 'lastReadAt'
+    | 'snoozedUntil'
+    | 'settledAt'
+    | 'focusRestoredAt'
   >
 ): Pick<
   MobileConversationItem,
-  'lastMessageAt' | 'lastReadAt' | 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'
+  | 'lastMessageAt'
+  | 'unreadMessageAt'
+  | 'lastReadAt'
+  | 'snoozedUntil'
+  | 'settledAt'
+  | 'focusRestoredAt'
 > {
   const finite = (value: unknown) =>
     typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const unreadMessageAt = normalizeUnreadMessageAt(meta.unreadMessageAt);
   return {
     lastMessageAt: finite(meta.lastMessageAt),
+    ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),
     lastReadAt: finite(meta.lastReadAt),
     snoozedUntil: finite(meta.snoozedUntil),
     settledAt: finite(meta.settledAt),
@@ -40,10 +54,12 @@ export function toStatusViewSession(
   writable = true,
   preferable = true
 ): StatusViewSession {
+  const unreadMessageAt = normalizeUnreadMessageAt(chat.unreadMessageAt);
   return {
     id: chat.id,
     title: chat.title,
     lastMessageAt: chat.lastMessageAt ?? null,
+    ...(unreadMessageAt !== undefined ? { unreadMessageAt } : {}),
     activityAt: chat.latestMessageAt ?? chat.lastMessageAt ?? null,
     lastReadAt: chat.lastReadAt ?? null,
     isPinned: chat.isPinned === true,
@@ -52,7 +68,7 @@ export function toStatusViewSession(
     snoozedUntil: chat.snoozedUntil ?? null,
     settledAt: chat.settledAt ?? null,
     focusRestoredAt: chat.focusRestoredAt ?? null,
-    openedById: chat.openedByRowSessionId ?? chat.openedBySessionId ?? null,
+    openedById: resolveSidebarRowParentId(chat),
     isWorking: chat.isWorking === true,
     isWaitingPermission: chat.isWaitingPermission === true,
     canManage: writable && chat.readOnly !== true,
@@ -178,13 +194,27 @@ type MoveCommand = Extract<StatusViewCommand, { type: 'move' }>;
 
 /** `layout` with `move` applied; a move whose row is gone changes nothing. */
 export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand): StatusViewLayout {
-  const from = findStatusViewRow(layout, move.sessionId);
+  const from = findStatusViewEntry(layout, move.sessionId);
   if (!from) return layout;
-  const moving = from.rows[from.index]!;
   const tier = move.to.area === 'focus' ? 'focus' : 'pinned';
-  const landed: StatusViewRow = { ...moving, tier, snoozedUntil: null, woken: false };
+  // A nested row leaves its opener alone and lands as a row of its own.
+  const landed: StatusViewRow = {
+    ...from.row,
+    ...(from.nested ? { children: [] } : {}),
+    tier,
+    snoozedUntil: null,
+    woken: false,
+  };
+  const remove = (rows: readonly StatusViewRow[]) =>
+    rows
+      .filter((row) => row.id !== move.sessionId)
+      .map((row) =>
+        row.children.some((child) => child.id === move.sessionId)
+          ? { ...row, children: row.children.filter((child) => child.id !== move.sessionId) }
+          : row
+      );
   const insert = (rows: readonly StatusViewRow[]): StatusViewRow[] => {
-    const without = rows.filter((row) => row.id !== move.sessionId);
+    const without = remove(rows);
     const at =
       move.beforeId === null
         ? without.length
@@ -192,8 +222,6 @@ export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand)
     const index = at < 0 ? without.length : at;
     return [...without.slice(0, index), landed, ...without.slice(index)];
   };
-  const remove = (rows: readonly StatusViewRow[]) =>
-    rows.filter((row) => row.id !== move.sessionId);
   const target = move.to;
   const next: StatusViewLayout = {
     ...layout,

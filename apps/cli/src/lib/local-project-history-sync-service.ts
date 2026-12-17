@@ -57,7 +57,7 @@ import {
 } from '@lody/shared';
 
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
-import { createSessionBackend, type SessionBackend } from '@/session/session-backend';
+import { createSessionBackend, type SessionHistoryWritePort } from '@/session/session-backend';
 import {
   readMachineLocalProjects,
   upsertMachineLocalProject,
@@ -147,7 +147,7 @@ export function materializeReplay(args: {
 
 /** The document rejects the imported runtime selection once a Lody turn is newer. */
 async function applyBoundHistoryImport(
-  backend: Pick<SessionBackend, 'applyHistoryImport' | 'applyAcpRuntimeConfigPatch'>,
+  backend: Pick<SessionHistoryWritePort, 'applyHistoryImport' | 'applyAcpRuntimeConfigPatch'>,
   input: HistoryImportInput & { replay: MaterializedReplay }
 ): Promise<number> {
   const result = await backend.applyHistoryImport(input);
@@ -463,19 +463,20 @@ export class LocalProjectHistorySyncService {
   private async launchProvider(
     config: AgentConfigMeta | null | undefined
   ): Promise<HistoryProviderLaunch> {
-    return config
-      ? {
-          ...this.provider,
-          agentConfigId: config.id,
-          magpieGatewayUrl: config.magpieGatewayUrl,
-          customAcp: config.customAcp,
-          runtimeOverrides: config.runtimeOverrides,
-          env: config.env,
-          codexProfile: config.codexAuth
-            ? await getCodexProfileStore().resolve(this.context.workspaceId, config)
-            : undefined,
-        }
-      : this.provider;
+    if (!config) return this.provider;
+    const managedProfile = await resolveProfileForProvider(
+      { workspaceId: this.context.workspaceId, machineId: this.context.machineId },
+      config
+    );
+    return {
+      ...this.provider,
+      agentConfigId: config.id,
+      magpieGatewayUrl: config.magpieGatewayUrl,
+      customAcp: config.customAcp,
+      runtimeOverrides: config.runtimeOverrides,
+      env: config.env,
+      managedProfile,
+    };
   }
 
   private async loadReplay(
@@ -1148,4 +1149,4 @@ export class LocalProjectHistorySyncService {
     } satisfies Partial<SessionMeta>);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import { resolveProfileForProvider } from '@/agent/managed-profile';

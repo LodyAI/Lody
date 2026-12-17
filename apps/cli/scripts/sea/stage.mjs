@@ -23,7 +23,7 @@ process.env.LODY_CLI_STAGING_DIR = staging;
 const native = await import(
   new URL('../../../electron/scripts/cli-native-deps.mjs', import.meta.url)
 );
-native.stageCliRuntimePackages();
+await native.stageCliRuntimePackages();
 const target = { platform: process.platform, arch: process.arch };
 native.installSorbetTargetBinaries(target);
 native.installEmbeddedSqliteBinding(target);

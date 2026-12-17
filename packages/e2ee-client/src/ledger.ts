@@ -248,6 +248,36 @@ export const personalLedgerControl = (input: {
         }
         // Re-verified persisted state can satisfy an already installed approval offline.
         yield* current();
+      } else if (approval.kind === 'checkpoint') {
+        const local = yield* feed.current();
+        if (local.view.length < approval.view.length) {
+          if (
+            approval.origin.kind === 'genesis' &&
+            approval.origin.suffix &&
+            1 + approval.origin.suffix.records.length === approval.view.length &&
+            local.view.length >= 1
+          ) {
+            const start = local.bootstrap ? 0 : local.view.length;
+            const records =
+              start === 0
+                ? [approval.origin.record, ...approval.origin.suffix.records]
+                : approval.origin.suffix.records.slice(start - 1);
+            if (records.length > 0) {
+              yield* acceptWithCompaction(
+                {
+                  requestOffset: local.offset,
+                  nextOffset: approval.origin.suffix.offset,
+                  records,
+                  upToDate: true,
+                },
+                { head: approval.view.head, length: approval.view.length }
+              );
+            }
+          } else {
+            yield* advanceFeed(false);
+          }
+        }
+        yield* current();
       } else if (approval.kind === 'retained') {
         const local = yield* feed.current();
         if (local.view.length < approval.view.length) {

@@ -56,6 +56,54 @@ describe('resolveTurnLiveness', () => {
     ).toEqual({ kind: 'noUpdateYet' });
     expect(resolveTurnLiveness({ ...base, lastUpdateAt: null })).toEqual({ kind: 'noUpdateYet' });
   });
+
+  it('uses daemon presence lastOutputAt across switches, catch-up and syncing while keeping newer live stamps', () => {
+    const presenceAt = LIVE_SINCE - 90_000;
+    expect(
+      resolveTurnLiveness({
+        ...base,
+        sync: 'syncing',
+        liveSince: null,
+        lastUpdateAt: null,
+        presenceLastOutputAt: presenceAt,
+        nowMs: LIVE_SINCE,
+      })
+    ).toEqual({ kind: 'updated', sinceMs: 90_000, stale: true });
+
+    // Catch-up batch cannot mask the real daemon output timestamp.
+    expect(
+      resolveTurnLiveness({
+        ...base,
+        lastUpdateAt: LIVE_SINCE + LIVE_SYNC_SETTLE_MS - 1,
+        presenceLastOutputAt: presenceAt,
+        nowMs: LIVE_SINCE + 2_000,
+      })
+    ).toEqual({ kind: 'updated', sinceMs: 92_000, stale: true });
+
+    // Newer live output beats an older 30s presence heartbeat.
+    expect(
+      resolveTurnLiveness({
+        ...base,
+        presenceLastOutputAt: presenceAt,
+      })
+    ).toEqual({ kind: 'updated', sinceMs: 12_000, stale: false });
+
+    // Offline and waiting-on-user still take precedence over presenceLastOutputAt.
+    expect(
+      resolveTurnLiveness({
+        ...base,
+        sync: 'offline',
+        presenceLastOutputAt: presenceAt,
+      })
+    ).toEqual({ kind: 'offline' });
+    expect(
+      resolveTurnLiveness({
+        ...base,
+        activity: 'awaitingUser',
+        presenceLastOutputAt: presenceAt,
+      })
+    ).toEqual({ kind: 'awaitingUser' });
+  });
 });
 
 describe('resolveTurnSilenceMs', () => {

@@ -1,3 +1,4 @@
+import { isEditableFormControl } from '../dom/realm';
 import { focus } from '../tokens/scales.stylex';
 
 export type FocusModality = 'keyboard' | 'pointer';
@@ -15,19 +16,25 @@ const NAVIGATION_KEYS = new Set([
   'PageDown',
 ]);
 
-const varName = (reference: string): string => /var\((--[^),\s]+)/.exec(reference)?.[1] ?? '';
+const RING_WIDTH_VAR = /var\((--[^),\s]+)/.exec(focus.ringWidth)?.[1] ?? '';
 
-const isTextEntry = (target: EventTarget | null): boolean => {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
-  return (
-    target instanceof HTMLInputElement &&
-    !['button', 'checkbox', 'radio', 'range', 'submit', 'reset', 'color', 'file'].includes(
-      target.type
-    )
-  );
-};
+function applyFocusRingWidth(root: HTMLElement, modality: FocusModality): void {
+  if (!RING_WIDTH_VAR) return;
+  if (modality === 'pointer') root.style.setProperty(RING_WIDTH_VAR, '0px');
+  else root.style.removeProperty(RING_WIDTH_VAR);
+}
+
+/**
+ * Re-applies the document's active focus-modality CSS variable after a host
+ * replaces `documentElement.style.cssText` (for example, popup theme sync).
+ */
+export function reapplyFocusModality(doc: Document = document): void {
+  const root = doc.documentElement;
+  const modality = root.dataset.focusModality;
+  if (modality === 'pointer' || modality === 'keyboard') {
+    applyFocusRingWidth(root, modality);
+  }
+}
 
 /**
  * Draw focus rings only for a person navigating with the keyboard.
@@ -45,22 +52,19 @@ const isTextEntry = (target: EventTarget | null): boolean => {
  */
 export function installFocusModality(doc: Document = document): () => void {
   const root = doc.documentElement;
-  const ringWidth = varName(focus.ringWidth);
   let current: FocusModality | null = null;
 
   const set = (next: FocusModality) => {
     if (next === current) return;
     current = next;
     root.dataset.focusModality = next;
-    if (!ringWidth) return;
-    if (next === 'pointer') root.style.setProperty(ringWidth, '0px');
-    else root.style.removeProperty(ringWidth);
+    applyFocusRingWidth(root, next);
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (!NAVIGATION_KEYS.has(event.key)) return;
-    if (event.key !== 'Tab' && isTextEntry(event.target)) return;
+    if (event.key !== 'Tab' && isEditableFormControl(event.target)) return;
     set('keyboard');
   };
   const onPointerDown = () => set('pointer');
@@ -72,6 +76,6 @@ export function installFocusModality(doc: Document = document): () => void {
     doc.removeEventListener('keydown', onKeyDown, true);
     doc.removeEventListener('pointerdown', onPointerDown, true);
     delete root.dataset.focusModality;
-    if (ringWidth) root.style.removeProperty(ringWidth);
+    if (RING_WIDTH_VAR) root.style.removeProperty(RING_WIDTH_VAR);
   };
 }

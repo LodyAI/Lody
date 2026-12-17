@@ -149,6 +149,7 @@ export class PersonalHostPlatform extends Context.Service<
       submit?(input: {
         token: string;
         keyPackageHex: string;
+        requestMac?: string;
       }): Effect.Effect<E2eeMemberReplies['submit'], unknown>;
       /** Relay state for this account's own request. `committed` is a hint; only the
        * verified signed history admits the device. */

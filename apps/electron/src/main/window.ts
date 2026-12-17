@@ -1,4 +1,5 @@
 import { allowTodayCompanion } from './today-windows'
+import { allowDetachedPanelWindow } from './detached-panel-windows'
 import { installRendererUnloadConfirmation } from './renderer-unload'
 import { isAppResourceLink } from '@lody/shared/session-link'
 import { getWindowTargetPath, presentWindowTarget } from './window-target'
@@ -25,9 +26,8 @@ import {
 } from './window-persistence'
 import {
   applyResolvedWindowTheme,
-  getInitialMainWindowThemeSource,
-  getMainWindowBackgroundColor,
-  getMainWindowTitleBarOverlay
+  getBaseWindowChromeOptions,
+  getInitialMainWindowThemeSource
 } from './window-theme'
 import { readStartupThemeSource } from './theme-settings'
 import { formatUnknownError, normalizeExternalHttpUrl } from './utils'
@@ -37,7 +37,7 @@ import { createRendererProcessGoneHandling } from './renderer-process-gone'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
-import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
+import { isLocalPlatform, desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
 import {
   resolveMainWindowRuntimePolicy,
   resolveProcessMainWindowRuntimePolicy
@@ -65,6 +65,8 @@ import {
   type ReloadTarget,
   type RecoveryContext
 } from './renderer-recovery'
+
+declare const __LODY_CLOUD_ENDPOINTS__: Readonly<Record<string, string>>
 
 let productWindowIcon = ''
 
@@ -415,23 +417,8 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
           ...getMainWindowConstructorOptions(),
           ...(options.auxiliary ? { width: 1000, height: 760 } : {})
         }),
-    show: false,
-    backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
-    autoHideMenuBar: true,
+    ...getBaseWindowChromeOptions(resolvedTheme, process.platform),
     ...(process.platform === 'linux' ? { icon: productWindowIcon } : {}),
-    // Keep equal 16px window insets and the first light's 23px centre on the
-    // sidebar navigation icons' 23px centreline (15px start + 8px half-width).
-    ...(process.platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
-      : {}),
-    // Windows: hide the native title bar and retain OS-drawn caption buttons
-    // over a transparent background, with glyphs tinted to match the theme.
-    ...(process.platform === 'win32'
-      ? {
-          titleBarStyle: 'hidden',
-          titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme)
-        }
-      : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       backgroundThrottling: runtimePolicy.backgroundThrottling,
@@ -440,9 +427,14 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       // language detection does not mistake the available .pak for user intent.
       additionalArguments: [
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
+        ...(isLocalPlatform()
+          ? []
+          : [
+              `--lody-cloud-endpoints=${encodeURIComponent(JSON.stringify(__LODY_CLOUD_ENDPOINTS__))}`
+            ]),
         // Preload admits the probe channels only when main registered them.
         ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
-        ...(nativeWorkspaceMetaEnabled ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
+        ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,
@@ -503,19 +495,10 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
   })
 
   window.webContents.setWindowOpenHandler((details) => {
-    const today = allowTodayCompanion(window, details, {
-      show: false,
-      backgroundColor: getMainWindowBackgroundColor(resolvedTheme),
-      autoHideMenuBar: true,
-      ...(process.platform === 'darwin'
-        ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 16, y: 16 } }
-        : {}),
-      ...(process.platform === 'win32'
-        ? { titleBarStyle: 'hidden', titleBarOverlay: getMainWindowTitleBarOverlay(resolvedTheme) }
-        : {}),
-      webPreferences: { sandbox: false, nodeIntegration: false, contextIsolation: true }
-    })
+    const today = allowTodayCompanion(window, details)
     if (today) return today
+    const detachedPanel = allowDetachedPanelWindow(window, details)
+    if (detachedPanel) return detachedPanel
     if (isAppResourceLink(details.url)) {
       window.webContents.send('app.deepLink', details.url)
       return { action: 'deny' }

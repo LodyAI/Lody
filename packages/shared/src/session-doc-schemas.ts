@@ -493,9 +493,14 @@ export const sessionDocSchema = schema({
   humanInputReceipts: schema
     .LoroMap({}, { required: false })
     .catchall(schema.LoroMap({ userId: schema.String() })),
-  /** Latest Stop only; metadata carries its marker, not its payload. */
+  /** Latest cancellation only; metadata carries its marker, not its payload. */
   cancelRequest: schema.LoroMap(
-    { id: schema.String(), turnId: schema.String() },
+    {
+      id: schema.String(),
+      turnId: schema.String(),
+      /** `false` is interrupt-and-send rather than Stop; absent keeps legacy Stop semantics. */
+      pauseInbox: schema.Boolean({ required: false }),
+    },
     { required: false }
   ),
   /** Temporary durable state for an asynchronous Session fork. Removed on success. */

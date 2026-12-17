@@ -53,8 +53,13 @@ describe('encrypted ACP interaction client', () => {
       await import('@lody/shared/e2ee-rpc');
     const crypto = await createAcpInteractionCrypto();
     expect(crypto.responseRecipient.publicKey.type).toBe('rpc-secret-public-key-v2');
-    const target = await createRpcSecretRecipient(2);
-    const legacyTarget = await createRpcSecretRecipient(1);
+    const target = await createRpcSecretRecipient();
+    const legacyKey = {
+      type: 'rpc-secret-public-key-v1',
+      algorithm: 'ECDH-P256-AES-256-GCM',
+      keyId: 'key',
+      publicKey: { kty: 'EC', crv: 'P-256', x: 'AA', y: 'AA' },
+    } as never;
     const identity = {
       workspaceId: 'workspace',
       machineId: 'machine',
@@ -90,12 +95,16 @@ describe('encrypted ACP interaction client', () => {
     ).rejects.toThrow();
     // An encrypted workspace never seals to, or opens from, the P-256 v1 format.
     await expect(
-      crypto.sealInput({ ...input, publicKey: legacyTarget.publicKey, input: { token: 'private' } })
+      crypto.sealInput({ ...input, publicKey: legacyKey, input: { token: 'private' } })
     ).rejects.toThrow();
     await expect(
       crypto.responseRecipient.open({
         ...response,
-        envelope: await encryptRpcSecret(legacyTarget.publicKey, '{}', 'context'),
+        envelope: {
+          type: 'rpc-secret-envelope-v1',
+          algorithm: 'ECDH-P256-AES-256-GCM',
+          keyId: 'key',
+        } as never,
       })
     ).rejects.toThrow();
   });

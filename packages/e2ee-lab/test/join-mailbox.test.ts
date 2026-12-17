@@ -15,10 +15,7 @@ import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
-const signer = (seed: number) => {
-  const device = testDevice(seed);
-  return { ...device, sign: device.signer.sign };
-};
+const signer = (seed: number) => testDevice(seed);
 describe('public signed Lab join metadata, synthetic account labels only', () => {
   it('durably stores real signed requests, preserves first-label binding and same-ID signer across reopen, and does not grant membership', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lab-joins-')),

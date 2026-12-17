@@ -14,12 +14,7 @@ import {
   Duration,
 } from 'effect';
 import { importBrowserDevice, type BrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
-import {
-  verifyWorkspaceInvitationSnapshot,
-  RecoveryVaults,
-  makeWorkspaceRecovery,
-  memoryRecoveryEpochKeys,
-} from '@lody/e2ee-core';
+import { RecoveryVaults, makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
 import { RecoveryVaultStore, RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
 import { accountUserId } from '@lody/e2ee-core/protocol';
 import { makePortableAccountPairingApprover } from '../../src/account-requester';
@@ -40,7 +35,6 @@ import {
   hashRecordBytes,
   signGenesisRecord,
   verifyLedger,
-  signLedgerSnapshot,
   prepareLedgerCommand,
   prepareMemberJoin,
   makeDeviceKeySigner,

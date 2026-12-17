@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { getWorkspaceFlockDocId } from '@lody/shared';
 import { projectConfigStore } from '../plugins/project-config-store';
 import {
@@ -16,12 +17,15 @@ import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import type { CliE2eeWorkspaceLegacy } from './e2ee/workspace-legacy';
 import type { AuthorityStamp } from './e2ee/authority-clock';
 import { LoroDocumentManager } from '@/lib/loro/doc';
+import { ensureOrdinaryAgentFile, MachineAgentStore } from '@/lib/machine-agent-store';
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
+import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
 import { Logger } from '@/utils/logger';
 import {
   getServerNow,
+  type AgentConfigId,
   CliType,
   getScheduleRoomId,
   getSessionRoomId,
@@ -41,7 +45,10 @@ import {
 import { getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { SessionManager } from '@/session/session-manager';
 import { installRoostNodeSessionBackend } from '@/session/roost-node-session';
-import { createDaemonRemoteRoostSessionHistoryFactory } from '@/session/roost-remote-session';
+import {
+  createDaemonRemoteRoostSessionHistoryFactory,
+  createEncryptedRoostDirectWriteFactory,
+} from '@/session/roost-remote-session';
 import { routeRemoteOwnedSessionHistory } from '@/session/session-backend';
 import { createCommandSessionHistoryFactory } from '@/lib/command-runtime';
 import pkg from '@/pkg';
@@ -81,7 +88,7 @@ interface LodyOptions {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
+      responseKey: import('@lody/shared').RpcSecretPublicKeyV2;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   logger: Logger;
@@ -148,6 +155,7 @@ export class Lody {
   private startingEncryptedHost?: PluginRuntime;
   private encryptedPlugin?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
+  private stopDeviceNote?: () => void;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
   private startReceipt?: Promise<void>;
   private clientLossReceipt?: ReturnType<typeof daemonLossObserver.register>;
@@ -220,9 +228,13 @@ export class Lody {
           if (recorded) owner.clientLossReceipt?.loss(owner.encryptedRevocation);
           try {
             await owner.startReceipt?.catch(() => undefined);
-            if (options.onEncryptedAccessLost) await options.onEncryptedAccessLost(owner, reason);
-            else await owner.cleanup();
-            if (!owner.startReceipt) await owner.documentManager.cleanUp();
+            const stop = async () => {
+              if (options.onEncryptedAccessLost) await options.onEncryptedAccessLost(owner, reason);
+              else await owner.cleanup();
+              if (!owner.startReceipt) await owner.documentManager.cleanUp();
+            };
+            if (recorded) await owner.documentManager.drainForEncryptedRemoval(stop);
+            else await stop();
             owner.clientLossReceipt?.retired();
           } catch (cause) {
             owner.clientLossReceipt?.failed();
@@ -362,20 +374,25 @@ export class Lody {
             },
             options.workspaceId
           );
-    const ownerHistoryRouter = !commandHistoryFactory
+    const remoteWriteFactory = e2ee
+      ? createEncryptedRoostDirectWriteFactory(() => {
+          if (!manager) throw new Error('Workspace document manager is unavailable');
+          return manager;
+        })
+      : commandHistoryFactory;
+    const ownerHistoryRouter = !remoteWriteFactory
       ? undefined
       : routeRemoteOwnedSessionHistory(
           options.machineId,
-          e2ee
-            ? commandHistoryFactory
-            : createDaemonRemoteRoostSessionHistoryFactory(
-                {
-                  getSync: () => manager?.getRoostRemoteReadSync(),
-                  subscribe: (sessionId, listener) =>
-                    manager?.subscribeRoostRemoteRead(sessionId, listener) ?? (() => {}),
-                },
-                commandHistoryFactory
-              )
+          createDaemonRemoteRoostSessionHistoryFactory(
+            {
+              getSync: () => manager?.getRoostRemoteReadSync(),
+              subscribe: (sessionId, listener) =>
+                manager?.subscribeRoostRemoteRead(sessionId, listener) ?? (() => {}),
+            },
+            remoteWriteFactory,
+            e2ee ? { directStreamsWrites: true } : undefined
+          )
         );
     manager = await traceAsync(
       options.logger,
@@ -390,6 +407,7 @@ export class Lody {
           streamsTokens: e2ee?.tokens ?? options.cloudPort.streamsTokens,
           encryptedWorkspace: e2ee,
           cloudBilling: options.cloudPort.billing,
+          localMachineId: options.machineId,
           ownerHistoryRouter,
           onStorageWriteFailure: options.onStorageWriteFailure,
         })
@@ -398,8 +416,26 @@ export class Lody {
       await e2ee?.close();
       throw error;
     });
+    const agentStore = new MachineAgentStore({
+      file: e2ee
+        ? path.join(e2ee.repositoryDirectory, 'agent-configs.json')
+        : ensureOrdinaryAgentFile(options.workspaceId, options.machineId),
+      machineId: options.machineId,
+      now: getServerNow,
+      importsSharedAgents: !e2ee,
+    });
+    if (agentStore.damaged)
+      options.logger.error('[agent-config] The Agent file is damaged; no Agent can run here');
+    manager.attachMachineAgentStore(agentStore);
+    // Without a cloud the local document is already complete, and no later sync would start this.
+    if (options.cloudPort.kind === 'local')
+      await manager.migrateMachineAgents([]).catch((error: unknown) => {
+        options.logger.error(
+          `[agent-config] Could not move the Agents to their file: ${formatErrorMessage(error)}`
+        );
+      });
     const lody = new Lody(options, manager, encryptedExecution);
-    if (!e2ee && options.cloudPort.streamsTokens) {
+    if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);
     }
     lody.encryptedWorkspace = e2ee;
@@ -488,7 +524,7 @@ export class Lody {
           this.machineId,
           this.workspaceId,
           documentManager,
-          { cloudPort: options.cloudPort }
+          { cloudPort: options.cloudPort, cloudMachine: Boolean(options.tonboHold?.isEnabled) }
         ),
       workspaceDocument: documentManager,
       memoryPressure: options.memoryPressure,
@@ -704,6 +740,19 @@ export class Lody {
       (sessionId) => this.runtime.resolveSessionExecutionScope(sessionId)
     );
     this.documentManager.ensureMachineFlockDocJoined(this.machineId, { reason: 'lody-start' });
+    const encrypted = this.encryptedWorkspace;
+    if (encrypted && !this.cleanedUp) {
+      const { startMachineDeviceNote } = await import('./e2ee/machine-device-note');
+      if (!this.cleanedUp)
+        this.stopDeviceNote = startMachineDeviceNote({
+          workspaceId: this.workspaceId,
+          directory: encrypted.repositoryDirectory,
+          repo: this.documentManager.repo,
+          engineOwned: this.documentManager.nativeWorkspaceMeta !== null,
+          deviceId: async () => (await encrypted.status()).deviceId,
+          ready: () => this.documentManager.waitForInitialMetaSync(),
+        });
+    }
     this.sorbetStoreMirror.start();
   }
 
@@ -774,7 +823,9 @@ export class Lody {
   }
 
   private async ensureBuiltinAgentConfigs(cliTypes: CliType[]): Promise<boolean> {
-    if (cliTypes.length === 0) {
+    const agentStore = this.documentManager.getMachineAgentStore();
+    if (agentStore?.migrated) await this.documentManager.removeImportedAgentRecords();
+    if (agentStore?.damaged || (cliTypes.length === 0 && agentStore?.migrated !== false)) {
       return true;
     }
     const syncedMachineFlock = await this.documentManager.syncMachineFlockDoc(this.machineId, {
@@ -785,6 +836,11 @@ export class Lody {
         `[agent-config] Machine Flock sync is not complete for workspace ${this.workspaceId} machine ${this.machineId}; skipping builtin agent registration for this attempt`
       );
       return false;
+    }
+
+    if (agentStore && !agentStore.migrated) {
+      const kept = await this.documentManager.migrateMachineAgents(cliTypes);
+      void this.refreshMigratedAgents(kept);
     }
 
     // "Not in the list" cannot tell "never created" from "just removed by the user".
@@ -833,8 +889,16 @@ export class Lody {
     return completed;
   }
 
+  private async refreshMigratedAgents(configIds: readonly AgentConfigId[]): Promise<void> {
+    for (const configId of configIds) {
+      if (this.cleanedUp) return;
+      await this.runtime.getMessageHandler()?.refreshMachineAgentCapabilities(configId);
+    }
+  }
+
   private scheduleBuiltinAgentConfigRetry(cliTypes: CliType[]): void {
-    if (cliTypes.length === 0 || this.cleanedUp) {
+    const agentStore = this.documentManager.getMachineAgentStore();
+    if ((cliTypes.length === 0 && agentStore?.migrated !== false) || this.cleanedUp) {
       return;
     }
 
@@ -883,6 +947,7 @@ export class Lody {
 
   cleanup = async () => {
     this.cleanedUp = true;
+    this.stopDeviceNote?.();
     this.sorbetStoreMirror.stop();
     if (this.builtinAgentConfigRetryTimer) {
       clearTimeout(this.builtinAgentConfigRetryTimer);
@@ -897,7 +962,24 @@ export class Lody {
       try {
         await this.runtime.cleanup();
       } finally {
-        await (await this.encryptedPlugin)?.dispose();
+        // The Sorbet ACP service is a detached daemon, not a child of this
+        // process; only an explicit retire releases its install-tree file
+        // locks (the NSIS upgrade path) instead of waiting out its idle
+        // timeout. Unconditional and best-effort: the drain behavior is the
+        // service's own, and an exit path must never fail.
+        try {
+          const retired = await retireSorbetAcpService();
+          this.logger.debug(
+            `[sorbet-acp-service] Retire ${retired ? 'acknowledged' : 'not acknowledged'}`
+          );
+        } catch (error) {
+          this.logger.debug(`[sorbet-acp-service] Retire failed: ${formatErrorMessage(error)}`);
+        }
+        try {
+          if (!this.startReceipt) await this.documentManager.cleanUp?.();
+        } finally {
+          await (await this.encryptedPlugin)?.dispose();
+        }
       }
     }
   };
@@ -1038,6 +1120,14 @@ export class Lody {
     if (!(await this.encryptedWorkspace.status()).hasCurrentKey)
       throw new Error('e2ee_waiting_for_key');
     return true;
+  }
+
+  async settleRejectedMachineAccess(): Promise<void> {
+    await this.encryptedWorkspace?.settleRejectedMachineAccess();
+  }
+
+  async encryptedRemovalCleanup(): Promise<void> {
+    await this.encryptedWorkspace?.removalCleanup();
   }
 
   async attachRemoteBridge(): Promise<void> {

@@ -43,7 +43,8 @@ export type V2ConnectTarget = v2.Stream | v2.AgentApp;
 
 /** Client-side callbacks implemented by the V2 host adapter. */
 export interface V2ClientHostCallbacks {
-  sessionUpdate(params: v2.UpdateSessionNotification): Promise<void>;
+  recordInboundUpdate?(kind: string, sessionId?: string): number;
+  sessionUpdate(params: v2.UpdateSessionNotification, receivedSeq?: number): Promise<void>;
   requestPermission(
     params: v2.RequestPermissionRequest,
     signal: AbortSignal
@@ -155,9 +156,13 @@ export const connectV2WireDriver = (
 
   let app = v2
     .client({ name: 'lody-cli' })
-    .onNotification(v2.methods.client.session.update, ({ params }) =>
-      enqueueUpdate(() => callbacks.sessionUpdate(params))
-    )
+    .onNotification(v2.methods.client.session.update, ({ params }) => {
+      const receivedSeq = callbacks.recordInboundUpdate?.(
+        params.update.sessionUpdate,
+        params.sessionId
+      );
+      return enqueueUpdate(() => callbacks.sessionUpdate(params, receivedSeq));
+    })
     .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
       return await callbacks.requestPermission(params, signal);
@@ -394,7 +399,7 @@ export const assembleV2SessionPorts = (args: {
         worktreeProject: params.worktreeProject,
         modelId: params.modelId,
         configOptionValues: params.initialConfigValues,
-        includeSessionConfigInMeta: !capabilities.session.optionsProbe,
+        includeSessionConfigInMeta: true,
       });
       const initialConfigOptions = encodeInitialConfigOptionsForV2(
         params.initialConfigValues,
@@ -429,7 +434,7 @@ export const assembleV2SessionPorts = (args: {
               worktreeProject: params.worktreeProject,
               modelId: params.modelId,
               configOptionValues: params.initialConfigValues,
-              includeSessionConfigInMeta: !capabilities.session.optionsProbe,
+              includeSessionConfigInMeta: true,
             });
             const initialConfigOptions = encodeInitialConfigOptionsForV2(
               params.initialConfigValues,
@@ -491,7 +496,7 @@ export const assembleV2SessionPorts = (args: {
               forkAtTurnId: params.cursorId ? undefined : params.forkAtTurnId,
               modelId: params.modelId,
               configOptionValues: params.initialConfigValues,
-              includeSessionConfigInMeta: !capabilities.session.optionsProbe,
+              includeSessionConfigInMeta: true,
             });
             const res = await connection.forkSession(
               {
@@ -533,16 +538,27 @@ export const assembleV2SessionPorts = (args: {
           }
         : submission.meta;
 
+      const request = {
+        sessionId: submission.sessionId,
+        prompt: nonEmptyPrompt,
+        ...(meta ? { _meta: meta } : {}),
+      };
+      const options = toSendOptions(submission.signal);
       try {
-        const res = await connection.prompt(
-          {
-            sessionId: submission.sessionId,
-            prompt: nonEmptyPrompt,
-            idempotencyKey: submission.idempotencyKey,
-            ...(meta ? { _meta: meta } : {}),
-          },
-          toSendOptions(submission.signal)
-        );
+        const res = await connection
+          .prompt({ ...request, idempotencyKey: submission.idempotencyKey }, options)
+          .catch((error: unknown) => {
+            // This exact rejection means the agent refused the key before inserting the prompt.
+            if (
+              !(error instanceof v2.RequestError) ||
+              error.code !== -32602 ||
+              error.data !== 'Keyed prompts are not supported' ||
+              submission.signal?.aborted
+            ) {
+              throw error;
+            }
+            return connection.prompt(request, options);
+          });
         return { status: 'inserted' as const, messageId: res.messageId };
       } catch (error) {
         return classifyPromptSubmissionError(error, { includeCancelledCode: true });
@@ -586,6 +602,7 @@ export const assembleV2SessionPorts = (args: {
             return {
               configOptions: mapV2ConfigOptions(res.configOptions),
               availableCommands: mapV2AvailableCommands(res.availableCommands),
+              ...(isPlainRecord(res._meta) ? { rawMeta: res._meta } : {}),
             };
           },
         }

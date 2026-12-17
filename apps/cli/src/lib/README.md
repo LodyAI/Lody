@@ -23,8 +23,9 @@ embedded clients pass them at startup, while local builds do not require them.
 ## Local persistence
 
 - `private-credential-file.ts` — publishes complete owner-only credential files
-  on POSIX using an exclusive temporary file and rename. Login and Git broker
-  state share it so replacement also removes permissive legacy file modes.
+  using an exclusive temporary file and rename, so an interrupted write keeps the
+  earlier file. Login, Git broker and Agent state share it; on POSIX, replacement
+  also removes permissive legacy file modes.
 
 - `local-workspace-catalog.ts` — cached workspace/identity discovery; mutations
   compose native FileLocks and keep the file write inside its lease. Read-cache
@@ -189,7 +190,11 @@ settles. A lost response does not authorize repeating an uncertain execution.
 - `session-gc-manager.ts` — idle cleanup plus memory-pressure reclamation. Idle also
   asks the native agent (`AgentClient.getNativeWork`, from Core `sessionActivity`)
   whether it still runs or waits on background tasks
-  ([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-18-gc-respects-native-agent-work.md)). Per-OS
+  ([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-18-gc-respects-native-agent-work.md)),
+  and probes descendant OS process CPU deltas (`session-child-process-activity.ts`) on
+  demand so agents without `sessionActivity` keep active background children alive for up
+  to `activeChildProcessMaxIdleMs` (default 2 hours, including during Loro WASM pressure)
+  and are deprioritized behind purely idle sessions under memory pressure. Per-OS
   measurement rationale:
   [`.agents/docs/cli-lib-memory-pressure.md`](../../../../.agents/docs/cli-lib-memory-pressure.md).
   GC inspects the latest goal through local storage queries. See the

@@ -26,7 +26,6 @@ import {
 
 type Credentials = Effect.Success<ReturnType<typeof makeLabCredentials>>;
 type Control = Effect.Success<ReturnType<typeof makeLabControlGateway>>;
-import { invitationSnapshotWire, parseInvitationSnapshot } from './invitation-wire';
 
 type Joins = Effect.Success<ReturnType<typeof makeLabJoinMailbox>>;
 class LabHttpError extends Data.TaggedError('LabHttpError')<{ readonly status: number }> {}
@@ -314,30 +313,6 @@ export function makeLabHttpHost(input: {
           // only reverified genesis bytes, never a current trusted endpoint/view.
           return { genesis: Buffer.from(saved.record).toString('hex') };
         }
-        const invitationMatch =
-          /^\/v1\/spaces\/([0-9a-f]{64})\/joins\/([0-9a-f]{32})\/snapshot$/.exec(path);
-        if (invitationMatch && (request.method === 'GET' || request.method === 'PUT')) {
-          const authorization = request.headers.authorization;
-          if (typeof authorization !== 'string' || !/^Bearer [0-9a-f]{64}$/.test(authorization))
-            return yield* reject(401);
-          const credential = yield* credentials.authenticate(authorization.slice(7)),
-            anchor = yield* Effect.fromResult(Bytes.genesisHash(hex(invitationMatch[1], 32))),
-            requestId = yield* Effect.fromResult(Bytes.requestId(hex(invitationMatch[2], 16))),
-            owner = joins?.(anchor);
-          if (!owner) return yield* reject(404);
-          if (request.method === 'GET') {
-            const receipt = yield* owner.readSnapshot(credential, requestId);
-            return { snapshot: receipt ? invitationSnapshotWire(receipt) : null };
-          }
-          yield* owner.putSnapshot(
-            credential,
-            requestId,
-            yield* Effect.fromResult(
-              parseInvitationSnapshot(yield* json(request, 4 * 1024 * 1024 + 4096))
-            )
-          );
-          return { ok: true };
-        }
         const joinsMatch = /^\/v1\/spaces\/([0-9a-f]{64})\/joins$/.exec(path);
         if (joinsMatch && (request.method === 'GET' || request.method === 'POST')) {
           const authorization = request.headers.authorization;
@@ -427,12 +402,17 @@ export function makeLabHttpHost(input: {
         }
         if (path === '/v1/credentials/challenge') {
           const value = yield* json(request);
-          const device = yield* Effect.try({
-            try: () => Result.getOrThrow(Bytes.signingPublicKey(hex(value.deviceHex, 32))),
+          const { device, signingPublicKey } = yield* Effect.try({
+            try: () => ({
+              device: Result.getOrThrow(Bytes.signingPublicKey(hex(value.deviceHex, 32))),
+              signingPublicKey: hex(value.signingPublicKeyHex, 97),
+            }),
             catch: () => reject(400),
           });
           if (typeof value.account !== 'string') return yield* reject(400);
-          return { nonce: yield* credentials.issueChallenge(value.account, device) };
+          return {
+            nonce: yield* credentials.issueChallenge(value.account, device, signingPublicKey),
+          };
         }
         if (path === '/v1/credentials') {
           const value = yield* json(request);
@@ -448,7 +428,7 @@ export function makeLabHttpHost(input: {
                 account: value.account,
                 nonce: value.nonce,
                 device: Result.getOrThrow(Bytes.signingPublicKey(hex(value.deviceHex, 32))),
-                signature: Result.getOrThrow(Bytes.signature(hex(value.signature, 64))),
+                signature: hex(value.signature, 96),
                 genesis:
                   value.genesisHex == null
                     ? null

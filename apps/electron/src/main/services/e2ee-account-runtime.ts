@@ -21,7 +21,13 @@ import type { makeDesktopE2eeRuntimeHost } from './e2ee-runtime.mjs'
 import { getIpcServiceDeps } from '../ipc/ipc-service-deps'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
-import { detachNativeWorkspace, refreshNativeWorkspace } from './native-encrypted-workspaces'
+import {
+  detachNativeAccount,
+  detachNativeAccountsExcept,
+  detachNativeWorkspace,
+  refreshNativeWorkspace,
+  setNativeWorkspaceHalted
+} from './native-encrypted-workspaces'
 
 // Lazy application boundary. Plain workspaces never create a Scope or touch custody.
 // Locking: a directory turn holds one shared account permit, then only its identity
@@ -212,6 +218,7 @@ export async function openWithDrain<A>(
 
 type Account = {
   accountId: string
+  workspaceId?: string
   /** Login generation the owner was opened under. */
   generation: number
   directory: string
@@ -280,14 +287,22 @@ const accountDirectory = (accountId: string) =>
 export const desktopAccountPairingDatabase = (accountId: string) =>
   join(accountDirectory(accountId), 'account-pairing.sqlite')
 /** Whether this device has a completed identity for the workspace. An unfinished restore
- * leaves a directory behind, so the directory alone does not count. */
+ * leaves a directory behind, so the directory alone does not count. An identity that cannot
+ * be read fails instead of counting as absent: a vault replacement would leave it out. */
 export const desktopE2eeHasWorkspaceIdentity = async (accountId: string, workspaceId: string) => {
   if (!existsSync(identityDirectory(accountId, workspaceId))) return false
   return withDesktopE2eeAccount(
     (owner) =>
       owner.bootstrap.creationFor(workspaceId).pipe(
         Effect.as(true),
-        Effect.catch(() => Effect.succeed(false))
+        Effect.catch((error) =>
+          error !== null &&
+          typeof error === 'object' &&
+          'code' in error &&
+          error.code === 'missing-binding'
+            ? Effect.succeed(false)
+            : Effect.fail(error)
+        )
       ),
     workspaceId,
     false
@@ -337,17 +352,24 @@ function observeIdentity() {
   const auth = getIpcServiceDeps().authService
   if (typeof auth.subscribeCachedSessionIdentity !== 'function') return
   observingIdentity = true
+  let lastIdentity = auth.getCachedSessionIdentity()
   auth.subscribeCachedSessionIdentity(() => {
     const captured = [...owners.values()]
-    if (captured.every((owner) => auth.getCachedSessionIdentity().userId === owner.accountId))
-      return
+    const next = auth.getCachedSessionIdentity()
+    const currentUserId = next.userId
+    const identityChanged =
+      next.userId !== lastIdentity.userId || next.generation !== lastIdentity.generation
+    lastIdentity = next
+    if (identityChanged) detachNativeAccountsExcept(currentUserId)
+    if (captured.every((owner) => currentUserId === owner.accountId)) return
     // The synchronous identity check fences new calls immediately. Resource
     // release queues behind admitted native work, without awaiting auth I/O.
     void Effect.runPromise(
       Effect.uninterruptible(
         accountTransition(
-          Effect.suspend(() =>
-            Effect.forEach(
+          Effect.suspend(() => {
+            detachNativeAccountsExcept(auth.getCachedSessionIdentity().userId)
+            return Effect.forEach(
               captured.filter((owner) => owners.get(owner.directory) === owner),
               (owner) => Effect.exit(closeOwner(owner, true))
             ).pipe(
@@ -357,7 +379,7 @@ function observeIdentity() {
                   : Effect.void
               )
             )
-          )
+          })
         )
       )
     ).catch(() => {
@@ -367,9 +389,12 @@ function observeIdentity() {
 }
 /** `identityChanged`: the owner's window readers are reported so they can open again. */
 const closeOwner = Effect.fnUntraced(function* (owner: Account, identityChanged = false) {
+  const readers = owner.readers.snapshot()
+  const workspaceIds = new Set(readers.map((reader) => reader.workspaceId))
+  if (owner.workspaceId) workspaceIds.add(owner.workspaceId)
+  for (const workspaceId of workspaceIds) detachNativeWorkspace(workspaceId)
   // Scope.close cannot retry a failed one-shot finalizer. Retain this owner's fence.
   if (owner.closeFailed) return yield* Effect.fail(accountFailure('restart-required'))
-  const readers = owner.readers.snapshot()
   const closed = yield* Effect.exit(Scope.close(owner.scope, Exit.void))
   if (Exit.isFailure(closed)) {
     owner.closeFailed = true
@@ -567,6 +592,8 @@ function runAccountOperation<A>(
                   custody,
                   bootstrap,
                   onVerifiedChange: refreshNativeWorkspace,
+                  onUpgradeHalt: (workspaceId) => setNativeWorkspaceHalted(workspaceId, true),
+                  onBeginCloseWorkspace: detachNativeWorkspace,
                   ...(iroh
                     ? {
                         iroh: {
@@ -579,6 +606,7 @@ function runAccountOperation<A>(
                 })
                 const owned: Account = {
                   accountId,
+                  ...(typeof location === 'string' ? { workspaceId: location } : {}),
                   generation: identity.generation,
                   directory,
                   scope,
@@ -616,6 +644,7 @@ function runAccountOperation<A>(
       return accountTransition(
         Effect.suspend(() => {
           const { userId, generation } = auth.getCachedSessionIdentity()
+          detachNativeAccountsExcept(userId)
           if (!userId) return closeOwners(() => true, true)
           // A stale turn closes only owners of another account or an older login; a
           // turn of the current login may already have opened its own workspace.
@@ -713,6 +742,7 @@ export function closeDesktopE2eeAccount(options?: {
     Effect.uninterruptible(
       accountTransition(
         Effect.gen(function* () {
+          detachNativeAccountsExcept(null)
           const closed = yield* Effect.exit(closeCurrent)
           if (options?.signOut) {
             if (Exit.isFailure(closed))
@@ -828,13 +858,31 @@ export async function desktopE2eeCloudClient(): Promise<{
                   sessionToken: async (signal) => {
                     if (signal?.aborted || !isOwnerAccountActive())
                       throw new Error('e2ee_account_mismatch')
-                    const token = await getIpcServiceDeps().authService.getSessionToken(
+                    const response = await getIpcServiceDeps().authService.convexToken(
                       undefined,
                       signal
                     )
                     if (signal?.aborted || !isOwnerAccountActive())
                       throw new Error('e2ee_account_mismatch')
-                    return token
+                    if (!response || typeof response !== 'object') return null
+                    if (
+                      'data' in response &&
+                      response.data &&
+                      typeof response.data === 'object' &&
+                      'token' in response.data &&
+                      typeof response.data.token === 'string' &&
+                      response.data.token.length > 0
+                    ) {
+                      return response.data.token
+                    }
+                    if (
+                      'token' in response &&
+                      typeof response.token === 'string' &&
+                      response.token.length > 0
+                    ) {
+                      return response.token
+                    }
+                    return null
                   }
                 }
               }
@@ -930,7 +978,11 @@ export function resetDesktopE2eeIdentity(input: { workspaceId?: string; resetId:
       if (workspaceId) {
         const owner = owners.get(directory)
         if (owner) yield* closeOwner(owner)
-      } else yield* closeCurrent
+        else detachNativeWorkspace(workspaceId)
+      } else {
+        detachNativeAccount(accountId)
+        yield* closeCurrent
+      }
       yield* checkConfirmation
       if (workspaceId) yield* leaseE2eeIdentity(accountDirectory(accountId))
       yield* leaseE2eeIdentity(directory, true)

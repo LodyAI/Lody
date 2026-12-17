@@ -40,6 +40,7 @@ type PromptBlockBuilder = {
     sessionId: SessionId;
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
   }) => Promise<ContentBlock[]>;
   fetchSessionImageForPrompt: (args: {
     workspaceId: WorkspaceId;
@@ -52,8 +53,6 @@ type PromptBlockBuilder = {
 const createPromptHandler = (args: {
   workspaceRoot: string;
   workspaceId: WorkspaceId;
-  encryptedWorkspace?: boolean;
-  backupExcluder?: { exclude(directory: string): Promise<'excluded'> };
 }): MessageHandler & PromptBlockBuilder => {
   const sessionManager = {
     getSession: vi.fn(() => ({
@@ -82,8 +81,6 @@ const createPromptHandler = (args: {
     machineName: 'machine',
     cliVersion: '0.0.0',
     cloudPort: createTestCloudPort(),
-    ...(args.encryptedWorkspace ? { encryptedWorkspace: true } : {}),
-    ...(args.backupExcluder ? { backupExcluder: args.backupExcluder } : {}),
   }) as MessageHandler & PromptBlockBuilder;
   return handler;
 };
@@ -99,34 +96,6 @@ describe('MessageHandler session file ACP prompt blocks', () => {
 
   afterEach(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  it("keeps an encrypted workspace's decrypted attachments out of system backups, never a local one's", async () => {
-    const excluded: string[] = [];
-    const backupExcluder = {
-      exclude: async (directory: string) => {
-        excluded.push(directory);
-        return 'excluded' as const;
-      },
-    };
-    const attachmentsDir = path.join(tmpDir, ATTACHMENTS_DIR_RELATIVE);
-    for (const encryptedWorkspace of [false, true]) {
-      const handler = createPromptHandler({
-        workspaceRoot: tmpDir,
-        workspaceId,
-        encryptedWorkspace,
-        backupExcluder,
-      });
-      try {
-        const ensure = (
-          handler as unknown as { ensureSessionAttachmentsDir(id: SessionId): Promise<string> }
-        ).ensureSessionAttachmentsDir.bind(handler);
-        expect(await ensure(sessionId)).toBe(attachmentsDir);
-        expect(excluded.includes(attachmentsDir)).toBe(encryptedWorkspace);
-      } finally {
-        await handler.cleanup();
-      }
-    }
   });
 
   it('sends materialized file attachments as ACP resource links', async () => {
@@ -561,6 +530,120 @@ describe('MessageHandler session file ACP prompt blocks', () => {
       // A retried withdrawal or replace finds it already withdrawn.
       expect(await run('own-canceled')).toMatchObject({ outcome: 'already_withdrawn' });
     });
+  });
+
+  it('interleaves positioned attachments at inline spans, keeps unpositioned ones up front, and avoids duplicate base64 images on repeat references', async () => {
+    const heroBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 9]);
+    const shotBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 4, 5]);
+    const specBytes = new TextEncoder().encode('# 404 Spec\n');
+
+    const heroBlock: Extract<SessionInputBlock, { type: 'image' }> = {
+      type: 'image',
+      imageId: 'img-hero1234',
+      fileName: 'hero.png',
+      mimeType: 'image/png',
+      sizeBytes: heroBytes.byteLength,
+    };
+    const shotBlock: Extract<SessionInputBlock, { type: 'image' }> = {
+      type: 'image',
+      imageId: 'img-shot5678',
+      fileName: 'variant.png',
+      mimeType: 'image/png',
+      sizeBytes: shotBytes.byteLength,
+    };
+    const specBlock: Extract<SessionInputBlock, { type: 'file' }> = {
+      type: 'file',
+      fileId: 'file-spec9012',
+      fileName: 'spec.md',
+      mimeType: 'text/markdown',
+      sizeBytes: specBytes.byteLength,
+      sha256: sha256Hex(specBytes),
+      textPreview: true,
+      transport: 'r2',
+      uploadedAt: 456,
+    };
+
+    const specPath = path.join(
+      tmpDir,
+      ATTACHMENTS_DIR_RELATIVE,
+      buildAttachmentFileName(specBlock.fileId, specBlock.fileName)
+    );
+    fs.mkdirSync(path.dirname(specPath), { recursive: true });
+    fs.writeFileSync(specPath, specBytes);
+
+    const handler = createPromptHandler({ workspaceRoot: tmpDir, workspaceId });
+    handler.fetchSessionImageForPrompt = vi.fn(async ({ imageId }) => {
+      const bytes = imageId === heroBlock.imageId ? heroBytes : shotBytes;
+      return {
+        block: { type: 'image', mimeType: 'image/png', data: bytes.toString('base64') },
+        bytes,
+        mimeType: 'image/png',
+        sizeBytes: bytes.byteLength,
+      };
+    });
+
+    const authoredText =
+      'Match [Image #2: variant.png] against [File #3: spec.md] and refine [Image #2: variant.png].';
+    const authoredInputBlocks: SessionInputBlock[] = [
+      heroBlock,
+      shotBlock,
+      specBlock,
+      {
+        type: 'text',
+        text: authoredText,
+        spans: [
+          { start: 6, end: 29, kind: 'attachment', label: 'variant.png', target: '1' },
+          { start: 38, end: 56, kind: 'attachment', label: 'spec.md', target: '2' },
+          { start: 68, end: 91, kind: 'attachment', label: 'variant.png', target: '1' },
+        ],
+      },
+    ];
+    const executionInputBlocks: SessionInputBlock[] = [
+      heroBlock,
+      shotBlock,
+      specBlock,
+      {
+        type: 'text',
+        text: `ROLE_PREFIX\n\n${authoredText}\n\nSYSTEM_REMINDER`,
+      },
+    ];
+
+    try {
+      const promptBlocks = await handler.buildAcpPromptBlocks({
+        workspaceId,
+        sessionId,
+        inputBlocks: executionInputBlocks,
+        authoredInputBlocks,
+      });
+
+      expect(
+        promptBlocks.map((b) =>
+          b.type === 'text'
+            ? `text:${b.text}`
+            : b.type === 'image'
+              ? `image:${b.data}`
+              : `link:${'name' in b ? b.name : ''}`
+        )
+      ).toEqual([
+        // Unpositioned attachment #0 (hero.png) stays up front
+        `image:${heroBytes.toString('base64')}`,
+        'link:hero.png',
+        // First inline attachment #1 (variant.png) interleaved right after its text reference
+        'text:ROLE_PREFIX\n\nMatch [Image #2: variant.png]',
+        `image:${shotBytes.toString('base64')}`,
+        'link:variant.png',
+        // Second inline attachment #2 (spec.md) interleaved right after its text reference
+        'text: against [File #3: spec.md]',
+        'link:spec.md',
+        // Repeat reference to attachment #1 emits resource_link ONLY (no duplicate base64 image)
+        'text: and refine [Image #2: variant.png]',
+        'link:variant.png',
+        // Trailing text + system suffix
+        'text:.\n\nSYSTEM_REMINDER',
+      ]);
+    } finally {
+      await handler.cleanup();
+    }
   });
 });
 

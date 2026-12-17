@@ -149,10 +149,14 @@ describe('PermissionPrompt', () => {
         { id: 'turn-1', role: 'assistant', items: [toolCall] },
       ] as unknown as SessionDoc['history'];
       let response: ReturnType<typeof buildAskUserQuestionElicitationResponse> | undefined;
-      responseBoundary.respond.mockImplementation(async (_sessionId, _requestId, outcome) => {
-        permission.outcome = outcome;
-        response = buildAskUserQuestionElicitationResponse(elicitation, { outcome });
-      });
+      let capturedOptions: { turnId?: string; prompt?: unknown } | undefined;
+      responseBoundary.respond.mockImplementation(
+        async (_sessionId, _requestId, outcome, options) => {
+          capturedOptions = options as { turnId?: string; prompt?: unknown } | undefined;
+          permission.outcome = outcome;
+          response = buildAskUserQuestionElicitationResponse(elicitation, { outcome });
+        }
+      );
       const show = () =>
         root.render(
           <FloatingPermissionRequest
@@ -188,6 +192,14 @@ describe('PermissionPrompt', () => {
           ? { action: 'accept', content: { question_0: 'SQLite' } }
           : { action: 'cancel' }
       );
+      expect(capturedOptions).toMatchObject({
+        turnId: 'turn-1',
+        prompt: {
+          toolCallId: toolCall.toolCallId,
+          title: 'Which storage should we use?',
+          kind: 'think',
+        },
+      });
       await act(async () => show());
       expect(hasPendingAskUserQuestion({ type: 'requestPermission' }, history)).toBe(false);
       expect(container.textContent).not.toContain('Which storage should we use?');

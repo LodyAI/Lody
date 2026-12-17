@@ -122,8 +122,14 @@ test(
       const [turnEnd] = await acp.waitForTurnEnd(1);
 
       const reviewPage = new ReviewPage(desktop.page);
+      await reviewPage.openFilesPanel();
+      await reviewPage.openFileFromTree(['src', 'generated'], 'primary-snapshot.ts');
+      await reviewPage.closeActiveFileTab('primary-snapshot.ts');
+      await reviewPage.closeFilesPanel();
+
       await reviewPage.openChangesPanel(reviewRepo.changedPaths);
       await reviewPage.openChangedFile(PRIMARY_REVIEW_DIFF_PATH, reviewRepo.changedPaths);
+      await reviewPage.expandCollapsedDiffCard('README.md');
       await reviewPage.hide();
       await reviewPage.show();
       await reviewPage.openChangedFile(SECONDARY_REVIEW_DIFF_PATH, reviewRepo.changedPaths);

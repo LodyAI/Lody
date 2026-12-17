@@ -71,6 +71,7 @@ export const sidebarSurface = stylex.create({
   },
   selected: {
     backgroundColor: sidebar.selectedFill,
+    backgroundImage: sidebar.selectedImage,
     color: sidebar.selectedText,
   },
   /** A repo or project row: the heading over its conversations. */

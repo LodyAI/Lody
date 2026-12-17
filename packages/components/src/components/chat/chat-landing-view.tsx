@@ -90,6 +90,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   hintBody: { display: 'flex', flexGrow: 1, flexDirection: 'column', gap: themeSpace[2] },
+  hintActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: themeSpace[2] },
   hintText: { fontSize: themeFontSize.sm, lineHeight: themeLineHeight.sm },
 
   /* The composer glyphs. */
@@ -281,6 +282,8 @@ export interface ChatLandingViewProps {
   contextSwitch?: ReactNode;
   /** Shown under the desktop greeting; the mobile landing ignores it. */
   ambient?: ReactNode;
+  /** Quiet corner card on the desktop page landing; omitted on mobile and dialogs. */
+  cornerAccessory?: ReactNode;
   /** Whether the submit button is disabled */
   submitDisabled?: boolean;
   /** Draft is handed off for durable acceptance but remains restorable on failure. */
@@ -318,6 +321,8 @@ export interface ChatLandingViewProps {
   hintReportBugLabel?: string;
   /** Hint message for no agent config */
   hintNoAgentConfigMessage?: string;
+  /** Label for set up Lody Agent button */
+  hintSetupLodyAgentLabel?: string;
   /** Label for go to settings button */
   hintGoToSettingsLabel?: string;
   /** Discord help message shown in the no-machine hint */
@@ -328,6 +333,8 @@ export interface ChatLandingViewProps {
   onDownloadClient?: () => void;
   /** Callback when the report-bug button (daemon-starting hint) is clicked */
   onReportBug?: () => void;
+  /** Callback when set up Lody Agent button is clicked */
+  onSetupLodyAgent?: () => void;
   /** Callback when go to agent settings button is clicked */
   onGoToAgentSettings?: () => void;
   /** Callback when mobile drawer open button is clicked */
@@ -413,6 +420,7 @@ export function ChatLandingView({
   composerStatusTone = 'info',
   contextSwitch,
   ambient,
+  cornerAccessory,
   submitDisabled = false,
   submissionPending = false,
   onSubmit,
@@ -429,11 +437,13 @@ export function ChatLandingView({
   hintDaemonStartingMessage = "The local daemon doesn't seem to have finished starting yet. If you run into trouble, report a bug and we'll take a look.",
   hintReportBugLabel = 'Report a Bug',
   hintNoAgentConfigMessage = 'No agent configured. Go to settings to create one:',
+  hintSetupLodyAgentLabel = 'Set up Lody Agent',
   hintGoToSettingsLabel = 'Go to Settings',
   hintDiscordMessage = 'Have questions? Join our Discord community for help.',
   hintDiscordLabel = 'Discord',
   onDownloadClient,
   onReportBug,
+  onSetupLodyAgent,
   onGoToAgentSettings,
   onOpenMobileDrawer,
   leftSidebarExpandSlot,
@@ -515,9 +525,16 @@ export function ChatLandingView({
         <Settings {...stylex.props(styles.hintGlyph)} />
         <div {...stylex.props(styles.hintBody)}>
           <p {...stylex.props(styles.hintText)}>{hintNoAgentConfigMessage}</p>
-          <button type="button" onClick={onGoToAgentSettings} className={hintButtonClassName}>
-            <span>{hintGoToSettingsLabel}</span>
-          </button>
+          <div {...stylex.props(styles.hintActions)}>
+            {onSetupLodyAgent ? (
+              <button type="button" onClick={onSetupLodyAgent} className={hintButtonClassName}>
+                <span>{hintSetupLodyAgentLabel}</span>
+              </button>
+            ) : null}
+            <button type="button" onClick={onGoToAgentSettings} className={hintButtonClassName}>
+              <span>{hintGoToSettingsLabel}</span>
+            </button>
+          </div>
         </div>
       </div>
     ) : null;
@@ -741,6 +758,13 @@ export function ChatLandingView({
           // The boards are optional; a failure there must never take the composer with it.
           <ErrorBoundary name="ChatLandingAmbient" variant="inline">
             {ambient}
+          </ErrorBoundary>
+        )
+      }
+      cornerAccessory={
+        cornerAccessory == null ? null : (
+          <ErrorBoundary name="ChatLandingStarCard" variant="inline">
+            {cornerAccessory}
           </ErrorBoundary>
         )
       }

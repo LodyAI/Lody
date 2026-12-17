@@ -34,10 +34,15 @@ type Deps = {
     localProjectId?: string;
   }) => Promise<{ allowed: boolean; message?: string }>;
   now?: () => number;
-  stopTargetProcess?: (t: S.PreviewTarget) => Promise<unknown>;
+  runtimeNonce?: string;
+  stopTargetProcess?: (t: S.PreviewTarget, sessionId?: S.SessionId) => Promise<unknown>;
 };
 type Fail = { code: S.PreviewErrorCode; message: string; retryable: boolean };
-type AccessOpts = { accessRequesterUserId?: string; skipAccessCheck?: boolean };
+type AccessOpts = {
+  accessRequesterUserId?: string;
+  skipAccessCheck?: boolean;
+  includeLegacyToken?: boolean;
+};
 type ScopeReq = { machineId: S.MachineId; workspaceId: S.WorkspaceId; sessionId: S.SessionId };
 
 const slotsByMachine = new Map<S.MachineId, Set<string>>();
@@ -91,6 +96,27 @@ const closeConn = (
   error: undefined,
   ...(at !== undefined && { updatedAt: at }),
 });
+const withLegacyPreviewToken = <T extends { success: boolean; connection?: S.PreviewConnection }>(
+  res: T,
+  includeLegacyToken?: boolean
+): T => {
+  if (!includeLegacyToken || !res.success || res.connection?.status !== 'active') return res;
+  const rawUrl = res.connection.publicUrl;
+  if (!rawUrl) return res;
+  const url = new URL(rawUrl);
+  if (url.searchParams.get(S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM)) return res;
+  return {
+    ...res,
+    connection: {
+      ...res.connection,
+      publicUrl: S.setPreviewQueryParamInUrl(
+        url,
+        S.PREVIEW_ACCESS_TOKEN_QUERY_PARAM,
+        res.connection.endpointId || 'compat'
+      ).toString(),
+    },
+  };
+};
 async function settleAll(ps: Promise<unknown>[], msg: string) {
   const rs = await Promise.allSettled(ps);
   const errs = rs.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
@@ -160,8 +186,9 @@ export class PreviewService {
   private readonly attempts: number[] = [];
   private readonly localProxy: LocalPreviewProxyManager;
   /** Remote-only admission nonce; restart invalidates retained RPCs. */
-  readonly controlAuthority = { runtimeNonce: randomUUID() } as const;
+  readonly controlAuthority: { readonly runtimeNonce: string };
   constructor(private readonly deps: Deps) {
+    this.controlAuthority = { runtimeNonce: deps.runtimeNonce ?? randomUUID() };
     this.localProxy = new LocalPreviewProxyManager({ logger: deps.logger, now: deps.now });
   }
   async reportCandidate(
@@ -234,12 +261,60 @@ export class PreviewService {
       .catch((e) => !ac.signal.aborted && this.deps.logger.error('Failed to prepare preview', e))
       .finally(() => this.reported.get(sid) === entry && this.reported.delete(sid));
   }
+  private async validateCreateRequest(
+    req: Omit<S.SessionPreviewCreateRequest, 'approval'> & {
+      approval?: S.SessionPreviewCreateRequest['approval'];
+    },
+    src: 'user' | 'agent-report',
+    opts?: AccessOpts
+  ): Promise<
+    | { ok: true; meta: Awaited<ReturnType<PreviewService['getMeta']>>; target: S.PreviewTarget }
+    | { ok: false; response: S.SessionPreviewCreateResponse }
+  > {
+    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    if (this.badScope(req))
+      return { ok: false, response: bad(base, fail('session_mismatch', SCOPE)) };
+    const now = this.now();
+    const rej = (f: Fail, t?: S.PreviewTarget): S.SessionPreviewCreateResponse =>
+      bad(base, f, { connection: failConn('create', f, now, undefined, t) });
+    const meta = await this.getMeta(sid, req, opts);
+    if (isFail(meta)) return { ok: false, response: rej(meta) };
+    if (
+      src === 'user' &&
+      (!app ||
+        app.confirmedByUserId !== uid ||
+        app.confirmedAt < now - 300_000 ||
+        app.confirmedAt > now + 60_000)
+    )
+      return {
+        ok: false,
+        response: rej(fail('user_confirmation_required', 'Confirmation required.'), req.target),
+      };
+    const target = normalizeTarget(req.target);
+    if (isFail(target)) return { ok: false, response: rej(target, req.target) };
+    if (src === 'user' && app) {
+      const ok = normalizeTarget(app.target);
+      if (
+        isFail(ok) ||
+        S.classifyBrowserHostname(target.host) !== app.targetClass ||
+        !sameOrigin(ok, target)
+      )
+        return {
+          ok: false,
+          response: rej(fail('target_changed', 'Approved target origin mismatch.'), target),
+        };
+    }
+    return { ok: true, meta, target };
+  }
   async createPreview(
     req: S.SessionPreviewCreateRequest,
     opts?: AccessOpts
   ): Promise<S.SessionPreviewCreateResponse> {
     const sid = req.sessionId;
     const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    const pre = await this.validateCreateRequest(req, 'user', opts);
+    if (!pre.ok) return pre.response;
     const rep = this.reported.get(sid);
     if (rep) {
       await rep.done.catch(() => {});
@@ -250,7 +325,11 @@ export class PreviewService {
       return bad(base, fail('preview_already_active', 'Operation in progress.'));
     const ac = new AbortController();
     this.cancelled.set(sid, ac);
-    const run = () => this.createExclusive(req, ac.signal, 'user', opts);
+    const run = async () =>
+      withLegacyPreviewToken(
+        await this.createExclusive(req, ac.signal, 'user', opts),
+        opts?.includeLegacyToken
+      );
     return this.serialize(sid, run).finally(() => this.cancelled.delete(sid));
   }
   private async createExclusive(
@@ -261,33 +340,15 @@ export class PreviewService {
     src: 'user' | 'agent-report',
     opts?: AccessOpts
   ): Promise<S.SessionPreviewCreateResponse> {
-    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const { sessionId: sid, requestedByUserId: uid } = req;
     const base = { type: 'session/preview-create_response' as const, sessionId: sid };
-    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
+    const validated = await this.validateCreateRequest(req, src, opts);
+    if (!validated.ok) return validated.response;
     const now = this.now();
     const rej = (f: Fail, t?: S.PreviewTarget) =>
       bad(base, f, { connection: failConn('create', f, now, undefined, t) });
-    const meta = await this.getMeta(sid, req, opts);
+    const { meta, target } = validated;
     if (isFail(meta)) return rej(meta);
-    if (
-      src === 'user' &&
-      (!app ||
-        app.confirmedByUserId !== uid ||
-        app.confirmedAt < now - 300_000 ||
-        app.confirmedAt > now + 60_000)
-    )
-      return rej(fail('user_confirmation_required', 'Confirmation required.'), req.target);
-    const target = normalizeTarget(req.target);
-    if (isFail(target)) return rej(target, req.target);
-    if (src === 'user' && app) {
-      const ok = normalizeTarget(app.target);
-      if (
-        isFail(ok) ||
-        S.classifyBrowserHostname(target.host) !== app.targetClass ||
-        !sameOrigin(ok, target)
-      )
-        return rej(fail('target_changed', 'Approved target origin mismatch.'), target);
-    }
     sig.throwIfAborted();
     const probe = await probeLoopback(target);
     sig.throwIfAborted();
@@ -366,6 +427,9 @@ export class PreviewService {
           err = new AggregateError([error, ce], 'Preview cleanup failed', { cause: error });
       });
       const msg = `Preview tunnel failed: ${formatErrorMessage(err)}`;
+      logger.warn(
+        `[${sid}] ${msg} (source=${src} target=${target.protocol}://${target.host}:${target.port})`
+      );
       return failC(fail('tunnel_creation_failed', msg, true));
     }
   }
@@ -385,6 +449,7 @@ export class PreviewService {
             `Preview disconnected: ${res.error.message}`,
             true
           );
+          this.deps.logger.warn(`[${sid}] Preview disconnected: ${res.error.message}`);
           await this.setConn(sid, failConn('connect', f, this.now(), c));
         })
       )
@@ -481,7 +546,7 @@ export class PreviewService {
         else if (norm) {
           const stop = this.deps.stopTargetProcess;
           const p = stop
-            ? stop(norm)
+            ? stop(norm, sid)
             : stopPreviewTargetProcess(norm, { logger: this.deps.logger });
           await p.catch((e) => (stopErr = formatErrorMessage(e)));
         }
@@ -549,7 +614,10 @@ export class PreviewService {
     if (cur?.status === 'creating') return { ...base, success: true, connection: cur };
     if (req.renewEndpointId && req.renewEndpointId === cur?.endpointId) handle.activity(true);
     if (handle.active)
-      return { ...base, success: true, connection: cur, expiresAt: handle.expiresAt };
+      return withLegacyPreviewToken(
+        { ...base, success: true, connection: cur, expiresAt: handle.expiresAt },
+        opts?.includeLegacyToken
+      );
     const out = await handle.closed;
     if (!out.error) return { ...base, success: true, connection: closeConn(cur, out.reason) };
     const f = fail('tunnel_creation_failed', out.error.message, true);

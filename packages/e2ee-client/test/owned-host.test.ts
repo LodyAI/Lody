@@ -20,7 +20,6 @@ import {
   evidenceKeyBundle,
   possessionDigestOf,
   signLedgerRecord,
-  signLedgerSnapshot,
   verifyLedger,
   deviceIdHex,
 } from '@lody/e2ee-core/protocol';

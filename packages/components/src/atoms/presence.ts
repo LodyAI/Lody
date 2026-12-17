@@ -1,15 +1,19 @@
 import { atom } from 'jotai';
-import { atomFamily } from 'jotai/utils';
+import { atomFamily, selectAtom } from 'jotai/utils';
 import {
   collectMachinePresenceResourcesFromPresence,
   collectOnlineMachineIdsFromPresence,
   findFreshSessionPresenceState,
   getServerNow,
+  isFreshLodyPresenceState,
   type LodyMachinePresenceResources,
+  type LodySessionPresenceState,
   type LodyPresenceStateMap,
   type MachineId,
   type SessionId,
+  type SessionStatus,
 } from '@lody/shared';
+import { jsonValueEqual } from '@/lib/json-value-equal';
 import type { RoomSyncState } from '@/lib/room-sync-state';
 import { alwaysOnlineCloudMachineIdsAtom, rawWakingCloudMachineIdsAtom } from './cloud-machines';
 
@@ -56,6 +60,43 @@ export const sessionLivePresenceAtomFamily = atomFamily((sessionId: SessionId) =
 export const sessionLiveStatusAtomFamily = atomFamily((sessionId: SessionId) =>
   atom((get) => get(sessionLivePresenceAtomFamily(sessionId))?.status ?? null)
 );
+
+const statusMapsEqual = (
+  a: ReadonlyMap<string, SessionStatus>,
+  b: ReadonlyMap<string, SessionStatus>
+): boolean => {
+  if (a.size !== b.size) return false;
+  for (const [sessionId, status] of a) {
+    if (!jsonValueEqual(b.get(sessionId), status)) return false;
+  }
+  return true;
+};
+
+/** Stable empty value for surfaces that do not show live status. */
+export const noLiveSessionStatusesAtom = atom<ReadonlyMap<string, SessionStatus>>(new Map());
+
+let _prevSessionLiveStatuses: ReadonlyMap<string, SessionStatus> = new Map();
+/**
+ * Fresh live status of every session in the presence snapshot. Heartbeats, viewer and
+ * desktop-foreground entries and clock ticks keep the previous map, so a layout-level
+ * subscriber re-renders only when some session's status actually changes.
+ */
+export const sessionLiveStatusesAtom = atom<ReadonlyMap<string, SessionStatus>>((get) => {
+  const nowMs = get(lodyPresenceNowMsAtom);
+  const latest = new Map<string, LodySessionPresenceState>();
+  for (const state of Object.values(get(lodyPresenceStatesAtom))) {
+    if (state.kind !== 'session' || !isFreshLodyPresenceState(state, nowMs)) continue;
+    const previous = latest.get(state.sessionId);
+    if (!previous || state.updatedAt > previous.updatedAt) latest.set(state.sessionId, state);
+  }
+  const next = new Map<string, SessionStatus>();
+  for (const [sessionId, state] of latest) {
+    next.set(sessionId, state.status);
+  }
+  if (statusMapsEqual(next, _prevSessionLiveStatuses)) return _prevSessionLiveStatuses;
+  _prevSessionLiveStatuses = next;
+  return next;
+});
 
 const setsEqual = (a: ReadonlySet<MachineId>, b: ReadonlySet<MachineId>): boolean => {
   if (a.size !== b.size) return false;
@@ -134,22 +175,29 @@ export const wakingCloudMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
   return next;
 });
 
+const resourcesEqual = (
+  a: LodyMachinePresenceResources | undefined,
+  b: LodyMachinePresenceResources | undefined
+): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.cp === b.cp &&
+    a.cc === b.cc &&
+    a.mu === b.mu &&
+    a.mt === b.mt &&
+    a.df === b.df &&
+    a.dt === b.dt
+  );
+};
+
 const resourceMapsEqual = (
   a: ReadonlyMap<MachineId, LodyMachinePresenceResources>,
   b: ReadonlyMap<MachineId, LodyMachinePresenceResources>
 ): boolean => {
   if (a.size !== b.size) return false;
   for (const [id, left] of a) {
-    const right = b.get(id);
-    if (
-      !right ||
-      left.cp !== right.cp ||
-      left.cc !== right.cc ||
-      left.mu !== right.mu ||
-      left.mt !== right.mt ||
-      left.df !== right.df ||
-      left.dt !== right.dt
-    ) {
+    if (!resourcesEqual(left, b.get(id))) {
       return false;
     }
   }
@@ -170,6 +218,14 @@ export const onlineMachineResourcesAtom = atom<
   _prevOnlineMachineResources = next;
   return next;
 });
+
+export const machinePresenceResourcesAtomFamily = atomFamily((machineId?: MachineId) =>
+  selectAtom(
+    onlineMachineResourcesAtom,
+    (resources) => (machineId ? resources.get(machineId) : undefined),
+    resourcesEqual
+  )
+);
 
 /**
  * Machines to treat as online when a surface must give a yes/no answer, currently

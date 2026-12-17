@@ -35,6 +35,14 @@ import { availableModels, useHarness } from './store';
 export interface HarnessModel {
   id: string;
   name: string;
+  /**
+   * The catalogue provider the selector belongs to — the endpoint id for a
+   * custom gateway, not the vendor prefix a slash-separated model id carries.
+   * ACP-folded entries (no control selector) leave both undefined.
+   */
+  providerId?: string;
+  /** The raw upstream model id; slash-separated on models a gateway serves. */
+  modelId?: string;
   /** Option-group name, when the agent grouped its model select. */
   group?: string;
   /**
@@ -119,6 +127,8 @@ export function useDeviceCapabilities(): DeviceCapabilities {
         id: model.id,
         name: model.name,
         meta: model.context,
+        providerId: model.provider,
+        modelId: model.modelId,
       })),
     [harness]
   );

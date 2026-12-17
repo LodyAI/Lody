@@ -2,6 +2,12 @@ import { getCompanionWindowOwner, productWindows } from './window-state'
 import { requestRendererReload } from './renderer-recovery'
 import { app, BrowserWindow, Menu, shell } from 'electron'
 import { closeFocusedTabOrWindow } from './close-focused-tab-or-window'
+import {
+  toPassthroughMenuTemplate,
+  windowShortcuts,
+  type PassthroughRoleActions,
+  type WindowShortcutMode
+} from './window-shortcuts'
 import type { AppUpdaterService } from './services/app-updater-service'
 import {
   normalizeSupportedLanguage,
@@ -71,6 +77,10 @@ type SetupApplicationMenuOptions = {
 let currentLocale: SupportedLocale = 'en'
 let latestMenuLocaleRequest = 0
 let menuOptions: SetupApplicationMenuOptions | null = null
+let cachedNormalMenu: Menu | null = null
+let cachedPassthroughMenu: Menu | null = null
+let appliedMenuMode: WindowShortcutMode | null = null
+let menuModeSubscriptionInstalled = false
 
 function sendMenuAction(action: string): void {
   if (!menuOptions) {
@@ -110,16 +120,61 @@ function handleCloseFocusedTabOrWindow(targetWindow?: Electron.BaseWindow): void
   })
 }
 
-function buildAndSetMenu(): void {
-  if (!menuOptions) {
-    return
+function resolveMenuTargetWindow(window?: Electron.BaseWindow): BrowserWindow | null {
+  return window instanceof BrowserWindow ? window : BrowserWindow.getFocusedWindow()
+}
+
+const PASSTHROUGH_ROLE_ACTIONS: PassthroughRoleActions = {
+  toggleDevTools: {
+    label: 'Toggle Developer Tools',
+    click: (_item, window) => {
+      resolveMenuTargetWindow(window)?.webContents.toggleDevTools()
+    }
+  },
+  resetZoom: {
+    label: 'Actual Size',
+    click: (_item, window) => {
+      resolveMenuTargetWindow(window)?.webContents.setZoomLevel(0)
+    }
+  },
+  zoomIn: {
+    label: 'Zoom In',
+    click: (_item, window) => {
+      const target = resolveMenuTargetWindow(window)
+      if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() + 0.5)
+    }
+  },
+  zoomOut: {
+    label: 'Zoom Out',
+    click: (_item, window) => {
+      const target = resolveMenuTargetWindow(window)
+      if (target) target.webContents.setZoomLevel(target.webContents.getZoomLevel() - 0.5)
+    }
+  },
+  togglefullscreen: {
+    label: 'Toggle Full Screen',
+    click: (_item, window) => {
+      const target = resolveMenuTargetWindow(window)
+      if (target) target.setFullScreen(!target.isFullScreen())
+    }
+  },
+  minimize: {
+    label: 'Minimize',
+    click: (_item, window) => {
+      resolveMenuTargetWindow(window)?.minimize()
+    }
   }
-  const { appUpdaterService } = menuOptions
-  const locale = currentLocale
+}
+
+function buildMenuTemplate(
+  options: SetupApplicationMenuOptions,
+  locale: SupportedLocale
+): Electron.MenuItemConstructorOptions[] {
+  const { appUpdaterService } = options
   const isMac = process.platform === 'darwin'
   const appName = app.name
 
-  const template: Electron.MenuItemConstructorOptions[] = [
+  return [
     // App menu (Lody) — macOS only
     ...(isMac
       ? [
@@ -301,13 +356,33 @@ function buildAndSetMenu(): void {
       ]
     }
   ]
+}
 
-  const menu = Menu.buildFromTemplate(template)
-  Menu.setApplicationMenu(menu)
+function applyApplicationMenuMode(nextMode: WindowShortcutMode, force = false): void {
+  if (!cachedNormalMenu || !cachedPassthroughMenu) return
+  if (!force && appliedMenuMode === nextMode) return
+  appliedMenuMode = nextMode
+  Menu.setApplicationMenu(nextMode === 'passthrough' ? cachedPassthroughMenu : cachedNormalMenu)
+}
+
+function buildAndSetMenu(): void {
+  if (!menuOptions) {
+    return
+  }
+  const normalTemplate = buildMenuTemplate(menuOptions, currentLocale)
+  cachedNormalMenu = Menu.buildFromTemplate(normalTemplate)
+  cachedPassthroughMenu = Menu.buildFromTemplate(
+    toPassthroughMenuTemplate(normalTemplate, PASSTHROUGH_ROLE_ACTIONS)
+  )
+  applyApplicationMenuMode(windowShortcuts.getActiveMenuMode(), true)
 }
 
 export function setupApplicationMenu(options: SetupApplicationMenuOptions): void {
   menuOptions = options
+  if (!menuModeSubscriptionInstalled) {
+    menuModeSubscriptionInstalled = true
+    windowShortcuts.subscribeActiveMenuMode((mode) => applyApplicationMenuMode(mode))
+  }
   buildAndSetMenu()
 }
 

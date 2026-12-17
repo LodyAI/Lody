@@ -1,5 +1,11 @@
 import { LODY_PROTOCOLS, SESSION_LINK_SCHEMES } from './session-link-schemes.mjs';
-import { encodeTodayUserId, parseTodayDate } from './today-types';
+import {
+  encodeTodayUserId,
+  parseTodayDate,
+  parseTodayFocus,
+  type TodayDate,
+  type TodayFocus,
+} from './today-types';
 export {
   LODY_PROTOCOLS,
   SESSION_LINK_SCHEMES,
@@ -81,27 +87,34 @@ export function resolveSessionLinkId(raw: string, workspaceId: string): string {
   return link.sessionId;
 }
 
-/** A member's Today page for one day (specs/today-outline.md). */
-export type TodayLink = { userId: string; date: string; workspaceId: string };
+/** A member's Today page for one day, optionally focused on one node (specs/today-outline.md). */
+export type TodayLink = {
+  userId: string;
+  date: TodayDate;
+  workspaceId: string;
+  focus?: TodayFocus;
+};
 
 /**
- * `lody://today/<encodeURIComponent(userId)>/<YYYY-MM-DD>?workspace=<id>`.
- * Unlike session links the user segment may hold `%XX` (local ids contain `:`),
- * but only in its canonical encoding, so one page has exactly one link.
+ * `lody://today/<encodeURIComponent(userId)>/<YYYY-MM-DD>?workspace=<id>[&focus=<encodedFocus>]`.
+ * Unlike session links the user segment and focus segment may hold `%XX`
+ * (local ids contain `:`, TreeIDs contain `@`), but only in their canonical
+ * encoding, so one page or node has exactly one link.
  */
 export function parseTodayLink(raw: string): TodayLink | null {
   if (raw.length > 8192 || /[\s\\]/u.test(raw)) return null;
   const match =
-    /^([a-zA-Z.-]+):\/\/today\/([A-Za-z0-9_.~%-]+)\/(\d{4}-\d{2}-\d{2})\?workspace=([A-Za-z0-9_-]+)$/u.exec(
+    /^([a-zA-Z.-]+):\/\/today\/([A-Za-z0-9_.~%-]+)\/(\d{4}-\d{2}-\d{2})\?workspace=([A-Za-z0-9_-]+)(?:&focus=([A-Za-z0-9_.~%-]+))?$/u.exec(
       raw
     );
   if (!match || !SCHEMES.has(`${match[1]}:`)) return null;
-  const [, , encodedUser, date, workspaceId] = match as unknown as [
+  const [, , encodedUser, date, workspaceId, encodedFocus] = match as unknown as [
     string,
     string,
     string,
     string,
     string,
+    string | undefined,
   ];
   let userId: string;
   try {
@@ -110,8 +123,18 @@ export function parseTodayLink(raw: string): TodayLink | null {
     return null;
   }
   if (!userId || /^\.+$/u.test(userId) || encodeTodayUserId(userId) !== encodedUser) return null;
-  if (!parseTodayDate(date)) return null;
-  return { userId, date, workspaceId };
+  const parsedDate = parseTodayDate(date);
+  if (!parsedDate) return null;
+  if (encodedFocus === undefined) return { userId, date: parsedDate, workspaceId };
+  let decodedFocus: string;
+  try {
+    decodedFocus = decodeURIComponent(encodedFocus);
+  } catch {
+    return null;
+  }
+  const focus = parseTodayFocus(decodedFocus);
+  if (!focus || encodeURIComponent(focus) !== encodedFocus) return null;
+  return { userId, date: parsedDate, workspaceId, focus };
 }
 
 export const APP_SETTINGS_LINK_TABS = [
@@ -123,6 +146,7 @@ export const APP_SETTINGS_LINK_TABS = [
   'shares',
   'people',
   'machines',
+  'lody-agent',
   'agents',
   'memory',
   'agent-roles',
@@ -149,6 +173,7 @@ export const AGENT_CREATE_BUILTIN_TARGETS = [
   'antigravity',
   'bub',
   'dimcode',
+  'minimax',
 ] as const;
 
 export const AGENT_CREATE_PRESET_TARGETS = [
@@ -215,7 +240,7 @@ export type AppActionLink =
     }
   | {
       kind: 'settings';
-      tab: 'machines' | 'memory';
+      tab: 'machines' | 'memory' | 'lody-agent';
       workspaceId?: string;
       machineId?: string;
     }
@@ -223,7 +248,14 @@ export type AppActionLink =
       kind: 'settings';
       tab: Exclude<
         AppSettingsLinkTab,
-        'agents' | 'agent-roles' | 'mcp' | 'projects' | 'prompt-shortcuts' | 'machines' | 'memory'
+        | 'agents'
+        | 'agent-roles'
+        | 'mcp'
+        | 'projects'
+        | 'prompt-shortcuts'
+        | 'machines'
+        | 'memory'
+        | 'lody-agent'
       >;
       workspaceId?: string;
     }
@@ -425,7 +457,8 @@ export function buildAppActionLink(target: AppActionLink): string {
         break;
       }
       case 'machines':
-      case 'memory': {
+      case 'memory':
+      case 'lody-agent': {
         if (target.machineId !== undefined) {
           if (!ID.test(target.machineId)) throw new Error('Invalid machine identifier');
           query.set('machine', target.machineId);
@@ -617,7 +650,8 @@ export function parseAppActionLink(raw: string): AppActionLink | null {
       };
     }
     case 'machines':
-    case 'memory': {
+    case 'memory':
+    case 'lody-agent': {
       const params = readBoundedParams(url, ['workspace', 'machine']);
       if (!params) return null;
       const workspaceId = params.get('workspace');

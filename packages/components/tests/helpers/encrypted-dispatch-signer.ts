@@ -26,6 +26,7 @@ export function encryptedDispatchSigner() {
         targetMachineId: machineId,
         frameHex: '02'.repeat(32),
         requesterDevice: '03'.repeat(32),
+        requesterDeviceId: '45'.repeat(32),
         expiresAt: 0,
         e2eeIntent: encodeE2eeIntentRecord({
           kind: 1,

@@ -12,6 +12,7 @@ import { avatarPaletteTheme } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import lodyLogo from '@/assets/lody-icon.png';
 import { createUsageHeatScale, type UsageCalendarModel } from './usage-calendar-model';
+import { costLabelKey } from './usage-cost-label';
 import type { UsageShareGraphic, UsageShareSlice, UsageShareStats } from './usage-share-stats';
 
 /**
@@ -838,7 +839,7 @@ export function UsageShareCard({
 
   const heroValue = (
     <span {...stylex.props(styles.heroValue, wide ? TEXT.heroWide : TEXT.hero)}>
-      {formatHeadline(stats.total)}
+      {stats.costIncomplete && stats.total === 0 ? '—' : formatHeadline(stats.total)}
     </span>
   );
   const dayFormat = new Intl.DateTimeFormat(locale, {
@@ -856,7 +857,9 @@ export function UsageShareCard({
   // subject.
   const heroUnits = (
     <span {...stylex.props(styles.heroUnits, TEXT.body)}>
-      {metric === 'tokens' ? t('workspace.usage.tokens') : t('workspace.usage.cost')}
+      {metric === 'tokens'
+        ? t('workspace.usage.tokens')
+        : t(costLabelKey(stats.total, Boolean(stats.costIncomplete)))}
     </span>
   );
 

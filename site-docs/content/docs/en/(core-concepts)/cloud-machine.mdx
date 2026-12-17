@@ -1,0 +1,81 @@
+---
+title: Lody Cloud Machine
+description: A managed Linux cloud environment built into your Lody workspace — auto hot-sleeps after 5 minutes idle while preserving memory and disk, connects directly to GitHub-authorized repos, and moves toward pay-as-you-go billing based on real CPU and memory usage.
+---
+
+# Lody Cloud Machine
+
+**Lody Cloud Machine** is a managed Linux cloud development environment built directly into your Lody workspace. It belongs to the workspace itself rather than any single member's laptop or personal account, so everyone in the workspace can select and use it on demand.
+
+Cloud Machine complements or replaces local machines when:
+
+- **Local compute is not enough**: Coding agents spend heavy CPU running builds, typechecks, linters, and full test suites — especially across parallel sessions. A laptop slows down quickly, while renting a high-spec cloud VM 24/7 for bursty verification workloads gets expensive fast.
+- **No laptop needs to stay online**: Kick off a fix from your phone while away from your desk, or [hand off a live session to a teammate](/docs/session-handoff/) without relying on one person's computer staying awake.
+- **Scheduled tasks run reliably**: Run [scheduled tasks](/docs/scheduled-tasks) on a fixed cadence without leaving a personal machine powered on overnight.
+
+## Compute Sizes and Preinstalled Environment
+
+Cloud Machine offers selectable compute sizes you can switch as your workload changes:
+
+| Size              | Best for                                    |
+| ----------------- | ------------------------------------------- |
+| `4 vCPU · 8 GB`   | Default size for everyday development       |
+| `8 vCPU · 16 GB`  | Medium repositories and parallel test runs  |
+| `16 vCPU · 32 GB` | Heavy builds and multi-session verification |
+
+You can change the compute size anytime under **Settings → Machines**. Resizing triggers a brief 10–20 second restart while keeping all files on disk intact.
+
+Each Cloud Machine includes persistent storage and comes preinstalled with Node.js, pnpm, Git, GitHub CLI (`gh`), Python, ripgrep, `build-essential`, `jq`, and the Lody CLI. Dependencies, tools, and build caches you install are preserved on disk.
+
+## Auto Hot-Sleep and On-Demand Wake
+
+Lody Cloud Machine manages sleep and wake automatically based on whether real work is happening on the machine:
+
+- **Never sleeps mid-task**: As long as an agent turn is actively running — whether it is running a 15-minute build and test suite or waiting on a model response — or a remote operation (file, Git, or session sync) is in flight, Lody keeps the machine awake and **does not** start the idle timer.
+- **How "5 minutes idle" is judged**: The 5-minute idle countdown only begins once all running tasks have finished (or the agent has paused waiting for your approval) and no new messages, approvals, or interactions are happening. Any new activity immediately resets the countdown. Only after 5 continuous minutes with no activity does the machine automatically enter hot sleep.
+- **Hot sleep preserves memory and disk**: Sleeping preserves not only your files on disk (cloned repos, [worktrees](/docs/worktrees), dependencies, and build caches), but also **in-memory state and running processes**. On the next wake, the machine resumes from where it left off rather than cold-booting from scratch.
+- **Zero-friction auto-wake**: You do not need to manually boot a VM. Selecting the machine in Lody, opening an existing session, sending a message, or approving an action wakes it automatically.
+- **Scheduled tasks auto-wake too**: When a [scheduled task](/docs/scheduled-tasks) (cron, interval, or one-shot) targets a Cloud Machine, Lody automatically pre-wakes the machine before the scheduled slot and lets it return to sleep once the run completes.
+
+<Callout type="info">
+  If a short-lived detached process (such as a temporary dev server for browser preview) needs to keep the machine awake after a turn finishes, wrap it with `lody cloud-keepalive --for <duration> -- <command>` (up to 2 hours; releases immediately when the command exits). You can also manually wake or sleep the machine anytime in **Settings → Machines**.
+</Callout>
+
+## Direct Access to Your GitHub-Authorized Repos
+
+Lody Cloud Machine plugs directly into Lody's [GitHub Integration](/docs/github) — no manual SSH keys, Personal Access Tokens, or `gh auth login` setup required:
+
+1. Once your workspace authorizes repositories through the Lody GitHub App, pick the Cloud Machine on desktop, web, or mobile, choose a repository and branch from the picker, and start a session.
+2. Lody automatically clones the repository on the Cloud Machine and creates an isolated [worktree](/docs/worktrees) for your selected branch so parallel sessions stay isolated.
+3. Credentials are issued on demand through Lody's credential broker, defaulting to short-lived single-repository installation tokens rather than writing long-lived `GH_TOKEN` secrets or SSH private keys to disk.
+4. If you enable **Personal GitHub identity** in settings, PRs, review comments, and merges run under your own GitHub account; other workspace members never inherit your personal credentials.
+
+Mentioning `@` Issues or Pull Requests, tracking CI status, syncing [diff line comments](/docs/diff-comments) to GitHub, and automatic Commit & Push work the same on Cloud Machine as on a local machine.
+
+## Upcoming Usage-Based Billing
+
+Agent-driven development is inherently **bursty**: builds and full test suites need strong CPU and memory, while much of the time the machine is waiting on LLM responses, waiting for human review, or sitting idle after hours. Traditional always-on cloud VMs charge 24/7 for the full allocated spec regardless of actual load.
+
+Upcoming billing for Lody Cloud Machine will be purely **usage-based**, tied directly to your **actual CPU and memory consumption**:
+
+- **Zero compute usage while asleep**: Combined with 5-minute auto hot-sleep, overnight hours, time spent waiting for teammate reviews, and gaps between scheduled runs incur no active compute usage.
+- **Pay for real usage while awake**: You do not need to under-provision a machine that struggles to run tests just to save money, nor pay for peak spec headroom while an agent waits on model responses.
+
+## Current Status and Limitations
+
+- **Beta**: Lody Cloud Machine is currently in Beta. Usage-based billing tied to real CPU and memory consumption will roll out in an upcoming release.
+- **Workspace type**: Currently supported in standard workspaces only; support for [encrypted workspaces](/docs/encrypted-workspaces) is planned for a future release.
+
+## FAQ
+
+### Will the machine fall asleep in the middle of a long build or test run?
+
+No. While an agent turn is actively running — including long builds, test suites, or waiting for model responses — Lody keeps the machine awake and does not start the 5-minute idle timer. The countdown only starts once all running tasks finish (or pause waiting for your approval) and no new activity occurs for 5 consecutive minutes.
+
+### Do my installed tools, repos, or running processes get wiped when it sleeps?
+
+No. Disk files (cloned repositories, worktrees, dependencies, build caches, and installed tools) are persisted across sleep, and hot sleep also preserves memory and running process state so the machine resumes where it left off on wake. Only an explicit compute-size resize restarts running processes, while still preserving all files on disk.
+
+### When my team shares a Cloud Machine, can teammates use my personal GitHub credentials?
+
+No. Credentials are scoped per requester and per repository through the credential broker. By default, operations use short-lived single-repository GitHub App tokens, and even if you enable personal GitHub identity, other workspace members never inherit your personal credentials.

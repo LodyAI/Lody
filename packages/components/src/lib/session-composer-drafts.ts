@@ -1,4 +1,9 @@
-import { SESSION_FILE_MAX_COUNT, type SessionId, type SessionFilePayload } from '@lody/shared';
+import {
+  SESSION_FILE_MAX_COUNT,
+  type SessionId,
+  type SessionFilePayload,
+  type SessionInputBlock,
+} from '@lody/shared';
 import type { DraftItem } from '@lody/plugin-sdk/client';
 import type { PersistedMentionRange } from '../components/mentions/mention-persistence';
 import type { PastedTextDraft } from './pasted-text-draft';
@@ -14,10 +19,12 @@ export const sessionDraftsCache = sessionTextDraftsCache;
 export type PendingFile = {
   localId: string;
   file: File;
+  source?: 'paste' | 'drop' | 'picker' | 'restored';
   status: 'draft' | SessionFileTransferPhase | 'uploaded' | 'failed';
   progress: number;
   error?: string;
   uploaded?: SessionFilePayload;
+  localAttachment?: Extract<SessionInputBlock, { type: 'local_attachment' }>;
   /** Abort controller for the in-flight upload (cleared on terminal state). */
   abort?: AbortController;
 };

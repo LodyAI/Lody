@@ -115,7 +115,7 @@ function fixture(
           viewerUrl: 'http://127.0.0.1:2/?t=1',
         };
       },
-      closeSession: async () => void localClosed++,
+      release: async () => void localClosed++,
     },
     tunnel: (o) => {
       tunnels++;

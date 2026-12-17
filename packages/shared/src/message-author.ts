@@ -133,7 +133,11 @@ export function formatAgentAuthorModelDisplayName(
 ): string {
   const rawName = model.name?.trim();
   const candidate =
-    rawName && rawName !== model.id.trim() ? rawName : formatAgentModelIdFallback(model.id);
+    rawName && rawName !== model.id.trim()
+      ? UUID_PREFIX_RE.test(rawName) || rawName.includes('%2F')
+        ? formatAgentModelIdFallback(rawName)
+        : rawName
+      : formatAgentModelIdFallback(model.id);
   return candidate.replace(/\s*\(recommended\)/gi, '').trim() || model.id;
 }
 

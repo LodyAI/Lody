@@ -68,7 +68,7 @@ await Effect.runPromise(
         path: config.files.keys,
         mode: 'open',
         genesis: anchor,
-        recipient: publisher,
+        recipient: ok(Bytes.deviceId(ledgerIdentity.deviceId)),
         ledger,
         protector: native.protector,
       });
@@ -103,14 +103,7 @@ await Effect.runPromise(
         path: config.files.candidate,
         mode: 'open',
         genesis: anchor,
-        signer: {
-          publicKey: publisher,
-          sign: () =>
-            Effect.suspend(() => {
-              signed++;
-              return Effect.fail(new ContentError({ code: 'sign-failed' }));
-            }),
-        },
+        signer: { publicKey: publisher },
         ledgerSigner: {
           deviceId: ledgerIdentity.deviceId,
           keyBundle: ledgerIdentity.keyBundle,

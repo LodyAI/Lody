@@ -23,7 +23,9 @@ Translation: current
 （`runConfig.modelId` 或通用 `configOptionValues.model`）与探测时的模型、该模型已记录的
 `observedModelConfigOptions` 条目以及显式按模型控件声明（`declaredModelControls` /
 `modelReasoningEfforts`）进行比对；若以上来源均无法确认目标模型的支持范围，可能与模型
-相关的选项键将予以保留，直至其支持情况明确为止。
+相关的选项键将予以保留，直至其支持情况明确为止。已记录的条目仅在由本次探测的同一来源
+版本记录时才计入：旧版运行时的回答可能描述的是它尚不认识的模型，因此永远不能据此删除。
+Agent 自身的推理强度与 Fast 控件以目标模型声明的支持范围为准，即使已记录条目缺少它们。
 
 仅 Role 所有者可持久化收敛结果。延迟返回的结果不得重建已删除的 Role，也不得覆盖期间
 发生的人工编辑。发生变更的 Role 仅递增一次 `revision`；无进一步变化时重复收敛不执行

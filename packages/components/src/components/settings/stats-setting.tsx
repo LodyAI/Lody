@@ -10,7 +10,9 @@ import { stripRecommended } from '@/components/shared/acp-selector-options';
 import { useAppCapability } from '@/lib/app-platform';
 import {
   useSettingsDataCache,
+  useSettingsUsageCalendar,
   useSettingsUsageDay,
+  useSettingsUsageTimeline,
   type SettingsUsageRange,
   type SettingsUsageTimelineData,
 } from './settings-data-cache';
@@ -34,12 +36,12 @@ function CloudStatsSettings() {
   const isMobile = useIsMobile();
   const { activeOrganization } = useOrganization();
   const [range, setRange] = useState<SettingsUsageRange>('day');
-  const { workspaceId, usageTimelineByRange, usageCalendar } = useSettingsDataCache();
+  const { workspaceId } = useSettingsDataCache();
+  const usageTimeline = useSettingsUsageTimeline(range);
+  const usageCalendar = useSettingsUsageCalendar(true);
   const [selectedUsageDayMs, setSelectedUsageDayMs] = useState<number | null>(null);
   const { day: usageDay, loading: usageDayLoading } = useSettingsUsageDay(selectedUsageDayMs);
   const dayTimeFormatter = useMemo(() => createUsageTimelineFormatter(locale), [locale]);
-
-  const usageTimeline = usageTimelineByRange[range];
 
   const activeTotals = usageTimeline?.totals;
 

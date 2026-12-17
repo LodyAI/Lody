@@ -1,12 +1,25 @@
-import type { RepoId, SessionId } from '.';
+import type { ProjectRef, RepoId, SessionId } from '.';
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const SAFE_REPO_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const LOCAL_REPO_ID_PREFIX = 'local---';
+const GITLAB_REPO_ID_PREFIX = 'gitlab---';
+export const LOCAL_REPO_ID_RE = /^local---[0-9a-f]{12}$/;
+export const GITLAB_REPO_ID_RE = /^gitlab---[a-z0-9](?:[a-z0-9-]{0,31})---[0-9a-f]{12}$/;
 
 function assertSafeSessionId(sessionId: SessionId): void {
   if (!SAFE_SESSION_ID_RE.test(sessionId)) {
     throw new Error(
       `Invalid sessionId ${JSON.stringify(sessionId)}: expected /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/`
+    );
+  }
+}
+
+/** Reject path-traversal or control characters in repoId path segments. */
+export function assertSafeRepoId(repoId: string): asserts repoId is RepoId {
+  if (!SAFE_REPO_ID_RE.test(repoId) || repoId.includes('..')) {
+    throw new Error(
+      `Invalid repoId ${JSON.stringify(repoId)}: expected single safe path segment without ".."`
     );
   }
 }
@@ -270,6 +283,7 @@ export function getLodyReposBaseDirFromDotlodyPath(dotlodyPath: string): string 
  * Returns `<repoId>/worktrees/<sessionId>`.
  */
 export function getWorktreeRelativePath(repoId: RepoId, sessionId: SessionId): string {
+  assertSafeRepoId(repoId);
   assertSafeSessionId(sessionId);
   return `${repoId}/worktrees/${sessionId}`;
 }
@@ -284,6 +298,7 @@ export function getWorktreeHostPath(
   sessionId: SessionId,
   homeDir?: string
 ): string {
+  assertSafeRepoId(repoId);
   assertSafeSessionId(sessionId);
   if (homeDir) {
     return getWorktreeHostPathFromDotlodyPath(repoId, sessionId, getLodyDotlodyPath(homeDir));
@@ -300,6 +315,7 @@ export function getWorktreeHostPathFromDotlodyPath(
   sessionId: SessionId,
   dotlodyPath: string
 ): string {
+  assertSafeRepoId(repoId);
   assertSafeSessionId(sessionId);
   return toHostSeparators(
     `${normalizeDotlodyPath(dotlodyPath)}/repos/${repoId}/worktrees/${sessionId}`,
@@ -318,15 +334,105 @@ export function getDefaultSessionWorkdirFromDotlodyPath(
   return toHostSeparators(`${normalizeDotlodyPath(dotlodyPath)}/chats/${sessionId}`, dotlodyPath);
 }
 
-/** Derive a stable repoId for a local project by hashing its absolute root path. */
-export function deriveRepoIdFromLocalProjectPath(absolutePath: string): RepoId {
+/** Internal parameterized formatter shared by browser and Node entrypoints. */
+export function formatLocalRepoId(
+  absolutePath: string,
+  hashHex: (value: string) => string = sha256Hex
+): RepoId {
   const normalized = normalizeLocalProjectPathForRepoId(absolutePath);
   if (!normalized) {
     throw new Error('Invalid local project path: empty value');
   }
-  return `${LOCAL_REPO_ID_PREFIX}${sha256Hex(normalized).slice(0, 12)}` as RepoId;
+  return `${LOCAL_REPO_ID_PREFIX}${hashHex(normalized).slice(0, 12)}` as RepoId;
 }
 
-export function isLocalRepoId(repoId: RepoId): boolean {
-  return repoId.startsWith(LOCAL_REPO_ID_PREFIX);
+/** Derive a stable repoId for a local project by hashing its absolute root path. */
+export function deriveRepoIdFromLocalProjectPath(absolutePath: string): RepoId {
+  return formatLocalRepoId(absolutePath, sha256Hex);
+}
+
+export function isLocalRepoId(repoId: string): repoId is RepoId {
+  return LOCAL_REPO_ID_RE.test(repoId);
+}
+
+function sanitizeGitLabHostSlug(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    const slug = parsed.hostname
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    return slug || 'host';
+  } catch {
+    return 'host';
+  }
+}
+
+/** Internal parameterized formatter shared by browser and Node entrypoints. */
+export function formatGitLabRepoId(
+  ref: { baseUrl: string; repoPath: string },
+  hashHex: (value: string) => string = sha256Hex
+): RepoId {
+  const normalizedBase = ref.baseUrl.trim().replace(/\/+$/g, '').toLowerCase();
+  const normalizedPath = ref.repoPath
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '')
+    .toLowerCase();
+  if (!normalizedBase || !normalizedPath) {
+    throw new Error('Invalid GitLab repository reference: empty baseUrl or repoPath');
+  }
+  const slug = sanitizeGitLabHostSlug(normalizedBase);
+  const hash = hashHex(`${normalizedBase}|${normalizedPath}`).slice(0, 12);
+  return `${GITLAB_REPO_ID_PREFIX}${slug}---${hash}` as RepoId;
+}
+
+/**
+ * Derive a stable, path-safe repoId for a managed GitLab bare clone & worktree cache.
+ * Hashes `(normalizedBaseUrl, normalizedRepoPath)` so nested subgroups, custom ports,
+ * and relative URL subpaths stay collision-free and safe on Windows/POSIX path limits.
+ */
+export function deriveRepoIdFromGitLabRepo(ref: {
+  baseUrl: string;
+  repoPath: string;
+}): RepoId {
+  return formatGitLabRepoId(ref, sha256Hex);
+}
+
+export function isGitLabRepoId(repoId: string): repoId is RepoId {
+  return GITLAB_REPO_ID_RE.test(repoId);
+}
+
+/**
+ * Single source of truth for deriving a worktree `RepoId` across local, GitLab,
+ * and GitHub projects (or legacy `repoFullName`). Returns `null` on invalid/missing inputs.
+ */
+export function deriveWorktreeRepoId(
+  input: {
+    project?: ProjectRef | null;
+    localProjectRootPath?: string | null;
+    repoFullName?: string | null;
+  },
+  hashHex: (value: string) => string = sha256Hex
+): RepoId | null {
+  try {
+    const localRoot = input.localProjectRootPath?.trim();
+    if (localRoot) {
+      return formatLocalRepoId(localRoot, hashHex);
+    }
+    if (input.project?.kind === 'gitlab') {
+      return formatGitLabRepoId(input.project.remoteRepo, hashHex);
+    }
+    if (input.project?.kind === 'github') {
+      return deriveRepoIdFromGitHubRepo(input.project.repoFullName);
+    }
+    const fallbackRepo = input.repoFullName?.trim();
+    if (fallbackRepo) {
+      return deriveRepoIdFromGitHubRepo(fallbackRepo);
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }

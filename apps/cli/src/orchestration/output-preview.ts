@@ -166,7 +166,7 @@ export function reboundOutputPreview(
 }
 
 const historyItem = (item: LodyOperationItemResult): LodyOperationItemResult => {
-  if (item.status !== 'succeeded' || !item.output) return item;
+  if (item.status !== 'succeeded' || item.standalone || !item.output) return item;
   const original = item.output;
   if (bytes(original.text) <= HISTORY_OUTPUT_PREVIEW_MAX_BYTES) {
     return {

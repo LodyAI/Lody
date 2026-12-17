@@ -198,6 +198,53 @@ describe('resolveSessionInfoBarGitHubActionIds', () => {
     ).toEqual([]);
   });
 
+  it('offers merge-when-ready for blocked PRs when auto-merge is allowed and hides merge once queued or armed', () => {
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'b',
+        prCiState: 'p',
+        canEnableAutoMerge: true,
+      })
+    ).toEqual(['merge-when-ready']);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'c',
+        prCiState: 's',
+        prQueuedForMerge: true,
+      })
+    ).toEqual([]);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'h',
+        prCiState: 's',
+        prMergeQueueEnabled: true,
+      })
+    ).toEqual(['merge']);
+
+    expect(
+      resolveSessionInfoBarGitHubActionIds({
+        ...BASE_INPUT,
+        hasExistingPr: true,
+        prStatus: 'open',
+        prMergeState: 'b',
+        prCiState: 'p',
+        prAutoMergeEnabled: true,
+        canEnableAutoMerge: true,
+      })
+    ).toEqual([]);
+  });
+
   it('hides agent-driven actions while the agent is busy or GitHub is unavailable', () => {
     expect(
       resolveSessionInfoBarGitHubActionIds({

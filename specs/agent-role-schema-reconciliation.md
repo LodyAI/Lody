@@ -30,7 +30,11 @@ For other option removals, the Role's target model (`runConfig.modelId` or gener
 `observedModelConfigOptions` entry for that model, and any explicit per-model
 control declarations (`declaredModelControls` / `modelReasoningEfforts`); when none
 of those establish what the target model supports, potentially model-dependent keys
-are retained until their support is known.
+are retained until their support is known. A recorded entry counts only when the
+probed source version recorded it: an older runtime's answer may describe a model it
+did not yet know, so it never authorizes removal. The agent's own effort and Fast
+controls follow the target model's declared support even when a recorded entry omits
+them.
 
 Only the Role owner may persist reconciliation. Delayed results must not recreate
 deleted Roles or overwrite intervening edits. A changed Role advances its revision

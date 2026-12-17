@@ -11,7 +11,6 @@ import {
   prepareLedgerCommand,
   signLedgerRecord,
   type DeviceKeySigner,
-  type DeviceSigner,
   deviceByTransportKey,
   deviceIdHex,
   deviceIdOf,
@@ -22,15 +21,19 @@ import type { E2eeAppendRecordRequest, E2eeMachinePairingRequests } from '@lody/
 import {
   RemoteMachineOfferV2Schema,
   RemoteMachineStatusV2Schema,
+  encodeRemoteMachineCommandPayload,
   remoteMachineSummaryV2,
   signRemoteMachineOfferV2,
+  verifyRemoteMachineClaimMacV1,
   verifyRemoteMachineOfferV2,
   type RemoteMachineStatusV2 as RemoteMachineStatus,
 } from '@lody/shared/e2ee-remote-pairing';
 import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { verifyDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature';
-import { base64, fromHex, toHex } from './bytes';
+import { fromHex, toHex } from './bytes';
 
+/** Long enough for a slow download and install before the machine claims the command. */
+const REMOTE_MACHINE_OFFER_LIFETIME_MS = 30 * 60_000;
 /** Durable command and admission originals. A terminal receipt archives rather than erases them. */
 export const remoteMachineJournalSchema = z
   .object({
@@ -90,7 +93,7 @@ export function makeRemoteMachinePairing(
     genesisRecordHex: string;
     credential: string;
     /** Ed25519 transport key that finds this device in the verified state. */
-    signer: DeviceSigner;
+    signer: { readonly publicKey: Bytes.SigningPublicKey };
     /** Signs the command (P-384 device key) and the admission record (composite). */
     ledgerSigner: DeviceKeySigner;
     current(): Effect.Effect<LedgerView, unknown>;
@@ -103,6 +106,19 @@ export function makeRemoteMachinePairing(
   }
 ) {
   const serial = Semaphore.makeUnsafe(1);
+  const claimSecrets = new Map<string, Uint8Array>();
+  const clearClaimSecret = (session: string) => {
+    claimSecrets.get(session)?.fill(0);
+    claimSecrets.delete(session);
+  };
+  const getOrCreateClaimSecret = (session: string) => {
+    let secret = claimSecrets.get(session);
+    if (!secret) {
+      secret = crypto.getRandomValues(new Uint8Array(32));
+      claimSecrets.set(session, secret);
+    }
+    return secret;
+  };
   const access = Effect.fnUntraced(function* () {
     const view = yield* input.current();
     const state = view.inspectState();
@@ -257,25 +273,45 @@ export function makeRemoteMachinePairing(
   const inspect = Effect.fnUntraced(function* (session: string) {
     const row = yield* input.local(required(session));
     const result = yield* status(session, input.relay.inspect(deviceAccess(session)));
-    let summary: string | null = null;
-    if (result.material && staged.has(result.status)) {
-      yield* input.local(
-        Effect.gen(function* () {
-          const current = yield* required(session);
-          const material = result.material!;
-          if (current.material && JSON.stringify(current.material) !== JSON.stringify(material))
-            return yield* Effect.fail(fail());
-          const next = { ...current, material };
-          yield* check(next);
-          if (!current.material) yield* input.store.save(current, next);
-        })
-      );
-      summary = yield* Effect.tryPromise({
-        try: () => remoteMachineSummaryV2(row.offer, result.material!),
-        catch: () => fail(),
-      });
+    if (['cancelled', 'expired', 'conflict', 'ready'].includes(result.status)) {
+      clearClaimSecret(session);
     }
-    return { ...result, summary };
+    let summary: string | null = null;
+    let macVerified = false;
+    if (result.material && staged.has(result.status)) {
+      const secret = claimSecrets.get(session);
+      if (secret && result.claimMac) {
+        macVerified = yield* Effect.tryPromise({
+          try: () =>
+            verifyRemoteMachineClaimMacV1({
+              claimSecret: toHex(secret),
+              pairingSessionId: session,
+              genesisHash: row.offer.genesisHash,
+              material: result.material!,
+              claimMac: result.claimMac!,
+            }),
+          catch: () => fail(),
+        });
+      }
+      if (macVerified || row.request !== null || result.status === 'ready') {
+        yield* input.local(
+          Effect.gen(function* () {
+            const current = yield* required(session);
+            const material = result.material!;
+            if (current.material && JSON.stringify(current.material) !== JSON.stringify(material))
+              return yield* Effect.fail(fail());
+            const next = { ...current, material };
+            yield* check(next);
+            if (!current.material) yield* input.store.save(current, next);
+          })
+        );
+        summary = yield* Effect.tryPromise({
+          try: () => remoteMachineSummaryV2(row.offer, result.material!),
+          catch: () => fail(),
+        });
+      }
+    }
+    return { ...result, summary, macVerified };
   });
   const begin = Effect.fnUntraced(function* () {
     const row = yield* input.local(
@@ -298,7 +334,7 @@ export function makeRemoteMachinePairing(
             pairingSessionId: toHex(crypto.getRandomValues(new Uint8Array(16))),
             token: toHex(crypto.getRandomValues(new Uint8Array(32))),
             ...input.endpoints,
-            expiresAt: now + 10 * 60_000,
+            expiresAt: now + REMOTE_MACHINE_OFFER_LIFETIME_MS,
           },
           input.ledgerSigner
         );
@@ -307,6 +343,7 @@ export function makeRemoteMachinePairing(
         return next;
       })
     );
+    const claimSecret = getOrCreateClaimSecret(row.offer.pairingSessionId);
     const result = yield* status(
       row.offer.pairingSessionId,
       input.relay.begin({
@@ -315,17 +352,17 @@ export function makeRemoteMachinePairing(
         offer: row.offer,
       })
     );
-    const encoded = base64(new TextEncoder().encode(JSON.stringify(row.offer)))
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=+$/, '');
-    return { ...result, command: `lody machine pair --offer ${encoded}` };
+    const encoded = encodeRemoteMachineCommandPayload(row.offer, toHex(claimSecret));
+    return { ...result, payload: encoded, command: `lody machine pair --offer ${encoded}` };
   });
   const approve = Effect.fnUntraced(function* (session: string, summary: string) {
     yield* input.appendDuePrefix();
     const preview = yield* inspect(session);
-    if (!preview.summary || preview.summary !== summary || !staged.has(preview.status))
-      return yield* Effect.fail(fail());
+    if (!staged.has(preview.status)) return yield* Effect.fail(fail());
+    const existing = yield* input.local(required(session));
+    if (!preview.macVerified && existing.request === null)
+      return yield* Effect.fail(fail('pairing_mac_invalid'));
+    if (!preview.summary || preview.summary !== summary) return yield* Effect.fail(fail());
     const pending = yield* input.local(
       Effect.gen(function* () {
         const row = yield* required(session);
@@ -390,6 +427,7 @@ export function makeRemoteMachinePairing(
     };
   });
   const cancel = Effect.fnUntraced(function* (session: string) {
+    clearClaimSecret(session);
     yield* input.local(required(session));
     const result = yield* status(session, input.relay.cancel(deviceAccess(session)));
     if (!['cancelled', 'expired', 'conflict', 'ready'].includes(result.status))

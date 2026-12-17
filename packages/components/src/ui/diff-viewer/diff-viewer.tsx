@@ -30,7 +30,7 @@ import { FileIcon } from '@/components/icons/file-icons';
 import { getSessionDiffErrorMessage } from '@/lib/session-diff-diagnostics';
 import { getDiffPerfNow, isDiffPerfEnabled, logDiffPerfDurationLazy } from '@/lib/diff-perf';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { DEFAULT_VSCODE_DIFF_THEME_FALLBACK } from '@/lib/vscode-theme';
 import { parseDiffInWorker, parseDiffTextSourceInWorker } from '@/lib/diff-parse-worker';
@@ -736,10 +736,18 @@ function DiffViewerImpl({
 
   useEffect(() => {
     const host = diffHostRef.current;
-    if (!mountContent || !host || typeof ResizeObserver === 'undefined') return undefined;
+    if (!mountContent || !host) return undefined;
+    const ownerWindow = host.ownerDocument?.defaultView ?? globalThis;
+    const ResizeObserverCtor =
+      typeof ownerWindow.ResizeObserver === 'function'
+        ? ownerWindow.ResizeObserver
+        : typeof ResizeObserver === 'function'
+          ? ResizeObserver
+          : undefined;
+    if (!ResizeObserverCtor) return undefined;
     // This only records a measurement, with no DOM writes or React update. Record
     // before the intersection callback can suspend a newly resized code body.
-    const observer = new ResizeObserver((entries) => {
+    const observer = new ResizeObserverCtor((entries) => {
       const height = entries[0]?.contentRect.height ?? 0;
       if (height > 0) suspendedHeight.current = height;
     });
@@ -1148,6 +1156,9 @@ function DiffViewerImpl({
     ]
   );
 
+  const hoveredLineRef = useRef(hoveredLine);
+  hoveredLineRef.current = hoveredLine;
+
   const renderCommentHoverUtility = useCallback<
     NonNullable<FileDiffProps<CommentAnnotationMeta, undefined>['renderGutterUtility']>
   >(
@@ -1155,10 +1166,11 @@ function DiffViewerImpl({
       if (!commentsEnabled) return null;
       const hovered = getHoveredLine();
       if (!hovered) return null;
+      const currentHovered = hoveredLineRef.current;
       if (
-        !hoveredLine ||
-        hovered.side !== hoveredLine.side ||
-        hovered.lineNumber !== hoveredLine.lineNumber
+        !currentHovered ||
+        hovered.side !== currentHovered.side ||
+        hovered.lineNumber !== currentHovered.lineNumber
       ) {
         return null;
       }
@@ -1170,7 +1182,7 @@ function DiffViewerImpl({
         </div>
       );
     },
-    [commentsEnabled, hoveredLine, startDraft]
+    [commentsEnabled, startDraft]
   );
 
   const mergedOptions: FileDiffProps<CommentAnnotationMeta, undefined>['options'] = useMemo(
@@ -1218,7 +1230,7 @@ function DiffViewerImpl({
     }
 
     let cancelled = false;
-    let timeoutId: number | undefined;
+    let cancelTimeout: (() => void) | null = null;
     let attempts = 0;
     const maxAttempts = 60;
     const captureStartedAt = getDiffPerfNow();
@@ -1229,11 +1241,9 @@ function DiffViewerImpl({
       }
       attempts += 1;
       const host = diffHostRef.current;
+      const ownerWindow = host?.ownerDocument?.defaultView ?? window;
       const diffContainer = host?.querySelector('diffs-container');
-      const shadowRoot =
-        diffContainer instanceof HTMLElement && diffContainer.shadowRoot
-          ? diffContainer.shadowRoot
-          : null;
+      const shadowRoot = diffContainer?.shadowRoot ?? null;
       const html = shadowRoot?.innerHTML;
       if (typeof html === 'string' && html.length > 0 && html.includes('<pre')) {
         writePrerenderedHtmlCache(prerenderCacheKey, html);
@@ -1252,16 +1262,16 @@ function DiffViewerImpl({
       if (attempts >= maxAttempts) {
         return;
       }
-      timeoutId = window.setTimeout(tryCapture, 100);
+      const id = ownerWindow.setTimeout(tryCapture, 100);
+      cancelTimeout = () => ownerWindow.clearTimeout(id);
     };
 
-    const rafId = requestAnimationFrame(tryCapture);
+    const initialOwnerWindow = diffHostRef.current?.ownerDocument?.defaultView ?? window;
+    const rafId = initialOwnerWindow.requestAnimationFrame(tryCapture);
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafId);
-      if (timeoutId !== undefined) {
-        clearTimeout(timeoutId);
-      }
+      initialOwnerWindow.cancelAnimationFrame(rafId);
+      cancelTimeout?.();
     };
   }, [cachedPrerenderedHTML, path, prerenderCacheKey, shouldRenderDiff]);
 

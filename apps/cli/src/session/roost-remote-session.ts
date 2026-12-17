@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import {
   RoostCloudHistoryTransportError,
   SESSION_HISTORY_READ_MAX_PAGE,
   buildReplayPromptFromHistory,
+  getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   resolveLatestSessionGoalFromHistory,
+  type MachineMeta,
   type SessionHistoryInput,
   type SessionId,
   type SessionMeta,
@@ -13,10 +19,12 @@ import {
   createRoostDirectoryRow,
   createRoostSessionData,
   historyQueryRow,
+  isValidRoostPrimaryContent,
   normalizeRoostSessionEntry,
   parseRoostPermissionResponse,
   projectRoostEntry,
   readSessionHistoryMetadata,
+  selectAuthoritativeRoostPrimary,
   selectTranscriptHistoryPositions,
   selectTurnOutput,
   type HistoryAction,
@@ -36,7 +44,13 @@ import {
   type VisibleMessageEntry,
   type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
-import type { SessionDocument } from '@/lib/loro/doc';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import { acquireRoostStreamsSyncOwner, createRoostNodeSessionServices } from './roost-node-session';
+import {
+  RoostStreamsSyncLegacy,
+  isRoostHandleReleaseUnconfirmed,
+  pendingRoostHandleRelease,
+} from './roost-streams-sync';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -55,6 +69,79 @@ const HEX_32 = /^[0-9a-f]{32}$/;
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 const unhex = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'hex'));
 const clone = <T>(value: T): T => structuredClone(value);
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean =>
+  a.byteLength === b.byteLength && a.every((byte, idx) => byte === b[idx]);
+const isAssistantPrimary = (content: unknown): boolean =>
+  typeof content === 'object' &&
+  content !== null &&
+  !Array.isArray(content) &&
+  (content as Record<string, unknown>).role === 'assistant';
+
+function selectValidVisibleEntry(
+  entries: readonly VisibleMessageEntry[],
+  encrypted: boolean
+): VisibleMessageEntry | undefined {
+  return selectAuthoritativeRoostPrimary(entries, {
+    encrypted,
+    getContent: (item) => toApplicationJson(item.primary.content),
+    getBusinessId: (item) => item.primary.businessId,
+    preferLocalAssistant: false,
+  });
+}
+
+async function selectCanonicalPrimaryTurnIds(
+  history: NodeLodyHistory,
+  turnIdsByBusinessId: ReadonlyMap<string, readonly Uint8Array[]>,
+  encrypted: boolean,
+  knownPrimariesByTurnHex?: ReadonlyMap<string, VisibleMessageEntry['primary']>
+): Promise<Map<string, Uint8Array>> {
+  const selected = new Map<string, Uint8Array>();
+  const groups: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
+  const toFetch: Uint8Array[] = [];
+  const fetchedKeys = new Set<string>();
+  for (const [businessId, turnIds] of turnIdsByBusinessId) {
+    if (turnIds.length === 0) continue;
+    groups.push({ businessId, turnIds });
+    for (const turnId of turnIds) {
+      const key = hex(turnId);
+      if (!knownPrimariesByTurnHex?.has(key) && !fetchedKeys.has(key)) {
+        fetchedKeys.add(key);
+        toFetch.push(turnId);
+      }
+    }
+  }
+  if (groups.length === 0) return selected;
+
+  const fetchedByHex = new Map<string, VisibleMessageEntry['primary']>();
+  for (let offset = 0; offset < toFetch.length; offset += 256) {
+    const primaries = await history.readVisibleMessagesByTurnIds(
+      toFetch.slice(offset, offset + 256)
+    );
+    for (const primary of primaries) {
+      fetchedByHex.set(hex(primary.turnId), primary);
+    }
+  }
+  for (const { businessId, turnIds } of groups) {
+    const candidates: Array<{ turnId: Uint8Array; content: unknown }> = [];
+    for (const turnId of turnIds) {
+      const key = hex(turnId);
+      const primary = knownPrimariesByTurnHex?.get(key) ?? fetchedByHex.get(key);
+      if (primary) {
+        candidates.push({ turnId, content: toApplicationJson(primary.content) });
+      }
+    }
+    const winner = selectAuthoritativeRoostPrimary(candidates, {
+      encrypted,
+      getContent: (candidate) => candidate.content,
+      getBusinessId: () => businessId,
+      preferLocalAssistant: false,
+    });
+    if (winner) {
+      selected.set(businessId, winner.turnId);
+    }
+  }
+  return selected;
+}
 
 const queryRow = (entry: SessionHistoryInput, visibility = false): HistoryQueryRow =>
   historyQueryRow(
@@ -71,21 +158,33 @@ const queryRow = (entry: SessionHistoryInput, visibility = false): HistoryQueryR
 
 async function filterLatestVisibleEntries(
   history: NodeLodyHistory,
-  items: readonly VisibleMessageEntry[]
+  items: readonly VisibleMessageEntry[],
+  encrypted = false
 ): Promise<VisibleMessageEntry[]> {
   const businessIds = [...new Set(items.map((item) => item.primary.businessId))];
   if (businessIds.length === 0) return [];
+  const knownByTurnHex = new Map<string, VisibleMessageEntry['primary']>();
+  for (const item of items) knownByTurnHex.set(hex(item.primary.turnId), item.primary);
   const latestByBusinessId = new Map<string, Uint8Array>();
   for (let offset = 0; offset < businessIds.length; offset += 256) {
     const batch = await history.readVisiblePrimaryTurnIdsByBusinessIds(
       businessIds.slice(offset, offset + 256)
     );
-    for (const [businessId, turnIds] of batch) {
-      const latest = turnIds.at(-1);
-      if (latest) latestByBusinessId.set(businessId, latest);
+    const canonical = await selectCanonicalPrimaryTurnIds(
+      history,
+      batch,
+      encrypted,
+      knownByTurnHex
+    );
+    for (const [businessId, turnId] of canonical) {
+      latestByBusinessId.set(businessId, turnId);
     }
   }
   return items.filter((item) => {
+    if (
+      !isValidRoostPrimaryContent(toApplicationJson(item.primary.content), item.primary.businessId)
+    )
+      return false;
     const latest = latestByBusinessId.get(item.primary.businessId);
     return latest !== undefined && hex(latest) === hex(item.primary.turnId);
   });
@@ -93,7 +192,8 @@ async function filterLatestVisibleEntries(
 
 async function projectVisibleEntries(
   history: NodeLodyHistory,
-  visible: readonly VisibleMessageEntry[]
+  visible: readonly VisibleMessageEntry[],
+  encrypted = false
 ): Promise<SessionEntry[]> {
   const permissionCache = new Map<string, Promise<RoostPermissionResponseRecord[]>>();
   const loadResponses = (requestId: string): Promise<RoostPermissionResponseRecord[]> => {
@@ -119,21 +219,34 @@ async function projectVisibleEntries(
   const entries: SessionEntry[] = [];
   for (const item of visible) {
     const primaryContent = toApplicationJson(item.primary.content);
-    const stateContents = item.states.map((state) => toApplicationJson(state.content));
+    if (!isValidRoostPrimaryContent(primaryContent, item.primary.businessId)) continue;
+    const ignoreForeignStates =
+      item.primary.sealed === false || (encrypted && isAssistantPrimary(primaryContent));
+    const states = ignoreForeignStates
+      ? item.states.filter((state) => bytesEqual(state.owner, item.primary.owner))
+      : item.states;
+    const stateContents = states.map((state) => toApplicationJson(state.content));
     let projected = projectRoostEntry(
       primaryContent,
       hex(item.primary.turnId),
       stateContents,
       undefined,
-      { businessId: item.primary.businessId, strictState: false }
+      {
+        businessId: item.primary.businessId,
+        strictState: false,
+        encrypted,
+        isPrimaryOwnerState: (index) => bytesEqual(states[index]!.owner, item.primary.owner),
+      }
     );
-    const pendingRequestIds = collectPendingPermissionRequestIds(projected);
-    if (pendingRequestIds.length > 0) {
-      const responses = (
-        await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
-      ).flat();
-      if (responses.length > 0) {
-        projected = applyRoostPermissionResponses(projected, responses);
+    if (!encrypted) {
+      const pendingRequestIds = collectPendingPermissionRequestIds(projected);
+      if (pendingRequestIds.length > 0) {
+        const responses = (
+          await Promise.all(pendingRequestIds.map((id) => loadResponses(id)))
+        ).flat();
+        if (responses.length > 0) {
+          projected = applyRoostPermissionResponses(projected, responses);
+        }
       }
     }
     entries.push(normalizeRoostSessionEntry(item.primary.businessId, projected));
@@ -143,17 +256,20 @@ async function projectVisibleEntries(
 
 async function decodeCursor(
   handle: RoostRemoteReadRoomHandle,
-  cursor: string
+  cursor: string,
+  encrypted = false
 ): Promise<Uint8Array> {
   if (HEX_32.test(cursor)) return unhex(cursor);
   if (cursor.startsWith('id:')) {
     const businessId = cursor.slice(3);
     if (businessId) {
       await handle.history.catchUpIndex();
-      const lookup = async () =>
-        (await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]))
-          .get(businessId)
-          ?.at(-1);
+      const lookup = async () => {
+        const batch = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
+        return (await selectCanonicalPrimaryTurnIds(handle.history, batch, encrypted)).get(
+          businessId
+        );
+      };
       let turnId = await lookup();
       if (!turnId && handle.ready) {
         await handle.ensureBackwardSatisfied(async () => (await lookup()) !== undefined);
@@ -184,10 +300,11 @@ function noteForHistoryAction(action: HistoryAction): RemoteWriteNote {
 async function toDirectoryPage(
   handle: RoostRemoteReadRoomHandle,
   page: VisiblePrimaryPage,
-  forward?: { readonly hasPreviousCursor: boolean }
+  forward?: { readonly hasPreviousCursor: boolean },
+  encrypted = false
 ): Promise<SessionHistoryDirectoryPage> {
-  const latestEntries = await filterLatestVisibleEntries(handle.history, page.entries);
-  const projected = await projectVisibleEntries(handle.history, latestEntries);
+  const latestEntries = await filterLatestVisibleEntries(handle.history, page.entries, encrypted);
+  const projected = await projectVisibleEntries(handle.history, latestEntries, encrypted);
   const rows: SessionDirectoryRow[] = projected.map((entry, idx) =>
     createRoostDirectoryRow(
       undefined,
@@ -221,6 +338,7 @@ export type RoostRemoteReadSyncSource =
   | (() => RoostRemoteReadSyncLegacy | undefined)
   | {
       readonly getSync: () => RoostRemoteReadSyncLegacy | undefined;
+      readonly ensureSync?: () => Promise<RoostRemoteReadSyncLegacy | undefined>;
       readonly subscribe: (sessionId: SessionId, listener: SessionDataChangeListener) => () => void;
     };
 
@@ -235,20 +353,43 @@ export function createRoostRemoteReadSessionServices(
   doc: SessionDocument,
   syncSource: RoostRemoteReadSyncSource,
   writeFallbackFactory: SessionBackendFactory,
-  meta?: Pick<SessionMeta, 'historyBackend'> | null
+  meta?: Pick<SessionMeta, 'historyBackend'> | null,
+  options?: { readonly directStreamsWrites?: boolean }
 ): RoostSessionBackendServices {
   const getSync = typeof syncSource === 'function' ? syncSource : syncSource.getSync;
+  const ensureSync = typeof syncSource === 'function' ? undefined : syncSource.ensureSync;
   const subscribeSource = typeof syncSource === 'function' ? undefined : syncSource.subscribe;
   const sessionId = doc.sessionId;
+  const encrypted = Boolean(doc.encryptedRepositoryDirectory);
   const readTimeoutMs = doc.transientRemoteSyncTimeoutMs;
-  const allowWriteReadThrough = readTimeoutMs !== 0;
+  const directStreamsWrites = options?.directStreamsWrites === true;
+  const allowWriteReadThrough = !directStreamsWrites && readTimeoutMs !== 0;
   let disposed = false;
   let writeBackendPromise: Promise<SessionBackend> | undefined;
   let resolvedWriteBackend: SessionBackend | undefined;
   const activeUnsubscribes = new Set<() => void>();
 
   const noteWrite = (note: RemoteWriteNote): void => {
+    if (directStreamsWrites) return;
     getSync()?.noteRemoteWrite(sessionId, note);
+  };
+
+  const resolveSync = async (): Promise<RoostRemoteReadSyncLegacy> => {
+    if (disposed) throw new Error('Remote Roost history reader is disposed');
+    const sync = getSync();
+    if (sync) return sync;
+    if (ensureSync) {
+      const ensured = await ensureSync();
+      if (disposed) throw new Error('Remote Roost history reader is disposed');
+      if (ensured) return ensured;
+    }
+    throw new RoostCloudHistoryTransportError();
+  };
+
+  const syncAfterDirectWrite = async (): Promise<void> => {
+    if (!directStreamsWrites || disposed) return;
+    const sync = await resolveSync().catch(() => undefined);
+    await sync?.syncSession(sessionId).catch(() => {});
   };
 
   const readRecentWriteState = (): RecentRemoteWriteRecord | undefined =>
@@ -266,20 +407,13 @@ export function createRoostRemoteReadSessionServices(
     }
   };
 
-  const requireSync = (): RoostRemoteReadSyncLegacy => {
-    if (disposed) throw new Error('Remote Roost history reader is disposed');
-    const sync = getSync();
-    if (!sync) throw new RoostCloudHistoryTransportError();
-    return sync;
-  };
-
-  const withRoom = <A>(
+  const withRoom = async <A>(
     fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
     options?: { readonly timeoutMs?: number; readonly sync?: boolean }
   ): Promise<A> => {
-    const sync = requireSync();
+    const sync = await resolveSync();
     const timeoutMs = options?.timeoutMs ?? readTimeoutMs;
-    return sync.withRoom(sessionId, fn, {
+    return await sync.withRoom(sessionId, fn, {
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(options?.sync !== undefined ? { sync: options.sync } : {}),
     });
@@ -291,9 +425,9 @@ export function createRoostRemoteReadSessionServices(
     if (!writeBackendPromise) {
       writeBackendPromise = Promise.resolve()
         .then(() => writeFallbackFactory(doc, meta))
-        .then((backend) => {
+        .then(async (backend) => {
           if (disposed) {
-            void Promise.resolve(backend.dispose?.()).catch(() => {});
+            await Promise.resolve(backend.dispose?.()).catch(() => {});
             throw new Error('Remote Roost history writer is disposed');
           }
           resolvedWriteBackend = backend;
@@ -313,9 +447,10 @@ export function createRoostRemoteReadSessionServices(
       await handle.history.catchUpIndex();
       const visible = await filterLatestVisibleEntries(
         handle.history,
-        await handle.history.readVisiblePrimaries()
+        await handle.history.readVisiblePrimaries(),
+        encrypted
       );
-      return await projectVisibleEntries(handle.history, visible);
+      return await projectVisibleEntries(handle.history, visible, encrypted);
     });
 
   const sliceSnapshot = async (from: number, to: number) => {
@@ -335,7 +470,7 @@ export function createRoostRemoteReadSessionServices(
       }
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ latest: true, limit: bounded });
-      return await toDirectoryPage(handle, page);
+      return await toDirectoryPage(handle, page, undefined, encrypted);
     });
   };
 
@@ -345,7 +480,7 @@ export function createRoostRemoteReadSessionServices(
   ): Promise<SessionHistoryDirectoryPage> => {
     const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
     return await withRoom(async (handle) => {
-      const before = await decodeCursor(handle, cursor);
+      const before = await decodeCursor(handle, cursor, encrypted);
       if (handle.ready) {
         await handle.ensureBackwardSatisfied(
           async () =>
@@ -355,7 +490,7 @@ export function createRoostRemoteReadSessionServices(
       }
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ before, limit: bounded });
-      return await toDirectoryPage(handle, page);
+      return await toDirectoryPage(handle, page, undefined, encrypted);
     });
   };
 
@@ -365,7 +500,7 @@ export function createRoostRemoteReadSessionServices(
       await handle.ensureBackfilledToStart();
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ oldest: true, limit: bounded });
-      return await toDirectoryPage(handle, page, { hasPreviousCursor: false });
+      return await toDirectoryPage(handle, page, { hasPreviousCursor: false }, encrypted);
     });
   };
 
@@ -378,10 +513,10 @@ export function createRoostRemoteReadSessionServices(
       if (handle.ready && !(await handle.readBackwardState()).reachedStart) {
         await handle.ensureBackfilledToStart();
       }
-      const after = await decodeCursor(handle, cursor);
+      const after = await decodeCursor(handle, cursor, encrypted);
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ after, limit: bounded });
-      return await toDirectoryPage(handle, page, { hasPreviousCursor: true });
+      return await toDirectoryPage(handle, page, { hasPreviousCursor: true }, encrypted);
     });
   };
 
@@ -389,21 +524,27 @@ export function createRoostRemoteReadSessionServices(
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
       let visible = await handle.history.readVisibleByBusinessId(turnId);
-      if (visible.length === 0 && handle.ready) {
+      let entry = selectValidVisibleEntry(visible, encrypted);
+      if (!entry && handle.ready) {
         await handle.ensureBackwardSatisfied(
-          async () => (await handle.history.readVisibleByBusinessId(turnId)).length > 0
+          async () =>
+            selectValidVisibleEntry(
+              await handle.history.readVisibleByBusinessId(turnId),
+              encrypted
+            ) !== undefined
         );
         await handle.history.catchUpIndex();
         visible = await handle.history.readVisibleByBusinessId(turnId);
-        if (visible.length === 0 && !(await handle.readBackwardState()).reachedStart) {
+        entry = selectValidVisibleEntry(visible, encrypted);
+        if (!entry && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
           visible = await handle.history.readVisibleByBusinessId(turnId);
+          entry = selectValidVisibleEntry(visible, encrypted);
         }
       }
-      const entry = visible.at(-1);
       if (!entry) return { state: 'missing' as const };
-      const [projected] = await projectVisibleEntries(handle.history, [entry]);
+      const [projected] = await projectVisibleEntries(handle.history, [entry], encrypted);
       return projected
         ? { state: 'ready' as const, turn: clone(projected) as SessionTurn }
         : { state: 'missing' as const };
@@ -438,27 +579,31 @@ export function createRoostRemoteReadSessionServices(
         return map;
       };
       const idsMap = await loadIdsMap(turnIds);
-      let missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+      let canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
+      let missingIds = turnIds.filter((id) => !canonicalIds.has(id));
       if (missingIds.length > 0 && handle.ready) {
         await handle.ensureBackwardSatisfied(async () => {
           const found = await loadIdsMap(missingIds);
-          return missingIds.every((id) => (found.get(id)?.length ?? 0) > 0);
+          const valid = await selectCanonicalPrimaryTurnIds(handle.history, found, encrypted);
+          return missingIds.every((id) => valid.has(id));
         });
         await handle.history.catchUpIndex();
         for (const [businessId, list] of await loadIdsMap(missingIds)) {
           idsMap.set(businessId, list);
         }
-        missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+        canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
+        missingIds = turnIds.filter((id) => !canonicalIds.has(id));
         if (missingIds.length > 0 && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
           for (const [businessId, list] of await loadIdsMap(missingIds)) {
             idsMap.set(businessId, list);
           }
+          canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
         }
       }
       const physicalIds = turnIds
-        .map((id) => idsMap.get(id)?.at(-1))
+        .map((id) => canonicalIds.get(id))
         .filter((id): id is Uint8Array => id !== undefined);
       const primaries = physicalIds.length
         ? await handle.history.readVisibleMessagesByTurnIds(physicalIds)
@@ -470,7 +615,7 @@ export function createRoostRemoteReadSessionServices(
         }))
       );
       const byId = new Map(
-        (await projectVisibleEntries(handle.history, visibleEntries)).map((entry) => [
+        (await projectVisibleEntries(handle.history, visibleEntries, encrypted)).map((entry) => [
           entry.id,
           entry,
         ])
@@ -490,36 +635,30 @@ export function createRoostRemoteReadSessionServices(
   ): Promise<number | null> =>
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
-      let found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
-        leftTurnId,
-        rightTurnId,
-      ]);
-      const hasBoth = () =>
-        Boolean(found.get(leftTurnId)?.length && found.get(rightTurnId)?.length);
-      if (!hasBoth() && handle.ready) {
-        await handle.ensureBackwardSatisfied(async () => {
-          found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
-            leftTurnId,
-            rightTurnId,
-          ]);
-          return hasBoth();
-        });
-        await handle.history.catchUpIndex();
-        found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
+      const loadCanonical = async () => {
+        const found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
           leftTurnId,
           rightTurnId,
         ]);
+        return await selectCanonicalPrimaryTurnIds(handle.history, found, encrypted);
+      };
+      let canonical = await loadCanonical();
+      const hasBoth = () => canonical.has(leftTurnId) && canonical.has(rightTurnId);
+      if (!hasBoth() && handle.ready) {
+        await handle.ensureBackwardSatisfied(async () => {
+          canonical = await loadCanonical();
+          return hasBoth();
+        });
+        await handle.history.catchUpIndex();
+        canonical = await loadCanonical();
         if (!hasBoth() && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
-          found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
-            leftTurnId,
-            rightTurnId,
-          ]);
+          canonical = await loadCanonical();
         }
       }
-      const left = found.get(leftTurnId)?.at(-1);
-      const right = found.get(rightTurnId)?.at(-1);
+      const left = canonical.get(leftTurnId);
+      const right = canonical.get(rightTurnId);
       if (!left || !right) return null;
       const len = Math.min(left.length, right.length);
       for (let i = 0; i < len; i += 1) {
@@ -531,13 +670,16 @@ export function createRoostRemoteReadSessionServices(
   const readTurnOutputFromStreams = async (userTurnId: string): Promise<SessionEntry[]> =>
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
-      let found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+      const hasValidUserTurn = async () =>
+        selectValidVisibleEntry(
+          await handle.history.readVisibleByBusinessId(userTurnId),
+          encrypted
+        ) !== undefined;
+      let found = await hasValidUserTurn();
       if (!found && handle.ready) {
-        await handle.ensureBackwardSatisfied(
-          async () => (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0
-        );
+        await handle.ensureBackwardSatisfied(hasValidUserTurn);
         await handle.history.catchUpIndex();
-        found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+        found = await hasValidUserTurn();
         if (!found && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
@@ -545,9 +687,10 @@ export function createRoostRemoteReadSessionServices(
       }
       const visible = await filterLatestVisibleEntries(
         handle.history,
-        await handle.history.readVisiblePrimaries()
+        await handle.history.readVisiblePrimaries(),
+        encrypted
       );
-      const entries = await projectVisibleEntries(handle.history, visible);
+      const entries = await projectVisibleEntries(handle.history, visible, encrypted);
       const rows = entries.map((entry, idx) => createRoostDirectoryRow(idx, entry));
       return selectTurnOutput(
         entries.length,
@@ -586,7 +729,8 @@ export function createRoostRemoteReadSessionServices(
         return (
           await filterLatestVisibleEntries(
             handle.history,
-            await handle.history.readVisiblePrimaries()
+            await handle.history.readVisiblePrimaries(),
+            encrypted
           )
         ).length;
       }),
@@ -725,7 +869,7 @@ export function createRoostRemoteReadSessionServices(
     readHistoryReplay: async (excludeTurnId) =>
       buildReplayPromptFromHistory({ history: await readAllInputs(), excludeTurnId }),
     waitUntilSynced: async (options) => {
-      const sync = getSync();
+      const sync = await resolveSync().catch(() => undefined);
       if (!sync) return false;
       return await sync.syncSession(sessionId, options);
     },
@@ -738,6 +882,7 @@ export function createRoostRemoteReadSessionServices(
           noteWrite(note);
           const result = await (await getWriteBackend()).applyHistoryAction(action);
           noteWrite(note);
+          await syncAfterDirectWrite();
           return result;
         },
         appendTurn: async (entry) => {
@@ -747,6 +892,7 @@ export function createRoostRemoteReadSessionServices(
             await getWriteBackend()
           ).appendHistoryTurn(entry as unknown as SessionHistoryInput);
           noteWrite(note);
+          await syncAfterDirectWrite();
         },
         replaceTurn: async () => {
           throw new Error('Remote Roost turn replacement requires the session history owner');
@@ -758,6 +904,7 @@ export function createRoostRemoteReadSessionServices(
             await getWriteBackend()
           ).respondPermission(requestId, outcome, options);
           noteWrite(note);
+          await syncAfterDirectWrite();
           return result;
         },
         applyHistoryImport: async (input) => {
@@ -765,6 +912,7 @@ export function createRoostRemoteReadSessionServices(
           noteWrite(note);
           const result = await (await getWriteBackend()).applyHistoryImport(input);
           noteWrite(note);
+          await syncAfterDirectWrite();
           return result;
         },
         replaceEditableTail: async () => ({ status: 'rejected', reason: { code: 'unsupported' } }),
@@ -801,15 +949,253 @@ export function createRoostRemoteReadSessionServices(
 }
 
 /**
- * Daemon composition factory for remote-owned plaintext Roost sessions:
+ * Daemon composition factory for remote-owned Roost sessions:
  * local read-only partial replica over Streams for reads + live `observe()`,
- * lazy owner Machine RPC fallback for Stage 1 writes.
+ * lazy write backend fallback (Machine RPC for plaintext, direct `lody-ec` sync for E2EE).
  */
 export function createDaemonRemoteRoostSessionHistoryFactory(
   syncSource: RoostRemoteReadSyncSource,
-  writeFallbackFactory: SessionBackendFactory
+  writeFallbackFactory: SessionBackendFactory,
+  options?: { readonly directStreamsWrites?: boolean }
 ): SessionBackendFactory {
   return createRoostSessionBackendFactory((doc, meta) =>
-    createRoostRemoteReadSessionServices(doc, syncSource, writeFallbackFactory, meta)
+    createRoostRemoteReadSessionServices(doc, syncSource, writeFallbackFactory, meta, options)
   );
+}
+
+/**
+ * Direct `lody-ec` write backend for remote-owned (or one-shot command) encrypted Roost sessions.
+ * Isolates writes in an ephemeral SQLite store inside `<encryptedRepositoryDirectory>/roost/`,
+ * syncs current `lody-ec` state before mutating, seals and confirms upload on `lody-ec`, and
+ * erases the ephemeral files on dispose.
+ */
+export function createEncryptedRoostDirectWriteFactory(
+  getManager: () => Pick<LoroDocumentManager, 'repo' | 'resolveEncryptedRoostDirectWriteConfig'>
+): SessionBackendFactory {
+  return createRoostSessionBackendFactory(async (doc) => {
+    const manager = getManager();
+    const sessionMeta = await doc.getMetaState?.();
+    if (!sessionMeta?.machineId) {
+      throw new Error('Session history owner is unavailable');
+    }
+    const ownerDoc = await manager.repo.getDocMeta(getMachineRoomId(sessionMeta.machineId));
+    const ownerMachine = ownerDoc?.meta as MachineMeta | undefined;
+    if (!machineSupportsE2eeRoostStreams(ownerMachine)) {
+      throw new Error('Update Lody on the conversation machine to use encrypted Roost history.');
+    }
+    const initialConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
+    const dbPath = join(
+      initialConfig.repositoryDirectory,
+      'roost',
+      `remote-write-${randomUUID()}.sqlite3`
+    );
+    const cleanupDbFiles = async () => {
+      const files = [
+        dbPath,
+        `${dbPath}-wal`,
+        `${dbPath}-shm`,
+        `${dbPath}.identity.sqlite3`,
+        `${dbPath}.identity.sqlite3-wal`,
+        `${dbPath}.identity.sqlite3-shm`,
+      ];
+      await Promise.allSettled(files.map((file) => rm(file, { force: true })));
+    };
+    await mkdir(dirname(dbPath), { recursive: true });
+    let baseServices: RoostSessionBackendServices | undefined;
+    let activeSync: RoostStreamsSyncLegacy | undefined;
+    let untrackSync: (() => void) | undefined;
+    const detachedSyncs = new Set<RoostStreamsSyncLegacy>();
+    const detachedDrainPromises = new Set<Promise<void>>();
+    const pendingReleases = new Map<Promise<boolean>, unknown>();
+    const observedReleases = new WeakSet<Promise<boolean>>();
+    let releaseFailure: unknown;
+    let reportDrainFailure: ((error: unknown) => void) | undefined =
+      initialConfig.reportDrainFailure;
+
+    const recordReleaseFailure = (error: unknown): void => {
+      if (!isRoostHandleReleaseUnconfirmed(error)) return;
+      const failure = error ?? new Error('Encrypted Roost write handles did not release');
+      const settled = pendingRoostHandleRelease(error);
+      if (settled) {
+        if (observedReleases.has(settled)) return;
+        observedReleases.add(settled);
+        pendingReleases.set(settled, failure);
+        const finish = (released: boolean) => {
+          pendingReleases.delete(settled);
+          if (!released) releaseFailure ??= failure;
+        };
+        void settled.then(finish, () => finish(false));
+      } else {
+        releaseFailure ??= failure;
+      }
+      reportDrainFailure?.(error);
+    };
+
+    const observeDrain = (close: Promise<void>): void => {
+      const observed = close.catch(recordReleaseFailure).finally(() => {
+        detachedDrainPromises.delete(observed);
+      });
+      detachedDrainPromises.add(observed);
+    };
+
+    const drainDetachedSyncs = async (): Promise<void> => {
+      while (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) {
+        for (const sync of detachedSyncs) observeDrain(sync.close());
+        detachedSyncs.clear();
+        await Promise.all(detachedDrainPromises);
+      }
+    };
+    const currentReleaseFailure = () => releaseFailure ?? pendingReleases.values().next().value;
+
+    const createTrackedSync = (
+      config: Awaited<ReturnType<typeof manager.resolveEncryptedRoostDirectWriteConfig>>
+    ): RoostStreamsSyncLegacy => {
+      if (config.reportDrainFailure) reportDrainFailure = config.reportDrainFailure;
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId: config.workspaceId,
+        streamsBaseUrl: config.streamsBaseUrl,
+        bucketId: config.bucketId,
+        payloadProtection: config.payloadProtection,
+        ...(config.shardHostSuffix !== undefined
+          ? { shardHostSuffix: config.shardHostSuffix }
+          : {}),
+        webSocketEnabled: false,
+        auth: config.auth,
+        isOwned: async () => true,
+        isSessionActive: () => false,
+        acquireOwner: () => acquireRoostStreamsSyncOwner({ dbPath }),
+        ...(config.fetch ? { fetch: config.fetch } : {}),
+        logger: config.logger,
+      });
+      let detach: () => void;
+      try {
+        detach = config.trackSync(sync, (drainPromise) => {
+          if (activeSync === sync) {
+            activeSync = undefined;
+            untrackSync = undefined;
+          }
+          if (drainPromise) {
+            observeDrain(drainPromise);
+          } else detachedSyncs.add(sync);
+        });
+      } catch (error) {
+        observeDrain(sync.close());
+        throw error;
+      }
+      activeSync = sync;
+      untrackSync = detach;
+      return sync;
+    };
+    const ensureActiveSync = async (): Promise<RoostStreamsSyncLegacy> => {
+      for (;;) {
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        await drainDetachedSyncs();
+        const drainFailure = currentReleaseFailure();
+        if (drainFailure !== undefined) throw drainFailure;
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        const freshConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        if (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) continue;
+        const lateFailure = currentReleaseFailure();
+        if (lateFailure !== undefined) throw lateFailure;
+        return createTrackedSync(freshConfig);
+      }
+    };
+    let disposed = false;
+    let disposePromise: Promise<void> | undefined;
+    const releaseResources = async (): Promise<void> => {
+      const pendingSync = activeSync;
+      activeSync = undefined;
+      const releaseTrack = untrackSync;
+      untrackSync = undefined;
+      let serviceFailure: unknown;
+      try {
+        await baseServices?.dispose?.();
+      } catch (error) {
+        serviceFailure = error ?? new Error('Encrypted Roost write store did not close');
+        reportDrainFailure?.(serviceFailure);
+      }
+      if (pendingSync) await pendingSync.close().catch(recordReleaseFailure);
+      await drainDetachedSyncs();
+      releaseTrack?.();
+      const failure = serviceFailure ?? currentReleaseFailure();
+      if (failure === undefined) await cleanupDbFiles();
+      else {
+        if (serviceFailure === undefined && releaseFailure === undefined && pendingReleases.size) {
+          void Promise.allSettled(pendingReleases.keys()).then(async () => {
+            if (currentReleaseFailure() === undefined) await cleanupDbFiles();
+          });
+        }
+        throw failure;
+      }
+    };
+    try {
+      createTrackedSync(initialConfig);
+      baseServices = await createRoostNodeSessionServices(doc, {
+        dbPath,
+        overrideEncryptedDbPath: true,
+      });
+    } catch (error) {
+      disposed = true;
+      await releaseResources().catch(() => {});
+      throw error;
+    }
+
+    const activeServices = baseServices;
+    let writeSerial: Promise<void> = Promise.resolve();
+    const runWrite = <T>(work: () => Promise<T>): Promise<T> => {
+      const next = writeSerial.then(async () => {
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        const syncForWrite = await ensureActiveSync();
+        const pulled = await syncForWrite.syncSession(doc.sessionId);
+        if (!pulled) {
+          throw new Error('Encrypted Roost history stream is unavailable; retry when online.');
+        }
+        const result = await work();
+        await activeServices.flushLocalWrites?.();
+        const pushed = await syncForWrite.syncSession(doc.sessionId);
+        if (!pushed) {
+          throw new Error('Encrypted Roost history write was not confirmed by Loro Streams.');
+        }
+        return result;
+      });
+      writeSerial = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    };
+
+    const baseCommands = activeServices.sessionData.commands;
+    return {
+      ...activeServices,
+      disableAutoRead: true,
+      sessionData: {
+        ...activeServices.sessionData,
+        commands: {
+          ...baseCommands,
+          appendTurn: (entry) => runWrite(() => baseCommands.appendTurn(entry)),
+          replaceTurn: (turnId, entry) => runWrite(() => baseCommands.replaceTurn(turnId, entry)),
+          applyHistoryAction: (action) => runWrite(() => baseCommands.applyHistoryAction(action)),
+          respondPermission: (requestId, outcome, options) =>
+            runWrite(() => baseCommands.respondPermission(requestId, outcome, options)),
+          applyHistoryImport: (input) => runWrite(() => baseCommands.applyHistoryImport(input)),
+        },
+      },
+      waitUntilSynced: async (options) => {
+        await writeSerial;
+        const syncForWait = await ensureActiveSync();
+        return await syncForWait.syncSession(doc.sessionId, options);
+      },
+      dispose: () => {
+        if (disposePromise) return disposePromise;
+        disposed = true;
+        disposePromise = writeSerial.then(releaseResources);
+        return disposePromise;
+      },
+    };
+  });
 }

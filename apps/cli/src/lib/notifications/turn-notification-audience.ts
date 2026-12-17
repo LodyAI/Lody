@@ -1,7 +1,21 @@
-import { readMessageAuthor, type SessionId } from '@lody/shared';
+import { readMessageAuthor, type SessionId, type SessionTurnInputConfig } from '@lody/shared';
 import type { TurnResultAudience } from '@lody/shared/notifications';
 
-/** Only call with the exact persisted input; an absent RPC input is unknown. */
+export function isStandaloneCreateInputConfig(inputConfig: unknown): boolean {
+  return (
+    typeof inputConfig === 'object' &&
+    inputConfig !== null &&
+    (inputConfig as Pick<SessionTurnInputConfig, '_lodyStandaloneCreate'>)._lodyStandaloneCreate ===
+      true
+  );
+}
+
+/**
+ * Interprets the immutable causal sender of an exact persisted input.
+ * Never alters causal sender based on `_lodyStandaloneCreate` so host capability
+ * gates (`capturePluginToolTurn`) and reverse-chat guards stay author-authoritative.
+ * An absent RPC input is `{ kind: 'unknown' }`.
+ */
 export function turnNotificationAudience(authorInput: unknown): TurnResultAudience {
   if (authorInput === undefined) return { kind: 'user' };
   const author = readMessageAuthor(authorInput);
@@ -15,4 +29,24 @@ export function turnNotificationAudience(authorInput: unknown): TurnResultAudien
     case 'external':
       return { kind: 'user' };
   }
+}
+
+/**
+ * Resolves the effective terminal-notification & unread audience for a turn:
+ * inherited human origins and `_lodyStandaloneCreate: true` fire-and-forget creates
+ * alert the human user without changing the immutable causal sender.
+ */
+export function resolveEffectiveTurnAudience(args: {
+  senderAudience: TurnResultAudience | undefined;
+  inputConfig?: unknown;
+  standaloneCreate?: boolean;
+  notificationOrigins?: readonly string[];
+}): TurnResultAudience {
+  if (args.notificationOrigins && args.notificationOrigins.length > 0) {
+    return { kind: 'user' };
+  }
+  if (args.standaloneCreate || isStandaloneCreateInputConfig(args.inputConfig)) {
+    return { kind: 'user' };
+  }
+  return args.senderAudience ?? { kind: 'unknown' };
 }

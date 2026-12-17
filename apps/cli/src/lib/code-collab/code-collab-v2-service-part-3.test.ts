@@ -1,6 +1,19 @@
-import { encodeSessionFilePath, type CodeCollabV2FileIndexState } from '@lody/shared';
+import {
+  LoroStreamsMachineRpcClient,
+  LoroStreamsMachineRpcServer,
+  type LoroJsonLiveBatchHandler,
+  type LoroStreamsJsonStreamClient,
+} from '@lody/loro-streams-rpc';
+import {
+  CodeCollabOpenDiffManifestResponseSchema,
+  encodeSessionFilePath,
+  type CodeCollabV2FileIndexState,
+  type MachineId,
+  type WorkspaceId,
+} from '@lody/shared';
 import * as processCommands from '@lody/shared/node/process';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { getDefaultLogger } from '../../utils/logger';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -23,7 +36,9 @@ import { CodeCollabV2DiffStore } from './code-collab-v2-diff-store';
 import {
   CodeCollabV2Service,
   type CodeCollabV2FileIndexPublication,
+  type CodeCollabV2WorkspaceResolver,
 } from './code-collab-v2-service';
+import { batchReadGitBaseBlobs } from './git-batch-reader';
 
 registerCodeCollabSeedCleanup();
 describe('CodeCollabV2Service openAllChangesDiff', () => {
@@ -356,7 +371,7 @@ describe('Cross-root manifest bases', () => {
         for (const [root, text] of [
           [main, 'main old\n'],
           [extra, 'extra old\n'],
-        ]) {
+        ] as const) {
           await initGitRepoWithCommit(root);
           await writeFile(path.join(root, 'a.txt'), text);
           await gitCommitAll(root, 'base');
@@ -619,7 +634,7 @@ describe('CodeCollabV2Service All Changes scope', () => {
         },
       });
       try {
-        await service.refreshSharedState(SESSION_ID, { forcePublish: true });
+        await service.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
         const firstPublished = collected.published.at(-1);
         expect(Object.keys(firstPublished?.allChanges ?? {}).toSorted()).toEqual([
           'base.txt',
@@ -660,12 +675,12 @@ describe('CodeCollabV2Service All Changes scope', () => {
         await execFileAsync('git', ['update-ref', 'refs/remotes/origin/main', headBefore], {
           cwd: workspaceRoot,
         });
-        await service.refreshSharedState(SESSION_ID, { forcePublish: true });
+        await service.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
         expect(resetFlags.at(-1)).toBe(false);
 
         await gitCommitAll(workspaceRoot, 'commit local work');
         const headAfter = await gitText(workspaceRoot, 'rev-parse', 'HEAD');
-        await service.refreshSharedState(SESSION_ID, { forcePublish: true });
+        await service.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
         expect(resetFlags.at(-1)).toBe(true);
         expect(collected.published.at(-1)?.allChanges).toEqual({});
         expect(collected.published.at(-1)?.allChangesDiffStats).toEqual({
@@ -719,7 +734,7 @@ describe('CodeCollabV2Service All Changes scope', () => {
             publishFileIndex: collected.publishFileIndex,
           });
           try {
-            await service.refreshSharedState(SESSION_ID, { forcePublish: true });
+            await service.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
             expect(collected.published.at(-1)?.allChanges).toEqual({
               'note.txt': { diff: [1, 0] },
             });
@@ -745,5 +760,507 @@ describe('CodeCollabV2Service All Changes scope', () => {
         }
       });
     }
+  });
+});
+
+describe('CodeCollabV2Service on-demand queries and batched manifest generation', () => {
+  it('serves searchFiles, listDir, and checkPaths as pure reads without starting watchers or publishing Flock', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      await mkdir(path.join(workspaceRoot, 'src', 'nested'), { recursive: true });
+      await mkdir(path.join(workspaceRoot, 'ignored-dir'), { recursive: true });
+      await writeFile(path.join(workspaceRoot, '.gitignore'), 'ignored-dir/\n*.log\n');
+      await writeFile(path.join(workspaceRoot, 'src', 'alpha.ts'), 'export const a = 1;\n');
+      await writeFile(
+        path.join(workspaceRoot, 'src', 'nested', 'beta.ts'),
+        'export const b = 2;\n'
+      );
+      await writeFile(path.join(workspaceRoot, 'ignored-dir', 'skip.ts'), 'ignored\n');
+      await writeFile(path.join(workspaceRoot, 'debug.log'), 'ignored\n');
+      await gitCommitAll(workspaceRoot, 'seed');
+
+      let watchSubscribes = 0;
+      let publishCount = 0;
+      const service = new CodeCollabV2Service({
+        resolveWorkspace: makeResolver(workspaceRoot),
+        workspaceWatchCoordinator: {
+          subscribe: async ({ workspaceRoot: root }) => {
+            watchSubscribes += 1;
+            return { canonicalRoot: root, release: () => {} };
+          },
+        },
+        publishFileIndex: async () => {
+          publishCount += 1;
+        },
+      });
+      try {
+        const searchInitial = await service.searchFiles({
+          sessionId: SESSION_ID,
+          query: 'alpha',
+          limit: 10,
+        });
+        expect(searchInitial).toMatchObject({
+          status: 'ok',
+          paths: ['src/alpha.ts'],
+          truncated: false,
+        });
+        const searchIgnored = await service.searchFiles({
+          sessionId: SESSION_ID,
+          query: 'skip',
+          limit: 10,
+        });
+        expect(searchIgnored.paths).toEqual([]);
+
+        const page1 = await service.listDir({
+          sessionId: SESSION_ID,
+          path: '.',
+          limit: 1,
+        });
+        expect(page1.status).toBe('ok');
+        expect(page1.entries).toHaveLength(1);
+        expect(page1.nextCursor).toBeTruthy();
+        const page2 = await service.listDir({
+          sessionId: SESSION_ID,
+          path: '.',
+          limit: 20,
+          cursor: page1.nextCursor,
+        });
+        const allRootEntries = [...page1.entries, ...page2.entries].map(
+          (e) => `${e.kind}:${e.name}`
+        );
+        expect(allRootEntries).toContain('dir:src');
+        expect(allRootEntries).not.toContain('dir:ignored-dir');
+        expect(allRootEntries).not.toContain('file:debug.log');
+
+        const outsideDir = await mkdtemp(path.join(tmpdir(), 'code-collab-escape-'));
+        try {
+          await writeFile(path.join(outsideDir, 'secret.txt'), 'outside\n');
+          await symlink(outsideDir, path.join(workspaceRoot, 'escape'));
+          await symlink(path.join(workspaceRoot, '.git'), path.join(workspaceRoot, 'git-link'));
+
+          const checked = await service.checkPaths({
+            sessionId: SESSION_ID,
+            paths: [
+              'src/alpha.ts',
+              'src/nested',
+              'missing/file.ts',
+              '../outside.txt',
+              'escape/secret.txt',
+              '.git/HEAD',
+              'git-link/HEAD',
+            ],
+          });
+          expect(checked).toEqual({
+            status: 'ok',
+            existing: ['src/alpha.ts'],
+            directories: ['src/nested'],
+          });
+
+          const rootListing = await service.listDir({
+            sessionId: SESSION_ID,
+            path: '.',
+            limit: 50,
+          });
+          const rootNames = rootListing.entries.map((entry) => entry.name);
+          expect(rootNames).not.toContain('escape');
+          expect(rootNames).not.toContain('git-link');
+          expect(rootNames).not.toContain('.git');
+
+          await expect(
+            service.listDir({ sessionId: SESSION_ID, path: '../outside' })
+          ).rejects.toThrow();
+          await expect(service.listDir({ sessionId: SESSION_ID, path: '.git' })).rejects.toThrow();
+          await expect(
+            service.listDir({ sessionId: SESSION_ID, path: 'escape' })
+          ).rejects.toThrow();
+        } finally {
+          await rm(path.join(workspaceRoot, 'git-link'), { force: true });
+          await rm(path.join(workspaceRoot, 'escape'), { force: true });
+          await rm(outsideDir, { recursive: true, force: true });
+        }
+
+        // None of the pure-read queries should have booted watchers or published a Flock index.
+        expect(watchSubscribes).toBe(0);
+        expect(publishCount).toBe(0);
+
+        // Write a new file and delete a tracked file while the search cache is warm: cache serves
+        // the prior index until saveText invalidates the workspace root.
+        await writeFile(path.join(workspaceRoot, 'src', 'gamma.ts'), 'export const g = 3;\n');
+        await rm(path.join(workspaceRoot, 'src', 'nested', 'beta.ts'));
+        expect(
+          (await service.searchFiles({ sessionId: SESSION_ID, query: 'gamma', limit: 10 })).paths
+        ).toEqual([]);
+
+        const opened = await service.openText({ sessionId: SESSION_ID, path: 'src/alpha.ts' });
+        const saved = await service.saveText({
+          sessionId: SESSION_ID,
+          path: 'src/alpha.ts',
+          requestedByUserId: 'user-1',
+          baseDigest: opened.digest,
+          text: { encoding: 'plain', text: 'export const a = 2;\n', rawBytes: 20 },
+        });
+        expect(saved.status).toBe('ok');
+        const searchAfterSave = await service.searchFiles({
+          sessionId: SESSION_ID,
+          query: 'gamma',
+          limit: 10,
+        });
+        expect(searchAfterSave.paths).toEqual(['src/gamma.ts']);
+        // Deleted tracked files are excluded from on-demand search results once refreshed.
+        expect(
+          (await service.searchFiles({ sessionId: SESSION_ID, query: 'beta', limit: 10 })).paths
+        ).toEqual([]);
+      } finally {
+        await service.dispose();
+      }
+    });
+
+    // Non-Git workspaces fall back cleanly to directory walking without failing search.
+    await withWorkspace(async (nonGitRoot) => {
+      await mkdir(path.join(nonGitRoot, 'notes'), { recursive: true });
+      await writeFile(path.join(nonGitRoot, 'notes', 'todo.md'), '# todo\n');
+      const service = new CodeCollabV2Service({
+        readOnly: true,
+        resolveWorkspace: makeResolver(nonGitRoot),
+      });
+      try {
+        expect(
+          await service.searchFiles({ sessionId: SESSION_ID, query: 'todo', limit: 10 })
+        ).toEqual({
+          status: 'ok',
+          paths: ['notes/todo.md'],
+          truncated: false,
+        });
+      } finally {
+        await service.dispose();
+      }
+    });
+  });
+
+  it('batches multi-file Git base blobs and tags manifest entries with getPublishedDiffGeneration', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      await writeFile(path.join(workspaceRoot, 'one.txt'), 'one-old\n');
+      await writeFile(path.join(workspaceRoot, 'two.txt'), 'two-old\n');
+      await gitCommitAll(workspaceRoot, 'base');
+      await writeFile(path.join(workspaceRoot, 'one.txt'), 'one-new\n');
+      await writeFile(path.join(workspaceRoot, 'two.txt'), 'two-new\n');
+
+      let currentGen = 'epoch.7';
+      const service = new CodeCollabV2Service({
+        readOnly: true,
+        resolveWorkspace: makeResolver(workspaceRoot),
+        getPublishedDiffGeneration: () => currentGen,
+      });
+      try {
+        const manifest = await service.openDiffManifest({ sessionId: SESSION_ID });
+        expect(manifest.status).toBe('ok');
+        if (manifest.status !== 'ok') return;
+        const parsedManifest = CodeCollabOpenDiffManifestResponseSchema.parse(manifest);
+        expect(parsedManifest.status).toBe('ok');
+        expect(manifest.entries).toHaveLength(2);
+        for (const entry of manifest.entries) {
+          expect(entry.status).toBe('ok');
+          expect(entry.version).toBe('epoch.7');
+        }
+        const one = manifest.entries.find((e) => e.path === 'one.txt');
+        const two = manifest.entries.find((e) => e.path === 'two.txt');
+        expect(one?.base?.key).toMatch(/^git:[0-9a-f]{40}$/);
+        expect(one?.head?.key).toBe(digestText('one-new\n'));
+        expect(two?.base?.key).toMatch(/^git:[0-9a-f]{40}$/);
+        expect(two?.head?.key).toBe(digestText('two-new\n'));
+
+        const blobOne = await service.readBlob({
+          sessionId: SESSION_ID,
+          key: one!.base!.key,
+          offset: 0,
+          length: 1024,
+        });
+        const blobTwo = await service.readBlob({
+          sessionId: SESSION_ID,
+          key: two!.base!.key,
+          offset: 0,
+          length: 1024,
+        });
+        expect(gunzipSync(Buffer.from(blobOne.data, 'base64')).toString('utf8')).toBe('one-old\n');
+        expect(gunzipSync(Buffer.from(blobTwo.data, 'base64')).toString('utf8')).toBe('two-old\n');
+
+        currentGen = 'epoch.8';
+        const nextManifest = await service.openDiffManifest({ sessionId: SESSION_ID });
+        expect(nextManifest.status).toBe('ok');
+        if (nextManifest.status === 'ok') {
+          expect(nextManifest.entries.every((e) => e.version === 'epoch.8')).toBe(true);
+        }
+      } finally {
+        await service.dispose();
+      }
+    });
+  });
+
+  it('batchReadGitBaseBlobs handles shared OIDs, symlinks, missing/too-large files, cached OIDs, and invalid refs', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      const dupContent = 'identical-content\n'.repeat(2_200);
+      await writeFile(path.join(workspaceRoot, 'dup-a.txt'), dupContent);
+      await writeFile(path.join(workspaceRoot, 'dup-b.txt'), dupContent);
+      await writeFile(path.join(workspaceRoot, 'other.txt'), 'other-blob-payload\n'.repeat(2_200));
+      await writeFile(path.join(workspaceRoot, 'big.txt'), 'x'.repeat(70_000));
+      await writeFile(path.join(workspaceRoot, 'cached.txt'), 'cached-body\n');
+      await symlink('dup-a.txt', path.join(workspaceRoot, 'link.txt'));
+      await gitCommitAll(workspaceRoot, 'batch-fixtures');
+
+      const cachedOid = (await gitText(workspaceRoot, 'rev-parse', 'HEAD:cached.txt')).trim();
+      const cachedBuffer = Buffer.from('cached-body\n', 'utf8');
+
+      const results = await batchReadGitBaseBlobs({
+        repository: workspaceRoot,
+        base: 'HEAD',
+        paths: [
+          'dup-a.txt',
+          'dup-b.txt',
+          'other.txt',
+          'big.txt',
+          'cached.txt',
+          'link.txt',
+          'absent.txt',
+        ],
+        maxRawBytes: 64_000,
+        getCachedBlob: (oid) => (oid === cachedOid ? cachedBuffer : undefined),
+      });
+      expect(results).not.toBeNull();
+      if (!results) return;
+
+      const dupA = results.get('dup-a.txt');
+      const dupB = results.get('dup-b.txt');
+      expect(dupA?.status).toBe('blob');
+      expect(dupB?.status).toBe('blob');
+      if (dupA?.status === 'blob' && dupB?.status === 'blob') {
+        expect(dupA.oid).toBe(dupB.oid);
+        expect(dupA.bytes.toString('utf8')).toBe(dupContent);
+        expect(dupB.bytes.toString('utf8')).toBe(dupContent);
+        // Copied out of the combined cat-file stdout buffer (not pinning the full process stdout).
+        expect(dupA.bytes.buffer.byteLength).toBe(dupA.bytes.byteLength);
+      }
+
+      expect(results.get('big.txt')).toEqual({ status: 'too_large' });
+      expect(results.get('cached.txt')).toEqual({
+        status: 'blob',
+        oid: cachedOid,
+        size: cachedBuffer.byteLength,
+        bytes: cachedBuffer,
+      });
+      expect(results.get('link.txt')).toEqual({ status: 'binary' });
+      expect(results.get('absent.txt')).toEqual({ status: 'missing' });
+
+      // Invalid ref degrades cleanly to null instead of throwing.
+      const invalid = await batchReadGitBaseBlobs({
+        repository: workspaceRoot,
+        base: 'refs/heads/does-not-exist',
+        paths: ['dup-a.txt'],
+        maxRawBytes: 512,
+      });
+      expect(invalid).toBeNull();
+    });
+  });
+
+  it('serves multi-root on-demand queries, shared search-cache invalidation, and diff blobs across real LoroStreamsMachineRpcServer/Client', async () => {
+    await withWorkspace(async (mainRoot) => {
+      const memberRoot = await mkdtemp(path.join(tmpdir(), 'lody-code-collab-member-'));
+      try {
+        await initGitRepoWithCommit(mainRoot);
+        await mkdir(path.join(mainRoot, 'src'), { recursive: true });
+        await writeFile(path.join(mainRoot, 'src', 'app.ts'), 'export const v = 1;\n');
+        await gitCommitAll(mainRoot, 'initial');
+        await writeFile(path.join(mainRoot, 'src', 'app.ts'), 'export const v = 2;\n');
+        await writeFile(path.join(memberRoot, 'beta.md'), 'beta\n');
+
+        const fileRoots = [
+          { id: 'main', absolutePath: mainRoot },
+          { id: 'member:docs', absolutePath: memberRoot },
+        ];
+        const resolveWorkspace: CodeCollabV2WorkspaceResolver = async (sessionId, options) => {
+          if (sessionId !== SESSION_ID) {
+            return { ok: false, code: 'workspace_root_unavailable', message: 'unknown session' };
+          }
+          const root = fileRoots.find((candidate) => candidate.id === (options?.rootId ?? 'main'));
+          if (!root) {
+            return { ok: false, code: 'permission_denied', message: 'unknown root' };
+          }
+          return {
+            ok: true,
+            ownerSessionId: SESSION_ID,
+            workspaceRoot: root.absolutePath,
+            fileRoots,
+          };
+        };
+
+        // Mirror message-handler.ts: writer owns saveText + published generations; read-only
+        // reader shares the exact same WorkspaceFileSearchCache and generation lookup.
+        const writerService = new CodeCollabV2Service({
+          resolveWorkspace,
+          publishFileIndex: async () => ({
+            changed: true,
+            generations: { 'src/app.ts': 'epoch.42' },
+          }),
+        });
+        await writerService.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
+        const readerService = new CodeCollabV2Service({
+          readOnly: true,
+          resolveWorkspace,
+          searchCache: writerService.getSharedSearchCache(),
+          getPublishedDiffGeneration: (ownerSessionId, fileKey) =>
+            writerService.getPublishedDiffGeneration(ownerSessionId, fileKey),
+        });
+
+        const receivers = new Map<string, LoroJsonLiveBatchHandler>();
+        const streamClient: LoroStreamsJsonStreamClient = {
+          ensureJsonStream: async () => undefined,
+          appendJson: async (streamId, value) => {
+            const receive = receivers.get(streamId);
+            if (!receive) throw new Error(`Synthetic stream ${streamId} has no receiver`);
+            await receive({ messages: [JSON.parse(JSON.stringify(value))], upToDate: true });
+            return 'synthetic-offset';
+          },
+          readJsonLive: (streamId, _state, receive, options) =>
+            new Promise<void>((resolve) => {
+              if (options?.signal?.aborted) return resolve();
+              receivers.set(streamId, receive);
+              options?.signal?.addEventListener(
+                'abort',
+                () => {
+                  receivers.delete(streamId);
+                  resolve();
+                },
+                { once: true }
+              );
+            }),
+        };
+
+        const workspaceId = 'ws-contract' as WorkspaceId;
+        const machineId = 'machine-contract' as MachineId;
+        const server = new LoroStreamsMachineRpcServer({
+          workspaceId,
+          machineId,
+          streamClient,
+          logger: getDefaultLogger(),
+          getMachineStatus: async () => {
+            throw new Error('Unused');
+          },
+          refreshMachineAcpCapabilities: async () => {
+            throw new Error('Unused');
+          },
+          resolveCodeCollabOwnerSessionId: async (sessionId) => sessionId,
+          saveCodeCollabText: async (request) => await writerService.saveText(request),
+          openCodeCollabDiffManifest: async (request, context) =>
+            await readerService.openDiffManifest(request, context),
+          readCodeCollabBlob: async (request, context) =>
+            await readerService.readBlob(request, context),
+          searchCodeCollabFiles: async (request) => await readerService.searchFiles(request),
+          listCodeCollabDirectory: async (request) => await readerService.listDir(request),
+          checkCodeCollabPaths: async (request) => await readerService.checkPaths(request),
+        });
+        const client = new LoroStreamsMachineRpcClient({ workspaceId, machineId, streamClient });
+
+        try {
+          await server.start();
+          await client.start();
+
+          // 1. Multi-root RPC routing on member:docs (search + listDir + checkPaths).
+          expect(
+            await client.requestCodeCollabSearchFiles({
+              sessionId: SESSION_ID,
+              rootId: 'member:docs',
+              query: 'beta',
+            })
+          ).toMatchObject({ status: 'ok', paths: ['beta.md'] });
+          expect(
+            await client.requestCodeCollabListDir({
+              sessionId: SESSION_ID,
+              rootId: 'member:docs',
+              path: '',
+            })
+          ).toMatchObject({ status: 'ok', entries: [{ name: 'beta.md', kind: 'file' }] });
+          expect(
+            await client.requestCodeCollabCheckPaths({
+              sessionId: SESSION_ID,
+              rootId: 'member:docs',
+              paths: ['beta.md', 'missing.md'],
+            })
+          ).toEqual({ status: 'ok', existing: ['beta.md'] });
+
+          // 2. Writer saveText invalidates the shared WorkspaceFileSearchCache observed by readerService.
+          expect(
+            await client.requestCodeCollabSearchFiles({ sessionId: SESSION_ID, query: 'fresh' })
+          ).toMatchObject({ status: 'ok', paths: [] });
+          await writeFile(
+            path.join(mainRoot, 'src', 'fresh-saved.ts'),
+            'export const fresh = 1;\n'
+          );
+          expect(
+            await client.requestCodeCollabSearchFiles({ sessionId: SESSION_ID, query: 'fresh' })
+          ).toMatchObject({ status: 'ok', paths: [] });
+
+          const updatedAppText = 'export const v = 3;\n';
+          expect(
+            await client.requestCodeCollabSaveText({
+              sessionId: SESSION_ID,
+              requestedByUserId: 'user-1',
+              path: 'src/app.ts',
+              baseDigest: digestText('export const v = 2;\n'),
+              text: {
+                encoding: 'plain',
+                text: updatedAppText,
+                rawBytes: Buffer.byteLength(updatedAppText, 'utf8'),
+              },
+            })
+          ).toMatchObject({ status: 'ok', path: 'src/app.ts' });
+
+          expect(
+            await client.requestCodeCollabSearchFiles({ sessionId: SESSION_ID, query: 'fresh' })
+          ).toMatchObject({ status: 'ok', paths: ['src/fresh-saved.ts'] });
+
+          // 3. open-diff-manifest carries writer's published generation, and read-blob decodes base/head.
+          const manifest = await client.requestCodeCollabOpenDiffManifest({
+            sessionId: SESSION_ID,
+          });
+          if (manifest?.status !== 'ok') throw new Error('Expected diff manifest.');
+          const appEntry = manifest.entries.find((entry) => entry.path === 'src/app.ts');
+          expect(appEntry).toMatchObject({ status: 'ok', version: 'epoch.42' });
+          if (appEntry?.status !== 'ok' || !appEntry.base || !appEntry.head) {
+            throw new Error('Expected base and head blob refs for src/app.ts.');
+          }
+          const [baseBlob, headBlob] = await Promise.all([
+            client.requestCodeCollabReadBlob({
+              sessionId: SESSION_ID,
+              key: appEntry.base.key,
+              offset: 0,
+              length: 4096,
+            }),
+            client.requestCodeCollabReadBlob({
+              sessionId: SESSION_ID,
+              key: appEntry.head.key,
+              offset: 0,
+              length: 4096,
+            }),
+          ]);
+          if (!baseBlob || 'status' in baseBlob || !headBlob || 'status' in headBlob) {
+            throw new Error('Expected base and head blobs.');
+          }
+          expect(gunzipSync(Buffer.from(baseBlob.data, 'base64')).toString('utf8')).toBe(
+            'export const v = 1;\n'
+          );
+          expect(gunzipSync(Buffer.from(headBlob.data, 'base64')).toString('utf8')).toBe(
+            'export const v = 3;\n'
+          );
+        } finally {
+          await client.stop();
+          await server.stop();
+          await readerService.dispose();
+          await writerService.dispose();
+        }
+      } finally {
+        await rm(memberRoot, { recursive: true, force: true });
+      }
+    });
   });
 });

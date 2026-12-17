@@ -125,6 +125,7 @@ export function resolveManualUnreadLatch(
 
 type SessionUnreadInput = {
   lastMessageAt?: number;
+  unreadMessageAt?: number | null;
   lastReadAt?: number;
   snoozedUntil?: number;
   isTabClosed?: boolean;
@@ -133,12 +134,14 @@ type SessionUnreadInput = {
 
 /**
  * Computes the effective activity timestamp that determines whether a session
- * has unread state: the latest message timestamp or an expired snooze wake-up,
- * whichever is newer.
+ * has unread state: the latest message timestamp, explicit `unreadMessageAt`
+ * watermark (e.g. after a manual Mark as unread following a cleared snooze),
+ * or an expired snooze wake-up, whichever is newest.
  */
 export function getEffectiveSessionLastMessageAt(
   session: {
     lastMessageAt?: number | null;
+    unreadMessageAt?: number | null;
     snoozedUntil?: number | null;
   },
   nowMs: number = getServerNow()
@@ -147,16 +150,24 @@ export function getEffectiveSessionLastMessageAt(
     typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)
       ? session.lastMessageAt
       : null;
+  const unreadMessageAt =
+    typeof session.unreadMessageAt === 'number' && Number.isFinite(session.unreadMessageAt)
+      ? session.unreadMessageAt
+      : null;
   const expiredSnoozeAt =
     typeof session.snoozedUntil === 'number' &&
     Number.isFinite(session.snoozedUntil) &&
     session.snoozedUntil <= nowMs
       ? session.snoozedUntil
       : null;
-  if (lastMessageAt !== null && expiredSnoozeAt !== null) {
-    return Math.max(lastMessageAt, expiredSnoozeAt);
+  let effective: number | null = lastMessageAt;
+  if (unreadMessageAt !== null) {
+    effective = effective !== null ? Math.max(effective, unreadMessageAt) : unreadMessageAt;
   }
-  return lastMessageAt ?? expiredSnoozeAt;
+  if (expiredSnoozeAt !== null) {
+    effective = effective !== null ? Math.max(effective, expiredSnoozeAt) : expiredSnoozeAt;
+  }
+  return effective;
 }
 
 /** Closed and archived conversations suppress unread indicators without changing read receipts. */

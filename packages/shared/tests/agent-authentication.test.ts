@@ -90,7 +90,12 @@ describe('usesAcpProtocolAuthentication', () => {
     expect(usesAcpProtocolAuthentication('custom')).toBe(true);
     expect(usesAcpProtocolAuthentication('builtin')).toBe(false);
     expect(usesAcpProtocolAuthentication('builtin', 'devin')).toBe(true);
+    expect(usesAcpProtocolAuthentication('builtin', 'minimax')).toBe(true);
     expect(usesAcpProtocolAuthentication('builtin', 'sorbet')).toBe(true);
+    expect(supportsAuthenticationWhenRequired({ cliType: 'builtin', agentType: 'minimax' })).toBe(
+      true
+    );
+    expect(supportsBuiltinAuthentication({ cliType: 'builtin', agentType: 'minimax' })).toBe(false);
     expect(supportsAuthenticationWhenRequired({ cliType: 'builtin', agentType: 'sorbet' })).toBe(
       true
     );

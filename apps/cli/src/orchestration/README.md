@@ -35,10 +35,12 @@ wake tickets and retry fibers. The old coordinator class is a registered applica
 entry point, not a second reconciliation loop. Concrete Session/history/OS effects
 are in `platform/`; these upstream Promise adapters still require their own migration.
 
-Ordinary coordinator steps compose directly with `yield*`. Only deadline,
-materialization retry and best-effort progress boundaries inspect failure Causes.
-Interruption propagates instead of becoming a completed Operation or a progress
-warning; recoverable failures keep the complete Cause. Activity/epoch admission
+Ordinary coordinator steps compose directly with `yield*`. Deadline,
+materialization retry, best-effort progress, per-batch receipt projection and
+per-operation reconciliation boundaries inspect failure Causes so one unreadable
+Session document cannot block unrelated Operations or Inbox wakes.
+Interruption propagates instead of becoming a completed Operation or a warning;
+recoverable failures keep the complete Cause. Activity/epoch admission
 remains authoritative; immutable repository aliases need no replacement checks.
 
 `OrchestrationDatabase` owns one scoped SQLite connection. Disk and `:memory:` Layers
@@ -234,3 +236,13 @@ have a consumed Inbox tombstone in the finish transaction: no intent, no future
 human batch, and no duplicate/restart replay, while normal retention still works.
 Partial batches deliver the remaining targets. Requester cancellation, failed
 turns and timeouts do not acquire a user-stop cause.
+
+## Standalone fire-and-forget creates
+
+When a single or batch `lody_session_create` item specifies `standalone: true`, the
+coordinator marks the item terminal (`status: 'succeeded', standalone: true`, without
+`assistantTurnId` per the XOR schema) as soon as its target input is durable, without
+waiting for an assistant reply or inserting an Inbox wake-up receipt. `OperationStore.finish`
+atomically persists the terminal `items_json` snapshot alongside `completion_json` so
+reconciliation stops polling, and `operation_progress` maps standalone terminal items to
+`'created'` (settled once published) rather than prematurely reporting `'succeeded'`.

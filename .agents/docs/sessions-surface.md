@@ -46,7 +46,8 @@ unchanged. These client checks do not replace hosted metadata/body authorization
   sleep/lock, or idle expiry clears engagement so background, untouched, or
   `Cmd+Tab`-only windows never mark sessions read until the user interacts with
   the page. A manual Mark as unread moves `lastReadAt` behind the latest message
-  while a surface may already be visible; `resolveManualUnreadLatch` suppresses
+  (and lifts `unreadMessageAt` on quiet Agent-consumed sessions without moving
+  `lastMessageAt`) while a surface may already be visible; `resolveManualUnreadLatch` suppresses
   subsequent interactions and focus changes on that visit until a new message
   arrives or the user switches away and reopens the surface.
   "Copy as Markdown" renders through `@lody/shared`
@@ -125,7 +126,10 @@ unchanged. These client checks do not replace hosted metadata/body authorization
 
 Session continuation uses the target machine's advertised protocol capability before
 starting reads: `sessionAutomations` for local IPC, `remoteAutomationControl` for
-remote control. Missing capabilities hide its settings and notes without polling;
+remote control. The target is the desktop CLI over local IPC for its own machine,
+otherwise the machine over workspace Machine RPC with a cloud-minted proof; Web has no
+local machine, so every Web Session takes the remote path, and a Session on the
+desktop's own machine is not offered as remote while its CLI is unreachable. Missing capabilities hide its settings and notes without polling;
 metadata updates enable the reader after a CLI upgrade. When a read fails, existing
 continuation notes are marked unavailable and the reader retries in the background;
 the conversation does not add a standalone warning for a failed poll. Settings reads

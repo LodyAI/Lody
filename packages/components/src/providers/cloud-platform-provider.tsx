@@ -199,8 +199,13 @@ export function CloudPlatformProvider({
   useEffect(() => uninstallCloudHttpPort, [uninstallCloudHttpPort]);
 
   useEffect(() => {
+    if (session.loginReplaced) {
+      sessionStore.set({ status: 'unauthenticated' });
+      return;
+    }
     if (session.isPending || session.isRetrying || session.isOptimistic) {
-      sessionStore.set({ status: 'loading' });
+      const localAccountId = session.confirmedUnauthenticated ? undefined : session.data?.user?.id;
+      sessionStore.set({ status: 'loading', ...(localAccountId ? { localAccountId } : {}) });
       return;
     }
     const user = session.data?.user;
@@ -227,6 +232,7 @@ export function CloudPlatformProvider({
     session.isOptimistic,
     session.isPending,
     session.isRetrying,
+    session.loginReplaced,
     sessionStore,
   ]);
 
@@ -261,7 +267,7 @@ export function CloudPlatformProvider({
             prepareCreation: (request) => native.prepareCreation(request),
             runtime: {
               createMemberInvitation: (input) => native.createMemberInvitation(input),
-              prepareMemberJoin: (offer) => native.prepareMemberJoin(offer),
+              prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
               approveMemberJoin: (workspaceId, requestId, mode) =>
@@ -375,6 +381,8 @@ export function CloudPlatformProvider({
                       native.signForkClaimResolution!(workspaceId, input),
                   }
                 : {}),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
               acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
                 native.acceptDispatchResponse(workspaceId, machineId, input, frame),
               irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),

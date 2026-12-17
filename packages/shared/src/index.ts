@@ -25,6 +25,7 @@ export type {
 } from './ids';
 export * from './message';
 export * from './ai';
+export * from './git-ref';
 export * from './acp-model-capabilities';
 export * from './acp-model-config-options';
 export * from './pi-provider-migration';
@@ -63,7 +64,7 @@ export * from './project';
 export * from './time-sync';
 export * from './time-sync-maintenance';
 export * from './session-status-machine';
-export * from './session-archive-targets';
+export * from './session-relations';
 export * from './session-operation-targets';
 export * from './session-orchestration';
 export * from './session-failure';
@@ -123,6 +124,7 @@ export type * from './preview-comment-schema';
 export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
+export * from './today-outline-ops';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';
@@ -219,6 +221,7 @@ export * from './schedule-control';
 export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
+export * from './agent-account-profile';
 export * from './ios-simulator';
 export * from './session-acp-identity';
 
@@ -235,6 +238,9 @@ export * from './project-path';
 export * from './session-pull-requests';
 export * from './session-pull-request-links';
 export * from './pull-request-url';
+export * from './git-host';
+export * from './agent-config-control';
+export * from './magpie-machine-import';
 
 export type * from './prompt-suggestions';
 

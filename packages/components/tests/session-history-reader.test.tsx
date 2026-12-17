@@ -264,6 +264,26 @@ it('opens published read-only Roost history with an offline owner', async () => 
   expect(container.textContent).toContain('Showing the previous version');
 });
 
+it('opens published read-only encrypted Roost history with an offline owner', async () => {
+  const runtime = store.get(runtimeAtom)!;
+  store.set(runtimeAtom, { ...runtime, contentMode: 'e2ee', cloudStreamsEnabled: true });
+  const metadata = store.get(sessionMetaCacheAtom);
+  const roomId = getSessionRoomId(sessionId);
+  store.set(sessionMetaCacheAtom, {
+    ...metadata,
+    [roomId]: {
+      ...metadata[roomId]!,
+      historyBackend: 'roost',
+    },
+  });
+  machineStatus = 'offline';
+  historySync = { source: 'streams', phase: 'ready', newerVersionPending: false };
+  await render();
+
+  expect(container.querySelector('[data-history-stream]')).toBeTruthy();
+  expect(container.textContent).not.toContain('History from');
+});
+
 it('reads history without a composer or machine operation and requires explicit consent for copying', async () => {
   await render();
   expect(container.textContent).toContain('Prior conversation');

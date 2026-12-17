@@ -12,6 +12,7 @@ export type SessionInfoBarGitHubActionId =
   | 'resolve-conflicts'
   | 'ready-for-review'
   | 'merge'
+  | 'merge-when-ready'
   | 'auto-deliver';
 
 const SESSION_TURN_GITHUB_ACTION_IDS = new Set<SessionInfoBarGitHubActionId>([
@@ -41,6 +42,10 @@ export function resolveSessionInfoBarGitHubActionIds({
   prCiState,
   prMergeState,
   prStatus,
+  prMergeQueueEnabled = false,
+  prQueuedForMerge = false,
+  prAutoMergeEnabled = false,
+  canEnableAutoMerge = false,
   canAutoDeliver = false,
 }: {
   canShowGitHubActions: boolean;
@@ -65,6 +70,14 @@ export function resolveSessionInfoBarGitHubActionIds({
   prCiState?: SessionPullRequestCiState | null;
   prMergeState?: SessionPullRequestMergeState | null;
   prStatus?: PrStatus | null;
+  /** Target base branch has a GitHub merge queue enabled. */
+  prMergeQueueEnabled?: boolean;
+  /** PR is already in a GitHub merge queue. */
+  prQueuedForMerge?: boolean;
+  /** PR already has GitHub auto-merge ("Merge when ready") enabled. */
+  prAutoMergeEnabled?: boolean;
+  /** Viewer can enable GitHub auto-merge ("Merge when ready") on this PR. */
+  canEnableAutoMerge?: boolean;
 }): SessionInfoBarGitHubActionId[] {
   if (!canShowGitHubActions || isAgentBusy) return [];
 
@@ -102,10 +115,15 @@ export function resolveSessionInfoBarGitHubActionIds({
       actions.push('fix-ci-errors');
     }
     // Offer Merge whenever GitHub would accept it: clean, or unstable (checks
-    // still running or failing but not required). Blocked and behind need
-    // branch protection cleared first; dirty needs the conflicts resolved.
-    if (canMutatePr && (prMergeState === 'c' || prMergeState === 'u')) {
-      actions.push('merge');
+    // still running or failing but not required). When blocked or behind, offer
+    // Merge when ready if the viewer can enable GitHub auto-merge. Skip both
+    // once the PR is already queued or armed for auto-merge.
+    if (canMutatePr && !prQueuedForMerge && !prAutoMergeEnabled) {
+      if (prMergeState === 'c' || prMergeState === 'u' || (prMergeQueueEnabled && prMergeState === 'h')) {
+        actions.push('merge');
+      } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
+        actions.push('merge-when-ready');
+      }
     }
     // Last: handing the remaining steps to Lody never outranks doing one now.
     if (canAutoDeliver) actions.push('auto-deliver');
