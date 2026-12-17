@@ -45,16 +45,45 @@ Lody Memory 将 Bot 原先独立的 `tone` 与 `instructions` 字段合并为记
 
 ## 当前状态与证据
 
-- **Phase 0 已实现**：
-  - [`bot-turn-enqueue.ts`](../apps/cli/src/bot/bot-turn-enqueue.ts)、
-    [`bot-collab-request-service.ts`](../apps/cli/src/bot/bot-collab-request-service.ts)、
-    [`card-actions.ts`](../apps/cli/src/automations/connectors/card-actions.ts)、
-    [`connection-runtime.ts`](../apps/cli/src/automations/connectors/connection-runtime.ts)
-    与 [`service.ts`](../apps/cli/src/automations/connectors/service.ts) 中的显式
-    `undefined` 覆盖清理及后台回合 `memory` 清空。
-  - [`memory-providers.ts`](../apps/cli/src/lib/memory-providers.ts) 与
-    [`session.ts`](../apps/cli/src/session/session.ts) 中的环境变量克隆与记忆变量剥离。
-  - [`file-preview-path-policy.ts`](../packages/shared/src/node/file-preview-path-policy.ts)
-    中对 `memories` 的无条件拒绝。
-- **后续阶段待实现**：共享 `memory-repo` 契约与 RPC、`cloudMemory` 平台能力与端口、本地
-  后端、内置 `lody_memory_*` MCP 工具、`SOUL.md` 迁移及设置页/Bot 界面。
+- **已实现**：
+  - **隔离与安全**：[`bot-turn-enqueue.ts`](../apps/cli/src/bot/bot-turn-enqueue.ts)
+    的显式 `undefined` 覆盖清理、[`memory-providers.ts`](../apps/cli/src/lib/memory-providers.ts)
+    与 [`session.ts`](../apps/cli/src/session/session.ts) 的环境变量克隆与记忆变量剥离、
+    [`file-preview-path-policy.ts`](../packages/shared/src/node/file-preview-path-policy.ts)
+    中对 `memories` 的无条件拒绝，以及
+    [`bot-collab-request-service.ts`](../apps/cli/src/bot/bot-collab-request-service.ts)
+    的 `collab_request` `memory: undefined` 约束。
+  - **契约与云端端口**：[`memory-storage.ts`](../packages/cloud-api/src/memory-storage.ts)
+    的厂商中立 DTO、[`capabilities.ts`](../packages/platform/src/capabilities.ts) 与
+    [`cloud-port.ts`](../packages/platform/src/cloud-port.ts) 的 `cloudMemory` 能力与
+    `CloudPort.memoryStorage`（本地与加密工作区组合中为 `null`）、共享
+    [`memory-repo.ts`](../packages/shared/src/memory-repo.ts)、`lody-memory` Provider
+    描述、Workspace Flock `memoryRepo` 行族、`memoryProviders` 协议版本 `5` 与
+    `machine/memory-repo` RPC（E2EE 下 `ownerOnly: true`）。
+  - **存储、服务与 MCP 工具**：本地 Git 后端
+    [`local-backend.ts`](../apps/cli/src/memory/local-backend.ts)、
+    [`service.ts`](../apps/cli/src/memory/service.ts)、
+    [`apps/cli/src/memory/AGENTS.md`](../apps/cli/src/memory/AGENTS.md)，以及
+    [`memory-tools.ts`](../apps/cli/src/mcp/memory-tools.ts) 的 6 个 `lody_memory_*`
+    工具（由 `x-lody-mcp-memory` / `LODY_MCP_MEMORY` 控制可见性，并在
+    [`bot-tools-policy.ts`](../apps/cli/src/bot/bot-tools-policy.ts) 与
+    [`daemon-session-tools.ts`](../apps/cli/src/mcp/daemon-session-tools.ts) 中对
+    `collab_request` 拒绝）。
+  - **`SOUL.md` 迁移与 Prompt 启动注入**：
+    [`workspace-bot.ts`](../packages/shared/src/workspace-bot.ts) 以单个
+    `memory?: MemoryBinding` 替代 `tone`/`instructions`；
+    [`bot-system-prompt.ts`](../apps/cli/src/bot/bot-system-prompt.ts) 与
+    [`bot-catalog.ts`](../apps/cli/src/bot/bot-catalog.ts) 构建 `Identity` / `Soul` /
+    `Mounted Memory` 分层 Prompt（`collab_request` 跳过 `Soul` 与 `Mounted Memory`，普通
+    `AgentRole` 会话按 `systemPrompt` 能力门控注入）；
+    [`session-execution-service.ts`](../apps/cli/src/session/session-execution-service.ts)
+    按有效记忆绑定判定 ACP 重启。
+  - **界面**：[`use-memory-catalog.ts`](../packages/components/src/hooks/use-memory-catalog.ts)、
+    [`memory-repo-browser.tsx`](../packages/components/src/components/memory/memory-repo-browser.tsx)、
+    [`memory-binding-picker.tsx`](../packages/components/src/components/memory/memory-binding-picker.tsx)、
+    [`lody-memory-section.tsx`](../packages/components/src/components/settings/lody-memory-section.tsx)、
+    [`memory-setting.tsx`](../packages/components/src/components/settings/memory-setting.tsx)
+    中的 `RoleMemoryPicker` 集成、Bot `SOUL.md` 表单与
+    [`bot-detail.tsx`](../packages/components/src/components/bot/bot-detail.tsx) 的
+    Memory 侧边栏 Tab。
+- **本仓库外 / 后续工作**：实现 `CloudMemoryStoragePort` 的具体云端存储适配器及租户/令牌管理位于私有云组合仓库中；本开源仓仅通过内存 fake 验证该端口契约。定时记忆整理模板与云端库可选本地读缓存留待后续阶段。

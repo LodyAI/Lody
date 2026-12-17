@@ -2,16 +2,16 @@ import { useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { Check, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Check, Cloud, HardDrive, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Popover } from '@lody/ui/popover';
 import { Spinner } from '@lody/ui/spinner';
-import { Tooltip } from '@lody/ui/tooltip';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
+  LODY_MEMORY_PROVIDER_ID,
   MEMORY_PROVIDERS,
   getAgentRoleEmoji,
   getAgentRoleTarget,
@@ -21,12 +21,14 @@ import {
   machineSupportsAccountMemoryProviders,
   machineSupportsMemoryProviderUninstall,
   machineSupportsMemoryProviders,
+  machineSupportsMemoryRepos,
   type AgentRole,
   type MachineId,
   type MemoryAssociation,
   type MemoryBinding,
   type MemoryProviderDescriptor,
   type MemoryProviderResponse,
+  type MemoryRepoDoc,
 } from '@lody/shared';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -34,6 +36,7 @@ import { AgentIcon } from '@/components/icons/agent-icon';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useMemoryAssociations } from '@/hooks/use-memory-associations';
+import { useMemoryRepos } from '@/hooks/use-memory-catalog';
 import { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -43,8 +46,10 @@ import { useAppCapability } from '@/lib/app-platform';
 import type { MemoryConnectedAgent } from '@/lib/memory-agent-rows';
 import { openExternalUrl } from '@/lib/native-browser';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
+import { Tooltip } from '@/ui/armed-overlays';
 import { SettingsEmptyList, settingsRecordsCard } from './compact-layout';
 import { FormMessage } from './form-primitives';
+import { LodyMemorySection } from './lody-memory-section';
 import { MachinePills } from './machine-pills';
 import { useRequestedMachineSelection } from './machine-selection-request';
 import { MachineSettingsLink } from './machine-settings-link';
@@ -230,6 +235,7 @@ const styles = stylex.create({
       ':hover': `color-mix(in oklab, transparent, ${colors.label} 3%)`,
     },
   },
+  badgeIcon: { width: '100%', height: '100%' },
 });
 
 const SHOWN_ROLES = 2;
@@ -512,11 +518,15 @@ export function MemoryAssociationList({
 export function MemoryEmptyState({
   probing = false,
   canAdd = true,
+  canCreateLodyMemory = false,
+  onCreateLodyMemory,
   onSelectProvider,
   onAdd,
 }: {
   probing?: boolean;
   canAdd?: boolean;
+  canCreateLodyMemory?: boolean;
+  onCreateLodyMemory?: () => void;
   onSelectProvider: (providerId: string) => void;
   onAdd: () => void;
 }) {
@@ -528,6 +538,25 @@ export function MemoryEmptyState({
           {...stylex.props(styles.emptyProviders)}
           aria-label={t('settings.memory.supportedProviders')}
         >
+          {onCreateLodyMemory ? (
+            <button
+              type="button"
+              disabled={!canCreateLodyMemory}
+              onClick={onCreateLodyMemory}
+              {...stylex.props(
+                styles.providerChip,
+                !canCreateLodyMemory && styles.providerChipDisabled
+              )}
+            >
+              <MemoryProviderLogo
+                providerId={LODY_MEMORY_PROVIDER_ID}
+                brandColor
+                decorative
+                size="small"
+              />
+              <span>{t('settings.memory.lodyMemory.title', 'Lody Memory')}</span>
+            </button>
+          ) : null}
           {EXTERNAL_MEMORY_PROVIDERS.map((provider) => (
             <button
               key={provider.id}
@@ -861,6 +890,7 @@ export function MemorySetting() {
           supported={machineSupportsMemoryProviders(machines.get(machineId))}
           accountSupported={machineSupportsAccountMemoryProviders(machines.get(machineId))}
           uninstallSupported={machineSupportsMemoryProviderUninstall(machines.get(machineId))}
+          memoryReposSupported={machineSupportsMemoryRepos(machines.get(machineId))}
         />
       ) : (
         <p>{t('settings.memory.noMachine')}</p>
@@ -878,21 +908,25 @@ function MachineMemories({
   supported,
   accountSupported,
   uninstallSupported,
+  memoryReposSupported,
 }: {
   machineId: MachineId;
   supported: boolean;
   accountSupported: boolean;
   uninstallSupported: boolean;
+  memoryReposSupported: boolean;
 }) {
   const { t } = useTranslation();
   const localId = useAtomValue(localMachineIdAtom);
   const associations = useMemoryAssociations(machineId);
+  const { repos: lodyRepos } = useMemoryRepos();
   const { roles, synced } = useWorkspaceAgentRoles();
   const { openSettings } = useOpenSettings();
   const online = useMachineOnlineStatus(machineId) === 'online';
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [error, setError] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [createLodyTrigger, setCreateLodyTrigger] = useState(0);
   const [query, setQuery] = useState('');
 
   const machineIds = useMemo(() => [machineId], [machineId]);
@@ -925,6 +959,9 @@ function MachineMemories({
   const shownItems = searchable ? filterMemoryListItems(items, query) : items;
   const probing = controllers.some((controller) => controller.stage.kind === 'loading');
   const canOpenDialog = online && supported;
+  const canCreateLodyMemory = online && memoryReposSupported;
+  const hasLodyRepos = lodyRepos.length > 0;
+  const openCreateLodyMemory = () => setCreateLodyTrigger((value) => value + 1);
 
   const addButton = (
     <Button
@@ -939,16 +976,37 @@ function MachineMemories({
     </Button>
   );
 
+  const externalList =
+    shownItems.length === 0 ? (
+      <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+    ) : (
+      <MemoryConfiguredList
+        machineId={machineId}
+        items={shownItems}
+        onManageGlobal={(providerId) => setDialog({ kind: 'add', providerId })}
+        onEditRole={(entry) => setDialog({ kind: 'edit', entry })}
+        onRemoveRole={async (entry) => {
+          setError(false);
+          try {
+            await associations.remove(entry);
+          } catch {
+            setError(true);
+          }
+        }}
+        onAssociateRole={synced ? () => openSettings('agent-roles', { machineId }) : undefined}
+      />
+    );
+
   return (
     <>
       <SettingsPageActions>
-        {items.length > 0 ? addButton : null}
+        {items.length > 0 || hasLodyRepos ? addButton : null}
         <Button
           type="button"
           size="small"
           variant="ghost"
           icon
-          disabled={!canOpenDialog}
+          disabled={!canOpenDialog && !canCreateLodyMemory}
           aria-label={t('settings.memory.refresh')}
           onClick={() => setRefreshToken((value) => value + 1)}
         >
@@ -967,33 +1025,36 @@ function MachineMemories({
 
       {error ? <FormMessage tone="error">{t('settings.memory.saveError')}</FormMessage> : null}
 
-      {searchable ? <MemorySearch value={query} onChange={setQuery} /> : null}
+      <LodyMemorySection
+        selectedMachineId={machineId}
+        selectedMachineOnline={online}
+        selectedMachineSupported={memoryReposSupported}
+        refreshToken={refreshToken}
+        openCreateTrigger={createLodyTrigger}
+      />
 
       {items.length === 0 ? (
-        <MemoryEmptyState
-          probing={probing}
-          canAdd={canOpenDialog}
-          onSelectProvider={(providerId) => setDialog({ kind: 'add', providerId })}
-          onAdd={() => setDialog({ kind: 'add' })}
-        />
-      ) : shownItems.length === 0 ? (
-        <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+        hasLodyRepos ? null : (
+          <MemoryEmptyState
+            probing={probing}
+            canAdd={canOpenDialog}
+            canCreateLodyMemory={canCreateLodyMemory}
+            onCreateLodyMemory={openCreateLodyMemory}
+            onSelectProvider={(providerId) => setDialog({ kind: 'add', providerId })}
+            onAdd={() => setDialog({ kind: 'add' })}
+          />
+        )
+      ) : hasLodyRepos ? (
+        <div {...stylex.props(catalog.group)}>
+          <p {...stylex.props(catalog.groupHeading)}>{t('settings.memory.dialog.providers')}</p>
+          {searchable ? <MemorySearch value={query} onChange={setQuery} /> : null}
+          {externalList}
+        </div>
       ) : (
-        <MemoryConfiguredList
-          machineId={machineId}
-          items={shownItems}
-          onManageGlobal={(providerId) => setDialog({ kind: 'add', providerId })}
-          onEditRole={(entry) => setDialog({ kind: 'edit', entry })}
-          onRemoveRole={async (entry) => {
-            setError(false);
-            try {
-              await associations.remove(entry);
-            } catch {
-              setError(true);
-            }
-          }}
-          onAssociateRole={synced ? () => openSettings('agent-roles', { machineId }) : undefined}
-        />
+        <>
+          {searchable ? <MemorySearch value={query} onChange={setQuery} /> : null}
+          {externalList}
+        </>
       )}
 
       {dialog ? (
@@ -1004,6 +1065,10 @@ function MachineMemories({
           agentConfigs={agentConfigs}
           initialProviderId={dialog.kind === 'edit' ? dialog.entry.providerId : dialog.providerId}
           entry={dialog.kind === 'edit' ? dialog.entry : undefined}
+          onCreateLodyMemory={openCreateLodyMemory}
+          lodyMemoryDisabled={!canCreateLodyMemory}
+          lodyMemoryUnsupported={online && !memoryReposSupported}
+          lodyMemoryActive={hasLodyRepos}
           onClose={() => setDialog(null)}
           onRefresh={() => setRefreshToken((value) => value + 1)}
           save={async (entry, edit) => {
@@ -1091,10 +1156,23 @@ export function RoleMemoryPicker({
 }) {
   const { t } = useTranslation();
   const { entries: saved } = useMemoryAssociations(machineId);
+  const { repos } = useMemoryRepos();
   const { machines } = useVisibleMachineMetas();
   const supported = machineSupportsMemoryProviders(machines.get(machineId));
   const [query, setQuery] = useState('');
   const [pinned] = useState(value);
+  const reachableRepos = useMemo(() => {
+    const matching = repos.filter(
+      (repo) =>
+        repo.storage.kind === 'cloud' ||
+        (repo.storage.kind === 'local' && repo.storage.machineId === machineId)
+    );
+    if (!pinned || pinned.providerId !== LODY_MEMORY_PROVIDER_ID) return matching;
+    return [
+      ...matching.filter((repo) => repo.id === pinned.memoryId),
+      ...matching.filter((repo) => repo.id !== pinned.memoryId),
+    ];
+  }, [repos, machineId, pinned]);
   const entries = useMemo(
     () =>
       pinned
@@ -1104,6 +1182,26 @@ export function RoleMemoryPicker({
           ]
         : saved,
     [saved, pinned]
+  );
+  const totalCount = reachableRepos.length + entries.length;
+  const activeQuery = totalCount > ROLE_MEMORY_SEARCH_THRESHOLD ? query : '';
+  const shownRepos = useMemo(() => {
+    const needle = activeQuery.trim().toLowerCase();
+    if (!needle) return reachableRepos;
+    return reachableRepos.filter((repo) =>
+      [repo.name, repo.id, repo.description ?? ''].some((field) =>
+        field.toLowerCase().includes(needle)
+      )
+    );
+  }, [reachableRepos, activeQuery]);
+  const roleProviders = useMemo(
+    () =>
+      EXTERNAL_MEMORY_PROVIDERS.filter(
+        (provider) =>
+          isRoleScopedMemoryProvider(provider.id) &&
+          entries.some((entry) => entry.providerId === provider.id)
+      ),
+    [entries]
   );
   return (
     <div {...stylex.props(styles.stack)}>
@@ -1115,10 +1213,10 @@ export function RoleMemoryPicker({
           </Button>
         </div>
       ) : null}
-      {entries.length > ROLE_MEMORY_SEARCH_THRESHOLD ? (
+      {totalCount > ROLE_MEMORY_SEARCH_THRESHOLD ? (
         <MemorySearch value={query} onChange={setQuery} />
       ) : null}
-      {!entries.length ? (
+      {totalCount === 0 ? (
         <div {...stylex.props(styles.stack)}>
           <p {...stylex.props(catalog.meta)}>{t('settings.memory.emptyRole')}</p>
           {onAddMemory ? (
@@ -1128,21 +1226,117 @@ export function RoleMemoryPicker({
           ) : null}
         </div>
       ) : (
-        EXTERNAL_MEMORY_PROVIDERS.filter((provider) => isRoleScopedMemoryProvider(provider.id)).map(
-          (provider) => (
+        <>
+          {shownRepos.length > 0 ? (
+            <RoleLodyMemoryList
+              repos={shownRepos}
+              selected={value}
+              onSelect={(repo) =>
+                onChange(
+                  value &&
+                    value.providerId === LODY_MEMORY_PROVIDER_ID &&
+                    value.memoryId === repo.id
+                    ? undefined
+                    : { providerId: LODY_MEMORY_PROVIDER_ID, memoryId: repo.id }
+                )
+              }
+            />
+          ) : roleProviders.length === 0 ? (
+            <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+          ) : null}
+          {roleProviders.map((provider) => (
             <RoleProviderMemories
               key={provider.id}
               machineId={machineId}
               provider={provider}
               entries={entries.filter((entry) => entry.providerId === provider.id)}
               supported={supported}
-              query={entries.length > ROLE_MEMORY_SEARCH_THRESHOLD ? query : ''}
+              query={activeQuery}
+              suppressEmptySearch={shownRepos.length > 0}
               value={value}
               onChange={onChange}
             />
-          )
-        )
+          ))}
+        </>
       )}
+    </div>
+  );
+}
+
+function RoleLodyMemoryList({
+  repos,
+  selected,
+  onSelect,
+}: {
+  repos: readonly MemoryRepoDoc[];
+  selected?: MemoryBinding;
+  onSelect: (repo: MemoryRepoDoc) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(settingsRecordsCard)}>
+      {repos.map((repo, index) => {
+        const linked =
+          selected?.providerId === LODY_MEMORY_PROVIDER_ID && selected.memoryId === repo.id;
+        const isCloud = repo.storage.kind === 'cloud';
+        return (
+          <div
+            key={repo.id}
+            {...stylex.props(
+              catalog.row,
+              styles.record,
+              surface.line,
+              linked && surface.listRowSelected,
+              index > 0 && surface.lineRuled
+            )}
+          >
+            <button
+              type="button"
+              data-lody-memory-option={repo.id}
+              aria-pressed={linked}
+              onClick={() => onSelect(repo)}
+              {...stylex.props(catalog.rowMain)}
+            >
+              <MemoryProviderLogo providerId={LODY_MEMORY_PROVIDER_ID} brandColor decorative />
+              <div {...stylex.props(catalog.body)}>
+                <div {...stylex.props(catalog.titleLine)}>
+                  <span {...stylex.props(catalog.name)}>{repo.name}</span>
+                  <Badge
+                    icon={
+                      isCloud ? (
+                        <Cloud {...stylex.props(styles.badgeIcon)} />
+                      ) : (
+                        <HardDrive {...stylex.props(styles.badgeIcon)} />
+                      )
+                    }
+                  >
+                    {isCloud
+                      ? t('memoryPicker.storageCloud', 'Cloud')
+                      : t('memoryPicker.storageLocal', 'Local')}
+                  </Badge>
+                </div>
+                {repo.description ? (
+                  <span {...stylex.props(styles.description)} title={repo.description}>
+                    {repo.description}
+                  </span>
+                ) : null}
+              </div>
+            </button>
+            <div {...stylex.props(catalog.actions)}>
+              <Button
+                type="button"
+                size="small"
+                variant={linked ? 'secondary' : 'ghost'}
+                aria-pressed={linked}
+                onClick={() => onSelect(repo)}
+              >
+                {linked ? <Check size={14} /> : null}
+                {t(linked ? 'settings.memory.linked' : 'settings.memory.link')}
+              </Button>
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1153,6 +1347,7 @@ function RoleProviderMemories({
   entries,
   supported,
   query,
+  suppressEmptySearch = false,
   value,
   onChange,
 }: {
@@ -1161,6 +1356,7 @@ function RoleProviderMemories({
   entries: MemoryAssociation[];
   supported: boolean;
   query: string;
+  suppressEmptySearch?: boolean;
   value?: MemoryBinding;
   onChange: (value?: MemoryBinding) => void;
 }) {
@@ -1180,7 +1376,9 @@ function RoleProviderMemories({
         />
       ) : null}
       {entries.length && !shown.length ? (
-        <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+        suppressEmptySearch ? null : (
+          <p {...stylex.props(catalog.meta)}>{t('settings.memory.noSearchResults')}</p>
+        )
       ) : (
         <MemoryAssociationList
           entries={shown}

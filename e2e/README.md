@@ -133,6 +133,7 @@ suite, so a missed name is caught at release, later and at higher cost.
 | `bot-collaboration-ui`      | Team Bots isolation and collaboration request approval/decline    |
 | `bot-dispatch-and-inbox`    | Bot MCP bubbles, decision cards, Global Inbox, threads, and tasks |
 | `bot-lifecycle`             | Bot beta flags, filter, settings, switching, and reset            |
+| `bot-memory`                | Bot Lody Memory SOUL.md edits, MCP write/search, and sharing      |
 | `bot-triggers-panel`        | Bot Schedule connector triggers and routine vs decision receipts  |
 | `conversation-context-copy` | Copying a Session's context as Markdown                           |
 | `desktop-windows` (P0)      | Multiple workspace windows                                        |

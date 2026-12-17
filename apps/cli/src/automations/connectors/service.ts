@@ -12,6 +12,7 @@ import {
   normalizeBotExternalRefs,
   patchSessionBotMarker,
   schedulePolicyTriggerId,
+  verifyWorkspaceBotOwnership,
   type BotConnectorStatusSummary,
   type BotExternalRef,
   type BotId,
@@ -29,6 +30,7 @@ import {
   type SessionBotTriggersResponse,
   type SessionId,
   type SessionMeta,
+  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
@@ -1398,6 +1400,7 @@ export class BotTriggerService {
 
     let primarySessionId = row.bot_session_id as SessionId;
     const botId = (row.bot_id as BotId | null) ?? null;
+    let resolvedBot: WorkspaceBot | null = null;
     if (botId) {
       const bot = await readWorkspaceBotByIdFromRepo(
         this.deps.manager.repo,
@@ -1419,6 +1422,7 @@ export class BotTriggerService {
         if (disabled) await this.syncTriggerDoc(disabled);
         return;
       }
+      resolvedBot = bot;
       primarySessionId = bot.activeSessionId;
       if (primarySessionId !== row.bot_session_id) {
         this.connection.withImmediate(() => {
@@ -1461,6 +1465,21 @@ export class BotTriggerService {
     const effectiveBotId =
       botId ??
       (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
+    const effectiveBot =
+      resolvedBot ??
+      (effectiveBotId
+        ? await readWorkspaceBotByIdFromRepo(
+            this.deps.manager.repo,
+            this.deps.workspaceId,
+            effectiveBotId
+          )
+        : null);
+    const botMemory =
+      effectiveBot &&
+      !effectiveBot.isArchived &&
+      verifyWorkspaceBotOwnership(effectiveBot, this.deps.workspaceId)
+        ? effectiveBot.memory
+        : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     const summary = config ? formatConnectorTriggerSummary(config) : undefined;
@@ -1663,7 +1682,7 @@ export class BotTriggerService {
             doc: primaryDoc,
             backend: primaryBackend,
           },
-          overrides: { memory: undefined },
+          overrides: { memory: botMemory },
           isAborted: () => this.lifecycle.isDisposingOrDisposed,
           onEnqueued: () => {
             enqueued = true;

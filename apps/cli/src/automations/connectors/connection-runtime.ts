@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   formatBotChannelMessagePrompt,
   maskExternalId,
+  verifyWorkspaceBotOwnership,
   type BotConnectionConfig,
   type BotConnectionRuntimeStatus,
   type BotId,
@@ -13,6 +14,7 @@ import {
   type SessionBotTriggersResponse,
   type SessionId,
   type SessionMeta,
+  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
 import {
@@ -1093,6 +1095,7 @@ export class BotConnectionRuntime {
 
       let primarySessionId = row.bot_session_id as SessionId;
       const botId = (row.bot_id as BotId | null) ?? null;
+      let resolvedBot: WorkspaceBot | null = null;
       let ownerUserId = row.owner_user_id;
       let botName = row.remote_bot_name || 'Bot';
       if (botId) {
@@ -1105,6 +1108,7 @@ export class BotConnectionRuntime {
           await sendDirectReply('当前 Bot 已归档或不可用，请在 Lody 中检查状态。', 'archived');
           return;
         }
+        resolvedBot = bot;
         primarySessionId = bot.activeSessionId;
         ownerUserId = bot.ownerUserId;
         botName = bot.name || botName;
@@ -1203,6 +1207,21 @@ export class BotConnectionRuntime {
       const effectiveBotId =
         botId ??
         (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
+      const effectiveBot =
+        resolvedBot ??
+        (effectiveBotId
+          ? await readWorkspaceBotByIdFromRepo(
+              this.deps.manager.repo,
+              this.deps.workspaceId,
+              effectiveBotId
+            )
+          : null);
+      const botMemory =
+        effectiveBot &&
+        !effectiveBot.isArchived &&
+        verifyWorkspaceBotOwnership(effectiveBot, this.deps.workspaceId)
+          ? effectiveBot.memory
+          : undefined;
       const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
         connectionRow: latestRow,
         primaryMeta: primary.meta,
@@ -1276,7 +1295,7 @@ export class BotConnectionRuntime {
         userTurnId,
         now: turnNow,
         historySource: { sessionId: primarySessionId, meta: primary.meta },
-        overrides: { memory: undefined },
+        overrides: { memory: botMemory },
         onEnqueued: () => {
           enqueued = true;
         },

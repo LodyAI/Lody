@@ -1,10 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
 import { botUrlPattern, enableBotMode, openBotRoute } from '../support/pages/bot-page.js';
 
 const CUSTOM_AGENT_NAME = 'Custom Scripted ACP Agent';
 const BOT_NAME = 'Atlas Bot';
-const BOT_TONE = 'Crisp and direct.';
-const BOT_INSTRUCTIONS = 'Summarize risks before proposing actions.';
+const BOT_SOUL = '# Atlas Bot\n\nCrisp and direct. Summarize risks before proposing actions.';
 const UNSUPPORTED_AGENT_NOTICE =
   'Bot mode requires a Lody Agent or Pi configuration on the selected machine.';
 const SPECIALIST_UNSUPPORTED_NOTICE =
@@ -77,8 +78,7 @@ test(
     await nameInput.fill(BOT_NAME);
     await nameInput.press('Enter');
     await expect(onboarding.locator('[data-bot-onboarding-name-btn]')).toContainText(BOT_NAME);
-    await onboarding.locator('[data-bot-onboarding-tone]').fill(BOT_TONE);
-    await onboarding.locator('[data-bot-onboarding-instructions]').fill(BOT_INSTRUCTIONS);
+    await onboarding.locator('[data-bot-onboarding-soul]').fill(BOT_SOUL);
     await onboarding.locator('[data-bot-onboarding-next]').click();
 
     await expect(
@@ -93,10 +93,7 @@ test(
 
     await onboarding.locator('[data-bot-onboarding-back]').click();
     await expect(onboarding.locator('[data-bot-onboarding-name-btn]')).toContainText(BOT_NAME);
-    await expect(onboarding.locator('[data-bot-onboarding-tone]')).toHaveValue(BOT_TONE);
-    await expect(onboarding.locator('[data-bot-onboarding-instructions]')).toHaveValue(
-      BOT_INSTRUCTIONS
-    );
+    await expect(onboarding.locator('[data-bot-onboarding-soul]')).toHaveValue(BOT_SOUL);
 
     await desktop.returnHome();
     await expect(botNav).toBeVisible({ timeout: 10_000 });
@@ -158,7 +155,7 @@ test(
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-005'],
   },
-  async ({ desktop, startAcp }) => {
+  async ({ desktop, harness, startAcp }) => {
     const acp = await startAcp({ capabilities: { systemPrompt: true } });
     const seededAgent = await desktop.seedAgent({
       name: CUSTOM_AGENT_NAME,
@@ -171,10 +168,25 @@ test(
     const primaryBot = await desktop.seedBot({
       kind: 'primary',
       name: BOT_NAME,
-      tone: BOT_TONE,
-      instructions: BOT_INSTRUCTIONS,
+      soul: BOT_SOUL,
       agentConfigId: seededAgent.id,
     });
+    await expect
+      .poll(
+        async () => {
+          const state = await desktop.getBridgeState();
+          return state.bots.find((bot) => bot.id === primaryBot.id)?.memory ?? null;
+        },
+        { timeout: 15_000, intervals: [50, 100, 200] }
+      )
+      .toEqual({ providerId: 'lody-memory', memoryId: expect.any(String) });
+    const memoryId = (await desktop.getBridgeState()).bots.find((bot) => bot.id === primaryBot.id)
+      ?.memory?.memoryId;
+    expect(memoryId).toBeTruthy();
+    if (!memoryId) throw new Error('Expected Lody Memory binding on seeded primary Bot');
+    const dataDir = harness.dataDir;
+    expect(dataDir).toBeTruthy();
+    if (!dataDir) throw new Error('Expected isolated Lody data directory on ElectronHarness');
     const workItem = await desktop.seedBotWorkItem(primaryBot.id, {
       id: 'wi-bot-005',
       title: 'Preserve WorkItem across reset',
@@ -192,34 +204,41 @@ test(
     await expect(workItemCard).toContainText('Preserve WorkItem across reset');
 
     const updatedName = 'Nova Bot';
-    const updatedTone = 'Warm and concise.';
-    const updatedInstructions = 'List owners before next steps.';
+    const updatedSoul = '# Nova Bot\n\nWarm and concise. List owners before next steps.';
     const settings = await desktop.openSettings('bot');
     const botSettings = settings.getByTestId('bot-settings');
     await expect(botSettings).toBeVisible({ timeout: 10_000 });
+    const soulInput = botSettings.locator('[data-bot-settings-soul-input]');
+    await expect(soulInput).toBeEnabled({ timeout: 15_000 });
+    await expect(soulInput).toHaveValue(BOT_SOUL, { timeout: 15_000 });
     await botSettings.locator('[data-bot-settings-name-input]').fill(updatedName);
-    await botSettings.locator('[data-bot-settings-tone-input]').fill(updatedTone);
-    await botSettings.locator('[data-bot-settings-instructions-input]').fill(updatedInstructions);
+    await soulInput.fill(updatedSoul);
     const saveButton = botSettings.locator('[data-bot-settings-save]');
     await expect(saveButton).toBeEnabled();
     await saveButton.click();
     await expect(saveButton).toBeDisabled({ timeout: 10_000 });
+    await expect
+      .poll(
+        async () => {
+          const state = await desktop.getBridgeState();
+          return state.bots.find((bot) => bot.id === primaryBot.id) ?? null;
+        },
+        { timeout: 15_000, intervals: [50, 100, 200] }
+      )
+      .toMatchObject({
+        name: updatedName,
+        memory: { providerId: 'lody-memory', memoryId },
+      });
+    const soulPath = join(dataDir, 'memories', memoryId, 'SOUL.md');
+    await expect
+      .poll(() => readFileSync(soulPath, 'utf8'), { timeout: 15_000, intervals: [50, 100, 200] })
+      .toBe(updatedSoul);
     await settings.locator('[data-bot-settings-open]').click();
     await expect(settings).toBeHidden({ timeout: 10_000 });
 
     await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
     const primaryNav = desktop.page.getByRole('button', { name: updatedName, exact: true }).first();
     await expect(primaryNav).toBeVisible({ timeout: 10_000 });
-    await expect
-      .poll(async () => {
-        const state = await desktop.getBridgeState();
-        return state.bots.find((bot) => bot.id === primaryBot.id) ?? null;
-      })
-      .toMatchObject({
-        name: updatedName,
-        tone: updatedTone,
-        instructions: updatedInstructions,
-      });
 
     const specialistBot = await desktop.seedBot({
       kind: 'specialist',

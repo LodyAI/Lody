@@ -4,8 +4,8 @@
 
 ## System prompts and bootstrap
 
-- Only Bot conversations (`SessionMeta.bot: { version: 1 }`) send a client system prompt, emitted as ACP `systemPrompt` (`mode: 'append'`) on every `session/new`, `session/load`, `session/resume`, and `session/fork`; an agent lacking that capability fails startup with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]`, and the prompt must never be folded into user text.
-- `resolveBotSystemPrompt` (`bot-system-prompt.ts`) builds layered prompts (Identity & Voice, optional Scope/Capabilities and Working Instructions, and the context-specific runtime protocol for `chat`, `trigger`, `collab_request`, or `channel`, plus a trailing voice reminder for non-background `chat` and `channel` contexts).
+- Bot conversations (`SessionMeta.bot: { version: 1 }`) send a client system prompt as ACP `systemPrompt` (`mode: 'append'`) on every `session/new`, `session/load`, `session/resume`, and `session/fork`; an agent lacking that capability fails startup with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]`, and the prompt must never be folded into user text. Ordinary sessions bound to `lody-memory` send `resolveMemorySystemPrompt` only when cached ACP capabilities report `systemPrompt: true`.
+- `resolveBotSystemPrompt` (`bot-system-prompt.ts`) builds layered prompts (Identity, Soul from `SOUL.md` or `buildDefaultSoulMarkdown`, optional Bot Scope & Capabilities, optional Mounted Memory from `MEMORY.md` framed as reference data, and the context-specific runtime protocol for `chat`, `trigger`, `collab_request`, or `channel`). Both Soul and Mounted Memory are omitted for `collab_request`.
 - Unknown `SessionMeta.bot` versions must fail startup with `[BOT_SESSION_UNSUPPORTED]`; ordinary sessions return `ORDINARY_SESSION_BOOTSTRAP` without touching Workspace Flock. See [Bot prompt details](../agent/README.md#client-system-prompts-bot-conversations).
 
 ## Catalog reads and failure containment

@@ -40,6 +40,7 @@ test(
       ownerUserId: COLLEAGUE_USER_ID,
       visibility: 'workspace',
       createSession: false,
+      skipMemory: true,
     });
     const colleaguePrimary = await desktop.seedBot({
       kind: 'primary',
@@ -47,6 +48,7 @@ test(
       ownerUserId: COLLEAGUE_USER_ID,
       visibility: 'workspace',
       createSession: false,
+      skipMemory: true,
     });
 
     const teamBotsSection = desktop.page.locator('[data-sidebar-shared-bots]');

@@ -13,6 +13,7 @@ import {
   isContainedSession,
   isBotSession,
   readSessionBotContextKind,
+  type MemoryBinding,
   type ScheduleCommand,
 } from '@lody/shared';
 import {
@@ -1648,6 +1649,7 @@ export interface McpSessionContext {
   frozenInvocation?: {
     requesterUserId: string;
     sourceTurnId: string;
+    botMemory?: MemoryBinding;
   };
   machineId: string;
   workspaceId: string;

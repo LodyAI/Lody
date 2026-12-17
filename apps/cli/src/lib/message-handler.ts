@@ -4254,6 +4254,8 @@ export class MessageHandler {
     });
     this.encryptedExecution = config.encryptedWorkspace ? config.encryptedExecution : undefined;
     this.executionService = new SessionExecutionService({
+      readMemoryBootstrap: (binding, requesterUserId) =>
+        this.memoryRepos.readBootstrapContext(binding, requesterUserId),
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
       ...(this.cloudPort.ensureCloudMachineAwake
@@ -5250,6 +5252,8 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       machineId: this.machineId,
       forkOperationStore: createFileSessionForkOperationStore(),
+      readMemoryBootstrap: (binding, requesterUserId) =>
+        this.memoryRepos.readBootstrapContext(binding, requesterUserId),
       isSourceBusy: (sessionId) => {
         const live = resolveSessionLiveStatus({
           presence: this.sessionActivePresence.getStatus(sessionId),
@@ -5275,6 +5279,8 @@ export class MessageHandler {
       enqueueDispatch: (sessionId) => {
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
+      readMemoryBootstrap: (binding, requesterUserId) =>
+        this.memoryRepos.readBootstrapContext(binding, requesterUserId),
     });
     this.operationCoordinator = new LodyOperationCoordinator({
       onAvailabilityChange: config.onInboxAvailabilityChange,

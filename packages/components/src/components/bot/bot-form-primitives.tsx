@@ -1,6 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  DEFAULT_BOT_TONE,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
   machineSupportsBotSessions,
@@ -9,6 +8,7 @@ import {
   type MachineMeta,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
+import { Spinner } from '@lody/ui/spinner';
 import { Textarea } from '@lody/ui/textarea';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -190,6 +190,12 @@ export const botFormStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
+  },
+  fieldLabelGroup: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
   },
   fieldLabel: {
     fontSize: text.subheadlineSize,
@@ -926,150 +932,121 @@ export function BotMachineAgentPicker({
   );
 }
 
-export interface RenderedBehaviorField {
-  readonly key: 'tone' | 'instructions';
+export interface RenderedSoulField {
   readonly id?: string;
   readonly label: string;
   readonly hint?: string;
+  readonly loading: boolean;
   readonly resetButton?: ReactNode;
   readonly control: ReactNode;
 }
 
-export interface BotBehaviorFieldsProps {
-  readonly tone: string;
-  readonly onToneChange: (value: string) => void;
-  readonly instructions: string;
-  readonly onInstructionsChange: (value: string) => void;
-  readonly defaultToneText?: string;
+export interface BotSoulFieldProps {
+  readonly value: string;
+  readonly onChange: (value: string) => void;
+  readonly defaultSoul: string;
   readonly density?: 'comfortable' | 'compact';
-  readonly toneId?: string;
-  readonly instructionsId?: string;
-  readonly toneRows?: number;
-  readonly instructionsRows?: number;
-  readonly instructionsPlaceholder?: string;
-  readonly showInstructionsHint?: boolean;
+  readonly id?: string;
+  readonly rows?: number;
+  readonly disabled?: boolean;
+  readonly loading?: boolean;
+  readonly placeholder?: string;
+  readonly showHint?: boolean;
   readonly textareaXstyle?: stylex.StyleXStyles;
   readonly dataAttrs?: {
-    readonly tone?: string;
-    readonly toneReset?: string;
-    readonly instructions?: string;
+    readonly input?: string;
+    readonly reset?: string;
   };
-  readonly renderField?: (field: RenderedBehaviorField) => ReactNode;
+  readonly renderField?: (field: RenderedSoulField) => ReactNode;
 }
 
-export function BotBehaviorFields({
-  tone,
-  onToneChange,
-  instructions,
-  onInstructionsChange,
-  defaultToneText,
+/** Markdown editor field for a Bot's `SOUL.md` document stored in Lody Memory. */
+export function BotSoulField({
+  value,
+  onChange,
+  defaultSoul,
   density = 'comfortable',
-  toneId,
-  instructionsId,
-  toneRows,
-  instructionsRows,
-  instructionsPlaceholder,
-  showInstructionsHint = true,
+  id,
+  rows,
+  disabled = false,
+  loading = false,
+  placeholder,
+  showHint = true,
   textareaXstyle,
   dataAttrs,
   renderField,
-}: BotBehaviorFieldsProps) {
+}: BotSoulFieldProps) {
   const { t } = useTranslation();
-  const resolvedDefaultTone = defaultToneText ?? t('bot.tone.defaultText', DEFAULT_BOT_TONE);
   const isCompact = density === 'compact';
-  const toneLabel = t('bot.tone.label', 'Tone & Voice');
-  const toneHint = t(
-    'bot.tone.hint',
-    'Controls how your Bot talks to you. Pre-filled with a natural default—edit or replace freely.'
-  );
-  const instructionsLabel = t('bot.instructions.label', 'Working instructions (optional)');
-  const instructionsHint = t(
-    'bot.instructions.hint',
-    'Optional working rules and preferences your Bot follows across tasks.'
+  const isDisabled = disabled || loading;
+  const label = t('bot.soul.label', 'Soul (SOUL.md)');
+  const hint = t(
+    'bot.soul.hint',
+    'Defines this Bot’s voice, persona, and working guidelines. Saved as SOUL.md in its Lody Memory.'
   );
   const resolvedPlaceholder =
-    instructionsPlaceholder ??
-    t(
-      'bot.instructions.placeholder',
-      'Guide how your Bot handles tasks—for example: keep updates concise, highlight decisions that need my input, or always run tests before reporting done.'
-    );
+    placeholder ??
+    t('bot.soul.placeholder', 'Describe how this Bot should communicate and handle work…');
 
   const resetButton =
-    tone.trim() !== resolvedDefaultTone.trim() ? (
+    value.trim() !== defaultSoul.trim() && !isDisabled ? (
       <button
         type="button"
-        onClick={() => onToneChange(resolvedDefaultTone)}
-        {...dataAttr(dataAttrs?.toneReset)}
+        onClick={() => onChange(defaultSoul)}
+        {...dataAttr(dataAttrs?.reset)}
         {...stylex.props(botFormStyles.resetFieldBtn)}
       >
         <RotateCcw size={isCompact ? 10 : 11} aria-hidden="true" />
-        {t('bot.tone.resetDefault', 'Reset to default')}
+        {t('bot.soul.resetDefault', 'Reset to default')}
       </button>
     ) : undefined;
 
-  const fields: RenderedBehaviorField[] = [
-    {
-      key: 'tone',
-      id: toneId,
-      label: toneLabel,
-      hint: toneHint,
-      resetButton,
-      control: (
-        <Textarea
-          id={toneId}
-          rows={toneRows}
-          value={tone}
-          aria-label={toneLabel}
-          xstyle={textareaXstyle}
-          onChange={(event) => onToneChange(event.target.value)}
-          {...dataAttr(dataAttrs?.tone)}
-        />
-      ),
-    },
-    {
-      key: 'instructions',
-      id: instructionsId,
-      label: instructionsLabel,
-      hint: showInstructionsHint ? instructionsHint : undefined,
-      control: (
-        <Textarea
-          id={instructionsId}
-          rows={instructionsRows}
-          value={instructions}
-          aria-label={instructionsLabel}
-          placeholder={resolvedPlaceholder}
-          xstyle={textareaXstyle}
-          onChange={(event) => onInstructionsChange(event.target.value)}
-          {...dataAttr(dataAttrs?.instructions)}
-        />
-      ),
-    },
-  ];
+  const control = (
+    <Textarea
+      id={id}
+      rows={rows}
+      value={value}
+      disabled={isDisabled}
+      aria-label={label}
+      aria-busy={loading || undefined}
+      placeholder={resolvedPlaceholder}
+      xstyle={textareaXstyle}
+      onChange={(event) => onChange(event.target.value)}
+      {...dataAttr(dataAttrs?.input)}
+    />
+  );
+
+  const field: RenderedSoulField = {
+    id,
+    label,
+    hint: showHint ? hint : undefined,
+    loading,
+    resetButton,
+    control,
+  };
+
+  if (renderField) return renderField(field);
 
   return (
-    <>
-      {fields.map((field) => {
-        if (renderField) return renderField(field);
-        return (
-          <div key={field.key} {...stylex.props(botFormStyles.fieldSection)}>
-            <div {...stylex.props(botFormStyles.fieldLabelRow)}>
-              <label
-                htmlFor={field.id}
-                {...stylex.props(
-                  botFormStyles.fieldLabel,
-                  isCompact && botFormStyles.fieldLabelCompact
-                )}
-              >
-                {field.label}
-              </label>
-              {field.resetButton ?? null}
-            </div>
-            {field.control}
-            {field.hint ? <p {...stylex.props(botFormStyles.fieldHint)}>{field.hint}</p> : null}
-          </div>
-        );
-      })}
-    </>
+    <div {...stylex.props(botFormStyles.fieldSection)}>
+      <div {...stylex.props(botFormStyles.fieldLabelRow)}>
+        <span {...stylex.props(botFormStyles.fieldLabelGroup)}>
+          <label
+            htmlFor={id}
+            {...stylex.props(
+              botFormStyles.fieldLabel,
+              isCompact && botFormStyles.fieldLabelCompact
+            )}
+          >
+            {label}
+          </label>
+          {loading ? <Spinner size="small" /> : null}
+        </span>
+        {resetButton ?? null}
+      </div>
+      {control}
+      {field.hint ? <p {...stylex.props(botFormStyles.fieldHint)}>{field.hint}</p> : null}
+    </div>
   );
 }
 

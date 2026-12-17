@@ -1999,7 +1999,7 @@
         "Bot nav entry, sidebar Bots section, and Assistant settings tab stay hidden until Developer mode and Lody Agent beta flags are enabled",
         "Bot switch unlocks and defaults enabled when Lody Agent is enabled",
         "Bot onboarding step 2 lists the local machine, filters out a custom scripted ACP agent advertising systemPrompt, and disables Start chatting",
-        "Returning to onboarding step 1 preserves edited name, tone, and instructions",
+        "Returning to onboarding step 1 preserves edited name and SOUL.md",
         "Sidebar Bots collapse toggle updates aria-expanded and persists lody-sidebar-specialist-bots-collapsed in localStorage",
         "Specialist Bot creation dialog filters out the custom scripted ACP agent on step 3 and disables submit",
         "Disabling Lody Agent and Developer mode hides the Bot nav entry and sidebar Bots section again"
@@ -2025,7 +2025,7 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 2,
-      "fingerprint": "d0e9189594647018931e6485eb9ef207df9ec4a22295bba0f82ac55d4f810935"
+      "fingerprint": "6679c2504985d6636dfda65a9cf49fdd75487dd9d7342e672f79e59a58eb6213"
     },
     {
       "id": "LODY-BOT-002",
@@ -2232,7 +2232,7 @@
         }
       ],
       "checkpoints": [
-        "Primary Bot renders at /local/bots/ and edits in BotSetting persist name, tone, and instructions",
+        "Primary Bot renders at /local/bots/ and edits in BotSetting persist name and SOUL.md",
         "Sidebar switches between Primary Bot and Specialist Bot routes",
         "Starting a new conversation rotates activeSessionId while keeping Bot id, profile, and BotWorkItemDoc intact"
       ],
@@ -2257,7 +2257,76 @@
       "scoutJourneys": [],
       "blockedReason": null,
       "estimatedMinutes": 3,
-      "fingerprint": "60758366da6272e6fdd5dad3c1e7a08c6ca1f730d49706c55387b881d172eeba"
+      "fingerprint": "89e1684c6590e1e97b08232069f6b3d2cfcd31260e0422faf023f7078d301262"
+    },
+    {
+      "id": "LODY-BOT-006",
+      "state": "active",
+      "priority": "P1",
+      "runtime": "simulator",
+      "title": "Edit Bot SOUL.md in the Memory panel, write and search via MCP with Git history, share across Bots, and inspect OSS Memory settings",
+      "owner": "bot-mode",
+      "feature": "src/specs/bot-memory.spec.ts",
+      "fixture": "scripted-acp-bot-memory",
+      "ownerPaths": [
+        "packages/shared/src/memory-repo.ts",
+        "apps/cli/src/memory/",
+        "apps/cli/src/mcp/memory-tools.ts",
+        "apps/cli/src/bot/bot-system-prompt.ts",
+        "packages/components/src/components/memory/memory-repo-browser.tsx",
+        "packages/components/src/components/settings/lody-memory-section.tsx",
+        "packages/components/src/components/bot/bot-detail.tsx"
+      ],
+      "actions": [
+        {
+          "id": "bot.seedPrimaryWithInitialSoulAndOpenMemoryPanel"
+        },
+        {
+          "id": "bot.editAndSaveSoulMarkdownInMemoryBrowser"
+        },
+        {
+          "id": "bot.sendPromptWritingAndSearchingMemoryViaMcp"
+        },
+        {
+          "id": "bot.refreshMemoryPanelAndOpenCreatedNote"
+        },
+        {
+          "id": "bot.seedSpecialistSharingMemoryAndSearchViaMcp"
+        },
+        {
+          "id": "settings.openMemoryAndVerifyBoundBotsWithoutCloudMigration"
+        }
+      ],
+      "checkpoints": [
+        "Editing SOUL.md in the Memory side-panel tab disables Save on completion and writes updated content to <dataDir>/memories/<memoryId>/SOUL.md",
+        "First Bot prompt injects the updated SOUL.md into the ACP systemPrompt",
+        "lody_memory_write creates notes/release.md on disk with Lody Memory <memory@lody.local> Git commits and lody_memory_search returns it",
+        "Refreshing the Memory panel lists notes/release.md and displays its content in the editor",
+        "A second Specialist Bot bound to the same memoryId reads notes/release.md via lody_memory_search",
+        "Settings Memory row lists both bound Bots and omits the cloud migration action in the local OSS build"
+      ],
+      "cleanup": [
+        "Seeded custom ACP agent config removed",
+        "Isolated Electron and Lody data directories discarded by harness teardown"
+      ],
+      "coverage": {
+        "renderer": "BotDetail Memory side-panel tab, MemoryRepoBrowser, and LodyMemorySection",
+        "electronIpc": "Real window, Memory repo RPC, Settings, and Workspace Flock writer IPC",
+        "bundledCli": "LocalFsMemoryBackend Git commits, Bot SOUL.md prompt bootstrap, and lody_memory_* MCP tools",
+        "durableState": "Local Lody Memory Git repository under <dataDir>/memories/<memoryId>/ and shared WorkspaceBot bindings",
+        "externalWire": "Scripted ACP with systemPrompt, httpMcp, and connectMcp capabilities"
+      },
+      "signals": {
+        "criticality": 4,
+        "boundaryRisk": 4,
+        "changeFrequency": 4,
+        "escapedDefect": false
+      },
+      "freshness": 5,
+      "scoutJourneys": [],
+      "blockedReason": null,
+      "estimatedMinutes": 3,
+      "fingerprint": "5701d87a404a514fe45c7bb151ce8c1f1497f49762d56ce8e4924e4be7f386b6"
     }
   ]
 }

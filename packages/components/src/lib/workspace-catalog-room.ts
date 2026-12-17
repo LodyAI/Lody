@@ -10,6 +10,7 @@ import {
   listWorkspaceAgentRoles,
   listWorkspaceBots,
   listWorkspaceMcpServers,
+  listWorkspaceMemoryRepos,
   listWorkspacePinSections,
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
@@ -19,6 +20,7 @@ import {
   type BotTriggerDoc,
   type BotWorkItemDoc,
   type MemberGitIdentityPreference,
+  type MemoryRepoDoc,
   type PinSection,
   type ProjectMcpDefault,
   type WorkspaceBot,
@@ -42,6 +44,8 @@ export type WorkspaceCatalogSnapshot = {
   roles: AgentRole[];
   /** First-class Bots in this workspace (primary and specialist). */
   bots: WorkspaceBot[];
+  /** First-party Lody Memory repositories in this workspace. */
+  memoryRepos: MemoryRepoDoc[];
   /** Bot-owned WorkItems keyed by `botId -> workItemId`. */
   botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
   /** Bot-owned trigger projections keyed by `botId -> triggerId`. */
@@ -77,6 +81,7 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   servers: Object.freeze([]) as unknown as WorkspaceMcpServerMeta[],
   roles: Object.freeze([]) as unknown as AgentRole[],
   bots: Object.freeze([]) as unknown as WorkspaceBot[],
+  memoryRepos: Object.freeze([]) as unknown as MemoryRepoDoc[],
   botWorkItemsByBotId: Object.freeze({}),
   botTriggersByBotId: Object.freeze({}),
   botConnectionsByBotId: Object.freeze({}),
@@ -180,6 +185,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   const servers = reuseUnchanged(previous.servers, listWorkspaceMcpServers(rows));
   const roles = reuseUnchanged(previous.roles, listWorkspaceAgentRoles(rows));
   const bots = reuseUnchanged(previous.bots, listWorkspaceBots(rows));
+  const memoryRepos = reuseUnchanged(previous.memoryRepos, listWorkspaceMemoryRepos(rows));
   const botWorkItemsByBotId = reuseUnchangedNestedRecord(
     previous.botWorkItemsByBotId,
     getAllWorkspaceBotWorkItems(rows)
@@ -210,6 +216,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     servers === previous.servers &&
     roles === previous.roles &&
     bots === previous.bots &&
+    memoryRepos === previous.memoryRepos &&
     botWorkItemsByBotId === previous.botWorkItemsByBotId &&
     botTriggersByBotId === previous.botTriggersByBotId &&
     botConnectionsByBotId === previous.botConnectionsByBotId &&
@@ -227,6 +234,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     servers,
     roles,
     bots,
+    memoryRepos,
     botWorkItemsByBotId,
     botTriggersByBotId,
     botConnectionsByBotId,

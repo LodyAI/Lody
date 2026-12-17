@@ -27,6 +27,7 @@ import { space, radius, control } from '@lody/ui/tokens/scales.stylex';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { tabPillStyles } from '../shared/tab-pill-strip';
 import {
+  Brain,
   ExternalLink,
   FileDiff,
   Files,
@@ -586,6 +587,8 @@ export function SidePanelTabIcon({
       return <LayoutList {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'connectors':
       return <Plug {...stylex.props(styles.tabGlyphDimmed)} />;
+    case 'memory':
+      return <Brain {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'file':
     case 'attachment':
       return tab.filePath ? (

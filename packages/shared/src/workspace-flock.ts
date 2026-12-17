@@ -802,6 +802,17 @@ export const readWorkspaceBotRequestFromFlock = botRequestAccessors.readOne;
 export const writeWorkspaceBotRequestToFlock = botRequestAccessors.write;
 export const deleteWorkspaceBotRequestFromFlock = botRequestAccessors.remove;
 
+export const listWorkspaceMemoryRepos = (rows: WorkspaceFlockRowMap): MemoryRepoDoc[] =>
+  Object.values(rows)
+    .filter(isMemoryRepoRow)
+    .map((row) => row.value)
+    .sort(
+      (left, right) =>
+        right.updatedAt - left.updatedAt ||
+        left.name.localeCompare(right.name) ||
+        left.id.localeCompare(right.id)
+    );
+
 export const readMemoryReposFromFlock = (flock: WorkspaceFlockReadableFlock): MemoryRepoDoc[] => {
   const out: MemoryRepoDoc[] = [];
   for (const candidate of flock.scan({ prefix: ['memoryRepo'] })) {

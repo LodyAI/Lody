@@ -26,6 +26,7 @@ import {
   getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
   listWorkspaceBots,
+  listWorkspaceMemoryRepos,
   listWorkspacePinSections,
   readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotFromFlock,
@@ -85,6 +86,8 @@ import {
   findWorkspaceBotBySessionId,
   listSharedSpecialistWorkspaceBots,
   listSpecialistWorkspaceBots,
+  normalizeWorkspaceBot,
+  toBotProfile,
   type WorkspaceBot,
 } from '../src/workspace-bot';
 import type { SessionMeta } from '../src/schema';
@@ -485,8 +488,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
       ownerUserId: 'user-1',
       kind: 'primary',
       name: '塞尔达',
-      tone: '你是塞尔达公主，简洁直接。',
-      instructions: '主动同步关键进展。',
+      memory: { providerId: 'lody-memory', memoryId: 'zelda-memory' },
       agentConfigId: 'config-1' as AgentConfigId,
       activeSessionId: 'sess-primary-1' as SessionId,
       mcpServerIds: [id('mcp-github')],
@@ -527,6 +529,28 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(storedRelease.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
     expect(storedRelease.avatarUrl).toBeUndefined();
     expect(readWorkspaceBotFromFlock(flock, primaryId)).toEqual(primaryBot);
+    flock.set(workspaceFlockKeys.bot(primaryId), {
+      ...primaryBot,
+      tone: 'legacy tone',
+      instructions: 'legacy instructions',
+    });
+    expect(readWorkspaceBotFromFlock(flock, primaryId)).toEqual(primaryBot);
+    flock.set(workspaceFlockKeys.bot(primaryId), {
+      ...primaryBot,
+      memory: { providerId: 'lody-memory', memoryId: 'zelda-memory', extra: true },
+    });
+    expect(readWorkspaceBotFromFlock(flock, primaryId)?.memory).toBeUndefined();
+    expect(
+      normalizeWorkspaceBot({
+        ...primaryBot,
+        tone: 'legacy tone',
+        instructions: 'legacy instructions',
+      })
+    ).toEqual(primaryBot);
+    expect(toBotProfile(primaryBot).memory).toEqual(primaryBot.memory);
+    expect('tone' in toBotProfile(primaryBot)).toBe(false);
+    expect('instructions' in toBotProfile(primaryBot)).toBe(false);
+    expect(writeWorkspaceBotToFlock(flock, primaryBot)).toBe(true);
 
     expect(canReadWorkspaceBot(releaseBot, 'user-1')).toBe(true);
     expect(canReadWorkspaceBot(releaseBot, 'user-2')).toBe(false);
@@ -1094,6 +1118,10 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(readMemoryRepoFromFlock(flock, 'wrong-key')).toBeUndefined();
     expect(readMemoryRepoFromFlock(flock, '../bad')).toBeUndefined();
     expect(readMemoryReposFromFlock(flock)).toEqual([repoB, repoA]);
+    expect(listWorkspaceMemoryRepos(readWorkspaceFlockRowsFromFlock(flock))).toEqual([
+      repoA,
+      repoB,
+    ]);
 
     expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(true);
     expect(deleteMemoryRepoFromFlock(flock, 'ops-runbook')).toBe(false);

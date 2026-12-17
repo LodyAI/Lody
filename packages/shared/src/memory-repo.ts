@@ -14,6 +14,8 @@ export const MEMORY_FILE_MAX_BYTES = 512 * 1024;
 export const MEMORY_MAX_PATH_LENGTH = 512;
 
 export const DEFAULT_MEMORY_INDEX_CONTENT = '# Memory\n\n## Index\n';
+export const DEFAULT_BOT_SOUL_TONE =
+  'Speak naturally and directly like a trusted, peer-level teammate. Match the user’s language and register (in Chinese, default to "你" rather than "您"), and avoid customer-service filler or overly deferential assistant phrasing.';
 
 const MEMORY_REPO_ID_MAX_LENGTH = 64;
 const MEMORY_CONTEXT_TAG_PATTERN = /<(\/?)(memory_context)\b/gi;
@@ -215,17 +217,13 @@ export function buildDefaultSoulMarkdown(input?: {
 }): string {
   const title = input?.name?.trim() || 'Soul';
   const role = input?.role?.trim();
-  const tone = input?.tone?.trim();
+  const tone = input?.tone?.trim() || DEFAULT_BOT_SOUL_TONE;
   const instructions = input?.instructions?.trim();
   const sections: string[] = [`# ${title}`];
-  if (role || tone) {
-    const voiceLines = ['## Identity & Voice', ''];
-    if (role) voiceLines.push(`- Role: ${role}`);
-    if (tone) voiceLines.push(tone);
-    sections.push(voiceLines.join('\n'));
-  } else {
-    sections.push('## Identity & Voice');
-  }
+  const voiceLines = ['## Identity & Voice', ''];
+  if (role) voiceLines.push(`- Role: ${role}`);
+  voiceLines.push(tone);
+  sections.push(voiceLines.join('\n'));
   if (instructions) {
     sections.push(`## Instructions\n\n${instructions}`);
   }

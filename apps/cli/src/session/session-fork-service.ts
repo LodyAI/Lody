@@ -9,12 +9,14 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   readSessionBotContextKind,
+  readSessionBotKind,
   SessionId,
   LEGACY_SESSION_HISTORY_BACKEND,
   sessionForkFailure,
   SessionStatusFactory,
   type AgentConfigId,
   type MachineId,
+  type MemoryBinding,
   type MessageContent,
   type SessionForkErrorCode,
   type SessionForkResponse,
@@ -32,7 +34,9 @@ import type { Logger } from '@/utils/logger';
 import {
   assertBotSessionExecutionAccess,
   resolveBotSessionBootstrap,
+  resolveOptionalMemorySystemPrompt,
   type BotSessionBootstrap,
+  type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
 import { formatErrorMessage } from '@/utils/format-error';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
@@ -331,6 +335,7 @@ export class SessionForkService {
       isSourceBusy(sessionId: SessionId): boolean;
       inspectGitWorkdir?: (workdir: string) => Promise<{ dirty: boolean; headSha: string }>;
       resolveGitBranch?: (workdir: string) => Promise<string | undefined>;
+      readMemoryBootstrap?: MemoryBootstrapReader;
     }
   ) {}
 
@@ -841,12 +846,62 @@ export class SessionForkService {
     });
   }
 
+  private async resolveForkBootstrap(
+    spec: SessionForkInput,
+    source: SessionMeta,
+    history: readonly SessionHistoryInput[]
+  ): Promise<{
+    botBootstrap: BotSessionBootstrap;
+    memory: MemoryBinding | undefined;
+    systemPrompt: string | undefined;
+  }> {
+    const isCollabRequest = readSessionBotContextKind(source) === 'collab_request';
+    const explicitMemory = isCollabRequest
+      ? undefined
+      : resolveSessionConversationConfig(history).memory;
+    const requesterUserId = executionRequester(spec);
+    const botBootstrap = await resolveBotSessionBootstrap(
+      this.deps.workspaceDocument.repo,
+      this.deps.workspaceId as WorkspaceId,
+      source,
+      {
+        readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        requesterUserId,
+        explicitMemory,
+      }
+    );
+    const memory = isCollabRequest ? undefined : (explicitMemory ?? botBootstrap.defaultMemory);
+    const systemPrompt =
+      botBootstrap.systemPrompt ??
+      (readSessionBotKind(source) === 'none'
+        ? await resolveOptionalMemorySystemPrompt({
+            readMemoryBootstrap: this.deps.readMemoryBootstrap,
+            memory,
+            requesterUserId,
+            supportsSystemPrompt: async () =>
+              Boolean(
+                source.agentConfigId &&
+                typeof this.deps.workspaceDocument.getAcpCapabilities === 'function' &&
+                (
+                  await this.deps.workspaceDocument.getAcpCapabilities(
+                    source.machineId,
+                    source.agentConfigId
+                  )
+                )?.systemPrompt === true
+              ),
+          })
+        : undefined);
+    return { botBootstrap, memory, systemPrompt };
+  }
+
   private buildEagerForkSessionConfig(input: {
     spec: SessionForkInput;
     source: SessionMeta;
     targetMeta: SessionMeta;
     history: SessionHistoryInput[];
     botBootstrap: BotSessionBootstrap;
+    memory: MemoryBinding | undefined;
+    systemPrompt: string | undefined;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     user: { name: string; email: string };
     parentSessionId?: SessionId;
@@ -864,6 +919,8 @@ export class SessionForkService {
       targetMeta,
       history,
       botBootstrap,
+      memory,
+      systemPrompt,
       agentConfig,
       user,
       parentSessionId,
@@ -876,9 +933,9 @@ export class SessionForkService {
       agentConfigId: source.agentConfigId,
       agentCliType: source.cliType,
       agentType: source.agentType,
-      systemPrompt: botBootstrap.systemPrompt,
+      systemPrompt,
       exposeBotTools: botBootstrap.exposeBotTools,
-      memory: resolveSessionConversationConfig(history).memory,
+      memory,
       mcpServerIds:
         readSessionBotContextKind(source) === 'collab_request'
           ? []
@@ -1268,10 +1325,10 @@ export class SessionForkService {
         source,
         executionRequester(spec)
       );
-      const botBootstrap = await resolveBotSessionBootstrap(
-        this.deps.workspaceDocument.repo,
-        this.deps.workspaceId as WorkspaceId,
-        source
+      const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
+        spec,
+        source,
+        historyResult.history
       );
       const acpPromise = this.deps.sessionManager
         .createSession(
@@ -1281,6 +1338,8 @@ export class SessionForkService {
             targetMeta,
             history: historyResult.history,
             botBootstrap,
+            memory,
+            systemPrompt,
             agentConfig,
             user: acpStrategy.user,
             parentSessionId,
@@ -1481,10 +1540,10 @@ export class SessionForkService {
           source,
           executionRequester(spec)
         );
-        const botBootstrap = await resolveBotSessionBootstrap(
-          this.deps.workspaceDocument.repo,
-          this.deps.workspaceId as WorkspaceId,
-          source
+        const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
+          spec,
+          source,
+          historyResult.history
         );
         await this.deps.sessionManager.createSession(
           this.buildEagerForkSessionConfig({
@@ -1493,6 +1552,8 @@ export class SessionForkService {
             targetMeta,
             history: historyResult.history,
             botBootstrap,
+            memory,
+            systemPrompt,
             agentConfig,
             user: acpStrategy.user,
             worktree: {

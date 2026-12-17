@@ -4,18 +4,16 @@ import {
   normalizeNonNegativeTimestamp,
 } from './bot-normalize';
 import type { AgentConfigId, BotId, MachineId, McpServerId, SessionId, WorkspaceId } from './ids';
+import { MemoryBindingSchema, type MemoryBinding } from './memory-provider';
 import type { SessionMeta } from './schema';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from './bot-session';
 
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
-export const DEFAULT_BOT_TONE =
-  'Speak naturally and directly like a trusted, peer-level teammate. Match the user’s language and register (in Chinese, default to "你" rather than "您"), and avoid customer-service filler or overly deferential assistant phrasing.';
 const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
-const BOT_PROMPT_MAX_CHARS = 16_000;
 const BOT_LIST_MAX_ITEMS = 64;
 
 type BotKind = 'primary' | 'specialist';
@@ -42,10 +40,8 @@ export type WorkspaceBot = {
   /** Host execution machine and optional agent configuration for this Bot. */
   readonly machineId: MachineId;
   readonly agentConfigId?: AgentConfigId;
-  /** User-authored voice/persona; replaces `DEFAULT_BOT_TONE` when set. */
-  readonly tone?: string;
-  /** User-authored working instructions appended alongside the internal protocol. */
-  readonly instructions?: string;
+  /** Optional mounted memory binding (at most one per Bot). */
+  readonly memory?: MemoryBinding;
   /** Bot-level default MCP servers; explicit project-level `[]` disables still take precedence. */
   readonly mcpServerIds?: readonly McpServerId[];
   /** Bound skill names loaded into the Bot's instructions. */
@@ -62,8 +58,7 @@ export type BotProfile = {
   readonly botKind: BotKind;
   readonly name: string;
   readonly description?: string;
-  readonly tone?: string;
-  readonly instructions?: string;
+  readonly memory?: MemoryBinding;
   readonly avatarUrl?: string;
   readonly visibility: BotVisibility;
   readonly mcpServerIds?: readonly McpServerId[];
@@ -185,8 +180,9 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     typeof raw.agentConfigId === 'string' && raw.agentConfigId.trim()
       ? (raw.agentConfigId.trim() as AgentConfigId)
       : undefined;
-  const tone = normalizeBoundedText(raw.tone, BOT_PROMPT_MAX_CHARS);
-  const instructions = normalizeBoundedText(raw.instructions, BOT_PROMPT_MAX_CHARS);
+  const parsedMemory =
+    raw.memory !== undefined ? MemoryBindingSchema.safeParse(raw.memory) : undefined;
+  const memory = parsedMemory?.success ? parsedMemory.data : undefined;
   const mcpServerIds = normalizeMcpServerIdSelection(raw.mcpServerIds);
   const skillNames = normalizeStringList(raw.skillNames);
   const isArchived = raw.isArchived === true ? true : undefined;
@@ -206,8 +202,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     activeSessionId: activeSessionId as SessionId,
     machineId: machineId as MachineId,
     ...(agentConfigId ? { agentConfigId } : {}),
-    ...(tone ? { tone } : {}),
-    ...(instructions ? { instructions } : {}),
+    ...(memory ? { memory } : {}),
     ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
     ...(isArchived ? { isArchived } : {}),
@@ -479,8 +474,7 @@ export const toBotProfile = (bot: WorkspaceBot): BotProfile => ({
   botKind: bot.kind,
   name: bot.name,
   ...(bot.description ? { description: bot.description } : {}),
-  ...(bot.tone ? { tone: bot.tone } : {}),
-  ...(bot.instructions ? { instructions: bot.instructions } : {}),
+  ...(bot.memory ? { memory: bot.memory } : {}),
   ...(bot.avatarUrl ? { avatarUrl: bot.avatarUrl } : {}),
   visibility: bot.visibility,
   ...(bot.mcpServerIds ? { mcpServerIds: bot.mcpServerIds } : {}),

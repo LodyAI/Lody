@@ -200,6 +200,10 @@ export class ElectronHarness {
 
   constructor(readonly artifacts: ScenarioArtifacts) {}
 
+  get dataDir(): string | null {
+    return this.lodyDataDir;
+  }
+
   onFatalError(listener: (error: Error) => void): () => void {
     this.fatalListeners.add(listener);
     return () => this.fatalListeners.delete(listener);
@@ -754,8 +758,7 @@ export type E2eBridgeBotSummary = {
   activeSessionId: string;
   visibility: E2eBridgeBotVisibility;
   machineId: string;
-  tone: string | null;
-  instructions: string | null;
+  memory: { providerId: string; memoryId: string } | null;
 };
 
 export type E2eBridgeState = {
@@ -776,8 +779,9 @@ export type SeedBotInput = {
   agentConfigId?: string;
   machineId?: string;
   ownerUserId?: string;
-  tone?: string;
-  instructions?: string;
+  soul?: string;
+  memory?: { providerId: string; memoryId: string } | null;
+  skipMemory?: boolean;
   description?: string;
   visibility?: E2eBridgeBotVisibility;
   createSession?: boolean;

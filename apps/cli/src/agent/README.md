@@ -596,22 +596,25 @@ isolated generator's own fallback is the raw prompt.
 
 ### Client system prompts (Bot conversations)
 
-A Bot conversation (`SessionMeta.bot: { version: 1 }`) is the only
-conversation that sends a client system prompt. `AgentClient` receives it as the
-`systemPrompt` option and puts the unstable ACP field
+Bot conversations (`SessionMeta.bot: { version: 1 }`) always send a client system
+prompt; ordinary sessions bound to `lody-memory` also emit `resolveMemorySystemPrompt`
+when the agent configuration's cached ACP capabilities report `systemPrompt: true`.
+`AgentClient` receives it as the `systemPrompt` option and puts the unstable ACP field
 `systemPrompt: { mode: 'append', content: [{ type: 'text', text }] }` on every
 `session/new`, `session/load`, `session/resume` and `session/fork`, including
 edit-and-resend replacements, because adapters persist it only on some paths. Append
 keeps the provider's own instructions, tools and permissions. `resolveBotSystemPrompt`
 in [`bot/bot-system-prompt.ts`](../bot/bot-system-prompt.ts) assembles a layered prompt
-from Identity & Voice (configured `name` and `tone`, falling back to `DEFAULT_BOT_NAME`
-and `DEFAULT_BOT_TONE`), optional Bot Scope & Capabilities and user Working Instructions,
-and the context-specific runtime protocol — [`bot-system-prompt.md`](../bot/bot-system-prompt.md)
-for interactive `chat`, [`bot-trigger-system-prompt.md`](../bot/bot-trigger-system-prompt.md)
-for `trigger`, [`bot-collab-request-system-prompt.md`](../bot/bot-collab-request-system-prompt.md)
+from Identity (configured `name`, falling back to `DEFAULT_BOT_NAME`), Soul (`SOUL.md`
+truncated to `MEMORY_SOUL_MAX_BYTES`, falling back to `buildDefaultSoulMarkdown` with
+`DEFAULT_BOT_SOUL_TONE`), optional Bot Scope & Capabilities, optional Mounted Memory
+(`MEMORY.md` bounded and escaped inside `<memory_context untrusted_data="true">` as
+reference data), and the context-specific runtime protocol —
+[`bot-system-prompt.md`](../bot/bot-system-prompt.md) for interactive `chat`,
+[`bot-trigger-system-prompt.md`](../bot/bot-trigger-system-prompt.md) for `trigger`,
+[`bot-collab-request-system-prompt.md`](../bot/bot-collab-request-system-prompt.md)
 for `collab_request`, and [`bot-channel-system-prompt.md`](../bot/bot-channel-system-prompt.md)
-for `channel` — plus a trailing voice reminder for non-background (`chat` and `channel`)
-contexts.
+for `channel`. Both Soul and Mounted Memory are omitted for `collab_request`.
 
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.

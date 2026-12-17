@@ -8,6 +8,7 @@ import {
   DEFAULT_BOT_NAME,
   findBotMemberChatSession,
   getSessionRoomId,
+  isLodyMemoryBinding,
   isSupportedBotAgentConfig,
   parseBrowserAddress,
   type BotId,
@@ -24,6 +25,7 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
+  Brain,
   Lock,
   Menu,
   MessageSquarePlus,
@@ -41,9 +43,13 @@ import {
   showNavigationSidebarAtom,
 } from '@/atoms';
 import { docMetaCacheReadyAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { toggleMobileDrawerAtom } from '@/atoms/ui';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
+import { MemoryRepoBrowser } from '@/components/memory/memory-repo-browser';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
 import {
@@ -55,12 +61,22 @@ import {
   type SessionSidePanelTabItem,
 } from '@/components/sessions/session-side-panel-tab-bar';
 import { SidebarHistoryControls } from '@/components/sidebar-history-controls';
+import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  createBotMemoryRepo,
+  resolveMemoryRepoTargetMachineId,
+  useMemoryRepos,
+} from '@/hooks/use-memory-catalog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
-import { useWorkspaceBotById, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import {
+  useWorkspaceBotActions,
+  useWorkspaceBotById,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
@@ -86,6 +102,7 @@ import {
   OwnedUrlViewer,
   BOT_TASK_BOARD_PANEL_TAB_ID,
   BOT_CONNECTORS_PANEL_TAB_ID,
+  BOT_MEMORY_PANEL_TAB_ID,
   usePanelSessionMetas,
 } from './bot-side-panel';
 import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-model';
@@ -377,10 +394,48 @@ export function BotDetail({ botId }: BotDetailProps) {
 
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const onlineMachineIds = useOnlineMachineIds();
   const metaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const { loaded: botsCatalogLoaded, primaryBot: ownPrimaryBot } = useWorkspaceBotsCatalog();
+  const { upsert: upsertBot } = useWorkspaceBotActions();
+  const { repos: memoryRepos } = useMemoryRepos();
+  const [creatingBotMemory, setCreatingBotMemory] = useState(false);
   const bot = useWorkspaceBotById(botId);
   const isOwner = bot ? canManageWorkspaceBot(bot, currentUserId) : false;
+  const botMemoryId = isLodyMemoryBinding(bot?.memory) ? bot.memory.memoryId : null;
+  const botMemoryRepo = useMemo(
+    () => (botMemoryId ? (memoryRepos.find((repo) => repo.id === botMemoryId) ?? null) : null),
+    [botMemoryId, memoryRepos]
+  );
+  const showMemoryTab = Boolean(bot && !bot.isArchived && (isOwner || botMemoryRepo));
+  const effectiveOnlineMachineIds = useMemo(() => {
+    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
+    const next = new Set(onlineMachineIds);
+    next.add(localMachineId);
+    return next;
+  }, [localMachineId, onlineMachineIds]);
+  const memoryTargetMachineId = useMemo(
+    () =>
+      botMemoryRepo
+        ? resolveMemoryRepoTargetMachineId(botMemoryRepo, {
+            localMachineId,
+            preferredMachineId: bot?.machineId ?? null,
+            onlineMachineIds: effectiveOnlineMachineIds,
+          })
+        : null,
+    [bot?.machineId, botMemoryRepo, effectiveOnlineMachineIds, localMachineId]
+  );
+  const memoryTargetMachineStatus = useMachineOnlineStatus(memoryTargetMachineId);
+  const memoryTargetMachineOnline =
+    memoryTargetMachineId !== null &&
+    (memoryTargetMachineId === localMachineId || memoryTargetMachineStatus !== 'offline');
+  const memoryTargetMachineMeta = useAtomValue(
+    getMachineMetaByIdAtomFamily(memoryTargetMachineId ?? undefined)
+  );
+  const memoryTargetMachineLabel =
+    memoryTargetMachineMeta?.name?.trim() || memoryTargetMachineId || undefined;
   const canDiscoverBot = bot ? canReadWorkspaceBot(bot, currentUserId) : false;
   const canDirectChatBot = bot ? canDirectChatWorkspaceBot(bot, currentUserId) : false;
   const sharedMemberSession = useMemo(
@@ -780,6 +835,39 @@ export function BotDetail({ botId }: BotDetailProps) {
     t,
   ]);
 
+  const handleCreateBotMemory = useCallback(async () => {
+    if (!bot || !isOwner || creatingBotMemory) return;
+    if (!runtime || !currentWorkspaceId || runtime.workspaceId !== currentWorkspaceId) {
+      toast.error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
+      return;
+    }
+    setCreatingBotMemory(true);
+    try {
+      const { binding } = await createBotMemoryRepo({
+        runtime,
+        workspaceId: currentWorkspaceId,
+        machineId: bot.machineId,
+        name: bot.name,
+        description: bot.description,
+        visibility: bot.kind === 'specialist' ? bot.visibility : 'private',
+      });
+      await upsertBot({
+        ...bot,
+        memory: binding,
+        updatedAt: Date.now(),
+        revision: bot.revision + 1,
+      });
+    } catch (error) {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : t('bot.memory.createFailed', 'Could not create memory repository.')
+      );
+    } finally {
+      setCreatingBotMemory(false);
+    }
+  }, [bot, creatingBotMemory, currentWorkspaceId, isOwner, runtime, t, upsertBot]);
+
   const sidePanelTabs = useMemo<SessionSidePanelTabItem[]>(() => {
     const prefix = t('bot.thread.tabPrefix', 'Thread');
     return [
@@ -795,6 +883,16 @@ export function BotDetail({ botId }: BotDetailProps) {
               id: BOT_CONNECTORS_PANEL_TAB_ID,
               label: t('bot.triggers.headerLabel', 'Connectors'),
               kind: 'connectors' as const,
+              closeable: false,
+            },
+          ]
+        : []),
+      ...(showMemoryTab
+        ? [
+            {
+              id: BOT_MEMORY_PANEL_TAB_ID,
+              label: t('bot.memory.tabLabel', 'Memory'),
+              kind: 'memory' as const,
               closeable: false,
             },
           ]
@@ -823,11 +921,15 @@ export function BotDetail({ botId }: BotDetailProps) {
         closeable: true,
       })),
     ];
-  }, [isOwner, openedThreadTabs, panelSessions, t, viewerTabs]);
+  }, [isOwner, openedThreadTabs, panelSessions, showMemoryTab, t, viewerTabs]);
 
   const handleCloseSidePanelTab = useCallback(
     (tabId: string) => {
-      if (tabId === BOT_TASK_BOARD_PANEL_TAB_ID || tabId === BOT_CONNECTORS_PANEL_TAB_ID) {
+      if (
+        tabId === BOT_TASK_BOARD_PANEL_TAB_ID ||
+        tabId === BOT_CONNECTORS_PANEL_TAB_ID ||
+        tabId === BOT_MEMORY_PANEL_TAB_ID
+      ) {
         return;
       }
       const threadRoot = parseBotThreadPanelTabId(tabId);
@@ -1194,6 +1296,59 @@ export function BotDetail({ botId }: BotDetailProps) {
         </div>
       ) : null}
 
+      {showMemoryTab ? (
+        <div
+          data-testid="bot-memory-panel"
+          {...stylex.props(
+            styles.absoluteFill,
+            activePanelTabId !== BOT_MEMORY_PANEL_TAB_ID && styles.hidden
+          )}
+          aria-hidden={activePanelTabId !== BOT_MEMORY_PANEL_TAB_ID}
+        >
+          {botMemoryRepo ? (
+            <MemoryRepoBrowser
+              repo={botMemoryRepo}
+              machineId={memoryTargetMachineId}
+              machineOnline={memoryTargetMachineOnline}
+              machineLabel={memoryTargetMachineLabel}
+              compact
+              active={visible && activePanelTabId === BOT_MEMORY_PANEL_TAB_ID}
+            />
+          ) : isOwner ? (
+            <div {...stylex.props(styles.centerState)}>
+              <span {...stylex.props(styles.revokedIconTile)}>
+                <Brain size={20} aria-hidden="true" />
+              </span>
+              <div {...stylex.props(styles.centerTitle)}>
+                {t('bot.memory.emptyTitle', 'No memory linked yet')}
+              </div>
+              <div>
+                {t(
+                  'bot.memory.emptyBody',
+                  'Create a Lody Memory repository to store this Bot’s SOUL.md and persistent notes.'
+                )}
+              </div>
+              <Button
+                variant="primary"
+                size="small"
+                disabled={creatingBotMemory}
+                data-bot-memory-create=""
+                onClick={() => void handleCreateBotMemory()}
+              >
+                {creatingBotMemory ? <Spinner size="small" /> : null}
+                {t('bot.memory.createButton', 'Create memory')}
+              </Button>
+            </div>
+          ) : (
+            <div {...stylex.props(styles.centerState)}>
+              <div>
+                {t('bot.memory.notFound', 'This Bot’s memory repository is not available.')}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : null}
+
       {openedThreadTabs.map((threadTab) => {
         const isThreadActive = activeThreadRootId === threadTab.threadRootId;
         return (
@@ -1387,6 +1542,15 @@ export function BotDetail({ botId }: BotDetailProps) {
                       onClick={() => setActivePanelTabId(BOT_CONNECTORS_PANEL_TAB_ID)}
                     >
                       {t('bot.triggers.headerLabel', 'Connectors')}
+                    </Button>
+                  ) : null}
+                  {showMemoryTab ? (
+                    <Button
+                      size="small"
+                      variant={activePanelTabId === BOT_MEMORY_PANEL_TAB_ID ? 'primary' : 'ghost'}
+                      onClick={() => setActivePanelTabId(BOT_MEMORY_PANEL_TAB_ID)}
+                    >
+                      {t('bot.memory.tabLabel', 'Memory')}
                     </Button>
                   ) : null}
                   {activeThreadRootId ? (

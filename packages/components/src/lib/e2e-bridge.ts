@@ -20,6 +20,7 @@ import {
   type BotWorkItemDoc,
   type LocalProjectId,
   type MachineId,
+  type MemoryBinding,
   type SessionId,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -36,6 +37,7 @@ import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runti
 import { roostHistoryFeatureEnabledAtom } from '@/atoms/settings';
 import { settingsDialogOpenAtom, userAtom } from '@/atoms';
 import { createBotSession } from '@/components/bot/bot-session-lifecycle';
+import { createBotMemoryRepo } from '@/hooks/use-memory-catalog';
 import { prepareAndWriteLocalProject } from '@/lib/local-project-import';
 import { createSessionSubmission } from '@/lib/session-submission';
 import { peekWorkspaceCatalog } from '@/lib/workspace-catalog-room';
@@ -65,8 +67,9 @@ export type SeedBotInput = {
   agentConfigId?: string;
   machineId?: string;
   ownerUserId?: string;
-  tone?: string;
-  instructions?: string;
+  soul?: string;
+  memory?: MemoryBinding | null;
+  skipMemory?: boolean;
   description?: string;
   visibility?: BotVisibility;
   createSession?: boolean;
@@ -107,8 +110,7 @@ export type E2eBridgeBotSummary = {
   activeSessionId: string;
   visibility: BotVisibility;
   machineId: string;
-  tone: string | null;
-  instructions: string | null;
+  memory: MemoryBinding | null;
 };
 
 export type E2eBridgeState = {
@@ -219,8 +221,7 @@ export function E2eBridgeMount() {
             activeSessionId: bot.activeSessionId,
             visibility: bot.visibility,
             machineId: bot.machineId,
-            tone: bot.tone ?? null,
-            instructions: bot.instructions ?? null,
+            memory: bot.memory ?? null,
           })
         );
         return {
@@ -330,6 +331,25 @@ export function E2eBridgeMount() {
           activeSessionId = (input.activeSessionId?.trim() ||
             `e2e-bot-session-${crypto.randomUUID()}`) as SessionId;
         }
+        let memory: MemoryBinding | undefined;
+        if (input.memory) {
+          memory = input.memory;
+        } else if (input.memory !== null && !input.skipMemory && runtime.workspaceId) {
+          try {
+            const createdMemory = await createBotMemoryRepo({
+              runtime,
+              workspaceId: runtime.workspaceId,
+              machineId,
+              name,
+              ...(input.soul !== undefined ? { soul: input.soul } : {}),
+              ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
+            });
+            memory = createdMemory.binding;
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error(`E2E bridge: failed to create Bot memory repository: ${detail}`);
+          }
+        }
         const now = Date.now();
         const bot: WorkspaceBot = {
           v: WORKSPACE_BOT_VERSION,
@@ -344,8 +364,7 @@ export function E2eBridgeMount() {
           ...(requestedAgentConfigId
             ? { agentConfigId: requestedAgentConfigId as AgentConfigId }
             : {}),
-          ...(input.tone?.trim() ? { tone: input.tone.trim() } : {}),
-          ...(input.instructions?.trim() ? { instructions: input.instructions.trim() } : {}),
+          ...(memory ? { memory } : {}),
           createdAt: now,
           updatedAt: now,
           revision: 1,

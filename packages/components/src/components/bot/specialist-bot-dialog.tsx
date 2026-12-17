@@ -1,13 +1,17 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  DEFAULT_BOT_SOUL_TONE,
+  MEMORY_SOUL_FILE,
+  buildDefaultSoulMarkdown,
   createSpecialistBotId,
-  DEFAULT_BOT_TONE,
   getBotAgentProviderLabel,
+  isLodyMemoryBinding,
   isSupportedBotAgentConfig,
   type BotId,
   type BotVisibility,
   type MachineId,
   type McpServerId,
+  type MemoryBinding,
   type WorkspaceBot,
 } from '@lody/shared';
 import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
@@ -37,6 +41,16 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
+import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  createBotMemoryRepo,
+  resolveMemoryRepoTargetMachineId,
+  useMemoryRepoActions,
+  useMemoryRepos,
+} from '@/hooks/use-memory-catalog';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useProjectSkills } from '@/hooks/use-project-skills';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -46,9 +60,9 @@ import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
 import {
   BotAvatarPicker,
-  BotBehaviorFields,
   BotMachineAgentPicker,
   BotPreviewBanner,
+  BotSoulField,
   BotWizardProgress,
   botFormStyles,
   buildBotMachineOptions,
@@ -294,6 +308,11 @@ const styles = stylex.create({
     lineHeight: '1.45',
     color: colors.secondaryLabel,
   },
+  soulTextarea: {
+    minHeight: 140,
+    maxHeight: 280,
+    resize: 'vertical',
+  },
   identityRow: {
     display: 'flex',
     alignItems: 'flex-start',
@@ -500,9 +519,9 @@ const styles = stylex.create({
 type SpecialistBotTab = 'general' | 'tools';
 type CreateWizardStep = 1 | 2 | 3;
 
-const SPECIALIST_BEHAVIOR_DATA_ATTRS = {
-  tone: 'data-specialist-tone-input',
-  instructions: 'data-specialist-instructions-input',
+const SPECIALIST_SOUL_DATA_ATTRS = {
+  input: 'data-specialist-soul-input',
+  reset: 'data-specialist-soul-reset',
 } as const;
 
 const SPECIALIST_PICKER_DATA_ATTRS = {
@@ -597,14 +616,23 @@ export function SpecialistBotDialog({
 }: SpecialistBotDialogProps) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const onlineMachineIds = useOnlineMachineIds();
   const userId = useWorkspaceLocalAccountId();
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
   const { servers: workspaceMcpServers } = useWorkspaceCatalog();
+  const { repos: memoryRepos } = useMemoryRepos();
+  const { readFile, writeFile } = useMemoryRepoActions();
   const { createSession, updateSessionMetadata, archiveSession } = useSessionActions();
   const { upsert: upsertBot } = useWorkspaceBotActions();
-  const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
+  const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
+  const defaultSoul = useMemo(
+    () => buildDefaultSoulMarkdown({ name: '', tone: defaultSoulTone }),
+    [defaultSoulTone]
+  );
 
   const supportedBotAgentConfigs = useMemo(
     () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
@@ -637,8 +665,12 @@ export function SpecialistBotDialog({
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [tone, setTone] = useState(defaultToneText);
-  const [instructions, setInstructions] = useState('');
+  const [soul, setSoul] = useState(defaultSoul);
+  const [initialLoadedSoul, setInitialLoadedSoul] = useState<string | null>(null);
+  const [soulLoading, setSoulLoading] = useState(false);
+  const [soulLoaded, setSoulLoaded] = useState(false);
+  const [soulUnavailable, setSoulUnavailable] = useState(false);
+  const [memoryBinding, setMemoryBinding] = useState<MemoryBinding | undefined>(undefined);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [visibility, setVisibility] = useState<BotVisibility>('private');
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
@@ -646,15 +678,74 @@ export function SpecialistBotDialog({
   const [customSkillInput, setCustomSkillInput] = useState('');
   const [saving, setSaving] = useState(false);
   const initializedKeyRef = useRef<string | null>(null);
+  const soulLoadGenRef = useRef(0);
+  const loadedMemoryIdRef = useRef<string | null>(null);
+
+  const effectiveOnlineMachineIds = useMemo(() => {
+    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
+    const next = new Set(onlineMachineIds);
+    next.add(localMachineId);
+    return next;
+  }, [localMachineId, onlineMachineIds]);
+
+  const preferredBotMachineId =
+    mode === 'edit'
+      ? (editBot?.machineId ?? selectedMachineId)
+      : (selectedMachineId ?? machineCandidates[0]?.id ?? null);
+  const selectedMemoryId = isLodyMemoryBinding(memoryBinding) ? memoryBinding.memoryId : null;
+  const hasExternalMemoryBinding = memoryBinding != null && selectedMemoryId === null;
+  const selectedMemoryRepo = useMemo(
+    () =>
+      selectedMemoryId ? (memoryRepos.find((repo) => repo.id === selectedMemoryId) ?? null) : null,
+    [memoryRepos, selectedMemoryId]
+  );
+  const memoryTargetMachineId = useMemo(() => {
+    if (!selectedMemoryId) return null;
+    if (selectedMemoryRepo) {
+      return resolveMemoryRepoTargetMachineId(selectedMemoryRepo, {
+        localMachineId,
+        preferredMachineId: preferredBotMachineId,
+        onlineMachineIds: effectiveOnlineMachineIds,
+      });
+    }
+    return preferredBotMachineId;
+  }, [
+    effectiveOnlineMachineIds,
+    localMachineId,
+    preferredBotMachineId,
+    selectedMemoryId,
+    selectedMemoryRepo,
+  ]);
+  const memoryTargetMachineStatus = useMachineOnlineStatus(memoryTargetMachineId);
+  const memoryTargetMachineOffline =
+    memoryTargetMachineId !== null &&
+    memoryTargetMachineId !== localMachineId &&
+    memoryTargetMachineStatus === 'offline';
+
+  const editDefaultSoul = useMemo(
+    () =>
+      mode === 'edit' && editBot
+        ? buildDefaultSoulMarkdown({
+            name: editBot.name,
+            role: editBot.description,
+            tone: defaultSoulTone,
+          })
+        : defaultSoul,
+    [defaultSoul, defaultSoulTone, editBot, mode]
+  );
 
   useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null;
+      soulLoadGenRef.current += 1;
+      loadedMemoryIdRef.current = null;
       return;
     }
     const initKey = `${mode}:${editBot?.id ?? 'new'}`;
     if (initializedKeyRef.current === initKey) return;
     initializedKeyRef.current = initKey;
+    soulLoadGenRef.current += 1;
+    loadedMemoryIdRef.current = null;
 
     setActiveTab('general');
     setCreateStep(1);
@@ -664,8 +755,28 @@ export function SpecialistBotDialog({
     if (mode === 'edit' && editBot) {
       setName(editBot.name);
       setDescription(editBot.description ?? '');
-      setTone(editBot.tone?.trim() || defaultToneText);
-      setInstructions(editBot.instructions ?? '');
+      setMemoryBinding(editBot.memory);
+      setInitialLoadedSoul(null);
+      setSoulLoaded(false);
+      if (isLodyMemoryBinding(editBot.memory)) {
+        setSoul('');
+        setSoulLoading(true);
+        setSoulUnavailable(false);
+      } else if (editBot.memory) {
+        setSoul('');
+        setSoulLoading(false);
+        setSoulUnavailable(true);
+      } else {
+        setSoul(
+          buildDefaultSoulMarkdown({
+            name: editBot.name,
+            role: editBot.description,
+            tone: defaultSoulTone,
+          })
+        );
+        setSoulLoading(false);
+        setSoulUnavailable(false);
+      }
       setAvatarUrl(editBot.avatarUrl ?? null);
       setVisibility(editBot.visibility);
       setSelectedMachineId(editBot.machineId ?? null);
@@ -675,8 +786,12 @@ export function SpecialistBotDialog({
     } else {
       setName('');
       setDescription('');
-      setTone(defaultToneText);
-      setInstructions('');
+      setMemoryBinding(undefined);
+      setSoul(defaultSoul);
+      setInitialLoadedSoul(null);
+      setSoulLoading(false);
+      setSoulLoaded(false);
+      setSoulUnavailable(false);
       setAvatarUrl(null);
       setVisibility('private');
       const defaultMachineCandidate =
@@ -694,7 +809,8 @@ export function SpecialistBotDialog({
     }
   }, [
     agentsByMachine,
-    defaultToneText,
+    defaultSoul,
+    defaultSoulTone,
     editBot,
     machineCandidates,
     mode,
@@ -702,6 +818,85 @@ export function SpecialistBotDialog({
     preferredMachineId,
     setSelectedAgentId,
     setSelectedMachineId,
+  ]);
+
+  useEffect(() => {
+    if (!open || mode !== 'edit') return;
+    if (!selectedMemoryId) {
+      soulLoadGenRef.current += 1;
+      loadedMemoryIdRef.current = null;
+      setSoulLoading(false);
+      setSoulLoaded(false);
+      setInitialLoadedSoul(null);
+      if (hasExternalMemoryBinding) {
+        setSoul('');
+        setSoulUnavailable(true);
+      } else {
+        setSoulUnavailable(false);
+      }
+      return;
+    }
+    if (loadedMemoryIdRef.current === selectedMemoryId) {
+      return;
+    }
+    if (!memoryTargetMachineId || memoryTargetMachineOffline) {
+      soulLoadGenRef.current += 1;
+      setSoul('');
+      setInitialLoadedSoul(null);
+      setSoulLoading(false);
+      setSoulLoaded(false);
+      setSoulUnavailable(true);
+      return;
+    }
+    let cancelled = false;
+    const gen = ++soulLoadGenRef.current;
+    setSoul('');
+    setInitialLoadedSoul(null);
+    setSoulLoading(true);
+    setSoulLoaded(false);
+    setSoulUnavailable(false);
+    void readFile(memoryTargetMachineId, { memoryId: selectedMemoryId, path: MEMORY_SOUL_FILE })
+      .then((response) => {
+        if (cancelled || soulLoadGenRef.current !== gen) return;
+        setSoulLoading(false);
+        if (response.ok && response.file) {
+          loadedMemoryIdRef.current = selectedMemoryId;
+          setSoul(response.file.content);
+          setInitialLoadedSoul(response.file.content);
+          setSoulLoaded(true);
+          setSoulUnavailable(false);
+        } else if (response.errorCode === 'not_found') {
+          loadedMemoryIdRef.current = selectedMemoryId;
+          setSoul('');
+          setInitialLoadedSoul('');
+          setSoulLoaded(true);
+          setSoulUnavailable(false);
+        } else {
+          setSoul('');
+          setInitialLoadedSoul(null);
+          setSoulLoaded(false);
+          setSoulUnavailable(true);
+        }
+      })
+      .catch(() => {
+        if (cancelled || soulLoadGenRef.current !== gen) return;
+        setSoulLoading(false);
+        setSoul('');
+        setInitialLoadedSoul(null);
+        setSoulLoaded(false);
+        setSoulUnavailable(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    hasExternalMemoryBinding,
+    memoryTargetMachineId,
+    memoryTargetMachineOffline,
+    mode,
+    open,
+    readFile,
+    selectedMemoryId,
   ]);
 
   const skillsSource = useMemo(
@@ -731,10 +926,43 @@ export function SpecialistBotDialog({
   }, [machineSkills.groups]);
 
   const applyPreset = (preset: SpecialistBotPreset) => {
+    const presetName = t(preset.nameKey, preset.defaultName);
+    const presetDesc = t(preset.descKey, preset.defaultDesc);
+    const presetInstructions = t(preset.instructionsKey, preset.defaultInstructions);
     setSelectedPresetId(preset.id);
-    setName(t(preset.nameKey, preset.defaultName));
-    setDescription(t(preset.descKey, preset.defaultDesc));
-    setInstructions(t(preset.instructionsKey, preset.defaultInstructions));
+    setName(presetName);
+    setDescription(presetDesc);
+    setSoul(
+      buildDefaultSoulMarkdown({
+        name: presetName,
+        role: presetDesc,
+        tone: defaultSoulTone,
+        instructions: presetInstructions,
+      })
+    );
+  };
+
+  const handleCreateMemory = async (repoName: string) => {
+    if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+      throw new Error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
+    }
+    if (!preferredBotMachineId) {
+      throw new Error(
+        t(
+          'bot.specialist.noLodyAgent',
+          'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
+        )
+      );
+    }
+    const { binding } = await createBotMemoryRepo({
+      runtime,
+      workspaceId,
+      machineId: preferredBotMachineId,
+      name: repoName,
+      soul: mode === 'create' || (!soulLoading && !soulUnavailable) ? soul : undefined,
+      visibility,
+    });
+    setMemoryBinding(binding);
   };
 
   const toggleMcp = (serverId: McpServerId) => {
@@ -781,6 +1009,44 @@ export function SpecialistBotDialog({
     setSaving(true);
     try {
       if (mode === 'edit' && editBot) {
+        let finalMemoryBinding = memoryBinding;
+        if (!finalMemoryBinding) {
+          if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+            throw new Error(
+              t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.')
+            );
+          }
+          const createdMemory = await createBotMemoryRepo({
+            runtime,
+            workspaceId,
+            machineId: editBot.machineId,
+            name: cleanName,
+            description: description.trim() || undefined,
+            soul,
+            visibility,
+          });
+          finalMemoryBinding = createdMemory.binding;
+        } else if (
+          soulLoaded &&
+          initialLoadedSoul !== null &&
+          soul !== initialLoadedSoul &&
+          isLodyMemoryBinding(finalMemoryBinding) &&
+          memoryTargetMachineId &&
+          !memoryTargetMachineOffline
+        ) {
+          const writeRes = await writeFile(memoryTargetMachineId, {
+            memoryId: finalMemoryBinding.memoryId,
+            path: MEMORY_SOUL_FILE,
+            content: soul,
+          });
+          if (!writeRes.ok) {
+            throw new Error(
+              writeRes.error || t('bot.memory.soulSaveFailed', 'Could not save SOUL.md.')
+            );
+          }
+          setInitialLoadedSoul(soul);
+        }
+
         await saveBotProfileAndTitle({
           bot: editBot,
           patch: {
@@ -788,8 +1054,7 @@ export function SpecialistBotDialog({
             description: description.trim() || undefined,
             avatarUrl: avatarUrl ?? undefined,
             visibility,
-            tone: tone.trim() || undefined,
-            instructions: instructions.trim() || undefined,
+            memory: finalMemoryBinding,
             mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
             skillNames: skillNames.length > 0 ? skillNames : undefined,
           },
@@ -820,6 +1085,23 @@ export function SpecialistBotDialog({
         return;
       }
 
+      let finalMemoryBinding = memoryBinding;
+      if (!finalMemoryBinding) {
+        if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+          throw new Error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
+        }
+        const createdMemory = await createBotMemoryRepo({
+          runtime,
+          workspaceId,
+          machineId: candidate.id,
+          name: cleanName,
+          description: description.trim() || undefined,
+          soul,
+          visibility,
+        });
+        finalMemoryBinding = createdMemory.binding;
+      }
+
       const botId = createSpecialistBotId(userId, uuid());
       const created = await createBotSession(createSession, {
         userId,
@@ -842,8 +1124,7 @@ export function SpecialistBotDialog({
         activeSessionId: created.sessionId,
         machineId: candidate.id,
         agentConfigId: selectedAgent.id,
-        ...(tone.trim() ? { tone: tone.trim() } : {}),
-        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+        memory: finalMemoryBinding,
         ...(mcpServerIds.length > 0 ? { mcpServerIds } : {}),
         ...(skillNames.length > 0 ? { skillNames } : {}),
         createdAt: now,
@@ -1007,25 +1288,65 @@ export function SpecialistBotDialog({
     </div>
   );
 
+  const usingExistingMemoryInCreate = mode === 'create' && memoryBinding != null;
+  const soulDisabled = usingExistingMemoryInCreate || (mode === 'edit' && soulUnavailable);
+
   const renderBehaviorFields = () => (
-    <div {...stylex.props(styles.sectionCard)}>
-      <BotBehaviorFields
-        tone={tone}
-        onToneChange={setTone}
-        instructions={instructions}
-        onInstructionsChange={setInstructions}
-        defaultToneText={defaultToneText}
-        density="compact"
-        toneRows={mode === 'create' ? 3 : 2}
-        instructionsRows={mode === 'create' ? 5 : 3}
-        instructionsPlaceholder={t(
-          'bot.specialist.promptPlaceholder',
-          'Describe workflow rules, reporting style, or guardrails for this Bot…'
-        )}
-        showInstructionsHint={false}
-        dataAttrs={SPECIALIST_BEHAVIOR_DATA_ATTRS}
-      />
-    </div>
+    <>
+      <div {...stylex.props(styles.sectionCard)}>
+        <BotSoulField
+          id="specialist-bot-soul"
+          value={soul}
+          onChange={setSoul}
+          defaultSoul={editDefaultSoul}
+          density="compact"
+          rows={mode === 'create' ? 7 : 6}
+          disabled={soulDisabled}
+          loading={mode === 'edit' && soulLoading}
+          textareaXstyle={styles.soulTextarea}
+          dataAttrs={SPECIALIST_SOUL_DATA_ATTRS}
+        />
+        {usingExistingMemoryInCreate ? (
+          <span {...stylex.props(styles.sectionHint)}>
+            {t(
+              'bot.memory.sharedSoulCreateHint',
+              'This Bot will use the selected repository’s existing SOUL.md. You can edit it after creating the Bot.'
+            )}
+          </span>
+        ) : mode === 'edit' && soulUnavailable ? (
+          <span {...stylex.props(styles.sectionHint)}>
+            {t(
+              'bot.memory.soulUnavailable',
+              'SOUL.md is unavailable while the host machine is offline or unreachable.'
+            )}
+          </span>
+        ) : null}
+      </div>
+
+      <div {...stylex.props(styles.sectionCard)}>
+        <div {...stylex.props(styles.sectionHeader)}>
+          <span {...stylex.props(styles.sectionTitle)}>
+            {t('bot.memory.sectionTitle', 'Memory')}
+          </span>
+          <span {...stylex.props(styles.sectionHint)}>
+            {mode === 'create'
+              ? t(
+                  'bot.memory.createHint',
+                  'Leave unselected to create a dedicated Lody Memory repository with this SOUL.md, or pick an existing one to share.'
+                )
+              : t('bot.memory.editHint', 'Choose the Lody Memory repository mounted to this Bot.')}
+          </span>
+        </div>
+        <MemoryBindingPicker
+          value={memoryBinding}
+          onChange={setMemoryBinding}
+          allowClear
+          machineId={preferredBotMachineId}
+          disabled={saving}
+          onCreateNew={handleCreateMemory}
+        />
+      </div>
+    </>
   );
 
   const renderToolsSections = () => (

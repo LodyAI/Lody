@@ -21,6 +21,7 @@ import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
  */
 export const BOT_TASK_BOARD_PANEL_TAB_ID = 'bot-task-board';
 export const BOT_CONNECTORS_PANEL_TAB_ID = 'bot-connectors';
+export const BOT_MEMORY_PANEL_TAB_ID = 'bot-memory';
 
 /**
  * Conversations opened from the board into the coordinator's right panel. They

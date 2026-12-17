@@ -200,7 +200,9 @@ export function registerMemoryTools(deps: MemoryToolsDeps): void {
         result: memoryErrorResult('unavailable', 'Memory repository service is unavailable'),
       };
     }
-    const binding = daemon.readSessionMemoryBinding?.(ctx.sessionId as SessionId);
+    const binding =
+      daemon.readSessionMemoryBinding?.(ctx.sessionId as SessionId) ??
+      ctx.frozenInvocation?.botMemory;
     if (!isLodyMemoryBinding(binding)) {
       return {
         ok: false,

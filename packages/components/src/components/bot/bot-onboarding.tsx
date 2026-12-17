@@ -1,7 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   DEFAULT_BOT_NAME,
-  DEFAULT_BOT_TONE,
+  DEFAULT_BOT_SOUL_TONE,
+  buildDefaultSoulMarkdown,
   derivePrimaryBotId,
   isSupportedBotAgentConfig,
   type AgentConfigMeta,
@@ -19,6 +20,8 @@ import { ArrowLeft, ArrowRight, Pencil, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { createBotMemoryRepo } from '@/hooks/use-memory-catalog';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -28,9 +31,9 @@ import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
 import {
   BotAvatarPicker,
-  BotBehaviorFields,
   BotMachineAgentPicker,
   BotPreviewBanner,
+  BotSoulField,
   BotWizardProgress,
   buildBotMachineOptions,
   useBotMachineAgentOptions,
@@ -135,8 +138,8 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   promptTextarea: {
-    minHeight: 84,
-    maxHeight: 200,
+    minHeight: 140,
+    maxHeight: 260,
   },
   footer: {
     display: 'flex',
@@ -161,10 +164,9 @@ const AVATAR_DATA_ATTRS = {
   reset: 'data-bot-onboarding-avatar-reset',
 } as const;
 
-const BEHAVIOR_DATA_ATTRS = {
-  tone: 'data-bot-onboarding-tone',
-  toneReset: 'data-bot-onboarding-tone-reset',
-  instructions: 'data-bot-onboarding-instructions',
+const SOUL_DATA_ATTRS = {
+  input: 'data-bot-onboarding-soul',
+  reset: 'data-bot-onboarding-soul-reset',
 } as const;
 
 const PICKER_DATA_ATTRS = {
@@ -176,7 +178,7 @@ const PICKER_DATA_ATTRS = {
 
 /**
  * Pure presentation + interaction surface for the 2-step Bot onboarding flow.
- * Step 1 configures the Bot's name (default "Lody"), speaking tone, and optional working instructions.
+ * Step 1 configures the Bot's name (default "Lody") and `SOUL.md`.
  * Step 2 picks the host machine and a supported Bot agent config (Lody Agent or Pi).
  */
 export function BotOnboardingView({
@@ -192,20 +194,22 @@ export function BotOnboardingView({
   onOpenLodyAgentSettings?: () => void;
   onComplete: (params: {
     name: string;
-    tone: string;
-    instructions: string;
+    soul: string;
     avatarUrl?: string;
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
   }) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
-  const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
+  const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
+  const defaultSoul = useMemo(
+    () => buildDefaultSoulMarkdown({ name: DEFAULT_BOT_NAME, tone: defaultSoulTone }),
+    [defaultSoulTone]
+  );
   const [step, setStep] = useState<1 | 2>(1);
   const [botName, setBotName] = useState(DEFAULT_BOT_NAME);
   const [editingName, setEditingName] = useState(false);
-  const [tone, setTone] = useState(defaultToneText);
-  const [instructions, setInstructions] = useState('');
+  const [soul, setSoul] = useState(defaultSoul);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -294,16 +298,14 @@ export function BotOnboardingView({
               </div>
             </div>
 
-            <BotBehaviorFields
-              tone={tone}
-              onToneChange={setTone}
-              instructions={instructions}
-              onInstructionsChange={setInstructions}
-              defaultToneText={defaultToneText}
-              toneId="bot-onboarding-tone"
-              instructionsId="bot-onboarding-instructions"
+            <BotSoulField
+              value={soul}
+              onChange={setSoul}
+              defaultSoul={defaultSoul}
+              id="bot-onboarding-soul"
+              rows={6}
               textareaXstyle={styles.promptTextarea}
-              dataAttrs={BEHAVIOR_DATA_ATTRS}
+              dataAttrs={SOUL_DATA_ATTRS}
             />
 
             <div {...stylex.props(styles.footer)}>
@@ -364,8 +366,7 @@ export function BotOnboardingView({
                   if (!selectedMachineId || !selectedAgentConfig) return;
                   void onComplete({
                     name: effectiveName,
-                    tone: tone.trim(),
-                    instructions: instructions.trim(),
+                    soul,
                     ...(avatarUrl ? { avatarUrl } : {}),
                     machineId: selectedMachineId,
                     agentConfig: selectedAgentConfig,
@@ -404,6 +405,7 @@ export function BotOnboarding({
   const { openSettings } = useOpenSettings();
   const userId = useWorkspaceLocalAccountId();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
@@ -423,22 +425,32 @@ export function BotOnboarding({
 
   const handleComplete = async ({
     name,
-    tone,
-    instructions,
+    soul,
     avatarUrl,
     machineId,
     agentConfig,
   }: {
     name: string;
-    tone: string;
-    instructions: string;
+    soul: string;
     avatarUrl?: string;
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
   }) => {
     if (submitting || !userId || !workspaceId) return;
+    if (!runtime || runtime.workspaceId !== workspaceId) {
+      toast.error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
+      return;
+    }
     setSubmitting(true);
     try {
+      const { binding } = await createBotMemoryRepo({
+        runtime,
+        workspaceId,
+        machineId,
+        name,
+        soul,
+        visibility: 'private',
+      });
       const botId = derivePrimaryBotId(workspaceId, userId);
       const created = await createBotSession(createSession, {
         userId,
@@ -460,8 +472,7 @@ export function BotOnboarding({
         activeSessionId: created.sessionId,
         machineId,
         agentConfigId: agentConfig.id,
-        ...(tone.trim() ? { tone: tone.trim() } : {}),
-        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+        memory: binding,
         createdAt: now,
         updatedAt: now,
         revision: 1,

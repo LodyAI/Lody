@@ -7,6 +7,7 @@ import {
   isLocalOnlyMemoryProvider,
 } from '../src/memory-provider';
 import {
+  DEFAULT_BOT_SOUL_TONE,
   DEFAULT_MEMORY_INDEX_CONTENT,
   LODY_MEMORY_PROVIDER_ID,
   MEMORY_FILE_MAX_BYTES,
@@ -185,7 +186,9 @@ describe('memory-repo contracts', () => {
   });
 
   it('formats default soul markdown and escaped, bounded prompt context', () => {
-    expect(buildDefaultSoulMarkdown()).toBe('# Soul\n\n## Identity & Voice\n');
+    expect(buildDefaultSoulMarkdown()).toBe(
+      `# Soul\n\n## Identity & Voice\n\n${DEFAULT_BOT_SOUL_TONE}\n`
+    );
     expect(
       buildDefaultSoulMarkdown({
         name: 'Release Bot',

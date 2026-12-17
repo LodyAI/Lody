@@ -5372,5 +5372,82 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         file: { path: 'shared.md', content: 'team note' },
       });
     });
+
+    it('falls back to verifiedBot.memory when the live session binding is unset, except in collab_request', async () => {
+      const memoryRepos = createMemoryRepoService();
+      const created = await memoryRepos.handleRpc(
+        {
+          action: 'createRepo',
+          workspaceId,
+          id: 'bot-fallback-mem',
+          name: 'Bot Fallback Memory',
+          visibility: 'private',
+          storageKind: 'local',
+        },
+        ownerUserId
+      );
+      expect(created.ok).toBe(true);
+      await memoryRepos.writeFile('bot-fallback-mem', ownerUserId, 'notes.md', 'bot default note');
+
+      const botId = derivePrimaryBotId(workspaceId, ownerUserId);
+      const botSessionId = 'sess-bot-memory-fallback' as SessionId;
+      const flockHandle = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      writeWorkspaceBotToFlock(flockHandle.flock, {
+        v: WORKSPACE_BOT_VERSION,
+        id: botId,
+        kind: 'primary',
+        ownerUserId,
+        visibility: 'workspace',
+        name: 'Primary Bot',
+        machineId,
+        activeSessionId: botSessionId,
+        memory: { providerId: 'lody-memory', memoryId: 'bot-fallback-mem' },
+        createdAt: 1,
+        updatedAt: 1,
+        revision: 1,
+      });
+      await manager.repo.upsertDocMeta(getSessionRoomId(botSessionId), {
+        id: botSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId },
+      });
+
+      const readResult = await call(
+        MEMORY_READ_TOOL_NAME,
+        { path: 'notes.md' },
+        withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+        botSessionId
+      );
+      expect(readResult.isError).not.toBe(true);
+      expect(parseToolJson(readResult)).toMatchObject({
+        memoryId: 'bot-fallback-mem',
+        file: { path: 'notes.md', content: 'bot default note' },
+      });
+
+      const collabSessionId = 'sess-bot-memory-fallback-collab' as SessionId;
+      await manager.repo.upsertDocMeta(getSessionRoomId(collabSessionId), {
+        id: collabSessionId,
+        machineId,
+        userId: ownerUserId,
+        status: { type: 'idle' },
+        isArchived: false,
+        createdAt: '2026-12-06T00:00:00.000Z',
+        bot: { version: 1, botId, contextKind: 'collab_request', contextKey: 'collab:fallback-1' },
+      });
+      await expect(
+        call(
+          MEMORY_READ_TOOL_NAME,
+          { path: 'notes.md' },
+          withMemoryDaemon(memoryRepos, ownerUserId, undefined),
+          collabSessionId
+        )
+      ).rejects.toThrow(
+        'Tool "lody_memory_read" is not permitted in an isolated collaboration request context'
+      );
+    });
   });
 });

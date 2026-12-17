@@ -57,19 +57,55 @@ Lody Memory replaces a Bot's separate `tone` and `instructions` fields with
 
 ## Status and evidence
 
-- **Implemented in Phase 0**:
-  - Explicit `undefined` override stripping and cleared `memory` overrides for
-    background Bot turns in
-    [`bot-turn-enqueue.ts`](../apps/cli/src/bot/bot-turn-enqueue.ts),
-    [`bot-collab-request-service.ts`](../apps/cli/src/bot/bot-collab-request-service.ts),
-    [`card-actions.ts`](../apps/cli/src/automations/connectors/card-actions.ts),
-    [`connection-runtime.ts`](../apps/cli/src/automations/connectors/connection-runtime.ts),
-    and [`service.ts`](../apps/cli/src/automations/connectors/service.ts).
-  - Cloned spawn environment and memory variable clearing in
+- **Implemented**:
+  - **Isolation & safety**: explicit `undefined` override stripping in
+    [`bot-turn-enqueue.ts`](../apps/cli/src/bot/bot-turn-enqueue.ts), cloned ACP
+    spawn env and provider variable clearing in
     [`memory-providers.ts`](../apps/cli/src/lib/memory-providers.ts) and
-    [`session.ts`](../apps/cli/src/session/session.ts).
-  - Unconditional `memories` exclusion in
-    [`file-preview-path-policy.ts`](../packages/shared/src/node/file-preview-path-policy.ts).
-- **Planned (subsequent phases)**: shared `memory-repo` schema and RPC,
-  `cloudMemory` platform capability and port, local backend, built-in
-  `lody_memory_*` MCP tools, `SOUL.md` migration, and Settings/Bot UI.
+    [`session.ts`](../apps/cli/src/session/session.ts), unconditional `memories`
+    exclusion in
+    [`file-preview-path-policy.ts`](../packages/shared/src/node/file-preview-path-policy.ts),
+    and `memory: undefined` enforcement for `collab_request` in
+    [`bot-collab-request-service.ts`](../apps/cli/src/bot/bot-collab-request-service.ts).
+  - **Contracts & cloud port seam**: vendor-neutral DTOs in
+    [`memory-storage.ts`](../packages/cloud-api/src/memory-storage.ts),
+    `cloudMemory` capability and `CloudPort.memoryStorage` (`null` in local and
+    encrypted runtime compositions) in
+    [`capabilities.ts`](../packages/platform/src/capabilities.ts) and
+    [`cloud-port.ts`](../packages/platform/src/cloud-port.ts), shared
+    [`memory-repo.ts`](../packages/shared/src/memory-repo.ts), `lody-memory`
+    provider descriptor, Workspace Flock `memoryRepo` family, `memoryProviders`
+    protocol version `5`, and `machine/memory-repo` RPC (`ownerOnly: true` in
+    E2EE).
+  - **Storage, service & MCP tools**: local Git-backed
+    [`local-backend.ts`](../apps/cli/src/memory/local-backend.ts),
+    [`service.ts`](../apps/cli/src/memory/service.ts),
+    [`apps/cli/src/memory/AGENTS.md`](../apps/cli/src/memory/AGENTS.md), and the
+    six `lody_memory_*` tools in
+    [`memory-tools.ts`](../apps/cli/src/mcp/memory-tools.ts) (gated by
+    `x-lody-mcp-memory` / `LODY_MCP_MEMORY` and rejected for `collab_request` in
+    [`bot-tools-policy.ts`](../apps/cli/src/bot/bot-tools-policy.ts) and
+    [`daemon-session-tools.ts`](../apps/cli/src/mcp/daemon-session-tools.ts)).
+  - **`SOUL.md` migration & prompt bootstrap**: single `memory?: MemoryBinding`
+    replacing `tone`/`instructions` in
+    [`workspace-bot.ts`](../packages/shared/src/workspace-bot.ts), layered
+    `Identity` / `Soul` / `Mounted Memory` prompt construction (omitting `Soul`
+    and `Mounted Memory` for `collab_request`, plus capability-gated injection
+    for ordinary `AgentRole` sessions) in
+    [`bot-system-prompt.ts`](../apps/cli/src/bot/bot-system-prompt.ts) and
+    [`bot-catalog.ts`](../apps/cli/src/bot/bot-catalog.ts), and effective-memory
+    retirement comparison in
+    [`session-execution-service.ts`](../apps/cli/src/session/session-execution-service.ts).
+  - **UI**: [`use-memory-catalog.ts`](../packages/components/src/hooks/use-memory-catalog.ts),
+    [`memory-repo-browser.tsx`](../packages/components/src/components/memory/memory-repo-browser.tsx),
+    [`memory-binding-picker.tsx`](../packages/components/src/components/memory/memory-binding-picker.tsx),
+    [`lody-memory-section.tsx`](../packages/components/src/components/settings/lody-memory-section.tsx),
+    `RoleMemoryPicker` integration in
+    [`memory-setting.tsx`](../packages/components/src/components/settings/memory-setting.tsx),
+    Bot `SOUL.md` forms, and the Bot side-panel Memory tab in
+    [`bot-detail.tsx`](../packages/components/src/components/bot/bot-detail.tsx).
+- **Outside this repository / follow-up**: the concrete cloud storage adapter
+  implementing `CloudMemoryStoragePort` and tenant/token management live in the
+  private cloud composition; local open-source builds verify the port contract
+  only against an in-memory fake. Scheduled memory consolidation templates and
+  optional local read-through caching for cloud repositories remain future work.

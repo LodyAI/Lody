@@ -11,6 +11,7 @@ import {
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isBotSession,
+  isLodyMemoryBinding,
   listWorkspaceBots,
   normalizeBotWorkItemsMap,
   readAllWorkspaceBotRequestsFromFlock,
@@ -38,6 +39,7 @@ import {
   type BotTriggerDoc,
   type BotWorkItemDoc,
   type McpServerId,
+  type MemoryBinding,
   type SessionId,
   type SessionMeta,
   type WorkspaceBot,
@@ -49,7 +51,11 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
-import { resolveBotSystemPrompt } from './bot-system-prompt';
+import {
+  resolveBotSystemPrompt,
+  resolveMemorySystemPrompt,
+  type MemoryPromptBootstrap,
+} from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
 type WorkspaceFlockRepoLike = {
@@ -60,10 +66,16 @@ type WorkspaceFlockWritableRepoLike = {
   openFlockDoc?: (docId: string) => Promise<{ flock: WorkspaceFlockWritableFlock }>;
 };
 
+export type MemoryBootstrapReader = (
+  binding: MemoryBinding,
+  requesterUserId: string
+) => Promise<MemoryPromptBootstrap | null>;
+
 export interface BotSessionBootstrap {
   readonly systemPrompt?: string;
   readonly exposeBotTools: BotToolsExposure;
   readonly defaultMcpServerIds: readonly McpServerId[];
+  readonly defaultMemory?: MemoryBinding;
   readonly bot: WorkspaceBot | null;
   readonly profile: BotProfile | null;
 }
@@ -72,6 +84,7 @@ const ORDINARY_SESSION_BOOTSTRAP: BotSessionBootstrap = Object.freeze({
   systemPrompt: undefined,
   exposeBotTools: 'none',
   defaultMcpServerIds: [],
+  defaultMemory: undefined,
   bot: null,
   profile: null,
 });
@@ -508,9 +521,32 @@ export async function pruneSettledCollabRequestsInRepo(
   });
 }
 
+/** Reads optional `SOUL.md`/`MEMORY.md` prompt text for a non-Bot session when ACP `systemPrompt` is supported. */
+export async function resolveOptionalMemorySystemPrompt(args: {
+  readonly readMemoryBootstrap?: MemoryBootstrapReader;
+  readonly memory: MemoryBinding | undefined;
+  readonly requesterUserId?: string;
+  readonly supportsSystemPrompt: () => Promise<boolean>;
+}): Promise<string | undefined> {
+  const requester = args.requesterUserId?.trim();
+  if (!args.readMemoryBootstrap || !isLodyMemoryBinding(args.memory) || !requester) {
+    return undefined;
+  }
+  try {
+    if (!(await args.supportsSystemPrompt())) {
+      return undefined;
+    }
+    const bootstrap = await args.readMemoryBootstrap(args.memory, requester);
+    return resolveMemorySystemPrompt(bootstrap);
+  } catch (error) {
+    reportIfWasmFault(error);
+    return undefined;
+  }
+}
+
 /**
  * Resolves the generic ACP session bootstrap parameters (`systemPrompt`,
- * `exposeBotTools`, Bot default MCP servers) for any session.
+ * `exposeBotTools`, Bot default MCP servers, and default memory binding) for any session.
  *
  * Ordinary sessions return immediately without touching Workspace Flock;
  * unsupported Bot versions throw `[BOT_SESSION_UNSUPPORTED]`.
@@ -518,7 +554,12 @@ export async function pruneSettledCollabRequestsInRepo(
 export async function resolveBotSessionBootstrap(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
+  options?: {
+    readonly readMemoryBootstrap?: MemoryBootstrapReader;
+    readonly requesterUserId?: string;
+    readonly explicitMemory?: MemoryBinding;
+  }
 ): Promise<BotSessionBootstrap> {
   const botKind = readSessionBotKind(meta);
   if (botKind === 'none') {
@@ -529,7 +570,8 @@ export async function resolveBotSessionBootstrap(
   }
   const botId = readSessionBotId(meta);
   const contextKind = readSessionBotContextKind(meta);
-  const includeChannels = contextKind !== 'collab_request' && contextKind !== 'channel';
+  const isCollabRequest = contextKind === 'collab_request';
+  const includeChannels = !isCollabRequest && contextKind !== 'channel';
   const { bot, botConnections } = await withWorkspaceFlockRead<{
     bot: WorkspaceBot | null;
     botConnections: Record<string, BotConnectionDoc>;
@@ -565,18 +607,36 @@ export async function resolveBotSessionBootstrap(
       })
     ),
   ];
+  const defaultMemory = isCollabRequest ? undefined : bot?.memory;
+  const effectiveMemory = isCollabRequest ? undefined : (options?.explicitMemory ?? defaultMemory);
+  const effectiveRequester = options?.requesterUserId?.trim() || meta?.userId?.trim() || '';
+  let memoryBootstrap: MemoryPromptBootstrap | null = null;
+  if (
+    !isCollabRequest &&
+    options?.readMemoryBootstrap &&
+    isLodyMemoryBinding(effectiveMemory) &&
+    effectiveRequester
+  ) {
+    try {
+      memoryBootstrap = await options.readMemoryBootstrap(effectiveMemory, effectiveRequester);
+    } catch (error) {
+      reportIfWasmFault(error);
+      memoryBootstrap = null;
+    }
+  }
   return {
     systemPrompt: resolveBotSystemPrompt('v1', profile, {
       contextKind,
       ...(connectedChannels.length > 0 ? { connectedChannels } : {}),
+      memoryBootstrap,
     }),
     exposeBotTools: resolveBotToolsExposureForSession(meta, bot, meta?.userId),
-    defaultMcpServerIds:
-      contextKind === 'collab_request'
-        ? []
-        : profile?.mcpServerIds
-          ? [...profile.mcpServerIds]
-          : [],
+    defaultMcpServerIds: isCollabRequest
+      ? []
+      : profile?.mcpServerIds
+        ? [...profile.mcpServerIds]
+        : [],
+    defaultMemory,
     bot,
     profile,
   };

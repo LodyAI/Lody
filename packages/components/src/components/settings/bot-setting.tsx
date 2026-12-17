@@ -1,5 +1,13 @@
 import * as stylex from '@stylexjs/stylex';
-import { DEFAULT_BOT_NAME, DEFAULT_BOT_TONE } from '@lody/shared';
+import {
+  DEFAULT_BOT_NAME,
+  DEFAULT_BOT_SOUL_TONE,
+  MEMORY_SOUL_FILE,
+  buildDefaultSoulMarkdown,
+  isLodyMemoryBinding,
+  type MachineId,
+  type MemoryBinding,
+} from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
@@ -8,15 +16,30 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { ArrowUpRight, Laptop, Sparkles, SquarePen } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { currentWorkspaceSlugAtom, getAllAgentConfigAtom, settingsDialogOpenAtom } from '@/atoms';
-import { BotAvatarPicker, BotBehaviorFields } from '@/components/bot/bot-form-primitives';
+import {
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+  getAllAgentConfigAtom,
+  settingsDialogOpenAtom,
+} from '@/atoms';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { BotAvatarPicker, BotSoulField } from '@/components/bot/bot-form-primitives';
 import {
   saveBotProfileAndTitle,
   useResetBotConversation,
 } from '@/components/bot/bot-session-lifecycle';
 import { LodyBotMascot } from '@/components/bot/lody-bot-icon';
+import { MemoryBindingPicker } from '@/components/memory/memory-binding-picker';
+import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  createBotMemoryRepo,
+  resolveMemoryRepoTargetMachineId,
+  useMemoryRepoActions,
+  useMemoryRepos,
+} from '@/hooks/use-memory-catalog';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import {
@@ -36,11 +59,28 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[1.5],
-    width: 'min(360px, 100%)',
+    width: 'min(400px, 100%)',
   },
   promptTextarea: {
-    minHeight: 88,
+    minHeight: 140,
     resize: 'vertical',
+  },
+  soulStatusRow: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  soulHelperNote: {
+    margin: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  memoryPickerWrap: {
+    width: 'min(400px, 100%)',
   },
   resetFieldRow: {
     display: 'flex',
@@ -95,26 +135,33 @@ const AVATAR_DATA_ATTRS = {
   reset: 'data-bot-settings-reset-avatar',
 } as const;
 
-const BEHAVIOR_DATA_ATTRS = {
-  tone: 'data-bot-settings-tone-input',
-  toneReset: 'data-bot-settings-tone-reset',
-  instructions: 'data-bot-settings-instructions-input',
+const SOUL_DATA_ATTRS = {
+  input: 'data-bot-settings-soul-input',
+  reset: 'data-bot-settings-soul-reset',
 } as const;
+
+const noopMemoryChange = () => {};
 
 interface BotSettingViewProps {
   readonly hasBot: boolean;
   readonly initialName: string;
-  readonly initialTone: string;
-  readonly initialInstructions: string;
+  readonly initialSoul: string;
+  readonly soulLoading?: boolean;
+  readonly soulDisabled?: boolean;
+  readonly soulHelperNote?: string | null;
   readonly initialAvatarUrl: string | null;
+  readonly initialMemoryBinding?: MemoryBinding | null;
+  readonly memoryBinding?: MemoryBinding | null;
+  readonly onMemoryBindingChange?: (next: MemoryBinding | undefined) => void;
+  readonly onCreateMemory?: (name: string) => Promise<void>;
+  readonly targetMachineId?: MachineId | null;
   readonly machineName?: string | null;
   readonly agentName?: string | null;
   readonly saving?: boolean;
   readonly creatingNewConversation?: boolean;
   readonly onSave: (next: {
     name: string;
-    tone: string;
-    instructions: string;
+    soul: string;
     avatarUrl: string | null;
   }) => Promise<void> | void;
   readonly onNewConversation?: () => void;
@@ -122,13 +169,20 @@ interface BotSettingViewProps {
   readonly onStartOnboarding?: () => void;
 }
 
-/** Pure Bot settings editor for avatar, name, tone, working instructions, and runtime summary. */
+/** Pure Bot settings editor for avatar, name, `SOUL.md`, memory binding, and runtime summary. */
 export function BotSettingView({
   hasBot,
   initialName,
-  initialTone,
-  initialInstructions,
+  initialSoul,
+  soulLoading = false,
+  soulDisabled = false,
+  soulHelperNote,
   initialAvatarUrl,
+  initialMemoryBinding,
+  memoryBinding,
+  onMemoryBindingChange,
+  onCreateMemory,
+  targetMachineId,
   machineName,
   agentName,
   saving = false,
@@ -139,37 +193,40 @@ export function BotSettingView({
   onStartOnboarding,
 }: BotSettingViewProps) {
   const { t } = useTranslation();
-  const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
-  const resolvedInitialTone = initialTone.trim() || defaultToneText;
+  const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
+  const resolvedInitialName = initialName.trim() || DEFAULT_BOT_NAME;
+  const defaultSoul = useMemo(
+    () => buildDefaultSoulMarkdown({ name: resolvedInitialName, tone: defaultSoulTone }),
+    [defaultSoulTone, resolvedInitialName]
+  );
   const [name, setName] = useState(initialName);
-  const [tone, setTone] = useState(resolvedInitialTone);
-  const [instructions, setInstructions] = useState(initialInstructions);
+  const [soul, setSoul] = useState(initialSoul);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(initialAvatarUrl);
+  const memoryBindingId = memoryBinding?.memoryId ?? null;
 
   useEffect(() => {
     setName(initialName);
-    setTone(resolvedInitialTone);
-    setInstructions(initialInstructions);
     setAvatarUrl(initialAvatarUrl);
-  }, [initialAvatarUrl, initialInstructions, initialName, resolvedInitialTone]);
+  }, [initialAvatarUrl, initialName]);
+
+  useEffect(() => {
+    setSoul(initialSoul);
+  }, [initialSoul, memoryBindingId]);
 
   const normalizedName = name.trim() || DEFAULT_BOT_NAME;
-  const normalizedTone = tone.trim();
-  const normalizedInstructions = instructions.trim();
   const normalizedAvatar = avatarUrl?.trim() || null;
 
   const isDirty =
-    normalizedName !== (initialName.trim() || DEFAULT_BOT_NAME) ||
-    normalizedTone !== resolvedInitialTone.trim() ||
-    normalizedInstructions !== initialInstructions.trim() ||
-    normalizedAvatar !== (initialAvatarUrl?.trim() || null);
+    normalizedName !== resolvedInitialName ||
+    (!soulLoading && !soulDisabled && soul !== initialSoul) ||
+    normalizedAvatar !== (initialAvatarUrl?.trim() || null) ||
+    memoryBindingId !== (initialMemoryBinding?.memoryId ?? null);
 
   const handleSubmit = () => {
     if (saving || !isDirty) return;
     void onSave({
       name: normalizedName,
-      tone: normalizedTone,
-      instructions: normalizedInstructions,
+      soul,
       avatarUrl: normalizedAvatar,
     });
   };
@@ -259,18 +316,29 @@ export function BotSettingView({
           </div>
         </CompactRow>
 
-        <BotBehaviorFields
-          tone={tone}
-          onToneChange={setTone}
-          instructions={instructions}
-          onInstructionsChange={setInstructions}
-          defaultToneText={defaultToneText}
+        <BotSoulField
+          id="bot-settings-soul"
+          value={soul}
+          onChange={setSoul}
+          defaultSoul={defaultSoul}
+          rows={6}
+          loading={soulLoading}
+          disabled={soulDisabled}
           textareaXstyle={styles.promptTextarea}
-          dataAttrs={BEHAVIOR_DATA_ATTRS}
-          renderField={({ key, label, hint, resetButton, control }) => (
-            <CompactRow key={key} alignTop label={label} helper={hint}>
+          dataAttrs={SOUL_DATA_ATTRS}
+          renderField={({ label, hint, loading, resetButton, control }) => (
+            <CompactRow alignTop label={label} helper={hint}>
               <div {...stylex.props(styles.promptWrap)}>
+                {loading ? (
+                  <span {...stylex.props(styles.soulStatusRow)}>
+                    <Spinner size="small" />
+                    <span>{t('common.loading', 'Loading...')}</span>
+                  </span>
+                ) : null}
                 {control}
+                {soulHelperNote ? (
+                  <p {...stylex.props(styles.soulHelperNote)}>{soulHelperNote}</p>
+                ) : null}
                 {resetButton ? (
                   <div {...stylex.props(styles.resetFieldRow)}>{resetButton}</div>
                 ) : null}
@@ -278,6 +346,25 @@ export function BotSettingView({
             </CompactRow>
           )}
         />
+
+        <CompactRow
+          alignTop
+          label={t('bot.memory.sectionTitle', 'Memory')}
+          helper={t(
+            'bot.memory.editHint',
+            'Choose the Lody Memory repository mounted to this Bot.'
+          )}
+        >
+          <div {...stylex.props(styles.memoryPickerWrap)}>
+            <MemoryBindingPicker
+              value={memoryBinding}
+              onChange={onMemoryBindingChange ?? noopMemoryChange}
+              machineId={targetMachineId}
+              disabled={saving}
+              onCreateNew={onCreateMemory}
+            />
+          </div>
+        </CompactRow>
 
         <div {...stylex.props(styles.footerRow)}>
           <Button
@@ -342,15 +429,170 @@ export function BotSettingView({
 export function BotSetting() {
   const { t } = useTranslation();
   const router = useRouter();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const onlineMachineIds = useOnlineMachineIds();
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
   const { primaryBot } = useWorkspaceBotsCatalog();
   const { upsert: upsertBot } = useWorkspaceBotActions();
+  const { repos: memoryRepos } = useMemoryRepos();
+  const { readFile, writeFile } = useMemoryRepoActions();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
   const { updateSessionMetadata } = useSessionActions();
   const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
+
+  const defaultSoulTone = t('bot.soul.defaultTone', DEFAULT_BOT_SOUL_TONE);
+  const primaryBotId = primaryBot?.id ?? null;
+  const primaryBotName = primaryBot?.name ?? DEFAULT_BOT_NAME;
+  const primaryBotMachineId = primaryBot?.machineId ?? null;
+  const primaryMemoryProviderId = primaryBot?.memory?.providerId ?? null;
+  const primaryMemoryId = primaryBot?.memory?.memoryId ?? null;
+  const defaultSoul = useMemo(
+    () => buildDefaultSoulMarkdown({ name: primaryBotName, tone: defaultSoulTone }),
+    [defaultSoulTone, primaryBotName]
+  );
+
+  const [selectedMemory, setSelectedMemory] = useState<MemoryBinding | undefined>(
+    primaryBot?.memory
+  );
+  const [initialSoul, setInitialSoul] = useState(() =>
+    isLodyMemoryBinding(primaryBot?.memory) ? '' : defaultSoul
+  );
+  const [soulLoading, setSoulLoading] = useState(() => isLodyMemoryBinding(primaryBot?.memory));
+  const [soulDisabled, setSoulDisabled] = useState(() =>
+    Boolean(primaryBot?.memory && !isLodyMemoryBinding(primaryBot.memory))
+  );
+  const [soulHelperNote, setSoulHelperNote] = useState<string | null>(null);
+  const soulLoadGenRef = useRef(0);
+  const loadedMemoryKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSelectedMemory(
+      primaryBotId && primaryMemoryProviderId && primaryMemoryId
+        ? { providerId: primaryMemoryProviderId, memoryId: primaryMemoryId }
+        : undefined
+    );
+  }, [primaryBotId, primaryMemoryId, primaryMemoryProviderId]);
+
+  const effectiveOnlineMachineIds = useMemo(() => {
+    if (!localMachineId || onlineMachineIds.has(localMachineId)) return onlineMachineIds;
+    const next = new Set(onlineMachineIds);
+    next.add(localMachineId);
+    return next;
+  }, [localMachineId, onlineMachineIds]);
+
+  const selectedMemoryId = isLodyMemoryBinding(selectedMemory) ? selectedMemory.memoryId : null;
+  const hasExternalMemoryBinding = selectedMemory != null && selectedMemoryId === null;
+  const selectedMemoryRepo = useMemo(
+    () =>
+      selectedMemoryId ? (memoryRepos.find((repo) => repo.id === selectedMemoryId) ?? null) : null,
+    [memoryRepos, selectedMemoryId]
+  );
+  const memoryTargetMachineId = useMemo(() => {
+    if (!selectedMemoryId) return null;
+    if (selectedMemoryRepo) {
+      return resolveMemoryRepoTargetMachineId(selectedMemoryRepo, {
+        localMachineId,
+        preferredMachineId: primaryBotMachineId,
+        onlineMachineIds: effectiveOnlineMachineIds,
+      });
+    }
+    return primaryBotMachineId;
+  }, [
+    effectiveOnlineMachineIds,
+    localMachineId,
+    primaryBotMachineId,
+    selectedMemoryId,
+    selectedMemoryRepo,
+  ]);
+  const memoryTargetMachineStatus = useMachineOnlineStatus(memoryTargetMachineId);
+  const memoryTargetMachineOffline =
+    memoryTargetMachineId !== null &&
+    memoryTargetMachineId !== localMachineId &&
+    memoryTargetMachineStatus === 'offline';
+
+  useEffect(() => {
+    const unavailableMessage = t(
+      'bot.memory.soulUnavailable',
+      'SOUL.md is unavailable while the host machine is offline or unreachable.'
+    );
+    if (!primaryBotId || !selectedMemoryId) {
+      soulLoadGenRef.current += 1;
+      loadedMemoryKeyRef.current = null;
+      setSoulLoading(false);
+      if (hasExternalMemoryBinding) {
+        setInitialSoul('');
+        setSoulDisabled(true);
+        setSoulHelperNote(unavailableMessage);
+      } else {
+        setInitialSoul(defaultSoul);
+        setSoulDisabled(false);
+        setSoulHelperNote(null);
+      }
+      return;
+    }
+    const scopeKey = `${primaryBotId}:${selectedMemoryId}`;
+    if (loadedMemoryKeyRef.current === scopeKey) {
+      return;
+    }
+    if (!memoryTargetMachineId || memoryTargetMachineOffline) {
+      soulLoadGenRef.current += 1;
+      setSoulLoading(false);
+      setInitialSoul('');
+      setSoulDisabled(true);
+      setSoulHelperNote(unavailableMessage);
+      return;
+    }
+    let cancelled = false;
+    const gen = ++soulLoadGenRef.current;
+    setSoulLoading(true);
+    setInitialSoul('');
+    setSoulDisabled(false);
+    setSoulHelperNote(null);
+    void readFile(memoryTargetMachineId, { memoryId: selectedMemoryId, path: MEMORY_SOUL_FILE })
+      .then((response) => {
+        if (cancelled || soulLoadGenRef.current !== gen) return;
+        setSoulLoading(false);
+        if (response.ok && response.file) {
+          loadedMemoryKeyRef.current = scopeKey;
+          setInitialSoul(response.file.content);
+          setSoulDisabled(false);
+          setSoulHelperNote(null);
+        } else if (response.errorCode === 'not_found') {
+          loadedMemoryKeyRef.current = scopeKey;
+          setInitialSoul('');
+          setSoulDisabled(false);
+          setSoulHelperNote(null);
+        } else {
+          setInitialSoul('');
+          setSoulDisabled(true);
+          setSoulHelperNote(unavailableMessage);
+        }
+      })
+      .catch(() => {
+        if (cancelled || soulLoadGenRef.current !== gen) return;
+        setSoulLoading(false);
+        setInitialSoul('');
+        setSoulDisabled(true);
+        setSoulHelperNote(unavailableMessage);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    defaultSoul,
+    hasExternalMemoryBinding,
+    memoryTargetMachineId,
+    memoryTargetMachineOffline,
+    primaryBotId,
+    readFile,
+    selectedMemoryId,
+    t,
+  ]);
 
   const machineName = primaryBot
     ? machines.get(primaryBot.machineId)?.name?.trim() || primaryBot.machineId
@@ -360,27 +602,83 @@ export function BotSetting() {
     return allAgentConfigs.find((cfg) => cfg.id === primaryBot.agentConfigId)?.name ?? null;
   }, [allAgentConfigs, primaryBot?.agentConfigId]);
 
+  const handleCreateMemory = async (repoName: string) => {
+    if (!primaryBot || !runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+      throw new Error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
+    }
+    const { binding } = await createBotMemoryRepo({
+      runtime,
+      workspaceId,
+      machineId: primaryBot.machineId,
+      name: repoName,
+      soul: !soulLoading && !soulDisabled ? initialSoul || defaultSoul : defaultSoul,
+      visibility: 'private',
+    });
+    setSelectedMemory(binding);
+  };
+
   const handleSave = async ({
     name,
-    tone,
-    instructions,
+    soul,
     avatarUrl,
   }: {
     name: string;
-    tone: string;
-    instructions: string;
+    soul: string;
     avatarUrl: string | null;
   }) => {
     if (!primaryBot || saving) return;
     setSaving(true);
     try {
+      let finalMemory = selectedMemory;
+      if (!finalMemory) {
+        if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+          throw new Error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
+        }
+        const createdMemory = await createBotMemoryRepo({
+          runtime,
+          workspaceId,
+          machineId: primaryBot.machineId,
+          name,
+          soul,
+          visibility: 'private',
+        });
+        finalMemory = createdMemory.binding;
+        setSelectedMemory(createdMemory.binding);
+        loadedMemoryKeyRef.current = isLodyMemoryBinding(createdMemory.binding)
+          ? `${primaryBot.id}:${createdMemory.binding.memoryId}`
+          : null;
+        setInitialSoul(soul);
+      } else if (
+        isLodyMemoryBinding(finalMemory) &&
+        !soulLoading &&
+        !soulDisabled &&
+        soul !== initialSoul
+      ) {
+        if (!memoryTargetMachineId || memoryTargetMachineOffline) {
+          throw new Error(
+            t(
+              'bot.memory.soulUnavailable',
+              'SOUL.md is unavailable while the host machine is offline or unreachable.'
+            )
+          );
+        }
+        const res = await writeFile(memoryTargetMachineId, {
+          memoryId: finalMemory.memoryId,
+          path: MEMORY_SOUL_FILE,
+          content: soul,
+        });
+        if (!res.ok) {
+          throw new Error(res.error || t('bot.memory.soulSaveFailed', 'Could not save SOUL.md.'));
+        }
+        setInitialSoul(soul);
+      }
+
       await saveBotProfileAndTitle({
         bot: primaryBot,
         patch: {
           name,
           avatarUrl: avatarUrl ?? undefined,
-          tone: tone.trim() || undefined,
-          instructions: instructions.trim() || undefined,
+          memory: finalMemory,
         },
         upsertBot,
         updateSessionMetadata,
@@ -432,9 +730,16 @@ export function BotSetting() {
     <BotSettingView
       hasBot={Boolean(primaryBot)}
       initialName={primaryBot?.name ?? DEFAULT_BOT_NAME}
-      initialTone={primaryBot?.tone ?? ''}
-      initialInstructions={primaryBot?.instructions ?? ''}
+      initialSoul={initialSoul}
+      soulLoading={soulLoading}
+      soulDisabled={soulDisabled}
+      soulHelperNote={soulHelperNote}
       initialAvatarUrl={primaryBot?.avatarUrl ?? null}
+      initialMemoryBinding={primaryBot?.memory ?? null}
+      memoryBinding={selectedMemory ?? null}
+      onMemoryBindingChange={setSelectedMemory}
+      onCreateMemory={primaryBot ? handleCreateMemory : undefined}
+      targetMachineId={primaryBotMachineId}
       machineName={machineName}
       agentName={agentName}
       saving={saving}

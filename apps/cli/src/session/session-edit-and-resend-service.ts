@@ -1,10 +1,16 @@
 import {
   readSessionBotContextKind,
+  readSessionBotKind,
   resolveSessionConversationConfig,
   type MemoryBinding,
   type WorkspaceId,
 } from '@lody/shared';
-import { assertBotSessionExecutionAccess, resolveBotSessionBootstrap } from '@/bot/bot-catalog';
+import {
+  assertBotSessionExecutionAccess,
+  resolveBotSessionBootstrap,
+  resolveOptionalMemorySystemPrompt,
+  type MemoryBootstrapReader,
+} from '@/bot/bot-catalog';
 import {
   areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
@@ -89,6 +95,7 @@ export class SessionEditAndResendService {
       workspaceId: string;
       machineId: string;
       enqueueDispatch(sessionId: SessionId): void;
+      readMemoryBootstrap?: MemoryBootstrapReader;
     }
   ) {}
 
@@ -645,13 +652,19 @@ export class SessionEditAndResendService {
       meta,
       requestedByUserId
     );
+    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
     const [agentConfig, user, botBootstrap] = await Promise.all([
       this.deps.workspaceDocument.getAgentConfigById(meta.agentConfigId, meta.machineId),
       this.deps.userResolver.resolve(requestedByUserId),
       resolveBotSessionBootstrap(
         this.deps.workspaceDocument.repo,
         this.deps.workspaceId as WorkspaceId,
-        meta
+        meta,
+        {
+          readMemoryBootstrap: this.deps.readMemoryBootstrap,
+          requesterUserId: requestedByUserId,
+          explicitMemory: memory,
+        }
       ),
     ]);
     if (!agentConfig) {
@@ -661,6 +674,27 @@ export class SessionEditAndResendService {
     if (residentAfterResolve) {
       return { runtime: residentAfterResolve, ownsCreatedRuntime: false };
     }
+    const effectiveMemory = isCollabRequest ? undefined : (memory ?? botBootstrap.defaultMemory);
+    const systemPrompt =
+      botBootstrap.systemPrompt ??
+      (readSessionBotKind(meta) === 'none'
+        ? await resolveOptionalMemorySystemPrompt({
+            readMemoryBootstrap: this.deps.readMemoryBootstrap,
+            memory: effectiveMemory,
+            requesterUserId: requestedByUserId,
+            supportsSystemPrompt: async () =>
+              Boolean(
+                meta.agentConfigId &&
+                typeof this.deps.workspaceDocument.getAcpCapabilities === 'function' &&
+                (
+                  await this.deps.workspaceDocument.getAcpCapabilities(
+                    meta.machineId,
+                    meta.agentConfigId
+                  )
+                )?.systemPrompt === true
+              ),
+          })
+        : undefined);
     const hadPendingCreate = Boolean(this.deps.sessionManager.getPendingSession?.(meta.id));
     const runtime = await this.deps.sessionManager.createSession(
       {
@@ -670,10 +704,10 @@ export class SessionEditAndResendService {
         agentConfigId: meta.agentConfigId,
         agentCliType: meta.cliType,
         agentType: meta.agentType,
-        systemPrompt: botBootstrap.systemPrompt,
+        systemPrompt,
         exposeBotTools: botBootstrap.exposeBotTools,
-        memory,
-        mcpServerIds: readSessionBotContextKind(meta) === 'collab_request' ? [] : mcpServerIds,
+        memory: effectiveMemory,
+        mcpServerIds: isCollabRequest ? [] : mcpServerIds,
         customAcp: agentConfig.customAcp,
         runtimeOverrides: agentConfig.runtimeOverrides,
         magpieGatewayUrl: agentConfig.magpieGatewayUrl,
