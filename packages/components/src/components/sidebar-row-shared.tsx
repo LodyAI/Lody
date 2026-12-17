@@ -50,7 +50,7 @@ import {
 } from '@/atoms/session-pr-merge-status';
 import type { SessionSendState } from '@/lib/session-send-status';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import type { PrStatus, SessionPullRequestCiState } from '@lody/shared';
+import type { PrDisplayStatus, SessionPullRequestCiState } from '@lody/shared';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import * as stylex from '@stylexjs/stylex';
 import { Badge } from '@lody/ui/badge';
@@ -199,6 +199,7 @@ const rowParts = stylex.create({
   prClosed: { color: themeColors.githubClosed },
   prDraft: { color: themeColors.githubDraft },
   prMerged: { color: themeColors.githubMerged },
+  prQueued: { color: themeColors.githubQueued },
   reveal: {
     opacity: { default: null, [GROUP_HOVER]: { '@media (hover: hover)': 1 }, [GROUP_OPEN]: 1 },
     pointerEvents: {
@@ -905,7 +906,7 @@ export function SessionPrIcon({
   compact = false,
   className,
 }: {
-  prStatus: PrStatus;
+  prStatus: PrDisplayStatus;
   prCiState?: SessionPullRequestCiState | null;
   provider?: GitHostKind | null;
   prUrl?: string | null;
@@ -929,7 +930,9 @@ export function SessionPrIcon({
           ? rowParts.prClosed
           : prStatus === 'draft'
             ? rowParts.prDraft
-            : rowParts.prOpen
+            : prStatus === 'queued'
+              ? rowParts.prQueued
+              : rowParts.prOpen
     ).className ?? '';
   const verdict: PrCiVerdict | null =
     prCiState === 's'
@@ -1384,6 +1387,7 @@ export function SidebarRowEndSlot({
   hasFailedTurn,
   hasUnreadMessages,
   foldedChildrenActivity,
+  prStatus,
   restIcon,
   menu,
   archive,
@@ -1404,6 +1408,7 @@ export function SidebarRowEndSlot({
   hasUnreadMessages?: boolean;
   /** Status of hidden sub-conversations when this opener row is folded. */
   foldedChildrenActivity?: SidebarGroupActivity | null;
+  prStatus?: PrDisplayStatus | null;
   restIcon?: ReactNode;
   /** The hover-revealed ⋯ menu (`SessionRowMenuButton`), pinned left of Archive. */
   menu?: ReactNode;
@@ -1494,6 +1499,11 @@ export function SidebarRowEndSlot({
     />
   ) : prMergeStatus?.phase === 'merged' ? (
     <SessionPrIcon compact prStatus="merged" />
+  ) : prMergeStatus?.phase === 'queued' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued' ? (
+    <SessionPrIcon compact prStatus="queued" />
   ) : (
     restWithIdle
   );

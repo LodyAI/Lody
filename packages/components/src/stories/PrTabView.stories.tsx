@@ -737,6 +737,59 @@ export const MergeBlocked: Story = {
   },
 };
 
+export const QueuedInMergeQueue: Story = {
+  args: {
+    repoFullName: 'loro-dev/lody',
+    prNumber: 42,
+    state: 'ready',
+    data: {
+      ...baseData,
+      pullRequest: {
+        ...basePr,
+        mergeQueue: {
+          enabled: true,
+          inQueue: true,
+          mergeMethod: 'squash',
+          entry: { id: 'MQE_storybook_1', position: 2, state: 'AWAITING_CHECKS' },
+        },
+      },
+    },
+    onDequeuePullRequest: async () => {},
+    ...storyCallbacks,
+  },
+};
+
+export const AutoMergeWhenReady: Story = {
+  args: {
+    repoFullName: 'loro-dev/lody',
+    prNumber: 42,
+    state: 'ready',
+    data: {
+      ...baseData,
+      pullRequest: {
+        ...basePr,
+        mergeable: true,
+        mergeableState: 'blocked',
+        mergeQueue: {
+          enabled: true,
+          inQueue: false,
+          mergeMethod: 'squash',
+          entry: null,
+        },
+        autoMerge: {
+          enabled: true,
+          allowed: true,
+          mergeMethod: 'squash',
+          viewerCanEnable: true,
+          viewerCanDisable: true,
+        },
+      },
+    },
+    onDisableAutoMerge: async () => {},
+    ...storyCallbacks,
+  },
+};
+
 export const Draft: Story = {
   args: {
     repoFullName: 'loro-dev/lody',
