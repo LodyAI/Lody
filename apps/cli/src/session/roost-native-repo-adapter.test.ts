@@ -651,7 +651,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     expect(await adapterA.syncStream(streamId, { timeoutMs: 5_000 })).toBe(false);
   }, 45_000);
 
-  it('enforces E2EE halt/resume, finishNativeWipe non-resurrection with zero plaintext in riverrun, and cross-interops native content-v1 <-> @lody/e2ee-core over lody-ec only', async () => {
+  it('enforces E2EE halt/resume, wipe non-resurrection with zero plaintext in riverrun, and cross-interops native content-v1 <-> @lody/e2ee-core over lody-ec only', async () => {
     const streams = await startRealStreamsServer(['lody', 'lody-ec']);
     const proxy = await startRecordingProxy(streams.baseUrl);
     const hostNative = await openRealNativeHost('e2ee-native');
@@ -895,12 +895,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
 
     const nsFile = namespaceFilePath(hostNative.dataDir, workspaceId);
     expect(existsSync(nsFile)).toBe(true);
-    await finishNativeWipe({
-      client: hostNative.client,
-      workspaceId,
-      pendingWipe: nativePendingWipeMarker(hostNative.dataDir, workspaceId),
-      identities: nativeLocalIdentities(hostNative.dataDir, workspaceId),
-    });
+    await e2eeHandle.wipe();
     await expect(
       nativeAdapter.stream(streamId).create([], JSON.stringify({ afterWipe: true }))
     ).rejects.toSatisfy((err: unknown) => err instanceof StoreError && err.code === 'closed');
