@@ -8,8 +8,6 @@ import { registerLocalFileResourceScheme } from './services/local-file-resource-
 import { initialDevbarControl } from './services/devbar/control'
 import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 
-// Keep hidden unpackaged E2E runs from activating in the macOS Dock or
-// pulling focus away from the user's foreground window.
 if (
   process.platform === 'darwin' &&
   resolveProcessMainWindowRuntimePolicy(app.isPackaged).suppressAppActivation
@@ -18,9 +16,6 @@ if (
   app.setActivationPolicy?.('prohibited')
 }
 
-// When dev/E2E explicitly opts into plaintext auth storage, also keep
-// Chromium's native OSCrypt off the macOS Keychain so it never triggers a
-// modal "Keychain Not Found" or access-approval prompt.
 if (
   process.platform === 'darwin' &&
   !app.isPackaged &&

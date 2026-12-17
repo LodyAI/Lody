@@ -36,8 +36,7 @@ export function installRendererUnloadConfirmation(window: BrowserWindow): void {
       windowId: window.id,
       category: 'unknown'
     })
-    // A hidden or minimized parent would hide the sheet; show what is being kept
-    // unless hidden unpackaged E2E explicitly suppresses window presentation.
+    // A hidden or minimized parent would hide the sheet; show what is being kept.
     if (resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) {
       if (window.isMinimized()) window.restore()
       if (!window.isVisible()) window.show()
