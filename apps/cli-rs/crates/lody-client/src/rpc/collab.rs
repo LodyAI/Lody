@@ -1,7 +1,7 @@
 //! Wave `S5-A` collaboration & discovery RPC handlers:
 //! `parentConversationCandidates`, `mentionCatalog`, `promptShortcuts`,
 //! `conversationMarkdown`, `conversationShareMessages`, `sessionSharing`,
-//! `sessionAutomation`, `sessionPreview`, `sessionWorkspacePath`, `unlinkPullRequest`.
+//! `sessionAutomation`, `sessionWorkspacePath`, `unlinkPullRequest`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,22 +19,21 @@ use lody_mobile_projection::{
     MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
     ParentConversationCandidatesParams, ParentConversationCandidatesResult, PromptShortcut,
     PromptShortcutIndexEntry, PromptShortcutsParams, PromptShortcutsResult, ReadFileChunkParams,
-    ReadFileParams, SessionAutomationParams, SessionPreviewAction, SessionPreviewParams,
-    SessionSharingAction, SessionSharingCandidateItem, SessionSharingParams, SessionSharingResult,
-    SessionWorkspacePathParams, SessionWorkspacePathResult, TurnDiffParams,
-    UnlinkPullRequestParams, WorkspaceChanges, WorkspaceChangesFileItem, WorkspaceChangesFileKind,
-    WorkspaceChangesParams, compute_parent_conversation_candidates, merge_workspace_catalog,
-    present_message_text, resolve_session_workspace_path, validate_relative_file_path,
+    ReadFileParams, SessionAutomationParams, SessionSharingAction, SessionSharingCandidateItem,
+    SessionSharingParams, SessionSharingResult, SessionWorkspacePathParams,
+    SessionWorkspacePathResult, TurnDiffParams, UnlinkPullRequestParams, WorkspaceChanges,
+    WorkspaceChangesFileItem, WorkspaceChangesFileKind, WorkspaceChangesParams,
+    compute_parent_conversation_candidates, merge_workspace_catalog, present_message_text,
+    resolve_session_workspace_path, validate_relative_file_path,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::ReadMode;
 use serde_json::{Value, json};
 
 use super::{
-    S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc,
-    load_session_meta_fields_cas, read_machine_acp_capability, read_mode, read_session_doc_root,
-    require_writable, resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history,
-    validate_non_empty_session_id,
+    S3_S4_CAS_RETRIES, batch_session_meta_cas, load_session_meta_fields_cas,
+    read_machine_acp_capability, read_mode, read_session_doc_root, require_writable,
+    resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -1170,40 +1169,6 @@ pub(super) async fn handle_session_automation(
         PortErrorKind::CapabilityUnavailable,
         "unsupported_method: sessionAutomation",
     ))
-}
-
-pub(super) async fn handle_session_preview(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
-    params: Value,
-) -> PortResult<Value> {
-    let p: SessionPreviewParams = decode_params("sessionPreview", params)?;
-    let (ws, _ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
-    let sid = validate_non_empty_session_id(&p.session_id)?;
-    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let machine_id = fields
-        .get("machineId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "session_not_ready"))?;
-    let action = p.action.unwrap_or(SessionPreviewAction::Status);
-    let mut payload = json!({"sessionId":p.session_id,"requestedByUserId":p.user_id});
-    let method = match action {
-        // The mobile DTO has no user-approved target. Do not fabricate consent.
-        SessionPreviewAction::Create => {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "unsupported_method: sessionPreview.create",
-            ));
-        }
-        SessionPreviewAction::Status => "session/preview-status",
-        SessionPreviewAction::Revoke => {
-            if let Some(stop) = p.stop_process {
-                payload["stopProcess"] = json!(stop);
-            }
-            "session/preview-revoke"
-        }
-    };
-    best_effort_feature_rpc(runtime, &ws, machine_id, method, payload).await
 }
 
 pub(super) async fn handle_session_workspace_path(

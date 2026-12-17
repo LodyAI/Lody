@@ -1418,6 +1418,13 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
+    pub(crate) fn clear_steer_receipt(&self, session_id: &SessionId, turn_id: &str) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.steer_receipts.remove(turn_id);
+        }
+    }
+
     pub(crate) fn mark_rpc_delivered(&self, session_id: &SessionId, turn_id: String) {
         let mut store = self.store.lock();
         if let Some(st) = store.sessions.get_mut(session_id) {

@@ -25,6 +25,10 @@ use loro_repo_client::loro_repo_types::repo_meta::{set_doc_meta_field, upsert_do
 use loro_repo_client::loro_repo_types::{RoomKey, RoostBatchWrite, WritePrecondition};
 use serde_json::{Map, Value, json};
 
+use super::steer::{
+    SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row, steer_queued_input,
+    upsert_steer_turn_status_meta_cas,
+};
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
     decode_params, derive_owner_hex_from_seed, encode_result, load_session_meta_fields_cas,
@@ -225,24 +229,25 @@ pub(super) async fn handle_send_turn(
     };
 
     if let Some(target_assistant_id) = active_target {
-        let mut user_row = json!({
-            "id": turn_id,
-            "role": "user",
-            "status": "pending_apply",
-            "timestamp": iso,
-            "userId": user_id,
-            "inputConfig": input_config,
+        let user_row = build_steer_user_row(SteerUserRowInput {
+            turn_id: &turn_id,
+            user_id: &user_id,
+            timestamp: &iso,
+            input_config: &input_config,
+            fallback_prompt: &composed_text,
+            author: None,
+            user_name: None,
+            e2ee_intent: e2ee_intent.as_deref(),
+            derived_from: None,
+            meta_fields: &meta_fields,
         });
-        if let Some(intent) = &e2ee_intent {
-            user_row["e2eeIntent"] = json!(intent);
-        }
-        let updated_doc = append_steer_turn_doc_cas(
+        let pre_write = append_steer_turn_doc_cas(
             &doc,
             mode,
             &turn_id,
             &target_assistant_id,
             &user_id,
-            user_row,
+            &user_row,
         )
         .await?;
 
@@ -255,9 +260,7 @@ pub(super) async fn handle_send_turn(
             target_assistant_id.clone(),
             "pending",
         );
-        if let Some(doc_val) = updated_doc {
-            session_coord.set_doc_value_and_flush(&sid, doc_val);
-        }
+        session_coord.set_doc_value_and_flush(&sid, pre_write.doc_val);
 
         let machine_id = parsed
             .machine_id
@@ -815,132 +818,6 @@ fn find_active_assistant_turn_id(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-}
-
-async fn append_steer_turn_doc_cas(
-    doc: &loro_repo_client::DocHandle,
-    mode: loro_repo_client::ReadMode,
-    turn_id: &str,
-    target_id: &str,
-    user_id: &str,
-    user_row: Value,
-) -> PortResult<Option<Value>> {
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
-        let history = root_val
-            .get("history")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if history
-            .iter()
-            .any(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))
-        {
-            return Ok(Some(root_val));
-        }
-
-        let mut ops = Vec::new();
-        if root_val.get("history").and_then(Value::as_array).is_some() {
-            ops.push(json!({
-                "op": "arr_splice",
-                "path": ["history"],
-                "at": history.len(),
-                "del": 0,
-                "items": [user_row.clone()],
-            }));
-        } else {
-            ops.push(json!({
-                "op": "set",
-                "path": ["history"],
-                "value": [user_row.clone()],
-            }));
-        }
-        let link_val = json!({ "targetId": target_id, "mode": "native" });
-        if root_val
-            .get("lodySteerLinks")
-            .and_then(Value::as_object)
-            .is_some()
-        {
-            ops.push(json!({
-                "op": "set",
-                "path": ["lodySteerLinks", turn_id],
-                "value": link_val,
-            }));
-        } else {
-            ops.push(json!({
-                "op": "set",
-                "path": ["lodySteerLinks"],
-                "value": { (turn_id): link_val },
-            }));
-        }
-        let receipt_val = json!({ "userId": user_id });
-        if root_val
-            .get("humanInputReceipts")
-            .and_then(Value::as_object)
-            .is_some()
-        {
-            ops.push(json!({
-                "op": "set",
-                "path": ["humanInputReceipts", turn_id],
-                "value": receipt_val,
-            }));
-        } else {
-            ops.push(json!({
-                "op": "set",
-                "path": ["humanInputReceipts"],
-                "value": { (turn_id): receipt_val },
-            }));
-        }
-
-        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            let (_, fresh) = read_session_doc_root(doc, mode).await?;
-            return Ok(Some(fresh));
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "steer append conflicted after CAS retries",
-    ))
-}
-
-async fn upsert_steer_turn_status_meta_cas(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    ns: &loro_repo_client::Namespace,
-    sid: &SessionId,
-    turn_id: &str,
-    status: &str,
-    now_ms: u64,
-) -> PortResult<()> {
-    let doc_id = session_doc_id(sid);
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
-        let mut statuses = fields
-            .get("steerTurnStatuses")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        statuses.insert(turn_id.to_string(), Value::String(status.to_string()));
-        let ops = vec![
-            set_doc_meta_field(
-                &doc_id,
-                "steerTurnStatuses",
-                wire_value_from_json(&Value::Object(statuses))?,
-            ),
-            set_doc_meta_field(
-                &doc_id,
-                "lastUserActivityAt",
-                wire_value_from_json(&json!(now_ms))?,
-            ),
-        ];
-        if (batch_session_meta_cas(ns, room_tx_id, ops).await?).is_ok() {
-            return Ok(());
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "steerTurnStatuses meta update conflicted",
-    ))
 }
 
 /// A user turn the agent has not finished with, or an assistant turn still running.
@@ -2073,6 +1950,7 @@ pub(super) async fn handle_control_turn(
             mode,
             &root_val,
             &meta_fields,
+            &session_coord,
             &parsed,
             active_turn_id.as_deref(),
         )
@@ -2138,122 +2016,21 @@ pub(super) async fn handle_control_turn(
 
     if let Some(machine_id) = trimmed_str(meta_fields.get("machineId")) {
         // The durable `cancelRequest` above is authoritative; the RPC only wakes the daemon.
-        drop(
-            best_effort_feature_rpc(
-                runtime,
-                &ws,
-                &machine_id,
-                "session/cancel",
-                json!({
-                    "sessionId": sid.0,
-                    "requestId": request_id,
-                    "turnId": cancel_turn_id,
-                    "pauseInbox": pause_inbox,
-                }),
-            )
-            .await,
-        );
+        let mut wake = json!({
+            "sessionId": sid.0,
+            "turnId": cancel_turn_id,
+            "pauseInbox": pause_inbox,
+        });
+        if super::catalog::is_uuid(&request_id) {
+            wake["cancelId"] = json!(request_id);
+        }
+        drop(best_effort_feature_rpc(runtime, &ws, &machine_id, "session/cancel", wake).await);
     }
 
     catalog_coord.flush_after_mutation().await?;
     drop(session_coord.refresh_session(&sid, false, true).await);
 
     encode_result("controlTurn", ControlTurnResult::Stopped)
-}
-
-/// Steers the queued input `messageId` into the running turn. Steering never cancels:
-/// only the daemon's `applied` answer removes the queued input, and every refusal or
-/// transport failure is reported instead of being claimed as applied.
-#[allow(clippy::too_many_arguments)]
-async fn steer_queued_input(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-    doc: &loro_repo_client::DocHandle,
-    mode: loro_repo_client::ReadMode,
-    root_val: &Value,
-    meta_fields: &BTreeMap<String, Value>,
-    parsed: &ControlTurnParams,
-    active_turn_id: Option<&str>,
-) -> PortResult<ControlTurnResult> {
-    let not_applied = |reason: &str| ControlTurnResult::NotApplied {
-        reason: Some(reason.to_string()),
-    };
-    let Some(message_id) = parsed
-        .message_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid_params: messageId is required to steer",
-        ));
-    };
-    let mq = root_val
-        .get("mq")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let Some(item) = mq
-        .iter()
-        .enumerate()
-        .find_map(|(i, item)| mq_item_matches_id(item, i, message_id).then_some(item))
-    else {
-        return Ok(not_applied("message_not_queued"));
-    };
-    let Some(expected_turn_id) = active_turn_id else {
-        return Ok(not_applied("no-active-turn"));
-    };
-    let machine_id = Some(parsed.machine_id.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| trimmed_str(meta_fields.get("machineId")))
-        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "machine_unavailable"))?;
-    let user_id = match trimmed_str(item.get("userId")) {
-        Some(id) => id,
-        None => require_user_id(runtime, None).await?,
-    };
-    let timestamp =
-        trimmed_str(item.get("timestamp")).unwrap_or_else(|| now_iso(now_epoch_ms(runtime)));
-    let reply = best_effort_feature_rpc(
-        runtime,
-        ws,
-        &machine_id,
-        "session/steer",
-        json!({
-            "sessionId": sid.0,
-            "expectedTurnId": expected_turn_id,
-            "userTurnId": message_id,
-            "userId": user_id,
-            "timestamp": timestamp,
-            "inputConfig": item.get("acpSessionConfig").cloned().unwrap_or_else(|| json!({})),
-        }),
-    )
-    .await?;
-    if reply.get("applied").and_then(Value::as_bool) != Some(true) {
-        let reason = trimmed_str(reply.get("disposition"))
-            .or_else(|| trimmed_str(reply.get("error")))
-            .unwrap_or_else(|| "not_applied".to_string());
-        return Ok(not_applied(&reason));
-    }
-    // The running turn now owns this input; it must not run again as a follow-up.
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, fresh) = read_session_doc_root(doc, mode).await?;
-        let Some(idx) = fresh.get("mq").and_then(Value::as_array).and_then(|mq| {
-            mq.iter()
-                .enumerate()
-                .find_map(|(i, item)| mq_item_matches_id(item, i, message_id).then_some(i))
-        }) else {
-            break;
-        };
-        let ops =
-            vec![json!({ "op": "arr_splice", "path": ["mq"], "at": idx, "del": 1, "items": [] })];
-        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            break;
-        }
-    }
-    Ok(ControlTurnResult::Applied)
 }
 
 pub(super) async fn handle_respond_permission(

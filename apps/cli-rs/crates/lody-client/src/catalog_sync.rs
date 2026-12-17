@@ -2430,12 +2430,12 @@ mod tests {
             coord.request_catalog(false).await.expect("initial catalog");
             coord.start(false);
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !coord
+                while coord
                     .data
                     .lock()
                     .meta
                     .cas_seed()
-                    .is_some_and(|(tx, _)| tx >= TxId(6))
+                    .is_none_or(|(tx, _)| tx < TxId(6))
                 {
                     drop(meta_rx.recv().await);
                 }
@@ -2677,13 +2677,13 @@ mod tests {
             UpdateOrigin::Remote,
         );
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !h
+            while h
                 .coord
                 .data
                 .lock()
                 .meta
                 .cas_seed()
-                .is_some_and(|(tx, _)| tx >= TxId(13))
+                .is_none_or(|(tx, _)| tx < TxId(13))
             {
                 drop(h.meta_rx.recv().await);
             }

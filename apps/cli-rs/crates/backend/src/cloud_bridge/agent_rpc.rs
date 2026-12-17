@@ -104,7 +104,8 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
                     "machine/acp-capabilities-refresh"
                     | "machine/acp-binary-install"
                     | "machine/acp-authenticate" => 3_600_000,
-                    "local-project/control" => 300_000,
+                    // WebView `createPreview` allows a tunnel start 290 seconds.
+                    "local-project/control" | "session/preview-create" => 300_000,
                     _ => 120_000,
                 }
     {
@@ -687,7 +688,7 @@ impl CloudCoordinator {
                     None
                 }
                 "session/cancel" | "session/steer" | "session/withdraw-input" => {
-                    if req["params"]["requestToken"].is_string()
+                    if self.ctx.session_control.is_some()
                         && let Ok(slot) = preview_slots.clone().try_acquire_owned()
                     {
                         let owner = self.clone();
@@ -695,7 +696,12 @@ impl CloudCoordinator {
                         let target = reply.to_owned();
                         link.spawn(async move {
                             let _slot = slot;
-                            if let Some(result) = owner.run_session_control(&scope, &req).await {
+                            let result = if req["params"]["requestToken"].is_string() {
+                                owner.run_session_control(&scope, &req).await
+                            } else {
+                                owner.run_owner_session_control(&scope, &req).await
+                            };
+                            if let Some(result) = result {
                                 response["result"] = result;
                             } else {
                                 response["error"] = json!({
@@ -708,8 +714,16 @@ impl CloudCoordinator {
                         continue;
                     }
                     response["error"] = json!({
-                        "code": "method_unavailable",
-                        "message": "Use the session host for this action. This connection cannot verify the requester."
+                        "code": if self.ctx.session_control.is_none() {
+                            "method_unavailable"
+                        } else {
+                            "request_failed"
+                        },
+                        "message": if self.ctx.session_control.is_none() {
+                            "Session control is unavailable on this machine."
+                        } else {
+                            "Session control worker busy; retry."
+                        }
                     });
                     None
                 }
@@ -1388,8 +1402,9 @@ mod tests {
             "code-collab/open-current-diff",
             "code-collab/open-all-changes-diff",
             "code-collab/open-turn-diff",
+            "session/preview-create",
         ] {
-            let max_ttl = if method == "local-project/control" {
+            let max_ttl = if matches!(method, "local-project/control" | "session/preview-create") {
                 300_000
             } else {
                 120_000
