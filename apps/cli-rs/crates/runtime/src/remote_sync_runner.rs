@@ -638,6 +638,19 @@ pub(crate) fn sync_cloud_workspace_mount_state(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) {
+    reconcile_cloud_mount(runtime, workspace_id, MountTrigger::RoomChange);
+}
+
+enum MountTrigger {
+    RoomChange,
+    CatalogScan,
+}
+
+fn reconcile_cloud_mount(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    trigger: MountTrigger,
+) {
     if runtime.root_cancel.is_cancelled()
         || !is_cloud_sync_enabled(runtime)
         || !is_cloud_workspace_id(workspace_id)
@@ -652,6 +665,15 @@ pub(crate) fn sync_cloud_workspace_mount_state(
         runtime.project_catalog_data_dir.as_deref(),
         workspace_id,
     );
+    // A directory left by an interrupted prepare supplies an ID, not a reason
+    // to open its namespace. A targeted room event can still discover a workspace.
+    if matches!(trigger, MountTrigger::CatalogScan)
+        && disk == CloudWorkspaceDiskStatus::Absent
+        && !controller_e2ee
+        && runtime.workspaces.read().get(workspace_id).is_none()
+    {
+        return;
+    }
     if is_removed_on_disk(disk) {
         let mounted = {
             let guard = runtime.workspaces.read();
@@ -758,6 +780,6 @@ pub(crate) fn reconcile_cloud_catalog_mounts(runtime: &DaemonRuntime) {
         }
     }
     for id in candidates {
-        sync_cloud_workspace_mount_state(runtime, &WorkspaceId(id));
+        reconcile_cloud_mount(runtime, &WorkspaceId(id), MountTrigger::CatalogScan);
     }
 }

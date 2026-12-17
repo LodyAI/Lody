@@ -2679,30 +2679,30 @@ impl lody_ports::RemoteSyncHandle for NoopRemoteSyncHandle {
     fn shutdown(&self) {}
 }
 
+struct Pairing(AtomicBool);
+impl lody_app::LocalE2eeControlPort for Pairing {
+    fn is_workspace_encrypted(&self, id: &str) -> bool {
+        id == "ws-cloud-e2ee" && self.0.load(Ordering::SeqCst)
+    }
+    fn handle_local_e2ee_pairing(&self, _: Value) -> PortResult<Value> {
+        unreachable!()
+    }
+    fn handle_local_e2ee_reset_identity(&self, _: Value) -> PortResult<Value> {
+        unreachable!()
+    }
+    fn pair_remote_machine_offer(&self, _: &str, _: bool) -> PortResult<Value> {
+        unreachable!()
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn cloud_workspace_mounts_defer_meta_scan_only_while_pairing_is_live() {
     use WorkspaceSecurityMode::{Plaintext, Unknown};
-    use lody_app::{ApplicationService, LocalE2eeControlPort};
+    use lody_app::ApplicationService;
     use lody_ports::DataPlaneRoom;
 
-    struct Pairing(AtomicBool);
-    impl LocalE2eeControlPort for Pairing {
-        fn is_workspace_encrypted(&self, id: &str) -> bool {
-            id == "ws-pairing" && self.0.load(Ordering::SeqCst)
-        }
-        fn handle_local_e2ee_pairing(&self, _: Value) -> PortResult<Value> {
-            unreachable!()
-        }
-        fn handle_local_e2ee_reset_identity(&self, _: Value) -> PortResult<Value> {
-            unreachable!()
-        }
-        fn pair_remote_machine_offer(&self, _: &str, _: bool) -> PortResult<Value> {
-            unreachable!()
-        }
-    }
-
     let tmp = tempfile::tempdir().unwrap();
-    let prepared = tmp.path().join("e2ee/account/ws-pairing/prepared");
+    let prepared = tmp.path().join("e2ee/account/ws-cloud-e2ee/prepared");
     std::fs::create_dir_all(&prepared).unwrap();
     std::fs::write(prepared.join("ab".repeat(16) + ".json"), "{}").unwrap();
     std::fs::write(tmp.path().join("e2ee/controller-index.json"), "{}").unwrap();
@@ -2721,17 +2721,13 @@ async fn cloud_workspace_mounts_defer_meta_scan_only_while_pairing_is_live() {
     )
     .unwrap();
     tokio::time::sleep(Duration::from_millis(1)).await;
-    assert_eq!(
-        mounted(&runtime).len(),
-        1,
-        "pairing must defer the first Meta scan"
-    );
+    assert_eq!(mounted(&runtime).len(), 1, "premature Meta scan");
 
     // The abandoned prepared file remains. A non-Meta event rechecks just this
     // workspace, then the newly started supervisor discovers the catalog row.
     pairing.0.store(false, Ordering::SeqCst);
     runtime.notify_data_plane_room_changed(
-        &WorkspaceId("ws-pairing".into()),
+        &WorkspaceId("ws-cloud-e2ee".into()),
         &DataPlaneRoom::Doc {
             doc_id: "doc".into(),
         },
@@ -2743,9 +2739,8 @@ async fn cloud_workspace_mounts_defer_meta_scan_only_while_pairing_is_live() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_removal_or_revocation()
- {
+#[tokio::test]
+async fn cloud_workspace_mounts_skip_interrupted_prepare_on_restart_until_pairing_resumes() {
     use WorkspaceSecurityMode::{Encrypted, Plaintext, Unknown};
     use lody_app::ApplicationService;
     use lody_ports::{
@@ -2759,7 +2754,7 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
     };
     use std::collections::BTreeMap;
 
-    struct MapControlPlane;
+    struct MapControlPlane(BackendProfile);
     impl ControlPlanePort for MapControlPlane {
         fn verify_machine_access(
             &self,
@@ -2783,13 +2778,12 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
             Ok(true)
         }
     }
-    struct DummyBackend(Arc<MapControlPlane>, BackendProfile);
-    impl BackendPort for DummyBackend {
+    impl BackendPort for MapControlPlane {
         fn profile(&self) -> &BackendProfile {
-            &self.1
+            &self.0
         }
         fn control_plane(&self) -> &dyn ControlPlanePort {
-            self.0.as_ref()
+            self
         }
     }
     struct MapEngine(Mutex<BTreeMap<String, WorkspaceSecurityMode>>);
@@ -2801,13 +2795,11 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
             &self,
             workspace_id: &WorkspaceId,
         ) -> PortResult<WorkspaceSecurityMode> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(&workspace_id.0)
-                .cloned()
-                .unwrap_or(Plaintext))
+            let mut modes = self.0.lock().unwrap();
+            Ok(modes
+                .entry(workspace_id.0.clone())
+                .or_insert(Plaintext)
+                .clone())
         }
         fn read_session_meta(
             &self,
@@ -2854,40 +2846,39 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
         let catalog = json!({"schemaVersion": 1, "workspaces": [row]});
         std::fs::write(data_dir.join("workspace-catalog.json"), catalog.to_string()).unwrap();
     };
-    write_catalog("active");
     let e2ee_ws_dir = data_dir.join("e2ee/acc_hash_1/ws-cloud-e2ee");
-    std::fs::create_dir_all(&e2ee_ws_dir).unwrap();
-    std::fs::write(
-        e2ee_ws_dir.join("binding.json"),
-        r#"{"workspaceId":"ws-cloud-e2ee"}"#,
-    )
-    .unwrap();
+    let prepared = e2ee_ws_dir.join("prepared");
+    std::fs::create_dir_all(&prepared).unwrap();
+    std::fs::write(prepared.join("ab".repeat(16) + ".json"), "{}").unwrap();
 
-    // Even if engine initially reports Plaintext for ws-cloud-e2ee before namespace init,
-    // runtime must mount it as Unknown (never Plaintext) until engine reports Encrypted.
+    let before = build_test_runtime(Arc::default(), Arc::default())
+        .with_data_dir(data_dir.clone())
+        .with_local_e2ee_control(Arc::new(Pairing(AtomicBool::new(true))));
+    before.set_remote_sync_handle(Arc::new(NoopRemoteSyncHandle));
+    assert_eq!(mounted(&before)[0].security_mode, Unknown);
+    before.shutdown().await;
+
+    write_catalog("active");
     let engine = Arc::new(MapEngine(Mutex::default()));
-    let backend: Arc<dyn BackendPort> = Arc::new(DummyBackend(
-        Arc::new(MapControlPlane),
-        BackendProfile {
-            profile_id: ProfileId("prof_mount".to_string()),
-            server_origin: "https://api.example".to_string(),
-            discovery: WellKnownDiscoveryDocument {
-                schema_version: 1,
-                instance_id: "inst_mount".to_string(),
-                control_api_url: "https://api.example".to_string(),
-                auth_issuer_url: "https://api.example/auth".to_string(),
-                site_origin: None,
-                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: CapabilitySet::default(),
-            },
-            network: BackendNetworkPolicy::default(),
+    let backend: Arc<dyn BackendPort> = Arc::new(MapControlPlane(BackendProfile {
+        profile_id: ProfileId("prof_mount".to_string()),
+        server_origin: "https://api.example".to_string(),
+        discovery: WellKnownDiscoveryDocument {
+            schema_version: 1,
+            instance_id: "inst_mount".to_string(),
+            control_api_url: "https://api.example".to_string(),
+            auth_issuer_url: "https://api.example/auth".to_string(),
+            site_origin: None,
+            auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: CapabilitySet::default(),
         },
-    ));
+        network: BackendNetworkPolicy::default(),
+    }));
     let mid = MachineId("m_mount_test".to_string());
     let make_deps = |with_backend: Option<Arc<dyn BackendPort>>| DaemonDependencies {
         machine_id: mid.clone(),
@@ -2925,24 +2916,37 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
         .notify_data_plane_room_changed(&WorkspaceId("lw_local".to_string()), &DataPlaneRoom::Meta);
     assert!(mounted(&runtime_local).is_empty());
 
-    let runtime = DaemonRuntime::with_settling_timeout(
-        make_deps(Some(Arc::clone(&backend))),
-        Duration::from_millis(50),
-    )
-    .with_data_dir(data_dir.clone());
+    let pairing = Arc::new(Pairing(AtomicBool::new(false)));
+    let runtime = DaemonRuntime::new(make_deps(Some(backend.clone())))
+        .with_data_dir(data_dir.clone())
+        .with_local_e2ee_control(pairing.clone());
     runtime.set_remote_sync_handle(Arc::new(NoopRemoteSyncHandle));
 
+    // Restart after prepare, before activation. Only the catalog workspace may start.
+    let views = mounted(&runtime);
+    assert_eq!(views.len(), 1, "orphaned prepare must stay unmounted");
+    assert!(!engine.0.lock().unwrap().contains_key(&ws_e2ee.0));
+    assert_eq!(views[0].workspace_id, ws_plain);
+    assert_eq!(views[0].security_mode, Plaintext);
+
+    let reconcile =
+        || runtime.notify_data_plane_room_changed(&WorkspaceId("*".into()), &DataPlaneRoom::Meta);
+    pairing.0.store(true, Ordering::SeqCst);
+    reconcile();
     let views = mounted(&runtime);
     assert_eq!(views.len(), 2);
     assert_eq!(views[0].workspace_id, ws_e2ee);
     assert_eq!(views[0].security_mode, Unknown);
-    assert_eq!(views[1].workspace_id, ws_plain);
-    assert_eq!(views[1].security_mode, Plaintext);
 
-    // Upgrade ws-cloud-e2ee once E2EE hub loads its genesis hash -> Encrypted reflected in ListAttachedWorkspaces.
-    let encrypted = Encrypted {
-        genesis_hash: "cd".repeat(32),
-    };
+    let binding = e2ee_ws_dir.join("binding.json");
+    let genesis_hash = "cd".repeat(32);
+    let record = json!({"workspaceId": ws_e2ee.0, "genesisHash": genesis_hash});
+    std::fs::write(&binding, record.to_string()).unwrap();
+    pairing.0.store(false, Ordering::SeqCst);
+    reconcile();
+    assert_eq!(mounted(&runtime)[0].security_mode, Unknown);
+
+    let encrypted = Encrypted { genesis_hash };
     engine
         .0
         .lock()
@@ -2953,16 +2957,19 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
 
     // Mark ws-cloud-plain remote_missing & wipe ws-cloud-e2ee -> both detach cleanly.
     write_catalog("remote_missing");
-    std::fs::remove_file(e2ee_ws_dir.join("binding.json")).unwrap();
+    std::fs::remove_file(binding).unwrap();
     std::fs::write(e2ee_ws_dir.join("removed.json"), r#"{"reason":"revoked"}"#).unwrap();
     runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !mounted(&runtime).is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("removed/wiped cloud workspaces must detach");
+    async fn wait_for_detach(runtime: &DaemonRuntime) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !mounted(runtime).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("removed or revoked workspace must detach");
+    }
+    wait_for_detach(&runtime).await;
 
     // Standalone remote_sync_runner (no remote_sync_handle) also detaches on auth revocation.
     let runtime_revoked =
@@ -2984,13 +2991,7 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
         None
     );
     assert!(sync_state.lock().revoked);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !mounted(&runtime_revoked).is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("auth-revoked cloud workspace must detach");
+    wait_for_detach(&runtime_revoked).await;
 
     runtime_local.shutdown().await;
     runtime.shutdown().await;
