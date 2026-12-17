@@ -20,7 +20,7 @@ test('Step 3 spawns a profile server and authenticates both bridge roles', async
   const d = await (await fixture()).createDesktop({ binary, modules: 'step3' })
   const pids = new Set<number>()
   try {
-    await profile(d, d.box.dataDir)
+    const { serverId } = await profile(d, d.box.dataDir)
     await d.launch()
     const status = () => d.invoke<AppServerBridgeStatus>('app.getAppServerBridgeStatus')
     await expect.poll(status, { timeout: 25000 }).toMatchObject({
@@ -46,7 +46,20 @@ test('Step 3 spawns a profile server and authenticates both bridge roles', async
     ).toContain(socket)
     expect(await d.invoke('cli.restart')).toMatchObject({ ok: true })
     await expect.poll(status).toMatchObject({ daemonPid: pid })
-    console.log(await status())
+    await d.app.evaluate(() => {
+      const starts: number[] = []
+      Reflect.set(globalThis, '__standaloneStarts', starts)
+      process
+        .getBuiltinModule('node:diagnostics_channel')
+        .channel('child_process')
+        .subscribe((event) => {
+          const child = (event as { process: import('node:child_process').ChildProcess }).process
+          child.once('spawn', () => {
+            if (child.spawnfile === process.env.LODY_RUST_CLI_BIN && child.spawnargs[1] === 'start')
+              starts.push(child.pid!)
+          })
+        })
+    })
     const { email, password, userId } = d.server.readyInfo.testAccount
     expect(
       await d.invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
@@ -90,8 +103,16 @@ test('Step 3 spawns a profile server and authenticates both bridge roles', async
     })
     const cli = await d.invoke<{ runtime?: { pid?: number }; phase: string }>('cli.getState')
     if (cli.runtime?.pid) pids.add(cli.runtime.pid)
-    console.log('CLI after sign-in', { phase: cli.phase, pid: cli.runtime?.pid })
+    expect(cli.phase).toBe('stopped')
+    expect(cli.runtime?.pid).toBeUndefined()
     const state = await inspectRuntimeOnFinalPort(d, workspaceId, genesisHashHex)
+    expect(state.auth).toMatchObject({ serverId, authenticated: true })
+    expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
+    const starts: number[] = await d.app.evaluate(() =>
+      Reflect.get(globalThis, '__standaloneStarts')
+    )
+    for (const child of starts) pids.add(child)
+    expect(starts).toEqual([])
     console.log('Step 3 public genesis only', {
       phase: state.phase,
       canSealWrites: state.canSealWrites,
@@ -115,16 +136,79 @@ test('Step 3 spawns a profile server and authenticates both bridge roles', async
   }
 })
 
+test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth session to a UDS test peer', async () => {
+  const { createDesktop } = await fixture()
+  const { listenForDesktopHost } = await import('../src/main/services/app-server-host-peer.mjs')
+  const d = await createDesktop({
+    binary,
+    modules: 'step3',
+    attach: async () => ({ endpoint: peer.endpoint, uiToken: 'test-ui' })
+  })
+  const peer = await listenForDesktopHost(d.box.root)
+  try {
+    const run = join(d.box.dataDir, 'run')
+    await mkdir(run, { recursive: true, mode: 0o700 })
+    await writeFile(join(run, 'app-server.host-secret'), randomBytes(32).toString('hex'), {
+      mode: 0o600
+    })
+    await d.launch()
+    await expect
+      .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
+      .toMatchObject({ hostControlActive: true, bridgeReady: true, ownership: 'attached' })
+    const serverId = selfhostServerId(d.server.readyInfo.convexUrl)
+    const bearer = async () => {
+      const reply = await peer.request('host/auth-token', { serverId, forceRefresh: true })
+      expect(reply.error === undefined).toBe(true)
+      return reply.result.token
+    }
+    expect((await bearer()) === undefined).toBe(true)
+    const { email, password } = d.server.readyInfo.testAccount
+    const login = await d.invoke<{ data: { token: string } }>('auth.signInWithDevEmailPassword', {
+      email,
+      password,
+      rememberMe: true
+    })
+    expect(Boolean(login.data.token) && (await bearer()) === login.data.token).toBe(true)
+    await d.invoke('auth.signOut')
+    expect((await bearer()) === undefined).toBe(true)
+    const scope = { namespace: randomUUID(), keyId: 'host-kek' }
+    const plaintextKekB64 = randomBytes(32).toString('base64')
+    const sealed = await peer.request('host/kek-wrap', { ...scope, plaintextKekB64 })
+    expect(sealed.result.keyId).toBe(scope.keyId)
+    const { wrappedKekB64 } = sealed.result
+    expect(typeof wrappedKekB64).toBe('string')
+    const opened = await peer.request('host/kek-unwrap', { ...scope, wrappedKekB64 })
+    expect(opened.result?.plaintextKekB64 === plaintextKekB64).toBe(true)
+    const wrong = await peer.request('host/kek-unwrap', {
+      ...scope,
+      namespace: randomUUID(),
+      wrappedKekB64
+    })
+    expect(wrong.error?.code).toBe(-32005)
+  } finally {
+    try {
+      await d.dispose()
+    } finally {
+      await peer.close()
+    }
+  }
+})
+
 type Desktop = Awaited<ReturnType<typeof import('./e2ee-selfhost-fixture.mts').createDesktop>>
+function selfhostServerId(serverOrigin: string) {
+  return (
+    new URL(serverOrigin).host.replace(/[^a-z0-9]+/g, '-') +
+    '-' +
+    createHash('sha256').update(serverOrigin).digest('hex').slice(0, 12)
+  )
+}
+
 async function profile(d: Desktop, dataDir: string) {
   const serverOrigin = d.server.readyInfo.convexUrl
   const res = await fetch(serverOrigin + '/.well-known/lody-configuration')
   expect(res.ok).toBe(true)
   const discovery = await res.json()
-  const serverId =
-    new URL(serverOrigin).host.replace(/[^a-z0-9]+/g, '-') +
-    '-' +
-    createHash('sha256').update(serverOrigin).digest('hex').slice(0, 12)
+  const serverId = selfhostServerId(serverOrigin)
   const scoped = join(dataDir, 'servers', serverId)
   await mkdir(scoped, { recursive: true })
   await writeFile(
@@ -284,35 +368,46 @@ async function scanAppServerStore(d: Desktop, dataDir: string, canaries: Record<
 async function inspectRuntimeOnFinalPort(d: Desktop, workspaceId: string, genesisHash: string) {
   return d.page.evaluate(
     ({ workspaceId, genesisHash }) =>
-      new Promise<{ phase: string; canSealWrites: boolean; installedEpochs: number[] }>(
-        (resolve, reject) => {
-          const nonce = crypto.randomUUID()
-          const timeout = setTimeout(() => reject(new Error('Step 3 RPC deadline exceeded')), 10000)
-          window.addEventListener('message', function receive(event) {
-            if (event.source !== window || event.data !== nonce || !event.ports.length) return
-            window.removeEventListener('message', receive)
-            const port = event.ports[0]
-            const send = (action: string, payload: unknown) =>
-              port.postMessage({
-                type: 'rpc-request',
-                id: action,
-                method: 'client/execute',
-                params: { command: { domain: 'e2ee', action, workspace_id: workspaceId, payload } }
-              })
-            port.onmessage = ({ data }) => {
-              if (data.type === 'ready')
-                send('pin_security_mode', { mode: 'encrypted', genesis_hash: genesisHash })
-              if (data.type !== 'rpc-response') return
-              if (data.error) reject(new Error(data.error.message))
-              else if (data.id === 'pin_security_mode') return send('status', {})
-              else resolve(data.result.reply.data)
-              clearTimeout(timeout)
-              port.close()
-            }
-          })
-          Reflect.get(window, 'ipc').acquireBridgePort(nonce)
-        }
-      ),
+      new Promise<{
+        phase: string
+        canSealWrites: boolean
+        installedEpochs: number[]
+        auth: unknown
+      }>((resolve, reject) => {
+        const nonce = crypto.randomUUID()
+        const timeout = setTimeout(() => reject(new Error('Step 3 RPC deadline exceeded')), 10000)
+        window.addEventListener('message', function receive(event) {
+          if (event.source !== window || event.data !== nonce || !event.ports.length) return
+          window.removeEventListener('message', receive)
+          const port = event.ports[0]
+          let auth: unknown
+          const send = (action: string, payload: unknown) =>
+            port.postMessage({
+              type: 'rpc-request',
+              id: action,
+              method: 'client/execute',
+              params: {
+                command:
+                  action === 'current_token_status'
+                    ? { domain: 'auth', action }
+                    : { domain: 'e2ee', action, workspace_id: workspaceId, payload }
+              }
+            })
+          port.onmessage = ({ data }) => {
+            if (data.type === 'ready') send('current_token_status', {})
+            if (data.type !== 'rpc-response') return
+            if (data.error) reject(new Error(data.error.message))
+            else if (data.id === 'current_token_status') {
+              auth = data.result.reply.data
+              return send('pin_security_mode', { mode: 'encrypted', genesis_hash: genesisHash })
+            } else if (data.id === 'pin_security_mode') return send('status', {})
+            else resolve({ ...data.result.reply.data, auth })
+            clearTimeout(timeout)
+            port.close()
+          }
+        })
+        Reflect.get(window, 'ipc').acquireBridgePort(nonce)
+      }),
     { workspaceId, genesisHash }
   )
 }

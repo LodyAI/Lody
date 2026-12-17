@@ -263,7 +263,9 @@ export function startApplication(
         }
       },
       () => {
-        void cliService.restartAutoStart().catch(() => console.warn('[Auth] CLI restart failed'))
+        void appServerRuntime
+          .onAuthenticated(cliService)
+          .catch(() => console.warn('[Auth] CLI restart failed'))
       }
     )
     const storageGuard = createElectronStorageGuard()
@@ -305,6 +307,7 @@ export function startApplication(
     })
     const appServerRuntime = new AppServerRuntime({
       authService,
+      selfhostOrigin: selfhost?.VITE_CONVEX_DEPLOY_URL,
       getCutoverSwitch: () => appServerCutover
     })
     const notificationService = new NotificationService(() => getMainWindow())
@@ -418,24 +421,18 @@ export function startApplication(
       hideWindowOnAutoLaunch
     })
     setWindowsTrayAvailable(windowsTrayService.start())
-    if (appServerCutover.enabled) {
-      void appServerRuntime
-        .start()
-        .then((started) => {
-          if (started && appServerRuntime.isHostControlActive) {
-            void appServerRuntime
-              .setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
-              .catch(() => {})
-            return
-          }
-          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
-        })
-        .catch(() => {
-          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
-        })
-    } else {
+    const startLocalAgent = async () => {
+      if (appServerCutover.enabled) {
+        await appServerRuntime.start().catch(() => false)
+        if (isAppQuitting()) return
+        if (appServerRuntime.isHostControlActive) {
+          await appServerRuntime.setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+          return
+        }
+      }
       cliService.autoStart(getMainWindow()?.webContents ?? undefined)
     }
+    void startLocalAgent().catch(() => console.warn('[Electron] Local agent startup failed'))
     appUpdaterService.start()
 
     let quitRecoveryOnly = false
@@ -539,18 +536,7 @@ export function startApplication(
         setWindowsTrayAvailable(windowsTrayService.start())
         appUpdaterService.start()
         resumeDesktopE2eeAccount()
-        if (appServerCutover.enabled) {
-          void appServerRuntime
-            .start()
-            .then((started) => {
-              if (!started || !appServerRuntime.isHostControlActive) {
-                cliService.autoStart(undefined)
-              }
-            })
-            .catch(() => cliService.autoStart(undefined))
-        } else {
-          cliService.autoStart(undefined)
-        }
+        void startLocalAgent().catch(() => console.warn('[Electron] Local agent recovery failed'))
         openOrFocusMainWindow({ icon })
         return true
       },
