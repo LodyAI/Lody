@@ -33,7 +33,9 @@ export type StreamsHost = {
   runtime: (typeof runtimes)[number];
   platform: (typeof platforms)[number];
   version?: string;
-  source: () => StreamsSource;
+  /** Local consent generation. Never serialized. Null disables all request context. */
+  sharingRevision: () => number | null;
+  source: (revision: number) => StreamsSource;
 };
 type Send = (url: string, init?: RequestInit) => Promise<Response>;
 type Shards = Partial<Record<'bootstrap' | 'catchup' | 'largePost' | 'other', readonly string[]>>;
@@ -43,7 +45,6 @@ type Options = {
   shardUrls?: Shards;
   fetch?: Send;
   action?: 'machine_rpc';
-  cursor?: CursorReason;
 };
 const rotationMs = 15 * 60_000;
 
@@ -59,11 +60,16 @@ function diagnosticId() {
 
 // One in-memory window per JS realm. Rotate room tokens with it so they
 // cannot link requests across two instance windows, even after a clock reset.
-let currentWindow: { started: number; instance?: string } | undefined;
-function attributionWindow() {
+let currentWindow: { started: number; revision: number; instance?: string } | undefined;
+function attributionWindow(revision: number) {
   const now = Date.now();
-  if (!currentWindow || now < currentWindow.started || now - currentWindow.started >= rotationMs) {
-    currentWindow = { started: now, instance: diagnosticId() };
+  if (
+    !currentWindow ||
+    revision !== currentWindow.revision ||
+    now < currentWindow.started ||
+    now - currentWindow.started >= rotationMs
+  ) {
+    currentWindow = { started: now, revision, instance: diagnosticId() };
   }
   return currentWindow;
 }
@@ -129,7 +135,17 @@ export function createStreamsAttribution(host: StreamsHost, options: Options) {
   }
   const client = streamsClientHeader(host);
   const reasons = new Map<string, CursorReason>();
+  let revision: number | null = null;
+  const sharing = () => {
+    const next = host.sharingRevision();
+    if (next !== revision) {
+      reasons.clear();
+      revision = next;
+    }
+    return next;
+  };
   const cursor = (stream: string, reason?: CursorReason) => {
+    if (sharing() === null) return;
     reasons.delete(stream);
     if (reason) {
       if (reasons.size >= 128) reasons.delete(reasons.keys().next().value!);
@@ -151,19 +167,42 @@ export function createStreamsAttribution(host: StreamsHost, options: Options) {
         return send(input, init);
       }
       if (!allowed.has(url.origin) || !url.pathname.includes('/ds/')) return send(input, init);
-      const active = attributionWindow();
+      const headers = new Headers(init.headers);
+      headers.delete('X-Loro-Context');
+      headers.delete('X-Loro-Client');
+      // GET /snapshot redirects to the current offset. Browser manual redirects
+      // are opaque, so leave redirect handling to fetch, without diagnostic headers.
+      if (
+        (init.method ?? 'GET').toUpperCase() === 'GET' &&
+        /\/ds\/[^/]+\/[^/]+\/snapshot$/u.test(url.pathname)
+      ) {
+        return send(input, { ...init, headers });
+      }
+      if (client.length <= 512 && /^[A-Za-z0-9=;_.+-]+$/u.test(client))
+        headers.set('X-Loro-Client', client);
+      const deliver = () =>
+        send(input, {
+          ...init,
+          headers,
+          redirect: init.redirect === 'manual' ? 'manual' : 'error',
+        });
+      const consent = sharing();
+      if (consent === null) {
+        window = undefined;
+        sync = undefined;
+        currentWindow = undefined;
+        return deliver();
+      }
+      const { entry, action } = host.source(consent);
+      if (!entries.includes(entry) || !actions.includes(action)) return deliver();
+      const active = attributionWindow(consent);
       if (active !== window) {
         window = active;
         sync = diagnosticId();
         attempt = 0;
       }
       const phase = probe ? 'snapshot_probe' : requestPhase(url, init);
-      const { entry, action } = host.source();
-      if (!entries.includes(entry) || !actions.includes(action)) return send(input, init);
-      const reason =
-        phase === 'bootstrap'
-          ? ((stream ? reasons.get(stream) : undefined) ?? options.cursor)
-          : undefined;
+      const reason = phase === 'bootstrap' && stream ? reasons.get(stream) : undefined;
       const fields = [
         'entry=' + entry,
         'action=' +
@@ -176,19 +215,10 @@ export function createStreamsAttribution(host: StreamsHost, options: Options) {
         fields.push('cursor=' + reason);
         if (stream) reasons.delete(stream);
       }
-      const headers = new Headers(init.headers);
       const context = fields.join(';');
-      for (const [key, value] of [
-        ['X-Loro-Client', client],
-        ['X-Loro-Context', context],
-      ] as const) {
-        if (value.length <= 512 && /^[A-Za-z0-9=;_.+-]+$/u.test(value)) headers.set(key, value);
-      }
-      return send(input, {
-        ...init,
-        headers,
-        redirect: init.redirect === 'manual' ? 'manual' : 'error',
-      });
+      if (context.length <= 512 && /^[A-Za-z0-9=;_.+-]+$/u.test(context))
+        headers.set('X-Loro-Context', context);
+      return deliver();
     };
   };
   return {

@@ -1,10 +1,15 @@
-import { cliStreamsHost } from '@/utils/streams-attribution';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
+import { writeUsageSharing, syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { cliStreamsHost, withMcpStreamsSource } from '@/utils/streams-attribution';
 import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   actionToolInputSchema,
@@ -585,7 +590,77 @@ describe('Lody command help over MCP', () => {
   });
 });
 
+async function cloudInstallation() {
+  const root = await mkdtemp(join(tmpdir(), 'streams-consent-'));
+  useTestDataDirectory(root);
+  vi.stubEnv('LODY_PLATFORM', 'cloud');
+  vi.stubEnv('DO_NOT_TRACK', undefined);
+  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', undefined);
+  writeUsageSharing(true);
+  return async () => {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  };
+}
+
+it('gates existing CLI and MCP transports across preference and environment changes', async () => {
+  const cleanup = await cloudInstallation();
+  const target = 'https://gateway.example.test/ds/lody/synthetic';
+  const tags: Array<string | null> = [];
+  const { fetch: send } = createStreamsAttribution(cliStreamsHost, {
+    target,
+    fetch: async (_, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('X-Loro-Client')).toContain('sdk=js');
+      tags.push(headers.get('X-Loro-Context'));
+      return new Response(null);
+    },
+  });
+  const chat = () => withMcpStreamsSource('lody_session_chat', () => send(target));
+  try {
+    await chat();
+    syncAccountUsageSharing(false);
+    await chat();
+    await send(target);
+    await withMcpStreamsSource('lody_session_history', async () => {
+      writeUsageSharing(true);
+      await send(target);
+    });
+    await chat();
+    vi.stubEnv('DO_NOT_TRACK', '1');
+    await chat();
+    vi.stubEnv('DO_NOT_TRACK', undefined);
+    vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'true');
+    await send(target);
+    vi.stubEnv('LODY_DISABLE_USAGE_SHARING', undefined);
+    vi.stubEnv('LODY_PLATFORM', 'local');
+    await chat();
+    expect(tags[0]).toContain('entry=mcp;action=session_chat');
+    expect(tags.slice(1, 3)).toEqual([null, null]);
+    expect(tags[3]).not.toContain('session_history');
+    expect(tags[4]).toContain('entry=mcp;action=session_chat');
+    expect(tags[4]).not.toContain(tags[0]!.match(/instance=[a-f0-9]+/u)![0]);
+    expect(tags.slice(5)).toEqual([null, null, null]);
+
+    vi.stubEnv('LODY_PLATFORM', 'cloud');
+    await withMcpStreamsSource('lody_session_history', async () => {
+      await send(target);
+      writeUsageSharing(false);
+      await send(target);
+      writeUsageSharing(true);
+      await send(target);
+    });
+    expect(tags[8]).toContain('entry=mcp;action=session_history');
+    expect(tags[9]).toBeNull();
+    expect(tags[10]).toContain('entry=background;action=sync');
+    expect(tags[10]).not.toContain(tags[8]!.match(/sync=[a-f0-9]+/u)![0]);
+  } finally {
+    await cleanup();
+  }
+});
+
 it('attributes concurrent daemon Session tool reads and retires their source on return', async () => {
+  const cleanup = await cloudInstallation();
   const server = new McpServer({ name: 'synthetic', version: '1' });
   const handlers: SessionToolHandlers = new Map();
   const register = createSessionToolRegistrar(
@@ -640,6 +715,7 @@ it('attributes concurrent daemon Session tool reads and retires their source on 
       'entry=cli;action=sync',
     ]);
   } finally {
+    await cleanup();
     await server.close();
   }
 });

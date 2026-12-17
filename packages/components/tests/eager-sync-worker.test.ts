@@ -1,3 +1,5 @@
+import { enableStreamsSharing } from '../src/lib/streams-host';
+import { writeDeviceUsageSharing } from '../src/lib/usage-sharing';
 import { describe, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
@@ -933,6 +935,63 @@ describe('cloud prefetch checkpoints', () => {
     };
   }
 
+  it('updates the running cloud worker when sharing changes and detaches on termination', async () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), {
+        localStorage: {
+          getItem: (key: string) => stored.get(key) ?? null,
+          setItem: (key: string, value: string) => stored.set(key, value),
+        },
+      })
+    );
+    const stop = enableStreamsSharing();
+    const h = harness();
+    const client = clientHarness(async () => h.request.transport);
+    try {
+      const result = client.client.prefetch('room', 1, new AbortController().signal);
+      const worker = await client.starts[0].promise;
+      const start = worker.inputs.find((input) => input.type === 'start')!;
+      expect(start.sharingRevision).toEqual(expect.any(Number));
+      let revision = start.sharingRevision ?? null;
+      const contexts: Array<string | null> = [];
+      h.deps.sharingRevision = () => revision;
+      h.deps.fetch = async (url, init) => {
+        contexts.push(new Headers(init?.headers).get('X-Loro-Context'));
+        return h.fetch(url, init);
+      };
+      function toggle(enabled: boolean) {
+        writeDeviceUsageSharing(enabled);
+        const change = worker.inputs.at(-1);
+        if (change?.type !== 'sharing') throw new Error('Missing worker permission change');
+        revision = change.revision;
+      }
+      h.deps.auth = async () => {
+        toggle(false);
+        return 'token';
+      };
+      expect(await runEagerSyncWorkerTask(h.request, h.deps)).toBe('synced');
+      expect(contexts.length).toBeGreaterThan(0);
+      expect(contexts.every((value) => value === null)).toBe(true);
+      toggle(true);
+      expect(revision).not.toEqual(start.sharingRevision);
+      h.request.lastMessageAt++;
+      h.change();
+      h.deps.auth = async () => 'token';
+      expect(await runEagerSyncWorkerTask(h.request, h.deps)).toBe('synced');
+      expect(contexts.at(-1)).toContain('entry=background;action=prefetch');
+      worker.emit({ type: 'complete', outcome: 'synced' });
+      expect(await result).toBe('synced');
+      expect(worker.terminated).toBe(true);
+    } finally {
+      client.client.dispose();
+      stop();
+      h.remote.free();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps old v1 windows readable while writing checkpoints and separate refusal metadata', async () => {
     const h = harness();
     let oldWindow: IDBDatabase | undefined;
@@ -1150,6 +1209,7 @@ describe('cloud prefetch checkpoints', () => {
   it('bounds incomplete checkpoint bootstrap downloads over 24 hours across window restarts', async () => {
     async function observeDay(legacyNetworkClassification: boolean) {
       const h = harness();
+      h.deps.sharingRevision = () => 1;
       // Exercise actual loopback HTTP with the published SDK, not a simulated
       // transport outcome. Only the server's CRDT bytes and clock are controlled.
       const diagnostics: { client: unknown; context: unknown }[] = [];
