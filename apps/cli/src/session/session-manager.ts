@@ -27,6 +27,7 @@ import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import path from 'node:path';
 import {
   ensureCredentialHelperAtPath,
+  getCredentialHelperPath,
   buildCredentialHelperValueForPath,
 } from '@/lib/git-credential-helper-script';
 import { EventEmitter } from 'eventemitter3';
@@ -1659,10 +1660,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       }
       Object.assign(sessionEnv, localConfig);
       // Checkout filters and LFS ask Git for credentials directly, outside HTTP transport.
-      const helperPath = path.join(
-        getGhShimHostBinDir(brokerStateFilePath),
-        'git-credential-lody.cjs'
-      );
+      const helperPath = getCredentialHelperPath(brokerStateFilePath);
       ensureCredentialHelperAtPath(helperPath);
       const helperValue = buildCredentialHelperValueForPath(helperPath);
       Object.assign(

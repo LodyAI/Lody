@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { buildWindowsNodeCmdLauncher, writeIfChanged } from './shell-file-utils';
+import { githubScriptHeader } from './github-script-launcher';
 import { githubCredentialRuntime } from './github-credential-runtime';
 import { formatErrorMessage } from '@/utils/format-error';
 
@@ -215,8 +216,7 @@ export function ensureGitHubGitTransport(
     }
   }
   writeIfChanged(path.join(directory, 'package.json'), '{"type":"commonjs"}\n');
-  const source = String.raw`#!/usr/bin/env node
-'use strict';
+  const source = String.raw`${githubScriptHeader()}
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
@@ -376,14 +376,9 @@ main().catch(error => { diagnostic('git', 'failed', error); process.exitCode = 1
   }
   writeIfChanged(
     path.join(directory, 'git'),
-    String.raw`#!/usr/bin/env node
+    String.raw`${githubScriptHeader()}
 const { spawn } = require('child_process');
 const path = require('path');
-// Strip ELECTRON_RUN_AS_NODE once the wrapper itself is running so native git,
-// hooks, and spawned editors never inherit it.
-for (const key of Object.keys(process.env)) {
-  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
-}
 const args = process.argv.slice(2);
 let command;
 for (let i = 0; i < args.length; i++) {
