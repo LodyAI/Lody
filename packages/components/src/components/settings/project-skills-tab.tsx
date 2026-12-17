@@ -247,8 +247,8 @@ export function ProjectSkillsView({
 
     return groups.flatMap((group) => {
       const skills = group.skills.filter((skill) =>
-        [skill.name, skill.description, skill.author, skill.relativePath].some((value) =>
-          value?.toLowerCase().includes(normalizedSearchQuery)
+        [skill.name, skill.displayName, skill.description, skill.author, skill.relativePath].some(
+          (value) => value?.toLowerCase().includes(normalizedSearchQuery)
         )
       );
       return skills.length > 0 ? [{ ...group, skills }] : [];
@@ -483,7 +483,12 @@ function SkillRow({
     <div {...stylex.props(styles.row)}>
       <div {...stylex.props(styles.rowHead)}>
         <div {...stylex.props(styles.rowTitle)}>
-          <span {...stylex.props(styles.rowName)}>{skill.name}</span>
+          <span
+            {...stylex.props(styles.rowName)}
+            title={skill.displayName ? skill.name : undefined}
+          >
+            {skill.displayName ?? skill.name}
+          </span>
           {skill.version ? <SkillVersionBadge version={skill.version} size="sm" /> : null}
           {skill.isSymlink ? (
             <SkillSymlinkBadge symlinkTarget={skill.symlinkTarget} size="sm" />

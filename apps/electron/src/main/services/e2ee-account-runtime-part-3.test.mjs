@@ -136,12 +136,10 @@ void test(
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'delivering' }
     ])
-    // The only renderer window goes away while the key round is still running.
     f.owner().readers.get('team').delete(1)
     assert.deepEqual(f.closed, [])
     f.keyGate.resolve()
     await f.ipc.keyDeliveryIdle('A', 'team')
-    // Main's own reader kept the workspace open, then released it after delivery.
     assert.deepEqual(f.closed, ['original-A'])
     f.owner().readers.set('team', new Map([[1, 1]]))
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
@@ -161,11 +159,9 @@ void test(
     const clock = fakeKeyDeliveryTimers()
     f.ipc.keyDeliveryTimers = clock.timers
     const requestId = `account-device-${randomUUID()}`
-    // What the account-pairing host calls once the admission commits.
     f.ipc.trackKeyDelivery('A', 'team', requestId, approvalDevice)
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.equal(keyDeliveryState(f, requestId).state, 'failed')
-    // Main scheduled the next round at the failure's backoff.
     assert.deepEqual(
       clock.pending.map((timer) => timer.ms),
       [KEY_DELIVERY_RETRY_DELAYS[0]]
@@ -274,12 +270,10 @@ void test(
     let started = round()
     f.ipc.trackKeyDelivery('A', 'team', first, approvalDevice)
     await started
-    // Admitted during pass one: covered by the follow-up pass.
     f.ipc.trackKeyDelivery('A', 'team', second, approvalDevice)
     started = round()
     gates[0].resolve()
     await started
-    // Admitted during pass two, the last pass of this run.
     f.ipc.trackKeyDelivery('A', 'team', third, approvalDevice)
     gates[1].resolve()
     await f.ipc.keyDeliveryIdle('A', 'team')
@@ -643,9 +637,12 @@ void test('account-wide pairing runs from the new device request to an installed
   await assert.rejects(Effect.runPromise(newDevice.host.open(f.workspaceId)))
 
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
-  assert.deepEqual(preview.workspaces, [
-    { workspaceId: f.workspaceId, name: 'Synthetic encrypted workspace' }
-  ])
+  const [{ deviceId: previewedDeviceId, ...previewed }] = preview.workspaces
+  assert.equal(preview.workspaces.length, 1)
+  assert.deepEqual(previewed, {
+    workspaceId: f.workspaceId,
+    name: 'Synthetic encrypted workspace'
+  })
   assert.equal(preview.deviceName, 'Synthetic second desktop')
   const result = await Effect.runPromise(
     approving.approveAccountPairing({
@@ -662,6 +659,7 @@ void test('account-wide pairing runs from the new device request to an installed
   // The installed invitation opens the workspace with the new device's own identity.
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
   assert.equal(opened.deviceKind, 'personal')
+  assert.equal(opened.deviceId, previewedDeviceId)
   const approverStatus = await Effect.runPromise(approver.host.status(f.workspaceId))
   assert.notEqual(opened.signingPublicKey, approverStatus.signingPublicKey)
   assert.equal(opened.genesisHash, genesisHash)
@@ -920,8 +918,10 @@ void test('after a failed first delivery, main retries the account-pairing key o
 
 void test('a newer request for keys already admitted receives the admission still in force', async (t) => {
   const { f, newDevice, requester, approving, appended } = await accountPairingFixture(t)
+  const alreadyAdmitted = []
   const approve = async (request) => {
     const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+    alreadyAdmitted.push(preview.workspaces[0].admitted === true)
     return Effect.runPromise(
       approving.approveAccountPairing({
         pairingString: request.pairingString,
@@ -941,6 +941,7 @@ void test('a newer request for keys already admitted receives the admission stil
     { workspaceId: f.workspaceId, outcome: 'admitted' }
   ])
   assert.equal(appended.length, 1)
+  assert.deepEqual(alreadyAdmitted, [false, true])
   const joined = await Effect.runPromise(requester.accountPairingRequest())
   assert.equal(joined.status, 'joined')
   const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
@@ -1376,6 +1377,7 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
     }
   }
   const submitted = []
+  const declined = []
   const desktop = await nativeAccountFixture(t)
   const client = {
     history: ({ workspaceId }) => Effect.promise(() => ledgerPage(workspaceId)),
@@ -1412,6 +1414,14 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
           expiresAt: request.expiresAt
         }
       }),
+    pairingRead: ({ lookupId }) =>
+      Effect.sync(() => {
+        const index = submitted.findIndex((request) => request.lookupId === lookupId)
+        return index < 0
+          ? null
+          : { ...submitted[index], requestId: `request-${index + 1}`, status: 'pending' }
+      }),
+    pairingDecline: ({ requestId }) => Effect.sync(() => void declined.push(requestId)),
     pairingClaim: () => Effect.succeed({ status: 'pending', approvals: [] })
   }
   const sender = Object.assign(new EventEmitter(), {
@@ -1468,8 +1478,10 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
   )
   // Cancelling with a non-matching lookupId preserves codeOne; matching lookupId cancels it.
   await ipc.cancelAccountPairing({ expectedLookupId: codeTwo.lookupId })
+  assert.deepEqual(declined, [])
   assert.equal((await ipc.accountPairingRequest(hints))?.status, 'waiting')
   await ipc.cancelAccountPairing({ expectedLookupId: codeOne.lookupId })
+  assert.equal(declined.length, 1)
   assert.equal((await ipc.accountPairingRequest(hints))?.status, 'expired')
 
   // Automatic pairing passes workspaceId explicitly and scopes to that single workspace.
@@ -1566,13 +1578,20 @@ void test(
   async (t) => {
     let path
     const calls = []
-    const f = await rotatedTeam(t, (name, { device }) => {
-      if (!path || device !== 'owner' || !name.startsWith('mailbox.')) return Effect.void
-      calls.push(name)
-      // A relay call suspends its fiber, as a network round trip does.
-      return Effect.andThen(path.call(), Effect.yieldNow)
-    })
-    path = criticalPath(t)
+    const f = await rotatedTeam(
+      t,
+      (name, { device }) => {
+        if (!path || device !== 'owner' || !name.startsWith('mailbox.')) return Effect.void
+        calls.push(name)
+        // A relay call suspends its fiber, as a network round trip does.
+        return Effect.andThen(path.call(), Effect.yieldNow)
+      },
+      {
+        beforeRotate: () => {
+          path = criticalPath(t)
+        }
+      }
+    )
     await f.approver.refresh('team')
     const tally = Object.entries(
       calls.reduce((counts, name) => ({ ...counts, [name]: (counts[name] ?? 0) + 1 }), {})
@@ -1591,17 +1610,23 @@ void test(
     let refusing = true
     let refused
     const puts = []
-    const f = await rotatedTeam(t, (name, { device, args }) => {
-      if (!watching || device !== 'owner' || name !== 'mailbox.put') return Effect.void
-      const [slot, frame] = args
-      puts.push({ slot, frame: Buffer.from(frame).toString('hex') })
-      refused ??= puts.at(-1)
-      return refusing && slot === refused.slot
-        ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'conflict' }))
-        : Effect.yieldNow
-    })
-    watching = true
-    await f.approver.refresh('team')
+    const f = await rotatedTeam(
+      t,
+      (name, { device, args }) => {
+        if (!watching || device !== 'owner' || name !== 'mailbox.put') return Effect.void
+        const [slot, frame] = args
+        puts.push({ slot, frame: Buffer.from(frame).toString('hex') })
+        refused ??= puts.at(-1)
+        return refusing && slot === refused.slot
+          ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'conflict' }))
+          : Effect.yieldNow
+      },
+      {
+        beforeRotate: () => {
+          watching = true
+        }
+      }
+    )
     refusing = false
     assert.equal(new Set(puts.map((put) => put.slot)).size, 5)
     // The next round re-sends only the refused task, with its exact original ciphertext.
@@ -1611,6 +1636,143 @@ void test(
     puts.length = 0
     await f.approver.refresh('team')
     assert.deepEqual(puts, [])
+  }
+)
+
+/** `desktop` is a joined member's desktop that holds the current key. Two members join after
+ * it: the first got its key from the approver; the second is admitted, but the approver's
+ * sends never arrive and nobody retries them. `desktop` has sent neither of them anything. */
+async function teamWithKeylessDevice(t) {
+  const calls = []
+  let refusing
+  let lagging = false
+  const f = await twoDeviceMemberJoin(t, {
+    reportedStatus: (value) => (lagging ? { ...value, status: 'NeedsEnvelope' } : value),
+    latency: (name, { device, args }) =>
+      Effect.suspend(() => {
+        calls.push({ name, device, frame: name === 'mailbox.put' ? Buffer.from(args[1]) : null })
+        return refusing?.(name, device)
+          ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'unavailable' }))
+          : Effect.void
+      })
+  })
+  f.approver.keyDeliveryTimers = fakeKeyDeliveryTimers().timers
+  await f.approver.open('team')
+  const approve = async (requestId) => {
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+  }
+  const join = async (ipc, { requestId }, accountId) => {
+    await approve(requestId)
+    assert.equal((await ipc.claimMemberJoin('team', requestId)).ready, true)
+    await ipc.memberSettleIdle(accountId, 'team')
+  }
+  await join(f.joiner, await f.submit(), 'member')
+  const served = await f.addMember('m3', 11)
+  await join(served.ipc, served.submitted, 'm3')
+  refusing = (name, device) => name === 'mailbox.put' && device === 'owner'
+  const keyless = await f.addMember('m2', 10)
+  const keylessRequest = keyless.submitted.requestId
+  await approve(keylessRequest)
+  const claim = () => keyless.ipc.claimMemberJoin('team', keylessRequest)
+  assert.equal((await claim()).ready, false)
+  const { device } = f.approver.keyDelivery.slots.get('acc1\nteam').requests.get(keylessRequest)
+  const clock = fakeKeyDeliveryTimers()
+  const time = { now: 1_000_000 }
+  f.joiner.keyDeliveryTimers = clock.timers
+  f.joiner.keyDeliveryNow = () => time.now
+  calls.length = 0
+  return {
+    ...f,
+    desktop: f.joiner,
+    claim,
+    time,
+    waiting: clock.pending,
+    /** Runs the waiting background round to its end and returns this desktop's requests. */
+    async round() {
+      calls.length = 0
+      assert.deepEqual(
+        clock.pending.map((timer) => timer.ms),
+        [30_000]
+      )
+      clock.pending.shift().run()
+      await f.joiner.openKeyRoundIdle('member', 'team')
+      return calls.filter((call) => call.device === 'member').map((call) => call.name)
+    },
+    requests: () => calls.filter((call) => call.device === 'member').map((call) => call.name),
+    /** Whether each envelope this desktop sent names the keyless device as its recipient. */
+    sentToKeyless: () =>
+      calls
+        .filter((call) => call.device === 'member' && call.frame)
+        .map((call) => call.frame.includes(Buffer.from(device, 'hex'))),
+    refuse: (next) => {
+      refusing = next
+    },
+    /** From now on the relay claims that every device still needs its key. */
+    lagMailbox: () => {
+      lagging = true
+    },
+    keylessRequest
+  }
+}
+
+void test(
+  'an open desktop sends the current key to a device whose approver never delivered it',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    await f.desktop.open('team')
+    assert.deepEqual(f.requests(), [])
+    const requests = await f.round()
+    t.diagnostic(`one device missing: ${requests.join(' ')}`)
+    assert.deepEqual(f.sentToKeyless(), [true], 'the member who already has the key gets nothing')
+    assert.equal((await f.claim()).ready, true)
+  }
+)
+
+void test(
+  'an open desktop sends no key to a device removed since its last ledger refresh, even if the relay asks for one',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    await f.desktop.open('team')
+    const listed = await f.desktop.refresh('team', { keyMode: 'none' })
+    await f.approver.removeMember('team', f.keylessRequest)
+    f.lagMailbox()
+    await f.round()
+    assert.ok((await f.desktop.status('team')).length > listed.length)
+    assert.deepEqual(f.sentToKeyless(), [false], 'sends only to the member still in the ledger')
+  }
+)
+
+void test(
+  'an open desktop checks for missing keys at most once per ten minutes, however often it opens or fails',
+  { timeout: 60_000 },
+  async (t) => {
+    const f = await teamWithKeylessDevice(t)
+    const interval = 10 * 60_000
+    await f.desktop.open('team')
+    await f.desktop.close('team')
+    assert.deepEqual(await f.round(), [], 'a closed workspace sends nothing and spends no interval')
+    await f.desktop.open('team')
+    await f.desktop.open('team')
+    f.refuse((name, device) => name === 'history' && device === 'member')
+    assert.deepEqual(await f.round(), ['history'], 'a failed ledger refresh sends nothing')
+    f.refuse(undefined)
+    f.time.now += interval - 1
+    await f.desktop.open('team')
+    assert.deepEqual(f.waiting, [], 'a failed round still spends the interval')
+    f.time.now += 1
+    await f.desktop.open('team')
+    await f.round()
+    assert.deepEqual(f.sentToKeyless(), [true])
+    assert.equal((await f.claim()).ready, true)
+    f.time.now += interval
+    await f.desktop.open('team')
+    const idle = await f.round()
+    t.diagnostic(`nothing missing: ${idle.join(' ')}`)
+    assert.deepEqual(f.sentToKeyless(), [])
   }
 )
 

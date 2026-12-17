@@ -15,10 +15,8 @@ export type SessionShareRequestInput = {
   sourceTurnId: string;
   sessionIds: string[];
   purpose: string;
-  /** RSA-OAEP key for share delivery version 1; every request carries it while version 1 clients exist. */
-  deliveryPublicKey: string;
-  /** X-Wing key for share delivery version 2, sent by updated CLIs that have WebAssembly. */
-  deliveryXWingPublicKey?: string;
+  /** X-Wing key the approver seals the reader secret to (share delivery version 2). */
+  deliveryXWingPublicKey: string;
 };
 export type SessionShareRequestStatus =
   | 'pending'

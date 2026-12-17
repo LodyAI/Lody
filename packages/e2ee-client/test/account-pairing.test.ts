@@ -13,6 +13,8 @@ import {
   encodePairingSecret,
   formatPairingString,
   pairingApprovalTag,
+  deviceIdOf,
+  evidenceKeyBundle,
 } from '@lody/e2ee-core/protocol';
 import pairingV2 from '../../e2ee-core/test/pairing-v2-vector.json';
 import { Deferred, Effect, Result } from 'effect';
@@ -102,6 +104,9 @@ function memoryStore(): AccountPairingStore {
       Effect.sync(() => [...admissions.values()].filter((item) => item.lookupId === id).length),
   };
 }
+
+const evidenceDeviceId = (evidence: Uint8Array) =>
+  Buffer.from(deviceIdOf(Result.getOrThrow(evidenceKeyBundle(evidence)))).toString('hex');
 
 describe('account pairing store contract (reference)', () => {
   for (const [name, check] of accountPairingStoreChecks(async () => memoryStore())) it(name, check);
@@ -759,8 +764,12 @@ describe('portable account pairing workflow', () => {
             expect((await phone.automaticPairingState('w1'))?.phase).toBe('waiting');
           }
           const verified = await desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown);
-          expect(verified.workspaces).toEqual([{ workspaceId: 'w1', name: 'Alpha' }]);
+          expect(verified.workspaces).toEqual([
+            { workspaceId: 'w1', name: 'Alpha', deviceId: evidenceDeviceId(pairingEvidence(0x30)) },
+          ]);
           expect(verified.deviceName).toBe('Synthetic browser');
+          expect(verified.requestedAt).toEqual(expect.any(Number));
+          expect(reviews[0]).not.toHaveProperty('requestedAt');
           await expect(desktop.approveAutomaticPairing(reviews[0]!.id)).rejects.toThrow(
             'synthetic lost approval reply'
           );
@@ -776,7 +785,9 @@ describe('portable account pairing workflow', () => {
       }
       const state = await Effect.runPromise(requester.requestAccountPairing({}));
       const preview = await Effect.runPromise(approver.inspectAccountPairing(state.pairingString!));
-      expect(preview?.workspaces).toEqual([{ workspaceId: 'w1', name: 'Alpha' }]);
+      expect(preview?.workspaces).toEqual([
+        { workspaceId: 'w1', name: 'Alpha', deviceId: evidenceDeviceId(pairingEvidence(0x30)) },
+      ]);
       const result = await Effect.runPromise(
         approver.approveAccountPairing({
           pairingString: state.pairingString!,
@@ -1063,6 +1074,9 @@ describe('approval coverage across workspaces', () => {
     firstKeyDeliveryWaitMs?: number;
     /** How many approver appends fail with an unknown outcome before they succeed. */
     failAppends?: number;
+    now?: () => number;
+    phone?: string;
+    relayFailure?: (call: 'submit' | 'decline') => unknown;
     /** Wraps each per-workspace invitation and access call. */
     around?: <A>(step: string, work: Effect.Effect<A, unknown>) => Effect.Effect<A, unknown>;
   }) => {
@@ -1070,9 +1084,15 @@ describe('approval coverage across workspaces', () => {
     const requests = new Map<string, Record<string, unknown>>();
     const approvals = new Map<string, unknown[]>();
     let publishes = 0;
+    const declined = new Set<string>();
+    const arrives = (call: 'submit' | 'decline') =>
+      Effect.suspend(() => {
+        const failure = options.relayFailure?.(call);
+        return failure ? Effect.fail(failure) : Effect.void;
+      });
     const relay = {
       submit: (args: { lookupId: string; expiresAt: number; deviceName: string }) =>
-        Effect.sync(() => {
+        Effect.map(arrives('submit'), () => {
           requests.set(args.lookupId, { ...args, requestId: 'request-1' });
           return {
             requestId: 'request-1',
@@ -1086,11 +1106,12 @@ describe('approval coverage across workspaces', () => {
       read: (lookupId: string) =>
         Effect.sync(() => {
           const row = requests.get(lookupId);
-          return row
+          return row && !declined.has('request-1')
             ? { ...row, status: 'pending', approximateLocation: null, requestedAt: 0 }
             : null;
         }) as never,
-      decline: () => Effect.void,
+      decline: (requestId: string) =>
+        Effect.map(arrives('decline'), () => void declined.add(requestId)),
       publish: (args: { lookupId: string }) =>
         Effect.sync(() => {
           publishes += 1;
@@ -1099,7 +1120,7 @@ describe('approval coverage across workspaces', () => {
         }),
       claim: (lookupId: string) =>
         Effect.sync(() => ({
-          status: 'pending' as const,
+          status: declined.size ? ('declined' as const) : ('pending' as const),
           approvals: (approvals.get(lookupId) ?? []) as never,
         })),
     };
@@ -1112,9 +1133,9 @@ describe('approval coverage across workspaces', () => {
     const installed: string[] = [];
     const requester = makeAccountPairing({
       store: memoryStore(),
-      now: () => 0,
+      now: options.now ?? (() => 0),
       account: 'synthetic-account',
-      deviceName: 'Synthetic phone',
+      deviceName: options.phone ?? 'Synthetic phone',
       relay: relay as never,
       approverWorkspaces: () => Effect.succeed([]),
       requesterWorkspaces: () =>
@@ -1144,7 +1165,7 @@ describe('approval coverage across workspaces', () => {
     });
     const approver = makeAccountPairing({
       store: memoryStore(),
-      now: () => 0,
+      now: options.now ?? (() => 0),
       account: 'synthetic-account',
       deviceName: 'Synthetic desktop',
       relay: relay as never,
@@ -1185,6 +1206,16 @@ describe('approval coverage across workspaces', () => {
     return {
       requester,
       approver,
+      requests,
+      declined,
+      allow: (pairingString: string) =>
+        Effect.runPromise(
+          approver.approveAccountPairing({
+            pairingString,
+            requestId: 'request-1',
+            workspaceIds: ['w1'],
+          })
+        ),
       installed,
       failingInstalls,
       appended,
@@ -1225,6 +1256,116 @@ describe('approval coverage across workspaces', () => {
       pairingEvidence(0x30, 1),
     ]);
     expect(harness.appended[0]!.record).not.toEqual(harness.appended[1]!.record);
+  });
+
+  it('a phone that cancels under a shown code ends the request on the computer before it signs', async () => {
+    const harness = setup({ approverHas: ['w1'] });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    const state = await Effect.runPromise(
+      harness.requester.requestAccountPairing({ pairingString })
+    );
+    const inspect = () => Effect.runPromise(harness.approver.inspectAccountPairing(pairingString));
+    expect(await inspect()).not.toBeNull();
+    await Effect.runPromise(
+      harness.requester.cancelAccountPairing({ expectedLookupId: state.lookupId! })
+    );
+    await expect(harness.allow(pairingString)).rejects.toMatchObject({ code: 'pairing-expired' });
+    expect(await inspect()).toBeNull();
+    expect(harness.signs()).toBe(0);
+  });
+
+  it.each(['', 'a read that found nothing, then ', 'a shortened service expiry, then '])(
+    'refuses a request swapped in after it was displayed: %sthe same request id',
+    async (first) => {
+      let time = 0;
+      const harness = setup({ approverHas: ['w1'], now: () => time });
+      const other = setup({ approverHas: [], phone: 'Other phone' });
+      const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+      const { lookupId } = await Effect.runPromise(
+        harness.requester.requestAccountPairing({ pairingString })
+      );
+      const displayed = harness.requests.get(lookupId!)!;
+      if (first.includes('expiry')) harness.requests.set(lookupId!, { ...displayed, expiresAt: 1 });
+      const inspect = () =>
+        Effect.runPromise(harness.approver.inspectAccountPairing(pairingString));
+      expect(await inspect()).not.toBeNull();
+      if (first.includes('nothing')) {
+        harness.requests.delete(lookupId!);
+        expect(await inspect()).toBeNull();
+      }
+      time = 2;
+      await Effect.runPromise(other.requester.requestAccountPairing({ pairingString }));
+      const swapped: Record<string, unknown> = {
+        ...other.requests.get(lookupId!)!,
+        requestId: displayed.requestId,
+      };
+      expect(swapped.requestTagHex).not.toBe(displayed.requestTagHex);
+      harness.requests.set(lookupId!, swapped);
+      await expect(harness.allow(pairingString)).rejects.toMatchObject({
+        code: 'pairing-tampered',
+      });
+      await expect(inspect()).rejects.toMatchObject({ code: 'pairing-tampered' });
+      await expect(harness.allow(pairingString)).rejects.toMatchObject({
+        code: 'pairing-tampered',
+      });
+      expect(harness.signs()).toBe(0);
+    }
+  );
+
+  it("a cancel leaves another phone's request under the same code alone", async () => {
+    const harness = setup({ approverHas: ['w1'] });
+    const other = setup({ approverHas: [], phone: 'Other phone' });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    const { lookupId } = await Effect.runPromise(
+      harness.requester.requestAccountPairing({ pairingString })
+    );
+    await Effect.runPromise(other.requester.requestAccountPairing({ pairingString }));
+    other.requests.set(lookupId!, harness.requests.get(lookupId!)!);
+    await Effect.runPromise(other.requester.cancelAccountPairing({ expectedLookupId: lookupId! }));
+    expect(other.declined.size).toBe(0);
+    other.requests.clear();
+    await Effect.runPromise(
+      harness.requester.cancelAccountPairing({ expectedLookupId: lookupId! })
+    );
+    expect(harness.declined.size).toBe(1);
+  });
+
+  it('a refusal lost in an outage reaches the phone when it is repeated', async () => {
+    let offline = true;
+    const harness = setup({
+      approverHas: ['w1'],
+      relayFailure: (call) => (call === 'decline' && offline ? new Error('offline') : null),
+    });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    await Effect.runPromise(harness.requester.requestAccountPairing({ pairingString }));
+    const refuse = () =>
+      Effect.runPromise(
+        harness.approver.declineAccountPairing({ pairingString, requestId: 'request-1' })
+      );
+    await Effect.runPromise(harness.approver.inspectAccountPairing(pairingString));
+    await expect(refuse()).rejects.toThrow('offline');
+    expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+      'waiting'
+    );
+    offline = false;
+    await refuse();
+    expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+      'declined'
+    );
+  });
+
+  it('a code the service already holds leaves no open request behind', async () => {
+    const harness = setup({
+      approverHas: ['w1'],
+      relayFailure: () => Object.assign(new Error('e2ee_pairing-used'), { code: 'pairing-used' }),
+    });
+    const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+    await expect(
+      Effect.runPromise(harness.requester.requestAccountPairing({ pairingString }))
+    ).rejects.toMatchObject({ code: 'pairing-used' });
+    expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+      'expired'
+    );
   });
 
   it('keeps an approved workspace installing through transient failures, and names one left out', async () => {
@@ -1491,7 +1632,7 @@ describe('approval coverage across workspaces', () => {
     const pair = automatic(setup({ approverHas: ['w1', 'w2'] }), { onlyRequest: 'w1' });
     try {
       const { review, shown } = await pair.review();
-      expect(review.workspaces).toEqual([{ workspaceId: 'w1', name: 'w1' }]);
+      expect(review.workspaces).toMatchObject([{ workspaceId: 'w1', name: 'w1' }]);
       await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
       expect(pair.signed).toEqual([['w1']]);
     } finally {
@@ -1505,7 +1646,7 @@ describe('approval coverage across workspaces', () => {
     const pair = automatic(harness);
     try {
       const { review, shown } = await pair.review();
-      expect(review.workspaces).toEqual([
+      expect(review.workspaces).toMatchObject([
         { workspaceId: 'w1', name: 'w1' },
         { workspaceId: 'w2', name: 'w2' },
       ]);
@@ -1552,6 +1693,25 @@ describe('approval coverage across workspaces', () => {
         status: 'expired',
       });
       expect(pair.signed).toEqual([]);
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
+  it('withdraws the announcement after a scan was submitted without ending the scanned request', async () => {
+    const harness = setup({ approverHas: ['w1', 'w2'] });
+    const pair = automatic(harness);
+    try {
+      await pair.phone.startAutomaticPairing('w1');
+      const { pairingString } = await Effect.runPromise(harness.approver.accountPairingCode());
+      await Effect.runPromise(harness.requester.requestAccountPairing({ pairingString }));
+      expect(await pair.desktop.pendingAutomaticPairing()).toHaveLength(1);
+      await pair.phone.cancelAutomaticPairing('w1');
+      expect(await pair.desktop.pendingAutomaticPairing()).toEqual([]);
+      await harness.allow(pairingString);
+      await Effect.runPromise(harness.requester.accountPairingRequest());
+      expect(harness.installed).toEqual(['w1']);
     } finally {
       pair.phone.disposeAutomaticPairing();
       pair.desktop.disposeAutomaticPairing();

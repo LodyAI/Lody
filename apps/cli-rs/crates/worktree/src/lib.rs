@@ -1,0 +1,658 @@
+#![forbid(unsafe_code)]
+
+pub mod code_collab;
+pub mod git_meta;
+mod github;
+pub mod project_fs;
+pub mod scan;
+pub mod turn_diff;
+
+pub use git_meta::{
+    inspect_git_summary, list_branches, parse_github_repo_full_name, probe_local_project_member,
+    rank_project_file_paths, score_local_project_file_path, search_project_files,
+};
+use lody_ports::{
+    BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
+    CheckoutBranchOutcome, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
+    CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk, DirectoryListPage,
+    FileSearchResult, LocalProjectGitSummary, LocalProjectId, PortError, PortErrorKind, PortResult,
+    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillsListing, ScannedFileIndex,
+    SessionId, WorktreeLease, WorktreePort,
+};
+pub use project_fs::{
+    DEFAULT_BROWSE_DIR_LIMIT, DEFAULT_LIST_DIR_LIMIT, DEFAULT_PROJECT_MAX_FILES,
+    DEFAULT_READ_FILE_MAX_BYTES, HARD_BROWSE_DIR_LIMIT, HARD_LIST_DIR_LIMIT,
+    HARD_PROJECT_MAX_FILES, HARD_READ_FILE_MAX_BYTES, browse_directory, checkout_branch,
+    create_directory, list_browse_roots, list_global_skills, list_project_directory,
+    list_project_files, list_project_skills, prepare_project_root, read_project_file,
+    resolve_session_worktree_path, sanitize_worktree_session_id, validate_directory_name,
+};
+pub use scan::{
+    CODE_COLLAB_IGNORED_DIRECTORY_NAMES, CODE_COLLAB_MAX_INDEX_BYTES,
+    CODE_COLLAB_MAX_INDEX_ENTRIES, collect_project_file_paths, is_ignored_directory_name,
+    scan_directory_parallel,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+pub use turn_diff::{
+    CODEC_GZIP, CODEC_RAW, CODEC_ZSTD, LocalTurnDiffStore, ReconstructedSnapshotPair,
+    SqliteTurnDiffStore, TURN_DIFF_APPLICATION_ID, TURN_DIFF_SCHEMA_VERSION, TrackedLatestText,
+    TurnDiffGcStats, TurnDiffIntegrityStats, TurnDiffStoreConfig, compress_chunk,
+    compute_line_diff_counts, decompress_chunk, git_diff_base_ref_candidates,
+    safe_workspace_segment, workspace_diff_db_path,
+};
+
+pub struct GitWorktreeManager {
+    repos_root: PathBuf,
+}
+
+impl GitWorktreeManager {
+    pub fn new(repos_root: impl Into<PathBuf>) -> Self {
+        Self {
+            repos_root: repos_root.into(),
+        }
+    }
+}
+
+impl Default for GitWorktreeManager {
+    fn default() -> Self {
+        Self::new(".lody-oss/repos")
+    }
+}
+
+pub fn is_safe_project_id_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.trim() == raw
+        && raw != "."
+        && raw != ".."
+        && !raw.contains(['/', '\\', '\0'])
+        && !raw.contains("..")
+}
+
+fn resolve_common_git_repo_root(worktree_path: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let reported = String::from_utf8(out.stdout).ok()?;
+    let trimmed = reported.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = Path::new(trimmed);
+    let candidate = if resolved.is_absolute() {
+        resolved.to_path_buf()
+    } else {
+        worktree_path.join(resolved)
+    };
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if canonical.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        canonical.parent().map(Path::to_path_buf)
+    } else {
+        Some(canonical)
+    }
+}
+
+fn branch_exists(project_root: &Path, branch_name: &str) -> PortResult<bool> {
+    let full_ref = format!("refs/heads/{branch_name}");
+    let out = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", "--", &full_ref])
+        .current_dir(project_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("git show-ref failed for branch '{branch_name}'"),
+        )),
+    }
+}
+
+fn has_unmerged_commits(repo_dir: &Path, branch_name: &str, base_branch: Option<&str>) -> bool {
+    let candidate_base = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .map(ToOwned::to_owned)
+        .or_else(|| resolve_default_worktree_base(repo_dir));
+    let Some(base) = candidate_base else {
+        return true;
+    };
+    let range = format!("{base}..{branch_name}");
+    let Ok(out) = Command::new("git")
+        .args(["rev-list", "--count", &range, "--"])
+        .current_dir(repo_dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let Ok(count) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() else {
+        return true;
+    };
+    count > 0
+}
+
+fn verify_existing_worktree_belongs_to_repo(worktree_path: &Path, project_root: &Path) -> bool {
+    let Ok(expected_git_dir) = fs::canonicalize(project_root.join(".git")) else {
+        return false;
+    };
+    let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let reported = String::from_utf8_lossy(&out.stdout);
+    let reported_trimmed = reported.trim();
+    let resolved = Path::new(reported_trimmed);
+    let candidate = if resolved.is_absolute() {
+        resolved.to_path_buf()
+    } else {
+        worktree_path.join(resolved)
+    };
+    fs::canonicalize(candidate).is_ok_and(|actual| actual == expected_git_dir)
+}
+
+fn is_worktree_dirty(worktree_path: &Path) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+fn resolve_default_worktree_base(project_root: &Path) -> Option<String> {
+    let summary = inspect_git_summary(project_root);
+    if let Some(branch) = summary.current_branch.filter(|b| !b.trim().is_empty()) {
+        return Some(branch);
+    }
+    let out = Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .current_dir(project_root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(out.stdout).ok()?;
+    let trimmed = sha.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn normalize_worktree_base_branch(raw: Option<&str>) -> PortResult<Option<(String, String)>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:local:") {
+        let Some(branch) =
+            project_fs::percent_decode(enc).filter(|s| !s.is_empty() && !s.starts_with('-'))
+        else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid local base_branch selector: {trimmed}"),
+            ));
+        };
+        let git_ref = format!("refs/heads/{branch}");
+        return Ok(Some((git_ref, branch)));
+    }
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:remote:") {
+        if let Some((rem_enc, br_enc)) = enc.split_once(':')
+            && let (Some(rem), Some(br)) = (
+                project_fs::percent_decode(rem_enc),
+                project_fs::percent_decode(br_enc),
+            )
+            && !rem.is_empty()
+            && !rem.starts_with('-')
+            && !br.is_empty()
+            && !br.starts_with('-')
+        {
+            return Ok(Some((
+                format!("refs/remotes/{rem}/{br}"),
+                format!("{rem}/{br}"),
+            )));
+        }
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid remote base_branch selector: {trimmed}"),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid base_branch: must not start with '-'",
+        ));
+    }
+    Ok(Some((trimmed.to_string(), trimmed.to_string())))
+}
+
+fn validate_restore_branch_name(raw: Option<&str>) -> PortResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains("..")
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid restore branch name: '{trimmed}'"),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn current_worktree_branch_name(worktree_path: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(out.stdout).ok()?;
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+impl GitWorktreeManager {
+    fn acquire_worktree_inner(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+        restore_branch_name: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        use lody_telemetry::ResultObserveExt as _;
+        if !is_safe_project_id_segment(&project_id.0) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid project_id for worktree path",
+            ));
+        }
+        if !project_root.is_dir() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                format!(
+                    "project directory does not exist: {}",
+                    project_root.display()
+                ),
+            ));
+        }
+        let parsed_base = normalize_worktree_base_branch(base_branch)?;
+        let normalized_display_base = parsed_base.as_ref().map(|(_, display)| display.clone());
+        let normalized_start_ref = parsed_base.map(|(git_ref, _)| git_ref);
+        let sanitized_sid = sanitize_worktree_session_id(session_id)?;
+        let restore_branch = validate_restore_branch_name(restore_branch_name)?;
+        let default_branch_name = format!("session/{sanitized_sid}");
+        let worktree_path = self
+            .repos_root
+            .join(&project_id.0)
+            .join("worktrees")
+            .join(&sanitized_sid);
+
+        // Prune stale worktree registrations left behind by crashes before inspecting/creating (`P-07`).
+        Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(project_root)
+            .stdin(Stdio::null())
+            .output()
+            .log_debug_if_err("worktree.git_prune");
+
+        if worktree_path.exists() {
+            if verify_existing_worktree_belongs_to_repo(&worktree_path, project_root) {
+                let branch_name = current_worktree_branch_name(&worktree_path)
+                    .or(restore_branch)
+                    .unwrap_or(default_branch_name);
+                return Ok(WorktreeLease {
+                    session_id: session_id.clone(),
+                    project_id: project_id.clone(),
+                    branch_name,
+                    base_branch: normalized_display_base,
+                    worktree_path,
+                });
+            }
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "existing worktree directory {:?} does not belong to project {:?}",
+                    worktree_path, project_root
+                ),
+            ));
+        }
+
+        let (branch_name, existing_branch, start_ref, lease_base) = match restore_branch {
+            Some(ref restore_br) => {
+                // Match TS `resolveRestoreBranchName`: a recorded session branch must exist
+                // locally rather than silently cutting a fresh branch from an advanced base.
+                if !branch_exists(project_root, restore_br)? {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("Session restore branch not found: {restore_br}"),
+                    ));
+                }
+                (restore_br.clone(), true, None, normalized_display_base)
+            }
+            None => {
+                let default_base = if normalized_start_ref.is_none() {
+                    resolve_default_worktree_base(project_root).filter(|b| !b.starts_with('-'))
+                } else {
+                    None
+                };
+                let start_ref = normalized_start_ref.or_else(|| default_base.clone());
+                let lease_base = normalized_display_base.or(default_base);
+                let existing_branch = branch_exists(project_root, &default_branch_name)?;
+                (default_branch_name, existing_branch, start_ref, lease_base)
+            }
+        };
+
+        if let Some(parent) = worktree_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        }
+
+        let wt_str = worktree_path.to_string_lossy();
+        let mut cmd = Command::new("git");
+        cmd.arg("worktree").arg("add");
+        if existing_branch {
+            // Preserve existing commits and exact base point when restoring a session branch (`P-06`).
+            cmd.arg("--").arg(wt_str.as_ref()).arg(&branch_name);
+        } else {
+            cmd.arg("-b")
+                .arg(&branch_name)
+                .arg("--")
+                .arg(wt_str.as_ref());
+            if let Some(ref base) = start_ref {
+                cmd.arg(base);
+            }
+        }
+        let out = cmd
+            .current_dir(project_root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+        if !out.status.success() {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                format!(
+                    "git worktree add failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+
+        Ok(WorktreeLease {
+            session_id: session_id.clone(),
+            project_id: project_id.clone(),
+            branch_name,
+            base_branch: lease_base,
+            worktree_path,
+        })
+    }
+}
+
+impl WorktreePort for GitWorktreeManager {
+    fn supports_git_worktree(&self) -> bool {
+        true
+    }
+
+    fn acquire_worktree(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.acquire_or_restore_worktree(project_id, project_root, session_id, base_branch, None)
+    }
+
+    fn checkout_private_github(
+        &self,
+        checkout: lody_ports::execution::GithubCheckout,
+        session: &SessionId,
+        base: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_private_github_worktree(checkout, session, base, restore)
+    }
+
+    fn acquire_or_restore_worktree(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+        restore_branch_name: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        // A managed GitHub cache is identified by both its TS key and exact
+        // bare path. Ordinary local project roots never opt into cloning.
+        if let Some(parts) = project_id.0.strip_prefix("github---")
+            && let Some((owner, repo)) = parts.split_once("---")
+            && project_root == self.repos_root.join(&project_id.0).join("bare.git")
+        {
+            return self.prepare_or_restore_github_worktree(
+                &format!("{owner}/{repo}"),
+                session_id,
+                base_branch,
+                restore_branch_name,
+            );
+        }
+        self.acquire_worktree_inner(
+            project_id,
+            project_root,
+            session_id,
+            base_branch,
+            restore_branch_name,
+        )
+    }
+
+    fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
+        use lody_telemetry::ResultObserveExt as _;
+        if !lease.worktree_path.exists() || is_worktree_dirty(&lease.worktree_path) {
+            return Ok(());
+        }
+        let repo_dir = resolve_common_git_repo_root(&lease.worktree_path)
+            .unwrap_or_else(|| lease.worktree_path.clone());
+        let has_commits =
+            has_unmerged_commits(&repo_dir, &lease.branch_name, lease.base_branch.as_deref());
+        let wt_str = lease.worktree_path.to_string_lossy();
+        Command::new("git")
+            .args(["worktree", "remove", "--force", "--", wt_str.as_ref()])
+            .current_dir(&repo_dir)
+            .stdin(Stdio::null())
+            .output()
+            .log_debug_if_err("worktree.git_remove");
+        if lease.worktree_path.exists() {
+            fs::remove_dir_all(&lease.worktree_path).log_warn_if_err("worktree.remove_dir_all");
+        }
+        if !has_commits {
+            Command::new("git")
+                .args(["branch", "-d", "--", &lease.branch_name])
+                .current_dir(&repo_dir)
+                .stdin(Stdio::null())
+                .output()
+                .log_debug_if_err("worktree.git_branch_delete_empty");
+        }
+        Ok(())
+    }
+
+    fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {
+        Ok(is_worktree_dirty(workdir))
+    }
+
+    fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
+        inspect_git_summary(root)
+    }
+
+    fn probe_local_project_member(&self, root: &Path) -> ProjectLocalMemberProbe {
+        probe_local_project_member(root)
+    }
+
+    fn list_branches(&self, root: &Path, query: &BranchListQuery) -> PortResult<BranchListPage> {
+        list_branches(root, query)
+    }
+
+    fn search_project_files(
+        &self,
+        root: &Path,
+        query: &str,
+        limit: usize,
+    ) -> PortResult<FileSearchResult> {
+        search_project_files(root, query, limit)
+    }
+
+    fn scan_project_files(&self, root: &Path) -> PortResult<ScannedFileIndex> {
+        scan_directory_parallel(
+            root,
+            CODE_COLLAB_MAX_INDEX_ENTRIES,
+            CODE_COLLAB_MAX_INDEX_BYTES,
+        )
+    }
+
+    fn prepare_project_root(&self, root: &Path) -> PortResult<(LocalProjectId, String, PathBuf)> {
+        prepare_project_root(root)
+    }
+
+    fn list_browse_roots(&self, home_dir: &Path) -> PortResult<BrowseRootsInfo> {
+        list_browse_roots(home_dir)
+    }
+
+    fn browse_directory(
+        &self,
+        home_dir: &Path,
+        query: &BrowseDirectoryQuery,
+    ) -> PortResult<BrowseDirectoryPage> {
+        browse_directory(home_dir, query)
+    }
+
+    fn create_directory(&self, parent_path: &Path, name: &str) -> PortResult<PathBuf> {
+        create_directory(parent_path, name)
+    }
+
+    fn list_project_files(&self, root: &Path, max_files: usize) -> PortResult<FileSearchResult> {
+        list_project_files(root, max_files)
+    }
+
+    fn list_project_directory(
+        &self,
+        root: &Path,
+        relative_path: &str,
+        limit: usize,
+    ) -> PortResult<DirectoryListPage> {
+        list_project_directory(root, relative_path, limit)
+    }
+
+    fn read_project_file(
+        &self,
+        root: &Path,
+        relative_path: &str,
+        max_bytes: usize,
+        allow_binary_images: bool,
+    ) -> PortResult<Option<ProjectFileReadResult>> {
+        read_project_file(root, relative_path, max_bytes, allow_binary_images)
+    }
+
+    fn checkout_branch(&self, root: &Path, branch_name: &str) -> CheckoutBranchOutcome {
+        checkout_branch(root, branch_name)
+    }
+
+    fn list_project_skills(
+        &self,
+        root: &Path,
+        skill_dirs: &[String],
+        known_fingerprint: Option<&str>,
+    ) -> PortResult<ProjectSkillsListing> {
+        list_project_skills(root, skill_dirs, known_fingerprint)
+    }
+
+    fn list_global_skills(
+        &self,
+        home_dir: &Path,
+        known_fingerprint: Option<&str>,
+    ) -> PortResult<ProjectSkillsListing> {
+        list_global_skills(home_dir, known_fingerprint)
+    }
+
+    fn resolve_session_worktree_path(
+        &self,
+        repo_key: &str,
+        session_id: &SessionId,
+    ) -> PortResult<PathBuf> {
+        resolve_session_worktree_path(&self.repos_root, repo_key, session_id)
+    }
+
+    fn code_collab_get_file_index(
+        &self,
+        root: &Path,
+        owner_session_id: &str,
+        updated_at_ms: u64,
+    ) -> CodeCollabRpcResult<CodeCollabFileIndexSnapshot> {
+        code_collab::code_collab_get_file_index(root, owner_session_id, updated_at_ms)
+    }
+
+    fn code_collab_list_dir(
+        &self,
+        root: &Path,
+        relative_path: &str,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+    ) -> CodeCollabRpcResult<CodeCollabListDirOk> {
+        code_collab::code_collab_list_dir(root, relative_path, limit, cursor)
+    }
+
+    fn code_collab_search_files(
+        &self,
+        root: &Path,
+        query: &str,
+        limit: Option<usize>,
+    ) -> CodeCollabRpcResult<CodeCollabSearchFilesOk> {
+        code_collab::code_collab_search_files(root, query, limit)
+    }
+
+    fn code_collab_open_text(
+        &self,
+        root: &Path,
+        requested_path: &str,
+    ) -> CodeCollabRpcResult<CodeCollabOpenTextOk> {
+        code_collab::code_collab_open_text(root, requested_path)
+    }
+
+    fn code_collab_files(&self) -> Option<&dyn CodeCollabFilesPort> {
+        Some(&code_collab::LocalCodeCollabFiles)
+    }
+}

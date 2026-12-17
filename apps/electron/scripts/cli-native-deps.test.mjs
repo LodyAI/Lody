@@ -18,6 +18,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { Worker } from 'node:worker_threads'
+import { parse } from 'yaml'
+import { selectMainSqlitePrebuild } from './eb-before-pack.mjs'
 import {
   fetchNativeBinaryPackage,
   roostPrebuildFileName,
@@ -33,6 +35,67 @@ const publishedSource = path.resolve(
   import.meta.dirname,
   '../../cli/node_modules/@loro-dev/roost-node'
 )
+
+test('desktop packages keep only the target SQLite binding and runtime client files', async () => {
+  const appDir = path.resolve(import.meta.dirname, '..')
+  const require = createRequire(import.meta.url)
+  const builder = createRequire(require.resolve('electron-builder'))
+  const lib = path.dirname(builder.resolve('app-builder-lib'))
+  const { getMainFileMatchers, getNodeModuleFileMatcher } = builder(
+    path.join(lib, 'fileMatcher.js')
+  )
+  const { doMergeConfigs } = builder(path.join(lib, 'util/config/config.js'))
+  const { expandMacro } = builder(path.join(lib, 'util/macroExpander.js'))
+  const sqlite = 'node_modules/better-sqlite3'
+  const prebuilds = await readdir(path.join(appDir, sqlite, 'prebuilds'))
+  for (const file of ['electron-builder.yml', 'electron-builder.cloud.yml']) {
+    const config = doMergeConfigs([parse(await readFile(path.join(appDir, file), 'utf8'))])
+    const info = {
+      config,
+      projectDir: appDir,
+      buildResourcesDir: config.directories.buildResources,
+      debugLogger: { isEnabled: false }
+    }
+    const out = path.join(appDir, config.directories.output)
+    for (const [os, platform] of Object.entries({ mac: 'darwin', win: 'win32', linux: 'linux' })) {
+      for (const arch of ['arm64', 'x64']) {
+        selectMainSqlitePrebuild(config, { platform, arch })
+        const expand = (pattern) => expandMacro(pattern, arch, {}, { os })
+        const matchers = getMainFileMatchers(appDir, out, expand, config[os], { info }, out, false)
+        for (const matcher of matchers) {
+          const include = matcher.createFilter()
+          const fileStat = { isDirectory: () => false }
+          assert.ok(!include(path.join(out, 'previous.zip'), fileStat))
+          assert.ok(!include(path.join(appDir, 'resources/icon-nightly-win.png'), fileStat))
+        }
+        const filter = getNodeModuleFileMatcher(
+          appDir,
+          out,
+          expand,
+          config[os],
+          info
+        ).createFilter()
+        const ships = (relative) =>
+          filter(path.join(appDir, relative), {
+            moduleFullFilePath: path.normalize(relative),
+            isDirectory: () => false
+          })
+        assert.deepEqual(
+          prebuilds.filter((name) => ships(`${sqlite}/prebuilds/${name}`)),
+          [`${platform}-${arch}.node`],
+          `${file} ${platform}-${arch}`
+        )
+        assert.ok(ships(`${sqlite}/lib/binding.js`))
+        assert.ok(!ships(`${sqlite}/deps/sqlite3/sqlite3.c`))
+        assert.ok(!ships(`${sqlite}/src/better_sqlite3.cpp`))
+        assert.ok(ships('node_modules/convex/dist/cjs/browser/index-node.js'))
+        assert.ok(ships('node_modules/convex/dist/esm/browser/index.js'))
+        assert.ok(!ships('node_modules/convex/dist/cli.bundle.cjs'))
+        assert.ok(!ships('node_modules/convex/dist/cjs-types/index.d.ts'))
+      }
+    }
+  }
+})
 
 async function postinstallFixture(directory, { installerExit = 0, sparkleExit = 0 } = {}) {
   const scripts = path.join(directory, 'scripts')
@@ -392,6 +455,8 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       false
     )
     const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'build-id')), true)
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'plugin', 'runtime.js')), true)
     assert.equal(
       distFiles.some((name) => name.startsWith('typescript-')),
       false
@@ -457,7 +522,6 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
           deps.warnings.join('; ')
         );
       }
-      assert.equal(fs.existsSync(req.resolve('quickjs-wasi/quickjs.wasm')), true);
       const eff = await import(req.resolve('effect'));
       assert.ok(eff.Effect);
       for (const subpath of ['effect/Effect', 'effect/http', 'effect/JsonSchema', 'effect/Schema', 'effect/Stream']) {
@@ -664,14 +728,13 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
           `Unexpected Linux sandbox errors: ${JSON.stringify(sandboxErrors)}`
         )
       }
-      const sandboxFailProbe = spawnSync(
-        process.execPath,
-        [entry, '--standalone', '--no-session-title'],
-        {
+      const degradedProbe = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [entry, '--standalone', '--no-session-title'], {
           cwd: workDir,
           env: {
             PATH: process.env.PATH,
             HOME: root,
+            LANG: 'en_US.UTF-8',
             SORBET_DATA_DIR: dataDir,
             SORBET_OBSERVABILITY_RECORDING: 'false',
             SORBET_OBSERVABILITY_CONFIG: '',
@@ -680,21 +743,72 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
             NO_PROXY: 'localhost,127.0.0.1',
             NODE_PATH: ''
           },
-          input: '',
-          encoding: 'utf8',
-          timeout: 20000
-        }
-      )
-      assert.notEqual(sandboxFailProbe.status, 0)
+          stdio: ['pipe', 'pipe', 'pipe']
+        })
+        let buffer = ''
+        let stderr = ''
+        let settled = false
+        let initResponse = null
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          if (!settled) {
+            settled = true
+            reject(new Error(`Timed out waiting for degraded Sorbet ACP initialize: ${stderr}`))
+          }
+        }, 20000)
+        child.stdout.on('data', (chunk) => {
+          buffer += chunk.toString()
+          let newlineIndex
+          while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, newlineIndex).trim()
+            buffer = buffer.slice(newlineIndex + 1)
+            if (!line) continue
+            const msg = JSON.parse(line)
+            if (msg.id === 1) {
+              initResponse = msg
+              child.stdin.end()
+            }
+          }
+        })
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString()
+        })
+        child.on('error', (error) => {
+          clearTimeout(timer)
+          if (!settled) {
+            settled = true
+            reject(error)
+          }
+        })
+        child.on('close', (code) => {
+          clearTimeout(timer)
+          if (settled) return
+          settled = true
+          resolve({ code, stderr, initResponse })
+        })
+        child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: 1, clientCapabilities: {} }
+          })}\n`
+        )
+      })
+      assert.equal(degradedProbe.code, 0, degradedProbe.stderr)
+      assert.equal(degradedProbe.initResponse?.result?.agentInfo?.name, 'sorbet-acp')
+      assert.equal(degradedProbe.initResponse?.result?.agentInfo?.version, sorbetPkg.version)
       assert.equal(
-        sandboxFailProbe.stderr.includes('Required OS sandbox is unavailable'),
+        degradedProbe.stderr.includes(
+          'OS sandboxing is unavailable on this machine; sessions will run without sandboxing'
+        ),
         true,
-        sandboxFailProbe.stderr
+        degradedProbe.stderr
       )
-      assert.equal(/^\s*TypeError:/m.test(sandboxFailProbe.stderr), false, sandboxFailProbe.stderr)
+      assert.equal(/^\s*TypeError:/m.test(degradedProbe.stderr), false, degradedProbe.stderr)
     }
 
-    for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js', 'managed-worker.js']) {
+    for (const workerFile of ['isolate-worker.mjs', 'filesystem-worker.js']) {
       const workerProbe = spawnSync(
         process.execPath,
         [path.join(stagedSorbetDir, 'dist', workerFile)],
@@ -708,68 +822,6 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       )
       assert.equal(workerProbe.status, 0, workerProbe.stderr)
     }
-
-    const png2x2 = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AP//////////AP//////////j4IP8W2eVPIAAAAASUVORK5CYII=',
-      'base64'
-    )
-    const imageWorker = new Worker(
-      pathToFileURL(path.join(stagedSorbetDir, 'dist', 'image-resize-worker.js')),
-      { execArgv: [] }
-    )
-    try {
-      const resizeMsg = await new Promise((resolve, reject) => {
-        imageWorker.once('message', resolve)
-        imageWorker.once('error', reject)
-        imageWorker.postMessage({
-          inputBytes: new Uint8Array(png2x2),
-          mimeType: 'image/png',
-          options: { maxWidth: 1, maxHeight: 1 }
-        })
-      })
-      assert.equal(resizeMsg?.type, 'pi:image-resize-response')
-      assert.equal(resizeMsg?.result?.wasResized, true)
-      assert.equal(resizeMsg?.result?.width, 1)
-      assert.equal(resizeMsg?.result?.height, 1)
-    } finally {
-      await imageWorker.terminate()
-    }
-
-    const codemodeWorker = await readFile(
-      path.join(stagedSorbetDir, 'dist', 'codemode-worker.js'),
-      'utf8'
-    )
-    assert.equal(codemodeWorker.includes('import.meta'), false)
-    assert.equal(/from\s*["']\./.test(codemodeWorker), false)
-    const quickjsWasmBytes = await readFile(
-      path.join(stagedSorbetDir, 'node_modules', 'quickjs-wasi', 'quickjs.wasm')
-    )
-    const codemodeThread = new Worker(
-      new URL(`data:text/javascript;base64,${Buffer.from(codemodeWorker).toString('base64')}`),
-      {
-        execArgv: [],
-        workerData: {
-          wasm: new WebAssembly.Module(quickjsWasmBytes),
-          interrupt: new SharedArrayBuffer(4),
-          memoryLimitBytes: 16 * 1024 * 1024,
-          tools: [],
-          globals: [],
-          store: {},
-          code: 'return 21 * 2;'
-        }
-      }
-    )
-    try {
-      const cmMsg = await new Promise((resolve, reject) => {
-        codemodeThread.once('message', resolve)
-        codemodeThread.once('error', reject)
-      })
-      assert.equal(cmMsg?.type, 'done')
-      assert.equal(cmMsg?.ok, true)
-      assert.equal(cmMsg?.value, '42')
-    } finally {
-      await codemodeThread.terminate()
-    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -778,7 +830,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector and sandbox-runtime vendor assets per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.41'
+    const version = '0.1.0-alpha.44'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })
     await writeFile(path.join(emptySourceRoot, 'package.json'), JSON.stringify({ name: 'empty' }))

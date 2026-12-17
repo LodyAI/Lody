@@ -27,6 +27,14 @@ describe('encrypted workspace room domains', () => {
     expect(() => resolve({ kind: 'flock', flockDocId: 'other:shortcut-index' })).toThrow();
   });
   const workspace = 'room-owner' as WorkspaceId;
+  it('protects the device notes of this workspace only', () => {
+    expect(
+      encryptedWorkspaceRoom(workspace, { kind: 'flock', flockDocId: `${workspace}:dn` })
+    ).toEqual({ resource: `flock:${workspace}:dn`, model: 'flock' });
+    expect(() =>
+      encryptedWorkspaceRoom(workspace, { kind: 'flock', flockDocId: 'other:dn' })
+    ).toThrow('Encrypted workspace room is unavailable');
+  });
   it('rejects other workspaces and all unimplemented Flock domains', () => {
     for (const flockDocId of [
       getMachineFlockDocId('other' as WorkspaceId, 'local' as MachineId),

@@ -34,7 +34,10 @@ import {
 import { PLATFORM_CAPABILITIES, type CloudApi } from '@lody/platform';
 import { PlatformContext, usePlatform } from '@lody/platform/react';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
-import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
+import {
+  workspaceContentModeAtom,
+  type WorkspaceContentMode,
+} from '@/atoms/workspace-content-mode';
 import {
   lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
@@ -57,7 +60,29 @@ import type {
  * Agent Roles uses a read-only catalog fixture; Machines uses an isolated runtime
  * fixture with the real page. Other runtime-heavy tabs need a live workspace.
  */
-function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNode }) {
+function OpenModalAt({
+  tab,
+  encrypted = false,
+  children,
+}: {
+  tab: SettingsTabId;
+  encrypted?: boolean;
+  children: ReactNode;
+}) {
+  const descriptor: NonNullable<WorkspaceContentMode['descriptor']> = encrypted
+    ? {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        genesisHash: 'ab'.repeat(32),
+        cryptoOrgId: 'ab'.repeat(32),
+        activation: 'control-only',
+      }
+    : {
+        workspaceId: 'settings-story-workspace',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      };
   useHydrateAtoms([
     [settingsDialogOpenAtom, true],
     [settingsActiveTabAtom, tab],
@@ -70,11 +95,7 @@ function OpenModalAt({ tab, children }: { tab: SettingsTabId; children: ReactNod
         accountId: 'settings-story-user',
         workspaceId: 'settings-story-workspace',
         workspaceSlug: 'lody',
-        descriptor: {
-          workspaceId: 'settings-story-workspace',
-          contentMode: 'plaintext',
-          contentModeVersion: 1,
-        },
+        descriptor,
       },
     ],
   ] as const);
@@ -148,14 +169,60 @@ const storyPrompt = (patch: Partial<PromptShortcut>): PromptShortcut => ({
 });
 
 const storyPrompts: PromptShortcut[] = [
-  storyPrompt({}),
+  storyPrompt({
+    name: 'any-ui',
+    slug: 'any-ui',
+    description: '枚举 UI 形态',
+  }),
+  storyPrompt({
+    name: 'create-intro-video',
+    slug: 'create-intro-video',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: 'CTFer',
+    slug: 'ctfer',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: 'Excalidraw 仙人',
+    slug: 'excalidraw',
+    description: '画成一张真正的 Excalidraw 示意图',
+  }),
+  storyPrompt({
+    name: 'Fact Check',
+    slug: 'fact-check',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: '主动完成任务',
+    slug: 'gogogo',
+    description: '主动完成任务，而不是机械执行表面要求',
+  }),
   storyPrompt({
     name: 'Release notes',
     slug: 'release-notes',
     description: 'Draft release notes from merged PRs since the last tag.',
-    scope: { project: { kind: 'github', repository: 'lodyai/lody' } },
+    scope: { project: { kind: 'github', repository: 'lody-dev/lody' } },
   }),
-  storyPrompt({ name: 'Fix lint', slug: 'fix-lint', description: undefined }),
+  storyPrompt({}),
+  storyPrompt({
+    name: 'Check staging build',
+    slug: 'staging-build',
+    description: 'Inspect the latest deployment config before shipping.',
+    mentions: [
+      {
+        start: 0,
+        end: 13,
+        label: '@package.json',
+        target: {
+          kind: 'file',
+          project: { kind: 'github', repository: 'lody-dev/site' },
+          path: 'package.json',
+        },
+      },
+    ],
+  }),
   storyPrompt({
     name: 'Team standup summary',
     slug: 'standup',
@@ -185,10 +252,10 @@ function PromptsCatalogFixture({
   ]);
   const runtime = useMemo(() => {
     const entries: PromptShortcutIndexEntry[] = prompts.map(
-      ({ prompt: _prompt, mentions: _mentions, ...entry }) => ({
+      ({ prompt: _prompt, mentions, ...entry }) => ({
         ...entry,
         bodyDocId: entry.id,
-        dependencySummary: [],
+        dependencySummary: mentions.map((mention) => mention.target),
       })
     );
     const snapshot = { entries, pendingIds: [], errors: {}, loading: false };
@@ -588,6 +655,7 @@ function SettingsModalStory({
   solo = false,
   noneShared = false,
   machinesListOnly = false,
+  encrypted = false,
 }: {
   tab: SettingsTabId;
   roles?: readonly AgentRole[];
@@ -598,6 +666,7 @@ function SettingsModalStory({
   noneShared?: boolean;
   /** Start on the Machines fleet list instead of opening a specific machine detail. */
   machinesListOnly?: boolean;
+  encrypted?: boolean;
 }) {
   return (
     <SettingsStoryProviders
@@ -618,7 +687,7 @@ function SettingsModalStory({
         ) : (
           <CloudPreviewPlatform>
             <Provider>
-              <OpenModalAt tab={tab}>
+              <OpenModalAt tab={tab} encrypted={encrypted}>
                 {tab === 'agent-roles' ? (
                   <RolesCatalogFixture roles={roles}>
                     <DesktopSettingsModal />
@@ -720,6 +789,14 @@ export const PromptsTab: Story = {
   render: () => <SettingsModalStory tab="prompt-shortcuts" />,
 };
 
+export const DarkModePromptsTab: Story = {
+  render: () => (
+    <div className="dark">
+      <SettingsModalStory tab="prompt-shortcuts" />
+    </div>
+  ),
+};
+
 export const PromptsEmptyTab: Story = {
   render: () => <SettingsModalStory tab="prompt-shortcuts" prompts={[]} />,
 };
@@ -727,6 +804,11 @@ export const PromptsEmptyTab: Story = {
 /** Workspace › General: name and icon, Sharing & export rows, danger zone. */
 export const WorkspaceGeneralTab: Story = {
   render: () => <SettingsModalStory tab="workspace" />,
+};
+
+/** An encrypted workspace adds Encryption to the Workspace group. */
+export const EncryptedWorkspaceGeneralTab: Story = {
+  render: () => <SettingsModalStory tab="workspace" encrypted />,
 };
 
 /** Workspace › Members: the member list, invitations and the invite action. */

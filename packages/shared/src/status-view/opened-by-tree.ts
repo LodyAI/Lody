@@ -136,6 +136,52 @@ export function resolveLogicalParentRowId(
   );
 }
 
+/** The relation fields every surface reads to place a conversation under its parent. */
+export type StatusViewParentRecord = {
+  id: string;
+  parentConversationId?: string | null;
+  openedBySessionId?: string | null;
+  openedByRootSessionId?: string | null;
+  /** Set on a contained Tab; it follows its owner and is never a row itself. */
+  parentSessionId?: string | null;
+};
+
+/**
+ * The one rule every surface (desktop, phone WebView, native runtime) uses to find
+ * the row a conversation nests under:
+ *
+ * 1. The logical parent: `parentConversationId` when set, none when it is `null`,
+ *    otherwise `openedBySessionId`. When that opener is unknown locally, the recorded
+ *    `openedByRootSessionId` (the opener Tab's owner) stands in.
+ * 2. A Tab maps to the conversation that owns it (`parentSessionId`).
+ * 3. An ancestor that is not a row (`isRow` false: archived, or outside the list)
+ *    is passed over for its own logical parent.
+ *
+ * An id with no record is returned as is; the tree treats a parent it cannot see
+ * as absent. A cycle resolves to `null`.
+ */
+export function resolveStatusViewParentRowId<T extends StatusViewParentRecord>(
+  record: T,
+  lookup: (id: string) => T | undefined,
+  isRow: (record: T) => boolean
+): string | null {
+  let cursor: string | null = resolveLogicalParentRowId(record) ?? null;
+  if (cursor && record.parentConversationId === undefined && !lookup(cursor)) {
+    cursor = normalizeSessionRowId(record.openedByRootSessionId) ?? cursor;
+  }
+  const seen = new Set<string>([record.id]);
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const ancestor = lookup(cursor);
+    if (!ancestor) return cursor;
+    const owner = normalizeSessionRowId(ancestor.parentSessionId);
+    if (owner) cursor = owner;
+    else if (isRow(ancestor)) return cursor;
+    else cursor = resolveLogicalParentRowId(ancestor) ?? null;
+  }
+  return null;
+}
+
 /**
  * Above every real epoch-ms timestamp, so a pinned row still outranks an
  * unpinned one. Every caller's own sort puts pinned first, and the tree's root

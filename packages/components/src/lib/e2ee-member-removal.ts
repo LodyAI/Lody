@@ -4,6 +4,7 @@ import { encryptedRoostReplicaDbName } from './roost-replica/db-names';
 import { createSessionInputStorage } from './session-input-storage';
 import { personalHostFailureCode } from './e2ee-control-failure';
 import { removeEagerSyncHighWaterNamespace } from './eager-sync-high-water-cache';
+import { clearE2eeDeviceNoteDrafts } from './e2ee-device-notes';
 import {
   encryptedLocalInstance,
   encryptedLocalNamespace,
@@ -49,6 +50,7 @@ export const isE2eeDeviceRevoked = (error: unknown): boolean =>
  * its own namespace on the same authenticated removal; never delete global stores. */
 export async function removeEncryptedWorkspaceLocalData(input: E2eeLocalDataScope): Promise<void> {
   const namespace = encryptedLocalNamespace(input);
+  clearE2eeDeviceNoteDrafts(input.workspaceId);
   const remove = (name: string) =>
     new Promise<void>((resolve, reject) => {
       const request = indexedDB.deleteDatabase(name);

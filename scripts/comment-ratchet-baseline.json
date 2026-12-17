@@ -2,6 +2,7 @@
   "version": 1,
   "scopes": {
     "apps/cli": 7376,
+    "apps/cli-rs": 0,
     "apps/electron": 1547,
     "apps/mobile": 7,
     "apps/mobile-capacitor": 295,
@@ -14,7 +15,7 @@
     "packages/cloud-api": 0,
     "packages/code-review-helper": 232,
     "packages/code-review-viewer": 0,
-    "packages/components": 19049,
+    "packages/components": 18879,
     "packages/e2ee-client": 544,
     "packages/e2ee-core": 478,
     "packages/e2ee-lab": 367,
@@ -27,6 +28,7 @@
     "packages/plugin-sdk": 0,
     "packages/shared": 2137,
     "packages/turn-diff-store": 14,
-    "packages/ui": 766
+    "packages/ui": 766,
+    "packages/views": 170
   }
 }

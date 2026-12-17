@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 
 import type { FabricRecipe } from './fabric-recipe';

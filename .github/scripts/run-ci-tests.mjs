@@ -36,7 +36,8 @@ function loadScope(scopePath) {
     if (!['full', 'affected', 'skip-tests'].includes(scope.mode)) return null;
     if (
       typeof scope.runTests !== 'boolean' ||
-      (scope.mode === 'skip-tests' && scope.runTests) ||
+      (scope.runScriptTests !== undefined && typeof scope.runScriptTests !== 'boolean') ||
+      (scope.mode === 'skip-tests' && (scope.runTests || scope.runScriptTests)) ||
       (scope.mode === 'affected' &&
         (!Array.isArray(scope.testPackages) ||
           !scope.testPackages.every((name) => typeof name === 'string' && name !== '') ||
@@ -63,10 +64,11 @@ export function planCiTests({ scope, group, shard = null, full = false, related 
     throw new Error(`Invalid shard for group ${group}: ${shard}`);
   }
   const forceFull = full || !scope || scope.mode === 'full' || typeof scope.runTests !== 'boolean';
-  if (!forceFull && scope.runTests === false) return [];
+  const runScriptTests = forceFull || scope?.runScriptTests === true;
+  if (!forceFull && scope.runTests === false && !runScriptTests) return [];
   const listed = !forceFull && Array.isArray(scope.testPackages) ? scope.testPackages : [];
   // An affected scope that names no package is not trusted to mean "nothing".
-  const runAll = listed.length === 0;
+  const runAll = forceFull || (listed.length === 0 && scope.runTests !== false);
   const relatedFiles = !runAll && related?.length ? related : null;
   const selected = (name) => runAll || listed.includes(name);
 
@@ -123,6 +125,7 @@ export function planCiTests({ scope, group, shard = null, full = false, related 
     commands.push(['--filter', '@lody/site-docs', 'run', 'test']);
     commands.push(restVitest(REST_PACKAGES.filter((dir) => dir !== SPLIT_REST_DIR)));
   } else {
+    if (runScriptTests) commands.push(['test:scripts']);
     const others = listed.filter((name) => name !== '@lody/electron' && !dedicated.includes(name));
     const restDirs = others
       .filter((name) => name in REST_PACKAGE_DIRS)

@@ -1,6 +1,14 @@
 import { compareUnifiedProjectOptions } from './chat-landing-derived';
 import { useDeferredValue, useMemo, useState, type ReactNode } from 'react';
-import type { LocalProjectId, MachineId } from '@lody/shared';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  remoteRepoKey,
+  type GitHostRepositorySummary,
+  type GitLabRepoRef,
+  type LocalProjectId,
+  type MachineId,
+} from '@lody/shared';
+import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   ArrowUpRight,
   Folders,
@@ -345,6 +353,7 @@ export type UnifiedProjectSelection =
   | { kind: 'none' }
   | ({ kind: 'local' } & LocalProjectSelection)
   | { kind: 'github'; repoFullName: string }
+  | { kind: 'gitlab'; machineId: MachineId; remoteRepo: GitLabRepoRef; defaultBranch?: string }
   | { kind: 'group'; projectId: string };
 
 /** A Project group offered beside single projects. */
@@ -514,6 +523,11 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   'selectedMachineId' | 'latestMessageAtByLocalProject' | 'projectSharing'
 > {
   localProjects: ReadonlyArray<UnifiedLocalProjectOption>;
+  /** Machine-local GitLab repositories fetched via `machine/git-host-control`. */
+  gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
+  gitlabMachineId?: MachineId | null;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  onAddGitLabProject?: () => void;
   /** Project groups; omitted by surfaces that cannot start multi-repository work. */
   projectGroups?: ReadonlyArray<UnifiedProjectGroupOption>;
   onShareLocalProjectWithTeam?: (selection: LocalProjectSelection) => Promise<void>;
@@ -623,18 +637,70 @@ function ProjectAccessStatus({
   );
 }
 
-function getSelectionValue(selection: UnifiedProjectSelection): string | null {
+export function getUnifiedProjectSelectionValue(selection: UnifiedProjectSelection): string | null {
   switch (selection.kind) {
     case 'local':
       return `local:${selection.machineId}:${selection.localProjectId}`;
     case 'github':
       return `github:${selection.repoFullName}`;
+    case 'gitlab':
+      return `gitlab:${selection.machineId}:${remoteRepoKey(selection.remoteRepo)}`;
     case 'group':
       return `group:${selection.projectId}`;
     case 'none':
       return null;
   }
   return null;
+}
+
+export interface UnifiedGitLabProjectOptionBase {
+  value: string;
+  label: string;
+  description?: string;
+  searchText: string;
+  lastUsedAt?: number;
+  selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }>;
+}
+
+export function buildUnifiedGitLabProjectOptions(input: {
+  machineId?: MachineId | null;
+  repositories?: ReadonlyArray<GitHostRepositorySummary>;
+  latestMessageAtByGitLabRepo?: ReadonlyMap<string, number>;
+  query?: string;
+}): UnifiedGitLabProjectOptionBase[] {
+  if (!input.machineId || !input.repositories?.length) return [];
+  const term = input.query?.trim().toLocaleLowerCase() ?? '';
+  const options: UnifiedGitLabProjectOptionBase[] = [];
+  for (const repo of input.repositories) {
+    const searchText = `${repo.remoteRepo.repoPath} ${repo.remoteRepo.baseUrl} ${repo.name}`;
+    if (term && !searchText.toLocaleLowerCase().includes(term)) continue;
+    const selection: Extract<UnifiedProjectSelection, { kind: 'gitlab' }> = {
+      kind: 'gitlab',
+      machineId: input.machineId,
+      remoteRepo: repo.remoteRepo,
+      defaultBranch: repo.defaultBranch ?? undefined,
+    };
+    const repoKey = remoteRepoKey(repo.remoteRepo);
+    const sessionRecency = input.latestMessageAtByGitLabRepo?.get(repoKey);
+    const activityRecency = repo.lastActivityAt
+      ? Date.parse(repo.lastActivityAt) || undefined
+      : undefined;
+    options.push({
+      value: getUnifiedProjectSelectionValue(selection)!,
+      label: repo.remoteRepo.repoPath,
+      description:
+        repo.remoteRepo.baseUrl !== DEFAULT_GITLAB_BASE_URL
+          ? repo.remoteRepo.baseUrl.replace(/^https?:\/\//i, '')
+          : undefined,
+      searchText,
+      lastUsedAt:
+        sessionRecency !== undefined && activityRecency !== undefined
+          ? Math.max(sessionRecency, activityRecency)
+          : (sessionRecency ?? activityRecency),
+      selection,
+    });
+  }
+  return options;
 }
 
 export function UnifiedProjectSelector({
@@ -682,6 +748,10 @@ export function UnifiedProjectSelectorView({
   value,
   onChange,
   localProjects,
+  gitlabRepositories,
+  gitlabMachineId,
+  latestMessageAtByGitLabRepo,
+  onAddGitLabProject,
   projectGroups,
   repositories,
   className,
@@ -755,13 +825,41 @@ export function UnifiedProjectSelectorView({
         lastUsedAt: latestMessageAtByRepo?.get(repository.fullName),
       });
     }
+    for (const option of buildUnifiedGitLabProjectOptions({
+      machineId: gitlabMachineId,
+      repositories: gitlabRepositories,
+      latestMessageAtByGitLabRepo,
+    })) {
+      combined.push({
+        ...option,
+        icon: <GitLabIcon {...stylex.props(styles.ownerGlyph)} />,
+      });
+    }
     return combined.sort(compareUnifiedProjectOptions);
-  }, [folderIconXstyle, latestMessageAtByRepo, localProjects, projectGroups, repositories, t]);
+  }, [
+    folderIconXstyle,
+    gitlabMachineId,
+    gitlabRepositories,
+    latestMessageAtByGitLabRepo,
+    latestMessageAtByRepo,
+    localProjects,
+    projectGroups,
+    repositories,
+    t,
+  ]);
 
-  const selectedValue = getSelectionValue(value);
+  const selectedValue = getUnifiedProjectSelectionValue(value);
   const selectedOption = useMemo(
-    () => options.find((option) => option.value === selectedValue),
-    [options, selectedValue]
+    () =>
+      options.find((option) => option.value === selectedValue) ??
+      (value.kind === 'gitlab' && !value.machineId
+        ? options.find(
+            (option) =>
+              option.selection.kind === 'gitlab' &&
+              remoteRepoKey(option.selection.remoteRepo) === remoteRepoKey(value.remoteRepo)
+          )
+        : undefined),
+    [options, selectedValue, value]
   );
   const filteredOptions = useMemo(() => {
     return selectUnifiedProjectOptionsForRender(options, deferredQuery, renderLimit);
@@ -774,6 +872,8 @@ export function UnifiedProjectSelectorView({
   const triggerIcon =
     value.kind === 'github' ? (
       <GitHubOwnerAvatarIcon repoFullName={value.repoFullName} glyphStyle={triggerGlyphStyle} />
+    ) : value.kind === 'gitlab' ? (
+      <GitLabIcon {...stylex.props(styles.ownerGlyph, triggerGlyphStyle)} />
     ) : value.kind === 'group' ? (
       <Folders
         {...stylex.props(
@@ -795,11 +895,13 @@ export function UnifiedProjectSelectorView({
     selectedOption?.label ??
     (value.kind === 'github'
       ? value.repoFullName
-      : value.kind === 'local'
-        ? value.localProjectId
-        : value.kind === 'group'
-          ? t('chat.projectPicker.removedGroup', 'Removed project group')
-          : placeholder);
+      : value.kind === 'gitlab'
+        ? value.remoteRepo.repoPath
+        : value.kind === 'local'
+          ? value.localProjectId
+          : value.kind === 'group'
+            ? t('chat.projectPicker.removedGroup', 'Removed project group')
+            : placeholder);
   const selectedSharing =
     selectedOption?.selection.kind === 'local' ? selectedOption.sharing : undefined;
   const selectedPrivateSharing = shouldShowPrivateSharingStatus(selectedSharing)
@@ -942,7 +1044,9 @@ export function UnifiedProjectSelectorView({
                   const localPath =
                     option.selection.kind === 'local' ? option.description : undefined;
                   const inlineDescription =
-                    option.selection.kind === 'group' ? option.description : undefined;
+                    option.selection.kind === 'group' || option.selection.kind === 'gitlab'
+                      ? option.description
+                      : undefined;
                   const editProjectId =
                     option.selection.kind === 'group' && onEditProjectGroup
                       ? option.selection.projectId
@@ -1041,6 +1145,11 @@ export function UnifiedProjectSelectorView({
           <Menu.Item icon={ArrowUpRight} onClick={onConnectGitRepo}>
             {t('repos.connectMore', 'Connect more GitHub projects')}
           </Menu.Item>
+          {onAddGitLabProject ? (
+            <Menu.Item icon={ArrowUpRight} onClick={onAddGitLabProject}>
+              {t('settings.gitHosts.addProject', 'Add a GitLab project')}
+            </Menu.Item>
+          ) : null}
         </Menu.Content>
       </Menu.Root>
       {selectedPrivateSharing ? (

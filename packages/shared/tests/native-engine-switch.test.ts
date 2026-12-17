@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   applyNativeEngineSwitch,
-  writeNativeEngineRemote,
+  readNativeEngineSwitchState,
   writeNativeEngineSetting,
 } from '../src/node/native-engine-switch';
 
@@ -17,42 +17,63 @@ describe('native engine switch', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('a setting saved before the toggle was hidden no longer turns the engine on', () => {
+  it('keeps non-Nightly channels off by default and ignores stored Nightly settings', () => {
     writeNativeEngineSetting(path, true);
-    const upgraded: NodeJS.ProcessEnv = {};
-    expect(applyNativeEngineSwitch(upgraded, path)).toEqual({
+    const stable: NodeJS.ProcessEnv = {};
+    expect(applyNativeEngineSwitch(stable, path)).toEqual({
       workspaceMeta: false,
       encrypted: false,
       source: 'default',
     });
-    expect(upgraded).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '0', LODY_NATIVE_E2EE: '0' });
+    expect(stable).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '0', LODY_NATIVE_E2EE: '0' });
     expect(
       applyNativeEngineSwitch({ LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }, path)
     ).toEqual({ workspaceMeta: true, encrypted: true, source: 'environment' });
-    writeNativeEngineRemote(path, true);
-    expect(
-      applyNativeEngineSwitch({ LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }, path)
-        .source
-    ).toBe('remote');
   });
 
-  it('starts from the stored setting where it enables, and an environment variable overrides it', () => {
-    expect(applyNativeEngineSwitch({}, path, true)).toEqual({
-      workspaceMeta: false,
-      encrypted: false,
+  it('defaults Nightly to on, lets local settings turn it off/on, and gives env vars highest precedence', () => {
+    const nightlyOptions = { settingEnables: true, defaultEnabled: true };
+
+    const nightlyDefault: NodeJS.ProcessEnv = {};
+    expect(applyNativeEngineSwitch(nightlyDefault, path, nightlyOptions)).toEqual({
+      workspaceMeta: true,
+      encrypted: true,
       source: 'default',
     });
+    expect(nightlyDefault).toMatchObject({
+      LODY_NATIVE_WORKSPACE_META: '1',
+      LODY_NATIVE_E2EE: '1',
+    });
+
+    writeNativeEngineSetting(path, false);
+    const optedOut: NodeJS.ProcessEnv = {};
+    expect(applyNativeEngineSwitch(optedOut, path, nightlyOptions)).toEqual({
+      workspaceMeta: false,
+      encrypted: false,
+      source: 'setting',
+    });
+    expect(optedOut).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '0', LODY_NATIVE_E2EE: '0' });
+
+    const envForcedOn: NodeJS.ProcessEnv = {
+      LODY_NATIVE_WORKSPACE_META: '1',
+      LODY_NATIVE_E2EE: '1',
+    };
+    expect(applyNativeEngineSwitch(envForcedOn, path, nightlyOptions)).toEqual({
+      workspaceMeta: true,
+      encrypted: true,
+      source: 'environment',
+    });
+
     writeNativeEngineSetting(path, true);
-    const fromSetting: NodeJS.ProcessEnv = {};
-    expect(applyNativeEngineSwitch(fromSetting, path, true)).toEqual({
+    const optedBackIn: NodeJS.ProcessEnv = {};
+    expect(applyNativeEngineSwitch(optedBackIn, path, nightlyOptions)).toEqual({
       workspaceMeta: true,
       encrypted: true,
       source: 'setting',
     });
-    expect(fromSetting).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' });
 
-    const developer: NodeJS.ProcessEnv = { LODY_NATIVE_WORKSPACE_META: '0' };
-    expect(applyNativeEngineSwitch(developer, path, true)).toEqual({
+    const envForcedOff: NodeJS.ProcessEnv = { LODY_NATIVE_WORKSPACE_META: '0' };
+    expect(applyNativeEngineSwitch(envForcedOff, path, nightlyOptions)).toEqual({
       workspaceMeta: false,
       encrypted: false,
       source: 'environment',
@@ -60,39 +81,48 @@ describe('native engine switch', () => {
   });
 
   it('keeps a launched daemon on the switch main resolved, even after the setting changes', () => {
+    const nightlyOptions = { settingEnables: true, defaultEnabled: true };
     writeNativeEngineSetting(path, true);
     const main: NodeJS.ProcessEnv = { HOME: '/home/user' };
-    applyNativeEngineSwitch(main, path, true);
+    applyNativeEngineSwitch(main, path, nightlyOptions);
     writeNativeEngineSetting(path, false);
     const daemon = { ...main };
-    expect(applyNativeEngineSwitch(daemon, path, true)).toEqual({
+    expect(applyNativeEngineSwitch(daemon, path, nightlyOptions)).toEqual({
       workspaceMeta: true,
       encrypted: true,
       source: 'setting',
     });
-    expect(applyNativeEngineSwitch({}, path, true).workspaceMeta).toBe(false);
+    expect(applyNativeEngineSwitch({}, path, nightlyOptions).workspaceMeta).toBe(false);
   });
 
-  it('turns the engine off when the remote switch says so, over the setting and the environment', () => {
-    writeNativeEngineSetting(path, true);
-    const developer = { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' };
-    writeNativeEngineRemote(path, true);
-    for (const env of [{}, { ...developer }]) {
-      const started: NodeJS.ProcessEnv = env;
-      expect(applyNativeEngineSwitch(started, path, true)).toEqual({
-        workspaceMeta: false,
-        encrypted: false,
-        source: 'remote',
-      });
-      expect(started).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '0', LODY_NATIVE_E2EE: '0' });
-    }
-
-    writeNativeEngineRemote(path, false);
-    expect(applyNativeEngineSwitch({}, path, true)).toMatchObject({
+  it('ignores stale remote fields in existing native-engine.json gracefully', () => {
+    writeFileSync(
+      path,
+      JSON.stringify({ setting: true, remote: { disabled: true, receivedAt: 123456 } })
+    );
+    expect(readNativeEngineSwitchState(path)).toEqual({ setting: true });
+    expect(
+      applyNativeEngineSwitch({}, path, { settingEnables: true, defaultEnabled: true })
+    ).toEqual({
       workspaceMeta: true,
+      encrypted: true,
       source: 'setting',
     });
-    expect(applyNativeEngineSwitch({ ...developer }, path).source).toBe('environment');
+
+    writeFileSync(path, JSON.stringify({ remote: { disabled: true, receivedAt: 123456 } }));
+    expect(readNativeEngineSwitchState(path)).toEqual({});
+    expect(
+      applyNativeEngineSwitch({}, path, { settingEnables: true, defaultEnabled: true })
+    ).toEqual({
+      workspaceMeta: true,
+      encrypted: true,
+      source: 'default',
+    });
+    expect(applyNativeEngineSwitch({}, path)).toEqual({
+      workspaceMeta: false,
+      encrypted: false,
+      source: 'default',
+    });
   });
 
   it('reads a malformed file as no setting', () => {

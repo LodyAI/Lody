@@ -33,7 +33,10 @@ import { e2eeRpcResource } from '@lody/loro-streams-rpc/e2ee-resource';
 import { getLogger } from '../../utils/logger';
 import { encryptedMemberRequester, lazyExecutionJournal } from './agent-execution';
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '@lody/loro-streams-rpc/e2ee-native';
-import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
+import {
+  createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+} from '@lody/loro-streams-rpc';
 import {
   makeEncryptedRpcListener,
   makeEncryptedStreamsChannel,
@@ -99,6 +102,7 @@ import {
 } from '@lody/e2ee-core/services';
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
+import { readTimeoutEnv } from '../loro/timeout-utils';
 import {
   attachNativeEncryptedWorkspace,
   nativeLocalIdentities,
@@ -126,7 +130,7 @@ import {
   roostDirectoryExists,
   wipeRevokedRoost,
 } from './removal-erasure';
-import { cliE2eeIdentityDirectory } from './retained-binding';
+import { CLI_E2EE_REMOTE_ACTIVATION_FILE, cliE2eeIdentityDirectory } from './retained-binding';
 export { cliE2eeIdentityDirectory };
 import { authorityStamp, type AuthorityStamp } from './authority-clock';
 import { makeCliE2eeRuntime } from './runtime';
@@ -623,6 +627,13 @@ export const activateCliE2eeWorkspace = Effect.fnUntraced(function* (options: Ac
           if (options.remotePairing !== false) {
             assertCanCommit(activeSignal);
             await pending.completeRemotePairing(options.pairingSessionId, activeSignal);
+            await rm(
+              join(
+                cliE2eeIdentityDirectory(options.accountId, options.workspaceId),
+                CLI_E2EE_REMOTE_ACTIVATION_FILE
+              ),
+              { force: true }
+            );
           }
         },
         catch: (error) => error,
@@ -1687,6 +1698,7 @@ async function openWorkspaceOwned(
         credential,
         custody,
         signingPublicKey: hex(device.publicKey.toBytes()),
+        deviceId: hex(device.deviceId),
         preConfirmedPairing,
         preConfirmedTip,
         preConfirmedReadStartedAt,
@@ -1859,6 +1871,7 @@ async function openWorkspaceOwned(
           return yield* makeEncryptedStreamsChannel<FeatureCall, LocalMachineRpcResponse>({
             workspaceId: options.workspaceId,
             requesterDevice: opened.signingPublicKey,
+            requesterDeviceId: opened.deviceId,
             client,
             acceptResponse: async (_prepared, call, frame) =>
               (await run(dispatchNative.acceptFeatureResponse(call.input, frame))) ?? undefined,
@@ -2025,6 +2038,10 @@ async function openWorkspaceOwned(
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       return createLoroStreamsJsonStreamClient({
         bucketId,
         getBaseUrl: provider.getGatewayBaseUrl,
@@ -2036,6 +2053,7 @@ async function openWorkspaceOwned(
           `${options.workspaceId}:e2ee-rpc:${opened.signingPublicKey}`,
           createPresenceWebSocketAuthLegacy(authCallback)
         ),
+        timeout: { connectTimeoutMs: rpcConnectTimeoutMs },
         ...(signal
           ? {
               fetchImpl: (url: string, init?: RequestInit) => {
@@ -3222,11 +3240,13 @@ async function openWorkspaceOwned(
     stopRpc,
     /** `null`: no verified reply within `timeoutMs`; the signed original stays retained. */
     requestFeature: async (
-      request: LocalMachineRpcRequest
+      request: LocalMachineRpcRequest,
+      onPrepared?: (requesterDevice: string) => void
     ): Promise<LocalMachineRpcResponse | null> => {
       if (closed) throw new Error('e2ee_closed');
       const input: E2eeFeatureInput = { requestId: randomBytes(16).toString('hex'), request };
       const prepared = await run(dispatchNative.prepareFeature(input));
+      onPrepared?.(prepared.requesterDevice);
       const channel = await openFeatureChannel();
       return await run(channel.send(prepared, { input }, request.timeoutMs ?? 30_000));
     },
@@ -3403,15 +3423,82 @@ function withMachineBootstrapLease<A>(
     )
   );
 }
-/** Device-authenticated routing metadata, written only after verified current-key installation. */
+const RemoteActivationPointer = z
+  .object({ version: z.literal(1), pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/) })
+  .strict();
+
+/** The exact admitted pairing a daemon finishes in the background. */
+export type CliE2eeRemoteActivation = {
+  accountId: string;
+  workspaceId: string;
+  genesisHash: string;
+  machineId: string;
+  pairingSessionId: string;
+  approverDeviceId: string;
+  approverSigningPublicKey: string;
+  expectedDeviceId: string;
+  checkpointPosition: number;
+  checkpointHash: string;
+};
+
+/** Device-signed routing metadata, written at admission; `activation.json`, not this record,
+ * shows key installation. The pending record lets a daemon or restart finish that pairing. */
 export async function retainCliE2eeMachineBootstrapLegacy(
   input: z.infer<typeof MachineBootstrapV2DataSchema>,
-  keyring?: MachineKeyring
+  keyring?: MachineKeyring,
+  options: { pendingPairingSessionId?: string } = {}
 ) {
   const value = MachineBootstrapV2DataSchema.parse(input);
-  return withMachineBootstrapLease(value.accountId, value.workspaceId, () =>
-    retainMachineBootstrap(value, keyring)
-  );
+  const pointer =
+    options.pendingPairingSessionId === undefined
+      ? undefined
+      : RemoteActivationPointer.parse({
+          version: 1,
+          pairingSessionId: options.pendingPairingSessionId,
+        });
+  return withMachineBootstrapLease(value.accountId, value.workspaceId, async () => {
+    if (pointer)
+      await writeOwnerOnlyFile(
+        cliE2eeIdentityDirectory(value.accountId, value.workspaceId),
+        CLI_E2EE_REMOTE_ACTIVATION_FILE,
+        JSON.stringify(pointer)
+      );
+    await retainMachineBootstrap(value, keyring);
+  });
+}
+
+async function writeOwnerOnlyFile(directory: string, name: string, contents: string) {
+  const temporary = join(directory, `${name}-${randomBytes(16).toString('hex')}.pending`);
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    await file.writeFile(contents);
+    await file.sync();
+    await file.close();
+    await rename(temporary, join(directory, name));
+  } finally {
+    await file.close();
+    await unlink(temporary).catch(() => undefined);
+  }
+}
+
+async function readRemoteActivationPointer(directory: string) {
+  const file = await open(
+    join(directory, CLI_E2EE_REMOTE_ACTIVATION_FILE),
+    constants.O_RDONLY | constants.O_NOFOLLOW
+  ).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!file) return undefined;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 256) throw new Error('e2ee_pairing_required');
+    const parsed = RemoteActivationPointer.safeParse(JSON.parse(await file.readFile('utf8')));
+    if (!parsed.success) throw new Error('e2ee_pairing_required');
+    return parsed.data;
+  } finally {
+    await file.close();
+  }
 }
 async function retainMachineBootstrap(
   input: z.infer<typeof MachineBootstrapV2DataSchema>,
@@ -3442,20 +3529,14 @@ async function retainMachineBootstrap(
       })
     )
   );
-  const directory = cliE2eeIdentityDirectory(value.accountId, value.workspaceId);
-  const temporary = join(directory, `remote-bootstrap-${randomBytes(16).toString('hex')}.pending`);
-  const file = await open(temporary, 'wx', 0o600);
-  try {
-    await file.writeFile(JSON.stringify(value));
-    await file.sync();
-    await file.close();
-    await rename(temporary, join(directory, 'remote-bootstrap.json'));
-  } finally {
-    await file.close();
-    await unlink(temporary).catch(() => undefined);
-  }
+  await writeOwnerOnlyFile(
+    cliE2eeIdentityDirectory(value.accountId, value.workspaceId),
+    'remote-bootstrap.json',
+    JSON.stringify(value)
+  );
 }
-/** Reopen existing protected credentials only. The leased temporary owner closes before Fleet opens. */
+/** Reopen existing protected credentials only. The leased temporary owner closes before Fleet opens.
+ * An admitted machine still waiting for its key returns `pendingActivation`; the daemon finishes it. */
 export async function loadCliE2eeMachineBootstrapLegacy(
   reference: string,
   machineId: string,
@@ -3498,10 +3579,13 @@ async function loadMachineBootstrap(
     bootstrap.machineId !== machineId
   )
     throw new Error('e2ee_binding_conflict');
-  const marker = Activation.parse(
-    JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8'))
-  );
-  if (marker.genesisHash !== bootstrap.genesisHash) throw new Error('e2ee_pairing_required');
+  const pointer = await readRemoteActivationPointer(directory);
+  // While a pairing is pending, an older identity's marker may remain; activation replaces it.
+  const marker = pointer
+    ? undefined
+    : Activation.parse(JSON.parse(await readFile(join(directory, 'activation.json'), 'utf8')));
+  if (marker && marker.genesisHash !== bootstrap.genesisHash)
+    throw new Error('e2ee_pairing_required');
   const original = await open(
     join(directory, 'custody', `${bootstrap.genesisHash}.machine.device`),
     constants.O_RDONLY | constants.O_NOFOLLOW
@@ -3520,7 +3604,7 @@ async function loadMachineBootstrap(
         const device = yield* custody.openDevice(genesis);
         if (
           hex(device.deviceId) !== bootstrap.deviceId ||
-          hex(device.publicKey.toBytes()) !== marker.signingPublicKey
+          (marker && hex(device.publicKey.toBytes()) !== marker.signingPublicKey)
         )
           return yield* Effect.fail(new Error('e2ee_binding_conflict'));
         const verified = yield* verifyMachineBootstrapV2(
@@ -3532,5 +3616,38 @@ async function loadMachineBootstrap(
       })
     )
   );
-  return { bootstrap, credential };
+  if (!pointer) return { bootstrap, credential };
+  const retained = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const journal = yield* openMachinePairingJournal(directory);
+        return yield* journal.retained(pointer.pairingSessionId);
+      })
+    )
+  ).catch((error: unknown) => {
+    if (error instanceof MachinePairingJournalError && error.code === 'conflict')
+      throw new Error('e2ee_pairing_required', { cause: error });
+    throw error;
+  });
+  if (
+    retained.expected.accountId !== bootstrap.accountId ||
+    retained.expected.workspaceId !== bootstrap.workspaceId ||
+    retained.expected.genesisHash !== bootstrap.genesisHash ||
+    retained.expected.machineId !== bootstrap.machineId ||
+    retained.material.deviceId !== bootstrap.deviceId
+  )
+    throw new Error('e2ee_binding_conflict');
+  const pendingActivation: CliE2eeRemoteActivation = {
+    accountId: bootstrap.accountId,
+    workspaceId: bootstrap.workspaceId,
+    genesisHash: bootstrap.genesisHash,
+    machineId: bootstrap.machineId,
+    pairingSessionId: pointer.pairingSessionId,
+    approverDeviceId: retained.expected.approverDeviceId,
+    approverSigningPublicKey: retained.expected.approverSigningPublicKey,
+    expectedDeviceId: bootstrap.deviceId,
+    checkpointPosition: retained.expected.checkpointPosition,
+    checkpointHash: retained.expected.checkpointHash,
+  };
+  return { bootstrap, credential, pendingActivation };
 }

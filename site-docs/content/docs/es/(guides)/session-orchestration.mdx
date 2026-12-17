@@ -96,6 +96,8 @@ comprobaciones de integración antes de que sus cambios estén listos para fusio
   se completa el trabajo delegado.
 - Las conversaciones temporales pueden archivarse desde la lista de sesiones una vez que su trabajo ha finalizado.
 
+Por defecto, `lody_session_chat` pone los mensajes en cola. `deliveryMode: "steer"` pide al agente que cambie de rumbo y puede dejar el mensaje en cola. Si tienes permiso para detener una tarea de otra sesión tuya, indica `deliveryMode: "interrupt"` en un mensaje o un elemento de un lote. Lody primero pone el mensaje en cola respetando el orden y después solicita detener solo el turno que observó. Con `interrupt_requested`, el turno aún puede estar finalizando. `queued` solo confirma la puesta en cola.
+
 ## Límites
 
 El control de sesiones está acotado deliberadamente: un agente solo puede inspeccionar datos de conversaciones pertenecientes a Lody y

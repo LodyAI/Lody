@@ -18,7 +18,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Dialog } from '@/ui/dialog';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,

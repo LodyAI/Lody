@@ -73,6 +73,7 @@ export type SessionSendRuntime = Pick<
     Pick<
       WorkspaceRuntime,
       | 'isMachineRpcUnreachable'
+      | 'isLocalControlMachine'
       | 'contentMode'
       | 'prepareEncryptedDispatch'
       | 'attachmentToken'
@@ -512,11 +513,14 @@ export async function dispatchUserTurn(
   const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
   throwIfSendAborted(options?.signal);
   let rpc: Promise<boolean> = Promise.resolve(false);
+  // Local encrypted execution already consumes the signed turn and activation.
+  // A redundant remote dispatch can block the machine's feature RPC stream.
   if (
     !options?.waitForUploadAck &&
     runtime.contentMode === 'e2ee' &&
     runtime.prepareEncryptedDispatch &&
     machineId &&
+    !runtime.isLocalControlMachine?.(machineId) &&
     inputConfig &&
     userId &&
     timestamp

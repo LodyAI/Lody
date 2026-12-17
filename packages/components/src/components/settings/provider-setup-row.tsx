@@ -4,7 +4,7 @@ import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import {
-  hasManagedAccountProfile,
+  resolveAgentAccountKind,
   machineSupportsProviderSetupProtocol,
   type MachineAcpBinaryProgressMessage,
   type MachineViewMeta,
@@ -128,6 +128,7 @@ export function ProviderSetupRow({
   const { t } = useTranslation();
   const [actionPending, setActionPending] = useState<'retry' | 'delete' | null>(null);
   const config = setup.config;
+  const accountKind = resolveAgentAccountKind(config);
   const isBubSetup = config.cliType === 'builtin' && config.agentType === 'bub';
   const isDimcodeSetup = config.cliType === 'builtin' && config.agentType === 'dimcode';
   const isMinimaxSetup = config.cliType === 'builtin' && config.agentType === 'minimax';
@@ -270,6 +271,9 @@ export function ProviderSetupRow({
                   'An agent harness for work that outlives one conversation. Built for Lody.'
                 )
               : labelForAgent(config.cliType, config.agentType)}
+            {setup.status === 'preparing-runtime' && runtimeProgress?.version
+              ? ` ${runtimeProgress.version}`
+              : null}
           </div>
         </div>
         {/* Reserve the provider row's status and edit columns so setup actions
@@ -384,8 +388,8 @@ export function ProviderSetupRow({
         ) : null}
         {showAuthentication && setup.status === 'awaiting-auth' ? (
           <AcpAuthenticationPanel
-            codexAuthMode={config.codexAuth?.mode}
-            disableAutoOpenBrowser={hasManagedAccountProfile(config)}
+            codexAuthMode={accountKind === 'custom-api' ? 'api-key' : undefined}
+            disableAutoOpenBrowser={accountKind !== undefined && accountKind !== 'gateway'}
             machineId={setup.machineId}
             configId={config.id}
             cliType={config.cliType}

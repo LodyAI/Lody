@@ -69,6 +69,7 @@ function machineDeviceId(material: { possessionEvidenceHex: string } | null | un
  * unavailable. */
 function prepareFailureCode(error: unknown) {
   const message = error instanceof Error ? error.message : ''
+  if (message === 'e2ee_binding_conflict') return 'e2ee_machine_binding_conflict'
   if (LocalE2eeRecoveryFailureSchema.safeParse({ ok: false, error: message }).success)
     return `e2ee_machine_${message.slice(5)}`
   return message === 'e2ee_local_agent_pending'
@@ -201,6 +202,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       )
       return {
         ...status,
+        payload: encoded,
         command: `lody machine pair --offer ${encoded}`
       }
     })

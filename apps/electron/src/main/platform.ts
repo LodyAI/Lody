@@ -27,8 +27,11 @@ export function isLocalPlatform(): boolean {
   return mainPlatformKind === 'local'
 }
 
-export const nativeWorkspaceMetaEnabled =
-  isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())
+export function nativeWorkspaceMetaEnabled(): boolean {
+  return (
+    isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())
+  )
+}
 
 /**
  * Parses the one atomic local identity/workspace snapshot. A present malformed

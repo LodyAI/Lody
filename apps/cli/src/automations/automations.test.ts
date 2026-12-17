@@ -2613,7 +2613,7 @@ describe('Auto delivery', () => {
         headSha: head3,
         mergeMethod: 'squash',
       });
-      expect(gitlabPrompt).toContain('merge request #7');
+      expect(gitlabPrompt).toContain('merge request !7');
       expect(gitlabPrompt).toContain('using squash merge');
       expect(gitlabPrompt).not.toContain('`gh`');
 

@@ -516,7 +516,6 @@ export class AuthClient {
       }
     })();
 
-    // Step 2: 显示验证信息
     this.logger.info('\n' + chalk.yellow('='.repeat(50)));
     this.logger.info(chalk.bold('Device Authorization'));
     this.logger.info(chalk.yellow('='.repeat(50)));
@@ -534,7 +533,6 @@ export class AuthClient {
     }
     this.logger.info(chalk.yellow('='.repeat(50)) + '\n');
 
-    // Step 3: 轮询检查授权状态
     const spinner = ora('Waiting for authorization...').start();
 
     let authorized = false;
@@ -627,7 +625,6 @@ export class AuthClient {
       return { success: false, error: 'Authorization timed out' };
     }
 
-    // Step 4: exchange Better Auth session token -> long-lived CLI API key
     const result = await this.finalizeLoginFromSessionToken({
       sessionToken,
       machineName,
@@ -643,7 +640,6 @@ export class AuthClient {
   }
 
   logout(): LogoutResult {
-    // 检查是否有认证信息
     const existingAuth = loadAuthInfo();
     if (!existingAuth) {
       this.logger.debug('No authentication found. You are not logged in.');
@@ -652,7 +648,6 @@ export class AuthClient {
 
     persistMachineId(MachineIdSchema.parse(existingAuth.machine.machineId));
 
-    // 获取配置文件路径
     const configPath = getConfigPath();
     try {
       fs.unlinkSync(configPath);

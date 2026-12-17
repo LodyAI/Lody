@@ -525,4 +525,97 @@ describe('resource discovery across MCP and CLI', () => {
       'CURSOR_INVALID'
     );
   });
+
+  it('surfaces sleeping Cloud Machines as available with cloud_machine_auto_wake across resources', async () => {
+    const cloudMachine = { id: 'cloud-1', name: 'Cloud', hostType: 'cloud' } as MachineMeta;
+    const personalMachine = { id: 'user-1', name: 'User', hostType: 'user' } as MachineMeta;
+    const capabilityMap = {
+      'agent-cloud-1': {
+        cliType: 'builtin' as const,
+        agentType: 'codex',
+        fetchedAt: 1,
+        modes: [{ id: 'safe', name: 'Safe' }],
+        models: [{ modelId: 'model', name: 'Model' }],
+      },
+      'agent-user-1': {
+        cliType: 'builtin' as const,
+        agentType: 'codex',
+        fetchedAt: 1,
+        modes: [{ id: 'safe', name: 'Safe' }],
+        models: [{ modelId: 'model', name: 'Model' }],
+      },
+    };
+    const fullDiscovery = new ResourceDiscovery(
+      source({
+        machines: async () => [cloudMachine, personalMachine],
+        machinePresence: async () => ({ online: new Set<MachineId>(), synced: true }),
+        configs: async (id) => [config(`agent-${id}`, id)],
+        capabilities: async (id) => ({
+          [`agent-${id}`]: capabilityMap[`agent-${id}` as keyof typeof capabilityMap],
+        }),
+        roles: async () => [
+          role('cloud-role', { machineId: 'cloud-1', agentConfigId: 'agent-cloud-1' }),
+          role('user-role', { machineId: 'user-1', agentConfigId: 'agent-user-1' }),
+        ],
+      })
+    );
+
+    const machines = await fullDiscovery.list('machine');
+    expect(machines.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'cloud-1',
+          onlineStatus: 'offline',
+          availability: { state: 'available', reason: 'cloud_machine_auto_wake' },
+        }),
+        expect.objectContaining({
+          id: 'user-1',
+          onlineStatus: 'offline',
+          availability: { state: 'unavailable', reason: 'machine_offline' },
+        }),
+      ])
+    );
+
+    const projects = await fullDiscovery.list('project', { kind: 'local' });
+    expect(projects.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          machineId: 'cloud-1',
+          availability: { state: 'available', reason: 'cloud_machine_auto_wake' },
+        }),
+        expect.objectContaining({
+          machineId: 'user-1',
+          availability: { state: 'unavailable', reason: 'machine_offline' },
+        }),
+      ])
+    );
+
+    const configs = await fullDiscovery.list('agent_config');
+    expect(configs.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'agent-cloud-1',
+          availability: { state: 'available', reason: 'cloud_machine_auto_wake' },
+        }),
+        expect.objectContaining({
+          id: 'agent-user-1',
+          availability: { state: 'unavailable', reason: 'machine_offline' },
+        }),
+      ])
+    );
+
+    const roles = await fullDiscovery.list('agent_role');
+    expect(roles.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'cloud-role',
+          availability: { state: 'available', reason: 'cloud_machine_auto_wake' },
+        }),
+        expect.objectContaining({
+          id: 'user-role',
+          availability: { state: 'unavailable', reason: 'machine_offline' },
+        }),
+      ])
+    );
+  });
 });

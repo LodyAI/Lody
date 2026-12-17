@@ -7,6 +7,7 @@
     "local-project",
     "cloud-machine",
     "github",
+    "gitlab",
     "worktrees",
     "encrypted-workspaces",
     "encrypted-workspaces-ledger",

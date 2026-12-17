@@ -25,7 +25,7 @@ import type { DeviceKeySigner } from '../crypto/device-signer';
 import { verifyDeviceSignatureEffect } from '../crypto/p384';
 import { verifyParsedContentSignature, type ContentSignerKey } from '../foundation/signature';
 
-type RealtimePurpose = 'presence' | 'rpc-request' | 'rpc-response';
+type RealtimePurpose = 'presence' | 'rpc-request' | 'rpc-response' | 'notification';
 type SealInput = {
   readonly scope: DocumentScope;
   readonly epochKey: Bytes.EpochKey;
@@ -205,4 +205,16 @@ export function sealRpcResponseContent(input: SealInput): Effect.Effect<Uint8Arr
  * permission; holding the same epoch key does not satisfy expectedSigner. */
 export function openRpcResponseContent(input: OpenInput): Effect.Effect<Uint8Array, ContentError> {
   return open(input, 'rpc-response');
+}
+
+/** Seal opaque bytes with content-v1 notification purpose (11). Same signed-frame
+ * contract as the other realtime purposes; the notification body profile, size caps and
+ * recipient binding live in `notification.ts`. Retain the original bytes for retries. */
+export function sealNotificationContent(input: SealInput): Effect.Effect<Uint8Array, ContentError> {
+  return seal(input, 'notification');
+}
+/** Verify the independently trusted signer, then decrypt a purpose-11 frame. The caller
+ * wipes the returned plaintext and decides scope, epoch installation and recipient. */
+export function openNotificationContent(input: OpenInput): Effect.Effect<Uint8Array, ContentError> {
+  return open(input, 'notification');
 }

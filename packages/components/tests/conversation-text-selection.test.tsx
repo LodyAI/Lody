@@ -1,3 +1,4 @@
+import { formatMessageQuote, type MessageTextSpan, type SessionHistory } from '@lody/shared';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 // @vitest-environment jsdom
 import { act, useRef, useState } from 'react';
@@ -9,6 +10,15 @@ import {
   selectedMessageMarkdown,
 } from '../src/components/ai-gui/message-quote-markdown';
 import { MessageQuoteAction } from '../src/components/ai-gui/message-quote-action';
+import {
+  applyQuoteSourceHighlight,
+  findQuoteRangesInRoots,
+  findQuoteSourceInMessages,
+  resolveQuoteSourceFromView,
+} from '../src/components/ai-gui/message-quote-navigation';
+import { QuoteSourceNavigatorProvider } from '../src/components/ai-gui/quote-source-context';
+import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
+import { ChatShareCard } from '../src/components/share-card/chat-share-card';
 import 'katex/contrib/copy-tex';
 import { useConversationStreamItems } from '../src/hooks/use-conversation-stream-items';
 import type { ConversationView } from '../src/lib/conversation-view';
@@ -725,4 +735,434 @@ it('prevents an inactive or unmounting MessageQuoteAction instance from clearing
     if (previousWebkit === undefined) delete win.webkit;
     else win.webkit = previousWebkit;
   }
+});
+
+it('locates quote sources in reverse order, handles multi-row turns, and skips earlier user quote spans', () => {
+  const repeatedQuote = formatMessageQuote('Keep the reading position stable.');
+  const messages = [
+    {
+      id: 'a-1',
+      turnIndex: 0,
+      role: 'assistant',
+      items: [
+        { type: 'text' as const, text: 'First answer: Keep the reading position stable.' },
+        { type: 'text' as const, text: 'Second paragraph in the same turn.' },
+      ],
+    },
+    {
+      id: 'u-1',
+      turnIndex: 1,
+      role: 'user',
+      items: [
+        {
+          type: 'text' as const,
+          text: `${repeatedQuote} Earlier question about stability`,
+          spans: [
+            {
+              start: 0,
+              end: repeatedQuote.length,
+              kind: 'message_quote' as const,
+              label: '[Keep the reading position...]',
+              quoteVersion: 1 as const,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'a-2',
+      turnIndex: 2,
+      role: 'assistant',
+      items: [
+        {
+          type: 'text' as const,
+          text: 'Use **strict validation** with [the guide](https://example.com).',
+        },
+      ],
+    },
+    {
+      id: 'u-2',
+      turnIndex: 3,
+      role: 'user',
+      items: [{ type: 'text' as const, text: 'Follow-up turn' }],
+    },
+  ];
+
+  expect(findQuoteSourceInMessages(messages, 'Keep the reading position stable.', 'u-2')).toEqual({
+    messageId: 'a-1',
+    turnIndex: 0,
+    itemIndices: [0],
+    blockId: 'message:a-1:item:0:text',
+  });
+
+  expect(
+    findQuoteSourceInMessages(
+      messages,
+      'Keep the reading position stable.\n\nSecond paragraph in the same turn.',
+      'u-2'
+    )
+  ).toEqual({
+    messageId: 'a-1',
+    turnIndex: 0,
+    itemIndices: [0, 1],
+    blockId: 'message:a-1:item:0:text',
+  });
+
+  expect(findQuoteSourceInMessages(messages, 'strict validation with the guide', 'u-2')).toEqual({
+    messageId: 'a-2',
+    turnIndex: 2,
+    itemIndices: [0],
+    blockId: 'message:a-2:item:0:text',
+  });
+
+  expect(findQuoteSourceInMessages(messages, 'Earlier question about stability', 'u-2')).toEqual({
+    messageId: 'u-1',
+    turnIndex: 1,
+    itemIndices: [0],
+    blockId: 'message:u-1:item:0:text',
+  });
+
+  expect(findQuoteSourceInMessages(messages, 'Does not exist anywhere', 'u-2')).toBeNull();
+});
+
+it('finds DOM ranges across formatted blocks and clears transient quote highlights after fading', () => {
+  const row1 = document.createElement('div');
+  row1.innerHTML = `<p>Before <strong>strict validation</strong> <a href="https://example.com">guide</a></p><div data-streamdown="code-block"><div data-streamdown="code-block-toolbar">TS<button>Copy</button></div><pre><code><span data-markdown-code-line>const ok = true;</span></code></pre></div>`;
+  const row2 = document.createElement('div');
+  row2.innerHTML = `<p>Trailing line in row two.</p>`;
+  host.append(row1, row2);
+
+  const ranges = findQuoteRangesInRoots(
+    [row1, row2],
+    '**strict validation** [guide](https://example.com)\n\n```ts\nconst ok = true;\n```\n\nTrailing line'
+  );
+  expect(ranges).toHaveLength(2);
+  expect(ranges[0]!.toString()).toContain('strict validation');
+  expect(ranges[0]!.toString()).toContain('const ok = true;');
+  expect(ranges[1]!.toString()).toBe('Trailing line');
+
+  const mixedRoot = document.createElement('div');
+  mixedRoot.innerHTML =
+    '<p><button type="button" data-message-quote-chip="">Check src/router.ts</button> Check <button type="button"><span>src/router.ts</span></button> now.</p>';
+  host.append(mixedRoot);
+  const fileLinkRanges = findQuoteRangesInRoots([mixedRoot], 'Check src/router.ts now.');
+  expect(fileLinkRanges).toHaveLength(1);
+  expect(fileLinkRanges[0]!.toString()).toBe('Check src/router.ts now.');
+
+  const { matchedRange } = applyQuoteSourceHighlight([row1], 'strict validation', {
+    holdMs: 1_000,
+    fadeMs: 300,
+  });
+  expect(matchedRange?.toString()).toBe('strict validation');
+  expect(row1.dataset.quoteSourceHighlight).toBe('block');
+
+  act(() => {
+    vi.advanceTimersByTime(1_000);
+  });
+  expect(row1.dataset.quoteSourceHighlight).toBe('block-fade');
+
+  act(() => {
+    vi.advanceTimersByTime(300);
+  });
+  expect(row1.dataset.quoteSourceHighlight).toBeUndefined();
+});
+
+it('navigates to quote origin on chip click instead of inline expansion, and falls back to a dialog when missing', () => {
+  const quote = formatMessageQuote('**Important** detail from earlier');
+  const text = `${quote} Why is this needed?`;
+  const spans: MessageTextSpan[] = [
+    {
+      start: 0,
+      end: quote.length,
+      kind: 'message_quote',
+      label: '[Important detail from earlier]',
+      target: 'q-1',
+      quoteVersion: 1,
+    },
+  ];
+
+  let navigated: { snapshot: string; fromMessageId?: string } | null = null;
+  let shouldFind = true;
+  act(() => {
+    root.render(
+      <QuoteSourceNavigatorProvider
+        navigator={(req) => {
+          navigated = req;
+          return shouldFind;
+        }}
+      >
+        <div data-bubble="">
+          <MessageTextWithChips text={text} spans={spans} messageId="user-2" />
+        </div>
+      </QuoteSourceNavigatorProvider>
+    );
+  });
+
+  const bubble = viewport.querySelector('[data-bubble]')!;
+  const chip = bubble.querySelector('button')!;
+  expect(chip.hasAttribute('data-message-quote-chip')).toBe(true);
+  expect(chip.textContent).toContain('Important detail from earlier');
+
+  act(() => {
+    chip.click();
+  });
+  expect(navigated).toEqual({
+    snapshot: '**Important** detail from earlier',
+    fromMessageId: 'user-2',
+  });
+  expect(bubble.textContent).not.toContain('**Important**');
+  expect(document.querySelector('[data-quote-fallback-snapshot]')).toBeNull();
+
+  shouldFind = false;
+  act(() => {
+    chip.click();
+  });
+  expect(bubble.textContent).not.toContain('**Important**');
+  const fallback = document.querySelector('[data-quote-fallback-snapshot]');
+  expect(fallback).not.toBeNull();
+  expect(fallback!.querySelector('strong')?.textContent).toBe('Important');
+  expect(fallback!.textContent).toContain('detail from earlier');
+});
+
+it('renders quoted markdown blocks and static mention labels in ChatShareCard without wire tags', () => {
+  const quote = formatMessageQuote(
+    '**Critical** step\n\n- Check `validateToken()` in `src/router.ts`'
+  );
+  const roleExpanded = '[Agent Role: Reviewer (agentRoleId: role-1)]';
+  const pastedBlob = 'Full pasted log line kept expanded in static export.';
+  const text = `${quote}\n\nPlease ask ${roleExpanded} about @src/router.ts\n\n${pastedBlob}`;
+  const roleStart = text.indexOf(roleExpanded);
+  const fileStart = text.indexOf('@src/router.ts');
+  const pastedStart = text.indexOf(pastedBlob);
+
+  const spans: MessageTextSpan[] = [
+    {
+      start: 0,
+      end: quote.length,
+      kind: 'message_quote',
+      label: '[Critical step Check]',
+      target: 'q-share',
+      quoteVersion: 1,
+    },
+    {
+      start: roleStart,
+      end: roleStart + roleExpanded.length,
+      kind: 'agent_role',
+      label: '@Reviewer',
+      target: 'role-1',
+      mark: '🔍',
+    },
+    {
+      start: fileStart,
+      end: fileStart + '@src/router.ts'.length,
+      kind: 'file',
+      label: '@src/router.ts',
+      target: 'src/router.ts',
+    },
+    {
+      start: pastedStart,
+      end: pastedStart + pastedBlob.length,
+      kind: 'pasted_text',
+      label: '[Pasted 52 chars]',
+      target: 'p-1',
+    },
+  ];
+
+  act(() => {
+    root.render(
+      <ChatShareCard
+        messages={[{ id: 'u-share', role: 'user', text, spans }]}
+        destination="post"
+        mat={0}
+        theme="light"
+        backdrop="none"
+      />
+    );
+  });
+
+  expect(viewport.textContent).not.toContain('<message-quote>');
+  expect(viewport.textContent).not.toContain('Quoted message (context):');
+  expect(viewport.textContent).not.toContain('agentRoleId');
+  const quoteBlock = viewport.querySelector('[data-share-quote-block]');
+  expect(quoteBlock).not.toBeNull();
+  expect(quoteBlock!.querySelector('strong')?.textContent).toBe('Critical');
+  expect(quoteBlock!.querySelector('code')?.textContent).toBe('validateToken()');
+  expect(quoteBlock!.querySelector('ul li')?.textContent).toContain('src/router.ts');
+  const roleChip = viewport.querySelector('[data-share-mention-kind="agent_role"]');
+  expect(roleChip?.tagName).toBe('SPAN');
+  expect(roleChip?.textContent).toContain('Reviewer');
+  const fileChip = viewport.querySelector('[data-share-mention-kind="file"]');
+  expect(fileChip?.tagName).toBe('SPAN');
+  expect(fileChip?.textContent).toContain('@src/router.ts');
+  expect(viewport.textContent).toContain(pastedBlob);
+  expect(viewport.querySelector('[data-message-quote-chip]')).toBeNull();
+});
+
+it('resolves evicted quote sources in bounded reverse batches respecting loadedFrom and full-turn item indices', async () => {
+  const turns = Array.from({ length: 100 }, (_, i) => ({
+    id: `t-${i}`,
+    role: (i % 2 === 0 ? 'assistant' : 'user') as 'assistant' | 'user',
+    items:
+      i === 25
+        ? [{ type: 'text' as const, text: 'Repeated guidance phrase' }]
+        : i === 55
+          ? [
+              { type: 'thought' as const, text: 'Internal reasoning' },
+              { type: 'tool_call' as const, toolCallId: 'tc-1', title: 'Read file' },
+              { type: 'text' as const, text: 'Repeated guidance phrase' },
+            ]
+          : [{ type: 'text' as const, text: `Turn ${i} body` }],
+    timestamp: String(i),
+    read: true,
+  }));
+
+  const hydrated = new Set<number>([25, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99]);
+  const detachedBatches: number[][] = [];
+  const detachedItemTypes: Array<readonly string[] | undefined> = [];
+  const acquiredRanges: Array<[number, number]> = [];
+  let releasedLeases = 0;
+
+  const makeView = (withDetached: boolean): ConversationView => ({
+    sessionId: 'sess-paged' as ConversationView['sessionId'],
+    turnCount: turns.length,
+    version: 1,
+    structureVersion: 1,
+    lastUpdateAt: null,
+    ready: Promise.resolve(),
+    loadedFrom: 20,
+    index: (i) =>
+      i >= 20 && i < turns.length
+        ? {
+            id: turns[i]!.id,
+            role: turns[i]!.role,
+            timestamp: String(i),
+            itemCount: turns[i]!.items.length,
+          }
+        : undefined,
+    indexOf: (id) => turns.findIndex((t, idx) => idx >= 20 && t.id === id),
+    readAll: async () => turns as unknown as SessionHistory[],
+    readMetadata: async () => [],
+    turn: (i) => (i >= 20 && hydrated.has(i) ? (turns[i] as unknown as SessionHistory) : undefined),
+    isHydrated: (i) => i >= 20 && hydrated.has(i),
+    acquireRange: (from, to) => {
+      acquiredRanges.push([from, to]);
+      for (let i = from; i < to; i += 1) hydrated.add(i);
+      return {
+        ready: Promise.resolve(),
+        release: () => {
+          releasedLeases += 1;
+        },
+      };
+    },
+    ...(withDetached
+      ? {
+          readDetached: async (positions, opts) => {
+            detachedBatches.push([...positions]);
+            detachedItemTypes.push(opts?.itemTypes);
+            const bodies = new Map<string, SessionHistory>();
+            for (const pos of positions) {
+              const turn = turns[pos]!;
+              const filtered = opts?.itemTypes
+                ? {
+                    ...turn,
+                    items: turn.items.filter((item) => opts.itemTypes!.includes(item.type)),
+                  }
+                : turn;
+              bodies.set(turn.id, filtered as unknown as SessionHistory);
+            }
+            return { bodies, stale: false };
+          },
+        }
+      : {}),
+    subscribe: () => () => {},
+    dispose: () => {},
+  });
+
+  const view = makeView(true);
+  const found = await resolveQuoteSourceFromView(view, 'Repeated guidance phrase', {
+    fromMessageId: 't-99',
+    batchSize: 20,
+  });
+  expect(found.status).toBe('found');
+  if (found.status === 'found') {
+    expect(found.match).toEqual({
+      messageId: 't-55',
+      turnIndex: 55,
+      itemIndices: [2],
+      blockId: 'message:t-55:item:2:text',
+    });
+    found.lease?.release();
+  }
+  expect(detachedBatches.every((batch) => batch.length <= 20)).toBe(true);
+  expect(detachedBatches.flat().every((pos) => pos >= 20)).toBe(true);
+  expect(detachedItemTypes).toEqual([['text'], ['text']]);
+  expect(acquiredRanges).toEqual([[54, 57]]);
+  expect(releasedLeases).toBe(1);
+
+  const syncFound = resolveQuoteSourceFromView(view, 'Turn 94 body', {
+    fromMessageId: 't-99',
+  });
+  expect('then' in syncFound).toBe(false);
+  expect(syncFound).toMatchObject({
+    status: 'found',
+    match: { messageId: 't-94', turnIndex: 94, itemIndices: [0] },
+  });
+
+  for (let i = 20; i < 100; i += 1) hydrated.add(i);
+  const syncMissing = resolveQuoteSourceFromView(view, 'Never existed anywhere', {
+    fromMessageId: 't-99',
+  });
+  expect('then' in syncMissing).toBe(false);
+  expect(syncMissing).toEqual({ status: 'not-found' });
+
+  hydrated.clear();
+  for (let i = 90; i < 100; i += 1) hydrated.add(i);
+  acquiredRanges.length = 0;
+  releasedLeases = 0;
+  let cancelled = false;
+  const fallbackView = makeView(false);
+  const origAcquire = fallbackView.acquireRange;
+  fallbackView.acquireRange = (from, to) => {
+    const lease = origAcquire(from, to);
+    if (from === 54 && to === 57) cancelled = true;
+    return lease;
+  };
+  const cancelledResult = await resolveQuoteSourceFromView(
+    fallbackView,
+    'Repeated guidance phrase',
+    {
+      fromMessageId: 't-99',
+      batchSize: 20,
+      isCancelled: () => cancelled,
+    }
+  );
+  expect(cancelledResult).toEqual({ status: 'cancelled' });
+  expect(acquiredRanges.every(([from, to]) => to - from <= 20 && from >= 20)).toBe(true);
+  expect(releasedLeases).toBe(acquiredRanges.length);
+});
+
+it('prevents an older quote highlight timer from clearing a newer highlight on the same root', () => {
+  const rootEl = document.createElement('div');
+  rootEl.innerHTML = '<p>Alpha passage and Beta passage</p>';
+  host.append(rootEl);
+
+  applyQuoteSourceHighlight([rootEl], 'Alpha passage', { holdMs: 500, fadeMs: 200 });
+  expect(rootEl.dataset.quoteSourceHighlight).toBe('block');
+
+  act(() => {
+    vi.advanceTimersByTime(300);
+  });
+  const second = applyQuoteSourceHighlight([rootEl], 'Beta passage', {
+    holdMs: 1_000,
+    fadeMs: 200,
+  });
+  expect(rootEl.dataset.quoteSourceHighlight).toBe('block');
+
+  act(() => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(rootEl.dataset.quoteSourceHighlight).toBe('block');
+
+  second.clear();
+  expect(rootEl.dataset.quoteSourceHighlight).toBeUndefined();
 });

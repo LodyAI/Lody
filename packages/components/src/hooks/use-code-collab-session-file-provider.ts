@@ -1,5 +1,4 @@
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { collectFileDownload } from '@/lib/file-download';
 import { useWorkspaceFeatureReason } from './use-workspace-feature';
 import { useSessionWorkspacePath } from './use-session-workspace-path';
 import {
@@ -636,15 +635,11 @@ export function useCodeCollabSessionFileProvider(
           { ownerSessionId }
         );
       },
-      downloadFile: (path, signal) =>
-        collectFileDownload(
-          (range) =>
-            runtime.requestFileDownloadChunk(
-              machineId,
-              { sessionId, ...at(path), ...range },
-              ownerSessionId
-            ),
-          signal
+      readFileChunk: (path, range) =>
+        runtime.requestFileDownloadChunk(
+          machineId,
+          { sessionId, ...at(path), ...range },
+          ownerSessionId
         ),
       previewFile: async (path, knownDigest) =>
         await runtime.requestFilePreview(

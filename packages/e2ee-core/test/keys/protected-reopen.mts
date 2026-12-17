@@ -14,7 +14,7 @@ await Effect.runPromise(
         path: process.argv[2]!,
         mode: 'open',
         genesis: f.context.genesis,
-        recipient: f.phone.publicKey,
+        recipient: f.phone.deviceId,
         ledger: f.ledger,
         protector: synthetic().protector,
       });

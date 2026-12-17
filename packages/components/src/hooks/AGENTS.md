@@ -1,6 +1,10 @@
 # React hooks
 
-Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: [README.md](README.md).
+Edit `AGENTS.md` only. [Background](README.md).
+
+## Cloud Machine wake
+
+- [Wake observations](README.md#cloud-machine-wake-observations) expire with their host and never delay sends.
 
 ## Conversation scrolling
 
@@ -9,8 +13,8 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 - Key readiness/window by the view; a new view resets both. Before the
   first viewport report the window is the tail plus the restored anchor's turn;
   ignore reports until the initial window is ready.
-- A cached session renders in the frame after its click: no promise tick,
-  effect-only state or deferred setState before its first cycle.
+- Render cached sessions next frame after click, without awaiting promises,
+  effects or deferred state.
 
 ## GitHub PR access
 

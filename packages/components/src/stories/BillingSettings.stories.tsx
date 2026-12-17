@@ -223,6 +223,16 @@ type Story = StoryObj<typeof Harness>;
 export const Unavailable: Story = { args: { overview: null } };
 export const Free: Story = { args: { overview: freeOverview } };
 
+export const MonthlyDiscount: Story = {
+  args: {
+    overview: {
+      ...freeOverview,
+      monthlyDiscount: { startsAt: Date.UTC(2026, 11, 1), pending: false, standardMonthly: 1000 },
+      pricing: { ...freeOverview.pricing, monthlyAmountCents: 700 },
+    },
+  },
+};
+
 export const FreeNearLimit: Story = {
   // Above the 0.8 "near limit" threshold whatever the free cap is set to.
   args: { overview: freeOverview, sessionCount: FREE_SESSION_LIMIT_PER_WORKSPACE - 10 },

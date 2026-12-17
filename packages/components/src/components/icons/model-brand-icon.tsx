@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { Sparkles } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { AnthropicIcon } from './anthropic-icon';
 import { DeepSeekIcon } from './deepseek-icon';
 import { GlmIcon } from './glm-icon';

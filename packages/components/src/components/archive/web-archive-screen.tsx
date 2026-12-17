@@ -18,7 +18,7 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 
 type ArchiveScope = 'my' | 'team';

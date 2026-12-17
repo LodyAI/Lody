@@ -120,6 +120,15 @@ const offlineOps: RemoteDirectoryOps = {
   addProject: async () => ({ ok: false, errorCode: 'timeout', message: 'No response' }),
 };
 
+const localAgentOffOps: RemoteDirectoryOps = {
+  ...fakeOps,
+  listRoots: async () => ({
+    ok: false,
+    errorCode: 'local_agent_disabled',
+    message: 'The local agent is turned off.',
+  }),
+};
+
 const ONE_MACHINE: RemoteDirectoryPickerMachine[] = [
   {
     id: 'm_macbook' as MachineId,
@@ -203,6 +212,10 @@ export const DesktopLoadingMachines: Story = {
 
 export const DesktopMachineOffline: Story = {
   args: { machines: ONE_MACHINE, ops: offlineOps },
+};
+
+export const DesktopLocalAgentOff: Story = {
+  args: { initialMachineId: ONE_MACHINE[0].id, ops: localAgentOffOps },
 };
 
 export const DesktopLongCurrentPath: Story = {

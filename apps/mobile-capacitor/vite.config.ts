@@ -71,10 +71,6 @@ export default defineConfig(({ mode }) => {
     resolve: {
       alias: [
         ...loroCrdtBundlerAlias(),
-        {
-          find: /^@\/components\/settings\/account-setting$/,
-          replacement: `${__dirname}/src/recovery/recovery-account-setting.tsx`,
-        },
         ...(process.env.LODY_MOBILE_NIGHTLY_ICON === '1'
           ? [
               {

@@ -151,6 +151,7 @@ void test('staging and pnpm packing keep the nightly version and resolve catalog
       bin: { lody: 'dist/index.js' },
       files: ['dist'],
       dependencies: { 'example-runtime': 'catalog:', '@lody/shared': 'workspace:*' },
+      devDependencies: { '@lody/plugin-sdk': 'workspace:*' },
     })
   );
   await writeFile(join(cli, 'README.md'), 'Fixture');
@@ -182,5 +183,15 @@ void test('staging and pnpm packing keep the nightly version and resolve catalog
   assert.equal(packed.version, version);
   assert.equal(packed.bin.lody, 'dist/index.js');
   assert.deepEqual(packed.dependencies, { 'example-runtime': '1.2.3' });
+  assert.equal(packed.devDependencies, undefined);
+  assert.equal(packed.bundleDependencies, undefined);
+  assert.equal(packed.bundledDependencies, undefined);
+  const packedFiles = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' })
+    .split('\n')
+    .filter(Boolean);
+  assert.equal(
+    packedFiles.some((entry) => entry.startsWith('package/node_modules/')),
+    false
+  );
   assert.equal(JSON.parse(await readFile(join(cli, 'package.json'), 'utf8')).version, version);
 });

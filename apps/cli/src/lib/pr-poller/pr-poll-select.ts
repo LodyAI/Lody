@@ -1,4 +1,9 @@
-import type { SessionId } from '@lody/shared';
+import {
+  isDefaultGitHubRemoteRepo,
+  remoteRepoKey,
+  type RemoteRepoRef,
+  type SessionId,
+} from '@lody/shared';
 import type { PrPollLane } from './pr-poll-priority';
 import type { PrPollDiscoveryTarget, PrPollStatusTarget } from './pr-poll-targets';
 
@@ -13,7 +18,7 @@ import type { PrPollDiscoveryTarget, PrPollStatusTarget } from './pr-poll-target
 
 export type PrPollTargetKind = 'status' | 'discovery';
 
-export type SchedulableTarget = {
+type SchedulableTargetBase = {
   /**
    * Stable key for last-success persistence:
    * `ws|owner|repo|status|<prNumber>` or `ws|owner|repo|discovery|<branch>`.
@@ -23,29 +28,38 @@ export type SchedulableTarget = {
    * back (workspace pruning), so a `|` inside a branch name is harmless.
    */
   key: string;
-  kind: PrPollTargetKind;
   workspaceId: string;
   ownerSessionId: SessionId;
   repoFullName: string;
+  remoteRepo: RemoteRepoRef;
   lane: PrPollLane;
   desiredIntervalMs: number;
   /** Hard floor between attempts (spacing for failures). */
   minIntervalMs: number;
   lastSuccessAtMs: number | null;
   lastAttemptAtMs: number | null;
-  /** Payload for batch building. Exactly one is set, matching `kind`. */
-  status?: PrPollStatusTarget;
-  discovery?: PrPollDiscoveryTarget;
 };
+
+export type SchedulableTarget =
+  | (SchedulableTargetBase & { kind: 'status'; status: PrPollStatusTarget })
+  | (SchedulableTargetBase & { kind: 'discovery'; discovery: PrPollDiscoveryTarget });
+
+export function pollRepoIdentity(repoFullName: string, remoteRepo?: RemoteRepoRef): string {
+  if (remoteRepo && !isDefaultGitHubRemoteRepo(remoteRepo)) {
+    return remoteRepoKey(remoteRepo);
+  }
+  return repoFullName;
+}
 
 export function prPollTargetKey(
   workspaceId: string,
   ownerSessionId: SessionId,
   repoFullName: string,
   kind: PrPollTargetKind,
-  qualifier: string
+  qualifier: string,
+  remoteRepo?: RemoteRepoRef
 ): string {
-  return `${workspaceId}|${ownerSessionId}|${repoFullName}|${kind}|${qualifier}`;
+  return `${workspaceId}|${ownerSessionId}|${pollRepoIdentity(repoFullName, remoteRepo)}|${kind}|${qualifier}`;
 }
 
 /** Never-refreshed targets are due immediately. */
@@ -58,13 +72,14 @@ export function computeTargetDueAtMs(target: SchedulableTarget): number {
 }
 
 /**
- * One GitHub call: all due targets of a `(workspace, repository)` pair.
+ * One provider call: all due targets of a `(workspace, repository)` pair.
  * The batch lane is the highest lane among its targets.
  */
 export type PrPollBatchPlan = {
   nativeCredentials?: boolean;
   workspaceId: string;
   repoFullName: string;
+  remoteRepo: RemoteRepoRef;
   lane: PrPollLane;
   oldestDueAtMs: number;
   targets: SchedulableTarget[];
@@ -81,14 +96,18 @@ export function planDueBatches(
       continue;
     }
     const nativeCredentials =
-      target.status?.nativeCredentials ?? target.discovery?.nativeCredentials ?? false;
-    const key = `${target.workspaceId}|${target.repoFullName}|${nativeCredentials}`;
+      target.kind === 'status'
+        ? (target.status.nativeCredentials ?? false)
+        : (target.discovery.nativeCredentials ?? false);
+    const repoId = pollRepoIdentity(target.repoFullName, target.remoteRepo);
+    const key = `${target.workspaceId}|${repoId}|${nativeCredentials}`;
     const batch = batches.get(key);
     if (!batch) {
       batches.set(key, {
         nativeCredentials,
         workspaceId: target.workspaceId,
         repoFullName: target.repoFullName,
+        remoteRepo: target.remoteRepo,
         lane: target.lane,
         oldestDueAtMs: dueAtMs,
         targets: [target],
@@ -121,7 +140,10 @@ export function pickNextBatch(
   }
   const byOldest = (a: PrPollBatchPlan, b: PrPollBatchPlan): number =>
     a.oldestDueAtMs - b.oldestDueAtMs ||
-    (a.workspaceId + a.repoFullName < b.workspaceId + b.repoFullName ? -1 : 1);
+    (a.workspaceId + pollRepoIdentity(a.repoFullName, a.remoteRepo) <
+    b.workspaceId + pollRepoIdentity(b.repoFullName, b.remoteRepo)
+      ? -1
+      : 1);
   const highs = batches.filter((batch) => batch.lane === 'high').sort(byOldest);
   const lows = batches.filter((batch) => batch.lane === 'low').sort(byOldest);
   if (

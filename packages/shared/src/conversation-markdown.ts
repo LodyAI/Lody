@@ -56,6 +56,7 @@ import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
 } from './comment-reference-format';
+import { sanitizeMessageTextSpans, type MessageTextSpan } from './message-text-spans';
 import type { SessionHistoryInput } from './schema';
 import { redactSensitiveTokens } from './replay-prompt-builder';
 import { normalizeSessionLinksForExport } from './session-link-export';
@@ -83,6 +84,7 @@ export interface ConversationMessage {
   role: 'user' | 'assistant';
   text: string;
   images?: SessionImagePayload[];
+  spans?: MessageTextSpan[];
   /** Includes stored working content; excludes binary media and unavailable
    * output. Not provider usage or repeated context costs. Omitted for prose-only inputs. */
   estimatedTokens?: number;
@@ -114,11 +116,26 @@ export function collectConversationMessages(history: SessionHistoryInput[]): Con
     if (entry.role !== 'user' && entry.role !== 'assistant') {
       continue;
     }
-    const texts: string[] = [];
+    let joined = '';
+    const rawSpans: MessageTextSpan[] = [];
     const images: SessionImagePayload[] = [];
     for (const item of (entry.items ?? []) as MessageContent[]) {
       if (item.type === 'text' && item.text?.trim()) {
-        texts.push(item.text);
+        if (joined) {
+          joined += '\n\n';
+        }
+        const offset = joined.length;
+        joined += item.text;
+        const itemSpans = sanitizeMessageTextSpans(item.text, (item as { spans?: unknown }).spans);
+        if (itemSpans) {
+          for (const span of itemSpans) {
+            rawSpans.push({
+              ...span,
+              start: span.start + offset,
+              end: span.end + offset,
+            });
+          }
+        }
       } else if (item.type === 'image') {
         images.push(toConversationImageReference(item));
       } else if (item.type === 'image_group') {
@@ -127,12 +144,14 @@ export function collectConversationMessages(history: SessionHistoryInput[]): Con
         }
       }
     }
-    if (texts.length > 0 || images.length > 0) {
+    if (joined || images.length > 0) {
+      const spans = joined ? sanitizeMessageTextSpans(joined, rawSpans) : undefined;
       messages.push({
         id: entry.id,
         role: entry.role,
-        text: texts.join('\n\n'),
+        text: joined,
         ...(images.length > 0 ? { images } : {}),
+        ...(spans ? { spans } : {}),
         estimatedTokens: estimateStoredMessageTokens((entry.items ?? []) as MessageContent[]),
         modelName: resolveTurnModelName(entry),
       });

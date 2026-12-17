@@ -52,8 +52,10 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useVisibleArchivedSessionMetas } from '@/hooks/use-visible-session-metas';
 import { availableLocalHistoryMachineIds } from '@/lib/session-visibility';
 import { AgentIcon } from '@/components/icons/agent-icon';
-import { GitMergeQueueIcon } from '@/components/icons/git-merge-queue-icon';
-import type { PrStatusIcon } from '@/components/sessions/pull-request-badge';
+import {
+  GitMergeQueueIcon,
+  type GitHostIconComponent as PrStatusIcon,
+} from '@/lib/git-host-presentation';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { UserAvatar } from '@/components/user-avatar';
 import { MobileArchiveScreen } from '@/components/mobile/mobile-archive-screen';
@@ -61,6 +63,8 @@ import { WebArchiveScreen } from './web-archive-screen';
 import {
   getMachineFlockLocalProjects,
   getSessionLaunchConfigLegacyFields,
+  remoteRepoKey,
+  resolveProjectRepoLabel,
   type MachineId,
   type PrDisplayStatus,
   type SessionId,
@@ -641,13 +645,14 @@ function sessionMatchesArchiveQuery(
   >
 ): boolean {
   if (!query) return true;
+  const project = session.project;
+  const repoLabel = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
   const haystacks: string[] = [
     sessionTitle(session),
-    session.repoFullName ?? '',
+    repoLabel,
     session.branchName ?? '',
     session.userId ?? '',
   ];
-  const project = session.project;
   if (project?.kind === 'local') {
     const key = `local:${session.machineId}:${project.localProjectId}`;
     const localLabel = localProjectLabelByKey.get(key);
@@ -685,7 +690,7 @@ function groupSessionsForArchive({
     ];
   }
 
-  const groups = new Map<string, SessionMeta[]>();
+  const groups = new Map<string, { label: string; sessions: SessionMeta[] }>();
   const localGroups = new Map<string, SessionMeta[]>();
   const noRepoSessions: SessionMeta[] = [];
 
@@ -699,13 +704,15 @@ function groupSessionsForArchive({
       continue;
     }
 
-    const repoFullName = session.repoFullName?.trim();
-    if (repoFullName) {
-      const existing = groups.get(repoFullName);
+    const repoLabel = resolveProjectRepoLabel(project, session.repoFullName);
+    if (repoLabel) {
+      const groupKey =
+        project?.kind === 'gitlab' ? remoteRepoKey(project.remoteRepo) : `github:${repoLabel}`;
+      const existing = groups.get(groupKey);
       if (existing) {
-        existing.push(session);
+        existing.sessions.push(session);
       } else {
-        groups.set(repoFullName, [session]);
+        groups.set(groupKey, { label: repoLabel, sessions: [session] });
       }
     } else {
       noRepoSessions.push(session);
@@ -728,17 +735,16 @@ function groupSessionsForArchive({
     });
   }
 
-  const sortedRepoNames = [...groups.keys()].sort((a, b) => a.localeCompare(b));
-  for (const repoFullName of sortedRepoNames) {
-    const repoSessions = groups.get(repoFullName);
-    if (repoSessions) {
-      result.push({
-        key: repoFullName,
-        kind: 'repo',
-        label: repoFullName,
-        sessions: sortArchivedSessions(repoSessions, sortMode),
-      });
-    }
+  const sortedRepoEntries = [...groups.entries()].sort(([, a], [, b]) =>
+    a.label.localeCompare(b.label)
+  );
+  for (const [groupKey, group] of sortedRepoEntries) {
+    result.push({
+      key: groupKey,
+      kind: 'repo',
+      label: group.label,
+      sessions: sortArchivedSessions(group.sessions, sortMode),
+    });
   }
 
   if (noRepoSessions.length > 0) {
@@ -1721,6 +1727,7 @@ export function ArchiveView() {
     workspaceHistoryReadable,
     historyOnlySessionIds,
     visibleMachineIds,
+    openLocalProjectMachineIds,
     visibleLocalProjectKeys,
   } = useVisibleArchivedSessionMetas();
   const rejectHistoryWrite = useCallback(
@@ -1749,7 +1756,8 @@ export function ArchiveView() {
         ? availableLocalHistoryMachineIds(
             archivedSessions,
             visibleMachineIds,
-            visibleLocalProjectKeys
+            visibleLocalProjectKeys,
+            openLocalProjectMachineIds
           )
         : Array.from(
             new Set(
@@ -1758,7 +1766,13 @@ export function ArchiveView() {
                 .map((session) => session.machineId as MachineId)
             )
           ),
-    [archivedSessions, workspaceHistoryReadable, visibleMachineIds, visibleLocalProjectKeys]
+    [
+      archivedSessions,
+      workspaceHistoryReadable,
+      visibleMachineIds,
+      visibleLocalProjectKeys,
+      openLocalProjectMachineIds,
+    ]
   );
   const machineFlockRowsByMachineId = useMachineFlockRowsByMachineIds(
     archivedLocalSessionMachineIds,
@@ -1822,7 +1836,11 @@ export function ArchiveView() {
       // Always allow local machine sessions (even if machine meta is missing ownerUserId due to older data).
       if (localMachineId && session.machineId === localMachineId) return true;
 
-      if (ownedMachineIds.has(session.machineId)) return true;
+      if (
+        ownedMachineIds.has(session.machineId) ||
+        openLocalProjectMachineIds.has(session.machineId)
+      )
+        return true;
 
       // My scope is already filtered by userId; keep local sessions visible even if owner meta hasn't updated yet.
       if (archiveScope === 'my' && isSessionInMyScope(session, userId)) return true;
@@ -1833,6 +1851,7 @@ export function ArchiveView() {
     archivedSessions,
     archiveScope,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
     localMachineId,
     machineMetaMap,

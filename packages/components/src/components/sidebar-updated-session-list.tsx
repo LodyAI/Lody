@@ -4,7 +4,7 @@ import {
   radius as uiRadius,
   text as uiText,
 } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { NativePluginRow } from '../plugins/shell-surfaces';
 import { isElectronRenderer } from '@/lib/electron';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
@@ -138,8 +138,11 @@ import {
   buildStatusViewTiers,
   flattenStatusViewRows,
   formatSnoozeCountdown,
+  parsePullRequestUrl,
   STATUS_VIEW_TIERS,
   statusViewTier,
+  type StatusViewLayout,
+  type StatusViewRow,
   type StatusViewSession,
   type StatusViewTier,
 } from '@lody/shared';
@@ -165,6 +168,7 @@ import {
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { sidebarRowPropsEqual, sidebarRowValueEqual } from '@/lib/sidebar-row-identity';
 
 export type SidebarUpdatedItemKind = SidebarRowKind;
 
@@ -258,9 +262,15 @@ export type SidebarUpdatedItem = {
  */
 export type SidebarUpdatedBucketKey = 'all' | StatusViewTier;
 
-/** How the list splits its rows: one recency list, or the status groups. */
-/** `manual` keeps the caller's order (pinned sections); the others sort by activity. */
-export type SidebarUpdatedGrouping = 'recency' | 'status' | 'manual';
+/**
+ * How the list splits its rows: one recency list, or the status groups.
+ * `manual` keeps the caller's order (pinned sections); `settled` is the
+ * Workspace organize mode's Settled section alone (it needs the layout's tiers).
+ */
+export type SidebarUpdatedGrouping = 'recency' | 'status' | 'manual' | 'settled';
+
+/** The shared layout's tiers the sidebar renders (`buildStatusViewLayout`). */
+export type SidebarStatusTiers = Pick<StatusViewLayout, 'focus' | 'later' | 'settled'>;
 
 /** Row menu entries for moving a pinned conversation between pin sections. */
 export type SidebarPinSectionMenu = {
@@ -313,18 +323,6 @@ function HeaderActionRow({ action }: { action: ReactNode }) {
   return <div {...stylex.props(updatedStyles.headerAction)}>{action}</div>;
 }
 
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 function toDate(value: SidebarUpdatedItem['latestMessageAt']): Date | null {
   const date = value instanceof Date ? value : new Date(value);
   return Number.isFinite(date.getTime()) ? date : null;
@@ -341,26 +339,52 @@ type SidebarUpdatedBucket = {
 };
 
 /**
- * The list's sections in render order, each sorted pinned-first then by latest
- * activity. Shared by the renderer and the keyboard navigation model so both
- * walk the same rows.
+ * The list's sections in render order. Shared by the renderer and the keyboard
+ * navigation model so both walk the same rows.
+ *
+ * - `status`: Focus, Later and Settled exactly as the shared layout (`tiers`)
+ *   orders and nests them. A list without a layout (a story, a standalone
+ *   list) classifies its own rows with the same shared function.
+ * - `recency`: one list sorted pinned-first then by latest activity. With the
+ *   layout's tiers, explicitly settled conversations leave it for one Settled
+ *   section at the end, in the layout's order.
+ * - `settled`: that Settled section alone (the Workspace organize mode).
  */
 export function buildSidebarUpdatedBuckets(
   items: SidebarUpdatedItem[],
   grouping: SidebarUpdatedGrouping,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  tiers?: SidebarStatusTiers
 ): SidebarUpdatedBucket[] {
   // A pin section keeps its header while empty: it is still a drop target.
   if (grouping === 'manual') return [{ key: 'all', items: [...items] }];
   if (!items.length) return [];
-  if (grouping === 'recency') return [{ key: 'all', items: sortUpdatedItems(items) }];
   const byId = new Map(items.map((item) => [item.id, item]));
-  const tiers = buildStatusViewTiers(items.map(toStatusViewSession), nowMs);
+  const rowsOf = (rows: readonly StatusViewRow[]) =>
+    flattenStatusViewRows(rows).flatMap((row) => {
+      const item = byId.get(row.id);
+      return item ? [item] : [];
+    });
+  if (grouping === 'settled') {
+    const settled = tiers ? rowsOf(tiers.settled) : [];
+    return settled.length ? [{ key: 'settled', items: settled }] : [];
+  }
+  if (grouping === 'recency') {
+    if (!tiers) return [{ key: 'all', items: sortUpdatedItems(items) }];
+    const settled = rowsOf(tiers.settled);
+    const settledIds = new Set(settled.map((item) => item.id));
+    const rest = items.filter((item) => !settledIds.has(item.id));
+    return [
+      ...(rest.length ? [{ key: 'all' as const, items: sortUpdatedItems(rest) }] : []),
+      ...(settled.length ? [{ key: 'settled' as const, items: settled }] : []),
+    ];
+  }
+  const resolved = tiers ?? buildStatusViewTiers(items.map(toStatusViewSession), nowMs);
   return STATUS_VIEW_TIERS.flatMap<SidebarUpdatedBucket>((key) => {
-    const rows = tiers[key];
+    const rows = rowsOf(resolved[key]);
     // Keep Focus mounted even when empty so Later/Settled rows can be dragged back into it.
     if (!rows.length) return key === 'focus' ? [{ key, items: [] }] : [];
-    return [{ key, items: flattenStatusViewRows(rows).map((row) => byId.get(row.id)!) }];
+    return [{ key, items: rows }];
   });
 }
 
@@ -600,6 +624,12 @@ export type SidebarUpdatedSessionListProps = {
    * status groups, each with its own header.
    */
   grouping?: SidebarUpdatedGrouping;
+  /**
+   * The shared layout's Focus, Later and Settled rows. The `status` grouping
+   * renders them as laid out; `recency` and `settled` take the Settled section
+   * from them. Omitted, the list has no Settled section outside `status`.
+   */
+  statusTiers?: SidebarStatusTiers;
   /** Pinned sections only: "Move to section" entries in each row's context menu. */
   pinSectionMenu?: SidebarPinSectionMenu;
   /** Pinned sections only: identifies this list's section for drag and tests. */
@@ -678,6 +708,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   headerMenu,
   showProjectContext = false,
   grouping = 'recency',
+  statusTiers,
   pinSectionMenu,
   pinSectionId,
   onDropPinnedSession,
@@ -772,8 +803,8 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const buckets = useMemo(
-    () => buildSidebarUpdatedBuckets(items, grouping, nowMs),
-    [items, grouping, nowMs]
+    () => buildSidebarUpdatedBuckets(items, grouping, nowMs, statusTiers),
+    [items, grouping, nowMs, statusTiers]
   );
 
   const sendStates = useAtomValue(sessionSendStatesAtom);
@@ -799,7 +830,8 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           canToggleFullBucket && updatedBucketCanFold(bucket.key),
           revealedRowsByBucket?.[bucket.key] ?? 0,
           collapsedOpenedBySessionIds,
-          preserveOrder || bucket.key === 'focus' || bucket.key === 'later'
+          // Status tiers arrive in the shared layout's order; only the recency list ranks.
+          preserveOrder || bucket.key !== 'all'
         );
         return {
           collapsedActivity: null,
@@ -931,6 +963,12 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             );
           }
           const revealedRows = revealedRowsByBucket?.[bucket.key] ?? 0;
+          // The Settled section other organize modes end with keeps the Status
+          // view's Settled actions, and names each row's project because it
+          // mixes every project.
+          const settledSection = bucket.key === 'settled' && grouping !== 'status';
+          const bucketStatusActions = effectiveShowStatusActions || settledSection;
+          const bucketProjectContext = showProjectContext || settledSection;
           const {
             overflows,
             nodes: visibleNodes,
@@ -1009,7 +1047,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                       // follow the opener row's real height, not the list-level toggles.
                       const openerShowsMetaLine =
                         prevNode?.depth === 0 &&
-                        updatedItemMetaLines(prevNode.item, showProjectContext, showBranchContext)
+                        updatedItemMetaLines(prevNode.item, bucketProjectContext, showBranchContext)
                           .meta;
                       const treeSlot: SessionRowOpenedByTreeSlot | undefined =
                         openedByTree?.kind === 'child' && openerShowsMetaLine
@@ -1033,7 +1071,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             selected={node.item.id === selectedItemId}
                             isMobile={isMobile}
                             showPinnedIcon={showPinnedIcon}
-                            showProjectContext={showProjectContext}
+                            showProjectContext={bucketProjectContext}
                             showBranchContext={showBranchContext}
                             href={getItemHref?.(node.item.id)}
                             onSelect={onSelectItem}
@@ -1042,20 +1080,18 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onRename={onRenameItem}
                             onSetParentConversation={onSetItemParentConversation}
                             onTogglePin={onTogglePinItem}
-                            onSnooze={effectiveShowStatusActions ? onSnoozeItem : undefined}
+                            onSnooze={bucketStatusActions ? onSnoozeItem : undefined}
                             onSettle={
-                              effectiveShowStatusActions && (!isPinSection || node.item.isPinned)
+                              bucketStatusActions && (!isPinSection || node.item.isPinned)
                                 ? onSettleItem
                                 : undefined
                             }
-                            onMoveToFocus={
-                              effectiveShowStatusActions ? onMoveItemToFocus : undefined
-                            }
+                            onMoveToFocus={bucketStatusActions ? onMoveItemToFocus : undefined}
                             onBeginCustomSnooze={
-                              effectiveShowStatusActions ? beginCustomSnooze : undefined
+                              bucketStatusActions ? beginCustomSnooze : undefined
                             }
-                            showSnoozeCountdown={effectiveShowStatusActions && !isPinSection}
-                            showStatusActions={effectiveShowStatusActions}
+                            showSnoozeCountdown={bucketStatusActions && !isPinSection}
+                            showStatusActions={bucketStatusActions}
                             onCopyUrl={onCopyItemUrl}
                             onShareWithTeam={onShareItemWithTeam}
                             onOpenPullRequest={onOpenPullRequest}
@@ -1266,6 +1302,38 @@ type UpdatedItemRowProps = {
   archiveConfirmLabel: string;
 };
 
+/** Per-render objects an unchanged row receives; compared by content, not identity. */
+const UPDATED_ITEM_ROW_VALUE_KEYS: ReadonlySet<string> = new Set(['foldedChildrenActivity']);
+
+/**
+ * The list rebuilds each tree slot, with a fresh `onToggle` closure, on every
+ * render. That closure only toggles this row's own id, so an otherwise equal
+ * slot keeps the row's previous one.
+ */
+function sameOpenedByTreeSlot(
+  prev: SessionRowOpenedByTreeSlot | undefined,
+  next: SessionRowOpenedByTreeSlot | undefined
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  const { onToggle: _prevToggle, ...prevRest } = prev as SessionRowOpenedByTreeSlot & {
+    onToggle?: unknown;
+  };
+  const { onToggle: _nextToggle, ...nextRest } = next as SessionRowOpenedByTreeSlot & {
+    onToggle?: unknown;
+  };
+  return sidebarRowValueEqual(prevRest, nextRest);
+}
+
+function updatedItemRowPropsEqual(prev: UpdatedItemRowProps, next: UpdatedItemRowProps): boolean {
+  const { openedByTree: prevTree, ...prevRest } = prev;
+  const { openedByTree: nextTree, ...nextRest } = next;
+  return (
+    sameOpenedByTreeSlot(prevTree, nextTree) &&
+    sidebarRowPropsEqual(prevRest, nextRest, UPDATED_ITEM_ROW_VALUE_KEYS)
+  );
+}
+
 const UpdatedItemRow = memo(function UpdatedItemRow({
   item,
   now,
@@ -1309,7 +1377,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     typeof item.prNumber === 'number' && Number.isFinite(item.prNumber)
       ? item.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
   const prStatus: PrDisplayStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
@@ -1651,7 +1719,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                     atEnd={!showPr && !snoozeCountdown}
                   />
                   {showPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={item.prCiState}
+                      prUrl={item.prUrl}
+                    />
                   ) : null}
                   {/* The wake-up countdown sits at the far right in a neutral
                       chip: it is recurring meta, not an alert, so it keeps the
@@ -2012,7 +2085,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       {menuRow}
     </SessionInfoHoverCard>
   );
-});
+}, updatedItemRowPropsEqual);
 
 UpdatedItemRow.displayName = 'UpdatedItemRow';
 

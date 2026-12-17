@@ -10,6 +10,7 @@ import type {
   MemoryAssociation,
 } from '@lody/shared';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
+import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
 import { settingsSelectedMachineIdAtom } from '../src/atoms';
 import { MemorySetting, RoleMemoryPicker } from '../src/components/settings/memory-setting';
 import { MemoryAgentConnectList } from '../src/components/settings/memory-agent-connect';
@@ -230,38 +231,155 @@ const saved = {
   description: 'Review lessons',
 };
 
-it('offers no way to add a memory to a provider this machine cannot reach', async () => {
-  // The step belongs to the provider's own block, so it only exists once that
-  // provider can answer. A page-level Add opened an editor with nothing in it.
-  await renderSetting();
-  expect([...container.querySelectorAll('button')].map((node) => node.textContent)).not.toContain(
-    'Add memory'
+async function selectRailProvider(name: string) {
+  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((node) =>
+    node.textContent?.includes(name)
   );
+  if (!option) throw new Error(`Missing provider option ${name}`);
+  await act(async () => option.click());
+}
+
+it('shows an empty state with supported provider brands and opens the two-column Add Memory dialog', async () => {
+  await renderSetting();
+  expect(container.textContent).toContain('No memories added yet');
+  expect(container.textContent).toContain('Nowledge Mem');
+  expect(container.textContent).toContain('EverMe');
+  expect(container.textContent).toContain('PowerContext');
   expect(document.querySelector('[role="dialog"]')).toBeNull();
-  expect(mocks.entries).toEqual([]);
+  const pageButtons = [...container.querySelectorAll('button')].map((node) => node.textContent);
+  expect(pageButtons).not.toContain('Get Nowledge Mem');
+  expect(pageButtons).not.toContain('One-click download');
+  expect(pageButtons).not.toContain('Get PowerContext');
+
+  await click('Add memory');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain('Nowledge Mem');
+  expect(dialog?.textContent).toContain('Per role');
+  expect(dialog?.textContent).toContain('EverMe');
+  expect(dialog?.textContent).toContain('PowerContext');
+  expect(dialog?.textContent).toContain('Global');
+  expect(dialog?.textContent).toContain('Get Nowledge Mem');
+
+  await selectRailProvider('EverMe');
+  expect(dialog?.textContent).toContain('One-click download');
+  expect(dialog?.textContent).toContain('Install manually');
+
+  await selectRailProvider('PowerContext');
+  expect(dialog?.textContent).toContain('Get PowerContext');
 });
 
-it('holds each provider block to its heading until its own machine answers', async () => {
-  const labels = () => [...container.querySelectorAll('button')].map((node) => node.textContent);
-  mocks.provider.result = undefined as unknown as MemoryProviderResponse;
+it('opens the dialog preselected when clicking a supported provider chip in the empty state', async () => {
   await renderSetting();
-  // Both providers are named at once, and neither says anything it may take back.
-  expect(container.textContent).toContain('Memory per role');
-  expect(container.textContent).toContain('One memory per account');
-  expect(labels()).not.toContain('Get Nowledge Mem');
-  expect(labels()).not.toContain('One-click download');
-  expect(labels()).not.toContain('Install manually');
-  mocks.provider.result = { type: 'machine/memory', status: 'not_installed', memories: [] };
-  await renderSetting();
-  expect(labels()).toContain('Get Nowledge Mem');
-  // EverMe offers its in-place download beside the manual route to its own page.
-  expect(labels()).toContain('One-click download');
-  expect(labels()).toContain('Install manually');
+  await click('EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain('One-click download');
 });
 
-it('shows an answered provider at once while another is still asking', async () => {
-  // Waiting for the slowest provider hid memories the user could already
-  // edit for up to four seconds.
+it('shows global providers as one Global item with connected Agent Provider logos and role-scoped items alongside it', async () => {
+  mocks.entries = [saved];
+  mocks.byProvider['nowledge-mem'] = {
+    ...mocks.provider,
+    result: {
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [{ id: 'reviewer', name: 'Reviewer', description: 'Review lessons' }],
+    },
+  };
+  mocks.byProvider.everme = {
+    ...mocks.provider,
+    result: {
+      type: 'machine/memory',
+      status: 'ready',
+      memories: [],
+      account: 'person@example.com',
+      agents: [
+        {
+          id: 'codex',
+          displayName: 'Codex',
+          integration: 'hook',
+          supported: true,
+          connectable: true,
+          connected: true,
+        },
+        {
+          id: 'claude',
+          displayName: 'Claude Code',
+          integration: 'hook',
+          supported: true,
+          connectable: true,
+          connected: true,
+        },
+        {
+          id: 'kimi',
+          displayName: 'Kimi Code',
+          integration: 'mcp',
+          supported: true,
+          connectable: true,
+          connected: false,
+        },
+      ],
+    },
+  };
+  mocks.byProvider.powercontext = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'not_installed', memories: [] },
+  };
+  await renderSetting((store) => {
+    store.set(agentConfigMetaCacheAtom, {
+      'cfg-codex': {
+        id: 'cfg-codex' as never,
+        machineId: localId,
+        name: 'Codex',
+        cliType: 'builtin',
+        agentType: 'codex',
+        env: {},
+      },
+      'cfg-claude': {
+        id: 'cfg-claude' as never,
+        machineId: localId,
+        name: 'Claude Code',
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+      },
+    });
+  });
+  expect(container.textContent).toContain('EverMe');
+  expect(container.textContent).toContain('Global');
+  expect(container.textContent).toContain('person@example.com');
+  expect(container.textContent).toContain('Connected agents: 2');
+  expect(container.textContent).toContain('Reviewer');
+  expect(container.textContent).toContain('Review lessons');
+  expect(container.textContent).not.toContain('PowerContext');
+
+  const connectedLabels = [
+    ...container.querySelectorAll<HTMLButtonElement>('[aria-label="Connected agents"] button'),
+  ].map((node) => node.getAttribute('aria-label'));
+  expect(connectedLabels).toEqual(['Codex · Hook', 'Claude Code · Hook']);
+
+  await click('Manage EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain('Codex');
+  expect(dialog?.textContent).toContain('Disconnect');
+});
+
+it('enforces local-only restrictions for global providers when viewing a remote machine', async () => {
+  mocks.onlineIds = new Set([localId, remoteId]);
+  await renderSetting((store) => {
+    store.set(settingsSelectedMachineIdAtom, remoteId);
+  });
+  await click('Add memory');
+  await selectRailProvider('EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('holds one person’s memory');
+  expect(dialog?.textContent).not.toContain('One-click download');
+  expect(dialog?.textContent).not.toContain('Sign in to EverMe');
+});
+
+it('shows saved memories immediately while another provider is still probing', async () => {
   mocks.entries = [saved];
   mocks.byProvider['nowledge-mem'] = {
     ...mocks.provider,
@@ -274,9 +392,7 @@ it('shows an answered provider at once while another is still asking', async () 
   mocks.byProvider.everme = { ...mocks.provider, result: undefined };
   await renderSetting();
   expect(container.textContent).toContain('Review lessons');
-  // EverMe has said nothing yet, so its block still offers nothing.
-  const labels = [...container.querySelectorAll('button')].map((node) => node.textContent);
-  expect(labels).not.toContain('One-click download');
+  expect(container.textContent).not.toContain('EverMe');
 });
 
 it('waits for the install receipt before asking after the job', async () => {
@@ -390,6 +506,178 @@ it('keeps a connect pending until the job on the machine reports back', async ()
   expect(codex().getAttribute('aria-busy')).toBe('false');
 });
 
+it('words a PowerContext connection in its own terms, including the first-connection notice', async () => {
+  const claude = {
+    id: 'claude',
+    displayName: 'Claude Code',
+    integration: 'hook' as const,
+    supported: true,
+    connectable: true,
+    connected: false,
+    notice: 'connect_failed' as const,
+  };
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+    connect: vi.fn(async () => undefined),
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'deepseek', name: 'DeepSeek Harness' },
+        ]}
+        agents={[claude]}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  expect(container.textContent).toContain('Not available through PowerContext yet');
+  expect(container.querySelector('[title]')?.getAttribute('title')).toContain(
+    'powercontext doctor'
+  );
+  await click('Connect Claude Code');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  expect(dialog?.textContent).toContain('prompt capture is on by default');
+  expect(dialog?.textContent).toContain('outside Lody');
+  expect(dialog?.textContent).toContain('every participant’s prompts');
+  expect(`${container.textContent}${dialog?.textContent}`).not.toContain('EverMe');
+});
+
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])(
+  'asks before a %s disconnect only when it removes more than Lody added',
+  async (name, key, asks) => {
+    const claude = {
+      id: 'claude',
+      displayName: 'Claude Code',
+      integration: 'hook' as const,
+      supported: true,
+      connectable: true,
+      connected: true,
+    };
+    const disconnect = vi.fn(async () => undefined);
+    const state = {
+      ...mocks.provider,
+      result: { type: 'machine/memory', status: 'ready', memories: [], agents: [claude] },
+      disconnect,
+    } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+    await act(async () =>
+      root.render(
+        <MemoryAgentConnectList
+          name={name}
+          providerKey={key}
+          configs={[{ agentType: 'claude', name: 'Claude Code' }]}
+          agents={[claude]}
+          state={state}
+          disabled={false}
+        />
+      )
+    );
+    await click('Disconnect Claude Code');
+    const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+    if (!asks) {
+      expect(dialog).toBeNull();
+      expect(disconnect).toHaveBeenCalledWith(['claude']);
+      return;
+    }
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(dialog?.textContent).toContain('outside Lody');
+    expect(dialog?.textContent).toContain('deletes the credential');
+    expect(dialog?.textContent).toContain('login shell');
+    const confirm = [...(dialog?.querySelectorAll('button') ?? [])].find(
+      (node) => node.textContent?.trim() === 'Disconnect'
+    );
+    await act(async () => confirm?.click());
+    expect(disconnect).toHaveBeenCalledWith(['claude']);
+  }
+);
+
+it.each([
+  ['PowerContext', 'powercontext', true],
+  ['EverMe', 'everme', false],
+])('asks before a %s connect while another agent is connected: %s', async (name, key, asks) => {
+  const agent = (id: string, displayName: string, connected: boolean) => ({
+    ...{ id, displayName, integration: 'hook' as const },
+    ...{ supported: true, connectable: true, connected },
+  });
+  const agents = [agent('claude', 'Claude Code', true), agent('codex', 'Codex', false)];
+  const connect = vi.fn(async () => undefined);
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+    connect,
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name={name}
+        providerKey={key}
+        configs={[
+          { agentType: 'claude', name: 'Claude Code' },
+          { agentType: 'codex', name: 'Codex' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  await click('Connect Codex');
+  const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+  if (asks) {
+    expect(dialog?.textContent).toContain('every participant’s prompts');
+    expect(connect).not.toHaveBeenCalled();
+  } else {
+    expect(dialog).toBeNull();
+    expect(connect).toHaveBeenCalledWith(['codex']);
+  }
+});
+
+it('shows a reminder in the plain style and a failed check as a warning', async () => {
+  const agent = (id: string, displayName: string, notice: 'check_failed' | 'select_extension') => ({
+    ...{ id, displayName, integration: 'hook' as const, supported: true },
+    ...{ connectable: true, connected: true, notice },
+  });
+  const agents = [
+    agent('pi', 'Pi', 'select_extension'),
+    agent('kimi', 'Kimi Code', 'check_failed'),
+  ];
+  const state = {
+    ...mocks.provider,
+    result: { type: 'machine/memory', status: 'ready', memories: [], agents },
+  } as unknown as Parameters<typeof MemoryAgentConnectList>[0]['state'];
+  await act(async () =>
+    root.render(
+      <MemoryAgentConnectList
+        name="PowerContext"
+        providerKey="powercontext"
+        configs={[
+          { agentType: 'pi', name: 'Pi' },
+          { agentType: 'kimi', name: 'Kimi Code' },
+        ]}
+        agents={agents}
+        state={state}
+        disabled={false}
+      />
+    )
+  );
+  const noticeClass = (short: string) =>
+    [...container.querySelectorAll('span[title]')].find((node) => node.textContent?.includes(short))
+      ?.className;
+  const reminder = noticeClass('select it in Pi settings');
+  const warning = noticeClass('check failed');
+  expect(reminder).toBeDefined();
+  expect(warning).toBeTruthy();
+  expect(reminder).not.toBe(warning);
+});
+
 it('uninstalls an installed EverMe after confirming, keeps a failure retryable, then offers the install again', async () => {
   vi.useFakeTimers();
   mocks.machines.set(localId, {
@@ -421,9 +709,10 @@ it('uninstalls an installed EverMe after confirming, keeps a failure retryable, 
   };
   mocks.byProvider.everme = everme;
   await renderSetting();
+  await click('EverMe');
   const trigger = () => button('Uninstall');
   const confirm = async () => {
-    const dialog = document.querySelector('[role="alertdialog"], [role="dialog"]');
+    const dialog = document.querySelector('[role="alertdialog"]');
     expect(dialog?.textContent).toContain('npm uninstall -g @everme/cli');
     expect(dialog?.textContent).toContain('memories');
     const action = [...(dialog?.querySelectorAll('button') ?? [])].find(
@@ -433,14 +722,15 @@ it('uninstalls an installed EverMe after confirming, keeps a failure retryable, 
   };
 
   await act(async () => trigger().click());
-  // Nothing runs until the user confirms.
   expect(everme.uninstall).not.toHaveBeenCalled();
   await confirm();
   expect(everme.uninstall).toHaveBeenCalledTimes(1);
   expect(trigger().disabled).toBe(true);
-  expect(container.textContent).toContain('Uninstalling EverMe');
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Uninstalling EverMe');
   await act(async () => vi.advanceTimersByTime(3_000));
-  expect(container.textContent).toContain('EverMe is still installed');
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    'EverMe is still installed'
+  );
   expect(trigger().disabled).toBe(false);
 
   outcome = 'done';
@@ -449,7 +739,9 @@ it('uninstalls an installed EverMe after confirming, keeps a failure retryable, 
   await act(async () => vi.advanceTimersByTime(3_000));
   expect(everme.refresh).toHaveBeenCalled();
   await renderSetting();
-  const labels = [...container.querySelectorAll('button')].map((node) => node.textContent);
+  const labels = [...document.querySelectorAll('[role="dialog"] button')].map(
+    (node) => node.textContent
+  );
   expect(labels).toContain('One-click download');
   expect(labels).not.toContain('Uninstall');
 });
@@ -460,21 +752,16 @@ it('offers no uninstall on a machine whose Lody cannot run it', async () => {
     result: { type: 'machine/memory', status: 'ready', memories: [], agents: [] },
   };
   await renderSetting();
-  expect(container.textContent).toContain('EverMe');
-  const labels = [...container.querySelectorAll('button')].map((node) => node.textContent);
+  await click('EverMe');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('EverMe');
+  const labels = [...(dialog?.querySelectorAll('button') ?? [])].map((node) => node.textContent);
   expect(labels).not.toContain('Uninstall');
 });
 
-it('keeps a stopped provider named and says to start it when asked to add a memory', async () => {
+it('explains how to start a stopped provider inside the Add Memory dialog and disables submission', async () => {
   mocks.provider.result = { type: 'machine/memory', status: 'not_running', memories: [] };
   await renderSetting();
-  const page = container.textContent ?? '';
-  const heading = page.indexOf('Memory per role');
-  const status = page.indexOf('Start Nowledge Mem on this machine');
-  expect(heading).toBeGreaterThan(-1);
-  expect(status).toBeGreaterThan(heading);
-  // Add stays available, as it was before the block existed; the editor is
-  // where a stopped provider is explained, and it offers nothing to submit.
   await click('Add memory');
   const dialog = document.querySelector('[role="dialog"]');
   expect(dialog?.textContent).toContain('Start Nowledge Mem on this machine');
@@ -652,12 +939,12 @@ it('warns after a successful missing-identity probe but not after a transport fa
 it('keeps saved memories listed after their provider is removed from the machine', async () => {
   mocks.entries = [saved];
   await renderSetting();
-  // The default reply is `not_installed`. What Lody saved outlives the
-  // provider, and the list is the only place it can be edited or removed.
   expect(container.textContent).toContain('Review lessons');
-  expect(container.textContent).toContain('Nowledge Mem is not installed on this machine');
-  expect(button('Get Nowledge Mem')).toBeTruthy();
   expect(button(`Remove ${saved.name} from Lody`)).toBeTruthy();
+  await click('Add memory');
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain('Nowledge Mem is not installed on this machine');
+  expect(button('Get Nowledge Mem')).toBeTruthy();
 });
 
 it('uses only associated identities in the Role picker and prevents selecting a deleted provider identity', async () => {
@@ -707,21 +994,31 @@ it.each(['approved', 'expired'] as const)(
       return result;
     });
     await renderSetting();
+    await click('EverMe');
     vi.useFakeTimers();
     await click('Sign in to EverMe');
-    expect(container.textContent).toContain('Waiting for your browser');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      'Waiting for your browser'
+    );
     for (let i = 0; i < 3; i++) {
       mocks.provider.result = { type: 'machine/memory', status: 'error', memories: [] };
       await renderSetting();
-      expect(container.textContent).toContain('Waiting for your browser');
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        'Waiting for your browser'
+      );
     }
     await act(async () => {
       await vi.advanceTimersByTimeAsync(4000);
     });
     await renderSetting();
     expect(mocks.provider.result.signIn?.status).toBe(outcome);
-    expect(container.textContent).not.toContain('Waiting for your browser');
-    if (outcome === 'expired') expect(container.textContent).toContain('This sign-in expired');
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain(
+      'Waiting for your browser'
+    );
+    if (outcome === 'expired')
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        'This sign-in expired'
+      );
   }
 );
 

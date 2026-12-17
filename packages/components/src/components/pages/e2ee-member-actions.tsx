@@ -40,9 +40,9 @@ export function E2eeMemberActions(props: {
   member: LedgerMemberOverview;
   name: string;
   management: E2eeMemberManagement;
-  /** Reports the key update that followed a confirmed removal. The removal reloads the
-   * list and drops this row, so the caller owns what a failed update leaves on screen. */
-  onRotationSettled: (replaced: boolean) => void;
+  /** Runs the key replacement chosen with a removal. The removal drops this row, so the
+   * caller owns its progress and what a failure leaves on screen. */
+  replaceKey: (rotate: () => Promise<void>) => Promise<void>;
   /** Lifts row-level errors (e.g. role change failures) above the list to avoid breaking row flex. */
   onError?: (message: string | undefined) => void;
 }) {
@@ -53,8 +53,6 @@ export function E2eeMemberActions(props: {
   const [failure, setFailure] = useState<string>();
   const [rotateAfter, setRotateAfter] = useState(true);
   const mountedRef = useRef(true);
-  const managementRef = useRef(props.management);
-  managementRef.current = props.management;
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -244,25 +242,9 @@ export function E2eeMemberActions(props: {
               tone="destructive"
               disabled={pending}
               onClick={() => {
-                const activeManagement = management;
                 void run(async () => {
-                  await activeManagement.remove(member.membershipId);
-                  if (
-                    !rotateAfter ||
-                    !activeManagement.rotate ||
-                    managementRef.current !== activeManagement
-                  )
-                    return;
-                  // The removal already committed; a failed key update must not
-                  // read as a failed removal. It stays a retryable key update.
-                  let replaced = true;
-                  try {
-                    await activeManagement.rotate();
-                  } catch (error) {
-                    if (error instanceof Error && error.message === 'e2ee_not_open') return;
-                    replaced = false;
-                  }
-                  if (managementRef.current === activeManagement) props.onRotationSettled(replaced);
+                  await management.remove(member.membershipId);
+                  if (rotateAfter && management.rotate) await props.replaceKey(management.rotate);
                 }, true);
               }}
             >

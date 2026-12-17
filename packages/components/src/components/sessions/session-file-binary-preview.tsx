@@ -6,11 +6,11 @@ import { Spinner } from '@lody/ui/spinner';
 import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { isPdfFilePath } from '@/lib/pdf-file-preview';
 import { getOfficePreviewKind } from '@/lib/session-file-office-source';
-import { getVideoMimeTypeForPath } from '@/lib/video-file-preview';
-import { SessionFileVideoPreview } from './session-file-video-preview';
+import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
+import { SessionFileMediaPreview } from './session-file-media-preview';
 import { SessionFileImagePreview } from './session-file-image-preview';
 import { SessionFileOfficePreview } from './session-file-office-preview';
-import { SessionFileNoticeCard } from './session-file-error-state';
+import { BinaryFileNotice } from './session-file-error-state';
 import { DocumentSelectionSurface } from './document-selection-surface';
 import type { DocumentSelection } from '@/lib/document-selection';
 
@@ -41,7 +41,7 @@ interface SessionFileBinaryPreviewProps {
 }
 
 /**
- * Renders a binary Code Collab file. Images, videos, PDFs, and modern Office files open inline;
+ * Renders a binary Code Collab file. Images, audio, videos, PDFs, and modern Office files open inline;
  * everything else offers local system actions when available. Render-only:
  * binary bytes and resource URLs come from the file-content snapshot.
  */
@@ -77,12 +77,14 @@ function BinaryPreviewContent({
   const { t } = useTranslation();
   const officeKind = getOfficePreviewKind(path);
 
-  if (getVideoMimeTypeForPath(path) && (url || bytes !== undefined)) {
+  const mimeType = getMediaMimeTypeForPath(path);
+  const source = url ?? bytes;
+  if (mimeType && source !== undefined) {
     return (
-      <SessionFileVideoPreview
+      <SessionFileMediaPreview
+        mimeType={mimeType}
         path={path}
-        bytes={bytes}
-        url={url}
+        source={source}
         active={active}
         fileActions={fileActions}
       />
@@ -127,16 +129,5 @@ function BinaryPreviewContent({
     );
   }
 
-  return (
-    <SessionFileNoticeCard
-      presentation={{
-        title: t('sessions.fileDiff.binary.title', 'Binary file'),
-        description: t(
-          'sessions.fileViewer.binary.message',
-          'This binary file cannot be previewed.'
-        ),
-      }}
-      fileActions={fileActions}
-    />
-  );
+  return <BinaryFileNotice fileActions={fileActions} />;
 }

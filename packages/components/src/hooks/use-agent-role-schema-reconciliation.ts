@@ -114,7 +114,11 @@ export function useAgentRoleSchemaReconciliation(): void {
                   : {}),
                 ...(response.capability.observedModelConfigOptions === undefined &&
                 matchingCached.observedModelConfigOptions
-                  ? { observedModelConfigOptions: matchingCached.observedModelConfigOptions }
+                  ? {
+                      observedModelConfigOptions: matchingCached.observedModelConfigOptions,
+                      observedModelConfigOptionSourceVersions:
+                        matchingCached.observedModelConfigOptionSourceVersions,
+                    }
                   : {}),
               }
             : response.capability;

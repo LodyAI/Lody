@@ -249,7 +249,7 @@ describe('mobile-project-settings', () => {
       expect(draft.value).toBe('unsaved');
     });
 
-    it('keeps the GitHub connection row when the workspace has no projects yet', () => {
+    it('keeps the Git integrations row when the workspace has no projects yet', () => {
       flushSync(() => {
         root?.render(
           <PlatformContext.Provider value={TEST_CLOUD_PLATFORM}>
@@ -266,7 +266,7 @@ describe('mobile-project-settings', () => {
       });
 
       expect(container!.textContent).toContain('No local projects yet');
-      expect(container!.textContent).toContain('GitHub connection');
+      expect(container!.textContent).toContain('Git integrations');
     });
 
     it('lists multi-repository projects like the sidebar and offers creating one', () => {

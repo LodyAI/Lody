@@ -15,6 +15,8 @@ import {
 } from 'react';
 import {
   ClipboardPaste,
+  Image as ImageIcon,
+  Quote,
   RefreshCw,
   X,
   Pencil,
@@ -978,9 +980,7 @@ export function ChatComposer({
       if (typeof mentionActionsRef === 'function') {
         mentionActionsRef(handle);
       } else {
-        (
-          mentionActionsRef as { current: CombinedMentionTextareaHandle | null }
-        ).current = handle;
+        (mentionActionsRef as { current: CombinedMentionTextareaHandle | null }).current = handle;
       }
     },
     [mentionActionsRef]
@@ -1264,13 +1264,7 @@ export function ChatComposer({
       event.preventDefault();
       event.clipboardData.setData('text/plain', clipboardText);
     },
-    [
-      attachmentMentionItems,
-      getMentionPromptRewrites,
-      mentionRanges,
-      pastedTextDrafts,
-      promptValue,
-    ]
+    [attachmentMentionItems, getMentionPromptRewrites, mentionRanges, pastedTextDrafts, promptValue]
   );
 
   const pendingExternalDropOffsetRef = useRef<number | null>(null);
@@ -1509,8 +1503,9 @@ export function ChatComposer({
         const droppedId = readComposerAttachmentDragData(event.dataTransfer);
         const item = droppedId ? attachmentMentionById.get(droppedId) : undefined;
         if (!item) return;
-        const input =
-          composerBoxRef.current?.querySelector<HTMLElement>('[data-lody-composer-input]');
+        const input = composerBoxRef.current?.querySelector<HTMLElement>(
+          '[data-lody-composer-input]'
+        );
         const dropOffset = getComposerOffsetFromPoint(input, event.clientX, event.clientY);
         internalMentionActionsRef.current?.insertAttachmentMentions(
           [item],
@@ -1525,8 +1520,9 @@ export function ChatComposer({
       event.stopPropagation();
       resetImageDragState();
       if (inlineAttachmentsPolicy) {
-        const input =
-          composerBoxRef.current?.querySelector<HTMLElement>('[data-lody-composer-input]');
+        const input = composerBoxRef.current?.querySelector<HTMLElement>(
+          '[data-lody-composer-input]'
+        );
         pendingExternalDropOffsetRef.current = getComposerOffsetFromPoint(
           input,
           event.clientX,
@@ -1847,11 +1843,18 @@ export function ChatComposer({
                             {...stylex.props(styles.imageButton)}
                             aria-label={image.name}
                           >
-                            <img
-                              src={image.previewUrl}
-                              alt={image.name}
-                              {...stylex.props(styles.imagePreview)}
-                            />
+                            {image.previewUrl ? (
+                              <img
+                                src={image.previewUrl}
+                                alt={image.name}
+                                {...stylex.props(styles.imagePreview)}
+                              />
+                            ) : (
+                              <ImageIcon
+                                className={stylex.props(styles.glyph12).className}
+                                aria-hidden="true"
+                              />
+                            )}
                             {image.status === 'uploading' ? (
                               <div
                                 {...stylex.props(styles.imageProgress)}
@@ -2383,7 +2386,11 @@ export function ChatComposer({
                             stylex.props(styles.pastedTitle, styles.pastedDrawerTitle).className
                           }
                         >
-                          <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                          {previewIsQuote ? (
+                            <Quote {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                          ) : (
+                            <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                          )}
                           {pastedTextDialogTitle}
                         </Drawer.Title>
                         {removeQuoteButton}
@@ -2433,7 +2440,11 @@ export function ChatComposer({
                 <>
                   <div {...stylex.props(styles.pastedDialogHeader)}>
                     <Dialog.Title className={stylex.props(styles.pastedTitle).className}>
-                      <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                      {previewIsQuote ? (
+                        <Quote {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                      ) : (
+                        <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                      )}
                       {pastedTextDialogTitle}
                     </Dialog.Title>
                     <div {...stylex.props(styles.pastedDialogTitleRow)}>

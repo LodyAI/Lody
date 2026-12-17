@@ -13,7 +13,7 @@ import {
   useVisibleMachineIdSet,
 } from '@/hooks/use-visible-session-metas';
 import { isSessionEditableToUser } from '@/lib/session-visibility';
-import { Menu } from '@lody/ui/menu';
+import { Menu } from '@/ui/menu';
 import {
   CustomSnoozeDialog,
   type CustomSnoozeDialogTarget,
@@ -183,12 +183,21 @@ function TodayMentionStatusMenuContent(props: {
   return (
     <Menu.Root
       open
-      onOpenChange={(open, details) => {
-        // Anchored without a trigger, Base UI reads its own Later submenu
-        // opening as a sibling menu opening; that must not close it.
-        if (!open && details.reason !== 'sibling-open') props.onClose();
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
       }}
     >
+      {/*
+       * Base UI only binds a root menu's FloatingTree node ID through a Trigger.
+       * Without one, the Later submenu has no parent node in the tree, so
+       * moving from the Later trigger toward the submenu closes it on focus-out.
+       */}
+      <Menu.Trigger
+        nativeButton={false}
+        aria-hidden="true"
+        tabIndex={-1}
+        render={<span hidden />}
+      />
       <Menu.Content anchor={props.anchor} align="start" finalFocus={false}>
         {display.unread ? (
           <Menu.Item
@@ -265,7 +274,8 @@ function useCanManageSessionStatus(sessionId: SessionId): boolean {
   const writable = useStatusViewWritable(useOrganization().role);
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const userId = useAtomValue(userAtom)?.id ?? null;
-  const { visibleMachineIds, ownedMachineIds } = useVisibleMachineIdSet();
+  const { visibleMachineIds, ownedMachineIds, openLocalProjectMachineIds } =
+    useVisibleMachineIdSet();
   const { visibleLocalProjectKeys } = useVisibleLocalProjectKeySet();
   if (!writable || !meta || meta.isArchived === true) return false;
   if (platform.kind === 'local') return true;
@@ -274,6 +284,7 @@ function useCanManageSessionStatus(sessionId: SessionId): boolean {
     visibleMachineIds,
     visibleLocalProjectKeys,
     userId,
-    ownedMachineIds
+    ownedMachineIds,
+    openLocalProjectMachineIds
   );
 }

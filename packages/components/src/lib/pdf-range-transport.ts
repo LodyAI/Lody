@@ -1,25 +1,19 @@
-import { PDFDataRangeTransport } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { getDocument, PDFDataRangeTransport, PDFWorker } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { PdfRangeReader, PdfRangeResult } from './pdf-file-preview';
 
 // Range transport used by the lazy PDF preview. Lives in its own module so
 // `pdf-file-preview.ts` can keep `isPdfFilePath` on the eager file-viewer
 // path without statically importing `pdfjs-dist`; this module is reached
 // only through the dynamic `import()` in `createLocalPdfRangeTransport`.
-export function createPdfRangeTransport(
-  initial: PdfRangeResult,
-  signal: AbortSignal,
-  readRange: PdfRangeReader
-): PDFDataRangeTransport {
-  return new LocalPdfRangeTransport(initial, signal, readRange);
-}
-
-class LocalPdfRangeTransport extends PDFDataRangeTransport {
+export class LocalPdfRangeTransport extends PDFDataRangeTransport {
   private readonly controller = new AbortController();
+  private outstanding = 0;
 
   constructor(
     initial: PdfRangeResult,
     signal: AbortSignal,
-    private readonly readRange: PdfRangeReader
+    private readonly readRange: PdfRangeReader,
+    private readonly onError: (error: unknown) => void
   ) {
     super(initial.length, initial.bytes);
     if (signal.aborted) {
@@ -29,14 +23,49 @@ class LocalPdfRangeTransport extends PDFDataRangeTransport {
     }
   }
 
-  override requestDataRange(begin: number, end: number): void {
-    void this.readRange(begin, end, this.controller.signal, this.length)
-      .then(({ bytes }) => this.onDataRange(begin, bytes))
-      .catch(() => {
-        if (!this.controller.signal.aborted) {
-          this.onDataRange(begin, new Uint8Array());
+  open(rangeChunkSize: number) {
+    const worker = new PDFWorker();
+    try {
+      const task = getDocument({
+        range: this,
+        worker,
+        disableStream: true,
+        disableAutoFetch: true,
+        rangeChunkSize,
+      });
+      return {
+        promise: task.promise,
+        destroy: async () => {
           this.abort();
-        }
+          try {
+            const closed = task.destroy();
+            // A reader waiting for bytes has no error channel. Terminate its dedicated worker
+            // directly when a cancelled or failed range can no longer satisfy that reader.
+            if (this.outstanding > 0) void closed.catch(() => {});
+            else await closed;
+          } finally {
+            worker.destroy();
+          }
+        },
+      };
+    } catch (error) {
+      worker.destroy();
+      throw error;
+    }
+  }
+
+  override requestDataRange(begin: number, end: number): void {
+    this.outstanding++;
+    void this.readRange(begin, end, this.controller.signal, this.length)
+      .then(({ bytes }) => {
+        if (this.controller.signal.aborted) return;
+        this.onDataRange(begin, bytes);
+        this.outstanding--;
+      })
+      .catch((error: unknown) => {
+        if (this.controller.signal.aborted) return;
+        this.abort();
+        this.onError(error);
       });
   }
 

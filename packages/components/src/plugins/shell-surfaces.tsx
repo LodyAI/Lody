@@ -25,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import {
   ClientHostProvider,
   type ClientHostBindings,
+  type FileEditorProps,
   type SidebarItemProps,
   type SessionSummary,
   type WorkspaceRef,
@@ -405,7 +406,9 @@ export function ProjectPluginSettings(props: {
     .map((s) => (
       <section key={s.key}>
         <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
-        {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
+        <div {...stylex.props(pluginPageStyles.body)}>
+          {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
+        </div>
       </section>
     ));
 }
@@ -423,9 +426,18 @@ const pluginPageStyles = stylex.create({
     fontWeight: 600,
     color: colors.label,
   },
+  /**
+   * What a page itself renders: its blocks stacked at the dialog's own rhythm.
+   * The spacing between them cannot come from the page's parent — that sees one
+   * section per page — so a page with a machine, its configuration and its
+   * actions owns the gaps between them here. A page that renders nothing while
+   * a read is still loading adds no gap of its own.
+   */
   body: {
-    margin: 0,
-    paddingBlockStart: space[1],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    ':empty': { display: 'none' },
   },
 });
 
@@ -469,16 +481,32 @@ export function PluginInstallationSettings({
   return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
     <section key={s.key}>
       {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
-      {s.render({
-        workspace: { workspaceId: entry.workspaceId },
-        ...(s.kind === 'settings'
-          ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
-          : {}),
-        pluginId: entry.pluginId,
-        version: s.version ?? entry.dev.manifest.version,
-      })}
+      <div {...stylex.props(pluginPageStyles.body)}>
+        {s.render({
+          workspace: { workspaceId: entry.workspaceId },
+          ...(s.kind === 'settings'
+            ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
+            : {}),
+          pluginId: entry.pluginId,
+          version: s.version ?? entry.dev.manifest.version,
+        })}
+      </div>
     </section>
   ));
+}
+
+export function usePluginFileEditor(session: FileEditorProps['session'] | undefined, path: string) {
+  const name = path.toLowerCase();
+  const slot = useSyncExternalStore(subscribe, snapshot, snapshot).find(
+    (s) =>
+      s.kind === 'fileEditor' &&
+      s.workspaceId === session?.workspaceId &&
+      (!s.machineId || s.machineId === session?.machineId) &&
+      name.endsWith(s.id)
+  );
+  if (!slot || !session) return undefined;
+  return (props: Omit<FileEditorProps, 'session' | 'path'>, onCrash?: () => void) =>
+    slot.render({ session, path, ...props }, onCrash);
 }
 
 export function usePluginSlot(

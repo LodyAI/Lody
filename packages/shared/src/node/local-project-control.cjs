@@ -87,6 +87,7 @@ function isProjectSkillsResult(value) {
             isObjectRecord(skill) &&
             typeof skill.id === 'string' &&
             typeof skill.name === 'string' &&
+            isOptionalString(skill.displayName) &&
             (typeof skill.description === 'undefined' || typeof skill.description === 'string') &&
             (typeof skill.version === 'undefined' || typeof skill.version === 'string') &&
             (typeof skill.author === 'undefined' || typeof skill.author === 'string') &&
@@ -150,6 +151,18 @@ function isLocalProjectBrowseDirectoryResult(value) {
   );
 }
 
+function isOptionalRemoteRepoRef(value) {
+  if (value === undefined || value === null) return true;
+  return (
+    isObjectRecord(value) &&
+    (value.provider === 'github' || value.provider === 'gitlab') &&
+    typeof value.baseUrl === 'string' &&
+    value.baseUrl.trim().length > 0 &&
+    typeof value.repoPath === 'string' &&
+    value.repoPath.trim().length > 0
+  );
+}
+
 function isLocalProjectGitState(value) {
   if (!isObjectRecord(value)) {
     return false;
@@ -165,6 +178,10 @@ function isLocalProjectGitState(value) {
     (value.currentBranch === null || typeof value.currentBranch === 'string') &&
     (value.defaultBranch === null || typeof value.defaultBranch === 'string') &&
     (value.githubRepoFullName === null || typeof value.githubRepoFullName === 'string') &&
+    isOptionalRemoteRepoRef(value.remoteRepo) &&
+    (value.unmatchedRemoteHost === undefined ||
+      value.unmatchedRemoteHost === null ||
+      typeof value.unmatchedRemoteHost === 'string') &&
     (value.workingTree === undefined ||
       (isObjectRecord(value.workingTree) &&
         typeof value.workingTree.clean === 'boolean' &&
@@ -419,6 +436,7 @@ function isLocalProjectControlRequest(value) {
       typeof value.localProjectId === 'string' &&
       isStringArray(value.skillDirs) &&
       isOptionalString(value.knownFingerprint) &&
+      isOptionalBoolean(value.includeDisplayNames) &&
       isOptionalString(value.requestedByUserId)
     );
   }
@@ -428,6 +446,7 @@ function isLocalProjectControlRequest(value) {
       isOptionalString(value.magpieGatewayUrl) &&
       typeof value.workspaceId === 'string' &&
       isOptionalString(value.knownFingerprint) &&
+      isOptionalBoolean(value.includeDisplayNames) &&
       isOptionalString(value.requestedByUserId)
     );
   }

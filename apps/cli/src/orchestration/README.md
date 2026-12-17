@@ -35,10 +35,12 @@ wake tickets and retry fibers. The old coordinator class is a registered applica
 entry point, not a second reconciliation loop. Concrete Session/history/OS effects
 are in `platform/`; these upstream Promise adapters still require their own migration.
 
-Ordinary coordinator steps compose directly with `yield*`. Only deadline,
-materialization retry and best-effort progress boundaries inspect failure Causes.
-Interruption propagates instead of becoming a completed Operation or a progress
-warning; recoverable failures keep the complete Cause. Activity/epoch admission
+Ordinary coordinator steps compose directly with `yield*`. Deadline,
+materialization retry, best-effort progress, per-batch receipt projection and
+per-operation reconciliation boundaries inspect failure Causes so one unreadable
+Session document cannot block unrelated Operations or Inbox wakes.
+Interruption propagates instead of becoming a completed Operation or a warning;
+recoverable failures keep the complete Cause. Activity/epoch admission
 remains authoritative; immutable repository aliases need no replacement checks.
 
 `OrchestrationDatabase` owns one scoped SQLite connection. Disk and `:memory:` Layers

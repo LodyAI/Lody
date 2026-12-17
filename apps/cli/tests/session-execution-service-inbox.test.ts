@@ -14,7 +14,7 @@ import {
 } from '@lody/shared/notifications';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
 import { getSessionRoomId, type SessionId, type SessionMeta, type WorkspaceId } from '@lody/shared';
-import { pendingEventFromAgentEditEvidence } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
+import { pendingEventsFromAgentEditEvidenceBatch } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
 import { TurnPostProcessingService } from '../src/session/turn-post-processing-service';
 import { CodeCollabV2DiffStore } from '../src/lib/code-collab/code-collab-v2-diff-store';
 import { CodeCollabV2Service } from '../src/lib/code-collab/code-collab-v2-service';
@@ -706,12 +706,20 @@ describe('Operation Inbox execution boundary', () => {
         if (turn === 'assistant:human-input') {
           entered.resolve();
           await finish.promise;
-          if (kind === 'edit evidence')
-            captured = await pendingEventFromAgentEditEvidence({
+          if (kind === 'edit evidence') {
+            const batch = await pendingEventsFromAgentEditEvidenceBatch({
               workspaceRoot: root,
-              edit: { path: file, changeType: 'update', contentOldText: 'BASE\n' },
-              latestText: { status: 'untracked' },
+              edits: [
+                {
+                  path: file,
+                  changeType: 'update',
+                  contentDiff: { oldText: 'BASE\n', newText: 'TURN_ONE\n' },
+                },
+              ],
+              getLatestText: async () => ({ status: 'untracked' }),
             });
+            captured = batch.ok ? (batch.events[0] ?? null) : null;
+          }
         }
         return kind === 'edit evidence';
       };

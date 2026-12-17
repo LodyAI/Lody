@@ -87,7 +87,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                     path: keyFile,
                     mode: 'open',
                     genesis: f.context.genesis,
-                    recipient: f.phone.publicKey,
+                    recipient: f.phone.deviceId,
                     ledger: f.ledger,
                     protector: native.protector,
                   });
@@ -329,7 +329,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                 path: keyFile,
                 mode: 'create',
                 genesis: f.context.genesis,
-                recipient: f.phone.publicKey,
+                recipient: f.phone.deviceId,
                 ledger: f.ledger,
                 protector: native.protector,
               });
@@ -453,7 +453,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                 path: keyFile,
                 mode: 'open',
                 genesis: f.context.genesis,
-                recipient: f.owner.publicKey,
+                recipient: f.owner.deviceId,
                 ledger: f.ledger,
                 protector: native.protector,
               });

@@ -93,6 +93,32 @@ afterEach(() => {
 });
 
 describe('share image export', () => {
+  it.each(['copy', 'save'] as const)(
+    'checks the final bitmap size after images load before %s',
+    async (action) => {
+      const element = document.createElement('div');
+      const image = document.createElement('img');
+      element.append(image);
+      let height = 600;
+      Object.defineProperties(element, {
+        offsetWidth: { value: 400 },
+        offsetHeight: { get: () => height },
+      });
+      image.decode = async () => {
+        height = 8000;
+      };
+      const deliver = vi.fn();
+      mocks.bridge.mockReturnValue({ copyToClipboard: deliver, saveAs: deliver });
+      const pending =
+        action === 'copy'
+          ? copyShareImage(element, undefined, undefined, 1080)
+          : exportShareImage(element, undefined, 'test', undefined, undefined, 1080);
+      await expect(pending).rejects.toThrow('Invalid PNG width');
+      expect(mocks.toBlob).not.toHaveBeenCalled();
+      expect(deliver).not.toHaveBeenCalled();
+    }
+  );
+
   it.each(['download', 'native', 'desktop-save', 'desktop-copy', 'web-copy'] as const)(
     'rechecks scope synchronously at the final %s handoff',
     async (destination) => {

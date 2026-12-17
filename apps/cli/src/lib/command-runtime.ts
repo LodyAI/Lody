@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
@@ -28,6 +29,8 @@ import {
   type LocalSessionControlResponse,
   type LodyError,
   type MachineId,
+  normalizeSessionTurnInputConfig,
+  type SessionId,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
@@ -55,6 +58,7 @@ import { createRoostRpcSessionServices } from '@/session/roost-rpc-session';
 import {
   callEncryptedReadFeature,
   createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   isOwnerScopedEncryptedRpcMethod,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
@@ -98,6 +102,16 @@ import {
   type LocalWorkspaceCatalogService,
 } from './local-workspace-catalog';
 import { readDefaultWorkspaceId } from './default-workspace-config';
+import {
+  AppServerUpgradeRequiredError,
+  detectAppServerUpgradeWhenLegacyMissing,
+} from './app-server-discovery';
+import {
+  AppServerRpcError,
+  AppServerTransportError,
+  resolveAppServerRoute,
+  withAppServerPipeClient,
+} from './app-server-pipe-client';
 
 export function getCommandSessionSharingPort(): CloudSessionSharingPort | null {
   if (getCliPlatformKind() !== 'cloud') return null;
@@ -111,7 +125,7 @@ export { getAliveDocMeta, hasAliveDoc, listAliveRoomIds } from '@/lib/loro/repo-
 const DEFAULT_LOCAL_CONTROL_TIMEOUT_MS = 30_000;
 const DAEMON_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 export const DAEMON_NOT_RUNNING_MESSAGE =
-  'Local CLI daemon is not running. Run `npx lody start` first.';
+  'Local CLI daemon is not running. Run `lody daemon start` first.';
 export const DAEMON_BUSY_MESSAGE =
   'Local CLI daemon did not answer in time. It may be busy; retry the request and reuse the same operationId when present.';
 export const WORKSPACE_SYNC_UNAVAILABLE_MESSAGE =
@@ -194,19 +208,97 @@ export function classifyLocalDaemonIpcError(
   });
 }
 
+function mapAppServerErrorToDaemonAvailability(error: unknown): Error {
+  if (error instanceof AppServerUpgradeRequiredError) {
+    return error;
+  }
+  if (error instanceof AppServerRpcError) {
+    const retryable =
+      error.kind === 'BUSY' || error.kind === 'TIMEOUT' || error.kind === 'UNAVAILABLE';
+    return new LocalDaemonAvailabilityError({
+      code: retryable ? 'DAEMON_BUSY' : 'DAEMON_PROTOCOL_ERROR',
+      message: error.message,
+      retryable,
+      cause: error,
+    });
+  }
+  if (error instanceof AppServerTransportError) {
+    if (error.code === 'CONNECT_FAILED') {
+      return new LocalDaemonAvailabilityError({
+        code: 'DAEMON_NOT_RUNNING',
+        message: error.message,
+        retryable: false,
+        cause: error,
+      });
+    }
+    const retryable = error.code === 'TIMEOUT' || error.code === 'DISCONNECTED';
+    return new LocalDaemonAvailabilityError({
+      code: retryable ? 'DAEMON_BUSY' : 'DAEMON_PROTOCOL_ERROR',
+      message: error.message,
+      retryable,
+      cause: error,
+    });
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 /**
  * One Machine RPC to this machine's own daemon, returning its unparsed result.
- * An unreachable or busy daemon throws {@link LocalDaemonAvailabilityError};
- * a refusal by the method throws its error code as the message.
+ * Routes through `lody-app-server` when explicitly configured or auto-detected without
+ * legacy sockets; otherwise retains the legacy local control IPC path.
  */
 export async function localMachineRpc(
   request: LocalMachineRpcRequest,
   options?: LocalIpcRequestOptions
 ): Promise<unknown> {
+  const route = resolveAppServerRoute();
+  if (route.active) {
+    try {
+      const response = await withAppServerPipeClient(
+        {
+          endpoint: route.discovery.parsedEndpoint.endpoint,
+          requestTimeoutMs: options?.timeoutMs,
+        },
+        async (client) =>
+          await client.machineRpc(
+            {
+              machineId: request.machineId,
+              workspaceId: request.workspaceId,
+              ...(request.ownerSessionId ? { sessionId: request.ownerSessionId } : {}),
+              method: request.method,
+              params: request.params,
+            },
+            { timeoutMs: options?.timeoutMs }
+          )
+      );
+      if (!response.ok) {
+        const message =
+          response.data &&
+          typeof response.data === 'object' &&
+          'error' in response.data &&
+          typeof response.data.error === 'string'
+            ? response.data.error
+            : typeof response.data === 'string'
+              ? response.data
+              : 'machine/rpc failed';
+        throw new Error(message);
+      }
+      return response.data;
+    } catch (error) {
+      throw mapAppServerErrorToDaemonAvailability(error);
+    }
+  }
+
   const outcome = await Effect.runPromise(
     Effect.result(makeLocalControlClientAuto().machineRpc(request, options))
   );
-  if (outcome._tag === 'Failure') throw classifyLocalDaemonIpcError(outcome.failure);
+  if (outcome._tag === 'Failure') {
+    if (outcome.failure instanceof IpcConnectError) {
+      const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+      if (upgradeError) throw upgradeError;
+    }
+    throw classifyLocalDaemonIpcError(outcome.failure);
+  }
   if (!outcome.success.ok) throw new Error(outcome.success.error);
   return outcome.success.result;
 }
@@ -422,16 +514,65 @@ function isDaemonRpcProxyEligibleMethod(method: LoroStreamsRpcMethod): boolean {
   return true;
 }
 
+/** Desktop controls use daemon identity and metadata. Only the final Streams client
+ * creates the request id, reply stream, expiry and signed bytes. */
+export async function sendDesktopSessionControl(
+  auth: AuthContext,
+  manager: LoroDocumentManager,
+  request: LocalMachineRpcRequest
+) {
+  const denied = { ok: false as const, error: 'session_control_denied' };
+  if (
+    (request.method !== 'session/cancel' && request.method !== 'session/steer') ||
+    manager.isEncryptedWorkspace() ||
+    request.machineId === auth.machineId ||
+    request.ownerSessionId !== undefined ||
+    (request.method === 'session/steer' && request.params.userId !== auth.userId)
+  )
+    return denied;
+  const id = request.params.sessionId as SessionId;
+  const record = await manager.repo.getDocMeta(getSessionRoomId(id));
+  if (
+    !record?.meta ||
+    isLoroRepoDocDeleted(record) ||
+    record.meta.isArchived ||
+    record.meta.machineId !== request.machineId ||
+    record.meta.userId !== auth.userId
+  )
+    return denied;
+  const session = { ...(record.meta as SessionMeta), id };
+  const result = await withMachineRpcClient(
+    {
+      auth,
+      workspaceId: request.workspaceId as WorkspaceId,
+      machineId: request.machineId as MachineId,
+      control: { manager, session, requireOwnerProof: true },
+    },
+    async (client) => {
+      if (request.method === 'session/cancel')
+        return client.requestSessionCancel({ ...request.params, timeoutMs: 30_000 });
+      const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
+      if (!inputConfig) throw new Error('invalid_steer');
+      return client.requestSessionSteer({ ...request.params, inputConfig, userId: auth.userId });
+    }
+  );
+  return result
+    ? { ok: true as const, result }
+    : { ok: false as const, error: 'session_control_unconfirmed' };
+}
+
 export async function withMachineRpcClient<T>(
   args: {
     auth: AuthContext;
     workspaceId: WorkspaceId;
     machineId: MachineId;
     localIpcOptions?: LocalIpcDiscoveryOptions;
+    control?: { session: SessionMeta; manager: LoroDocumentManager; requireOwnerProof?: boolean };
   },
   fn: (client: LoroStreamsMachineRpcClient) => Promise<T>
 ): Promise<T> {
   const encrypted = resolveEncryptedMachineRpc(args.workspaceId);
+  if (encrypted && args.control?.requireOwnerProof) throw new Error('session_control_denied');
   if (encrypted) return await withEncryptedMachineRpcClient(args, encrypted, fn);
   const logger = getLogger('session');
   const webSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
@@ -469,7 +610,12 @@ export async function withMachineRpcClient<T>(
           ),
           shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
           fetchImpl: getCliHttpFetch({ logger }),
-          timeout: { connectTimeoutMs: configuredTimeout > 0 ? configuredTimeout : 30_000 },
+          timeout: {
+            connectTimeoutMs:
+              configuredTimeout > 0
+                ? configuredTimeout
+                : DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+          },
         });
       })();
     }
@@ -486,11 +632,68 @@ export async function withMachineRpcClient<T>(
       await (await getDirectStreamClient()).readJsonLive(streamId, state, onBatch, liveOptions),
   };
 
+  const control = args.control;
+  const machine =
+    control && (await control.manager.repo.getDocMeta(getMachineRoomId(args.machineId)));
+  const signSessionControl =
+    control &&
+    machineSupportsProtocolCapability(
+      machine?.meta as MachineMeta | undefined,
+      'verifiedSessionControl'
+    )
+      ? async (intent: string, requestId: string) => {
+          const child = control.session;
+          const parent = child.parentSessionId
+            ? await control.manager.repo.getDocMeta(getSessionRoomId(child.parentSessionId))
+            : undefined;
+          const parentMeta =
+            parent && !parent.deleted
+              ? { ...(parent.meta as SessionMeta), id: child.parentSessionId! }
+              : undefined;
+          const root = parentMeta && isContainedSession(child, parentMeta) ? parentMeta : child;
+          if (
+            control.requireOwnerProof &&
+            child.parentSessionId &&
+            (!parentMeta || parentMeta.userId !== args.auth.userId || root === child)
+          )
+            throw new Error('session_control_denied');
+          return mintCliSessionHistoryReadProof({
+            token: args.auth.token,
+            authBaseUrl: LODY_AUTH_URL,
+            authSiteUrl: LODY_AUTH_SITE_URL,
+            logger,
+            workspaceId: args.workspaceId,
+            machineId: args.machineId,
+            sessionId: child.id,
+            sourceMachineId: args.auth.machineId,
+            rootSessionId: root.id,
+            sessionOwnerUserId: root.userId,
+            localProjectId:
+              child.project?.kind === 'local' ? child.project.localProjectId : undefined,
+            requester: control.requireOwnerProof ? undefined : getSessionHistoryRequester(),
+            edit: true,
+            requestId,
+            intentDigest: createHash('sha256')
+              .update('lody.session-control.v1\0')
+              .update(intent)
+              .digest('hex'),
+          });
+        }
+      : undefined;
+  if (
+    control?.requireOwnerProof &&
+    (!signSessionControl ||
+      !machine ||
+      isLoroRepoDocDeleted(machine) ||
+      machine.meta?.ownerUserId !== args.auth.userId)
+  )
+    throw new Error('session_control_denied');
   let daemonUnavailable = false;
   const client = new LoroStreamsMachineRpcClient({
     workspaceId: args.workspaceId,
     machineId: args.machineId,
     streamClient: lazyDirectStreamClient,
+    signSessionControl,
     proxyCall: async (method, params, timeoutMs) => {
       if (daemonUnavailable || !isDaemonRpcProxyEligibleMethod(method)) {
         return 'fallback';
@@ -1075,6 +1278,28 @@ function readLocalControlTimeoutMs(env: NodeJS.ProcessEnv = process.env): number
 }
 
 export async function ensureDaemonReachable(options: LocalIpcDiscoveryOptions = {}): Promise<void> {
+  const usesDefaultDiscovery = !options.runFilePath && !options.socketPath;
+  if (usesDefaultDiscovery) {
+    const route = resolveAppServerRoute();
+    if (route.active) {
+      try {
+        await withAppServerPipeClient(
+          {
+            endpoint: route.discovery.parsedEndpoint.endpoint,
+            connectTimeoutMs: DAEMON_HEALTH_PROBE_TIMEOUT_MS,
+            requestTimeoutMs: DAEMON_HEALTH_PROBE_TIMEOUT_MS,
+          },
+          async (client) => {
+            await client.ping(DAEMON_HEALTH_PROBE_TIMEOUT_MS);
+          }
+        );
+        return;
+      } catch (error) {
+        throw mapAppServerErrorToDaemonAvailability(error);
+      }
+    }
+  }
+
   // Connectivity check only, matching the original behavior (HTTP 2xx = running).
   // A 2xx whose body fails health validation still means the daemon is serving
   // the probe (e.g. CLI/daemon version skew), so we must not report it as down.
@@ -1094,6 +1319,10 @@ export async function ensureDaemonReachable(options: LocalIpcDiscoveryOptions = 
     ) {
       return;
     }
+    if (usesDefaultDiscovery && outcome.failure instanceof IpcConnectError) {
+      const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+      if (upgradeError) throw upgradeError;
+    }
     throw classifyLocalDaemonIpcError(outcome.failure);
   }
 }
@@ -1112,6 +1341,10 @@ export async function dispatchLocalControl(
     )
   );
   if (outcome._tag === 'Failure') {
+    if (!options.runFilePath && !options.socketPath && outcome.failure instanceof IpcConnectError) {
+      const upgradeError = detectAppServerUpgradeWhenLegacyMissing();
+      if (upgradeError) throw upgradeError;
+    }
     throw classifyLocalDaemonIpcError(outcome.failure);
   }
   return outcome.success;

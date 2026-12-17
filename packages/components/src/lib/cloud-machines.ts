@@ -89,7 +89,9 @@ export function resolveCloudMachineDisplayState(args: {
     return 'updating_spec';
   }
   if (isWaking || cloudMachine.powerState === 'waking') {
-    return 'waking';
+    // A wake record can outlive the wake (the backend may stop waiting before the
+    // provider reports awake). A live daemon heartbeat proves the wake finished.
+    return isRealOnline ? 'awake' : 'waking';
   }
   if (cloudMachine.powerState === 'stopping') {
     return 'stopping';

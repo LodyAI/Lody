@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { CheckCircle2, Circle, ChevronRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useTranslation } from 'react-i18next';
 
 import type { SessionPlanEntry } from '@lody/shared';

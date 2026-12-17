@@ -1,7 +1,7 @@
 import type { ComponentType, ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 
 /**
  * Colors are theme-measured, not eyeballed — see the surface-ladder comment in

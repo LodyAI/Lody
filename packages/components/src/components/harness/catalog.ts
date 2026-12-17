@@ -73,6 +73,20 @@ export function providerRows(
   return [...rows.values()];
 }
 
+/**
+ * Rows whose two auth methods are really two different backends, so their
+ * method names cannot explain the choice. Absent ids keep the method summary.
+ */
+const PROVIDER_SUBTITLE_KEY: Readonly<Record<string, string | undefined>> = {
+  openai: 'harness.providers.subtitle.openai',
+  'openai-codex': 'harness.providers.subtitle.openaiCodex',
+};
+
+/** The i18n key that describes this row's sign-in choice, when one exists. */
+export function providerSubtitleKey(providerId: string): string | undefined {
+  return PROVIDER_SUBTITLE_KEY[providerId];
+}
+
 export type Autonomy = 'ask' | 'smart' | 'auto';
 
 /**

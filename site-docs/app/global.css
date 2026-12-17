@@ -1,3 +1,4 @@
+@layer theme, base, stylex, components, utilities;
 @import 'tailwindcss';
 @import 'tw-animate-css';
 @import 'fumadocs-ui/css/ocean.css';
@@ -196,6 +197,7 @@
    follow app palette changes automatically. */
 .lody-app-preview {
   color-scheme: light;
+  --ui-font-size: 14px;
   --background: 0 0% 97.6%;
   --foreground: 225 7.1% 11%;
   --card: 240 6.7% 94.1%;
@@ -264,6 +266,7 @@
   --github-merged: 261 69% 59%;
   --github-closed: 356 72% 47%;
   --github-draft: 213 8% 47%;
+  --github-queued: 40 100% 30%;
   --github-addition: var(--github-open);
   --github-deletion: var(--github-closed);
   --code-added: var(--github-addition);
@@ -349,6 +352,7 @@
   --github-merged: 262 89% 71%;
   --github-closed: 3 93% 63%;
   --github-draft: 212 8% 58%;
+  --github-queued: 41 72% 52%;
   --github-addition: var(--github-open);
   --github-deletion: var(--github-closed);
   --code-added: 164.3 67.6% 73.3%;

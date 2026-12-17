@@ -4,7 +4,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MobileCreateWorkspaceSheet } from '../src/components/mobile/mobile-create-workspace-sheet';
-import { E2eeActionTimeoutError } from '../src/providers/cloud-e2ee-workspaces';
+import type { PlatformE2eeWorkspaces, PlatformSessionState } from '@lody/platform';
+import {
+  createCloudE2eeWorkspaces,
+  E2eeActionTimeoutError,
+} from '../src/providers/cloud-e2ee-workspaces';
 import {
   listPendingE2eeWorkspaces,
   savePendingE2eeWorkspace,
@@ -32,7 +36,15 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/atoms/settings', () => ({
   e2eeWorkspaceCreationFeatureEnabledAtom: 'enabled',
 }));
-const account = vi.hoisted(() => ({ id: 'account-A', convexAuthenticated: true }));
+const account = vi.hoisted(() => ({
+  id: 'account-A',
+  convexAuthenticated: true,
+  session: undefined as unknown as PlatformSessionState,
+  sessionError: null as Error | null,
+}));
+vi.mock('@/hooks/useStableSession', () => ({
+  useStableSession: () => ({ error: account.sessionError }),
+}));
 vi.mock('@/lib/e2ee-account', () => ({ useE2eeAccountId: () => account.id }));
 vi.mock('@/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({
@@ -48,18 +60,11 @@ vi.mock('@/hooks/use-authenticated-convex', () => ({
 vi.mock('@/lib/utils', () => ({
   cn: (...values: unknown[]) => values.filter(Boolean).join(' '),
 }));
+const platform = vi.hoisted(() => ({ e2eeWorkspaces: undefined as unknown }));
 vi.mock('@lody/platform/react', () => ({
   useCloudQuery: () => ({ canCreateFree: true }),
-  usePlatform: () => ({
-    e2eeWorkspaces: {
-      prepareCreation: async (input: object) => ({
-        ...input,
-        genesisRecordHex: 'aa',
-        genesisHashHex: 'bb'.repeat(32),
-      }),
-      create: (...args: unknown[]) => state.serverCreate(...args),
-    },
-  }),
+  usePlatform: () => platform,
+  usePlatformSession: () => account.session,
 }));
 vi.mock('@/lib/create-e2ee-workspace', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/create-e2ee-workspace')>();
@@ -147,6 +152,20 @@ beforeEach(() => {
   localStorage.clear();
   account.id = 'account-A';
   account.convexAuthenticated = true;
+  account.session = { status: 'authenticated', user: { id: 'account-A' } } as PlatformSessionState;
+  account.sessionError = null;
+  // The real account guard reads the same session as the sheet.
+  platform.e2eeWorkspaces = createCloudE2eeWorkspaces({
+    session: () => account.session,
+    prepareCreation: async (request) => ({
+      ...request,
+      genesisRecordHex: 'aa',
+      genesisHashHex: 'bb'.repeat(32),
+      deviceCredentialHash: 'cc',
+    }),
+    remote: { create: state.serverCreate } as unknown as PlatformE2eeWorkspaces,
+    refreshWorkspaces: async () => {},
+  });
   state.createPrepared.mockReset();
   state.reconcilePending.mockReset();
   state.reconcilePending.mockResolvedValue(null);
@@ -259,7 +278,7 @@ describe('mobile encrypted workspace sheet', () => {
     await renderSheet();
     expect(state.reconcilePending).toHaveBeenCalledTimes(1);
     expect(state.onOpenChange).toHaveBeenCalledWith(false);
-    expect(state.onCreated).toHaveBeenCalledWith('recovered', 'ws-recovered');
+    expect(state.onCreated).toHaveBeenCalledWith('recovered');
   });
 
   it('preserves pending intent on timeout, unlocks the sheet, and reuses the same requestId on retry', async () => {
@@ -293,7 +312,7 @@ describe('mobile encrypted workspace sheet', () => {
       await Promise.resolve();
     });
     expect(seenRequestIds).toEqual([saved[0]!.requestId, saved[0]!.requestId]);
-    expect(state.onCreated).toHaveBeenCalledWith('private', 'ws-mobile-claimed');
+    expect(state.onCreated).toHaveBeenCalledWith('private');
   });
 
   it('waits for Convex auth readiness before reconciling a leftover pending request', async () => {
@@ -316,6 +335,60 @@ describe('mobile encrypted workspace sheet', () => {
     await renderSheet();
     expect(state.reconcilePending).toHaveBeenCalledTimes(1);
     expect(state.onOpenChange).toHaveBeenCalledWith(false);
-    expect(state.onCreated).toHaveBeenCalledWith('recovered', 'ws-recovered-auth');
+    expect(state.onCreated).toHaveBeenCalledWith('recovered');
+  });
+
+  it('enters a workspace whose creation reply arrived during a failing session check once it recovers', async () => {
+    const actual = await vi.importActual<typeof import('../src/lib/create-e2ee-workspace')>(
+      '../src/lib/create-e2ee-workspace'
+    );
+    state.createPrepared.mockImplementation(actual.createPreparedE2eeWorkspace);
+    state.reconcilePending.mockImplementation(actual.reconcilePendingE2eeWorkspaces);
+    const hash = 'bb'.repeat(32);
+    const requestIds: string[] = [];
+    let deliverReply!: () => void;
+    const reply = new Promise<void>((resolve) => {
+      deliverReply = resolve;
+    });
+    state.serverCreate.mockImplementation(
+      async ({ requestId, name, slug }: { requestId: string; name: string; slug: string }) => {
+        requestIds.push(requestId);
+        if (requestIds.length === 1) await reply;
+        return {
+          workspaceId: 'ws-committed',
+          name,
+          slug,
+          contentMode: 'e2ee',
+          contentModeVersion: 1,
+          genesisHash: hash,
+          cryptoOrgId: hash,
+          activation: 'control-only',
+        };
+      }
+    );
+    await renderSheet();
+    await typeInto(nameField(), 'Private');
+    await typeInto(slugField(), 'private');
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
+        .click();
+    });
+    await act(async () => button('Create')!.click());
+    const authenticated = account.session;
+    account.session = { status: 'loading' };
+    await renderSheet();
+    await act(async () => deliverReply());
+    expect(state.onCreated).not.toHaveBeenCalled();
+
+    account.session = authenticated;
+    await renderSheet();
+    expect(requestIds).toHaveLength(2);
+    expect(new Set(requestIds).size).toBe(1);
+    expect(state.onOpenChange).toHaveBeenCalledWith(false);
+    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith('private');
+    // Reopening the sheet starts fresh.
+    expect(container.textContent).not.toContain('e2ee.create.failed');
+    expect(nameField().value).toBe('');
   });
 });
