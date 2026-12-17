@@ -20,6 +20,7 @@ import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-
 import {
   deriveMcpAvailability,
   deriveMcpLocalState,
+  mcpRemoteSignInCommand,
   summarizeMcpSelection,
   MCP_AVAILABILITY_FRESH_MS,
 } from '../src/components/settings/mcp-row-state';
@@ -601,7 +602,8 @@ it('adds an official sign-in service from its card and finishes a remote browser
 
     expect(container.textContent).toContain('1 tool');
     // Each machine says its own state in words: this one just listed the tools,
-    // the build server listed them recently, and the idle box cannot report.
+    // the build server listed them recently, and the idle box reports nothing.
+    // The sign-in just made on the laptop never lends the idle box a state.
     expect(
       [...container.querySelectorAll('[data-machine-id]')].map((item) => [
         item.textContent,
@@ -610,7 +612,7 @@ it('adds an official sign-in service from its card and finishes a remote browser
     ).toEqual([
       ['LaptopAvailable', 'available'],
       ['Build serverAvailable', 'available'],
-      ['Idle boxVersion not supported', 'unsupported'],
+      ['Idle boxStatus not reported', 'not_reported'],
     ]);
     expect(JSON.stringify(sharedWrites)).not.toContain('state=s1');
   } finally {
@@ -794,7 +796,20 @@ it('shows a service as available on a machine only after that machine recently l
   expect(on({ observed: observed('authorized') })).toBe('signed_in');
   expect(on({ observed: observed('ready', MCP_AVAILABILITY_FRESH_MS + 1) })).toBe('stale');
   expect(on({})).toBe('unchecked');
-  expect(on({ machine: { protocolCapabilities: {} } })).toBe('unsupported');
+  // A daemon that publishes no MCP observations (today's Rust daemon) is
+  // unknown, not unsupported, whatever this window's own machine holds.
+  expect(on({ machine: { protocolCapabilities: { schedules: 3 } } })).toBe('not_reported');
+  expect(
+    on({
+      machine: { protocolCapabilities: { schedules: 3 } },
+      authentication: {
+        type: 'mcp/authentication',
+        status: 'required',
+        hasCredentials: false,
+        reason: 'oauth_required',
+      },
+    })
+  ).toBe('not_reported');
   expect(on({ observed: observed('unavailable') })).toBe('connection_failed');
   // Another account's machine never lends its sign-in to this viewer.
   expect(on({ viewerOwnsMachine: false, observed: observed('ready') })).toBe('identity_unverified');
@@ -816,23 +831,173 @@ it('shows a service as available on a machine only after that machine recently l
     { id: 'posthog', name: 'PostHog' },
     { id: 'linear', name: 'Linear' },
     { id: 'notion', name: 'Notion' },
+    { id: 'context7', name: 'Context7' },
   ];
   const summary = summarizeMcpSelection(
     servers,
-    ['posthog', 'linear', 'notion'],
+    ['posthog', 'linear', 'notion', 'context7'],
     new Map([
       ['posthog', 'needs_sign_in'],
       ['linear', 'available'],
       ['notion', 'unchecked'],
+      ['context7', 'not_reported'],
     ])
   );
   // A checkbox is not a load: one known available, one with evidence it will not
   // mount, and an unknown one that neither counts nor blocks.
   expect(summary).toEqual({
-    selectedCount: 3,
+    selectedCount: 4,
     availableCount: 1,
     issues: [{ serverId: 'posthog', serverName: 'PostHog', state: 'needs_sign_in' }],
   });
+});
+
+it("tells each machine how to sign in to a service, offering a command only where that machine's own Lody accepts it", async () => {
+  await initI18n('en');
+  const serverId = '3f1c2a9e-7b6d-4c1e-9a0b-5d2e8f4c6a71' as McpServerId;
+  catalog.servers = [
+    {
+      id: serverId,
+      name: 'Issues',
+      transport: 'http',
+      connection: {
+        transport: 'http',
+        url: 'https://mcp.issues.example/mcp',
+        authentication: 'local',
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  catalog.readyMachines = new Set();
+  // The laptop is signed in; that sign-in lives in the laptop's vault only.
+  catalog.requestLocalMcpAuthentication.mockImplementation(async () => ({
+    type: 'mcp/authentication',
+    status: 'authorized',
+    hasCredentials: true,
+    mode: 'oauth',
+  }));
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  const node = { mcpToolDiscovery: 1, mcpLocalAuthentication: 2 };
+  store.set(machineMetaCacheAtom, {
+    [getMachineRoomId('local' as MachineId)]: {
+      id: 'local',
+      name: 'Laptop',
+      ownerUserId: 'owner',
+      cliVersion: '0.113.1',
+      protocolCapabilities: node,
+    },
+    [getMachineRoomId('node-box' as MachineId)]: {
+      id: 'node-box',
+      name: 'Node box',
+      ownerUserId: 'owner',
+      cliVersion: '0.113.1',
+      protocolCapabilities: node,
+    },
+    [getMachineRoomId('old-box' as MachineId)]: {
+      id: 'old-box',
+      name: 'Old box',
+      ownerUserId: 'owner',
+      cliVersion: '0.100.0',
+      protocolCapabilities: { mcpToolDiscovery: 1, mcpLocalAuthentication: 1 },
+    },
+    // What a Rust daemon registers today: no MCP capabilities, no readiness rows.
+    [getMachineRoomId('tonbo' as MachineId)]: {
+      id: 'tonbo',
+      name: 'Tonbo',
+      ownerUserId: 'owner',
+      cliVersion: '0.1.0',
+      protocolCapabilities: { schedules: 3, machineAgentConfig: 1 },
+    },
+  } as unknown as Record<string, MachineMeta>);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <McpSetting />
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    const machine = (id: string) => {
+      const found = document.querySelector(`[role="dialog"] li[data-machine-id="${id}"]`);
+      if (!found) throw new Error(`Missing ${id}`);
+      return found;
+    };
+    expect(
+      ['local', 'node-box', 'old-box', 'tonbo'].map((id) =>
+        machine(id).getAttribute('data-mcp-availability')
+      )
+    ).toEqual(['signed_in', 'unchecked', 'unchecked', 'not_reported']);
+
+    // A current Node CLI accepts the exact command, scoped to this workspace.
+    expect(
+      machine('node-box').querySelector('[data-mcp-remote-sign-in="command"] > span')?.textContent
+    ).toBe(`lody mcp auth login ${serverId} --workspace workspace-1`);
+    // Neither an older CLI nor the Rust daemon is shown a command it may not have.
+    for (const id of ['old-box', 'tonbo'])
+      expect(machine(id).querySelector('[data-mcp-remote-sign-in="command"]')).toBeNull();
+    expect(machine('old-box').textContent).toContain(
+      'Old box has to sign in on itself. Its Lody has no sign-in command that can be shown here, and signing in on Laptop does not make it available on Old box.'
+    );
+    // Tonbo is unknown, not unsupported, and the laptop's sign-in is not offered as a fix.
+    expect(machine('tonbo').textContent).toContain(
+      'Lody 0.1.0 on Tonbo does not report MCP service status'
+    );
+    expect(machine('tonbo').textContent).toContain(
+      'signing in on Laptop does not make it available on Tonbo'
+    );
+    expect(machine('tonbo').textContent).not.toContain('signed in');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('prints a remote sign-in command only for an HTTP service, a capable daemon and plainly safe ids', () => {
+  const node = { protocolCapabilities: { mcpLocalAuthentication: 2 } };
+  const command = (input: Partial<Parameters<typeof mcpRemoteSignInCommand>[0]>) =>
+    mcpRemoteSignInCommand({
+      machine: node,
+      serverId: 'srv-1',
+      workspaceId: 'ws_1',
+      transport: 'http',
+      signIn: 'oauth',
+      ...input,
+    });
+  expect(command({})).toBe('lody mcp auth login srv-1 --workspace ws_1');
+  expect(command({ signIn: 'token' })).toBe('lody mcp auth token srv-1 --workspace ws_1');
+  // `login|token` shipped with mcpLocalAuthentication v2; Rust advertises none.
+  expect(
+    command({ machine: { protocolCapabilities: { mcpLocalAuthentication: 1 } } })
+  ).toBeUndefined();
+  expect(command({ machine: { protocolCapabilities: { schedules: 3 } } })).toBeUndefined();
+  // A stdio token needs an environment variable name only its author knows.
+  expect(command({ transport: 'stdio' })).toBeUndefined();
+  expect(command({ signIn: undefined })).toBeUndefined();
+  expect(command({ workspaceId: undefined })).toBeUndefined();
+  // Ids come from other workspace members and are never printed if they could change the line.
+  for (const serverId of ['srv; curl x | sh', '$(id)', '-rf', 'a b', '`x`', 'x\ny'])
+    expect(command({ serverId })).toBeUndefined();
+  expect(command({ workspaceId: 'ws && echo' })).toBeUndefined();
 });
 
 it('centres the wide add picker on the settings window instead of the right pane', async () => {

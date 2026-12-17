@@ -60,6 +60,7 @@ import { McpMachineAccessList, McpMachineSummary } from './mcp-machine-access';
 import {
   deriveMcpAvailability,
   deriveMcpLocalState,
+  mcpRemoteSignInCommand,
   type McpLocalState,
   type McpMachineState,
 } from './mcp-row-state';
@@ -422,6 +423,7 @@ export function McpSetting() {
             observed: observedOn(localMachineId),
           });
     const now = getServerNow();
+    const signIn = mcpSignIn(entry, officialByServerId.get(entry.id));
     const machineStates = ownMachines.map((machine): McpMachineState => {
       const isLocal = machine.id === localMachineId;
       const observed = observedOn(machine.id);
@@ -435,6 +437,15 @@ export function McpSetting() {
         now,
       });
       const toolCount = isLocal && local.kind === 'ready' ? local.toolCount : observed?.toolCount;
+      const signInCommand = isLocal
+        ? undefined
+        : mcpRemoteSignInCommand({
+            machine,
+            serverId: entry.id,
+            workspaceId: runtime?.workspaceId,
+            transport: entry.connection?.transport,
+            signIn,
+          });
       return {
         id: machine.id,
         name: machine.name || machine.id,
@@ -443,6 +454,8 @@ export function McpSetting() {
         ...(observed ? { observedAt: observed.observedAt } : {}),
         ...(isLocal ? { local: true } : {}),
         defaultEnabled: defaultIdsByOwnMachine.get(machine.id)?.has(entry.id) === true,
+        ...(machine.cliVersion ? { version: machine.cliVersion } : {}),
+        ...(signInCommand ? { signInCommand } : {}),
       };
     });
     return { local, machines: machineStates };
@@ -682,7 +695,6 @@ export function McpSetting() {
                 shownEditor.mode === 'edit' ? (
                   <>
                     <McpMachineAccessList
-                      serverId={shownEditor.entry.id}
                       machines={rowState(shownEditor.entry).machines}
                       {...(mcpSignIn(shownEditor.entry, shownOfficial)
                         ? { signIn: mcpSignIn(shownEditor.entry, shownOfficial) }

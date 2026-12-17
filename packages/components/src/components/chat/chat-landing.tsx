@@ -3728,7 +3728,12 @@ function WorkspaceChatLanding({
       const ids = [...(mcpChoice.ids ?? mcpSelection.selectedIds)];
       const issues = mcpSelection.attention.issuesFor(ids);
       if (issues.length > 0) {
-        setMcpAttentionRequest({ machineName: mcpSelection.attention.machineName, issues, ids });
+        setMcpAttentionRequest({
+          machineName: mcpSelection.attention.machineName,
+          remote: mcpSelection.attention.remote,
+          issues,
+          ids,
+        });
         return;
       }
     }

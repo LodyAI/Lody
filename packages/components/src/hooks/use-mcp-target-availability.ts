@@ -23,6 +23,8 @@ const MINUTE_MS = 60_000;
 export type McpTargetAvailability = {
   machineId: MachineId;
   machineName: string;
+  /** Whether the machine is not the one this window's daemon runs on. */
+  remote: boolean;
   /** Per catalog entry; an entry without a connection has no state. */
   availability: ReadonlyMap<string, McpAvailability>;
 };
@@ -77,6 +79,11 @@ export function useMcpTargetAvailability(
         })
       );
     }
-    return { machineId: id, machineName: machine.name || id, availability };
-  }, [id, machine, machineRows, minute, online, owns, servers]);
+    return {
+      machineId: id,
+      machineName: machine.name || id,
+      remote: id !== localMachineId,
+      availability,
+    };
+  }, [id, localMachineId, machine, machineRows, minute, online, owns, servers]);
 }

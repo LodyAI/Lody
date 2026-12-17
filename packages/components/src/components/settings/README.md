@@ -268,7 +268,10 @@ entry made from each template is the one shown as that service.
   local probe first, then offline, then machines the viewer does not own
   (`identity_unverified`), then the published row. "Available" needs a tool
   listing observed within 24 hours (`stale` after that); a sign-in alone reads
-  "signed in", and a machine without `mcpToolDiscovery` reads "unsupported".
+  "signed in", and a machine that publishes no observations (no
+  `mcpToolDiscovery`, which includes today's Rust daemon) reads "status not
+  reported" with its registered version. No capability proves a daemon cannot
+  mount MCP, so no state claims it.
   Only "needs sign-in", "expired" and "connection failed" count as blocking.
 - `useMcpTargetAvailability` evaluates the same rule for a composer's or
   Schedule's execution machine. The "+" menu names that machine and reports
@@ -277,7 +280,11 @@ entry made from each template is the one shown as that service.
   continuing without those servers, or continuing anyway. Unknown states never
   prompt.
 - Sign-in runs only on the local machine through local RPC. Another machine shows
-  the `lody mcp auth` command to run there; why there is no remote sign-in yet is in
+  `lody mcp auth login|token <entry> --workspace <id>` only when it advertises
+  `mcpLocalAuthentication` v2 (the Node CLI release that added the command), the
+  entry is HTTP, and both ids are plain `[A-Za-z0-9._-]`; otherwise the row says
+  that machine has to sign in on itself and that a sign-in here does not reach it.
+  Why there is no remote sign-in yet is in
   the [remote authorization proposal](../../../../../.agents/notes/proposed/architecture/2026-12-17-mcp-remote-machine-authorization.md).
 - `use-local-mcp-probes.ts` owns those daemon replies. They are keyed by entry
   and connection fingerprint, so editing a connection starts from nothing, and

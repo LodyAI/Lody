@@ -174,39 +174,52 @@ export function McpMachineSummary({ machines }: { machines: readonly McpMachineS
   );
 }
 
+/** Remote states in which signing that machine in is the next step. */
+const SIGN_IN_STATES: ReadonlySet<McpAvailability> = new Set([
+  'needs_sign_in',
+  'expired',
+  'unchecked',
+  'stale',
+  'signed_in',
+]);
+
 /**
  * Every machine of the viewer's that could run this service: its name, whether
  * it is this machine, its state with the evidence behind it, and what can be
  * done about it from here. Signing in on this machine happens in the section
  * below; another machine signs in on itself, because its credentials must
- * never leave it.
+ * never leave it. A command is shown only when that machine's daemon is known
+ * to accept it; otherwise the row says where sign-in has to happen.
  */
 export function McpMachineAccessList({
-  serverId,
   machines,
   signIn,
 }: {
-  serverId: string;
   machines: readonly McpMachineState[];
   /** Whether the service needs a sign-in or token at all. */
   signIn?: 'oauth' | 'token';
 }) {
   const { t } = useTranslation();
   if (machines.length === 0) return null;
-  const command = signIn
-    ? `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${serverId}`
-    : undefined;
+  const localName = machines.find((machine) => machine.local)?.name;
   return (
     <Section title={t('settings.mcp.access.title')} hint={t('settings.mcp.access.hint')}>
       <ul {...stylex.props(styles.list)} aria-label={t('settings.mcp.access.title')}>
         {machines.map((machine, index) => {
-          const remoteSignIn =
-            command &&
-            !machine.local &&
-            (machine.state === 'needs_sign_in' ||
-              machine.state === 'expired' ||
-              machine.state === 'unchecked' ||
-              machine.state === 'stale');
+          const remoteNeedsSignIn =
+            Boolean(signIn) && !machine.local && SIGN_IN_STATES.has(machine.state);
+          const command = remoteNeedsSignIn ? machine.signInCommand : undefined;
+          const remoteOnly =
+            Boolean(signIn) && !machine.local && machine.state !== 'available' && !command;
+          const reason =
+            machine.state === 'not_reported'
+              ? machine.version
+                ? t('settings.mcp.access.reason.not_reported_version', {
+                    machine: machine.name,
+                    version: machine.version,
+                  })
+                : t('settings.mcp.access.reason.not_reported', { machine: machine.name })
+              : t(`settings.mcp.access.reason.${machine.state}`, { machine: machine.name });
           return (
             <li
               key={machine.id}
@@ -225,14 +238,27 @@ export function McpMachineAccessList({
                 </span>
               </div>
               <p {...stylex.props(styles.reason)}>
-                {t(`settings.mcp.access.reason.${machine.state}`, { machine: machine.name })}
+                {reason}
                 {machine.local && signIn && machine.state !== 'available'
                   ? ` ${t('settings.mcp.access.signInHere')}`
                   : ''}
               </p>
-              {remoteSignIn ? (
+              {remoteOnly ? (
+                <p {...stylex.props(styles.note)} data-mcp-remote-sign-in="none">
+                  {t(
+                    remoteNeedsSignIn
+                      ? 'settings.mcp.access.remoteNoCommand'
+                      : 'settings.mcp.access.remoteOnly',
+                    {
+                      machine: machine.name,
+                      local: localName ?? t('settings.mcp.access.thisMachine'),
+                    }
+                  )}
+                </p>
+              ) : null}
+              {command ? (
                 <>
-                  <div {...stylex.props(styles.command)}>
+                  <div {...stylex.props(styles.command)} data-mcp-remote-sign-in="command">
                     <span {...stylex.props(styles.code)}>{command}</span>
                     <CopyButton
                       value={command}

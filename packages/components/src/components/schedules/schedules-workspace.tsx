@@ -1504,7 +1504,13 @@ function ScheduleEditor({
       const ids = [...effectiveMcpIds];
       const blocked = summarizeMcpSelection(mcpCatalog.servers, ids, mcpTarget.availability).issues;
       if (blocked.length > 0) {
-        setMcpAttentionRequest({ machineName: mcpTarget.machineName, issues: blocked, value, ids });
+        setMcpAttentionRequest({
+          machineName: mcpTarget.machineName,
+          remote: mcpTarget.remote,
+          issues: blocked,
+          value,
+          ids,
+        });
         return;
       }
     }

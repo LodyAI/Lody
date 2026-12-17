@@ -10,7 +10,9 @@ MCP settings now show per-machine availability, but sign-in still works only on
 the machine the window runs on: a user on a Mac who picked a service cannot
 authorize it for a remote machine (for example a cloud Rust daemon), and the
 Mac's OAuth tokens are not the remote machine's. Settings therefore show the
-`lody mcp auth login|token <entry>` command to run on that machine. This note
+`lody mcp auth login|token <entry> --workspace <id>` command to run on that
+machine, but only where that machine's daemon advertises the command (a Rust
+daemon does not). This note
 proposes a target-issued authorization flow that keeps credentials on the target,
 and lists what must be decided before it is built. Nothing here is implemented
 or verified.
@@ -53,11 +55,22 @@ sign-in state.
 ## Other gaps found
 
 - The Rust daemon advertises neither `mcpToolDiscovery` nor
-  `mcpLocalAuthentication` and publishes no `mcpReadiness` rows, so its machines
-  read "unsupported" until it does.
-- A turn whose selected server failed to mount (for example an unverified synced
-  turn) is not shown in the conversation; the send prompt only covers states
-  known before sending.
+  `mcpLocalAuthentication`, publishes no `mcpReadiness` rows and has no
+  `lody mcp auth` command, so its machines read "status not reported" with no
+  sign-in command, and a schedule on it cannot carry an explicit MCP selection
+  (`schedules` v3). It does mount selected servers with its own local
+  credentials (`apps/cli-rs/crates/runtime/src/mcp_mounts.rs`).
+- There is no structured, per-turn "selected but not mounted" signal. The Node
+  CLI writes an `agent_warning` notice with `source: 'configWarning'` when a
+  selected server cannot be resolved or prepared at ACP session start; its text
+  is English prose (`formatMcpResolutionProblem`), carries no machine-readable
+  server id or reason, and covers session establishment rather than each turn.
+  The Rust daemon only logs (`tracing::warn!`), including when an unverified
+  synced turn's selection is refused. The UI does not parse prose. Closing this
+  needs a structured notice written by both daemons, for example
+  `{ turnId, mcpServerId, reason }` with a closed reason set (sign-in required,
+  expired, unverified turn, missing environment variable, invalid connection,
+  unsupported transport, catalog unavailable) and no URL, header or value.
 - Agents cannot yet tell "off by default", "not selected" and "selected but not
   mounted" apart when asked which MCP servers they have.
 - "Identity unverified" is derived from machine ownership only; there is no

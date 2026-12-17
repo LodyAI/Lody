@@ -1749,6 +1749,7 @@ describe('SessionChatInputArea submission feedback', () => {
       const openSettings = vi.fn();
       const mcpAttention = {
         machineName: 'Tonbo',
+        remote: true,
         issuesFor: (ids: readonly McpServerId[]) =>
           ids.includes('search' as McpServerId)
             ? [{ serverId: 'search', serverName: 'PostHog', state: 'needs_sign_in' as const }]
@@ -1773,6 +1774,10 @@ describe('SessionChatInputArea submission feedback', () => {
       expect(submissions).toEqual([]);
       expect(document.body.textContent).toContain(
         'PostHog is selected, but Tonbo is not signed in.'
+      );
+      // Tonbo is another machine: a sign-in on this one would not reach it.
+      expect(document.querySelector('[data-mcp-remote-hint]')?.textContent).toBe(
+        'Sign-in has to happen on Tonbo; signing in on this machine does not make it available there.'
       );
       await choose('Cancel');
       expect(submissions).toEqual([]);

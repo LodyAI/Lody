@@ -30,6 +30,8 @@ const styles = stylex.create({
 
 export type McpSendAttentionRequest = {
   machineName: string;
+  /** The machine is not this one, so a sign-in made here would not reach it. */
+  remote?: boolean;
   issues: McpSelectionIssue[];
 };
 
@@ -94,6 +96,11 @@ export function McpSendAttentionDialog({
             </li>
           ))}
         </ul>
+        {request?.remote && request.issues.some((issue) => issue.state !== 'connection_failed') ? (
+          <p {...stylex.props(styles.kept)} data-mcp-remote-hint>
+            {t('session.mcp.attention.remoteHint', { machine: request.machineName })}
+          </p>
+        ) : null}
         <AlertDialog.Footer xstyle={styles.footer}>
           <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
           <Button

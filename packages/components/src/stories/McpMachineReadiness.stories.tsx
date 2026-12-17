@@ -1,7 +1,8 @@
 import type { Meta, StoryObj } from '@storybook/react';
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Provider, createStore } from 'jotai';
+import { Provider, createStore, useAtomValue } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import { ArrowUp } from 'lucide-react';
 import {
   OFFICIAL_MCP_TEMPLATES,
@@ -16,6 +17,7 @@ import {
   workspaceFlockKeys,
   type LodyPresenceInstanceId,
   type MachineId,
+  type AgentConfigMeta,
   type MachineMeta,
   type McpAuthenticationResult,
   type McpMachineReadiness,
@@ -48,6 +50,14 @@ import {
 } from '@/components/chat/mcp-send-attention';
 import { DesktopSettingsModal } from '@/components/settings/desktop-settings-modal';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
+import { useMcpTargetAvailability } from '@/hooks/use-mcp-target-availability';
+import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
+import { AttachmentAddMenu } from '@/components/chat/attachment-add-menu';
+import { ScheduleForm } from '@/components/schedules/schedule-view';
+import { buildScheduleMcpMenu } from '@/components/schedules/schedule-mcp-menu';
+import { collectScheduleSaveIssues } from '@/components/schedules/schedule-save-blockers';
+import { FieldIssueMark } from '@/components/schedules/schedule-field-issue-mark';
+import { DesktopMachineMenu } from '@/components/sessions/desktop-run-config-menu';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { RoutedStory, SettingsStoryProviders } from './settings-story-shell';
 
@@ -56,8 +66,15 @@ import { RoutedStory, SettingsStoryProviders } from './settings-story-shell';
  * boundary is synthetic: the workspace catalog and each machine's published
  * readiness are served from in-memory Flock rows, presence marks the Linux box
  * offline, and the local daemon answers status and tool listings for the Mac.
- * Settings, the composer's MCP menu, the selection hook and the send prompt are
- * the production components. No real account, credential or machine is used.
+ * Settings, the composer's MCP menu, the selection hook, the schedule editor's
+ * MCP menu and save rule, and the send prompt are the production components.
+ * No real account, credential or machine is used.
+ *
+ * Tonbo comes in two shapes. "Rust" is what a Rust daemon registers today: its
+ * exact protocol capabilities (no `mcpToolDiscovery`, no
+ * `mcpLocalAuthentication`, `schedules` v3) and no `mcpReadiness` rows. The
+ * "simulated" Tonbo is named "Tonbo（模拟）" and advertises the Node CLI's MCP
+ * capabilities, to show the states a reporting machine would produce.
  */
 
 const workspaceId = 'mcp-story-workspace' as WorkspaceId;
@@ -65,26 +82,90 @@ const viewerId = 'mcp-story-user';
 const MAC = 'mcp-story-mac' as MachineId;
 const TONBO = 'mcp-story-tonbo' as MachineId;
 const LINUX = 'mcp-story-linux' as MachineId;
-const capabilities = { mcpToolDiscovery: 1, mcpLocalAuthentication: 2, schedules: 4 };
-const machines: MachineMeta[] = [
-  { id: MAC, name: 'Mac', ownerUserId: viewerId, os: 'darwin', cliVersion: '1.0.0', sessions: [] },
-  {
-    id: TONBO,
-    name: 'Tonbo',
-    ownerUserId: viewerId,
-    os: 'linux',
-    cliVersion: '1.0.0',
-    sessions: [],
-  },
-  {
-    id: LINUX,
-    name: 'Linux 构建机',
-    ownerUserId: viewerId,
-    os: 'linux',
-    cliVersion: '1.0.0',
-    sessions: [],
-  },
-].map((machine) => ({ ...machine, protocolCapabilities: capabilities }));
+const nodeCapabilities = { mcpToolDiscovery: 1, mcpLocalAuthentication: 2, schedules: 4 };
+/** `default_machine_protocol_capabilities()` in apps/cli-rs/crates/engine/src/data_plane.rs. */
+const rustCapabilities = {
+  machineIdentityRestore: 1,
+  codeCollabAllChangesScope: 1,
+  codeCollabDiffBlobs: 1,
+  sessionLiveActivity: 1,
+  machineDiskStatus: 1,
+  managedDaemonUpdates: 1,
+  sessionInputWithdraw: 1,
+  verifiedSessionControl: 1,
+  sessionInputAcceptance: 1,
+  sessionInputDispatch: 1,
+  sessionHistory: 5,
+  sessionHistoryIncremental: 2,
+  sessionHistorySubscription: 1,
+  sessionCancelPolicy: 1,
+  projectFolderSelection: 1,
+  projectFileRoots: 1,
+  localProjectBranchListing: 1,
+  localProjectCreateDirectory: 1,
+  localProjectRemoval: 1,
+  localProjectFileSearch: 1,
+  localProjectSkillsFingerprint: 1,
+  localFileResources: 1,
+  sessionDirectoryListing: 1,
+  schedules: 3,
+  managedCloudSchedules: 1,
+  terminalNotifications: 1,
+  sessionCollaborationControl: 1,
+  acpCapabilityRefreshCache: 1,
+  acpModelOptionsRead: 1,
+  acpProtocolAuthentication: 2,
+  acpAuthenticationInteractions: 2,
+  acpAuthenticationMethodSelection: 1,
+  machineAgentConfig: 1,
+  sessionAgentSwitch: 1,
+  sessionTitleRegeneration: 1,
+};
+
+type TonboShape = 'rust' | 'simulated';
+
+function machinesFor(tonbo: TonboShape): MachineMeta[] {
+  const node = (machine: Omit<MachineMeta, 'protocolCapabilities'>): MachineMeta => ({
+    ...machine,
+    protocolCapabilities: nodeCapabilities,
+  });
+  return [
+    node({
+      id: MAC,
+      name: 'Mac',
+      ownerUserId: viewerId,
+      os: 'darwin',
+      cliVersion: '0.113.1',
+      sessions: [],
+    }),
+    tonbo === 'rust'
+      ? {
+          id: TONBO,
+          name: 'Tonbo',
+          ownerUserId: viewerId,
+          os: 'linux',
+          cliVersion: '0.1.0',
+          sessions: [],
+          protocolCapabilities: rustCapabilities,
+        }
+      : node({
+          id: TONBO,
+          name: 'Tonbo（模拟）',
+          ownerUserId: viewerId,
+          os: 'linux',
+          cliVersion: '0.113.1',
+          sessions: [],
+        }),
+    node({
+      id: LINUX,
+      name: 'Linux 构建机',
+      ownerUserId: viewerId,
+      os: 'linux',
+      cliVersion: '0.113.1',
+      sessions: [],
+    }),
+  ];
+}
 
 const template = (id: string) => {
   const found = OFFICIAL_MCP_TEMPLATES.find((entry) => entry.id === id);
@@ -167,7 +248,9 @@ const flockOf = (rows: Row[]) => ({
   version: () => ({}),
 });
 
-function readinessRows(machineId: MachineId, now: number): Row[] {
+function readinessRows(machineId: MachineId, now: number, tonbo: TonboShape): Row[] {
+  // A Rust daemon publishes no readiness rows at all.
+  if (machineId === TONBO && tonbo === 'rust') return [];
   return Object.entries(observations[machineId] ?? {}).flatMap(([serverId, observed]) => {
     const server = servers.find((candidate) => candidate.id === serverId);
     if (!server) return [];
@@ -182,7 +265,7 @@ function readinessRows(machineId: MachineId, now: number): Row[] {
   });
 }
 
-function createRuntime(now: number): WorkspaceRuntime {
+function createRuntime(now: number, tonbo: TonboShape): WorkspaceRuntime {
   const binding = {
     firstSyncedWithRemote: Promise.resolve(),
     getSyncState: () => 'synced',
@@ -198,11 +281,11 @@ function createRuntime(now: number): WorkspaceRuntime {
         }))
       ),
     ],
-    ...machines.map(
+    ...machinesFor(tonbo).map(
       (machine) =>
         [
           getMachineFlockDocId(workspaceId, machine.id),
-          flockOf(readinessRows(machine.id, now)),
+          flockOf(readinessRows(machine.id, now, tonbo)),
         ] as const
     ),
   ]);
@@ -242,13 +325,16 @@ function createRuntime(now: number): WorkspaceRuntime {
 function createFixtureStore({
   settingsServerId,
   settingsOpen,
+  tonbo,
 }: {
   settingsServerId?: McpServerId;
   settingsOpen: boolean;
+  tonbo: TonboShape;
 }) {
   const store = createStore();
   const now = getServerNow();
-  store.set(runtimeAtom, createRuntime(now));
+  const machines = machinesFor(tonbo);
+  store.set(runtimeAtom, createRuntime(now, tonbo));
   store.set(currentWorkspaceIdAtom, workspaceId);
   store.set(currentWorkspaceSlugAtom, 'lody');
   store.set(workspaceContentModeAtom, {
@@ -295,13 +381,15 @@ function createFixtureStore({
 function Fixture({
   settingsServerId,
   settingsOpen = false,
+  tonbo,
   children,
 }: {
   settingsServerId?: McpServerId;
   settingsOpen?: boolean;
+  tonbo: TonboShape;
   children: ReactNode;
 }) {
-  const [store] = useState(() => createFixtureStore({ settingsServerId, settingsOpen }));
+  const [store] = useState(() => createFixtureStore({ settingsServerId, settingsOpen, tonbo }));
   return (
     <SettingsStoryProviders multiMember>
       <RoutedStory>
@@ -342,7 +430,11 @@ function TonboComposer({ attentionOnMount = false }: { attentionOnMount?: boolea
   const send = (ids: readonly McpServerId[], acknowledged = false) => {
     const issues = selection.attention?.issuesFor(ids) ?? [];
     if (!acknowledged && issues.length > 0 && selection.attention) {
-      setRequest({ machineName: selection.attention.machineName, issues });
+      setRequest({
+        machineName: selection.attention.machineName,
+        remote: selection.attention.remote,
+        issues,
+      });
       return;
     }
     setSent(ids);
@@ -395,6 +487,91 @@ function TonboComposer({ attentionOnMount = false }: { attentionOnMount?: boolea
   );
 }
 
+const scheduleAgent = {
+  id: 'story-agent',
+  name: 'DeepSeek',
+  machineId: TONBO,
+} as unknown as AgentConfigMeta;
+
+/**
+ * The schedule editor's run box for a schedule that runs on Tonbo, built from
+ * the production pieces `schedules-workspace.tsx` composes: the "+" MCP menu
+ * (`buildScheduleMcpMenu` with the target's availability), the machine pill,
+ * and `collectScheduleSaveIssues`, whose marks appear beside the controls.
+ */
+function TonboSchedule() {
+  const { t } = useTranslation();
+  const tonbo = useAtomValue(getMachineMetaByIdAtomFamily(TONBO));
+  const target = useMcpTargetAvailability(servers, TONBO);
+  const [mcpServerIds, setMcpServerIds] = useState<McpServerId[] | undefined>([
+    posthog.id,
+    linear.id,
+  ] as McpServerId[]);
+  const mcpMenu = buildScheduleMcpMenu({
+    value: mcpServerIds,
+    onChange: setMcpServerIds,
+    servers,
+    defaultIds: [posthog.id, linear.id] as McpServerId[],
+    catalogLoaded: true,
+    catalogSynced: true,
+    onManageMcp: () => undefined,
+    ...(target ? { target } : {}),
+    t,
+  });
+  const issues = collectScheduleSaveIssues(
+    {
+      workspaceReady: true,
+      userId: viewerId,
+      agent: { agentConfigId: scheduleAgent.id } as never,
+      agentConfig: scheduleAgent,
+      machine: tonbo as never,
+      project: null,
+      machineLocalProjectIds: new Set(),
+      destination: { kind: 'new_session' },
+      ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+    },
+    t
+  );
+  const marks = (field: string) =>
+    issues.filter((issue) => issue.field === field).map((issue) => issue.message);
+  return (
+    <div {...stylex.props(layout.page)}>
+      <div {...stylex.props(layout.column)}>
+        <ScheduleForm
+          saving={false}
+          onSave={() => undefined}
+          timeZone="Asia/Shanghai"
+          clockName={tonbo?.name ?? 'Tonbo'}
+          issues={issues}
+          agentBar={() => (
+            <>
+              <AttachmentAddMenu isMobile={false} isLanding menuSide="bottom" mcp={mcpMenu} />
+              <FieldIssueMark messages={marks('mcp')} />
+            </>
+          )}
+          contextBar={() => (
+            <>
+              <DesktopMachineMenu
+                value={TONBO}
+                options={[{ value: TONBO, label: tonbo?.name ?? 'Tonbo' }]}
+                onChange={() => undefined}
+              />
+              <FieldIssueMark messages={marks('machine')} />
+            </>
+          )}
+          initial={{
+            title: '每日注册漏斗巡检',
+            prompt: '每个工作日早上检查昨天的注册漏斗，有异常就总结原因。',
+            trigger: { kind: 'cron', expression: '0 9 * * MON-FRI', timeZone: 'Asia/Shanghai' },
+            misfire: 'run_once',
+            overlap: 'queue_one',
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 const meta = {
   title: 'Settings/MCP machine readiness',
   parameters: { layout: 'fullscreen' },
@@ -403,38 +580,74 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** Settings → MCP: shared definitions, each with its state on Mac, Tonbo and the offline Linux box. */
+/** Settings → MCP with the simulated Tonbo, which reports MCP state like the Node CLI. */
 export const SettingsOverview: Story = {
   render: () => (
-    <Fixture settingsOpen>
+    <Fixture tonbo="simulated" settingsOpen>
       <DesktopSettingsModal />
     </Fixture>
   ),
 };
 
-/** PostHog's editor: which machine holds a sign-in, what that proves, and how Tonbo signs in. */
+/** PostHog's editor with the simulated Tonbo: a sign-in it reported missing, and its command. */
 export const PostHogMachines: Story = {
   render: () => (
-    <Fixture settingsOpen settingsServerId={posthog.id as McpServerId}>
+    <Fixture tonbo="simulated" settingsOpen settingsServerId={posthog.id as McpServerId}>
       <DesktopSettingsModal />
     </Fixture>
   ),
 };
 
-/** A Tonbo conversation's composer; open "+" → MCP to see the selection on Tonbo. */
+/** A simulated-Tonbo conversation's composer; open "+" → MCP to see the selection there. */
 export const ComposerOnTonbo: Story = {
   render: () => (
-    <Fixture>
+    <Fixture tonbo="simulated">
       <TonboComposer />
     </Fixture>
   ),
 };
 
-/** Send with PostHog selected while Tonbo has no PostHog sign-in. */
+/** Send with PostHog selected while the simulated Tonbo reported no PostHog sign-in. */
 export const SendAttentionOnTonbo: Story = {
   render: () => (
-    <Fixture>
+    <Fixture tonbo="simulated">
       <TonboComposer attentionOnMount />
+    </Fixture>
+  ),
+};
+
+/** Settings → MCP with Tonbo as a Rust daemon registers today: it reports no MCP state. */
+export const RustTonboSettingsOverview: Story = {
+  render: () => (
+    <Fixture tonbo="rust" settingsOpen>
+      <DesktopSettingsModal />
+    </Fixture>
+  ),
+};
+
+/** PostHog's editor with the Rust Tonbo: no state, no sign-in command, and why. */
+export const RustTonboPostHogMachines: Story = {
+  render: () => (
+    <Fixture tonbo="rust" settingsOpen settingsServerId={posthog.id as McpServerId}>
+      <DesktopSettingsModal />
+    </Fixture>
+  ),
+};
+
+/** The composer on the Rust Tonbo: nothing is confirmed available, and nothing blocks a send. */
+export const RustTonboComposer: Story = {
+  render: () => (
+    <Fixture tonbo="rust">
+      <TonboComposer />
+    </Fixture>
+  ),
+};
+
+/** A schedule that runs on the Rust Tonbo, with PostHog and Linear chosen explicitly. */
+export const RustTonboSchedule: Story = {
+  render: () => (
+    <Fixture tonbo="rust">
+      <TonboSchedule />
     </Fixture>
   ),
 };

@@ -2533,6 +2533,7 @@ export const SessionChatInputArea = memo(
           if (issues.length > 0) {
             setMcpAttentionRequest({
               machineName: mcpAttention.machineName,
+              remote: mcpAttention.remote,
               issues,
               options: { ...options, mcpServerIds },
             });

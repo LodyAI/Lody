@@ -24,6 +24,8 @@ import { summarizeMcpSelection, type McpSelectionIssue } from '@/components/sett
 /** What to tell the user before a send whose selection will not mount on its machine. */
 export type McpSendAttention = {
   machineName: string;
+  /** Sign-in has to happen on that machine; signing in here does not help it. */
+  remote: boolean;
   /** Selected entries the execution machine cannot use, with evidence; empty when none. */
   issuesFor: (ids: readonly McpServerId[]) => McpSelectionIssue[];
   openSettings: (serverId?: McpServerId) => void;
@@ -285,6 +287,7 @@ export function useSessionMcpSelection(
       target
         ? {
             machineName: target.machineName,
+            remote: target.remote,
             issuesFor: (ids) => summarizeMcpSelection(servers, ids, target.availability).issues,
             openSettings: openMcpSettings,
           }

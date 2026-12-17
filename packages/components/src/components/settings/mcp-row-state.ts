@@ -34,6 +34,14 @@ export type McpMachineState = {
   local?: boolean;
   /** Whether new sessions on this machine select this server by default. */
   defaultEnabled?: boolean;
+  /** The Lody version the machine registered, for explaining `not_reported`. */
+  version?: string;
+  /**
+   * The exact command that signs this machine in, when the machine's own
+   * daemon is known to accept it (`mcpRemoteSignInCommand`). Absent means no
+   * command can be offered, never that sign-in is unnecessary.
+   */
+  signInCommand?: string;
 };
 
 /** A sign-in the user can act on: missing, expired, or waiting for a client id. */
@@ -77,8 +85,13 @@ export function deriveMcpLocalState({
  * Whether one workspace MCP entry can be used on one execution machine, in the
  * words a person acts on. "available" is the only green state and requires that
  * this machine listed the entry's tools recently; holding credentials alone is
- * "signed_in". Unknown states (`unchecked`, `stale`, `unsupported`, `offline`)
- * never read as failures and never block a send.
+ * "signed_in". Unknown states (`unchecked`, `stale`, `not_reported`,
+ * `offline`) never read as failures and never block a send.
+ *
+ * `not_reported` is a machine that publishes no MCP observations at all (the
+ * Rust daemon today, or a Node CLI older than `mcpToolDiscovery`). It may well
+ * mount the entry; Lody just cannot see. No machine capability proves that a
+ * daemon cannot mount workspace MCP servers, so no state claims it.
  */
 export type McpAvailability =
   | 'available'
@@ -91,7 +104,7 @@ export type McpAvailability =
   | 'needs_sign_in'
   | 'expired'
   | 'identity_unverified'
-  | 'unsupported'
+  | 'not_reported'
   | 'connection_failed';
 
 /** A tool listing older than this no longer proves the entry works on that machine. */
@@ -165,18 +178,56 @@ export function deriveMcpAvailability(input: McpAvailabilityInput): McpAvailabil
       MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery
     )
   )
-    return 'unsupported';
+    return 'not_reported';
   return 'unchecked';
 }
 
-/** Whether a machine can be asked, from this window, to sign in to an entry. */
-export function machineSupportsMcpSignIn(
-  machine: MachineProtocolCapabilityCarrier | null | undefined
-): boolean {
-  return machineSupportsProtocolCapability(
-    machine,
-    MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication
-  );
+/**
+ * `lody mcp auth login|token` shipped in the Node CLI together with
+ * `mcpLocalAuthentication` v2 (#3584); a daemon advertising less, including
+ * every Rust daemon so far, has no such command.
+ */
+export const MCP_SIGN_IN_COMMAND_PROTOCOL_VERSION = 2;
+
+/**
+ * Catalog ids and workspace ids are written by other workspace members, so
+ * only a value that cannot change the meaning of a shell line is printed.
+ */
+const SHELL_SAFE_ARGUMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * The command a person runs on `machine` itself to sign that machine in, or
+ * undefined when Lody cannot show one that is known to work there: the daemon
+ * does not advertise the command's protocol, the entry is not an HTTP service
+ * (stdio tokens need an environment variable name only its author knows), or
+ * an id is not plainly safe to print. The workspace is named explicitly
+ * because that machine may be signed in to several.
+ */
+export function mcpRemoteSignInCommand({
+  machine,
+  serverId,
+  workspaceId,
+  transport,
+  signIn,
+}: {
+  machine: MachineProtocolCapabilityCarrier | null | undefined;
+  serverId: string;
+  workspaceId: string | undefined;
+  transport: 'http' | 'stdio' | undefined;
+  signIn: 'oauth' | 'token' | undefined;
+}): string | undefined {
+  if (!signIn || transport !== 'http' || !workspaceId) return undefined;
+  if (
+    !machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication,
+      MCP_SIGN_IN_COMMAND_PROTOCOL_VERSION
+    )
+  )
+    return undefined;
+  if (!SHELL_SAFE_ARGUMENT.test(serverId) || !SHELL_SAFE_ARGUMENT.test(workspaceId))
+    return undefined;
+  return `lody mcp auth ${signIn === 'token' ? 'token' : 'login'} ${serverId} --workspace ${workspaceId}`;
 }
 
 export type McpSelectionIssue = {
