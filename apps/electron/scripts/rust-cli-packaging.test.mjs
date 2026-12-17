@@ -14,6 +14,7 @@ import test from 'node:test'
 
 import { prepareAndVerifyPackagedRustCli } from './eb-after-pack.mjs'
 import {
+  assertLinuxGlibcFloor,
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
   resolveRustBuildTargets,
@@ -70,6 +71,28 @@ void test('resolveRustBuildTargets maps all CI Electron matrix targets and fails
     /Unsupported Electron build target/
   )
 })
+
+void test(
+  'assertLinuxGlibcFloor rejects a real ELF binary whose glibc requirement exceeds the floor',
+  { skip: process.platform !== 'linux' && 'readelf/ELF only on Linux' },
+  () => {
+    const binary = '/bin/sh'
+    const { glibc } = assertLinuxGlibcFloor(binary, { glibcFloor: '99', glibcxxFloor: '99' })
+    assert.match(glibc, /^2\.\d+$/)
+    assert.deepEqual(
+      assertLinuxGlibcFloor(binary, { glibcFloor: glibc, glibcxxFloor: '99' }).glibc,
+      glibc
+    )
+    const [major, minor] = glibc.split('.').map(Number)
+    assert.throws(
+      () =>
+        assertLinuxGlibcFloor(binary, { glibcFloor: `${major}.${minor - 1}`, glibcxxFloor: '99' }),
+      new RegExp(
+        `requires GLIBC_${glibc.replace('.', '\\.')}, above the Linux floor GLIBC_${major}\\.${minor - 1}`
+      )
+    )
+  }
+)
 
 void test('stageRustCliBinaryForTarget cleans stale binaries, enforces 0o755, and fails closed when required', () => {
   const root = makeTempDir('lody-rust-stage-')

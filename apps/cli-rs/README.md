@@ -31,6 +31,14 @@ build run `pnpm --dir apps/cli run build:rust-assets` first and build the Rust
 binary with `--features embedded-js` alone. Cargo-only developer builds can omit
 this feature and retain the external adapter layout.
 
+Release packaging (`apps/electron/scripts/rust-cli-packaging.mjs`) builds Linux
+binaries with `cargo zigbuild --target <triple>.2.28`, so they load on glibc 2.28
+hosts such as Debian 10, RHEL 8 and Ubuntu 20.04. A plain `cargo build` on a new
+distribution links that host's newer glibc symbols (GLIBC_2.38 on Ubuntu 24.04).
+Packaging fails when `readelf` reports a required GLIBC or GLIBCXX version above
+the floor. CI installs the pinned zig toolchain from
+`apps/electron/scripts/linux-zig-toolchain.txt`.
+
 On first use, Preview and Node-based built-ins share one verified Node distribution
 under `$LODY_DATA_DIR/runtimes/node/<archive-sha256>`. No system Node, TypeScript or
 npm is required. The host needs tar and initial download access. The public channel
