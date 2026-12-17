@@ -506,6 +506,17 @@ impl WorkspaceCatalogCoordinator {
         }
     }
 
+    /// Emits a workspace-scoped RuntimeContract event (`agentRolesChanged`, ...).
+    pub(crate) fn emit_workspace_event(&self, method: &str, payload: Value) {
+        self.emit_envelope(&lody_mobile_projection::RuntimeEventEnvelope::new(
+            self.current_gen(),
+            method,
+            Some(self.workspace_id.0.clone()),
+            Some(self.clock.now_epoch_ms().as_u64()),
+            payload,
+        ));
+    }
+
     fn emit_sync_error(&self, reason: SyncErrorReason, stream: &str) {
         let generation = self.current_gen();
         let now_ms = self.clock.now_epoch_ms().as_u64();

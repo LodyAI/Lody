@@ -80,6 +80,9 @@ pub(crate) async fn handle_runtime_call(
             catalog::handle_agent_providers(runtime, effective_workspace, params).await
         }
         "agentRoles" => catalog::handle_agent_roles(runtime, effective_workspace, params).await,
+        "agentProviderOperation" => {
+            catalog::handle_agent_provider_operation(runtime, effective_workspace, params).await
+        }
         "mcpCatalog" => catalog::handle_mcp_catalog(runtime, effective_workspace).await,
         // Session Subscriptions & Lifecycle (S2 + S4 tree ops)
         "openSession" => session::handle_open_session(runtime, effective_workspace, params).await,
@@ -489,4 +492,39 @@ pub(super) fn trimmed_str(val: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// One `local-project/control` request on the machine; unwraps the daemon's
+/// `{ ok, result }` envelope and surfaces its error.
+pub(crate) async fn project_control(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    mut request: Value,
+) -> PortResult<Value> {
+    request["machineId"] = Value::String(machine_id.to_string());
+    request["workspaceId"] = Value::String(ws.0.clone());
+    if request.get("requestedByUserId").is_none_or(Value::is_null) {
+        request["requestedByUserId"] = Value::String(require_user_id(runtime, None).await?);
+    }
+    let mut reply = best_effort_feature_rpc(
+        runtime,
+        ws,
+        machine_id,
+        "local-project/control",
+        serde_json::json!({ "request": request }),
+    )
+    .await?;
+    match reply.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(reply["result"].take()),
+        Some(false) => Err(PortError::new(
+            PortErrorKind::Unavailable,
+            reply["error"]["code"]
+                .as_str()
+                .or_else(|| reply["error"].as_str())
+                .unwrap_or("project_control_failed")
+                .to_string(),
+        )),
+        None => Ok(reply),
+    }
 }
