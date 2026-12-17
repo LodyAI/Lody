@@ -1,6 +1,23 @@
-use super::{
-    CloudCoordinator, CloudSessionRuntime, CloudSyncHandle, WorkingPresenceHeartbeatCallback,
-};
+use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
+use serde_json::Value;
+
+pub(super) type WorkingPresenceHeartbeatCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) fn is_working_session_presence_status(status: &Value) -> bool {
+    matches!(
+        status.get("type").and_then(Value::as_str),
+        Some("running" | "initializing")
+    )
+}
+
+pub(super) fn room_backoff_label(room: &lody_ports::DataPlaneRoom) -> String {
+    match room {
+        lody_ports::DataPlaneRoom::Meta => "meta".to_string(),
+        lody_ports::DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
+        lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
+        lody_ports::DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
+    }
+}
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
 use crate::cloud_monitor::CloudMachineMonitor;
@@ -397,6 +414,13 @@ impl RemoteSyncBridge for CloudSyncBridge {
 }
 
 impl CloudCoordinator {
+    pub(super) fn notify_working_presence_heartbeat(&self) {
+        let cb = self.on_working_presence_heartbeat.read().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     pub(super) fn e2ee_unlocked_workspace_ids(&self) -> Vec<String> {
         self.e2ee_provider
             .read()

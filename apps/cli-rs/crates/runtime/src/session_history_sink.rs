@@ -2244,6 +2244,7 @@ pub(crate) fn map_native_activity(activity: AcpNativeActivity) -> NativeSessionA
     match activity {
         AcpNativeActivity::Idle => NativeSessionActivity::Idle,
         AcpNativeActivity::Running => NativeSessionActivity::Running,
+        AcpNativeActivity::RequiresAction => NativeSessionActivity::RequiresAction,
         AcpNativeActivity::Background => NativeSessionActivity::Background,
     }
 }

@@ -411,6 +411,7 @@ impl AcpEventSink for ActorAcpSink {
                 let mapped_act = match activity {
                     AcpNativeActivity::Idle => NativeSessionActivity::Idle,
                     AcpNativeActivity::Running => NativeSessionActivity::Running,
+                    AcpNativeActivity::RequiresAction => NativeSessionActivity::RequiresAction,
                     AcpNativeActivity::Background => NativeSessionActivity::Background,
                 };
                 Some(KernelEvent::AgentNativeActivityUpdated {

@@ -1293,9 +1293,37 @@ pub(crate) fn map_idle_acp_event_to_kernel(
             text,
             observed_at_ms: now_ms,
         }),
+        AcpInboundEvent::ToolCallDetail {
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            meta,
+            locations,
+            tool_name,
+        } => Some(KernelEvent::AgentToolCallDetail {
+            generation,
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            meta,
+            locations,
+            tool_name,
+            observed_at_ms: now_ms,
+        }),
+        AcpInboundEvent::PlanUpdated { entries } => Some(KernelEvent::AgentPlanUpdated {
+            generation,
+            entries,
+            observed_at_ms: now_ms,
+        }),
         AcpInboundEvent::ToolStatus { .. }
-        | AcpInboundEvent::ToolCallDetail { .. }
-        | AcpInboundEvent::PlanUpdated { .. }
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }

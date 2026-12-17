@@ -1100,7 +1100,38 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     );
     assert!(during_native.len() >= 5);
 
-    // Native work finishes -> live state becomes idle, then 180s idle window expires with DELETE.
+    // Native work waiting on permission (`RequiresAction`) must release the active hold
+    // and enter the idle window rather than keeping the machine awake forever.
+    native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+        activity: lody_ports::AcpNativeActivity::RequiresAction,
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_native, "waiting").await;
+    hold.flush().await;
+
+    timers.advance_by(&hold, 179_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+    timers.advance_by(&hold, 1_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+
+    // Resuming native running work immediately re-acquires PUT, then finishing sleeps cleanly.
+    let count_after_native_wait_sleep = server.snapshot().len();
+    native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+        activity: lody_ports::AcpNativeActivity::Running,
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_native, "running").await;
+    hold.flush().await;
+    assert_eq!(server.snapshot().len(), count_after_native_wait_sleep + 1);
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+
     native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
         activity: lody_ports::AcpNativeActivity::Idle,
     });
@@ -1171,6 +1202,53 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
     assert_eq!(
         server.snapshot().last().map(|r| r.method.as_str()),
         Some("DELETE")
+    );
+
+    // --- Part 3: Late ToolCallDetail restores working state, and an early-failing next turn
+    //     (deleted agent config) restores idle_acp_pump so the hold still expires cleanly ---
+    let count_before_tool_late = server.snapshot().len();
+    late_sink.on_acp_event(AcpInboundEvent::ToolCallDetail {
+        tool_call_id: "tc-late-1".to_string(),
+        title: Some("Late background check".to_string()),
+        status: "in_progress".to_string(),
+        kind: Some("execute".to_string()),
+        raw_input: None,
+        raw_output: None,
+        content: None,
+        meta: None,
+        locations: Vec::new(),
+        tool_name: Some("bash".to_string()),
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "running").await;
+    hold.flush().await;
+    assert_eq!(server.snapshot().len(), count_before_tool_late + 1);
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+
+    // Dispatch a follow-up turn referencing a missing agent config -> execute_turn fails early.
+    let mut bad_turn = make_turn("turn-late-bad-cfg");
+    bad_turn.agent_config_id = Some("deleted-cfg-missing".to_string());
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid_late, bad_turn)
+            .expect("dispatch bad-cfg turn"),
+        "accepted"
+    );
+    // Allow the early-failing turn to run and reconcile_post_turn_idle_pump to restore the idle pump.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Advance past the 30s late-activity window: the restored idle pump must expire it and release the hold.
+    timers.advance_by(&hold, 30_000).await;
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    hold.flush().await;
+
+    timers.advance_by(&hold, 180_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE"),
+        "early-failing next turn must not leak out-of-turn Tonbo hold"
     );
 
     runtime.shutdown().await;

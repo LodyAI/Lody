@@ -3783,7 +3783,8 @@ export class SessionExecutionService {
     if (!session || !client || session.hasLiveAgentProcess?.() === false) return undefined;
     const readPending = (): 'running' | null => {
       try {
-        return client.getNativeWork() === 'running' ? 'running' : null;
+        const work = client.getNativeWork();
+        return work === 'running' || work === 'requires_action' ? 'running' : null;
       } catch (cause) {
         this.deps.logger.debug(
           `[${sessionId}] Native agent work unreadable at release: ${formatErrorMessage(cause)}`

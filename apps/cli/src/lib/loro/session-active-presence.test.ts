@@ -530,7 +530,29 @@ describe('Legacy entry ownership', () => {
       expect(requests.slice(countBeforeSubagentWait).every((r) => r.method === 'PUT')).toBe(true);
       expect(requests.length).toBeGreaterThan(countBeforeSubagentWait);
 
-      // 5. Native work finishes -> clears working presence, then expires after 10 minutes -> DELETE.
+      // 5. Post-turn native work waiting on permission (`requires_action`) publishes `requestPermission`
+      //    and MUST release the active hold instead of keeping the machine awake forever.
+      controller.native.setNativeWork(sessionId, 'requires_action');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+      await vi.advanceTimersByTimeAsync(598_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('PUT');
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await hold.flush();
+      expect(requests.at(-1)?.method).toBe('DELETE');
+
+      // Resuming native running work re-acquires PUT immediately, then finishing clears presence & sleeps after 10m.
+      const countAfterNativePermSleep = requests.length;
+      controller.native.setNativeWork(sessionId, 'running');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await hold.flush();
+      expect(entries.get(sessionId)).toEqual({ type: 'running' });
+      expect(requests.slice(countAfterNativePermSleep).map((r) => r.method)).toEqual(['PUT']);
+
       controller.native.setNativeWork(sessionId, null);
       await vi.advanceTimersByTimeAsync(1_000);
       await hold.flush();

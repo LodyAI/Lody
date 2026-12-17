@@ -588,37 +588,45 @@ export interface AgentClientOptions {
 }
 
 /** See {@link AgentClient.getNativeWork}. */
-export type NativeAgentWork = 'running' | 'background' | null;
+export type NativeAgentWork = 'running' | 'requires_action' | 'background' | null;
 
-const hasRunningBackgroundSubagent = (
+const classifyBackgroundSubagents = (
   background: readonly BackgroundEntityRef[],
   childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>,
   visited: Set<string>
-): boolean => {
+): 'running' | 'requires_action' | null => {
+  let requiresAction = false;
   for (const entry of background) {
     if (entry.kind !== 'subagent' || visited.has(entry.id)) continue;
     visited.add(entry.id);
     const child = childSnapshots.get(entry.id);
-    if (!child || child.state === 'running' || child.state === 'requires_action') {
-      return true;
+    if (!child || child.state === 'running') {
+      return 'running';
     }
-    if (hasRunningBackgroundSubagent(child.background, childSnapshots, visited)) {
-      return true;
+    if (child.state === 'requires_action') {
+      requiresAction = true;
+    }
+    const nested = classifyBackgroundSubagents(child.background, childSnapshots, visited);
+    if (nested === 'running') {
+      return 'running';
+    }
+    if (nested === 'requires_action') {
+      requiresAction = true;
     }
   }
-  return false;
+  return requiresAction ? 'requires_action' : null;
 };
 
 const deriveNativeWork = (
   snapshot: SessionActivitySnapshot,
   childSnapshots: ReadonlyMap<string, SessionActivitySnapshot>
 ): NativeAgentWork => {
-  if (
-    snapshot.state === 'running' ||
-    snapshot.state === 'requires_action' ||
-    hasRunningBackgroundSubagent(snapshot.background, childSnapshots, new Set())
-  ) {
+  const subagentState = classifyBackgroundSubagents(snapshot.background, childSnapshots, new Set());
+  if (snapshot.state === 'running' || subagentState === 'running') {
     return 'running';
+  }
+  if (snapshot.state === 'requires_action' || subagentState === 'requires_action') {
+    return 'requires_action';
   }
   return snapshot.background.length > 0 ? 'background' : null;
 };
