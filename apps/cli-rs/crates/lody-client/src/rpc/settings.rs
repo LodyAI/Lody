@@ -6,8 +6,9 @@ use lody_mobile_projection::s5::ops::plan_status_view_writes_with_sections;
 use lody_mobile_projection::{
     CatalogLabels, FlockRow, MachineSettingsParams, PlannedStatusViewWrite, ProjectSettingsParams,
     RemoteSetting, RemoteSettingKind, RemoteSettingsParams, RemoteSettingsResult,
-    ScheduleDetailParams, SchedulesParams, StatusViewCommandParams, StatusViewCommandResult,
-    build_mcp_catalog, doc_fields_from_meta, merge_workspace_catalog,
+    ScheduleCommandAction, ScheduleCommandParams, ScheduleDetailParams, SchedulesParams,
+    StatusViewCommandParams, StatusViewCommandResult, build_mcp_catalog, doc_fields_from_meta,
+    merge_workspace_catalog,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::ReadMode;
@@ -295,16 +296,149 @@ pub(super) async fn handle_schedule_detail(
 }
 
 pub(super) async fn handle_schedule_command(
-    _runtime: &LodyClientRuntime,
-    _effective_workspace: Option<WorkspaceId>,
-    _params: Value,
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
 ) -> PortResult<Value> {
-    // A draft is not a registry row. Writes require an owned definition, fingerprint,
-    // authorization and actor-bound tombstones from the shared schedule repository.
-    Err(PortError::new(
-        PortErrorKind::CapabilityUnavailable,
-        "unsupported_method: scheduleCommand",
-    ))
+    let p: ScheduleCommandParams = decode_params("scheduleCommand", params)?;
+    let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "schedule_invalid");
+    if !is_schedule_identifier(&p.schedule_id) || !is_schedule_identifier(&p.request_id) {
+        return Err(invalid());
+    }
+    let run = match p.action {
+        ScheduleCommandAction::Delete => false,
+        ScheduleCommandAction::Run => true,
+        // A definition change rewrites the per-schedule Loro document and its
+        // fingerprinted registry row; that repository is not ported to this client.
+        other => {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                format!("schedule_document_write_unavailable: {other:?}"),
+            ));
+        }
+    };
+    super::require_writable(runtime)?;
+    let actor = super::require_user_id(runtime, None).await?;
+    let ns = runtime.open_namespace(&ws).await?;
+    let registry = ns.flock(schedule_registry_flock_id(&ws));
+    let not_owner = || PortError::new(PortErrorKind::Forbidden, "schedule_not_owner");
+    // Tombstone always wins; the definition is retained for history.
+    if let Some(tomb) = registry_get(&registry, &["tombstone", &p.schedule_id]).await? {
+        if run || tomb["actorId"].as_str() != Some(actor.as_str()) {
+            return Err(if run {
+                PortError::new(PortErrorKind::NotFound, "schedule_not_found")
+            } else {
+                not_owner()
+            });
+        }
+        return encode_result("scheduleCommand", json!({ "scheduleId": p.schedule_id }));
+    }
+    let row = registry_get(&registry, &["schedule", &p.schedule_id])
+        .await?
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "schedule_not_found"))?;
+    if row["ownerId"].as_str() != Some(actor.as_str()) {
+        return Err(not_owner());
+    }
+    let now = now_epoch_ms(runtime);
+    let op = if run {
+        let request = json!({
+            "scheduleId": p.schedule_id, "actorId": actor, "manualRunId": p.request_id,
+            "activationId": row["activationId"], "requestedAt": now,
+        });
+        let key = ["manual", p.schedule_id.as_str(), p.request_id.as_str()];
+        if let Some(mut existing) = registry_get(&registry, &key).await? {
+            existing["requestedAt"] = json!(0);
+            let mut same = request.clone();
+            same["requestedAt"] = json!(0);
+            if existing != same {
+                return Err(PortError::new(PortErrorKind::Conflict, "schedule_conflict"));
+            }
+            return encode_result("scheduleCommand", json!({ "scheduleId": p.schedule_id }));
+        }
+        flock_put(&key, &request)?
+    } else {
+        flock_put(
+            &["tombstone", &p.schedule_id],
+            &json!({ "deletedAt": now, "actorId": actor }),
+        )?
+    };
+    registry
+        .batch(vec![op], None)
+        .await
+        .map_err(map_client_err)?;
+    encode_result("scheduleCommand", json!({ "scheduleId": p.schedule_id }))
+}
+
+async fn registry_get(
+    registry: &loro_repo_client::FlockHandle,
+    key: &[&str],
+) -> PortResult<Option<Value>> {
+    let row = registry
+        .get(flock_key(key), ReadMode::PullOnce)
+        .await
+        .map_err(map_client_err)?;
+    if row.found {
+        json_from_wire_value(WireValue(row.value)).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// `isScheduleIdentifier` in `protocol/schedules.ts`.
+fn is_schedule_identifier(id: &str) -> bool {
+    (1..=50).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn non_empty(s: &str) -> Option<&str> {
+    Some(s.trim()).filter(|s| !s.is_empty())
+}
+
+/// `decodeWorktreeConfig` in `runtime/project-settings.ts`.
+fn decode_worktree_config(raw: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for shell in ["bash", "powershell"] {
+        if let Some(script) = raw["scripts"][shell].as_str().filter(|s| !s.is_empty()) {
+            out.insert(shell.to_string(), json!(script));
+        }
+    }
+    if let Some(ms) = raw["timeoutMs"].as_f64().filter(|ms| *ms > 0.0) {
+        out.insert("timeoutMs".to_string(), json!(ms.trunc() as i64));
+    }
+    Value::Object(out)
+}
+
+/// `encodeWorktreeConfig` in `runtime/project-settings.ts`.
+fn encode_worktree_config(config: &Value) -> Value {
+    let mut scripts = serde_json::Map::new();
+    for shell in ["bash", "powershell"] {
+        if let Some(script) = config[shell].as_str().filter(|s| !s.trim().is_empty()) {
+            scripts.insert(shell.to_string(), json!(script));
+        }
+    }
+    let mut payload = json!({ "scripts": scripts });
+    if let Some(ms) = config["timeoutMs"].as_f64().filter(|ms| *ms > 0.0) {
+        payload["timeoutMs"] = json!(ms.trunc() as i64);
+    }
+    payload
+}
+
+async fn read_machine_os(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+) -> Option<String> {
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta())
+        .await
+        .ok()?;
+    let rows = map_to_flock_rows(&scan.rows);
+    doc_fields_from_meta(&rows, &format!("machine-{machine_id}"))
+        .into_iter()
+        .find(|(k, _)| k == "os")
+        .and_then(|(_, v)| v.as_str().map(ToOwned::to_owned))
 }
 
 async fn collect_machine_settings(
@@ -319,9 +453,11 @@ async fn collect_machine_settings(
     let presence_live = presence.state == lody_mobile_projection::MachinePresenceState::Live;
     let online_ids: BTreeSet<String> = presence.online_machine_ids.into_iter().collect();
 
+    // Only machines whose Meta existence flag is set: removal writes `["e", room] = false`.
     let mut machine_ids = BTreeSet::new();
     for row in &meta_rows {
-        if row.key.first().and_then(Value::as_str) == Some("m")
+        if row.key.first().and_then(Value::as_str) == Some("e")
+            && row.value == Some(Value::Bool(true))
             && let Some(doc_id) = row.key.get(1).and_then(Value::as_str)
             && let Some(mid) = doc_id.strip_prefix("machine-")
         {
@@ -479,16 +615,23 @@ pub(super) async fn handle_machine_settings(
             )
             .await?;
             let t0 = now_epoch_ms(runtime);
-            drop(
-                best_effort_feature_rpc(
-                    runtime,
-                    &ws,
-                    &machine_id,
-                    "machine/ping",
-                    json!({"requestId":crate::util::random_uuid_v4()?}),
-                )
-                .await?,
-            );
+            let reply = best_effort_feature_rpc(
+                runtime,
+                &ws,
+                &machine_id,
+                "machine/ping",
+                json!({"requestId":crate::util::random_uuid_v4()?}),
+            )
+            .await?;
+            if !(reply["pong"] == true || reply["message"] == "pong") {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    reply["error"]
+                        .as_str()
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or("machine_ping_failed"),
+                ));
+            }
             let elapsed = now_epoch_ms(runtime).saturating_sub(t0) as i64;
             collect_machine_settings(runtime, &ws, Some(elapsed)).await
         }
@@ -523,69 +666,63 @@ pub(super) async fn handle_project_settings(
     match p {
         ProjectSettingsParams::GetWorktree {
             workspace_id,
+            user_id,
             machine_id,
             local_project_id,
-            ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            let ns = runtime.open_namespace(&ws).await?;
-            let mf = ns.flock(machine_flock_id(&ws, &MachineId(machine_id)));
-            let row = mf
-                .get(
-                    flock_key(&["localProject", &local_project_id, "worktree"]),
-                    read_mode(runtime),
+            let mut phases = Vec::with_capacity(2);
+            for phase in ["setup", "cleanup"] {
+                let raw = super::project_control(
+                    runtime,
+                    &ws,
+                    &machine_id,
+                    json!({ "type": format!("local-project/get-worktree-{phase}"),
+                            "localProjectId": local_project_id,
+                            "requestedByUserId": non_empty(&user_id) }),
                 )
-                .await
-                .map_err(map_client_err)?;
-            let val = if row.found {
-                json_from_wire_value(WireValue(row.value))?
-            } else {
-                Value::Null
-            };
+                .await?;
+                phases.push(decode_worktree_config(&raw));
+            }
+            let os = read_machine_os(runtime, &ws, &machine_id).await;
+            let [setup, cleanup] = <[Value; 2]>::try_from(phases)
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "worktree phases"))?;
             Ok(json!({
                 "outcome": "worktree",
-                "shell": val.get("shell").and_then(Value::as_str).unwrap_or("bash"),
-                "setup": val.get("setup").cloned().unwrap_or_else(|| json!({})),
-                "cleanup": val.get("cleanup").cloned().unwrap_or_else(|| json!({})),
+                "shell": if os.as_deref() == Some("win32") { "powershell" } else { "bash" },
+                "setup": setup,
+                "cleanup": cleanup,
             }))
         }
         ProjectSettingsParams::SetWorktree {
             workspace_id,
+            user_id,
             machine_id,
             local_project_id,
             phase,
             config,
-            ..
         } => {
+            super::require_writable(runtime)?;
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            let ns = runtime.open_namespace(&ws).await?;
-            let mf = ns.flock(machine_flock_id(&ws, &MachineId(machine_id)));
-            let key = flock_key(&["localProject", &local_project_id, "worktree"]);
-            let cur = mf
-                .get(key.clone(), read_mode(runtime))
-                .await
-                .map_err(map_client_err)?;
-            let mut val = if cur.found {
-                json_from_wire_value(WireValue(cur.value))?
+            let phase = if phase == "cleanup" {
+                "cleanup"
             } else {
-                json!({ "shell": "bash", "setup": {}, "cleanup": {} })
+                "setup"
             };
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(phase.clone(), config.clone());
-            }
-            mf.batch(
-                vec![flock_put(
-                    &["localProject", &local_project_id, "worktree"],
-                    &val,
-                )?],
-                None,
+            let raw = super::project_control(
+                runtime,
+                &ws,
+                &machine_id,
+                json!({ "type": format!("local-project/set-worktree-{phase}"),
+                        "localProjectId": local_project_id,
+                        "config": encode_worktree_config(&config),
+                        "requestedByUserId": non_empty(&user_id) }),
             )
-            .await
-            .map_err(map_client_err)?;
+            .await?;
             Ok(json!({
                 "outcome": "worktreeSaved",
                 "phase": phase,
-                "config": config,
+                "config": decode_worktree_config(&raw),
             }))
         }
         ProjectSettingsParams::GetDefaultMcp {

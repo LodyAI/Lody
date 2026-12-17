@@ -147,7 +147,9 @@ pub(super) async fn handle_send_turn(
     .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
 
     let quotes = parsed.quotes.as_deref().unwrap_or(&[]);
-    let (composed_text, spans) = append_message_quotes(parsed.text.trim(), Vec::new(), quotes);
+    let expanded =
+        super::collab::expand_turn_references(runtime, &ws, &ns, parsed.text.trim()).await?;
+    let (composed_text, spans) = append_message_quotes(expanded.trim(), Vec::new(), quotes);
     if composed_text.is_empty() && attachments.is_empty() {
         return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
     }
@@ -1637,7 +1639,9 @@ pub(super) async fn handle_create_session(
     .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
 
     let quotes = parsed.quotes.clone().unwrap_or_default();
-    let (composed_text, spans) = append_message_quotes(&raw_prompt, Vec::new(), &quotes);
+    let expanded_prompt =
+        super::collab::expand_turn_references(runtime, &ws, &ns, &raw_prompt).await?;
+    let (composed_text, spans) = append_message_quotes(expanded_prompt.trim(), Vec::new(), &quotes);
     let has_initial_turn = !composed_text.is_empty() || !attachments.is_empty();
 
     let now_ms = now_epoch_ms(runtime);

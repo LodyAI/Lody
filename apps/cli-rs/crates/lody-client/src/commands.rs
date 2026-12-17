@@ -1077,21 +1077,27 @@ async fn execute_session(
                         )
                         .await
                         .map_err(crate::error::map_client_err)?;
-                    if let Some(created) = create_res.updates.first() {
-                        let _seal = roost
-                            .write_batch(
-                                vec![RoostBatchWrite::Seal {
-                                    turn_id_hex: created.turn_id_hex.clone(),
-                                    expected_next_seq: created.seq,
-                                }],
-                                RoostWriteBatchOpts {
-                                    writer_seed_b64,
-                                    ..RoostWriteBatchOpts::default()
-                                },
-                            )
-                            .await
-                            .map_err(crate::error::map_client_err)?;
-                    }
+                    // The machine reads only sealed responses, and `seq` names the
+                    // create's own update, so the seal is the next one.
+                    let created = create_res.updates.first().ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            "roost permission write returned no turn",
+                        )
+                    })?;
+                    roost
+                        .write_batch(
+                            vec![RoostBatchWrite::Seal {
+                                turn_id_hex: created.turn_id_hex.clone(),
+                                expected_next_seq: created.seq.saturating_add(1),
+                            }],
+                            RoostWriteBatchOpts {
+                                writer_seed_b64,
+                                ..RoostWriteBatchOpts::default()
+                            },
+                        )
+                        .await
+                        .map_err(crate::error::map_client_err)?;
                     create_res.tx_id
                 }
                 Err(err) => return Err(err),
