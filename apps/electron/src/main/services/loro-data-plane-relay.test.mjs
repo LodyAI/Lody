@@ -368,3 +368,378 @@ void test('unicasts peer-addressed server frames to the owning sender and broadc
   )
   relay.destroy()
 })
+
+function createEmitterSender({ onSend, mainFrame } = {}) {
+  const emitter = new EventEmitter()
+  const statuses = []
+  const events = []
+  let destroyed = false
+  let sendCalls = 0
+  const sender = {
+    statuses,
+    events,
+    get sendCalls() {
+      return sendCalls
+    },
+    setDestroyed(value) {
+      destroyed = value
+    },
+    isDestroyed: () => destroyed,
+    ...(mainFrame !== undefined ? { mainFrame } : {}),
+    send: (channel, value) => {
+      sendCalls += 1
+      onSend?.(channel, value, sender)
+      if (channel === 'loro.status') statuses.push(value)
+      else events.push({ channel, value })
+    },
+    once: (name, fn) => emitter.once(name, fn),
+    on: (name, fn) => emitter.on(name, fn),
+    off: (name, fn) => emitter.off(name, fn),
+    listenerCount: (name) => emitter.listenerCount(name),
+    emit: (name, ...args) => emitter.emit(name, ...args)
+  }
+  return sender
+}
+
+void test('contains renderer disposal during loro.status disconnect broadcast, keeps healthy windows, and redials', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sockets = []
+  const relay = new LoroDataPlaneRelay(
+    () => ({ socketPath: '/unused/local-data-plane.sock', token: 'a'.repeat(64) }),
+    () => {
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
+
+  const disposing = createEmitterSender({
+    onSend: (channel, value) => {
+      if (channel === 'loro.status' && value === false && disposing.sendCalls > 1) {
+        throw new Error('Object has been destroyed')
+      }
+    }
+  })
+  const frameDisposing = createEmitterSender({
+    onSend: (channel, value) => {
+      if (channel === 'loro.status' && value === false && frameDisposing.sendCalls > 1) {
+        throw new Error('Render frame was disposed before WebFrameMain could be accessed')
+      }
+    }
+  })
+  const healthy = createEmitterSender()
+
+  relay.attachSender(disposing)
+  relay.attachSender(frameDisposing)
+  relay.attachSender(healthy)
+  sockets[0].emit('connect')
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  assert.equal(relay.isConnected(), true)
+
+  const errors = []
+  t.mock.method(console, 'error', (...args) => errors.push(args))
+  sockets[0].emit('close')
+
+  assert.equal(relay.isConnected(), false)
+  assert.deepEqual(healthy.statuses, [false, true, false])
+  assert.equal(disposing.listenerCount('destroyed'), 0)
+  assert.equal(disposing.listenerCount('did-navigate'), 0)
+  assert.equal(disposing.listenerCount('render-process-gone'), 0)
+  assert.equal(frameDisposing.listenerCount('destroyed'), 0)
+  assert.deepEqual(errors, [])
+
+  const disposingCallsAfterClose = disposing.sendCalls
+  const frameCallsAfterClose = frameDisposing.sendCalls
+
+  t.mock.timers.tick(1_000)
+  assert.equal(sockets.length, 2)
+  sockets[1].emit('connect')
+  sockets[1].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  assert.equal(relay.isConnected(), true)
+  assert.deepEqual(healthy.statuses, [false, true, false, true])
+  assert.equal(disposing.sendCalls, disposingCallsAfterClose)
+  assert.equal(frameDisposing.sendCalls, frameCallsAfterClose)
+
+  relay.send({ type: 'ping', protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION }, healthy)
+  await settle()
+  assert.equal(sockets[1].writes.at(-1)?.type, 'ping')
+  sockets[1].emit(
+    'data',
+    Buffer.from(
+      `${JSON.stringify({ type: 'pong', protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION })}\n`
+    )
+  )
+  assert.equal(relay.isConnected(), true)
+  relay.destroy()
+})
+
+void test('isolates disposal during loro.event unicast and broadcast, detaching peers without leaking unicast frames', async () => {
+  const sockets = []
+  const relay = new LoroDataPlaneRelay(
+    () => ({ socketPath: '/unused/local-data-plane.sock', token: 'a'.repeat(64) }),
+    () => {
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
+
+  const unicastDisposing = createEmitterSender({
+    onSend: (channel) => {
+      if (channel === 'loro.event') {
+        throw new Error('Object has been destroyed')
+      }
+    }
+  })
+  const mainFrameDead = createEmitterSender({
+    mainFrame: { isDestroyed: () => true },
+    onSend: (channel) => {
+      if (channel === 'loro.event') {
+        throw new Error('opaque ipc failure')
+      }
+    }
+  })
+  const healthy = createEmitterSender()
+
+  relay.attachSender(unicastDisposing)
+  relay.attachSender(mainFrameDead)
+  relay.attachSender(healthy)
+  sockets[0].emit('connect')
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  await settle()
+
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-dead'
+    },
+    unicastDisposing
+  )
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-frame'
+    },
+    mainFrameDead
+  )
+  await settle()
+
+  const peerFrame = {
+    type: 'room-status',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+    workspaceId: 'ws-1',
+    peerId: 'peer-dead',
+    room: { scope: 'meta' },
+    status: 'joined'
+  }
+  const broadcastFrame = {
+    type: 'presence',
+    protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+    workspaceId: 'ws-1',
+    dataBase64: 'AA=='
+  }
+  sockets[0].emit(
+    'data',
+    Buffer.from(`${JSON.stringify(peerFrame)}\n${JSON.stringify(broadcastFrame)}\n`)
+  )
+  await settle()
+
+  assert.deepEqual(
+    healthy.events.map((entry) => entry.value.type),
+    ['presence']
+  )
+  const detachedPeers = sockets[0].writes
+    .filter((frame) => frame.type === 'detach')
+    .map((frame) => frame.peerId)
+  assert.deepEqual(detachedPeers, ['peer-dead', 'peer-frame'])
+  assert.equal(unicastDisposing.listenerCount('destroyed'), 0)
+  assert.equal(mainFrameDead.listenerCount('destroyed'), 0)
+  relay.destroy()
+})
+
+void test('handles attachSender disposal, render-process-gone peer cleanup, reload re-attach, and non-disposal send errors', async (t) => {
+  const sockets = []
+  const relay = new LoroDataPlaneRelay(
+    () => ({ socketPath: '/unused/local-data-plane.sock', token: 'a'.repeat(64) }),
+    () => {
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
+
+  const deadOnAttach = createEmitterSender({
+    onSend: () => {
+      throw new Error('Object has been destroyed')
+    }
+  })
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-never'
+    },
+    deadOnAttach
+  )
+  assert.equal(sockets.length, 0)
+  assert.equal(deadOnAttach.listenerCount('destroyed'), 0)
+
+  let failUnexpected = false
+  const flaky = createEmitterSender({
+    onSend: (channel) => {
+      if (failUnexpected && channel === 'loro.event') {
+        throw new Error('An object could not be cloned')
+      }
+    }
+  })
+  const healthy = createEmitterSender()
+
+  relay.attachSender(flaky)
+  relay.attachSender(healthy)
+  sockets[0].emit('connect')
+  sockets[0].emit('data', Buffer.from('{"type":"authenticated"}\n'))
+  await settle()
+
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-live'
+    },
+    healthy
+  )
+  await settle()
+  healthy.emit('render-process-gone')
+  assert.equal(sockets[0].writes.at(-1)?.type, 'detach')
+  assert.equal(sockets[0].writes.at(-1)?.peerId, 'peer-live')
+
+  const errors = []
+  t.mock.method(console, 'error', (...args) => errors.push(args))
+  failUnexpected = true
+  sockets[0].emit(
+    'data',
+    Buffer.from(
+      `${JSON.stringify({
+        type: 'presence',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: 'ws-1',
+        dataBase64: 'AA=='
+      })}\n`
+    )
+  )
+  assert.equal(errors.length, 1)
+  assert.match(String(errors[0][0]), /loro\.event/)
+  assert.equal(healthy.events.length, 1)
+  assert.equal(flaky.listenerCount('destroyed'), 1)
+
+  failUnexpected = false
+  flaky.setDestroyed(true)
+  sockets[0].emit(
+    'data',
+    Buffer.from(
+      `${JSON.stringify({
+        type: 'presence',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        workspaceId: 'ws-1',
+        dataBase64: 'AA=='
+      })}\n`
+    )
+  )
+  assert.equal(flaky.listenerCount('destroyed'), 0)
+  flaky.setDestroyed(false)
+  relay.attachSender(flaky)
+  assert.equal(flaky.listenerCount('destroyed'), 1)
+  assert.equal(flaky.listenerCount('did-navigate'), 1)
+  assert.equal(flaky.listenerCount('render-process-gone'), 1)
+
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-flaky-before-destroy'
+    },
+    flaky
+  )
+  await settle()
+  flaky.setDestroyed(true)
+  relay.send(
+    {
+      type: 'subscribe',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId: 'ws-1',
+      peerId: 'peer-flaky-after-destroy'
+    },
+    flaky
+  )
+  await settle()
+  assert.equal(flaky.listenerCount('destroyed'), 0)
+  assert.equal(sockets[0].writes.at(-1)?.type, 'detach')
+  assert.equal(sockets[0].writes.at(-1)?.peerId, 'peer-flaky-before-destroy')
+  assert.equal(
+    sockets[0].writes.some(
+      (frame) => frame.type === 'subscribe' && frame.peerId === 'peer-flaky-after-destroy'
+    ),
+    false
+  )
+
+  relay.destroy()
+  assert.equal(healthy.listenerCount('destroyed'), 0)
+  assert.equal(flaky.listenerCount('destroyed'), 0)
+})
+
+void test('TerminalRelay isolates disposed senders and logs non-disposal errors without blocking healthy windows', async (t) => {
+  const sockets = []
+  const relay = new TerminalRelay('/unused/terminal.sock', () => {
+    const socket = createControlledSocket()
+    sockets.push(socket)
+    return socket
+  })
+
+  const disposing = createEmitterSender({
+    onSend: () => {
+      throw new Error('Object has been destroyed')
+    }
+  })
+  const failing = createEmitterSender({
+    onSend: () => {
+      throw new Error('An object could not be cloned')
+    }
+  })
+  const healthy = createEmitterSender()
+
+  relay.send({ type: 'attach', terminalId: 'term-1' }, disposing)
+  relay.send({ type: 'attach', terminalId: 'term-1' }, failing)
+  relay.send({ type: 'attach', terminalId: 'term-1' }, healthy)
+  sockets[0].emit('connect')
+  await settle()
+
+  const errors = []
+  t.mock.method(console, 'error', (...args) => errors.push(args))
+  const frame = `${JSON.stringify({ type: 'data', terminalId: 'term-1', data: 'ok' })}\n`
+  sockets[0].emit('data', Buffer.from(frame))
+
+  assert.deepEqual(
+    healthy.events.map((entry) => entry.value.type),
+    ['data']
+  )
+  assert.equal(disposing.listenerCount('destroyed'), 0)
+  assert.equal(errors.length, 1)
+  assert.match(String(errors[0][0]), /terminal\.event/)
+
+  const disposingCalls = disposing.sendCalls
+  sockets[0].emit('data', Buffer.from(frame))
+  assert.deepEqual(
+    healthy.events.map((entry) => entry.value.type),
+    ['data', 'data']
+  )
+  assert.equal(disposing.sendCalls, disposingCalls)
+  relay.destroy()
+  assert.equal(healthy.listenerCount('destroyed'), 0)
+})

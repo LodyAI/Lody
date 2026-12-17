@@ -483,6 +483,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
       './system-proxy-env': {},
       '../desktop-log': {},
       '../desktop-log-core': {},
+      '../utils': await import('../utils.ts'),
       './desktop-execution-host': {},
       './local-session-control-budget': {}
     },
@@ -534,6 +535,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
     './system-proxy-env': {},
     '../desktop-log': {},
     '../desktop-log-core': {},
+    '../utils': await import('../utils.ts'),
     './desktop-execution-host': {},
     './local-session-control-budget': {}
   })
