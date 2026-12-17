@@ -27,8 +27,7 @@ import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
 import { findTodayLinks, todayEmbedFor } from './today-links';
 import {
-  TodayCodeFrame,
-  TodayCodeView,
+  TodayCodeBlock,
   TodayTableView,
   todayCodeEditorProps,
   type TodayTableEditing,
@@ -1080,20 +1079,24 @@ const TodayRow = memo(function TodayRow(props: {
         {active && controller ? (
           <>
             {block?.kind === 'code' ? (
-              <div {...stylex.props(styles.body)}>
-                <TodayCodeFrame code={node?.text ?? ''} lang={block.lang}>
-                  <div
-                    key="editor"
-                    ref={controller.attachRoot}
-                    contentEditable
-                    suppressContentEditableWarning
-                    spellCheck={false}
-                    role="textbox"
-                    aria-multiline
-                    data-today-code-editor=""
-                    {...todayCodeEditorProps()}
-                  />
-                </TodayCodeFrame>
+              <div {...stylex.props(styles.text, styles.mobileText)}>
+                <TodayCodeBlock
+                  code={node?.text ?? ''}
+                  lang={block.lang}
+                  editor={
+                    <div
+                      key="editor"
+                      ref={controller.attachRoot}
+                      contentEditable
+                      suppressContentEditableWarning
+                      spellCheck={false}
+                      role="textbox"
+                      aria-multiline
+                      data-today-code-editor=""
+                      {...todayCodeEditorProps()}
+                    />
+                  }
+                />
               </div>
             ) : (
               <div
@@ -1137,7 +1140,7 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             {node && block?.kind === 'code' ? (
-              <TodayCodeView code={node.text} lang={block.lang} />
+              <TodayCodeBlock code={node.text} lang={block.lang} />
             ) : node && block?.kind === 'table' ? (
               <TodayTableView text={node.text} />
             ) : node ? (
@@ -1293,9 +1296,15 @@ const TodayRow = memo(function TodayRow(props: {
         {active && controller ? (
           <>
             {block?.kind === 'code' ? (
-              <TodayCodeFrame code={node?.text ?? ''} lang={block.lang} onLangChange={onLangChange}>
-                {editorElement}
-              </TodayCodeFrame>
+              // The static row's box, so focusing moves nothing.
+              <div {...stylex.props(styles.text)}>
+                <TodayCodeBlock
+                  code={node?.text ?? ''}
+                  lang={block.lang}
+                  onLangChange={onLangChange}
+                  editor={editorElement}
+                />
+              </div>
             ) : (
               editorElement
             )}
@@ -1336,7 +1345,7 @@ const TodayRow = memo(function TodayRow(props: {
             }}
           >
             {node && block?.kind === 'code' ? (
-              <TodayCodeView code={node.text} lang={block.lang} onLangChange={onLangChange} />
+              <TodayCodeBlock code={node.text} lang={block.lang} onLangChange={onLangChange} />
             ) : node && block?.kind === 'table' ? (
               <TodayTableView text={node.text} editing={tableEditing} />
             ) : node ? (

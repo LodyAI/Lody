@@ -62,7 +62,9 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
   validated via `@lody/shared`'s `parseTodayFocus` and forwarded through `useOpenToday`,
   `__root.tsx`, `today.tsx`, and `todayPinnedTargetAtom`.
 - Code and table nodes ([contract](../../../../../.agents/docs/today-rich-nodes.md)) render as static
-  rows like any other node; only the code node being edited mounts the one editor, inside the same frame.
+  rows like any other node; only the code node being edited mounts the one editor, laid transparent over the
+  same highlighted lines in one grid cell and scroller (`TodayCodeBlock`), so editing keeps the
+  colours and changes no size; an IME preedit shows the editor's own glyphs until it commits.
   A table is never edited as text: activating the node selects it, and a cell edits in place in
   `TodayTableView`, its editor overlaying the cell at the same geometry, every cell write and
   row/column action being one `TodayOutline.editTable` call inside `undo.structural`. Text never

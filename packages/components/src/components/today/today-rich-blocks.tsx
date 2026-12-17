@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { MoreHorizontal } from 'lucide-react';
+import { ChevronDown, MoreHorizontal } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
 import { Textarea } from '@lody/ui/textarea';
@@ -15,7 +15,8 @@ import {
 import type { TodayTableCell } from './editor/today-editor-controller';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { useMarkdownCodeTokens } from '../ai-gui/markdown-code-highlight';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
+import { useMarkdownCodeTokens, type MarkdownCodeToken } from '../ai-gui/markdown-code-highlight';
 import { CodeBlockCopyButton, markdownCodeTokenStyle } from '../ai-gui/markdown-code-block';
 
 /**
@@ -28,62 +29,131 @@ import { CodeBlockCopyButton, markdownCodeTokenStyle } from '../ai-gui/markdown-
 /** Code longer than this folds to it until "Show all". */
 export const TODAY_CODE_FOLD_LINES = 20;
 
+const DARK =
+  ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+const CODE_LEADING = 'calc(var(--ui-font-size, 14px) * 21 / 14)';
+const HEADER_HEIGHT = 28;
+
 const styles = stylex.create({
+  /** The chat's code surface: a step off the page, a hairline edge, the chat block's radius. */
   frame: {
-    marginBlock: 2,
-    borderRadius: radius.medium,
-    backgroundColor: colors.wellBackground,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
+    position: 'relative',
     minWidth: 0,
     overflow: 'hidden',
+    borderRadius: radius.small,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: conversation.codeBorder,
+    backgroundColor: { default: conversation.codeFill, [DARK]: conversation.codeDarkFill },
+    color: conversation.codeText,
+    transitionProperty: 'border-color',
+    transitionDuration: '120ms',
+  },
+  /** Editing changes only the edge's colour, never a size. */
+  frameEditing: {
+    borderColor: `color-mix(in srgb, ${colors.accent} 55%, ${conversation.codeBorder})`,
   },
   header: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
-    paddingInline: space[2],
-    height: 26,
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    color: colors.tertiaryLabel,
+    height: HEADER_HEIGHT,
+    // The label's text lines up with the code below it.
+    paddingInlineStart: 6,
+    paddingInlineEnd: space[1],
     userSelect: 'none',
   },
-  lang: { fontFamily: 'var(--font-mono)' },
-  /** Shared by the static body and the editor so metrics match when the editor mounts. */
+  langButton: {
+    gap: 2,
+    paddingInline: 6,
+    fontFamily: 'var(--font-mono)',
+    fontSize: text.captionSize,
+    letterSpacing: '0.02em',
+  },
+  langText: { maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  langLabel: {
+    paddingInline: 8,
+    fontFamily: 'var(--font-mono)',
+    fontSize: text.captionSize,
+    letterSpacing: '0.02em',
+    color: conversation.codeMeta,
+  },
+  /** Copy shows on hover or while the block has focus; always on touch screens. */
+  copy: {
+    display: 'inline-flex',
+    opacity: {
+      default: 0,
+      ':is([data-today-code]:hover *, [data-today-code]:focus-within *, [data-editing] *)': 1,
+      '@media (hover: none)': 1,
+    },
+    transitionProperty: 'opacity',
+    transitionDuration: '120ms',
+  },
+  /** One scroller and one grid cell for the highlighted lines and the editor over them. */
+  scroll: {
+    display: 'grid',
+    gridTemplateColumns: 'minmax(100%, max-content)',
+    overflowX: 'auto',
+    overflowY: 'hidden',
+  },
+  scrollFolded: {
+    maskImage: `linear-gradient(to bottom, black calc(100% - 3 * ${CODE_LEADING}), transparent)`,
+  },
+  /** Shared by the highlighted lines and the editor: one metric, so they coincide. */
   code: {
+    gridArea: '1 / 1',
     display: 'block',
+    boxSizing: 'border-box',
+    minWidth: 0,
     margin: 0,
-    paddingInline: space[2],
-    paddingBottom: space[2],
+    paddingTop: 0,
+    paddingBottom: space[3],
+    paddingInline: space[3],
+    borderWidth: 0,
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
     fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    color: colors.label,
+    fontWeight: 400,
+    lineHeight: CODE_LEADING,
+    letterSpacing: 0,
     whiteSpace: 'pre',
     overflowWrap: 'normal',
-    overflowX: 'auto',
+    wordBreak: 'normal',
     tabSize: 2,
     cursor: 'text',
     outline: 'none',
+    backgroundColor: 'transparent',
   },
-  line: { display: 'block', minHeight: text.subheadlineLeading },
+  tokens: {
+    color: conversation.codeText,
+    visibility: { default: 'visible', ':is([data-composing] *)': 'hidden' },
+  },
+  /** The editor's own glyphs are invisible; its caret and selection show over the colours. */
+  editor: {
+    color: { default: 'transparent', ':is([data-composing] *)': conversation.codeText },
+    caretColor: colors.label,
+    overflow: 'visible',
+    '::selection': { backgroundColor: `color-mix(in srgb, ${colors.accent} 32%, transparent)` },
+  },
+  line: { display: 'block', minHeight: CODE_LEADING },
   fold: {
-    display: 'block',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
     width: '100%',
-    paddingBlock: space[1],
+    height: HEADER_HEIGHT,
+    marginTop: -8,
+    position: 'relative',
     borderWidth: 0,
-    borderTopWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
-    color: colors.secondaryLabel,
+    backgroundColor: 'transparent',
+    color: { default: conversation.codeMeta, ':hover': conversation.codeText },
     fontSize: text.captionSize,
     cursor: 'pointer',
   },
+  foldChevron: { transitionProperty: 'transform', transitionDuration: '120ms' },
+  foldChevronUp: { transform: 'rotate(180deg)' },
   tableScroll: { overflowX: 'auto', minWidth: 0, marginBlock: 2 },
   table: {
     borderCollapse: 'collapse',
@@ -132,28 +202,120 @@ const styles = stylex.create({
   },
 });
 
-/** The frame around a code block: language label and copy button above the code. */
-export function TodayCodeFrame(props: {
+/**
+ * A code block: a slim header (language at left, copy at right) over its
+ * highlighted lines. While the node is edited, `editor` (the one Lexical root)
+ * lies transparent over the same highlighted lines in the same grid cell and
+ * scroller, so focusing, typing and leaving never move a pixel and the code
+ * stays highlighted throughout. More than 20 lines fold until "Show all"
+ * (never while editing).
+ */
+export function TodayCodeBlock(props: {
   code: string;
   lang: string;
   /** Set when the language can be changed here (desktop/Web). */
   onLangChange?: (lang: string) => void;
-  children: ReactNode;
+  /** The editor root, while this node is being edited. */
+  editor?: ReactNode;
+  onPointerDown?: (event: React.PointerEvent<HTMLElement>) => void;
 }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const [composing, setComposing] = useState(false);
+  const lines = useSteadyCodeTokens(props.code, props.lang);
+  const editing = props.editor != null;
+  const foldable = !editing && lines.length > TODAY_CODE_FOLD_LINES;
+  const folded = foldable && !expanded;
+  const shown = folded ? lines.slice(0, TODAY_CODE_FOLD_LINES) : lines;
   return (
-    <div {...stylex.props(styles.frame)} data-today-code="">
+    <div
+      {...stylex.props(styles.frame, editing && styles.frameEditing)}
+      data-today-code=""
+      data-shiki-palette=""
+      data-editing={editing ? '' : undefined}
+    >
       <div {...stylex.props(styles.header)} contentEditable={false}>
         {props.onLangChange ? (
           <TodayCodeLangPicker lang={props.lang} onChange={props.onLangChange} />
         ) : (
-          <span {...stylex.props(styles.lang)}>{props.lang || 'text'}</span>
+          <span {...stylex.props(styles.langLabel)}>
+            {props.lang || t('today.code.plainText', 'Plain text')}
+          </span>
         )}
-        <CodeBlockCopyButton code={props.code} />
+        <span {...stylex.props(styles.copy)}>
+          <CodeBlockCopyButton code={props.code} />
+        </span>
       </div>
-      {props.children}
+      {/* An IME's preedit is not in the node text yet: the editor's own glyphs
+          show over hidden colours until the composition ends. */}
+      <div
+        {...stylex.props(styles.scroll, folded && styles.scrollFolded)}
+        data-composing={composing ? '' : undefined}
+        onCompositionStart={() => setComposing(true)}
+        onCompositionEnd={() => setComposing(false)}
+      >
+        <pre
+          {...stylex.props(styles.code, styles.tokens)}
+          dir="ltr"
+          aria-hidden={editing || undefined}
+          data-today-code-tokens=""
+          onPointerDown={props.onPointerDown}
+        >
+          {shown.map((line, index) => (
+            <span key={index} {...stylex.props(styles.line)}>
+              {line.map((token, tokenIndex) =>
+                token.content ? (
+                  <span key={tokenIndex} style={markdownCodeTokenStyle(token)}>
+                    {token.content}
+                  </span>
+                ) : null
+              )}
+              {index < shown.length - 1 ? '\n' : null}
+            </span>
+          ))}
+        </pre>
+        {props.editor}
+      </div>
+      {foldable ? (
+        <button
+          type="button"
+          {...stylex.props(styles.fold)}
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {folded
+            ? t('today.code.showAll', 'Show all {{count}} lines', { count: lines.length })
+            : t('today.code.showLess', 'Show less')}
+          <ChevronDown
+            size={12}
+            strokeWidth={2}
+            {...stylex.props(styles.foldChevron, !folded && styles.foldChevronUp)}
+          />
+        </button>
+      ) : null}
     </div>
   );
 }
+
+/**
+ * The chat highlighter's tokens, kept steady while typing: until the worker
+ * answers for the new text, a line whose text is unchanged keeps its previous
+ * colours instead of the whole block flashing back to plain text.
+ */
+function useSteadyCodeTokens(code: string, lang: string): MarkdownCodeToken[][] {
+  const lines = useMarkdownCodeTokens(code, lang, false);
+  const known = useRef(new Map<string, MarkdownCodeToken[]>());
+  return useMemo(() => {
+    const colored = lines.some((line) => line.some((token) => token.color || token.htmlStyle));
+    if (colored) {
+      known.current = new Map(lines.map((line) => [lineText(line), line]));
+      return lines;
+    }
+    return lines.map((line) => known.current.get(lineText(line)) ?? line);
+  }, [lines]);
+}
+
+const lineText = (line: MarkdownCodeToken[]) => line.map((token) => token.content).join('');
 
 /** Languages offered first; any other word can be typed. */
 export const TODAY_CODE_LANGS = [
@@ -184,98 +346,93 @@ export const TODAY_CODE_LANGS = [
 ] as const;
 
 /**
- * The code block's language: a combobox of common languages that also takes
- * any typed word; "Plain text" clears it. `''` is plain text.
+ * What the language list offers for a query: every language and "Plain text"
+ * (`''`) when empty; otherwise the matches, best first, then the typed word
+ * itself when no language is exactly it — so Enter on the first row always
+ * commits what was meant.
+ */
+export function todayCodeLangOptions(query: string): string[] {
+  const typed = normalizeTodayCodeLang(query);
+  if (!typed) return ['', ...TODAY_CODE_LANGS];
+  const matches = TODAY_CODE_LANGS.filter((lang) => lang.includes(typed)).sort(
+    (a, b) =>
+      Number(b === typed) - Number(a === typed) ||
+      Number(b.startsWith(typed)) - Number(a.startsWith(typed))
+  );
+  return matches[0] === typed ? matches : [...matches, typed];
+}
+
+/**
+ * The code block's language: a small muted `ts ⌄` in the header that opens a
+ * searchable list of common languages; any typed word is taken too, and
+ * "Plain text" clears it. Enter commits the highlighted (first) row.
  */
 function TodayCodeLangPicker(props: { lang: string; onChange: (lang: string) => void }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const typed = normalizeTodayCodeLang(query);
-  const items = useMemo(() => {
-    const matches = TODAY_CODE_LANGS.filter((lang) => lang.includes(typed));
-    const extra = typed && !TODAY_CODE_LANGS.includes(typed as never) ? [typed] : [];
-    return ['', ...extra, ...matches];
-  }, [typed]);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const items = useMemo(() => todayCodeLangOptions(query), [query]);
   const plain = t('today.code.plainText', 'Plain text');
   return (
-    <Combobox.Root
-      items={items}
-      filter={null}
-      value={props.lang}
-      inputValue={query}
-      onInputValueChange={(value: string) => setQuery(value)}
-      itemToStringLabel={(lang: string) => lang || plain}
-      onValueChange={(lang: string | null) => {
-        props.onChange(lang ?? '');
-        setQuery('');
-      }}
-    >
-      <Combobox.Button aria-label={t('today.code.language', 'Code language')} size="small" />
-      <Combobox.Content
-        search={
-          <Combobox.Search
-            aria-label={t('today.code.languageSearch', 'Language')}
-            placeholder={t('today.code.languageSearch', 'Language')}
-          />
-        }
+    <>
+      <Button
+        ref={anchor}
+        variant="ghost"
+        size="mini"
+        labelColor={conversation.codeMeta}
+        xstyle={styles.langButton}
+        aria-label={t('today.code.language', 'Code language')}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onPointerDown={(event) => event.preventDefault()}
+        onClick={() => setOpen((value) => !value)}
       >
-        {(lang: string) => (
-          <Combobox.Item key={lang || 'plain'} value={lang}>
-            {lang || plain}
-          </Combobox.Item>
-        )}
-      </Combobox.Content>
-    </Combobox.Root>
-  );
-}
-
-/** Style props of the code body, for the editor element mounted in its place. */
-export const todayCodeEditorProps = () => stylex.props(styles.code);
-
-/** A code block's highlighted text; more than 20 lines fold until "Show all". */
-export function TodayCodeView(props: {
-  code: string;
-  lang: string;
-  onLangChange?: (lang: string) => void;
-  onPointerDown?: (event: React.PointerEvent<HTMLElement>) => void;
-}) {
-  const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(false);
-  const lines = useMarkdownCodeTokens(props.code, props.lang, false);
-  const folded = !expanded && lines.length > TODAY_CODE_FOLD_LINES;
-  const shown = folded ? lines.slice(0, TODAY_CODE_FOLD_LINES) : lines;
-  return (
-    <TodayCodeFrame code={props.code} lang={props.lang} onLangChange={props.onLangChange}>
-      <pre {...stylex.props(styles.code)} dir="ltr" onPointerDown={props.onPointerDown}>
-        {shown.length === 0 ? <span {...stylex.props(styles.line)}>{'\u200b'}</span> : null}
-        {shown.map((line, index) => (
-          <span key={index} {...stylex.props(styles.line)}>
-            {line.length === 0 || (line.length === 1 && line[0]?.content === '')
-              ? null
-              : line.map((token, tokenIndex) => (
-                  <span key={tokenIndex} style={markdownCodeTokenStyle(token)}>
-                    {token.content}
-                  </span>
-                ))}
-            {index < shown.length - 1 ? '\n' : null}
-          </span>
-        ))}
-      </pre>
-      {lines.length > TODAY_CODE_FOLD_LINES ? (
-        <button
-          type="button"
-          {...stylex.props(styles.fold)}
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => setExpanded((value) => !value)}
+        <span {...stylex.props(styles.langText)}>{props.lang || plain}</span>
+        <ChevronDown size={12} strokeWidth={2} />
+      </Button>
+      <Combobox.Root
+        items={items}
+        filter={null}
+        open={open}
+        onOpenChange={(next: boolean) => {
+          setOpen(next);
+          if (!next) setQuery('');
+        }}
+        autoHighlight
+        value={props.lang}
+        inputValue={query}
+        onInputValueChange={(value: string) => setQuery(value)}
+        itemToStringLabel={(lang: string) => lang || plain}
+        onValueChange={(lang: string | null) => {
+          props.onChange(lang ?? '');
+          setQuery('');
+          setOpen(false);
+        }}
+      >
+        <Combobox.Content
+          anchor={anchor}
+          align="start"
+          search={
+            <Combobox.Search
+              aria-label={t('today.code.languageSearch', 'Language')}
+              placeholder={t('today.code.languageSearch', 'Language')}
+            />
+          }
         >
-          {folded
-            ? t('today.code.showAll', 'Show all {{count}} lines', { count: lines.length })
-            : t('today.code.showLess', 'Show less')}
-        </button>
-      ) : null}
-    </TodayCodeFrame>
+          {(lang: string) => (
+            <Combobox.Item key={lang || 'plain'} value={lang}>
+              {lang || plain}
+            </Combobox.Item>
+          )}
+        </Combobox.Content>
+      </Combobox.Root>
+    </>
   );
 }
+
+/** Style props of the editor root laid over a code block's highlighted lines. */
+export const todayCodeEditorProps = () => stylex.props(styles.code, styles.editor);
 
 const ALIGN: Record<NonNullable<TodayTableAlign>, 'left' | 'center' | 'right'> = {
   left: 'left',

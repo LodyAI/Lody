@@ -196,7 +196,8 @@ UniFFI.
 
 - Code: monospace, language label, copy button, horizontal scroll, no wrap; more than 20
   lines folds to 20 with "Show all". Syntax colouring where the platform already has a
-  highlighter (Web: the chat highlighter); none required on native.
+  highlighter (Web: the chat highlighter, also while the block is edited); none required on
+  native. Editing a code block changes no size, only its edge colour.
 - Table: header row emphasized, horizontal scroll inside the row, never widening the page;
   cells wrap up to 320 px wide.
 - Image: width = `min(displayWidth ?? width, available)`, height by aspect (or
@@ -215,8 +216,9 @@ UniFFI.
   row) with its first header cell editing; GFM text becomes that table; other text becomes the
   first header cell. Typing a GFM header row (`| a | b |`, two or more cells) and Enter makes
   that header plus one empty body row, its first body cell editing. A code block's language
-  label is a combobox of common languages that also takes any typed word; "Plain text" clears
-  it; each change is one `setBlock` and one undo step.
+  is a compact label in its header that opens a searchable list of common languages; any
+  typed word is taken too, Enter commits the first row, and "Plain text" clears it; each
+  change is one `setBlock` and one undo step.
 - After the day's last node, when it holds anything, desktop/Web shows a "+" where the next
   node would go; it adds an empty top-level node and edits it (also after a code block or a
   table).

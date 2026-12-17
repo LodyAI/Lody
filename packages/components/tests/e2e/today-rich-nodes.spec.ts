@@ -209,28 +209,121 @@ test('typing a GFM header row and Enter makes a table, editing its first body ce
   await expect(row.locator('[data-today-table-cell]')).toHaveCount(6);
 });
 
-test('a code block language can be picked, typed freely, and cleared to plain text', async ({
+test('a code block language can be picked, typed freely with Enter, and cleared to plain text', async ({
   page,
 }) => {
   await open(page);
   const row = page.locator('[data-today-date] [data-today-node]').filter({ hasText: 'migrate' });
-  const language = row.getByRole('combobox', { name: 'Code language' });
-  await expect(language).toHaveText(/sh/);
+  const language = row.getByRole('button', { name: 'Code language' });
+  await expect(language).toHaveText('sh');
+  // A compact label in the header, never a full-width field.
+  expect((await language.boundingBox())!.width).toBeLessThan(80);
 
   await language.click();
   await page.getByRole('option', { name: 'python', exact: true }).click();
-  await expect(language).toHaveText(/python/);
+  await expect(language).toHaveText('python');
 
+  // Enter takes the first match...
   await language.click();
-  await expect(page.getByRole('combobox', { name: 'Language', exact: true })).toBeFocused();
+  const search = page.getByRole('combobox', { name: 'Language', exact: true });
+  await expect(search).toBeFocused();
+  await page.keyboard.type('rus');
+  await page.keyboard.press('Enter');
+  await expect(language).toHaveText('rust');
+
+  // ...or the typed word when no language matches it.
+  await language.click();
+  await expect(search).toBeFocused();
   await page.keyboard.type('zig');
-  await page.getByRole('option', { name: 'zig', exact: true }).click();
-  await expect(language).toHaveText(/zig/);
+  await page.keyboard.press('Enter');
+  await expect(language).toHaveText('zig');
 
   // While the block is being edited too.
   await row.locator('pre').click();
   await expect(page.locator('[data-today-code-editor]')).toBeFocused();
-  await row.getByRole('combobox', { name: 'Code language' }).click();
+  await row.getByRole('button', { name: 'Code language' }).click();
   await page.getByRole('option', { name: 'Plain text' }).click();
-  await expect(row.getByRole('combobox', { name: 'Code language' })).toHaveText(/Plain text/);
+  await expect(row.getByRole('button', { name: 'Code language' })).toHaveText('Plain text');
+});
+
+/** A box rounded to the pixel. */
+async function box(locator: ReturnType<Page['locator']>) {
+  const rect = await locator.evaluate((element) => {
+    const { left, top, width, height } = element.getBoundingClientRect();
+    return [left, top, width, height].map(Math.round);
+  });
+  return rect;
+}
+
+test('editing a multi-line code block keeps its box and the next row where they were', async ({
+  page,
+}) => {
+  await open(page);
+  const rows = page.locator('[data-today-date] [data-today-node]');
+  const row = rows.filter({ hasText: 'retryJoin' }).first();
+  const frame = row.locator('[data-today-code]');
+  const next = rows.filter({ hasText: 'Results' }).first();
+  await frame.scrollIntoViewIfNeeded();
+  const resting = await box(frame);
+  const nextTop = (await box(next))[1];
+
+  await row.locator('pre').click();
+  await expect(page.locator('[data-today-code-editor]')).toBeFocused();
+  expect(await box(frame)).toEqual(resting);
+  expect((await box(next))[1]).toBe(nextTop);
+
+  await page.keyboard.type('x');
+  expect(await box(frame)).toEqual(resting);
+  expect((await box(next))[1]).toBe(nextTop);
+  await page.keyboard.press('Backspace');
+
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-today-code-editor]')).toHaveCount(0);
+  expect(await box(frame)).toEqual(resting);
+  expect((await box(next))[1]).toBe(nextTop);
+});
+
+test('a code block is highlighted while it is edited too', async ({ page }) => {
+  await open(page);
+  const row = page
+    .locator('[data-today-date] [data-today-node]')
+    .filter({ hasText: 'retryJoin' })
+    .first();
+  const colors = () =>
+    row.evaluate(
+      (element) =>
+        new Set(
+          [...element.querySelectorAll('[data-today-code-tokens] span')].map(
+            (span) => getComputedStyle(span).color
+          )
+        ).size
+    );
+  await row.locator('pre').first().waitFor();
+  await expect.poll(colors).toBeGreaterThan(2);
+  await row.locator('pre').first().click();
+  await expect(page.locator('[data-today-code-editor]')).toBeFocused();
+  await page.keyboard.type(' const');
+  await expect(row.locator('[data-today-code-tokens]')).toContainText('const');
+  await expect.poll(colors).toBeGreaterThan(2);
+});
+
+test('an IME preedit in a code block stays visible until it commits', async ({ page }) => {
+  await open(page);
+  const row = page
+    .locator('[data-today-date] [data-today-node]')
+    .filter({ hasText: 'retryJoin' })
+    .first();
+  await row.locator('pre').first().click();
+  const editor = page.locator('[data-today-code-editor]');
+  await expect(editor).toBeFocused();
+  const ink = () => editor.evaluate((element) => getComputedStyle(element).color);
+  const transparent = await ink();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Input.imeSetComposition', { text: 'ちゅう', selectionStart: 3, selectionEnd: 3 });
+  await expect(editor).toContainText('ちゅう');
+  expect(await ink()).not.toBe(transparent);
+  await expect(row.locator('[data-today-code-tokens]')).toBeHidden();
+  await cdp.send('Input.insertText', { text: '中' });
+  await expect(row.locator('[data-today-code-tokens]')).toContainText('中');
+  await expect(row.locator('[data-today-code-tokens]')).toBeVisible();
 });
