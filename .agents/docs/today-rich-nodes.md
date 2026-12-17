@@ -298,8 +298,15 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
   otherwise only the path.
 - `cell {target, row, col, text}` rewrites one table cell (row 0 = header). Structural
   table changes go through `edit` with the whole table (`replace`).
-- A target that moved to another day resolves through §2 redirects; the reply carries
-  `moved: true` and the node's current `link`.
+- Every node reference that points at a node moved to another day resolves through §2
+  redirects: targets, `todo`/`rm`/`move` refs, the anchors of `add` and `move`, and
+  `read`'s `under` (owner decision). A reply about one node (`edit`, `cell`, the image
+  actions, `read` with `under`) carries `moved: true` and the node's current `link`. A
+  reply for several refs (`add`, `todo`, `move`, `rm`) carries
+  `movedRefs: [{ref, link}]`, one entry per moved ref in input order (`ref` as given,
+  `link` the current `lody://today` link), omitted when none moved. Resolved refs keep
+  each op's page rules: `move` and `add` anchors must land on one page; `todo` and `rm`
+  may span pages.
 
 Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon follows them:
 
@@ -320,10 +327,17 @@ Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon foll
   refusing encrypted workspaces.
 - `path` may be any file the daemon user can read (owner decision); it must sniff as one
   of the four image types and is size-checked before it is read whole.
-- `url` fetches: `http`/`https` only; resolve the host and refuse loopback, private,
-  link-local, CGNAT, multicast and unspecified addresses (IPv4 and IPv6, including
-  IPv4-mapped IPv6); connect to the resolved address (no second lookup); follow at most 3
-  redirects, re-checking each; 20 s timeout; stop reading past 50 MB.
+- `url` fetches: `http`/`https` only; resolve the host locally and refuse loopback,
+  private, link-local, CGNAT, multicast and unspecified addresses (IPv4 and IPv6,
+  including IPv4-mapped IPv6); follow at most 3 redirects, re-checking each hop before
+  following it; 20 s timeout; stop reading past 50 MB. Without a proxy, connect to the
+  checked address (no second lookup). The fetch honours the proxy settings of the
+  surface's other network calls (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`; CONNECT for
+  https): the host is still checked locally, then the request goes through the proxy,
+  which resolves the host again. That second resolution cannot be pinned, so a host whose
+  DNS answer changes between the check and the proxy's lookup (DNS rebinding) can still
+  reach an address the check refused; the owner accepts this residual risk for proxied
+  fetches.
 - Cloud routes are under the server API prefix: `/api/workspaces/:ws/today-assets/…`.
 - `webUrl` uses the configured app origin (`SITE_URL`, default `https://lody.ai`) and the
   workspace slug; it is omitted for local-only workspaces and workspaces without a slug.
