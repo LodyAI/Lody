@@ -261,14 +261,32 @@ fn read_bounded_pipe(
     })
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_acl_powershell_args(script: &str) -> [String; 4] {
+    [
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-EncodedCommand".to_string(),
+        encode_powershell_utf16le_base64(script),
+    ]
+}
+
 #[cfg(windows)]
 fn run_windows_acl_powershell(script: &str) -> Result<(), MachineKekCustodyError> {
     use std::process::{Command, ExitStatus, Stdio};
     use std::sync::mpsc;
 
+    let args = windows_acl_powershell_args(script);
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", "-"])
-        .stdin(Stdio::piped())
+    cmd.args(&args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -277,21 +295,6 @@ fn run_windows_acl_powershell(script: &str) -> Result<(), MachineKekCustodyError
             "failed to spawn PowerShell for custody ACL setup: {err}"
         ))
     })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes()).map_err(|err| {
-            if let Err(_kill_err) = child.kill() {
-                // Best-effort cleanup.
-            }
-            if let Err(_wait_err) = child.wait() {
-                // Best-effort zombie reap.
-            }
-            MachineKekCustodyError::Permissions(format!(
-                "failed writing custody ACL script to PowerShell: {err}"
-            ))
-        })?;
-        drop(stdin);
-    }
 
     let stdout_handle = child
         .stdout
@@ -1469,5 +1472,22 @@ mod tests {
         assert!(verify_script.contains("ReparsePoint"));
         assert!(verify_script.contains("GetOwner([Security.Principal.SecurityIdentifier])"));
         assert!(verify_script.contains("AccessControlType -eq 'Allow'"));
+
+        // Verify -EncodedCommand UTF-16LE base64 invocation (avoids PowerShell stdin `-Command -`
+        // multi-line block truncation).
+        use base64::Engine as _;
+        let args = windows_acl_powershell_args(&verify_script);
+        assert_eq!(
+            &args[..3],
+            ["-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        );
+        let raw_utf16le = base64::engine::general_purpose::STANDARD
+            .decode(&args[3])
+            .expect("valid base64");
+        let (chunks, remainder) = raw_utf16le.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let decoded = String::from_utf16(&units).expect("valid UTF-16LE");
+        assert_eq!(decoded, verify_script);
     }
 }
