@@ -1874,7 +1874,9 @@ impl DaemonRuntime {
         if let Some(proj) = project_value {
             meta_fields.insert("project".to_string(), proj);
         }
-        if !standalone {
+        if standalone {
+            meta_fields.insert("parentConversationId".to_string(), Value::Null);
+        } else {
             match parent_conv_explicit_id {
                 Some(Some(pid)) => {
                     meta_fields.insert("parentConversationId".to_string(), json!(pid));

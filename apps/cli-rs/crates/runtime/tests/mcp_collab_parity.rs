@@ -1332,6 +1332,36 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
     assert_eq!(items[2]["standalone"], true);
 
     let first_sid = items[0]["target"]["sessionId"].as_str().unwrap();
+    let first_meta = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, first_sid)
+        .expect("read first meta")
+        .expect("first meta present");
+    assert_eq!(
+        first_meta.get("openedBySessionId"),
+        Some(&json!(h.seed_sid.0))
+    );
+    assert!(
+        !first_meta.contains_key("parentConversationId"),
+        "non-standalone batch child omits parentConversationId so it inherits openedBySessionId"
+    );
+
+    let third_sid = items[2]["target"]["sessionId"].as_str().unwrap();
+    let third_meta = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, third_sid)
+        .expect("read standalone meta")
+        .expect("standalone meta present");
+    assert_eq!(
+        third_meta.get("openedBySessionId"),
+        Some(&json!(h.seed_sid.0))
+    );
+    assert_eq!(
+        third_meta.get("parentConversationId"),
+        Some(&Value::Null),
+        "standalone batch create must persist parentConversationId: null rather than leaving it absent"
+    );
+
     let entries = h
         .caller_hub
         .read_loro_session_history_entries(&h.ws, first_sid)
@@ -1341,6 +1371,92 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
     assert_eq!(icfg["modelId"], "gpt-5");
     assert_eq!(icfg["configOptionValues"]["reasoning_effort"], "high");
     assert_eq!(icfg["configOptionValues"]["plan_mode"], true);
+}
+
+#[tokio::test]
+async fn single_standalone_create_persists_explicit_null_parent_conversation_id() {
+    let h = setup_harness(false, false).await;
+    let mut req = default_create_req(&h);
+    req.standalone = Some(true);
+    req.prompt = Some("Independent standalone task".to_string());
+
+    let payload = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .expect("create standalone session"),
+    );
+    let sid = payload["completion"]["value"]["items"][0]["target"]["sessionId"]
+        .as_str()
+        .or_else(|| payload["items"][0]["target"]["sessionId"].as_str())
+        .expect("standalone sessionId")
+        .to_string();
+
+    let meta = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, &sid)
+        .expect("read standalone meta")
+        .expect("standalone meta present");
+    assert_eq!(meta.get("openedBySessionId"), Some(&json!(h.seed_sid.0)));
+    assert_eq!(
+        meta.get("parentConversationId"),
+        Some(&Value::Null),
+        "standalone create must persist parentConversationId: null instead of undefined/absent"
+    );
+
+    // Verify lody_session_list treats the standalone session as top-level (parentConversation="none")
+    // rather than nested under the invoking conversation.
+    let unwrap_read_json = |resp: AppResponse| match resp {
+        AppResponse::McpSessionRead(lody_app::McpSessionReadOutcome::Json { payload }) => payload,
+        other => panic!("expected McpSessionRead Json outcome, got {other:?}"),
+    };
+    let list_none = unwrap_read_json(
+        h.runtime
+            .query_async(
+                &h.principal,
+                AppQuery::McpListSessions {
+                    workspace_id: h.ws.clone(),
+                    params: lody_app::McpSessionListQuery {
+                        parent_conversation: Some("none".to_string()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("list standalone sessions"),
+    );
+    let none_item = list_none["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|item| item["id"].as_str() == Some(sid.as_str()))
+        .expect("standalone session must appear under parentConversation=none");
+    assert_eq!(none_item["openedBySessionId"], json!(h.seed_sid.0));
+    assert_eq!(none_item.get("parentConversationId"), Some(&Value::Null));
+
+    let list_children = unwrap_read_json(
+        h.runtime
+            .query_async(
+                &h.principal,
+                AppQuery::McpListSessions {
+                    workspace_id: h.ws.clone(),
+                    params: lody_app::McpSessionListQuery {
+                        parent_conversation: Some(h.seed_sid.0.clone()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .expect("list opener children"),
+    );
+    assert!(
+        !list_children["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .any(|item| item["id"].as_str() == Some(sid.as_str())),
+        "standalone session must not appear as a child of the invoking conversation"
+    );
 }
 
 #[tokio::test]
