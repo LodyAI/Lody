@@ -232,7 +232,6 @@ async function launchAppServer(args: {
     requestTimeoutMs: 60_000,
   });
   assert.equal(ui.handshakeResult.role, 'ui_client');
-  // Role isolation: a UI client must never reach DesktopHost-only control methods.
   await assert.rejects(ui.request('server/shutdown', { reason: 'user_exit' }), AppServerRpcError);
 
   const switched = await host.request<Json>('profile/switch', args.profile);
@@ -250,7 +249,6 @@ async function launchAppServer(args: {
     await host.close('test_done').catch(() => {});
     assert.deepEqual(await proc.exited, { code: 0, signal: null });
     assertProcessGone(proc.pid!);
-    // Every lock the server held is free again (flock(2) succeeds without waiting).
     const locks = (await filesBelow(args.dataDir)).filter((f) => f.endsWith('.lock'));
     assert.ok(
       locks.some((f) => f.endsWith('app-server.lock')) &&
@@ -285,7 +283,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     const homeDir = join(root, 'home');
     await mkdir(homeDir, { recursive: true });
 
-    // Persisted self-host profile + CLI bearer, the same layout Electron writes before spawn.
     const origin = ready.convexUrl;
     const discovery = (await httpsJson(origin + '/.well-known/lody-configuration', ca)).json;
     const serverId =
@@ -341,7 +338,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
         payload: { workspaceId, userId, date: TODAY_DATE },
       });
 
-    // 1. Create the encrypted workspace through lody-app-server; it must be able to seal writes.
     const first = await launch(hostKey);
     const created = await first.exec({
       domain: 'extended',
@@ -361,13 +357,11 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
         installedEpochs: status.installedEpochs,
       })}`
     );
-    // The Rust engine numbers the genesis epoch 0; epoch 1 only exists after a rotation.
     assert.equal(status.phase, 'unlocked');
     assert.equal(status.canSealWrites, true);
     assert.deepEqual(status.installedEpochs, [0]);
     assert.ok(first.calls.wrap > 0, 'custody must go through DesktopHost host/kek-wrap');
 
-    // 2. Encrypted Today + session message; a plaintext workspace carries the control canary.
     const attached = await first.exec({ domain: 'workspace', action: 'attach', workspace_id: ews });
     assert.equal(attached.securityMode.mode, 'encrypted');
     await todayPage(first, ews);
@@ -440,7 +434,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.equal(plainSync.blockedRooms, 0, JSON.stringify(plainSync));
     await streamBytes('lody', `${pws}:td:${userId}:${TODAY_DATE}`);
 
-    // Live R19 scan while the server runs, so WAL and shared-memory sidecars are covered.
     const liveCopy = join(root, 'loro-live');
     let liveWalBytes = 0;
     for (const file of await filesBelow(join(dataDir, 'loro'))) {
@@ -454,10 +447,8 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.ok(liveWalBytes > 0, 'live scan missed the WAL');
     assert.deepEqual(liveHits, []);
 
-    // 3. Clean shutdown releases every lock and exits 0.
     await first.shutdown();
 
-    // 4a. Server audit: wire + Riverrun SQLite/WAL.
     const violations = (await httpsJson(origin + '/__audit/violations', ca)).json as Json[];
     const labels = violations.map((v) => v.label);
     t.diagnostic(`wire violations by label: ${JSON.stringify(labels)}`);
@@ -486,7 +477,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.deepEqual(serverHits, []);
     assert.ok(serverControl.length > 0, 'Riverrun scan found no plaintext control');
 
-    // 4b. Local R19 audit of every file under data_dir/loro.
     const loroDir = join(dataDir, 'loro');
     const loroFiles = await filesBelow(loroDir);
     const nsFile = (ws: string) =>
@@ -509,7 +499,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
       'plaintext control absent from its namespace: the scanner would be blind'
     );
 
-    // 5. Cold restart with the same host KEK: unlock and read the canary back.
     const second = await launch(hostKey);
     await second.exec({ domain: 'e2ee', action: 'unlock', workspace_id: ews, payload: {} });
     const reopened = await second.exec({ domain: 'e2ee', action: 'status', workspace_id: ews });
@@ -520,7 +509,6 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.ok(JSON.stringify(readBack).includes(canaries.today), 'canary lost across restart');
     await second.shutdown();
 
-    // 6. Wrong host KEK: unlock and content reads fail closed.
     const third = await launch(randomBytes(32));
     await assert.rejects(
       third.exec({ domain: 'e2ee', action: 'unlock', workspace_id: ews, payload: {} })
