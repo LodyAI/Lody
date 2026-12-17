@@ -626,7 +626,7 @@ pub enum E2eeRecoveryMethod {
     Passkey,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeRecoveryParams {
     pub operation: E2eeRecoveryOperation,
@@ -654,6 +654,15 @@ pub struct E2eeRecoveryParams {
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
+}
+
+// Recovery payloads may contain passwords, bundles and offline unlock material.
+impl std::fmt::Debug for E2eeRecoveryParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("E2eeRecoveryParams")
+            .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,7 +717,7 @@ pub struct E2eeRecoveryVaultPlan {
     pub workspaces: Vec<E2eeRecoveryVaultWorkspaceStatus>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeRecoveryResult {
     pub ok: bool,
@@ -746,6 +755,15 @@ pub struct E2eeRecoveryResult {
     pub replacement_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_workspace_names: Option<Vec<String>>,
+}
+
+// Recovery payloads may contain passwords, bundles and offline unlock material.
+impl std::fmt::Debug for E2eeRecoveryResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("E2eeRecoveryResult")
+            .field("ok", &self.ok)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

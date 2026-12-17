@@ -33,12 +33,12 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::EpochHistoryLink;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{NodeDeviceKind, NodeDeviceSecrets};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{envelope_routing, open_epoch_envelope};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::history::recover_epoch_history;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerTip, hash_record_bytes};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{DeviceKind, LedgerTip, hash_record_bytes};
 use loro_e2ee::loro_e2ee_core::protocol::vault::{
-    IndexUpdate, MAX_VAULT_PASSWORD_GENERATIONS, RecoveryPackageV2, RecoveryTrustAnchor,
-    RecoveryVault, VaultCiphertext, VaultError, VerifiedPasskeyPrf, VerifiedPasskeyRegistration,
-    normalize_recovery_password, open_recovery_file, passkey_entry_id, password_wrap_entry_id,
-    verify_passkey_prf, verify_passkey_registration,
+    IndexUpdate, MAX_VAULT_PASSWORD_GENERATIONS, RecoveryVault, VaultCiphertext, VaultError,
+    VerifiedPasskeyPrf, VerifiedPasskeyRegistration, normalize_recovery_password,
+    open_recovery_file, passkey_entry_id, password_wrap_entry_id, verify_passkey_prf,
+    verify_passkey_registration,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
@@ -822,8 +822,8 @@ pub(super) async fn s5_recovery(
         E2eeRecoveryOperation::VaultAddPasskey => {
             Box::pin(handle_vault_add_passkey(engine, p)).await
         }
-        E2eeRecoveryOperation::VaultReplace
-        | E2eeRecoveryOperation::VaultContinueReplacement
+        E2eeRecoveryOperation::VaultReplace => Box::pin(handle_vault_replace(engine, p)).await,
+        E2eeRecoveryOperation::VaultContinueReplacement
         | E2eeRecoveryOperation::VaultAbandonReplacement => Err(PortError::capability_unavailable(
             "recovery_vault_replacement_unavailable: whole-vault replacement is not yet supported on mobile",
         )),
@@ -1529,19 +1529,13 @@ async fn handle_vault_setup(
         .profile()
         .verify_recovery_vault_locator(&locator)?;
 
-    let password_opt = p.new_password.or(p.password);
+    let password_opt = p.new_password.or(p.password).map(Zeroizing::new);
     if matches!(method, E2eeRecoveryMethod::Passkey) {
         return Err(PortError::capability_unavailable(
             "passkey_vault_setup_unavailable: creating a new passkey-only vault is not supported on mobile",
         ));
     }
-    if matches!(method, E2eeRecoveryMethod::Password) {
-        let pw = password_opt.as_deref().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                "password is required for Password recovery vault setup",
-            )
-        })?;
+    if let Some(pw) = password_opt.as_deref() {
         drop(normalize_recovery_password(pw).map_err(|_| {
             PortError::new(
                 PortErrorKind::InvalidInput,
@@ -1550,8 +1544,7 @@ async fn handle_vault_setup(
         })?);
     }
 
-    // Never create an orphan recovery vault or overwrite local vault_id when an account vault
-    // already exists, and complete all fallible custody/history reads before any `putImmutable`.
+    // Check account conflicts and all selected genesis records before publishing a wrap.
     if cloud_has_account_vault(&cloud).await? {
         return Err(PortError::new(
             PortErrorKind::Conflict,
@@ -1568,91 +1561,96 @@ async fn handle_vault_setup(
 
     let mut prefetched = Vec::with_capacity(target_workspaces.len());
     for u_ws in &target_workspaces {
-        let custody = engine.unseal_workspace_custody(u_ws).await?;
-        let genesis_rec = resolve_genesis_record_bytes(&cloud, u_ws, &custody.genesis_hash).await?;
-        prefetched.push((u_ws.clone(), custody, genesis_rec));
+        let Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) = engine.pinned_mode(u_ws)
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "missing encrypted workspace pin",
+            ));
+        };
+        let genesis_rec = resolve_genesis_record_bytes(&cloud, u_ws, &genesis_hash).await?;
+        let rt = engine.resolve_runtime_for_command(u_ws, None).await?;
+        prefetched.push((u_ws, rt, genesis_hash, genesis_rec));
     }
 
-    let (mut vault, recovery_file_b64, has_password, has_file) = match method {
+    let primary = &prefetched[0].1;
+    let primary_error = |e| engine.handle_runtime_err(&primary_ws, e);
+    let kdf = Argon2idParams::recovery_vault_v1();
+    let (vault_id, file) = match method {
         E2eeRecoveryMethod::Passkey => unreachable!("checked above"),
         E2eeRecoveryMethod::Password => {
-            let pw = password_opt.as_deref().ok_or_else(|| {
+            let password = password_opt.as_deref().ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::InvalidInput,
                     "password is required for Password recovery vault setup",
                 )
             })?;
-            let (vault, pw_ct, idx_update) = RecoveryVault::create_with_password(
-                &locator,
-                pw,
-                &Argon2idParams::recovery_vault_v1(),
-                &mut OsCryptoRng,
-            )
-            .map_err(map_vault_err)?;
-            cloud_put_entry(&cloud, vault.vault_id(), &pw_ct).await?;
-            cloud_cas_index(&cloud, vault.vault_id(), &idx_update).await?;
-            (vault, None, true, false)
+            let id = primary
+                .create_recovery_vault_with_password(&locator, password, kdf)
+                .await
+                .map_err(primary_error)?;
+            (id, None)
         }
         E2eeRecoveryMethod::File => {
-            let (vault, file_cbor, file_ct) =
-                RecoveryVault::create_with_file(&locator, &mut OsCryptoRng)
-                    .map_err(map_vault_err)?;
-            cloud_put_entry(&cloud, vault.vault_id(), &file_ct).await?;
-            let file_b64 = BASE64_STANDARD.encode(file_cbor.as_slice());
-            (vault, Some(file_b64), false, true)
+            let created = primary
+                .create_recovery_vault_with_file(&locator)
+                .await
+                .map_err(primary_error)?;
+            if let Some(password) = password_opt.as_deref() {
+                primary
+                    .set_recovery_password(password, kdf)
+                    .await
+                    .map_err(primary_error)?;
+            }
+            (created.vault_id().to_owned(), Some(created))
         }
     };
 
-    let vault_id = vault.vault_id().to_owned();
     let mut entries = BTreeMap::new();
     let mut backed_up_workspace_ids = Vec::with_capacity(prefetched.len());
-    for (u_ws, custody, genesis_rec) in prefetched {
-        let (head, length) = custody.checkpoint.ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::NotFound,
-                "missing ledger checkpoint for recovery vault workspace entry",
-            )
-        })?;
-        let cred_bytes = decode_hex_32(custody.credential_hex.as_str(), "device_credential")?;
-        let pkg = RecoveryPackageV2::from_seeds(
-            &ProtocolProfile::LODY_V1,
-            &custody.genesis_hash,
-            &hex::encode(custody.member_id),
-            1,
-            RecoveryTrustAnchor {
-                source: locator.clone(),
-                genesis_record: genesis_rec,
-                head: hex::encode(head),
-                length,
-            },
-            custody.secrets.signature_seed,
-            custody.secrets.transport_seed,
-            custody.secrets.encryption_seed,
-            cred_bytes,
-        )
-        .map_err(map_vault_err)?;
-        let entry_id = hex::encode(random_bytes::<32>()?);
-        let (entry_ct, entry_ref) = vault
-            .seal_workspace_entry(&entry_id, &pkg, &mut OsCryptoRng)
-            .map_err(map_vault_err)?;
-        cloud_put_entry(&cloud, &vault_id, &entry_ct).await?;
-        if let Some(idx_update) = vault
-            .reserve_entry(entry_ref, &mut OsCryptoRng)
-            .map_err(map_vault_err)?
-        {
-            cloud_cas_index(&cloud, &vault_id, &idx_update).await?;
+    for (ws, rt, genesis_hash, genesis_rec) in prefetched {
+        // Each workspace has a separate runtime. Reopen the same account vault before
+        // sealing the next group so its CAS starts at the most recent index.
+        if ws != &primary_ws {
+            if let Some(created) = &file {
+                rt.unlock_recovery_vault_with_file(
+                    &vault_id,
+                    &locator,
+                    created.recovery_file_bytes(),
+                )
+                .await
+                .map_err(|e| engine.handle_runtime_err(ws, e))?;
+            } else if let Some(password) = password_opt.as_deref() {
+                rt.unlock_recovery_vault_with_password(&vault_id, &locator, password)
+                    .await
+                    .map_err(|e| engine.handle_runtime_err(ws, e))?;
+            }
         }
+        let sealed = Box::pin(rt.seal_group_to_recovery_vault(&genesis_rec))
+            .await
+            .map_err(|e| engine.handle_runtime_err(ws, e))?;
         entries.insert(
-            u_ws.0.clone(),
+            ws.0.clone(),
             PersistedVaultEntry {
-                entry_id,
-                genesis_hash: custody.genesis_hash,
+                entry_id: sealed.entry_id,
+                genesis_hash,
             },
         );
-        backed_up_workspace_ids.push(u_ws.0);
+        backed_up_workspace_ids.push(ws.0.clone());
     }
-
-    *engine.cached_recovery_vault.lock().await = Some(vault);
+    let has_password = password_opt.is_some();
+    let has_file = file.is_some();
+    let recovery_file_b64 = file.map(|f| f.recovery_file_base64());
+    // Preserve account-level slot management after setup. This cache never authorizes restore.
+    open_existing_vault_from_cloud(
+        engine,
+        &cloud,
+        &vault_id,
+        &locator,
+        password_opt.as_deref().map(String::as_str),
+        recovery_file_b64.as_deref().map(String::as_str),
+    )
+    .await?;
     persist_vault_state(
         engine,
         PersistedVaultState {
@@ -1671,7 +1669,7 @@ async fn handle_vault_setup(
             ok: true,
             workspace_id: Some(primary_ws.0),
             vault_id: Some(vault_id),
-            recovery_file_b64,
+            recovery_file_b64: recovery_file_b64.map(|mut b| std::mem::take(&mut *b)),
             file_name: has_file.then(|| "lody-recovery.lodyrecovery".to_string()),
             backed_up_workspace_ids: Some(backed_up_workspace_ids),
             ..Default::default()
@@ -1811,17 +1809,23 @@ async fn handle_vault_restore(
     engine: &LoroE2eeRuntimeEngine,
     p: E2eeRecoveryParams,
 ) -> PortResult<Value> {
-    if let Some(ref bundle) = p.bundle_json {
-        let pw = p.password.as_deref().ok_or_else(|| {
+    let file = decode_vault_file(p.file_base64)?;
+    let password = p.password.map(Zeroizing::new);
+    let bundle = if let Some(bytes) = file.as_ref().filter(|bytes| bytes.first() == Some(&b'{')) {
+        Some(std::str::from_utf8(bytes).map_err(|_| {
+            PortError::new(PortErrorKind::InvalidInput, "invalid UTF-8 recovery bundle")
+        })?)
+    } else {
+        p.bundle_json.as_deref()
+    };
+    if let Some(bundle) = bundle {
+        let pw = password.as_deref().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::InvalidInput,
-                "password is required for bundleJson",
+                "password is required for recovery bundle",
             )
         })?;
-        let explicit_ws = p
-            .workspace_id
-            .as_deref()
-            .map(|s| WorkspaceId(s.to_string()));
+        let explicit_ws = p.workspace_id.map(WorkspaceId);
         let (ws_id, genesis_hash) = Box::pin(restore_workspace_from_v2_bundle(
             engine,
             explicit_ws.as_ref(),
@@ -1840,43 +1844,8 @@ async fn handle_vault_restore(
             },
         );
     }
-
-    if let Some(ref fb64) = p.file_base64
-        && let Ok(raw) = BASE64_STANDARD.decode(fb64.trim())
-        && raw.first() == Some(&b'{')
-    {
-        let text = String::from_utf8(raw).map_err(|_| {
-            PortError::new(PortErrorKind::InvalidInput, "invalid UTF-8 recovery bundle")
-        })?;
-        let pw = p.password.as_deref().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                "password is required for .lodykey.json recovery file",
-            )
-        })?;
-        let explicit_ws = p
-            .workspace_id
-            .as_deref()
-            .map(|s| WorkspaceId(s.to_string()));
-        let (ws_id, genesis_hash) = Box::pin(restore_workspace_from_v2_bundle(
-            engine,
-            explicit_ws.as_ref(),
-            &text,
-            pw,
-        ))
-        .await?;
-        return encode_s5(
-            "e2eeRecovery",
-            E2eeRecoveryResult {
-                ok: true,
-                workspace_id: Some(ws_id.clone()),
-                genesis_hash: Some(genesis_hash),
-                restored_workspace_ids: Some(vec![ws_id]),
-                ..Default::default()
-            },
-        );
-    }
-
+    let ws = recovery_workspace(p.workspace_id)?;
+    engine.check_pin_isolation(&ws, true)?;
     let cloud = engine.require_cloud_rpc()?;
     let locator = p
         .service_locator
@@ -1891,11 +1860,8 @@ async fn handle_vault_restore(
         .verify_recovery_vault_locator(&locator)?;
 
     let persisted = persisted_or_cached_vault_state(engine).await?;
-    let vault_id = if let Some(ref fb64) = p.file_base64 {
-        let raw_bytes = Zeroizing::new(BASE64_STANDARD.decode(fb64.trim()).map_err(|e| {
-            PortError::new(PortErrorKind::InvalidInput, format!("fileBase64: {e}"))
-        })?);
-        let parsed = open_recovery_file(&raw_bytes, &locator).map_err(|e| {
+    let vault_id = if let Some(raw_bytes) = &file {
+        let parsed = open_recovery_file(raw_bytes, &locator).map_err(|e| {
             PortError::new(
                 PortErrorKind::Forbidden,
                 format!("invalid recovery file or service locator mismatch: {e}"),
@@ -1915,176 +1881,290 @@ async fn handle_vault_restore(
             })?
     };
 
-    let vault = open_existing_vault_from_cloud(
-        engine,
-        &cloud,
-        &vault_id,
-        &locator,
-        p.password.as_deref(),
-        p.file_base64.as_deref(),
-    )
-    .await?;
-
-    let target_ws_id = p.workspace_id.clone().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            "workspaceId is required for vaultRestore",
-        )
-    })?;
-    let target_ws = WorkspaceId(target_ws_id.clone());
-    let expected_genesis = match engine.pinned_mode(&target_ws) {
+    // Use the selected workspace's genesis only to route to an authenticated index entry.
+    // The runtime verifies the package, exact trust tip and live R before admission.
+    let genesis_hash = match engine.pinned_mode(&ws) {
         Some(WorkspaceSecurityMode::Plaintext) => {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                "cannot restore recovery vault entry into pinned plaintext workspace",
+                "cannot restore into pinned plaintext workspace",
             ));
         }
-        Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => Some(genesis_hash),
-        _ => None,
+        Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+        _ => {
+            let desc = cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
+                    workspace_id: ws.0.clone(),
+                })
+                .await?;
+            let genesis_hash = require_str(&desc, "genesisHash")?.to_owned();
+            VerifiedPinProof::from_backend_workspace_describe(
+                ws.clone(),
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: genesis_hash.clone(),
+                },
+                &desc,
+            )?;
+            genesis_hash
+        }
     };
-
-    let candidate_entry_id = p.entry_id.clone().or_else(|| {
-        persisted
-            .as_ref()
-            .and_then(|s| s.entries.get(&target_ws_id).map(|e| e.entry_id.clone()))
-    });
-
-    let mut matched_pkg: Option<(String, RecoveryPackageV2)> = None;
-    for entry_ref in &vault.index().entries {
-        if entry_ref.retired {
-            continue;
-        }
-        if let Some(ref wanted_eid) = candidate_entry_id
-            && &entry_ref.entry_id != wanted_eid
-        {
-            continue;
-        }
-        if let Some(ref exp_gid) = expected_genesis
-            && &entry_ref.genesis != exp_gid
-        {
-            continue;
-        }
-        let Some(entry_ct) = cloud_read_entry(&cloud, &vault_id, &entry_ref.entry_id).await? else {
-            continue;
-        };
-        if let Ok(pkg) = vault.open_workspace_entry(entry_ref, &entry_ct) {
-            matched_pkg = Some((entry_ref.entry_id.clone(), pkg));
-            break;
-        }
-    }
-
-    let (_open_entry_id, pkg) = matched_pkg.ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::NotFound,
-            "no valid workspace entry found in recovery vault for workspace",
-        )
-    })?;
-
-    let genesis = GenesisHash::parse_lowercase_hex(&pkg.genesis)?;
+    let genesis = GenesisHash::parse_lowercase_hex(&genesis_hash)?;
     let gid = genesis.into_bytes();
-    let (_records, ledger_view) =
-        fetch_and_verify_ledger_from_cloud(engine, &cloud, &target_ws_id, gid).await?;
-    let pkg_head = decode_hex_32(&pkg.trust.head, "pkg.trust.head")?;
-    let expected_genesis_hash =
-        hash_record_bytes(&pkg.trust.genesis_record, &ProtocolProfile::LODY_V1).map_err(|e| {
+    let rt = engine.resolve_runtime_for_command(&ws, Some(gid)).await?;
+    let entry_id = p.entry_id;
+    unlock_account_vault(engine, &ws, &rt, &vault_id, &locator, file, password).await?;
+    let on_error = |e| engine.handle_runtime_err(&ws, e);
+    let entry = rt
+        .list_recovery_vault_entries()
+        .await
+        .map_err(on_error)?
+        .into_iter()
+        .find(|r| {
+            !r.retired
+                && r.genesis == genesis_hash
+                && entry_id.as_ref().is_none_or(|id| id == &r.entry_id)
+        })
+        .ok_or_else(|| {
             PortError::new(
-                PortErrorKind::Forbidden,
-                format!("invalid pkg genesis record: {e}"),
+                PortErrorKind::NotFound,
+                "no active recovery entry for workspace",
             )
         })?;
-    if expected_genesis_hash != gid || !ledger_view.has_verified_record_hash(&pkg_head) {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "recovery package trust anchor failed verified ledger check",
-        ));
-    }
-
-    engine.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
-        target_ws.clone(),
-        genesis,
-    ))?;
-
-    let server_id = engine
-        .control_backend
-        .profile()
-        .server_id
-        .as_str()
-        .to_string();
     let scope = CustodyScope {
-        server_id,
+        server_id: engine
+            .control_backend
+            .profile()
+            .server_id
+            .as_str()
+            .to_string(),
         group_id: gid,
     };
-    let has_local_custody = engine
+    let has_custody = engine
         .store
         .load(&scope)
         .await
-        .map_err(|e| {
-            PortError::from_source(PortErrorKind::Internal, format!("store load: {e}"), e)
-        })?
+        .map_err(|e| PortError::from_source(PortErrorKind::Internal, "load recovery custody", e))?
         .is_some_and(|st| !st.custody_blob.is_empty());
-
-    if has_local_custody {
-        let rt = engine
-            .resolve_runtime_for_command(&target_ws, Some(gid))
-            .await?;
-        Box::pin(rt.unlock())
+    let mut partial = false;
+    if has_custody {
+        // An existing personal identity must never be overwritten by cold admission.
+        let pkg = rt
+            .open_group_from_recovery_vault(&entry.entry_id)
             .await
-            .map_err(|e| engine.handle_runtime_err(&target_ws, e))?;
-        engine.finish_workspace_unlock(&target_ws).await?;
-        drop(engine.refresh_and_emit_status(&target_ws).await?);
-        return encode_s5(
-            "e2eeRecovery",
-            E2eeRecoveryResult {
-                ok: true,
-                workspace_id: Some(target_ws_id.clone()),
-                genesis_hash: Some(pkg.genesis.clone()),
-                vault_id: Some(vault_id),
-                restored_workspace_ids: Some(vec![target_ws_id]),
-                ..Default::default()
-            },
-        );
-    }
-
-    let transport_seed: [u8; 32] = pkg
-        .transport_private
-        .get(16..)
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| {
-            PortError::new(
+            .map_err(on_error)?;
+        let (records, view) =
+            fetch_and_verify_ledger_from_cloud(engine, &cloud, &ws.0, gid).await?;
+        let device = decode_hex_32(&pkg.device_id, "recovery device")?;
+        let tip = LedgerTip {
+            head: decode_hex_32(&pkg.trust.head, "trust head")?,
+            length: pkg.trust.length,
+        };
+        if records.first() != Some(&pkg.trust.genesis_record)
+            || !view.has_verified_tip(tip)
+            || !view.inspect_state().devices.get(&device).is_some_and(|d| {
+                d.kind == DeviceKind::Recovery && hex::encode(d.membership_id) == pkg.membership_id
+            })
+        {
+            return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                "invalid transport_private key in recovery package",
-            )
-        })?;
-    let device_secrets = NodeDeviceSecrets {
-        signature_seed: pkg.signature_seed,
-        transport_seed,
-        encryption_seed: pkg.encryption_private,
-    };
-    let recovered = try_install_custody_from_mailbox(
-        engine,
-        &cloud,
-        &target_ws,
-        &scope,
-        &ledger_view,
-        &device_secrets,
-        &pkg.credential_secret,
-    )
-    .await?;
-
-    if !recovered {
-        return Err(PortError::capability_unavailable(
-            "vault_cold_restore_unavailable: vault entry verified against ledger, but cold-device epoch delivery is unavailable",
-        ));
+                "invalid recovery trust anchor or inactive recovery device",
+            ));
+        }
+        Box::pin(rt.unlock()).await.map_err(on_error)?;
+    } else {
+        let report = Box::pin(rt.recover_group_from_vault(&entry.entry_id))
+            .await
+            .map_err(on_error)?;
+        partial = report.partial_recovery;
+        if report.group_id != gid {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "recovered group mismatch",
+            ));
+        }
     }
-
+    engine.commit_verified_pin(VerifiedPinProof::from_verified_ledger(ws.clone(), genesis))?;
+    engine.finish_workspace_unlock(&ws).await?;
+    drop(engine.refresh_and_emit_status(&ws).await?);
+    let mut state = persisted
+        .filter(|s| s.vault_id == vault_id)
+        .unwrap_or_default();
+    state.vault_id = vault_id.clone();
+    state.locator = locator;
+    state.entries.insert(
+        ws.0.clone(),
+        PersistedVaultEntry {
+            entry_id: entry.entry_id,
+            genesis_hash: genesis_hash.clone(),
+        },
+    );
+    persist_vault_state(engine, state).await?;
     encode_s5(
         "e2eeRecovery",
         E2eeRecoveryResult {
             ok: true,
-            workspace_id: Some(target_ws_id.clone()),
-            genesis_hash: Some(pkg.genesis.clone()),
+            workspace_id: Some(ws.0.clone()),
+            genesis_hash: Some(genesis_hash),
             vault_id: Some(vault_id),
-            restored_workspace_ids: Some(vec![target_ws_id]),
+            restored_workspace_ids: Some(vec![ws.0]),
+            summary: partial.then(|| "partial_recovery".into()),
+            ..Default::default()
+        },
+    )
+}
+
+fn recovery_workspace(id: Option<String>) -> PortResult<WorkspaceId> {
+    id.filter(|id| !id.trim().is_empty())
+        .map(WorkspaceId)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "workspaceId is required for recovery",
+            )
+        })
+}
+
+fn decode_vault_file(encoded: Option<String>) -> PortResult<Option<Zeroizing<Vec<u8>>>> {
+    encoded
+        .map(|text| {
+            BASE64_STANDARD
+                .decode(Zeroizing::new(text).trim())
+                .map(Zeroizing::new)
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid recovery file encoding",
+                    )
+                })
+        })
+        .transpose()
+}
+
+async fn unlock_account_vault(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    vault_id: &str,
+    locator: &str,
+    file: Option<Zeroizing<Vec<u8>>>,
+    password: Option<Zeroizing<String>>,
+) -> PortResult<()> {
+    let result = if let Some(bytes) = file {
+        rt.unlock_recovery_vault_with_file(vault_id, locator, &bytes)
+            .await
+    } else if let Some(pw) = password {
+        rt.unlock_recovery_vault_with_password(vault_id, locator, &pw)
+            .await
+    } else {
+        let bridge = engine.host_bridge.passkey().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "password or fileBase64 is required to unlock recovery vault",
+            )
+        })?;
+        let assertion = bridge
+            .get_assertion_typed(&random_bytes::<32>()?, "lody.ai", &[])
+            .await?;
+        let (_, verified) = validate_typed_assertion(&assertion)?;
+        rt.unlock_recovery_vault_with_passkey(vault_id, locator, &verified)
+            .await
+    };
+    result.map_err(|e| engine.handle_runtime_err(ws, e))
+}
+
+/// Rotate the selected membership's R inside the existing account vault.
+async fn handle_vault_replace(
+    engine: &LoroE2eeRuntimeEngine,
+    p: E2eeRecoveryParams,
+) -> PortResult<Value> {
+    let ws = recovery_workspace(p.workspace_id)?;
+    if !engine.is_workspace_unlocked(&ws) {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "workspace must be unlocked for vaultReplace",
+        ));
+    }
+    let cloud = engine.require_cloud_rpc()?;
+    let (vault_id, locator, persisted) = resolve_vault_id_and_locator(
+        engine,
+        &cloud,
+        p.service_locator.as_deref(),
+        "no account vault to replace",
+    )
+    .await?;
+    let rt = engine.resolve_runtime_for_command(&ws, None).await?;
+    let scope = rt
+        .scope()
+        .await
+        .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "missing workspace scope"))?;
+    let genesis_hash = hex::encode(scope.group_id);
+    let member = rt
+        .member_id()
+        .await
+        .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "missing workspace membership"))?;
+    let record = resolve_genesis_record_bytes(&cloud, &ws, &genesis_hash).await?;
+    unlock_account_vault(
+        engine,
+        &ws,
+        &rt,
+        &vault_id,
+        &locator,
+        decode_vault_file(p.file_base64)?,
+        p.password.map(Zeroizing::new),
+    )
+    .await?;
+    let on_error = |e| engine.handle_runtime_err(&ws, e);
+    let membership_id = hex::encode(member);
+    let previous = rt
+        .list_recovery_vault_entries()
+        .await
+        .map_err(on_error)?
+        .into_iter()
+        .find(|r| !r.retired && r.genesis == genesis_hash && r.membership_id == membership_id)
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "missing active recovery entry"))?;
+    let generation = previous
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "exhausted recovery generation"))?;
+    // The runtime can replace an unreadable package without revoking its unknown R.
+    // Require a readable predecessor so the caller can rely on confirmed revocation.
+    let prior = rt
+        .open_group_from_recovery_vault(&previous.entry_id)
+        .await
+        .map_err(on_error)?;
+    let prior_id = decode_hex_32(&prior.device_id, "recovery device")?;
+    drop(prior);
+    let sealed = Box::pin(rt.replace_group_in_recovery_vault(&record, generation))
+        .await
+        .map_err(on_error)?;
+    if sealed.revoked_prior_recovery_device_id != Some(prior_id) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "prior recovery device revocation unconfirmed",
+        ));
+    }
+    let mut state = persisted
+        .filter(|s| s.vault_id == vault_id)
+        .unwrap_or_default();
+    state.vault_id = vault_id.clone();
+    state.locator = locator;
+    state.entries.insert(
+        ws.0.clone(),
+        PersistedVaultEntry {
+            entry_id: sealed.entry_id,
+            genesis_hash,
+        },
+    );
+    persist_vault_state(engine, state).await?;
+    drop(engine.refresh_and_emit_status(&ws).await?);
+    encode_s5(
+        "e2eeRecovery",
+        E2eeRecoveryResult {
+            ok: true,
+            workspace_id: Some(ws.0.clone()),
+            vault_id: Some(vault_id),
+            backed_up_workspace_ids: Some(vec![ws.0]),
+            replacement_outcome: Some("replaced".into()),
             ..Default::default()
         },
     )

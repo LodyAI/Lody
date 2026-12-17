@@ -27,6 +27,7 @@ import type {
 import { startFakeCloudServer } from './fake-cloud.mts';
 
 import { Effect, Exit, Result, Scope } from '../../cli/node_modules/effect/dist/index.js';
+import { verifyAppendEvidence } from '../../../packages/e2ee-core/src/host/evidence.ts';
 import { makeSqliteKeyMailbox } from '../../../packages/e2ee-core/src/adapters/node-sqlite/index.ts';
 import {
   Bytes,
@@ -163,7 +164,7 @@ type WorkspaceState = {
   mailboxDirty: boolean;
   genesisHash: string;
   records: Buffer[];
-  appended: Map<string, E2eeAppendRecordRequest>;
+  appended: Map<string, string>;
   upgradeRecord: Buffer | undefined;
   listingOverride: WorkspaceListingOverride | undefined;
   machines: Map<string, string>;
@@ -978,9 +979,10 @@ export async function startFakeE2eeCloud(options: {
             const ws = workspaces.get(input.workspaceId) ?? fail('e2ee_workspace_missing');
             const original = raw(input.recordHex);
             const hash = recordHash(original);
+            const requestDigest = sha256(Buffer.from(JSON.stringify(input)));
             const old = ws.appended.get(input.requestId);
             if (old) {
-              if (JSON.stringify(input) !== JSON.stringify(old)) fail('e2ee_conflict');
+              if (requestDigest !== old) fail('e2ee_conflict');
               return { status: 'committed', recordHash: hash };
             }
             const { body } = Result.getOrThrow(decodeRecord(original));
@@ -989,6 +991,32 @@ export async function startFakeE2eeCloud(options: {
               return { status: 'conflict', recordHash: hash };
             const anchor = Result.getOrThrow(Bytes.genesisHash(raw(ws.genesisHash)));
             const previous = Result.getOrThrow(viewOf(ws, anchor));
+            const signerId = hex(body.signer.toBytes());
+            const recoverySigner = [...previous.inspectState().devices].some(
+              ([id, device]) => id === signerId && device.kind === 'recovery'
+            );
+            if (recoverySigner || input.signerCredential !== undefined) {
+              if (!recoverySigner || !input.signerCredential) fail('e2ee_unauthorized');
+              const access = identify({
+                workspaceId: input.workspaceId,
+                credential: input.signerCredential,
+              });
+              if (access.device !== signerId) fail('e2ee_unauthorized');
+            }
+            const admitsRecovery =
+              body.operation.type === 'admitDevice' && body.operation.kind === 'recovery';
+            if (recoverySigner || admitsRecovery) {
+              if (
+                body.operation.type === 'admitDevice' &&
+                (!input.credentialHash ||
+                  !/^[a-f0-9]{64}$/.test(input.credentialHash) ||
+                  ws.credentialHashes.has(input.credentialHash))
+              )
+                fail('e2ee_invalid_device');
+              const evidence = input.evidenceHex ? raw(input.evidenceHex) : null;
+              if (Result.isFailure(verifyAppendEvidence(previous, original, evidence)))
+                fail('e2ee_invalid_evidence');
+            }
             const next = Result.getOrThrow(
               extendLedger(previous, [original], {
                 length: ws.records.length + 1,
@@ -1015,7 +1043,7 @@ export async function startFakeE2eeCloud(options: {
               ws.credentialHashes.set(input.credentialHash, devices[0]!);
             }
             ws.records.push(Buffer.from(original));
-            ws.appended.set(input.requestId, input);
+            ws.appended.set(input.requestId, requestDigest);
             for (const [cloudDeviceHex, cm] of nextState.cloudMachines) {
               ws.machines.set(cm.machineId, cloudDeviceHex);
             }
