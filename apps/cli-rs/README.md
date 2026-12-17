@@ -53,9 +53,12 @@ standalone binary retains the legacy local candidate interface.
 ## GitHub session worktrees
 
 The connected daemon checks the workspace repository catalog before preparing a
-missing checkout on the execution machine. It uses non-interactive host Git
-access to HTTPS GitHub remotes. A private repository requires working host Git
-credentials. Each new session gets its own branch based on the requested remote
+missing checkout on the execution machine. For an enabled private repository,
+the cloud adapter requests a repository credential with the workspace CLI login.
+Git receives a URL-scoped authorization header only for clone, fetch and default
+branch discovery. The credential is never saved in the remote URL or Git config.
+If authorization fails, check the workspace GitHub App's repository access.
+Public repositories continue to use non-interactive host Git. Each new session gets its own branch based on the requested remote
 branch. Reopening an existing checkout preserves local edits without fetching.
 If only the checkout was removed, recovery uses the recorded branch and fails
 when it is gone instead of silently starting over.

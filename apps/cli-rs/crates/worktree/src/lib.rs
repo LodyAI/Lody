@@ -441,6 +441,16 @@ impl WorktreePort for GitWorktreeManager {
         self.acquire_or_restore_worktree(project_id, project_root, session_id, base_branch, None)
     }
 
+    fn checkout_private_github(
+        &self,
+        checkout: lody_ports::execution::GithubCheckout,
+        session: &SessionId,
+        base: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_private_github_worktree(checkout, session, base, restore)
+    }
+
     fn acquire_or_restore_worktree(
         &self,
         project_id: &LocalProjectId,

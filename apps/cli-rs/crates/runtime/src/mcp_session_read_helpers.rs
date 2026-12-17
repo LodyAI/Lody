@@ -712,11 +712,32 @@ pub(super) fn resolve_active_assistant_turn_id(entries: &[Value]) -> Option<Stri
     None
 }
 
+// Notices come from a shared document. Only project known, credential-free diagnostics.
+pub(super) fn github_checkout_failure_detail(message: &str) -> Option<&'static str> {
+    if message.contains("GitHub access denied") {
+        Some("GitHub access denied. Check the workspace GitHub App and repository access.")
+    } else if message.contains("GitHub repository credential unavailable") {
+        Some(
+            "GitHub repository credential unavailable. Check the workspace GitHub connection and retry.",
+        )
+    } else if message.contains("GitHub git clone failed") {
+        Some("GitHub clone failed. Check repository access and network connectivity.")
+    } else if message.contains("GitHub git fetch failed")
+        || message.contains("GitHub git ls-remote failed")
+    {
+        Some("GitHub fetch failed. Check repository access and network connectivity.")
+    } else {
+        None
+    }
+}
+
 pub(super) fn classify_failure_reason(reason: Option<&str>, message: Option<&str>) -> &'static str {
     let lower_reason = reason.unwrap_or("").to_ascii_lowercase();
     let lower_msg = message.unwrap_or("").to_ascii_lowercase();
     let combined = format!("{lower_reason} {lower_msg}");
-    if combined.contains("usage_limit")
+    if lower_msg.contains("github access denied") {
+        "permission_denied"
+    } else if combined.contains("usage_limit")
         || combined.contains("rate_limit")
         || combined.contains("rate limit")
         || combined.contains("hit your")
@@ -1417,7 +1438,12 @@ pub(super) fn format_compact_entry(entry: &Value) -> String {
     if !flags.is_empty() {
         header_parts.push(format!("[{}]", flags.join(", ")));
     }
-    format!("--- {} ---\n{text}", header_parts.join(" "))
+    let detail = entry
+        .get("errorDetail")
+        .and_then(Value::as_str)
+        .map(|s| format!("\n{s}"))
+        .unwrap_or_default();
+    format!("--- {} ---\n{text}{detail}", header_parts.join(" "))
 }
 
 pub(super) fn format_session_history_compact(payload: &Value) -> String {

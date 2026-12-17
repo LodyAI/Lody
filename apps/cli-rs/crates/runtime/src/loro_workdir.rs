@@ -143,7 +143,7 @@ async fn authorize_github_checkout(
     workspace_id: &WorkspaceId,
     meta: &LoroMetaSessionInfo,
     repo: &str,
-) -> PortResult<()> {
+) -> PortResult<Option<lody_ports::backend::GithubReadCredential>> {
     let backend = deps
         .backend
         .clone()
@@ -160,23 +160,13 @@ async fn authorize_github_checkout(
         })?;
     let ws = workspace_id.clone();
     let name = repo.to_owned();
-    let enabled = tokio::task::spawn_blocking(move || {
-        backend.list_github_repositories(&ws, &lody_ports::UserId(owner), Some(&name), None)
+    tokio::task::spawn_blocking(move || {
+        backend.authorize_github_checkout(&ws, &lody_ports::UserId(owner), &name)
     })
     .await
     .map_err(|_| {
         PortError::with_code(ErrorCode::WorkdirUnavailable, "GitHub catalog task failed")
-    })??;
-    if !enabled
-        .iter()
-        .any(|row| row.full_name.eq_ignore_ascii_case(repo))
-    {
-        return Err(PortError::with_code(
-            ErrorCode::WorkdirUnavailable,
-            "GitHub repository unavailable in this workspace",
-        ));
-    }
-    Ok(())
+    })?
 }
 
 /// Admission is checked on the execution machine before the first fetch.
@@ -187,8 +177,17 @@ pub(crate) async fn prepare_github_worktree(
     repo: &str,
     branch: Option<&str>,
     restore: Option<&str>,
+    credential: Option<lody_ports::backend::GithubReadCredential>,
 ) -> PortResult<WorktreeLease> {
     let id = LocalProjectId(github_cache_key(repo)?);
+    if let Some(c) = &credential
+        && !c.repository.eq_ignore_ascii_case(repo)
+    {
+        return Err(PortError::with_code(
+            ErrorCode::WorkdirUnavailable,
+            "GitHub credential repository mismatch",
+        ));
+    }
     let wt = port.resolve_session_worktree_path(&id.0, &session)?;
     let bare = wt
         .parent()
@@ -203,6 +202,24 @@ pub(crate) async fn prepare_github_worktree(
     let base = branch.filter(|b| *b != "HEAD").map(str::to_owned);
     let saved = restore.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
+        if let Some(c) = credential {
+            use base64::Engine as _;
+            let value = base64::engine::general_purpose::STANDARD
+                .encode(format!("x-access-token:{}", c.token));
+            let repository = c.repository.to_ascii_lowercase();
+            let environment =
+                lody_env::github_checkout_env(&repository, format!("Authorization: Basic {value}"));
+            let checkout = lody_ports::execution::GithubCheckout {
+                repository,
+                environment,
+            };
+            return port.checkout_private_github(
+                checkout,
+                &session,
+                base.as_deref(),
+                saved.as_deref(),
+            );
+        }
         port.acquire_or_restore_worktree(&id, &bare, &session, base.as_deref(), saved.as_deref())
     })
     .await
@@ -456,9 +473,11 @@ async fn resolve_loro_session_workdir_inner(
             .resolve_session_worktree_path(&repo_key, &sid)
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
         if create_worktree_if_missing {
-            if !wt.is_dir() {
-                authorize_github_checkout(deps, workspace_id, meta, repo).await?;
-            }
+            let credential = if wt.is_dir() {
+                None
+            } else {
+                authorize_github_checkout(deps, workspace_id, meta, repo).await?
+            };
             let lease = prepare_github_worktree(
                 Arc::clone(&deps.worktree),
                 sid,
@@ -467,6 +486,7 @@ async fn resolve_loro_session_workdir_inner(
                     .as_deref()
                     .or(meta.base_branch.as_deref()),
                 meta.branch_name.as_deref(),
+                credential,
             )
             .await
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
