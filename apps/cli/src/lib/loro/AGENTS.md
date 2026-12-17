@@ -56,15 +56,14 @@ see [observe scopes](../../commands/session-observe-runtime.ts).
 
 ## Streams cursors are replica-bound
 
-Per identity, share `repo.sqlite3`, not replicas. Meta/Flock cursors use
-`createRepoStreamsPersistence`. Only the daemon writes shared LoroDoc cursors.
-Process seeds are captured with document loading in one SQLite transaction and
-require nonempty peer clocks covered by the synchronized document's applied version
-and no pending updates;
-process cursors persist monotonically in `cli_process_doc_cursors` after `persistDocNow`, never writing shared daemon rows. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
-explains why unchecked shared reads lose data. Never use a shared `remoteCursorStore`
-or schedule-only `onPersist*`. The incomplete-recovery scope survives reattachment.
-Its metadata persists independently of cursors; only daemons publish it.
+Each identity shares SQLite. Meta/Flock use `createRepoStreamsPersistence`.
+Only daemons publish shared cursors and SDK recovery metadata.
+Commands capture seeds and data atomically. Cold readers coordinate by identity
+and stream. Require nonempty clocks covered by the attached replica's applied
+version without pending updates. After `persistDocNow`, advance only
+`cli_process_doc_cursors`. [Same-offset repair](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
+requires unchanged, durably uncovered progress. Never use shared `remoteCursorStore`
+or schedule-only `onPersist*`. Recovery scope survives reattachment.
 One-shot managers disable cloud ephemeral sinks. SQLite repo maintenance
 (`createSqliteRepoMaintenanceStore` / `makeSqliteRepoMaintenance`) is daemon-only
 (`shared-durable` scope): it purges local bodies and cursors for soft-deleted
@@ -80,8 +79,6 @@ workspace-shared runtime baseline. It must remove every option id matched by
 `isSensitiveAcpConfigOptionId`, even when an upstream caller already filtered the
 ACP response; otherwise a future agent can persist and broadcast credential-like
 selector values to collaborators.
-
-One-shot command managers disable cloud ephemeral sinks while keeping durable Streams sync.
 
 ## Presence is ephemeral and partitioned by origin
 
