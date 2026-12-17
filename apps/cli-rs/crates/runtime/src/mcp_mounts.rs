@@ -558,6 +558,13 @@ pub(crate) struct McpMountContext<'a> {
     pub(crate) auth: Option<LocalAuth<'a>>,
 }
 
+#[derive(Default)]
+pub(crate) struct ResolvedMcp {
+    pub(crate) mounts: Vec<McpServerMount>,
+    // Retain only catalog IDs, never the connection, credentials or raw errors.
+    pub(crate) unverified: BTreeSet<String>,
+}
+
 pub(crate) fn load_external_mcp(
     data_plane: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
@@ -565,7 +572,7 @@ pub(crate) fn load_external_mcp(
     selected: &[String],
     host: &MountEnv,
     context: &McpMountContext<'_>,
-) -> Vec<McpServerMount> {
+) -> ResolvedMcp {
     let mode = data_plane.workspace_bundle_security_mode(workspace_id);
     let reason = match (&context.binding, mode) {
         (McpWorkspaceBinding::Blocked(reason), _) => Some(*reason),
@@ -598,7 +605,7 @@ pub(crate) fn load_external_mcp(
         {
             log_mount_failure(workspace_id, session_id, id, id, &invalid(reason));
         }
-        return Vec::new();
+        return ResolvedMcp::default();
     }
 
     let room = DataPlaneRoom::FlockDoc {
@@ -606,7 +613,7 @@ pub(crate) fn load_external_mcp(
     };
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::from(["lody".to_owned()]);
-    let mut mounts = Vec::new();
+    let mut result = ResolvedMcp::default();
     for id in selected.iter().map(|id| id.trim()) {
         if id.is_empty() || !ids.insert(id) {
             continue;
@@ -634,11 +641,16 @@ pub(crate) fn load_external_mcp(
                 }
             });
         match mount {
-            Ok(mount) => mounts.push(mount),
-            Err(reason) => log_mount_failure(workspace_id, session_id, id, &name, &reason),
+            Ok(mount) => result.mounts.push(mount),
+            Err(reason) => {
+                if matches!(reason, MountFailure::LocalAccountUnverified) {
+                    result.unverified.insert(id.to_owned());
+                }
+                log_mount_failure(workspace_id, session_id, id, &name, &reason);
+            }
         }
     }
-    mounts
+    result
 }
 
 pub(crate) async fn resolve_external_mcp(
@@ -655,6 +667,7 @@ pub(crate) async fn resolve_external_mcp(
         Default::default(),
     )
     .await
+    .mounts
 }
 
 pub(crate) struct McpMachineAccount {
@@ -695,13 +708,13 @@ pub(crate) async fn resolve_external_mcp_for_turn(
     session_id: &SessionId,
     selected: Vec<String>,
     context: McpTurnContext,
-) -> Vec<McpServerMount> {
+) -> ResolvedMcp {
     if selected.is_empty() {
-        return Vec::new();
+        return ResolvedMcp::default();
     }
     let Some(data_plane) = data_plane else {
         lody_telemetry::tracing::warn!(session_id = %session_id.0, "selected MCP servers require a workspace catalog");
-        return Vec::new();
+        return ResolvedMcp::default();
     };
     let workspace_id = workspace_id.clone();
     let session_id = session_id.clone();
@@ -751,7 +764,7 @@ pub(crate) async fn resolve_external_mcp_for_turn(
             .map_or_else(McpWorkspaceBinding::default, |admission| {
                 admission.binding(&workspace_id)
             });
-        let mounts = load_external_mcp(
+        let result = load_external_mcp(
             data_plane.as_ref(),
             &workspace_id,
             &session_id,
@@ -762,7 +775,7 @@ pub(crate) async fn resolve_external_mcp_for_turn(
                 auth,
             },
         );
-        if !mounts.is_empty()
+        if !result.mounts.is_empty()
             && matches!(binding, McpWorkspaceBinding::VerifiedEncrypted(_))
             && context.admission.as_ref().is_some_and(|admission| {
                 admission.binding(&workspace_id) != binding
@@ -780,16 +793,16 @@ pub(crate) async fn resolve_external_mcp_for_turn(
                 session_id = %session_id.0,
                 "workspace E2EE binding changed while resolving external MCP servers"
             );
-            return Vec::new();
+            return ResolvedMcp::default();
         }
-        mounts
+        result
     })
     .await
     {
         Ok(mounts) => mounts,
         Err(_) => {
             lody_telemetry::tracing::warn!("workspace MCP catalog reader stopped unexpectedly");
-            Vec::new()
+            ResolvedMcp::default()
         }
     }
 }

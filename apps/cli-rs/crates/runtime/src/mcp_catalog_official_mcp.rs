@@ -263,7 +263,8 @@ pub(super) fn find_official_mcp_template(
 pub(super) fn summarize_discovery_mcp(
     server_id: &str,
     raw: &Value,
-    selected_ids: Option<&[String]>,
+    turn: Option<&lody_ports::ActiveInvocationContext>,
+    blocked: &std::collections::BTreeSet<String>,
 ) -> Option<Value> {
     let obj = raw.as_object()?;
     let id = obj
@@ -302,11 +303,19 @@ pub(super) fn summarize_discovery_mcp(
         "enabledByDefault".to_string(),
         json!(obj.get("enabledByDefault").and_then(Value::as_bool) == Some(true)),
     );
-    if let Some(selected) = selected_ids {
-        row.insert(
-            "selectedForCurrentTurn".to_string(),
-            json!(selected.iter().any(|candidate| candidate == id)),
-        );
+    if let Some(turn) = turn {
+        // Lookup uses the Flock key, just like the mount resolver. An edited
+        // catalog row cannot change which server the driving turn requested.
+        let selected = turn.input_config["mcpServerIds"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|candidate| candidate == server_id));
+        row.insert("selectedForCurrentTurn".to_string(), json!(selected));
+        if selected && blocked.contains(server_id) {
+            row.insert("mountError".to_string(), json!({
+                "code": "MCP_REQUESTER_UNVERIFIED",
+                "message": "Selected for this turn, but the executing machine could not verify permission to use its local credentials."
+            }));
+        }
     }
     Some(Value::Object(row))
 }
@@ -343,4 +352,38 @@ pub(super) fn summarize_official_mcp_templates(servers: &[(String, Value)]) -> V
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::ActiveInvocationContext;
+
+    #[test]
+    fn selected_local_mcp_reports_blocked_mount_independently_of_defaults() {
+        let server = json!({
+            "name": "Metrics", "transport": "http", "enabledByDefault": false,
+            "connection": {"authentication": "local", "url": "https://metrics.example.test/mcp"}
+        });
+        let mut turn = ActiveInvocationContext {
+            requester_user_id: "account".into(),
+            source_turn_id: "turn".into(),
+            input_config: json!({"mcpServerIds":["metrics"]}),
+            notification_origin_turn_ids: None,
+        };
+        let blocked = ["metrics".to_string()].into();
+        let row = summarize_discovery_mcp("metrics", &server, Some(&turn), &blocked).unwrap();
+        assert_eq!(row["selectedForCurrentTurn"], true);
+        assert_eq!(row["enabledByDefault"], false);
+        assert_eq!(row["mountError"]["code"], "MCP_REQUESTER_UNVERIFIED");
+        assert!(!row.to_string().contains("metrics.example.test"));
+
+        turn.input_config = json!({"mcpServerIds":[]});
+        let row = summarize_discovery_mcp("metrics", &server, Some(&turn), &blocked).unwrap();
+        assert_eq!(row["selectedForCurrentTurn"], false);
+        assert!(row.get("mountError").is_none());
+        let unknown = summarize_discovery_mcp("metrics", &server, None, &blocked).unwrap();
+        assert!(unknown.get("selectedForCurrentTurn").is_none());
+        assert!(unknown.get("mountError").is_none());
+    }
 }

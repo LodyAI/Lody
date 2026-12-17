@@ -1414,7 +1414,7 @@ impl LoroSessionRunner {
         };
 
         // A synced turn row contains neither a verified requester nor a proof for its MCP IDs.
-        let external_mcp_mounts = resolve_external_mcp_for_turn(
+        let resolved_mcp = resolve_external_mcp_for_turn(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
@@ -1426,6 +1426,7 @@ impl LoroSessionRunner {
             ),
         )
         .await;
+        let external_mcp_mounts = resolved_mcp.mounts;
         let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
 
         let invocation = FrozenTurnInvocation {
@@ -1548,11 +1549,16 @@ impl LoroSessionRunner {
                 raw_turn_input_cfg.as_ref(),
                 meta_fields.as_ref(),
             );
-        crate::invocation_context::record_turn_input_config(
-            &mut slot.lock().turn_input_configs,
-            &turn_id,
-            turn_input_cfg,
-        );
+        {
+            let mut guard = slot.lock();
+            guard.unverified_mcp = (!resolved_mcp.unverified.is_empty())
+                .then(|| (turn_id.clone(), resolved_mcp.unverified));
+            crate::invocation_context::record_turn_input_config(
+                &mut guard.turn_input_configs,
+                &turn_id,
+                turn_input_cfg,
+            );
+        }
 
         let actions = VecDeque::from(self.step_slot(
             slot,

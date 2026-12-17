@@ -1359,7 +1359,8 @@ impl SessionActor {
                 }),
             },
         )
-        .await;
+        .await
+        .mounts;
         let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
         self.claimed_mcp_mounts = Some((admitted.turn_id.0.clone(), external_mcp_mounts));
         let invocation = FrozenTurnInvocation {

@@ -53,7 +53,7 @@ impl DaemonRuntime {
         workspace_id: WorkspaceId,
         query: McpCatalogQuery,
     ) -> PortResult<AppResponse> {
-        let (requester_user_id, _caller_sid) =
+        let (requester_user_id, caller_sid) =
             self.authorize_mcp_caller(caller, &workspace_id).await?;
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
 
@@ -66,7 +66,39 @@ impl DaemonRuntime {
                     .await
             }
             McpCatalogQuery::McpServers(q) => {
-                self.catalog_list_mcp_servers(&workspace_id, &requester_user_id, &q)
+                let turn = if matches!(caller, VerifiedPrincipal::AgentSession { .. })
+                    && q.source != Some(McpCatalogSource::Official)
+                {
+                    crate::invocation_context::resolve_active_invocation_context(
+                        self,
+                        caller,
+                        &workspace_id,
+                        &caller_sid,
+                    )?
+                } else {
+                    None
+                };
+                let blocked = turn
+                    .as_ref()
+                    .and_then(|active| {
+                        let runner = self.loro_runner.as_ref()?;
+                        let slot = runner
+                            .slots
+                            .lock()
+                            .get(&(workspace_id.0.clone(), caller_sid.0.clone()))
+                            .cloned()?;
+                        let guard = slot.lock();
+                        let (turn_id, ids) = guard.unverified_mcp.as_ref()?;
+                        (turn_id == &active.source_turn_id).then(|| ids.clone())
+                    })
+                    .unwrap_or_default();
+                self.catalog_list_mcp_servers(
+                    &workspace_id,
+                    &requester_user_id,
+                    &q,
+                    turn.as_ref(),
+                    &blocked,
+                )
             }
             McpCatalogQuery::AgentConfigs(McpCatalogResourceQuery::List(q)) => {
                 self.catalog_list_agent_configs(&workspace_id, &requester_user_id, &q, now_ms)
@@ -820,6 +852,8 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         requester_user_id: &UserId,
         q: &McpCatalogMcpQuery,
+        turn: Option<&lody_ports::ActiveInvocationContext>,
+        blocked: &BTreeSet<String>,
     ) -> PortResult<AppResponse> {
         let dp = self.require_data_plane()?;
         let wf_room = DataPlaneRoom::FlockDoc {
@@ -837,7 +871,7 @@ impl DaemonRuntime {
         } else {
             servers
                 .iter()
-                .filter_map(|(id, raw)| summarize_discovery_mcp(id, raw, None))
+                .filter_map(|(id, raw)| summarize_discovery_mcp(id, raw, turn, blocked))
                 .collect()
         };
 

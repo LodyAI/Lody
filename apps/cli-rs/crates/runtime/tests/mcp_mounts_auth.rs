@@ -90,7 +90,8 @@ async fn external_credentials_reach_the_mount_and_rotation_changes_its_digest() 
         &ids,
         &env,
         &McpMountContext::default(),
-    );
+    )
+    .mounts;
     let mounts = build_session_mcp_mounts(
         &Arc::new(RwLock::new(None)),
         None,
@@ -187,14 +188,17 @@ async fn external_credentials_reach_the_mount_and_rotation_changes_its_digest() 
         ("MCP_TOKEN", "bearer-rotated"),
     ] {
         env.0.insert(name.to_owned(), value.to_owned());
-        let new = external_mcp_digest(&load_external_mcp(
-            hub.as_ref(),
-            &ws,
-            &sid,
-            &ids,
-            &env,
-            &McpMountContext::default(),
-        ));
+        let new = external_mcp_digest(
+            &load_external_mcp(
+                hub.as_ref(),
+                &ws,
+                &sid,
+                &ids,
+                &env,
+                &McpMountContext::default(),
+            )
+            .mounts,
+        );
         assert_ne!(new, previous);
         previous = new;
     }
@@ -286,6 +290,8 @@ async fn bad_catalog_entries_warn_without_disclosing_connection_values() {
         &env,
         &McpMountContext::default(),
     );
+    assert_eq!(mounts.unverified, ["local-auth".to_string()].into());
+    let mounts = mounts.mounts;
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].name, "good");
 
@@ -431,6 +437,7 @@ fn encrypted_mount_requires_matching_verified_binding_and_current_oauth_credenti
                 }),
             },
         )
+        .mounts
     };
     let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let trust_state = Arc::clone(&unlocked);
@@ -583,6 +590,7 @@ fn missing_linux_helper_uses_only_private_matching_machine_secrets() {
                 }),
             },
         )
+        .mounts
     };
     let grant = McpFileGrant::new(root.path(), &machine.0, &ws.0, &user.0, "metrics").unwrap();
     let endpoint = target["url"].as_str().unwrap();
