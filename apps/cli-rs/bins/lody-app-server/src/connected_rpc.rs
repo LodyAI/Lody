@@ -1,20 +1,20 @@
-//! User-authenticated E2EE Convex RPC (`e2eeWorkspaces:create`, pairing, invites, recovery)
-//! for the `connected` app-server, sent with the profile's persisted bearer.
+//! Profile-scoped authentication for the connected desktop's Convex requests.
 
 use async_trait::async_trait;
-use lody_backend::ConvexJwtBroker;
 use lody_backend::convex_auth::post_convex_rpc;
-use lody_client::{E2eeCloudRpcPort, E2eeConvexEndpoint};
-use lody_core::{ControlApiUrl, ServerProfile};
-use lody_ports::{ClockPort, PortResult};
+use lody_backend::{ConvexAuthProvider, ConvexJwtBroker, with_convex_auth_retry};
+use lody_client::{ClientHostBridge, E2eeCloudRpcPort, E2eeConvexEndpoint};
+use lody_core::{ControlApiUrl, ServerId, ServerProfile};
+use lody_ports::{ClockPort, PortError, PortResult};
 use serde_json::Value;
 use std::sync::Arc;
 
-/// [`E2eeCloudRpcPort`] posting typed endpoints to the profile's Convex control API.
+/// Shares one exchange cache across the control, workspace and blind E2EE ports.
 pub(crate) struct ProfileE2eeCloudRpc {
     control_api_url: ControlApiUrl,
-    // Only its HTTP client is used: it honors the profile's CA bundle and proxy policy.
-    http: ConvexJwtBroker,
+    server_id: ServerId,
+    broker: ConvexJwtBroker,
+    host: Arc<dyn ClientHostBridge>,
     bearer_token: Option<String>,
 }
 
@@ -22,13 +22,41 @@ impl ProfileE2eeCloudRpc {
     pub(crate) fn new(
         profile: &ServerProfile,
         bearer_token: Option<String>,
+        host: Arc<dyn ClientHostBridge>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
         Ok(Self {
             control_api_url: profile.control_api_url()?,
-            http: ConvexJwtBroker::new(profile, clock)?,
+            server_id: profile.server_id.clone(),
+            broker: ConvexJwtBroker::new(profile, clock)?,
+            host,
             bearer_token,
         })
+    }
+}
+
+#[async_trait]
+impl ConvexAuthProvider for ProfileE2eeCloudRpc {
+    async fn convex_bearer(&self) -> PortResult<Option<String>> {
+        if let Some(token) = &self.bearer_token {
+            return Ok(Some(token.clone()));
+        }
+        let session = self
+            .host
+            .current_auth_token(&self.server_id)
+            .await?
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| PortError::auth_revoked("desktop host is signed out"))?;
+        let jwt = self.broker.resolve_convex_token(&session).await?;
+        // The broker also accepts pre-exchanged JWTs. DesktopHost supplies sessions only.
+        if jwt == session.trim() {
+            return Err(PortError::auth_revoked("expected an exchanged Convex JWT"));
+        }
+        Ok(Some(jwt))
+    }
+
+    fn invalidate(&self, rejected: &str) -> bool {
+        self.broker.invalidate_if_matches(rejected)
     }
 }
 
@@ -40,13 +68,172 @@ impl E2eeCloudRpcPort for ProfileE2eeCloudRpc {
             .convex_rpc_url(endpoint.kind().as_str())?;
         let path = endpoint.path();
         let args = endpoint.into_args()?;
-        post_convex_rpc(
-            self.http.http_client(),
-            &rpc_url,
-            path,
-            &args,
-            self.bearer_token.as_deref(),
-        )
+        let (url, args) = (&rpc_url, &args);
+        with_convex_auth_retry(self, |bearer| async move {
+            post_convex_rpc(
+                self.broker.http_client(),
+                url,
+                path,
+                args,
+                bearer.as_deref(),
+            )
+            .await
+        })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::{PortErrorKind, VirtualClock};
+    use parking_lot::Mutex;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    struct Host {
+        server: ServerId,
+        session: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for Host {
+        async fn current_auth_token(&self, server: &ServerId) -> PortResult<Option<String>> {
+            assert_eq!(server, &self.server);
+            Ok(self.session.lock().clone())
+        }
+    }
+
+    async fn desktop() -> (ProfileE2eeCloudRpc, Arc<Host>, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let profile = ServerProfile::from_discovery_json(
+            &origin,
+            &json!({
+                "schemaVersion": 1,
+                "instanceId": "desktop",
+                "controlApiUrl": origin,
+                "authIssuerUrl": origin
+            })
+            .to_string(),
+            Default::default(),
+        )
+        .unwrap();
+        let host = Arc::new(Host {
+            server: profile.server_id.clone(),
+            session: Mutex::new(Some("host-session".into())),
+        });
+        let rpc =
+            ProfileE2eeCloudRpc::new(&profile, None, host.clone(), Arc::new(VirtualClock::new(0)))
+                .unwrap();
+        (rpc, host, listener)
+    }
+
+    fn describe() -> E2eeConvexEndpoint {
+        E2eeConvexEndpoint::E2eeWorkspacesDescribe {
+            workspace_id: "vault".into(),
+        }
+    }
+
+    async fn respond(listener: &TcpListener, token: &str, status: u16, body: Value) {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+        }
+        let headers = headers.to_lowercase();
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == format!("authorization: bearer {token}"))
+        );
+        if token == "host-session" {
+            assert!(headers.starts_with("get /api/auth/convex/token "));
+        } else {
+            assert!(headers.starts_with("post /api/query "));
+            let size = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut bytes = vec![0; size];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert!(!String::from_utf8(bytes).unwrap().contains("host-session"));
+        }
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_session_is_exchanged_once_per_cached_jwt_and_sign_out_fails_closed() {
+        let (rpc, host, listener) = desktop().await;
+        let requests = async {
+            respond(&listener, "host-session", 200, json!({"token":"jwt-a"})).await;
+            respond(
+                &listener,
+                "jwt-a",
+                200,
+                json!({"status":"success","value":"vault"}),
+            )
+            .await;
+            respond(&listener, "jwt-a", 401, json!({})).await;
+            respond(&listener, "host-session", 200, json!({"token":"jwt-b"})).await;
+            respond(
+                &listener,
+                "jwt-b",
+                200,
+                json!({"status":"success","value":"refreshed"}),
+            )
+            .await;
+            respond(&listener, "jwt-b", 401, json!({})).await;
+            respond(&listener, "host-session", 200, json!({"token":"jwt-c"})).await;
+            respond(&listener, "jwt-c", 401, json!({})).await;
+        };
+        let calls = async {
+            assert_eq!(rpc.call_e2ee_endpoint(describe()).await.unwrap(), "vault");
+            assert_eq!(
+                rpc.call_e2ee_endpoint(describe()).await.unwrap(),
+                "refreshed"
+            );
+            assert_eq!(
+                rpc.call_e2ee_endpoint(describe()).await.unwrap_err().kind,
+                PortErrorKind::Unauthorized
+            );
+            *host.session.lock() = None;
+            assert_eq!(
+                rpc.call_e2ee_endpoint(describe()).await.unwrap_err().kind,
+                PortErrorKind::Unauthorized
+            );
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(requests, calls);
+        })
+        .await
+        .expect("unexpected exchange or retry sequence");
+    }
+
+    #[tokio::test]
+    async fn rejected_exchange_never_falls_back_to_the_host_session() {
+        for (status, kind) in [
+            (401, PortErrorKind::Unauthorized),
+            (404, PortErrorKind::Unavailable),
+        ] {
+            let (rpc, _host, listener) = desktop().await;
+            let ((), result) = tokio::join!(
+                respond(&listener, "host-session", status, json!({})),
+                rpc.call_e2ee_endpoint(describe())
+            );
+            assert_eq!(result.unwrap_err().kind, kind);
+        }
     }
 }
