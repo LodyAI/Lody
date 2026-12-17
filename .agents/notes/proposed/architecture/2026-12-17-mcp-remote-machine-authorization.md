@@ -56,7 +56,7 @@ sign-in state.
 
 - The Rust daemon advertises neither `mcpToolDiscovery` nor
   `mcpLocalAuthentication`, publishes no `mcpReadiness` rows and has no
-  `lody mcp auth` command, so its machines read "status not reported" with no
+  `lody mcp auth` command, so its machines read "can't confirm yet" with no
   sign-in command, and a schedule on it cannot carry an explicit MCP selection
   (`schedules` v3). It does mount selected servers with its own local
   credentials (`apps/cli-rs/crates/runtime/src/mcp_mounts.rs`).

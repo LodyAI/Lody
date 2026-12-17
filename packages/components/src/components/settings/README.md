@@ -244,13 +244,19 @@ Sorbet configures per conversation.
 
 ## MCP server rows
 
-Every MCP row, official or custom, shows the same three things: whether the
-service can be used on each of the viewer's machines (`McpMachineSummary`, local
-machine first), this machine's next step (`LocalAction`, hidden when viewing
-another machine's default tab) and the quick actions. The editor's
-`McpMachineAccessList` repeats that per machine with a reason line; the service
-definition is shared, while sign-in belongs to each machine. When a workspace has multiple machines, Settings → MCP offers a machine
-selector (defaulting to the local machine) whose default switches write that
+Settings → MCP reads one machine at a time. The machine selector (local
+machine first, marked "this machine") defaults to the local machine, and
+`openSettings('mcp', { machineId })` from a conversation's "+" menu opens it on
+the machine that conversation runs on. A strip under the selector names that
+machine, says its presence is only machine presence, and states that "Use by
+default" applies to new sessions on that machine. Each row shows only that
+machine's state (`McpHereStatus`; a tool count only when that machine listed
+the tools), this machine's next step (`LocalAction`, only when the local
+machine is selected) and the quick actions. The editor of an existing entry
+(`McpMachineDetail`) leads with the selected machine's result, reason and
+action; other machines, including this machine's sign-in panel when another
+machine is selected, fold into "Other machines", and the shared definition
+folds into "Shared configuration". The default switches write the selected
 machine's Machine Flock `mcpDefault` row (`project > machine > workspace`);
 non-owners view shared machines read-only. `useMachineMcpDefault` gates reads on
 local Machine Flock readiness (never treating an unopened document as "inherits
@@ -269,13 +275,15 @@ entry made from each template is the one shown as that service.
   (`identity_unverified`), then the published row. "Available" needs a tool
   listing observed within 24 hours (`stale` after that); a sign-in alone reads
   "signed in", and a machine that publishes no observations (no
-  `mcpToolDiscovery`, which includes today's Rust daemon) reads "status not
-  reported" with its registered version. No capability proves a daemon cannot
+  `mcpToolDiscovery`, which includes today's Rust daemon) reads "can't confirm
+  yet" with its registered version. No capability proves a daemon cannot
   mount MCP, so no state claims it.
   Only "needs sign-in", "expired" and "connection failed" count as blocking.
 - `useMcpTargetAvailability` evaluates the same rule for a composer's or
-  Schedule's execution machine. The "+" menu names that machine and reports
-  "selected N, known available M"; sending or saving with a blocking selection
+  Schedule's execution machine. The "+" menu names that machine once and counts
+  the selection as available, needs attention and unknown
+  (`summarizeMcpSelection`), never folding unknown into a failure; each row
+  carries one short state, with details on hover. Sending or saving with a blocking selection
   opens `McpSendAttentionDialog`, which keeps the draft and offers settings,
   continuing without those servers, or continuing anyway. Unknown states never
   prompt.

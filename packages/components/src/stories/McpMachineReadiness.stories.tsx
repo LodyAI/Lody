@@ -651,3 +651,27 @@ export const RustTonboSchedule: Story = {
     </Fixture>
   ),
 };
+
+/**
+ * The real way into Settings from a conversation: open "+" → MCP → "Manage MCP
+ * servers" in the composer, which calls `openSettings('mcp', { machineId })`
+ * with the machine the conversation runs on, so the page opens on Tonbo.
+ */
+export const RustTonboFromSession: Story = {
+  render: () => (
+    <Fixture tonbo="rust">
+      <TonboComposer />
+      <DesktopSettingsModal />
+    </Fixture>
+  ),
+};
+
+/** The same jump with the simulated Tonbo, which reports a missing PostHog sign-in. */
+export const SimulatedTonboFromSession: Story = {
+  render: () => (
+    <Fixture tonbo="simulated">
+      <TonboComposer />
+      <DesktopSettingsModal />
+    </Fixture>
+  ),
+};

@@ -232,8 +232,6 @@ export function useSessionMcpSelection(
             target: {
               machineName: target.machineName,
               availability: target.availability,
-              availableCount: summarizeMcpSelection(servers, selectedIds, target.availability)
-                .availableCount,
             },
           }
         : {}),

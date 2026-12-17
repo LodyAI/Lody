@@ -24,7 +24,8 @@ import {
   summarizeMcpSelection,
   MCP_AVAILABILITY_FRESH_MS,
 } from '../src/components/settings/mcp-row-state';
-import { settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
+import { currentWorkspaceSlugAtom, settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
+import { useOpenSettings } from '../src/hooks/use-open-settings';
 import { initI18n } from '../src/i18n';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -80,6 +81,10 @@ vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
   }),
 }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useRouter: () => ({ navigate: vi.fn() }),
+}));
 
 /** Opens a row's tool popover from its "N tools" trigger. */
 function openTools(scope: ParentNode, label: string) {
@@ -375,6 +380,9 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
       );
       expect(catalog.openExternal).not.toHaveBeenCalled();
       if (scenario === 'manual') {
+        // An existing entry leads with this machine; its shared configuration is folded.
+        expect(document.querySelector('input[id$="-url"]')).toBeNull();
+        await act(async () => button('Shared configuration (all machines)').click());
         await act(async () => button('Manual credentials').click());
         const input = document.querySelector<HTMLInputElement>('input[id$="-token"]');
         if (!input) throw new Error('Missing token input');
@@ -394,6 +402,7 @@ it.each(['cancel', 'close-before-ready', 'manual'] as const)(
         await act(async () =>
           document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
         );
+        await act(async () => button('Shared configuration (all machines)').click());
         const url = document.querySelector<HTMLInputElement>('input[id$="-url"]');
         if (!url) throw new Error('Missing MCP URL input');
         await act(async () => {
@@ -601,19 +610,62 @@ it('adds an official sign-in service from its card and finishes a remote browser
     await act(async () => button('Close').click());
 
     expect(container.textContent).toContain('1 tool');
-    // Each machine says its own state in words: this one just listed the tools,
-    // the build server listed them recently, and the idle box reports nothing.
-    // The sign-in just made on the laptop never lends the idle box a state.
-    expect(
-      [...container.querySelectorAll('[data-machine-id]')].map((item) => [
+    // The page reads one machine at a time. On this laptop the row shows the
+    // tool listing just made, with this machine's actions.
+    const here = () =>
+      [...container.querySelectorAll('[data-mcp-here]')].map((item) => [
+        item.getAttribute('data-machine-id'),
+        item.getAttribute('data-mcp-here'),
         item.textContent,
-        item.querySelector('[data-mcp-availability]')?.getAttribute('data-mcp-availability'),
-      ])
-    ).toEqual([
-      ['LaptopAvailable', 'available'],
-      ['Build serverAvailable', 'available'],
-      ['Idle boxStatus not reported', 'not_reported'],
-    ]);
+      ]);
+    const context = () =>
+      container
+        .querySelector('[data-mcp-machine-context]')
+        ?.getAttribute('data-mcp-machine-context');
+    expect(context()).toBe('local');
+    expect(here()).toEqual([['local', 'available', 'Available']]);
+    /** A machine pill; the selected one also says when that machine is offline. */
+    const pill = (label: string) => {
+      const found = [...container.querySelectorAll('button[data-pill]')].find((item) =>
+        item.textContent?.startsWith(label)
+      );
+      if (!found) throw new Error(`Missing ${label}`);
+      return found as HTMLButtonElement;
+    };
+    expect(pill('Laptop (this machine)')).toBeTruthy();
+    // The build server listed the tools itself, so its count is its own; the
+    // laptop's tool button and sign-in never show on its row.
+    await act(async () => pill('Build server').click());
+    expect(context()).toBe('server-box');
+    expect(here()).toEqual([['server-box', 'available', 'Available · 1 tool']]);
+    expect(container.querySelector('[data-mcp-here] ~ *')).toBeNull();
+    expect([...container.querySelectorAll('button')].map((item) => item.textContent)).not.toContain(
+      '1 tool'
+    );
+    // The idle box reports nothing: it reads as unknown, never as failed, and
+    // the sign-in just made on the laptop lends it nothing.
+    await act(async () => pill('Idle box').click());
+    expect(here()).toEqual([['idle-box', 'not_reported', 'Can’t confirm yet']]);
+    expect([...container.querySelectorAll('button')].map((item) => item.textContent)).not.toContain(
+      'Authorize'
+    );
+    // Its detail leads with the idle box, explains why in words, and keeps the
+    // laptop (and its sign-in) folded among the other machines.
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    const current = document.querySelector('[data-mcp-current-machine]');
+    expect(current?.getAttribute('data-mcp-current-machine')).toBe('idle-box');
+    expect(current?.textContent).toContain('Can’t confirm yet whether Idle box can use Linear');
+    expect(current?.querySelector('[data-mcp-remote-sign-in="none"]')?.textContent).toContain(
+      'signing in on Laptop does not make it available on Idle box'
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain('Finish sign-in');
+    await act(async () => button('Close').click());
+    // Back on the laptop, its own state and action return unchanged.
+    await act(async () => pill('Laptop (this machine)').click());
+    expect(here()).toEqual([['local', 'available', 'Available']]);
+    expect(button('1 tool', container)).toBeTruthy();
     expect(JSON.stringify(sharedWrites)).not.toContain('state=s1');
   } finally {
     await act(async () => root.unmount());
@@ -849,10 +901,22 @@ it('shows a service as available on a machine only after that machine recently l
     selectedCount: 4,
     availableCount: 1,
     issues: [{ serverId: 'posthog', serverName: 'PostHog', state: 'needs_sign_in' }],
+    unknownCount: 2,
   });
+  // Nothing known is "unknown", never "failed".
+  expect(
+    summarizeMcpSelection(
+      servers,
+      ['notion', 'context7'],
+      new Map([
+        ['notion', 'unchecked'],
+        ['context7', 'not_reported'],
+      ])
+    )
+  ).toEqual({ selectedCount: 2, availableCount: 0, issues: [], unknownCount: 2 });
 });
 
-it("tells each machine how to sign in to a service, offering a command only where that machine's own Lody accepts it", async () => {
+it('opened from a session on Tonbo, reads Tonbo first and offers each other machine only a sign-in its own Lody accepts', async () => {
   await initI18n('en');
   const serverId = '3f1c2a9e-7b6d-4c1e-9a0b-5d2e8f4c6a71' as McpServerId;
   catalog.servers = [
@@ -924,47 +988,95 @@ it("tells each machine how to sign in to a service, offering a command only wher
   document.body.append(container);
   const root = createRoot(container);
   try {
+    /** What a session's "+" menu does: open MCP settings on the machine it runs on. */
+    function SessionEntry() {
+      const { openSettings } = useOpenSettings();
+      return (
+        <button
+          type="button"
+          data-testid="from-session"
+          onClick={() =>
+            openSettings('mcp', {
+              machineId: 'tonbo' as MachineId,
+              action: { kind: 'settings', tab: 'mcp', serverId },
+            })
+          }
+        />
+      );
+    }
+    store.set(currentWorkspaceSlugAtom, 'workspace');
     await act(async () =>
       root.render(
         <Provider store={store}>
           <Tooltip.Provider>
+            <SessionEntry />
             <McpSetting />
           </Tooltip.Provider>
         </Provider>
       )
     );
-    await act(async () =>
-      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    // Before the jump the page reads this laptop, which is signed in.
+    expect(container.querySelector('[data-mcp-here]')?.getAttribute('data-mcp-here')).toBe(
+      'signed_in'
     );
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="from-session"]')?.click()
+    );
+    // The page now reads Tonbo, and its row says unknown, with no action of the laptop's.
+    expect(
+      container
+        .querySelector('[data-mcp-machine-context]')
+        ?.getAttribute('data-mcp-machine-context')
+    ).toBe('tonbo');
+    const row = container.querySelector('[data-mcp-here]');
+    expect([row?.getAttribute('data-machine-id'), row?.textContent]).toEqual([
+      'tonbo',
+      'Can’t confirm yet',
+    ]);
+    // "Use by default" is Tonbo's own default for new sessions there, and says so.
+    expect(container.querySelector('[role="switch"]')?.getAttribute('aria-label')).toBe(
+      'Select Issues by default on Tonbo'
+    );
+    expect(container.querySelector('[data-mcp-machine-context]')?.textContent).toContain(
+      '“Use by default” applies only to new sessions on Tonbo.'
+    );
+    // The service opened in its editor, led by Tonbo's result and the reason in words.
+    const current = document.querySelector('[role="dialog"] [data-mcp-current-machine]');
+    expect(current?.getAttribute('data-mcp-current-machine')).toBe('tonbo');
+    expect(current?.textContent).toContain('Can’t confirm yet whether Tonbo can use Issues');
+    expect(current?.textContent).toContain('Lody 0.1.0 on Tonbo does not report MCP status');
+    expect(current?.querySelector('[data-mcp-remote-sign-in="command"]')).toBeNull();
+    expect(current?.querySelector('[data-mcp-remote-sign-in="none"]')?.textContent).toContain(
+      'signing in on Laptop does not make it available on Tonbo'
+    );
+    // The laptop's sign-in is not the lead action here; it is folded with the other machines.
+    expect(document.querySelector('[role="dialog"] li[data-machine-id]')).toBeNull();
+    const others = [...document.querySelectorAll('[role="dialog"] button')].find((item) =>
+      item.textContent?.startsWith('Other machines')
+    );
+    if (!others) throw new Error('Missing other machines');
+    await act(async () => others.click());
     const machine = (id: string) => {
       const found = document.querySelector(`[role="dialog"] li[data-machine-id="${id}"]`);
       if (!found) throw new Error(`Missing ${id}`);
       return found;
     };
     expect(
-      ['local', 'node-box', 'old-box', 'tonbo'].map((id) =>
+      ['local', 'node-box', 'old-box'].map((id) =>
         machine(id).getAttribute('data-mcp-availability')
       )
-    ).toEqual(['signed_in', 'unchecked', 'unchecked', 'not_reported']);
+    ).toEqual(['signed_in', 'unchecked', 'unchecked']);
+    expect(document.querySelector('[role="dialog"] li[data-machine-id="tonbo"]')).toBeNull();
 
     // A current Node CLI accepts the exact command, scoped to this workspace.
     expect(
       machine('node-box').querySelector('[data-mcp-remote-sign-in="command"] > span')?.textContent
     ).toBe(`lody mcp auth login ${serverId} --workspace workspace-1`);
-    // Neither an older CLI nor the Rust daemon is shown a command it may not have.
-    for (const id of ['old-box', 'tonbo'])
-      expect(machine(id).querySelector('[data-mcp-remote-sign-in="command"]')).toBeNull();
+    // An older CLI is shown no command it may not have.
+    expect(machine('old-box').querySelector('[data-mcp-remote-sign-in="command"]')).toBeNull();
     expect(machine('old-box').textContent).toContain(
       'Old box has to sign in on itself. Its Lody has no sign-in command that can be shown here, and signing in on Laptop does not make it available on Old box.'
     );
-    // Tonbo is unknown, not unsupported, and the laptop's sign-in is not offered as a fix.
-    expect(machine('tonbo').textContent).toContain(
-      'Lody 0.1.0 on Tonbo does not report MCP service status'
-    );
-    expect(machine('tonbo').textContent).toContain(
-      'signing in on Laptop does not make it available on Tonbo'
-    );
-    expect(machine('tonbo').textContent).not.toContain('signed in');
   } finally {
     await act(async () => root.unmount());
     container.remove();

@@ -242,6 +242,11 @@ export type McpSelectionSummary = {
   availableCount: number;
   /** Selected entries the target cannot use, with evidence. */
   issues: McpSelectionIssue[];
+  /**
+   * Selected entries with neither proof: not reported, not checked, offline,
+   * signed in but not listed. Never counted as failures; they never block.
+   */
+  unknownCount: number;
 };
 
 export function summarizeMcpSelection(
@@ -259,5 +264,10 @@ export function summarizeMcpSelection(
     else if (state && isBlockingMcpAvailability(state))
       issues.push({ serverId: server.id, serverName: server.name, state });
   }
-  return { selectedCount: chosen.length, availableCount, issues };
+  return {
+    selectedCount: chosen.length,
+    availableCount,
+    issues,
+    unknownCount: chosen.length - availableCount - issues.length,
+  };
 }

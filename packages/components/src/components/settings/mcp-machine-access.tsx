@@ -3,12 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { Badge } from '@lody/ui/badge';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import type { ReactNode } from 'react';
 import { CopyButton } from '@/ui/copy-button';
-import { Section } from './form-primitives';
+import { CollapsibleSection, Section } from './form-primitives';
 import { settingsMaterial as material } from './material.stylex';
 import type { McpAvailability, McpMachineState } from './mcp-row-state';
-
-const MAX_SUMMARY_MACHINES = 3;
 
 const styles = stylex.create({
   dot: {
@@ -25,28 +24,39 @@ const styles = stylex.create({
     backgroundColor: 'transparent',
     boxShadow: `inset 0 0 0 1.5px ${colors.tertiaryLabel}`,
   },
-  summary: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    columnGap: space[3],
-    rowGap: '2px',
-    minWidth: 0,
-    fontSize: uiText.footnoteSize,
-    color: colors.secondaryLabel,
-  },
-  summaryItem: {
+  /** One row's state on the selected machine: the line a reader looks for first. */
+  here: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: space[1],
+    gap: space[1.5],
     minWidth: 0,
-    whiteSpace: 'nowrap',
+    fontSize: uiText.footnoteSize,
+    lineHeight: 1.375,
+    fontWeight: 500,
+    color: colors.secondaryLabel,
   },
-  summaryName: {
+  hereReady: { color: colors.success },
+  hereAttention: { color: colors.warning },
+  hereError: { color: colors.destructive },
+  hereHint: { fontWeight: 400, color: colors.tertiaryLabel },
+  headline: {
+    margin: 0,
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    fontSize: uiText.bodySize,
+    lineHeight: 1.4,
+    fontWeight: 500,
     color: colors.label,
-    maxWidth: '12em',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
+  },
+  current: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingBlock: space[3],
+    paddingInline: space[3],
+    borderRadius: '10px',
+    backgroundColor: material.groupFill,
   },
   list: {
     display: 'flex',
@@ -115,6 +125,10 @@ const styles = stylex.create({
 type Tone = 'ready' | 'attention' | 'error' | 'offline' | 'neutral';
 
 export function mcpAvailabilityTone(state: McpAvailability): Tone {
+  return availabilityTone(state);
+}
+
+function availabilityTone(state: McpAvailability): Tone {
   switch (state) {
     case 'available':
       return 'ready';
@@ -150,26 +164,38 @@ export function McpAvailabilityDot({ state }: { state: McpAvailability }) {
   );
 }
 
-/** "Mac · Available   Tonbo · Needs sign-in", inside a row's body; it is text, never a control. */
-export function McpMachineSummary({ machines }: { machines: readonly McpMachineState[] }) {
+/**
+ * The selected machine's state for one service, as the row's one status line.
+ * A tool count appears only when this machine actually listed the tools.
+ */
+export function McpHereStatus({
+  machine,
+  hint,
+}: {
+  machine: McpMachineState;
+  /** A few words on what to do next, e.g. where sign-in has to happen. */
+  hint?: string;
+}) {
   const { t } = useTranslation();
-  if (machines.length === 0) return null;
-  const shown = machines.slice(0, MAX_SUMMARY_MACHINES);
-  const hidden = machines.length - shown.length;
+  const tone = availabilityTone(machine.state);
   return (
-    <span {...stylex.props(styles.summary)} aria-label={t('settings.mcp.access.summaryLabel')}>
-      {shown.map((machine) => (
-        <span key={machine.id} {...stylex.props(styles.summaryItem)} data-machine-id={machine.id}>
-          <McpAvailabilityDot state={machine.state} />
-          <span {...stylex.props(styles.summaryName)}>{machine.name}</span>
-          <span>{t(`settings.mcp.availability.${machine.state}`)}</span>
-        </span>
-      ))}
-      {hidden > 0 ? (
-        <span {...stylex.props(styles.summaryItem)}>
-          {t('settings.mcp.access.more', { count: hidden })}
-        </span>
-      ) : null}
+    <span
+      data-mcp-here={machine.state}
+      data-machine-id={machine.id}
+      {...stylex.props(
+        styles.here,
+        tone === 'ready' && styles.hereReady,
+        tone === 'attention' && styles.hereAttention,
+        tone === 'error' && styles.hereError
+      )}
+    >
+      <McpAvailabilityDot state={machine.state} />
+      <span>
+        {machine.state === 'available' && machine.toolCount !== undefined && !machine.local
+          ? `${t('settings.mcp.availability.available')} · ${t('settings.mcp.official.tools', { count: machine.toolCount })}`
+          : t(`settings.mcp.availability.${machine.state}`)}
+      </span>
+      {hint ? <span {...stylex.props(styles.hereHint)}>· {hint}</span> : null}
     </span>
   );
 }
@@ -183,99 +209,160 @@ const SIGN_IN_STATES: ReadonlySet<McpAvailability> = new Set([
   'signed_in',
 ]);
 
+/** Why a machine is in its state, in the reader's words. */
+function reasonFor(machine: McpMachineState, t: ReturnType<typeof useTranslation>['t']): string {
+  if (machine.state === 'not_reported')
+    return machine.version
+      ? t('settings.mcp.access.reason.not_reported_version', {
+          machine: machine.name,
+          version: machine.version,
+        })
+      : t('settings.mcp.access.reason.not_reported', { machine: machine.name });
+  return t(`settings.mcp.access.reason.${machine.state}`, { machine: machine.name });
+}
+
 /**
- * Every machine of the viewer's that could run this service: its name, whether
- * it is this machine, its state with the evidence behind it, and what can be
- * done about it from here. Signing in on this machine happens in the section
- * below; another machine signs in on itself, because its credentials must
- * never leave it. A command is shown only when that machine's daemon is known
- * to accept it; otherwise the row says where sign-in has to happen.
+ * Where another machine signs in: a command only when its daemon is known to
+ * accept it, otherwise a sentence that says signing in here does not help.
  */
-export function McpMachineAccessList({
-  machines,
+function RemoteSignIn({
+  machine,
   signIn,
+  localName,
 }: {
-  machines: readonly McpMachineState[];
-  /** Whether the service needs a sign-in or token at all. */
+  machine: McpMachineState;
   signIn?: 'oauth' | 'token';
+  localName: string;
 }) {
   const { t } = useTranslation();
-  if (machines.length === 0) return null;
-  const localName = machines.find((machine) => machine.local)?.name;
+  if (!signIn || machine.local || machine.state === 'available') return null;
+  const remoteNeedsSignIn = SIGN_IN_STATES.has(machine.state);
+  const command = remoteNeedsSignIn ? machine.signInCommand : undefined;
+  if (command)
+    return (
+      <>
+        <div {...stylex.props(styles.command)} data-mcp-remote-sign-in="command">
+          <span {...stylex.props(styles.code)}>{command}</span>
+          <CopyButton
+            value={command}
+            aria-label={t('settings.mcp.access.copyCommand', { machine: machine.name })}
+          />
+        </div>
+        <p {...stylex.props(styles.note)}>
+          {t('settings.mcp.access.remoteNotice', { machine: machine.name })}
+        </p>
+      </>
+    );
+  if (!remoteNeedsSignIn && machine.state !== 'not_reported') return null;
   return (
-    <Section title={t('settings.mcp.access.title')} hint={t('settings.mcp.access.hint')}>
-      <ul {...stylex.props(styles.list)} aria-label={t('settings.mcp.access.title')}>
-        {machines.map((machine, index) => {
-          const remoteNeedsSignIn =
-            Boolean(signIn) && !machine.local && SIGN_IN_STATES.has(machine.state);
-          const command = remoteNeedsSignIn ? machine.signInCommand : undefined;
-          const remoteOnly =
-            Boolean(signIn) && !machine.local && machine.state !== 'available' && !command;
-          const reason =
-            machine.state === 'not_reported'
-              ? machine.version
-                ? t('settings.mcp.access.reason.not_reported_version', {
-                    machine: machine.name,
-                    version: machine.version,
+    <p {...stylex.props(styles.note)} data-mcp-remote-sign-in="none">
+      {t(
+        remoteNeedsSignIn
+          ? 'settings.mcp.access.remoteNoCommand'
+          : 'settings.mcp.access.remoteOnly',
+        { machine: machine.name, local: localName }
+      )}
+    </p>
+  );
+}
+
+/**
+ * A service's detail, read from the machine the settings page is looking at:
+ * that machine's result, why, and what can be done there first. Other
+ * machines are a folded comparison, and this machine's own sign-in panel
+ * (`localPanel`) leads only when this machine is the one selected; looking at
+ * another machine, it sits with this machine's row in the comparison, because
+ * signing in here never makes a service available there.
+ */
+export function McpMachineDetail({
+  serverName,
+  current,
+  others,
+  signIn,
+  localPanel,
+}: {
+  serverName: string;
+  current: McpMachineState | undefined;
+  others: readonly McpMachineState[];
+  /** Whether the service needs a sign-in or token at all. */
+  signIn?: 'oauth' | 'token';
+  /** This machine's sign-in and check controls. */
+  localPanel?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const localName =
+    [current, ...others].find((machine) => machine?.local)?.name ??
+    t('settings.mcp.access.thisMachine');
+  const localOther = others.some((machine) => machine.local);
+  return (
+    <>
+      {current ? (
+        <Section
+          title={t('settings.mcp.here.title', { machine: current.name })}
+          hint={t('settings.mcp.here.scope')}
+        >
+          <div
+            {...stylex.props(styles.current)}
+            data-mcp-current-machine={current.id}
+            data-mcp-availability={current.state}
+          >
+            <p {...stylex.props(styles.headline)}>
+              <McpAvailabilityDot state={current.state} />
+              <span>
+                {t(`settings.mcp.here.${current.state}`, {
+                  machine: current.name,
+                  server: serverName,
+                })}
+              </span>
+              {current.local ? <Badge>{t('settings.mcp.access.thisMachine')}</Badge> : null}
+            </p>
+            <p {...stylex.props(styles.reason)}>
+              {current.state === 'available' && current.toolCount !== undefined
+                ? t('settings.mcp.here.tools', {
+                    machine: current.name,
+                    count: current.toolCount,
                   })
-                : t('settings.mcp.access.reason.not_reported', { machine: machine.name })
-              : t(`settings.mcp.access.reason.${machine.state}`, { machine: machine.name });
-          return (
-            <li
-              key={machine.id}
-              data-machine-id={machine.id}
-              data-mcp-availability={machine.state}
-              {...stylex.props(styles.item, index > 0 && styles.itemRuled)}
-            >
-              <div {...stylex.props(styles.head)}>
-                <span {...stylex.props(styles.name)}>{machine.name}</span>
-                {machine.local ? <Badge>{t('settings.mcp.access.thisMachine')}</Badge> : null}
-                <span {...stylex.props(styles.state)}>
-                  <McpAvailabilityDot state={machine.state} />
-                  {machine.state === 'available' && machine.toolCount !== undefined
-                    ? `${t('settings.mcp.availability.available')} · ${t('settings.mcp.official.tools', { count: machine.toolCount })}`
-                    : t(`settings.mcp.availability.${machine.state}`)}
-                </span>
-              </div>
-              <p {...stylex.props(styles.reason)}>
-                {reason}
-                {machine.local && signIn && machine.state !== 'available'
-                  ? ` ${t('settings.mcp.access.signInHere')}`
-                  : ''}
-              </p>
-              {remoteOnly ? (
-                <p {...stylex.props(styles.note)} data-mcp-remote-sign-in="none">
-                  {t(
-                    remoteNeedsSignIn
-                      ? 'settings.mcp.access.remoteNoCommand'
-                      : 'settings.mcp.access.remoteOnly',
-                    {
-                      machine: machine.name,
-                      local: localName ?? t('settings.mcp.access.thisMachine'),
-                    }
-                  )}
-                </p>
-              ) : null}
-              {command ? (
-                <>
-                  <div {...stylex.props(styles.command)} data-mcp-remote-sign-in="command">
-                    <span {...stylex.props(styles.code)}>{command}</span>
-                    <CopyButton
-                      value={command}
-                      aria-label={t('settings.mcp.access.copyCommand', {
-                        machine: machine.name,
-                      })}
-                    />
-                  </div>
-                  <p {...stylex.props(styles.note)}>
-                    {t('settings.mcp.access.remoteNotice', { machine: machine.name })}
-                  </p>
-                </>
-              ) : null}
-            </li>
-          );
-        })}
-      </ul>
-    </Section>
+                : reasonFor(current, t)}
+            </p>
+            <RemoteSignIn machine={current} signIn={signIn} localName={localName} />
+          </div>
+          {current.local ? localPanel : null}
+        </Section>
+      ) : current === undefined && localPanel ? (
+        localPanel
+      ) : null}
+      {current && others.length > 0 ? (
+        <CollapsibleSection
+          title={t('settings.mcp.here.others')}
+          count={others.length}
+          defaultOpen={false}
+        >
+          <ul {...stylex.props(styles.list)} aria-label={t('settings.mcp.here.others')}>
+            {others.map((machine, index) => (
+              <li
+                key={machine.id}
+                data-machine-id={machine.id}
+                data-mcp-availability={machine.state}
+                {...stylex.props(styles.item, index > 0 && styles.itemRuled)}
+              >
+                <div {...stylex.props(styles.head)}>
+                  <span {...stylex.props(styles.name)}>{machine.name}</span>
+                  {machine.local ? <Badge>{t('settings.mcp.access.thisMachine')}</Badge> : null}
+                  <span {...stylex.props(styles.state)}>
+                    <McpAvailabilityDot state={machine.state} />
+                    {machine.state === 'available' && machine.toolCount !== undefined
+                      ? `${t('settings.mcp.availability.available')} · ${t('settings.mcp.official.tools', { count: machine.toolCount })}`
+                      : t(`settings.mcp.availability.${machine.state}`)}
+                  </span>
+                </div>
+                <p {...stylex.props(styles.reason)}>{reasonFor(machine, t)}</p>
+                <RemoteSignIn machine={machine} signIn={signIn} localName={localName} />
+              </li>
+            ))}
+          </ul>
+          {localOther && localPanel ? localPanel : null}
+        </CollapsibleSection>
+      ) : null}
+    </>
   );
 }

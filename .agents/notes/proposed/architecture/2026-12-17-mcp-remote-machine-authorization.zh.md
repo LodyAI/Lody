@@ -27,7 +27,7 @@ MCP 设置现在按机器显示可用性，但登录仍只能在当前窗口所�
 
 ## 发现的其他缺口
 
-- Rust 守护进程既不声明 `mcpToolDiscovery` 也不声明 `mcpLocalAuthentication`，不发布 `mcpReadiness` 行，也没有 `lody mcp auth` 命令，所以这些机器显示"未报告状态"且不给登录命令；定时任务在它上面不能显式选择 MCP（`schedules` v3）。它确实会用它自己机器上的凭据挂载已选服务（`apps/cli-rs/crates/runtime/src/mcp_mounts.rs`）。
+- Rust 守护进程既不声明 `mcpToolDiscovery` 也不声明 `mcpLocalAuthentication`，不发布 `mcpReadiness` 行，也没有 `lody mcp auth` 命令，所以这些机器显示"暂时无法确认"且不给登录命令；定时任务在它上面不能显式选择 MCP（`schedules` v3）。它确实会用它自己机器上的凭据挂载已选服务（`apps/cli-rs/crates/runtime/src/mcp_mounts.rs`）。
 - 没有结构化的、按回合的"已选但未挂载"信号。Node CLI 在 ACP 会话建立时，若已选服务无法解析或准备，会写一条 `source: 'configWarning'` 的 `agent_warning` 提示；其内容是英文文本（`formatMcpResolutionProblem`），不带可机读的服务 id 或原因，且针对会话建立而非每个回合。Rust 守护进程只写日志（`tracing::warn!`），包括拒绝未验证同步回合的选择时。界面不解析文本。要补上，需要两个守护进程都写一条结构化提示，例如 `{ turnId, mcpServerId, reason }`，原因取自封闭集合（需要登录、已过期、回合未验证、缺环境变量、连接无效、传输不支持、目录不可用），且不含 URL、请求头或值。
 - 被问到有哪些 MCP 服务时，Agent 还无法区分"默认关闭"、"未选中"和"已选中但未挂载"。
 - "无法确认身份"只根据机器所有权推断，没有按条目的身份证明。

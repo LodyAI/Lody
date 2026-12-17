@@ -1,7 +1,7 @@
 import type { TFunction } from 'i18next';
 import type { McpServerId, WorkspaceMcpServerMeta } from '@lody/shared';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
-import { summarizeMcpSelection, type McpAvailability } from '@/components/settings/mcp-row-state';
+import type { McpAvailability } from '@/components/settings/mcp-row-state';
 
 export type BuildScheduleMcpMenuOptions = {
   value: readonly McpServerId[] | undefined;
@@ -117,14 +117,6 @@ export function buildScheduleMcpMenu({
     footerHint,
     onManageMcp,
     disabled,
-    ...(target
-      ? {
-          target: {
-            ...target,
-            availableCount: summarizeMcpSelection(servers, selectedIds, target.availability)
-              .availableCount,
-          },
-        }
-      : {}),
+    ...(target ? { target } : {}),
   };
 }
