@@ -248,6 +248,53 @@ jobs:
             pnpm --filter acp-extension-dsh build
           fi
 
+      - name: Check loro-dev App credential availability
+        id: loro-app-creds
+        if: matrix.group == 'rest'
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: matrix.group == 'rest' && steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+
+      - name: Configure Rust and loro-dev credentials for e2ee xcheck
+        if: matrix.group == 'rest'
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+        run: |
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+            echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
+            echo "GIT_TERMINAL_PROMPT=0" >> "$GITHUB_ENV"
+          else
+            echo "LODY_SKIP_RUST_XCHECK=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Rust dependencies for e2ee xcheck
+        if: matrix.group == 'rest'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/cli-rs
+          key: ci-e2ee-xcheck
+          cache-on-failure: 'true'
+
       - name: Run tests
         env:
           GROUP: ${{ matrix.group }}
@@ -264,6 +311,10 @@ jobs:
             scope=(--full)
           fi
           node .github/scripts/run-ci-tests.mjs --group "$group" --shard "$shard" "${scope[@]}"
+
+      - name: Clean up loro-dev git credential rewrite
+        if: always() && matrix.group == 'rest'
+        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
 
   # Builds the iroh Node-API module, runs its Rust tests (including a local relay), then
   # the Node suites that exercise the real module and otherwise skip without it.
