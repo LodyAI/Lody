@@ -23,16 +23,18 @@ import { Progress } from '@lody/ui/progress';
 import { Separator } from '@lody/ui/separator';
 import { formatCompactNumber } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
+import { colors } from '@lody/ui/tokens/colors.stylex';
 import {
   FIVE_HOUR_WINDOW_SECONDS,
   SEVEN_DAY_WINDOW_SECONDS,
   formatAgentRateLimitWindowLabel,
   formatRateLimitWindowShortLabel,
-  getAgentRateLimitWindows,
   getContextWindowUsageData,
-  resolveAgentRateLimitForModel,
+  resolveAgentQuotaSummary,
   type MachineRateLimits,
+  type QuotaTone,
 } from '@/lib/session-usage';
+import { QuotaRing } from './agent-quota-indicator';
 
 export type SessionUsagePopoverProps = {
   onRefreshQuota?: () => Promise<boolean>;
@@ -44,6 +46,8 @@ export type SessionUsagePopoverProps = {
   modelLabel?: string | null;
   isContextCompacting?: boolean;
   showRateLimitWithoutContext?: boolean;
+  /** `desktop-strip` shows explicit Ctx / 5h / Weekly rings side by side on desktop. */
+  displayMode?: 'compact' | 'desktop-strip';
   className?: string;
   xstyle?: stylex.StyleXStyles;
 };
@@ -58,6 +62,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   modelLabel,
   isContextCompacting = false,
   showRateLimitWithoutContext = false,
+  displayMode = 'compact',
   className,
   xstyle,
 }: SessionUsagePopoverProps) {
@@ -80,23 +85,22 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   const showRefreshFeedback = Boolean(onRefreshQuota) && pendingRefresh?.trigger === onRefreshQuota;
   const intlLocale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const context = getContextWindowUsageData(contextWindowUsage);
-  const rateLimit = resolveAgentRateLimitForModel({
+  const quotaSummary = resolveAgentQuotaSummary({
     rateLimits,
     agentType,
     agentConfigId,
     modelId,
   });
-  const rateLimitWindows = rateLimit
-    ? getAgentRateLimitWindows(rateLimit.limits).sort(
+  const rateLimit = quotaSummary?.entry ?? null;
+  const rateLimitWindows = quotaSummary
+    ? [...quotaSummary.windows].sort(
         (left, right) => (right.windowDurationSeconds ?? 0) - (left.windowDurationSeconds ?? 0)
       )
     : [];
   const hasRateLimit = rateLimitWindows.length > 0;
   const wallet = rateLimit?.limits.wallet ?? null;
   const hasRateLimitDetails = rateLimit !== null;
-  const triggerRateLimitWindow =
-    rateLimitWindows.find((window) => window.windowDurationSeconds === FIVE_HOUR_WINDOW_SECONDS) ??
-    rateLimitWindows[0];
+  const triggerRateLimitWindow = quotaSummary?.fiveHour ?? rateLimitWindows[0];
   const triggerValue =
     context?.usedPercentage ??
     (showRateLimitWithoutContext ? triggerRateLimitWindow?.usedPercent : undefined);
@@ -107,11 +111,17 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     t('sessions.usage.modelFallback', 'Model usage');
 
   const formatWindowLabel = useCallback(
-    (windowDurationSeconds: number | null): string => {
+    (windowDurationSeconds: number | null, hasExplicitLabel: boolean): string => {
       if (windowDurationSeconds === SEVEN_DAY_WINDOW_SECONDS) {
+        if (!hasExplicitLabel && quotaSummary?.isGemini) {
+          return t('sessions.usage.weeklyGemini', 'Weekly Gemini');
+        }
         return t('sessions.usage.weekly', 'Weekly');
       }
       if (windowDurationSeconds === FIVE_HOUR_WINDOW_SECONDS) {
+        if (!hasExplicitLabel && quotaSummary?.isGemini) {
+          return t('sessions.usage.fiveHourGemini', '5-hour Gemini');
+        }
         return t('sessions.usage.fiveHour', '5 hours');
       }
       if (windowDurationSeconds === null) {
@@ -119,17 +129,70 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       }
       return formatRateLimitWindowShortLabel(windowDurationSeconds);
     },
-    [t]
+    [quotaSummary?.isGemini, t]
   );
 
-  if (!isContextCompacting && triggerValue === undefined) return null;
+  const showStripQuota = Boolean(context || showRateLimitWithoutContext);
+  const stripPills: Array<{
+    key: string;
+    kind: 'five-hour' | 'weekly' | 'other';
+    label: string;
+    remainingPercent: number;
+    tone: QuotaTone;
+  }> = [];
+  if (displayMode === 'desktop-strip' && showStripQuota && quotaSummary) {
+    if (quotaSummary.fiveHour) {
+      stripPills.push({
+        key: 'five-hour',
+        kind: 'five-hour',
+        label: t('sessions.usage.fiveHourShort', '5h'),
+        remainingPercent: quotaSummary.fiveHour.remainingPercent,
+        tone: quotaSummary.fiveHour.tone,
+      });
+    }
+    if (quotaSummary.weekly) {
+      stripPills.push({
+        key: 'weekly',
+        kind: 'weekly',
+        label: t('sessions.usage.weekly', 'Weekly'),
+        remainingPercent: quotaSummary.weekly.remainingPercent,
+        tone: quotaSummary.weekly.tone,
+      });
+    }
+    if (stripPills.length === 0 && quotaSummary.windows[0]) {
+      const fallback = quotaSummary.windows[0];
+      stripPills.push({
+        key: 'fallback',
+        kind: 'other',
+        label: formatRateLimitWindowShortLabel(fallback.windowDurationSeconds),
+        remainingPercent: fallback.remainingPercent,
+        tone: fallback.tone,
+      });
+    }
+  }
+
+  const hasStripTrigger = displayMode === 'desktop-strip' && (Boolean(context) || stripPills.length > 0);
+  if (!isContextCompacting && triggerValue === undefined && !hasStripTrigger) return null;
 
   const roundedTriggerValue = Math.round(triggerValue ?? 0);
+  const stripSummaryParts: string[] = [];
+  if (context) {
+    stripSummaryParts.push(
+      `${t('sessions.usage.contextShort', 'Ctx')} ${Math.round(context.usedPercentage)}%`
+    );
+  }
+  for (const pill of stripPills) {
+    stripSummaryParts.push(`${pill.label} ${Math.round(pill.remainingPercent)}%`);
+  }
   const triggerLabel = isContextCompacting
     ? t('sessions.usage.compactingContext', 'Compacting context')
-    : t('sessions.usage.openWithUsed', 'Open usage details, {{percent}}% used', {
-        percent: roundedTriggerValue,
-      });
+    : displayMode === 'desktop-strip' && stripSummaryParts.length > 0
+      ? t('sessions.usage.openStripAria', 'Open usage details ({{summary}})', {
+          summary: stripSummaryParts.join(' · '),
+        })
+      : t('sessions.usage.openWithUsed', 'Open usage details, {{percent}}% used', {
+          percent: roundedTriggerValue,
+        });
 
   return (
     <Popover.Root
@@ -145,10 +208,11 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
             type="button"
             variant="ghost"
             size="small"
-            xstyle={[styles.trigger, xstyle]}
+            xstyle={[styles.trigger, displayMode === 'desktop-strip' && styles.stripTrigger, xstyle]}
             className={className}
             aria-label={triggerLabel}
             title={triggerLabel}
+            data-usage-display={displayMode}
           >
             {isContextCompacting ? (
               <>
@@ -157,6 +221,47 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                   {t('sessions.usage.compacting', 'Compacting')}
                 </span>
               </>
+            ) : displayMode === 'desktop-strip' ? (
+              <span {...stylex.props(styles.strip)}>
+                {context ? (
+                  <span {...stylex.props(styles.stripPill)} data-usage-pill="context">
+                    <QuotaRing percent={context.usedPercentage} tone="normal" size={13} />
+                    <span {...stylex.props(styles.stripPair)}>
+                      <span {...stylex.props(styles.stripLabel)}>
+                        {t('sessions.usage.contextShort', 'Ctx')}
+                      </span>
+                      <span {...stylex.props(styles.stripValue)}>
+                        {Math.round(context.usedPercentage)}%
+                      </span>
+                    </span>
+                  </span>
+                ) : null}
+                {context && stripPills.length > 0 ? (
+                  <span {...stylex.props(styles.stripSep)} aria-hidden="true" />
+                ) : null}
+                {stripPills.map((pill) => (
+                  <span
+                    key={pill.key}
+                    {...stylex.props(styles.stripPill)}
+                    data-usage-pill={pill.kind}
+                    data-usage-tone={pill.tone}
+                  >
+                    <QuotaRing percent={pill.remainingPercent} tone={pill.tone} size={13} />
+                    <span {...stylex.props(styles.stripPair)}>
+                      <span {...stylex.props(styles.stripLabel)}>{pill.label}</span>
+                      <span
+                        {...stylex.props(
+                          styles.stripValue,
+                          pill.tone === 'warning' && styles.toneWarning,
+                          pill.tone === 'critical' && styles.toneCritical
+                        )}
+                      >
+                        {Math.round(pill.remainingPercent)}%
+                      </span>
+                    </span>
+                  </span>
+                ))}
+              </span>
             ) : (
               <>
                 <UsageRing value={triggerValue ?? 0} />
@@ -213,7 +318,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                   className={stylex.props(styles.stack25).className}
                   label={formatAgentRateLimitWindowLabel(
                     window,
-                    formatWindowLabel(window.windowDurationSeconds),
+                    formatWindowLabel(window.windowDurationSeconds, Boolean(window.label)),
                     t
                   )}
                   value={window.usedPercent}
@@ -361,7 +466,52 @@ function UsageMeter({
 
 const styles = stylex.create({
   spinnerMuted: { color: 'hsl(var(--muted-foreground) / 1)' },
-  trigger: { userSelect: 'none' },
+  trigger: { userSelect: 'none', flexShrink: 0 },
+  stripTrigger: {
+    height: '24px',
+    paddingInline: '6px',
+  },
+  strip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '10px',
+    height: '20px',
+    fontSize: '11.5px',
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  stripPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    height: '20px',
+    lineHeight: '16px',
+    whiteSpace: 'nowrap',
+  },
+  stripPair: {
+    display: 'inline-flex',
+    alignItems: 'baseline',
+    gap: '4px',
+    fontSize: '11.5px',
+    lineHeight: '16px',
+  },
+  stripLabel: {
+    color: colors.tertiaryLabel,
+    fontWeight: 430,
+  },
+  stripValue: {
+    color: colors.secondaryLabel,
+    fontWeight: 500,
+  },
+  stripSep: {
+    width: '1px',
+    height: '11px',
+    backgroundColor: colors.separator,
+    flexShrink: 0,
+  },
+  toneWarning: { color: colors.warning },
+  toneCritical: { color: colors.destructive },
   content: {
     width: 'min(17rem, calc(100vw - 1rem))',
     borderRadius: 'var(--radius-xl)',
