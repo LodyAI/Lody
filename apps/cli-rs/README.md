@@ -119,6 +119,11 @@ signer secret. Never log recovery inputs or file results.
 
 ## Desktop R19 at-rest encryption
 
+During pairing the daemon treats the workspace identity directory as encryption evidence
+even before `binding.json` exists. The mount stays `Unknown` until the engine reports the
+encrypted mode. Starting its supervisor earlier would open the namespace during the initial
+Meta scan and keep that handle open through activation.
+
 The connected daemon seals each encrypted workspace's `loro/namespaces/ns_<hex>.sqlite3`
 (and its WAL) with an R19 at-rest key. On every unlock (pairing activation or restart
 restore) the lifecycle controller derives the key in memory from the workspace custody's
@@ -128,6 +133,8 @@ persisted. Dropping or clearing the namespace (lock, revocation wipe, identity r
 it, so later opens fail closed. With sealing on, the keyring bridge refuses to apply keyring
 state for an encrypted workspace whose key is missing. `lody doctor --daemon --json` reports
 `atRestEncryptionEnabled` and a per-workspace `atRestEncrypted` flag, never the key.
+The latter confirms key installation. To verify storage, check `v2_meta.schema_version = 2`
+in the workspace namespace and scan its database and WAL for the test canaries.
 
 Sealing is on by default. An existing plaintext namespace (`schema_version = 1`) is sealed in
 place in one transaction on its first keyed open, then vacuumed with a truncated WAL.

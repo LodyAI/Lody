@@ -684,7 +684,11 @@ impl DaemonRuntime {
         let Some(mount) = guard.get_mut(workspace_id) else {
             return;
         };
-        if mount.supervisor_is_alive() {
+        // The supervisor's initial Meta scan opens the namespace. Wait for a known mode
+        // so pairing can install the at-rest key before that first open.
+        if matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
+            || mount.supervisor_is_alive()
+        {
             return;
         }
         let Some(resources) = mount.supervisor_resources() else {

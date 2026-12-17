@@ -299,16 +299,23 @@ fn resolve_profile_and_token(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(CANONICAL_LODY_CLOUD_ORIGIN);
-    let auth_origin = host_env
+    let control_origin = host_env
         .auth_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(origin);
+    let auth_origin = host_env
+        .auth_site_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(control_origin);
     let discovery_json = json!({
         "schemaVersion": 1,
         "instanceId": "default",
-        "controlApiUrl": origin,
+        "controlApiUrl": control_origin,
+        "streamsSyncUrl": origin,
         "authIssuerUrl": auth_origin
     })
     .to_string();
@@ -1692,5 +1699,33 @@ async fn reconcile_rpc_workers(
             }
         });
         workers.insert(ws_id, (worker_cancel, handle));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_e2ee_uses_convex_for_control_and_preserves_worker_identity() {
+        let data = tempfile::tempdir().unwrap();
+        let env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data.path().to_string_lossy().into_owned()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://worker.example".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://site.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let (profile, _) =
+            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        assert_eq!(profile.server_origin, "https://worker.example");
+        assert_eq!(profile.discovery.control_api_url, "https://convex.example");
+        assert_eq!(profile.discovery.auth_issuer_url, "https://site.example");
+        assert_eq!(
+            profile.discovery.streams_sync_url.as_deref(),
+            Some("https://worker.example")
+        );
     }
 }

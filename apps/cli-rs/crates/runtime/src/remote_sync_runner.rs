@@ -481,25 +481,39 @@ fn read_json_doc(path: &Path) -> Option<Value> {
     serde_json::from_str(&raw).ok()
 }
 
-fn scan_e2ee_dir_for_workspace(data_dir: &Path, workspace_id: &str) -> (bool, bool) {
+#[derive(Default)]
+struct WorkspaceIdentityStatus {
+    present: bool,
+    active_binding: bool,
+    wiped_or_removed: bool,
+}
+
+fn scan_e2ee_dir_for_workspace(data_dir: &Path, workspace_id: &str) -> WorkspaceIdentityStatus {
+    let mut status = WorkspaceIdentityStatus::default();
     if !is_safe_workspace_segment(workspace_id) {
-        return (false, false);
+        return status;
     }
     let e2ee_dir = data_dir.join("e2ee");
     let Ok(accounts) = std::fs::read_dir(&e2ee_dir) else {
-        return (false, false);
+        return status;
     };
-    let mut active_binding = false;
-    let mut wiped_or_removed = false;
     for acc in accounts.flatten() {
+        if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let ws_dir = acc.path().join(workspace_id);
+        // Pairing creates this directory before it persists a binding or installs the R19 key.
+        if !ws_dir.try_exists().unwrap_or(true) {
+            continue;
+        }
+        status.present = true;
         let binding_meta = std::fs::symlink_metadata(ws_dir.join("binding.json"));
         let has_binding = match binding_meta {
             Ok(_) => true,
             Err(err) => err.kind() != ErrorKind::NotFound,
         };
         if has_binding {
-            active_binding = true;
+            status.active_binding = true;
             continue;
         }
         let has_removal_marker = ws_dir.join("removed.json").try_exists().unwrap_or(false)
@@ -508,10 +522,10 @@ fn scan_e2ee_dir_for_workspace(data_dir: &Path, workspace_id: &str) -> (bool, bo
                 .try_exists()
                 .unwrap_or(false);
         if has_removal_marker {
-            wiped_or_removed = true;
+            status.wiped_or_removed = true;
         }
     }
-    (active_binding, wiped_or_removed)
+    status
 }
 
 fn catalog_e2ee_lists_workspace(data_dir: &Path, workspace_id: &str) -> bool {
@@ -544,10 +558,12 @@ fn inspect_cloud_workspace_disk_status(
     let Some(dir) = data_dir else {
         return CloudWorkspaceDiskStatus::Absent;
     };
-    let (e2ee_active_binding, e2ee_wiped_or_removed) =
-        scan_e2ee_dir_for_workspace(dir, &workspace_id.0);
-    let mut e2ee_evidence =
-        e2ee_active_binding || catalog_e2ee_lists_workspace(dir, &workspace_id.0);
+    let WorkspaceIdentityStatus {
+        present,
+        active_binding: e2ee_active_binding,
+        wiped_or_removed: e2ee_wiped_or_removed,
+    } = scan_e2ee_dir_for_workspace(dir, &workspace_id.0);
+    let mut e2ee_evidence = present || catalog_e2ee_lists_workspace(dir, &workspace_id.0);
 
     if let Some(catalog) = read_json_doc(&dir.join("workspace-catalog.json"))
         && let Some(rows) = catalog.get("workspaces").and_then(Value::as_array)

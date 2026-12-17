@@ -2793,7 +2793,7 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
     let ws_plain = WorkspaceId("ws-cloud-plain".to_string());
     let ws_e2ee = WorkspaceId("ws-cloud-e2ee".to_string());
 
-    // Write active plaintext catalog entry and retained E2EE binding for ws-cloud-e2ee.
+    // Pairing creates a workspace directory before it saves binding.json.
     std::fs::write(
         data_dir.join("workspace-catalog.json"),
         json!({
@@ -2809,12 +2809,8 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
         .join("e2ee")
         .join("acc_hash_1")
         .join("ws-cloud-e2ee");
-    std::fs::create_dir_all(&e2ee_ws_dir).unwrap();
-    std::fs::write(
-        e2ee_ws_dir.join("binding.json"),
-        r#"{"workspaceId":"ws-cloud-e2ee"}"#,
-    )
-    .unwrap();
+    std::fs::create_dir_all(e2ee_ws_dir.join("prepared")).unwrap();
+    std::fs::write(data_dir.join("e2ee/controller-index.json"), "{}").unwrap();
 
     // Even if engine initially reports Plaintext for ws-cloud-e2ee before namespace init,
     // runtime must mount it as Unknown (never Plaintext) until engine reports Encrypted.
@@ -2924,6 +2920,17 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
     assert_eq!(
         mounted_initial[1].security_mode,
         WorkspaceSecurityMode::Plaintext
+    );
+
+    std::fs::write(
+        e2ee_ws_dir.join("binding.json"),
+        r#"{"workspaceId":"ws-cloud-e2ee"}"#,
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&WorkspaceId("*".into()), &DataPlaneRoom::Meta);
+    assert_eq!(
+        list_mounted()[0].security_mode,
+        WorkspaceSecurityMode::Unknown
     );
 
     // Upgrade ws-cloud-e2ee once E2EE hub loads its genesis hash -> Encrypted reflected in ListAttachedWorkspaces.
