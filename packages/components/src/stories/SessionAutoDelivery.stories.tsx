@@ -23,7 +23,7 @@ import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 
 /**
- * Auto delivery across its three surfaces: the Info Bar dialog, the fourth switch
+ * Auto delivery across its surfaces: the Info Bar switch and its dialog, the fourth switch
  * under More > Automation, and the in-conversation status line. The sidebar mark
  * shows only when delivery stalled and needs the person.
  */

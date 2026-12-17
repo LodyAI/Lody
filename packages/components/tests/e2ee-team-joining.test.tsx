@@ -1234,6 +1234,125 @@ describe('encrypted team joining', () => {
     expect(container.textContent).toContain('e2ee.team.pinMismatch');
   });
 
+  it('cancels an earlier pending request from another invitation before submitting this one', async () => {
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    const previousOffer: E2eeMemberOffer = { ...link, token: '55'.repeat(32) };
+    const available = {
+      status: 'available' as const,
+      offer: link,
+      genesisRecordHex: ledgerVector.records[0]!.hex,
+      workspaceName: 'Team',
+      workspaceSlug: 'team',
+      recipientEmailMasked: null,
+      matchesRecipient: null,
+    };
+    const calls: string[] = [];
+    let previous: { offer: E2eeMemberOffer; requestId: string } | null = {
+      offer: previousOffer,
+      requestId: 'prev-req',
+    };
+    const runtime = {
+      pendingMemberJoin: async () => previous,
+      cancelPendingMemberJoin: async (workspaceId: string, expectedRequestId?: string) => {
+        calls.push(`cancel:${workspaceId}:${expectedRequestId}`);
+        previous = null;
+        return { state: 'cancelled' };
+      },
+      prepareMemberJoin: async (target: E2eeMemberOffer) => {
+        calls.push(`prepare:${target.token}`);
+        return { requestId: 'new-req', state: 'pending' as const };
+      },
+      claimMemberJoin: async () => ({ state: 'pending' as const, ready: false }),
+    };
+    await render(
+      <E2eeMemberJoin
+        offer={link}
+        runtime={runtime}
+        accountId="account"
+        emailVerified
+        preview={available}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.previousJoinPending');
+    expect(button('e2ee.team.submit')).toBeUndefined();
+    await act(async () => button('e2ee.team.cancelPreviousJoin').click());
+    await settle();
+    expect(calls).toEqual([`cancel:${link.workspaceId}:prev-req`, `prepare:${link.token}`]);
+    expect(container.textContent).toContain('e2ee.team.waitingApproval');
+
+    // An earlier request already being admitted is resumed, never replaced.
+    calls.length = 0;
+    previous = { offer: previousOffer, requestId: 'prev-req' };
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render(
+      <E2eeMemberJoin
+        offer={link}
+        runtime={{
+          ...runtime,
+          cancelPendingMemberJoin: async () => ({ state: 'admitting' }),
+        }}
+        accountId="account"
+        emailVerified
+        preview={available}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    await act(async () => button('e2ee.team.cancelPreviousJoin').click());
+    await settle();
+    expect(calls).toEqual([]);
+    expect(container.textContent).toContain('e2ee.team.waitingApproval');
+  });
+
+  it('offers to open the workspace when submission reports an existing membership', async () => {
+    const opened: Array<[string | null, string | undefined]> = [];
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    await render(
+      <E2eeMemberJoin
+        offer={link}
+        runtime={{
+          pendingMemberJoin: async () => null,
+          prepareMemberJoin: async () => {
+            throw new Error('already_member');
+          },
+          claimMemberJoin: async () => ({ state: 'pending' as const, ready: false }),
+        }}
+        accountId="account"
+        emailVerified
+        preview={{
+          status: 'available',
+          offer: link,
+          genesisRecordHex: ledgerVector.records[0]!.hex,
+          workspaceName: 'Team',
+          workspaceSlug: 'team',
+          recipientEmailMasked: null,
+          matchesRecipient: null,
+        }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={(slug, id) => opened.push([slug, id])}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    await act(async () => button('e2ee.team.submit').click());
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.alreadyMember');
+    expect(container.textContent).not.toContain('e2ee.team.retryOriginal');
+    expect(button('e2ee.team.submit')).toBeUndefined();
+    await act(async () => button('e2ee.team.openWorkspace').click());
+    expect(opened).toEqual([['team', link.workspaceId]]);
+  });
+
   it('shows WebAssembly guidance card and blocks joining when WebAssembly is unavailable', async () => {
     setXWingHpkeWasmEnabled(false);
     try {
