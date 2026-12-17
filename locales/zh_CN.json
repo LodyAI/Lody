@@ -1114,6 +1114,7 @@
   "archive.deleteConfirm.description.codeSession": "此操作将删除该会话，并移除本机上对应的worktree 目录。",
   "archive.deleteConfirm.title": "确认永久删除？",
   "archive.deleteFailed": "永久删除会话失败",
+  "archive.saveFailed": "无法将归档保存到磁盘",
   "archive.empty": "没有归档的会话",
   "archive.emptyDescription": "归档的会话将显示在这里。",
   "archive.emptySearch": "没有匹配的归档会话",

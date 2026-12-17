@@ -992,6 +992,7 @@
   "archive.deleteConfirm.description.codeSession": "このセッションを削除し、マシン上のセッションブランチの worktree ディレクトリも削除します。",
   "archive.deleteConfirm.title": "完全に削除しますか？",
   "archive.deleteFailed": "セッションの完全削除に失敗しました",
+  "archive.saveFailed": "アーカイブをディスクに保存できませんでした",
   "archive.empty": "アーカイブされたセッションはありません",
   "archive.emptyDescription": "アーカイブしたセッションがここに表示されます。",
   "archive.emptySearch": "一致するアーカイブ済みセッションはありません",

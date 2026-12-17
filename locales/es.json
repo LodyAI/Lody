@@ -992,6 +992,7 @@
   "archive.deleteConfirm.description.codeSession": "Esto eliminará la sesión y quitará el directorio worktree de la rama de la sesión en tu máquina.",
   "archive.deleteConfirm.title": "¿Eliminar permanentemente?",
   "archive.deleteFailed": "No se pudo eliminar permanentemente la sesión",
+  "archive.saveFailed": "No se pudo guardar el archivo en el disco",
   "archive.empty": "No hay sesiones archivadas",
   "archive.emptyDescription": "Las sesiones que archives aparecerán aquí.",
   "archive.emptySearch": "No hay sesiones archivadas que coincidan",
