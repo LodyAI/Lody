@@ -13,7 +13,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import { InMemoryRemoteCursorStore } from '@loro-dev/streams-crdt';
+import { InMemoryRemoteCursorStore, type RemoteCursorStore } from '@loro-dev/streams-crdt';
 import { RepoSyncError, RepoTransportError, type RepoSyncReport } from 'loro-repo';
 
 import { Cause, Effect, Layer } from 'effect';
@@ -165,11 +165,7 @@ vi.mock('loro-repo/transport/streams', () => {
 vi.mock('loro-repo/storage/sqlite', () => ({
   SqliteRepoStore: class SqliteRepoStore {
     storage = {};
-    cursorStore = {
-      load: vi.fn(async () => null),
-      save: vi.fn(async () => {}),
-      delete: vi.fn(async () => {}),
-    };
+    cursorStore = new InMemoryRemoteCursorStore();
     createProcessDocumentCursorStore = () => this.cursorStore;
     close = mocks.sqliteClose;
   },
@@ -191,10 +187,7 @@ vi.mock('@/utils/http-transport', () => ({
 
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { withWorkspaceManager } from '../src/lib/command-runtime';
-import {
-  ProcessDocumentRemoteCursorStore,
-  createCliSqliteRepoStore,
-} from '../src/lib/loro/sqlite-repo-store';
+import { createCliSqliteRepoStore } from '../src/lib/loro/sqlite-repo-store';
 import * as timeoutUtils from '../src/lib/loro/timeout-utils';
 
 const testStreamsTokens = {
@@ -734,11 +727,24 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         decompress: expect.any(Function),
       },
     });
-    // One-shot commands do not pass a cursor scope: their LoroDoc progress must
-    // stay in this process's memory, never the daemon's shared SQLite cursors.
-    expect(mocks.transportOptions[0]).toMatchObject({
-      persistence: { documentRemoteCursorStore: expect.any(ProcessDocumentRemoteCursorStore) },
-    });
+    // The adapter may wrap the command store to report cursor misses.
+    // A save without persisted document data must still stay private.
+    const { persistence } = mocks.transportOptions[0] as {
+      persistence: { documentRemoteCursorStore: RemoteCursorStore };
+    };
+    const shared = manager['sqliteRepoStore']!.sharedDocumentRemoteCursorStore;
+    const streamUrl = mocks.streamsGatewayBaseUrl + '/ds/lody/session';
+    const original = {
+      streamUrl,
+      nextOffset: '00000000000000000001',
+      serverLowerBoundVersion: { '1': 1 },
+      updatedAtMs: 1,
+    };
+    const next = { ...original, nextOffset: '00000000000000000002' };
+    await shared.save(original);
+    await persistence.documentRemoteCursorStore.save(next);
+    expect(await persistence.documentRemoteCursorStore.load(streamUrl)).toEqual(next);
+    expect(await shared.load(streamUrl)).toEqual(original);
 
     await manager.cleanUp({ fast: true });
   });
