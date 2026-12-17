@@ -58,7 +58,6 @@ pub mod keys {
     pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
-    pub const LODY_E2EE_AT_REST: &str = "LODY_E2EE_AT_REST";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
@@ -271,10 +270,6 @@ pub struct HostEnv {
     pub https_proxy: Option<String>,
     pub no_proxy: Vec<String>,
     pub e2ee_dev_custody: bool,
-    /// R19 at-rest sealing of encrypted workspace namespace databases. On by default;
-    /// `LODY_E2EE_AT_REST=0|false|no|off` stops installing at-rest keys, so plaintext
-    /// namespaces stay plaintext and already sealed ones fail closed until it is re-enabled.
-    pub e2ee_at_rest: bool,
     pub e2ee_offer_env: Option<String>,
     pub e2ee_pre_health_barrier_file: Option<PathBuf>,
     pub e2ee_wiping_barrier_file: Option<PathBuf>,
@@ -317,7 +312,6 @@ impl std::fmt::Debug for HostEnv {
             .field("https_proxy", &self.https_proxy)
             .field("no_proxy", &self.no_proxy)
             .field("e2ee_dev_custody", &self.e2ee_dev_custody)
-            .field("e2ee_at_rest", &self.e2ee_at_rest)
             .field(
                 "e2ee_offer_env",
                 &self.e2ee_offer_env.as_ref().map(|_| "[REDACTED]"),
@@ -406,12 +400,6 @@ impl HostEnv {
             .unwrap_or(true);
         let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
             .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
-        let e2ee_at_rest = trimmed(keys::LODY_E2EE_AT_REST).is_none_or(|v| {
-            !matches!(
-                v.to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        });
         let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
         let e2ee_pre_health_barrier_file =
             trimmed(keys::LODY_E2EE_PRE_HEALTH_BARRIER_FILE).map(PathBuf::from);
@@ -482,7 +470,6 @@ impl HostEnv {
             https_proxy,
             no_proxy,
             e2ee_dev_custody,
-            e2ee_at_rest,
             e2ee_offer_env,
             e2ee_pre_health_barrier_file,
             e2ee_wiping_barrier_file,
@@ -1119,24 +1106,8 @@ mod tests {
             assert_eq!(parsed.e2ee_dev_custody, expected, "raw_val={raw_val:?}");
         }
 
-        // At-rest sealing is on unless explicitly switched off.
-        for (raw_val, expected) in [
-            ("0", false),
-            (" off ", false),
-            ("FALSE", false),
-            ("no", false),
-            ("1", true),
-            ("", true),
-            ("anything", true),
-        ] {
-            let vars = BTreeMap::from([(keys::LODY_E2EE_AT_REST.to_string(), raw_val.into())]);
-            let parsed = HostEnv::from_lookup(|k| vars.get(k).cloned()).unwrap();
-            assert_eq!(parsed.e2ee_at_rest, expected, "raw_val={raw_val:?}");
-        }
-
         let unset = HostEnv::from_lookup(|_| None).unwrap();
         assert!(!unset.e2ee_dev_custody);
-        assert!(unset.e2ee_at_rest);
         assert_eq!(unset.e2ee_offer_env, None);
     }
 

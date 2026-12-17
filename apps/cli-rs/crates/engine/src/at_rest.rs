@@ -1,9 +1,5 @@
-//! R19 namespace at-rest keys for [`crate::LoroEngineHub`].
-//!
-//! The hub opens `RepoEngine` with this registry as its `AtRestKeyProvider`. A workspace with
-//! an installed key has its `ns_<hex>.sqlite3` content sealed on the next namespace open; a
-//! workspace without one (plaintext, or encrypted but still locked) gets `None`, so a sealed
-//! file fails closed with `at_rest` `key_required` instead of being read as plaintext.
+//! In-memory keys for one-time decryption of legacy schema 2 namespaces.
+//! RepoEngine never requests these keys for new or standard schema 1 databases.
 
 use loro_repo_engine::{AtRestKey, AtRestKeyProvider, RepoError};
 use parking_lot::RwLock;

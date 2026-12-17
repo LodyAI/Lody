@@ -51,6 +51,8 @@ tokio-util.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+loro-repo-engine.workspace = true
+rusqlite.workspace = true
 axum.workspace = true
 lody-runtime = { workspace = true, features = ["test-support"] }
 reqwest.workspace = true

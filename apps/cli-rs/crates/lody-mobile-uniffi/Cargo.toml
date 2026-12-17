@@ -42,6 +42,7 @@ uniffi.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 axum.workspace = true
 hex.workspace = true
 lody-engine.workspace = true

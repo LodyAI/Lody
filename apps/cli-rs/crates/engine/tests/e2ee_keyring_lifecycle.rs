@@ -496,164 +496,61 @@ fn hub_keyring_adapter_apply_state_is_idempotent_and_enforces_conflict_rejection
     assert!(hub.workspace_e2ee_state(&ws).is_none());
 }
 
-fn files_containing(dir: &std::path::Path, prefix: &str, needle: &[u8]) -> Vec<String> {
-    let mut hits = Vec::new();
-    for entry in std::fs::read_dir(dir)
-        .expect("read namespaces dir")
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(prefix) {
-            continue;
-        }
-        let bytes = std::fs::read(entry.path()).expect("read namespace file");
-        if bytes.windows(needle.len()).any(|w| w == needle) {
-            hits.push(name);
-        }
-    }
-    hits
-}
+#[path = "support/legacy_namespace.rs"]
+mod legacy_namespace;
 
-/// R19: an encrypted workspace whose at-rest key is installed before its namespace opens
-/// never writes content plaintext to `ns_<hex>.sqlite3` or its WAL, and the file fails
-/// closed when reopened without the key.
 #[test]
-fn r19_encrypted_workspace_namespace_files_hold_no_plaintext_and_fail_closed_without_key() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ns_dir = dir.path().join("loro").join("namespaces");
-    let enc_ws = WorkspaceId("ws-r19-enc".to_string());
-    let plain_ws = WorkspaceId("ws-r19-plain".to_string());
-    let notes = RoomKey::flock("notes");
-    let canary = "lodyr19canarysecretbody";
-    let plain_canary = "lodyr19canaryplainbody";
-    let at_rest_key = [0x5Au8; 32];
-    let enc_prefix = format!("ns_{}.", hex::encode(enc_ws.0.as_bytes()));
-    let plain_prefix = format!("ns_{}.", hex::encode(plain_ws.0.as_bytes()));
+fn encrypted_namespace_migrates_once_and_reopens_without_storage_keys() {
+    use legacy_namespace::{schema, seal_legacy};
+    use lody_engine::hub::AtRestKey;
 
-    let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-r19".to_string())).expect("open");
-    hub.install_workspace_at_rest_key(&enc_ws, at_rest_key);
-    hub.configure_workspace_e2ee(&enc_ws, [0x19u8; 32], [0x91u8; 32], &[])
-        .expect("configure e2ee");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("loro");
+    let ws = WorkspaceId("ws-upgrade".into());
+    let notes = RoomKey::flock("notes");
+    let machine = MachineId("device".into());
+    let key = [0x5a; 32];
+    let read = |hub: &LoroEngineHub| hub.flock_get_optional(&ws, &notes, &["k"]);
+    let hub = LoroEngineHub::open_dir(dir.path(), machine.clone()).unwrap();
+    hub.install_workspace_at_rest_key(&ws, AtRestKey::from_bytes(key))
+        .unwrap();
+    hub.configure_workspace_e2ee(&ws, [0x19; 32], [0x91; 32], &[])
+        .unwrap();
     hub.install_epoch_keys(
-        &enc_ws,
+        &ws,
         &[EpochKeyMaterial {
             epoch: 0,
-            key_bytes: vec![0xE0u8; 32],
+            key_bytes: vec![0xe0; 32],
         }],
     )
-    .expect("install epoch 0");
-    hub.flock_put(&enc_ws, &notes, &["k"], &json!(canary))
-        .expect("write encrypted workspace");
-    hub.flock_put(&plain_ws, &notes, &["k"], &json!(plain_canary))
-        .expect("write plaintext workspace");
-
-    let wal = ns_dir.join(format!("{enc_prefix}sqlite3-wal"));
-    assert!(
-        std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0,
-        "the scan must cover a live WAL"
-    );
-    assert_eq!(
-        files_containing(&ns_dir, &enc_prefix, canary.as_bytes()),
-        Vec::<String>::new()
-    );
-    assert!(
-        !files_containing(&ns_dir, &plain_prefix, plain_canary.as_bytes()).is_empty(),
-        "control: plaintext workspace content reaches its namespace files"
-    );
-    drop(hub);
-    assert_eq!(
-        files_containing(&ns_dir, &enc_prefix, canary.as_bytes()),
-        Vec::<String>::new()
-    );
-
-    let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-r19".to_string())).expect("reopen");
-    let err = hub
-        .flock_get_optional(&enc_ws, &notes, &["k"])
-        .expect_err("sealed namespace without its key must fail closed");
-    assert_eq!(err.kind, PortErrorKind::Unavailable, "{err:?}");
-    assert_eq!(
-        hub.flock_get_optional(&plain_ws, &notes, &["k"])
-            .expect("plaintext workspace stays readable"),
-        Some(json!(plain_canary))
-    );
+    .unwrap();
+    hub.flock_put(&ws, &notes, &["k"], &json!("unsynced"))
+        .unwrap();
+    assert_eq!(schema(&root, &ws.0), 1);
     drop(hub);
 
-    let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-r19".to_string())).expect("reopen");
-    hub.install_workspace_at_rest_key(&enc_ws, at_rest_key);
+    seal_legacy(&root, &ws.0, AtRestKey::from_bytes(key));
+    let hub = LoroEngineHub::open_dir(dir.path(), machine.clone()).unwrap();
+    assert_eq!(read(&hub).unwrap_err().kind, PortErrorKind::Unavailable);
     assert_eq!(
-        hub.flock_get_optional(&enc_ws, &notes, &["k"])
-            .expect("read with key"),
-        Some(json!(canary))
+        hub.install_workspace_at_rest_key(&ws, AtRestKey::from_bytes([0x11; 32]))
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Forbidden
     );
-}
-
-/// R19 through the composition root: a hub opened with an external key provider (the E2EE
-/// engine's unlocked-workspace key ring in `lody-app-server` and mobile) seals the encrypted
-/// workspace's namespace, leaves workspaces without a key plaintext, and fails closed once
-/// the provider forgets the key (workspace locked) on the next open.
-#[test]
-fn r19_external_provider_seals_unlocked_workspaces_and_fails_closed_once_forgotten() {
-    use lody_engine::hub::{AtRestKey, AtRestKeyProvider};
-    use parking_lot::RwLock;
-    use std::collections::BTreeMap;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ns_dir = dir.path().join("loro").join("namespaces");
-    let enc_ws = WorkspaceId("ws-r19-ring".to_string());
-    let plain_ws = WorkspaceId("ws-r19-ring-plain".to_string());
-    let notes = RoomKey::flock("notes");
-    let canary = "lodyr19ringcanarysecret";
-    let plain_canary = "lodyr19ringcanaryplain";
-    let enc_prefix = format!("ns_{}.", hex::encode(enc_ws.0.as_bytes()));
-    let plain_prefix = format!("ns_{}.", hex::encode(plain_ws.0.as_bytes()));
-
-    let ring: Arc<RwLock<BTreeMap<String, [u8; 32]>>> = Arc::default();
-    let open = || {
-        let ring = Arc::clone(&ring);
-        let provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
-            Ok(ring
-                .read()
-                .get(namespace)
-                .copied()
-                .map(AtRestKey::from_bytes))
-        });
-        LoroEngineHub::open_dir_with_at_rest_provider(
-            dir.path(),
-            MachineId("m-r19-ring".to_string()),
-            provider,
-        )
-        .expect("open hub")
-    };
-
-    ring.write().insert(enc_ws.0.clone(), [0x6Bu8; 32]);
-    let hub = open();
-    hub.flock_put(&enc_ws, &notes, &["k"], &json!(canary))
-        .expect("write unlocked encrypted workspace");
-    hub.flock_put(&plain_ws, &notes, &["k"], &json!(plain_canary))
-        .expect("write plaintext workspace");
-    assert_eq!(
-        files_containing(&ns_dir, &enc_prefix, canary.as_bytes()),
-        Vec::<String>::new()
-    );
-    assert!(
-        !files_containing(&ns_dir, &plain_prefix, plain_canary.as_bytes()).is_empty(),
-        "control: a workspace without a key stays plaintext"
-    );
+    assert_eq!(read(&hub).unwrap_err().kind, PortErrorKind::Unavailable);
+    assert_eq!(schema(&root, &ws.0), 2);
     drop(hub);
 
-    ring.write().remove(&enc_ws.0);
-    let hub = open();
-    let err = hub
-        .flock_get_optional(&enc_ws, &notes, &["k"])
-        .expect_err("a forgotten key must not reopen the sealed namespace");
-    assert_eq!(err.kind, PortErrorKind::Unavailable, "{err:?}");
+    let hub = LoroEngineHub::open_dir_with_migration_provider(
+        dir.path(),
+        machine.clone(),
+        Arc::new(move |ns: &str| Ok((ns == "ws-upgrade").then(|| AtRestKey::from_bytes(key)))),
+    )
+    .unwrap();
+    assert_eq!(read(&hub).unwrap(), Some(json!("unsynced")));
+    assert_eq!(schema(&root, &ws.0), 1);
     drop(hub);
-
-    ring.write().insert(enc_ws.0.clone(), [0x6Bu8; 32]);
-    assert_eq!(
-        open()
-            .flock_get_optional(&enc_ws, &notes, &["k"])
-            .expect("read after unlock"),
-        Some(json!(canary))
-    );
+    let hub = LoroEngineHub::open_dir(dir.path(), machine).unwrap();
+    assert_eq!(read(&hub).unwrap(), Some(json!("unsynced")));
 }

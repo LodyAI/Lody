@@ -245,11 +245,10 @@ fn read_catalog_workspace_hints(loro_dir: &Path) -> (Option<String>, Vec<String>
     (active_ws, active_rows)
 }
 
-/// R19 key types accepted by [`LoroEngineHub::open_dir_with_at_rest_provider`].
+/// Legacy migration key types accepted by [`LoroEngineHub::open_dir_with_migration_provider`].
 pub use loro_repo_engine::{AtRestKey, AtRestKeyProvider};
 
-/// Answers from the hub's own registry first, then from the composition root's provider (for
-/// example the E2EE engine's unlocked-workspace key ring), so both install paths seal namespaces.
+/// Prefer the daemon's migration key, then consult the composition root's external ring.
 struct ChainedAtRestKeys {
     registry: Arc<AtRestKeyRegistry>,
     external: Arc<dyn AtRestKeyProvider>,
@@ -269,9 +268,8 @@ impl LoroEngineHub {
         Self::open_dir_inner(data_dir.as_ref(), machine_id, None)
     }
 
-    /// Opens like [`Self::open_dir`], additionally asking `provider` for the R19 at-rest key of
-    /// any namespace without a key installed through [`Self::install_workspace_at_rest_key`].
-    pub fn open_dir_with_at_rest_provider(
+    /// Consults the external provider for legacy schema 2 files without a hub-installed key.
+    pub fn open_dir_with_migration_provider(
         data_dir: impl AsRef<Path>,
         machine_id: MachineId,
         provider: Arc<dyn AtRestKeyProvider>,
@@ -304,7 +302,7 @@ impl LoroEngineHub {
             }),
             None => Arc::clone(&at_rest_keys) as Arc<dyn AtRestKeyProvider>,
         };
-        let engine = RepoEngine::open_dir_with_at_rest_keys(
+        let engine = RepoEngine::open_dir_with_at_rest_migration_keys(
             &root,
             OpenDirOptions {
                 lock_directory: true,
@@ -508,15 +506,27 @@ impl LoroEngineHub {
         &self.keyring
     }
 
-    /// Installs the R19 at-rest key of an encrypted workspace. Call it before the workspace's
-    /// namespace is first opened in this process (including `configure_workspace_e2ee`, which
-    /// writes the mode pin): a namespace already open keeps its current storage until reopened.
-    pub fn install_workspace_at_rest_key(&self, workspace_id: &WorkspaceId, key: [u8; 32]) {
-        self.at_rest_keys
-            .install(&workspace_id.0, AtRestKey::from_bytes(key));
+    /// Keyring updates alone need not open storage. Probe an existing namespace locally so
+    /// migration completes during unlock, without creating a database or starting sync.
+    pub fn install_workspace_at_rest_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: AtRestKey,
+    ) -> PortResult<()> {
+        self.at_rest_keys.install(&workspace_id.0, key);
+        if self.has_namespace_loaded_or_on_disk(workspace_id)
+            && let Err(error) = self.execute(ClientRequest::GetRemoteStatus {
+                namespace: workspace_id.0.clone(),
+                remote_id: None,
+            })
+        {
+            self.forget_workspace_at_rest_key(workspace_id);
+            return Err(error);
+        }
+        Ok(())
     }
 
-    /// Forgets a workspace's at-rest key so later opens of its sealed namespace fail closed.
+    /// Discards the in-memory migration key on lock or removal.
     pub fn forget_workspace_at_rest_key(&self, workspace_id: &WorkspaceId) {
         self.at_rest_keys.forget(&workspace_id.0);
     }

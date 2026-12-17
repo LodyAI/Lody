@@ -112,9 +112,8 @@ pub trait E2eeKeyringBridgePort: Send + Sync {
 
     async fn drop_namespace_fail_closed(&self, workspace_id: &str) -> PortResult<()>;
 
-    /// Installs the R19 at-rest key of an encrypted workspace before its runtime applies
-    /// keyring state. The key lives only in memory; `clear_namespace` and
-    /// `drop_namespace_fail_closed` forget it so later namespace opens fail closed.
+    /// Supplies a legacy schema 2 migration key before the runtime unlocks.
+    /// Clear and drop discard the key from memory.
     async fn install_at_rest_key(
         &self,
         workspace_id: &str,
@@ -123,9 +122,6 @@ pub trait E2eeKeyringBridgePort: Send + Sync {
 
     /// Forgets a workspace's at-rest key without touching its keyring state.
     fn forget_at_rest_key(&self, workspace_id: &str);
-
-    /// Reports whether an at-rest key is installed for the workspace (never the key itself).
-    fn has_at_rest_key(&self, workspace_id: &str) -> bool;
 }
 
 /// No-op keyring bridge for headless CLI processes (`lody pair --offer`) without a live engine hub.
@@ -159,10 +155,6 @@ impl E2eeKeyringBridgePort for NoopE2eeKeyringBridge {
     }
 
     fn forget_at_rest_key(&self, _workspace_id: &str) {}
-
-    fn has_at_rest_key(&self, _workspace_id: &str) -> bool {
-        false
-    }
 }
 
 /// Durable pending-wipe record matching `lody-sqlite::PendingWipeRecord` wire fields.
@@ -303,8 +295,6 @@ pub struct E2eeMachineControllerConfig {
     pub remote_pair_max_polls: usize,
     /// Optional E2E barrier held after `pending_wipe.json` is written (dev-custody only).
     pub e2ee_wiping_barrier_file: Option<PathBuf>,
-    /// R19: derive and install encrypted workspaces' at-rest keys on unlock (`LODY_E2EE_AT_REST`).
-    pub at_rest_encryption: bool,
 }
 
 impl E2eeMachineControllerConfig {
@@ -330,7 +320,6 @@ impl E2eeMachineControllerConfig {
             remote_pair_poll_interval_ms: REMOTE_PAIR_POLL_INTERVAL_MS,
             remote_pair_max_polls: REMOTE_PAIR_MAX_POLL_ATTEMPTS,
             e2ee_wiping_barrier_file: None,
-            at_rest_encryption: true,
         }
     }
 }
@@ -2457,7 +2446,6 @@ impl E2eeMachineLifecycleController {
                 "isFailClosed": guard.mount_state.is_fail_closed(),
                 "writeGraceDeadlineMs": guard.write_grace_deadline_ms,
                 "hasRetainedBinding": has_retained_binding,
-                "atRestEncrypted": self.cfg.keyring_bridge.has_at_rest_key(ws_id),
             }));
         }
         for (ws_id, rec) in self.incompatible_workspaces.read().iter() {
@@ -2475,7 +2463,6 @@ impl E2eeMachineLifecycleController {
                 "sealingHeld": true,
                 "receivingHeld": true,
                 "isFailClosed": true,
-                "atRestEncrypted": self.cfg.keyring_bridge.has_at_rest_key(ws_id),
             }));
         }
         for ws_id in self.catalog_downgrade_conflicts.read().iter() {
@@ -2489,7 +2476,6 @@ impl E2eeMachineLifecycleController {
             "machineId": self.cfg.machine_id,
             "serverId": self.cfg.profile.server_id.as_str(),
             "custodyMode": self.cfg.custody_mode.label(),
-            "atRestEncryptionEnabled": self.cfg.at_rest_encryption,
             "workspaceCount": ws_summaries.len(),
             "workspaces": ws_summaries,
             "downgradeConflicts": downgrade_conflicts,
