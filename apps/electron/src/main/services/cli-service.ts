@@ -100,6 +100,7 @@ import {
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
+import { isWebContentsUnavailable, removeWebContentsListener, sendToWebContents } from '../utils'
 import { resolveLocalSessionControlTimeoutMs } from './local-session-control-budget'
 
 const CLI_OUTPUT_BUFFER_MAX_EVENTS = 2000
@@ -1321,6 +1322,7 @@ export class CliService {
   private readonly trackedCliChildren = new Map<ChildProcess, ProcessHandleLegacy>()
   private readonly cliOutputBuffer: CliOutputEvent[] = []
   private readonly cliStateSenders = new Set<WebContents>()
+  private cliStateSenderCleanups?: Map<WebContents, () => void>
   private cliState: ElectronCliState = {
     phase: 'stopped',
     desiredState: 'stopped',
@@ -1633,16 +1635,42 @@ export class CliService {
   }
 
   attachCliStateSender(sender: WebContents | undefined): void {
-    if (!sender || sender.isDestroyed()) return
+    if (!sender || isWebContentsUnavailable(sender)) return
 
     if (!this.cliStateSenders.has(sender)) {
       this.cliStateSenders.add(sender)
-      sender.once('destroyed', () => {
-        this.cliStateSenders.delete(sender)
-      })
+      const onDestroyed = (): void => this.detachCliStateSender(sender)
+      const cleanups = (this.cliStateSenderCleanups ??= new Map())
+      cleanups.set(sender, () => removeWebContentsListener(sender, 'destroyed', onDestroyed))
+      try {
+        sender.once('destroyed', onDestroyed)
+      } catch {
+        this.detachCliStateSender(sender)
+        return
+      }
     }
 
-    sender.send('cli.state', this.cliState)
+    this.deliverCliState(sender, this.cliState)
+  }
+
+  private detachCliStateSender(sender: WebContents): void {
+    this.cliStateSenders.delete(sender)
+    const cleanup = this.cliStateSenderCleanups?.get(sender)
+    if (cleanup) {
+      this.cliStateSenderCleanups?.delete(sender)
+      cleanup()
+    }
+  }
+
+  private deliverCliState(sender: WebContents, state: ElectronCliState): void {
+    const result = sendToWebContents(sender, 'cli.state', state)
+    if (result.status === 'disposed') {
+      this.detachCliStateSender(sender)
+      return
+    }
+    if (result.status === 'failed') {
+      console.error('[CLI] failed to send cli.state to renderer', result.error)
+    }
   }
 
   async restartAutoStart(): Promise<RestartCliResult> {
@@ -2659,12 +2687,8 @@ export class CliService {
 
     nextState.updatedAtMs = Date.now()
     this.cliState = nextState
-    for (const sender of this.cliStateSenders) {
-      if (sender.isDestroyed()) {
-        this.cliStateSenders.delete(sender)
-        continue
-      }
-      sender.send('cli.state', nextState)
+    for (const sender of [...this.cliStateSenders]) {
+      this.deliverCliState(sender, nextState)
     }
   }
 

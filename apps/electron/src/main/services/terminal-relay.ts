@@ -1,5 +1,5 @@
 import net from 'node:net'
-import { type WebContents } from 'electron'
+import type { WebContents } from 'electron'
 import {
   TerminalClientMessageSchema,
   TerminalServerEventSchema,
@@ -8,6 +8,7 @@ import {
   type TerminalServerEvent,
   type TerminalSnapshot
 } from '@lody/shared/terminal-protocol'
+import { isWebContentsUnavailable, removeWebContentsListener, sendToWebContents } from '../utils'
 
 const REQUEST_TIMEOUT_MS = 10_000
 
@@ -41,6 +42,7 @@ export class TerminalRelay {
   private requestSeq = 0
   private readonly pending = new Map<string, PendingRequest>()
   private readonly senders = new Set<WebContents>()
+  private readonly senderCleanups = new Map<WebContents, () => void>()
   private readonly senderTerminalIds = new Map<WebContents, Set<string>>()
 
   constructor(
@@ -52,13 +54,18 @@ export class TerminalRelay {
   }
 
   attachSender(sender: WebContents | undefined): void {
-    if (!sender || sender.isDestroyed()) return
+    if (!sender || isWebContentsUnavailable(sender)) return
     if (!this.senders.has(sender)) {
       this.senders.add(sender)
-      sender.once('destroyed', () => {
-        this.senders.delete(sender)
-        this.senderTerminalIds.delete(sender)
+      const onDestroyed = (): void => this.detachSender(sender)
+      this.senderCleanups.set(sender, () => {
+        removeWebContentsListener(sender, 'destroyed', onDestroyed)
       })
+      try {
+        sender.once('destroyed', onDestroyed)
+      } catch {
+        this.detachSender(sender)
+      }
     }
   }
 
@@ -120,8 +127,22 @@ export class TerminalRelay {
       pending.reject(new Error(`terminal_relay_destroyed:${requestId}`))
     }
     this.pending.clear()
+    for (const cleanup of this.senderCleanups.values()) {
+      cleanup()
+    }
+    this.senderCleanups.clear()
     this.senders.clear()
     this.senderTerminalIds.clear()
+  }
+
+  private detachSender(sender: WebContents): void {
+    this.senders.delete(sender)
+    this.senderTerminalIds.delete(sender)
+    const cleanup = this.senderCleanups.get(sender)
+    if (cleanup) {
+      this.senderCleanups.delete(sender)
+      cleanup()
+    }
   }
 
   private async request(message: TerminalClientMessage): Promise<TerminalServerEvent> {
@@ -274,11 +295,19 @@ export class TerminalRelay {
 
   private publish(event: TerminalServerEvent): void {
     const terminalId = getEventTerminalId(event)
-    for (const sender of this.senders) {
+    for (const sender of [...this.senders]) {
+      if (isWebContentsUnavailable(sender)) {
+        this.detachSender(sender)
+        continue
+      }
       const canReceiveTerminalEvent =
         !terminalId || this.senderTerminalIds.get(sender)?.has(terminalId) === true
-      if (!sender.isDestroyed() && canReceiveTerminalEvent) {
-        sender.send('terminal.event', event)
+      if (!canReceiveTerminalEvent) continue
+      const result = sendToWebContents(sender, 'terminal.event', event)
+      if (result.status === 'disposed') {
+        this.detachSender(sender)
+      } else if (result.status === 'failed') {
+        console.error('[terminal-relay] failed to send terminal.event to renderer', result.error)
       }
     }
     if (event.type === 'exit') {
@@ -300,7 +329,7 @@ export class TerminalRelay {
     message: TerminalClientMessage,
     sender: WebContents | undefined
   ): void {
-    if (!sender || sender.isDestroyed()) return
+    if (!sender || !this.senders.has(sender) || isWebContentsUnavailable(sender)) return
     if (message.type !== 'attach') return
     const terminalIds = this.senderTerminalIds.get(sender) ?? new Set<string>()
     terminalIds.add(message.terminalId)
