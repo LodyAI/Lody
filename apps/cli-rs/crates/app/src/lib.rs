@@ -1626,23 +1626,6 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
-    /// Same-machine `mcp/authentication` (`status`, `configure`, `signout`, ...). Local IPC
-    /// only: never reachable from the encrypted feature channel. Credentials stay in the OS
-    /// vault; `requesterUserId` must be this machine's authenticated account.
-    fn mcp_local_authentication(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _params: Value,
-    ) -> PortResult<Value> {
-        Err(PortError::capability_unavailable("mcpLocalAuthentication"))
-    }
-
-    /// Same-machine `mcp/list-tools` for one server definition, with this machine's local
-    /// credentials when `requesterUserId` is its authenticated account.
-    fn mcp_list_tools(&self, _workspace_id: &WorkspaceId, _params: Value) -> PortResult<Value> {
-        Err(PortError::capability_unavailable("mcpToolDiscovery"))
-    }
-
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
     fn today_read(
         &self,

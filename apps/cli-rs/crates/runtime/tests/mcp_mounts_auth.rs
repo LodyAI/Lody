@@ -1,15 +1,13 @@
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_kernel::{FrozenTurnInvocation, TurnSourceKind, WarmAgentHandle};
-use lody_ports::PortErrorKind;
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, MachineId, McpHttpHeader, McpServerMount, McpServerTransport,
     SessionId, UserId, WorkspaceId,
 };
 use lody_runtime::McpStdioMountBuilder;
-use mcp_mounts::auth_local::local_rpc::{LocalMcpRpc, list_http_tools};
 use mcp_mounts::auth_local::{
-    CredentialFailure, LocalAuth, LocalMcpCredentialResolver, LocalMcpCredentialStore,
-    SystemMcpCredentialStore, credential_key, file_vault,
+    CredentialFailure, LocalAuth, LocalMcpCredentialResolver, SystemMcpCredentialStore,
+    credential_key, file_vault,
 };
 use mcp_mounts::{
     McpMachineAccount, McpMountContext, McpTurnAdmission, McpTurnContext, McpWorkspaceBinding,
@@ -530,360 +528,6 @@ fn encrypted_mount_requires_matching_verified_binding_and_current_oauth_credenti
     assert!(resolve(verified()).is_empty());
 }
 
-/// In-memory stand-in for the OS vault, pinned to the TS key of one entry.
-#[derive(Default)]
-struct MemoryVault(parking_lot::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
-
-// Node: sha256(JSON.stringify([JSON.stringify(["mcp-host","local","account"]), "docs-mcp"])).
-const DOCS_KEY: &str = "1e17b2e37decfe51cdd55569cd3dd8c967c352d31aed0a99819a7d7883838dd8";
-
-impl LocalMcpCredentialResolver for MemoryVault {
-    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        assert_eq!(key, DOCS_KEY);
-        Ok(self.0.lock().get(key).cloned().map(Zeroizing::new))
-    }
-}
-
-impl LocalMcpCredentialStore for MemoryVault {
-    fn write(&self, key: &str, value: &[u8]) -> Result<(), CredentialFailure> {
-        assert_eq!(key, DOCS_KEY);
-        self.0.lock().insert(key.to_owned(), value.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, key: &str) -> Result<(), CredentialFailure> {
-        assert_eq!(key, DOCS_KEY);
-        self.0.lock().remove(key);
-        Ok(())
-    }
-}
-
-/// A loopback MCP Streamable HTTP server that answers only the expected bearer token and
-/// records every request's credentials.
-async fn spawn_mcp_server(
-    bearer: String,
-) -> (
-    u16,
-    Arc<parking_lot::Mutex<Vec<(String, Value, Option<String>)>>>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let log = Arc::clone(&seen);
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let log = Arc::clone(&log);
-            let bearer = bearer.clone();
-            tokio::spawn(async move {
-                let mut buffer = Vec::new();
-                loop {
-                    let head_end = loop {
-                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                        let mut chunk = [0; 4096];
-                        match socket.read(&mut chunk).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_lowercase();
-                    let header = |name: &str| {
-                        head.lines()
-                            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
-                            .map(str::to_owned)
-                    };
-                    let length: usize = header("content-length").map_or(0, |v| v.parse().unwrap());
-                    while buffer.len() < head_end + length {
-                        let mut chunk = [0; 4096];
-                        let n = socket.read(&mut chunk).await.unwrap();
-                        buffer.extend_from_slice(&chunk[..n]);
-                    }
-                    let body: Value = serde_json::from_slice(&buffer[head_end..head_end + length])
-                        .unwrap_or(Value::Null);
-                    buffer.drain(..head_end + length);
-                    let authorization = header("authorization").unwrap_or_default();
-                    log.lock()
-                        .push((authorization.clone(), body.clone(), header("x-team")));
-                    let reply = if authorization != format!("bearer {}", bearer.to_lowercase()) {
-                        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_owned()
-                    } else {
-                        match body["method"].as_str() {
-                            Some("initialize") => {
-                                let event = format!(
-                                    "event: message\ndata: {}\n\n",
-                                    json!({"jsonrpc":"2.0","id":body["id"],"result":{
-                                        "protocolVersion":"2025-06-18","capabilities":{"tools":{}},
-                                        "serverInfo":{"name":"fixture","version":"1"}}})
-                                );
-                                format!(
-                                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nmcp-session-id: fixture-session\r\ncontent-length: {}\r\n\r\n{event}",
-                                    event.len()
-                                )
-                            }
-                            Some("tools/list") => {
-                                let page = if body["params"]["cursor"] == "page-2" {
-                                    json!({"tools":[{"name":"fetch","inputSchema":{}}]})
-                                } else {
-                                    json!({"tools":[{"name":"search","description":"Search docs","inputSchema":{}}],"nextCursor":"page-2"})
-                                };
-                                let text = json!({"jsonrpc":"2.0","id":body["id"],"result":page})
-                                    .to_string();
-                                format!(
-                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{text}",
-                                    text.len()
-                                )
-                            }
-                            _ => "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n".to_owned(),
-                        }
-                    };
-                    if socket.write_all(reply.as_bytes()).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    (port, seen)
-}
-
-fn files_contain(dir: &Path, needle: &[u8]) -> bool {
-    std::fs::read_dir(dir).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            files_contain(&path, needle)
-        } else {
-            std::fs::read(&path).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
-        }
-    })
-}
-
-#[tokio::test]
-async fn local_authentication_reaches_mounts_and_discovery_but_never_the_workspace() {
-    let dir = tempfile::tempdir().unwrap();
-    let machine = MachineId("mcp-host".into());
-    let hub = LoroEngineHub::open_dir(dir.path(), machine.clone()).unwrap();
-    let ws = WorkspaceId("local".into());
-    let account = UserId("account".into());
-    let canary = format!("canary-{}", uuid::Uuid::new_v4().simple());
-    let (port, seen) = spawn_mcp_server(canary.clone()).await;
-    let connection = json!({
-        "transport": "http",
-        "url": "http://${MCP_HOST}/mcp",
-        "authentication": "local",
-        "headers": {"X-Public": "${PUBLIC_VALUE}"},
-    });
-    put_server(&hub, &ws, "docs-mcp", connection.clone());
-    let server = json!({
-        "id": "docs-mcp", "name": "docs-mcp", "transport": "http",
-        "createdAt": 1, "updatedAt": 1, "connection": connection,
-    });
-    let env = MountEnv(
-        [
-            ("MCP_HOST".to_owned(), format!("127.0.0.1:{port}")),
-            ("PUBLIC_VALUE".to_owned(), "docs".to_owned()),
-        ]
-        .into(),
-    );
-    let vault = MemoryVault::default();
-    let owner = LocalMcpRpc {
-        machine: &machine,
-        workspace: &ws,
-        owner: Some(&account),
-        store: &vault,
-        host: &env,
-        now_ms: &|| 1,
-    };
-    let request = |action: &str, extra: Value| {
-        let mut params = json!({"server": server, "requesterUserId": "account", "action": action});
-        params
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        params
-    };
-    let required = json!({"type":"mcp/authentication","status":"required","hasCredentials":false});
-    assert_eq!(
-        owner.authentication(&request("status", json!({}))).unwrap(),
-        required
-    );
-
-    let settings = json!({
-        "mode": "manual",
-        "bearerToken": canary,
-        "headers": {"X-Team": format!("team-{canary}")},
-    });
-    assert_eq!(
-        owner
-            .authentication(&request("configure", json!({ "authentication": settings })))
-            .unwrap(),
-        json!({"type":"mcp/authentication","status":"authorized","hasCredentials":true,"mode":"manual"})
-    );
-    // The record TS `McpStoredAuthenticationSchema` reads, bound to `mcpConnectionIdentity`.
-    let stored: Value = serde_json::from_slice(&vault.0.lock()[DOCS_KEY]).unwrap();
-    assert_eq!(
-        stored,
-        json!({
-            "target": format!(
-                r#"{{"transport":"http","url":"http://127.0.0.1:{port}/mcp","authentication":"local","headers":{{"X-Public":"${{PUBLIC_VALUE}}"}}}}"#
-            ),
-            "settings": settings,
-        })
-    );
-
-    let sid = SessionId("mcp-local-auth".into());
-    let mounts = load_external_mcp(
-        hub.as_ref(),
-        &ws,
-        &sid,
-        &["docs-mcp".to_owned()],
-        &env,
-        &McpMountContext {
-            binding: McpWorkspaceBinding::Unverified,
-            auth: Some(LocalAuth {
-                machine: &machine,
-                workspace: &ws,
-                account: &account,
-                now_ms: &|| 1,
-                resolver: &vault,
-            }),
-        },
-    );
-    let [mount] = mounts.as_slice() else {
-        panic!("expected the locally authenticated mount");
-    };
-    let McpServerTransport::Http { headers, .. } = &mount.transport else {
-        panic!("expected an HTTP mount");
-    };
-    assert!(
-        headers
-            .iter()
-            .any(|h| h.name == "authorization" && h.value == format!("Bearer {canary}"))
-    );
-
-    let (url, discovery_headers) = owner
-        .list_tools_target(&json!({"server": server, "requesterUserId": "account"}))
-        .unwrap();
-    assert_eq!(
-        list_http_tools(&url, &discovery_headers).await.unwrap(),
-        json!({"type":"mcp/tools","tools":[{"name":"search","description":"Search docs"},{"name":"fetch"}]})
-    );
-    let requests = std::mem::take(&mut *seen.lock());
-    assert_eq!(
-        requests
-            .iter()
-            .map(|(_, body, _)| body["method"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "initialize",
-            "notifications/initialized",
-            "tools/list",
-            "tools/list"
-        ]
-    );
-    let team = format!("team-{canary}").to_lowercase();
-    assert!(requests.iter().all(|(authorization, _, x_team)| {
-        authorization == &format!("bearer {canary}") && x_team.as_deref() == Some(team.as_str())
-    }));
-
-    // Without the requester's local credentials the upstream refuses, and the failure is redacted.
-    let anonymous = list_http_tools(&url, &[]).await.unwrap_err();
-    assert!(!anonymous.to_string().contains(&port.to_string()));
-
-    drop(hub);
-    assert!(!files_contain(dir.path(), canary.as_bytes()));
-
-    assert_eq!(
-        owner
-            .authentication(&request("signout", json!({})))
-            .unwrap(),
-        required
-    );
-    assert!(vault.0.lock().is_empty());
-    assert_eq!(
-        owner.authentication(&request("status", json!({}))).unwrap(),
-        required
-    );
-}
-
-#[test]
-fn local_authentication_fails_closed_for_other_accounts_and_malformed_input() {
-    let machine = MachineId("mcp-host".into());
-    let ws = WorkspaceId("local".into());
-    let account = UserId("account".into());
-    let env = MountEnv(Default::default());
-    let vault = MemoryVault::default();
-    let rpc = |owner| LocalMcpRpc {
-        machine: &machine,
-        workspace: &ws,
-        owner,
-        store: &vault,
-        host: &env,
-        now_ms: &|| 1,
-    };
-    let server = json!({
-        "id": "docs-mcp", "name": "docs-mcp", "transport": "http", "createdAt": 1, "updatedAt": 1,
-        "connection": {"transport":"http","url":"https://mcp.example.test/mcp","authentication":"local"},
-    });
-    let configure = |requester: &str, authentication: Value, server: &Value| json!({"server": server, "requesterUserId": requester, "action": "configure", "authentication": authentication});
-    let token = json!({"mode": "manual", "bearerToken": "secret-value"});
-    for (owner, requester) in [(Some(&account), "intruder"), (None, "account")] {
-        let err = rpc(owner)
-            .authentication(&configure(requester, token.clone(), &server))
-            .unwrap_err();
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-        let err = rpc(owner)
-            .list_tools_target(&json!({"server": server, "requesterUserId": requester}))
-            .unwrap_err();
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-    }
-
-    let many: serde_json::Map<String, Value> =
-        (0..65).map(|i| (format!("X-{i}"), json!("v"))).collect();
-    let literal_server = {
-        let mut server = server.clone();
-        server["connection"]["bearerToken"] = json!("literal-secret");
-        server
-    };
-    for (authentication, server) in [
-        (
-            json!({"mode": "manual", "bearerToken": "t", "extra": 1}),
-            &server,
-        ),
-        (json!({"mode": "manual", "headers": many}), &server),
-        (
-            json!({"mode": "manual", "bearerToken": "x".repeat(16_385)}),
-            &server,
-        ),
-        (token.clone(), &literal_server),
-    ] {
-        let err = rpc(Some(&account))
-            .authentication(&configure("account", authentication, server))
-            .unwrap_err();
-        assert_eq!(err.kind, PortErrorKind::InvalidInput);
-    }
-    let mut unknown = configure("account", token.clone(), &server);
-    unknown["extra"] = json!(true);
-    assert_eq!(
-        rpc(Some(&account))
-            .authentication(&unknown)
-            .unwrap_err()
-            .kind,
-        PortErrorKind::InvalidInput
-    );
-
-    // OAuth needs the browser relay this daemon does not run; it answers, never stores.
-    let oauth = rpc(Some(&account))
-        .authentication(&configure("account", json!({"mode": "oauth"}), &server))
-        .unwrap();
-    assert_eq!(
-        oauth,
-        json!({"type":"mcp/authentication","status":"error","hasCredentials":false,"reason":"unsupported"})
-    );
-    assert!(vault.0.lock().is_empty());
-}
-
 #[test]
 fn file_backed_mcp_credential_store_matches_ts_layout_and_enforces_owner_only_files() {
     use sha2::{Digest, Sha256};
@@ -993,7 +637,7 @@ fn windows_mcp_auth_acl_script_initializes_only_when_requested_and_always_verifi
 }
 
 #[tokio::test]
-async fn scoped_self_hosted_data_dir_shares_mcp_auth_between_rpc_and_turn_launch() {
+async fn turn_launch_reads_mcp_auth_only_from_the_scoped_self_hosted_data_dir() {
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort,
         ControlPlanePort, EpochMs, MachineAccessCheck, MachineAccessDecision, MonotonicMs,
@@ -1069,34 +713,14 @@ async fn scoped_self_hosted_data_dir_shares_mcp_auth_between_rpc_and_turn_launch
     });
     put_server(&hub, &ws, "docs-mcp", connection.clone());
 
-    let store = SystemMcpCredentialStore::from_data_dir(&scoped_data_dir);
-    let host = MountEnv(Default::default());
-    let now = || 1_000_u64;
-    let rpc = LocalMcpRpc {
-        machine: &machine,
-        workspace: &ws,
-        owner: Some(&account),
-        store: &store,
-        host: &host,
-        now_ms: &now,
-    };
-    let saved = rpc
-        .authentication(&json!({
-            "action": "configure",
-            "requesterUserId": "alice",
-            "server": {
-                "id": "docs-mcp",
-                "name": "docs-mcp",
-                "transport": "http",
-                "connection": connection,
-            },
-            "authentication": {
-                "mode": "manual",
-                "bearerToken": "scoped-secret-token",
-            },
-        }))
-        .expect("save MCP auth into scoped server data dir");
-    assert_eq!(saved["status"], json!("authorized"));
+    let key = credential_key(&machine, &ws, &account, "docs-mcp").unwrap();
+    let record = json!({
+        "target": connection.to_string(),
+        "settings": {"mode": "manual", "bearerToken": "scoped-secret-token"},
+    });
+    SystemMcpCredentialStore::from_data_dir(&scoped_data_dir)
+        .write(&key, &serde_json::to_vec(&record).unwrap())
+        .expect("seed the shared MCP credential file");
 
     let profile = BackendProfile {
         profile_id: ProfileId("self-hosted".into()),
