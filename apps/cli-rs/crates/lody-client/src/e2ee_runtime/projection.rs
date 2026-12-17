@@ -292,6 +292,62 @@ async fn sample_runtime_and_project(
     }
 
     let Some(rt) = runtime else {
+        if engine.has_legacy_ts_marker(workspace_id) {
+            let v1_state = E2eeState::Locked {
+                workspace_id: workspace_id.clone(),
+            };
+            let v2_state = E2eeStateV2::LocalDataIncompatible {
+                workspace_id: workspace_id.clone(),
+                reason: LEGACY_REASON.to_string(),
+            };
+            let json_state = json!({
+                "workspaceId": workspace_id.0,
+                "e2eeMode": "loro_e2ee",
+                "securityMode": mode,
+                "phase": LEGACY_PHASE,
+                "reason": LEGACY_REASON,
+                "initialized": false,
+                "locked": true,
+                "upgradeRequired": false,
+                "pendingWipe": false,
+                "wipeReason": null,
+                "revoked": false,
+                "sealingHeld": true,
+                "receivingHeld": true,
+                "awaitingApproval": false,
+                "awaitingKeys": false,
+                "canSealWrites": false,
+                "writeGraceDeadlineMs": null,
+                "genesisHash": null,
+                "deviceId": null,
+                "memberId": null,
+                "keyId": key_id,
+                "epoch": null,
+                "activeEpoch": null,
+                "installedEpochs": [],
+                "activeMembers": [],
+                "activeDevices": [],
+            });
+            let state_event = E2eeStateEvent {
+                workspace_id: workspace_id.0.clone(),
+                state: E2eeWorkspaceStateKind::Error,
+                genesis_hash: None,
+                epoch: None,
+                device_id: None,
+                safety_number: None,
+                reason: Some(LEGACY_REASON.to_string()),
+                requires_recovery: Some(true),
+            };
+            return Ok(ProjectedSnapshot {
+                v1_state,
+                v2_state,
+                state_event,
+                json_state,
+                devices: Vec::new(),
+                should_emit_v1_unlocked: false,
+                active_epoch: None,
+            });
+        }
         let v1_state = E2eeState::Locked {
             workspace_id: workspace_id.clone(),
         };

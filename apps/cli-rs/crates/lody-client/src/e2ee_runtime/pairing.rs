@@ -9,7 +9,7 @@ use super::lifecycle::{
 use super::ops::{decode_s5, encode_s5};
 use super::pins::VerifiedPinProof;
 use super::projection::format_safety_number_from_bytes;
-use super::recovery::fetch_and_verify_ledger_from_cloud;
+use super::recovery::{fetch_and_verify_ledger_from_cloud, try_install_custody_from_mailbox};
 use super::{DEFAULT_OFFER_TTL_MS, DEFAULT_PAIRING_TTL_MS, LoroE2eeRuntimeEngine};
 use crate::e2ee::{E2EE_REASON_PAIRING, E2eeCloudRpcPort};
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
@@ -33,27 +33,84 @@ use lody_mobile_projection::{
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::clock::OsCryptoRng;
+use loro_e2ee::dto::{
+    AccountPairingDirection, AccountPairingRequestRecord, AccountPairingStatus,
+    AccountPairingSubmitRequest, AccountPairingWorkspaceDto,
+};
 use loro_e2ee::loro_e2ee_core::pq_sig::{SignatureSeed, derive_device_p384_key};
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
     EpochEnvelopeContext, seal_epoch_envelope_with_rng,
 };
+use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
+    DeviceEvidenceFields, MemberEvidenceFields, decode_device_evidence_key_bundle,
+    sign_device_evidence_with_rnd, verify_member_evidence,
+};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, RequestId, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    DeviceKind, KeyBundle, LedgerStateSnapshot, Operation, sign_ordinary_record_with_rng,
+    DeviceKind, KeyBundle, LedgerStateSnapshot, MemberAdmission, Operation, Role,
+    possession_digest, sign_ordinary_record_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
-    AdmissionDeviceKind, MemberOfferMode, decode_and_verify_device_evidence, derive_pairing_keys,
-    parse_pairing_string, verify_pairing_request_bytes_and_tag,
+    AdmissionDeviceKind, MemberOfferMode, PairingDirection, PairingKeys, PairingRequestRowV2,
+    PairingRequestV2, decode_and_verify_device_evidence, derive_pairing_keys,
+    encode_pairing_request, encode_pairing_secret, format_pairing_string, pairing_request_digest,
+    pairing_request_tag, parse_pairing_string, verify_pairing_approval_bytes_and_tag,
+    verify_pairing_request_bytes_and_tag,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{
-    AccountPairingSummary, E2eeRuntime, LedgerCheckpointPayload, PendingPairingSession,
-    RotationKind, RuntimeError,
+    AccountPairingSummary, CustodyScope, E2eeBackend, E2eeRuntime, LedgerCheckpointPayload,
+    PendingPairingSession, RotationKind, RuntimeError,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
+
+#[derive(Clone)]
+struct ApproverShowsRequesterSession {
+    workspace_id: WorkspaceId,
+    scope: CustodyScope,
+    keys: PairingKeys,
+    request_digest: [u8; 32],
+    request_id: Option<String>,
+    secrets: NodeDeviceSecrets,
+    device_id: [u8; 32],
+    device_credential: Zeroizing<[u8; 32]>,
+    expires_at_ms: u64,
+}
+
+type RequesterShowsMeta = ([u8; 32], Option<String>);
+
+static APPROVER_SESSIONS: OnceLock<AsyncMutex<BTreeMap<String, (WorkspaceId, String)>>> =
+    OnceLock::new();
+static APPROVER_SHOWS_REQUESTER_SESSIONS: OnceLock<
+    AsyncMutex<BTreeMap<String, ApproverShowsRequesterSession>>,
+> = OnceLock::new();
+static REQUESTER_SHOWS_META: OnceLock<AsyncMutex<BTreeMap<String, RequesterShowsMeta>>> =
+    OnceLock::new();
+static REQUESTER_ATTEMPTS: OnceLock<AsyncMutex<BTreeMap<String, (WorkspaceId, String)>>> =
+    OnceLock::new();
+
+fn approver_sessions_map() -> &'static AsyncMutex<BTreeMap<String, (WorkspaceId, String)>> {
+    APPROVER_SESSIONS.get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+}
+
+fn approver_shows_requester_map()
+-> &'static AsyncMutex<BTreeMap<String, ApproverShowsRequesterSession>> {
+    APPROVER_SHOWS_REQUESTER_SESSIONS.get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+}
+
+fn requester_shows_meta_map() -> &'static AsyncMutex<BTreeMap<String, RequesterShowsMeta>> {
+    REQUESTER_SHOWS_META.get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+}
+
+fn requester_attempts_map() -> &'static AsyncMutex<BTreeMap<String, (WorkspaceId, String)>> {
+    REQUESTER_ATTEMPTS.get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+}
 
 pub(super) const DEFAULT_MACHINE_OFFER_TTL_MS: u64 = 10 * 60 * 1_000;
 pub(super) const MACHINE_OFFER_TTL_MS: u64 = 30 * 60 * 1_000;
@@ -316,10 +373,34 @@ impl LoroE2eeRuntimeEngine {
     ) -> PortResult<(String, loro_e2ee::AccountPairingStatus)> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
         if let Some(id) = explicit_lookup {
-            let reply = rt
+            let reply_res = rt
                 .withdraw_pairing_by_lookup_id(id)
                 .await
-                .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+                .map_err(|e| self.handle_runtime_err(workspace_id, e));
+            let status = match reply_res {
+                Ok(reply) => reply.status,
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                    let stored_req_id = requester_shows_meta_map()
+                        .lock()
+                        .await
+                        .get(id)
+                        .and_then(|(_, req_id)| req_id.clone());
+                    let req_id = if let Some(req_id) = stored_req_id {
+                        req_id
+                    } else if let Ok(Some(rec)) = rt.read_pairing_request(id).await {
+                        rec.summary.request_id
+                    } else {
+                        return Err(err);
+                    };
+                    let decline = self
+                        .control_adapter(workspace_id)
+                        .pairing_decline(&req_id)
+                        .await
+                        .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+                    decline.status
+                }
+                Err(err) => return Err(err),
+            };
             let mut guard = self.workspaces.write();
             if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(workspace_id)
                 && slot
@@ -329,7 +410,7 @@ impl LoroE2eeRuntimeEngine {
             {
                 slot.pending_pairing = None;
             }
-            Ok((id.to_string(), reply.status))
+            Ok((id.to_string(), status))
         } else {
             let pending = {
                 let guard = self.workspaces.read();
@@ -347,15 +428,34 @@ impl LoroE2eeRuntimeEngine {
                 )
             })?;
             let id = pending.channel_id.clone();
-            let reply = rt
+            let status = match rt
                 .withdraw_pairing(&pending)
                 .await
-                .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+                .map_err(|e| self.handle_runtime_err(workspace_id, e))
+            {
+                Ok(reply) => reply.status,
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                    let req_id = if let Some(req_id) = pending.request_id.clone() {
+                        req_id
+                    } else if let Ok(Some(rec)) = rt.read_pairing_request(&id).await {
+                        rec.summary.request_id
+                    } else {
+                        return Err(err);
+                    };
+                    let decline = self
+                        .control_adapter(workspace_id)
+                        .pairing_decline(&req_id)
+                        .await
+                        .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+                    decline.status
+                }
+                Err(err) => return Err(err),
+            };
             let mut guard = self.workspaces.write();
             if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(workspace_id) {
                 slot.pending_pairing = None;
             }
-            Ok((id, reply.status))
+            Ok((id, status))
         }
     }
 
@@ -494,18 +594,133 @@ impl LoroE2eeRuntimeEngine {
         key_bundle: KeyBundle,
         evidence_cbor: &[u8],
         expires_at: Option<u64>,
+        role: Role,
+        credential_hash_hex: Option<String>,
     ) -> PortResult<[u8; 32]> {
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        rt.admit_member(
-            membership_id,
-            user_id,
-            request_id,
-            key_bundle,
-            evidence_cbor,
-            expires_at,
-        )
-        .await
-        .map_err(|e| self.handle_runtime_err(workspace_id, e))
+        let mut rec_hash = if let (Some(cred_hash), Some(cloud)) =
+            (credential_hash_hex, self.cloud_rpc.as_ref())
+        {
+            drop(
+                rt.sync_ledger()
+                    .await
+                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
+            );
+            let custody = self.unseal_workspace_custody(workspace_id).await?;
+            let (head_hash, _) = custody.checkpoint.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    "missing ledger checkpoint head for member admission",
+                )
+            })?;
+            let profile = ProtocolProfile::LODY_V1;
+            let fields = MemberEvidenceFields {
+                genesis: custody.scope.group_id,
+                request_id,
+                user_id,
+                key_bundle: key_bundle.clone(),
+                expires_at,
+            };
+            let digest = possession_digest(evidence_cbor, &profile);
+            verify_member_evidence(evidence_cbor, &fields, &digest, &profile).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!("verify member evidence: {e}"),
+                )
+            })?;
+            let op = Operation::AdmitMember {
+                membership_id,
+                request: MemberAdmission {
+                    request_id,
+                    user_id,
+                    key_bundle,
+                    expires_at,
+                    possession_digest: digest,
+                },
+            };
+            let signature_seed = custody.signature_seed();
+            let (record_cbor, hash) = sign_ordinary_record_with_rng(
+                &signature_seed,
+                &custody.device_id,
+                &head_hash,
+                &op,
+                &mut OsCryptoRng,
+                &profile,
+            )
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("sign AdmitMember record: {e}"),
+                )
+            })?;
+            let reply = cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    workspace_id: workspace_id.0.clone(),
+                    request_id: hex::encode(hash),
+                    record_hex: hex::encode(record_cbor),
+                    credential_hash: Some(cred_hash),
+                    machine_pairing_session_id: None,
+                    evidence_hex: Some(hex::encode(evidence_cbor)),
+                })
+                .await?;
+            if reply["status"] != "committed" || reply["recordHash"] != hex::encode(hash) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "member admission unconfirmed",
+                ));
+            }
+            drop(
+                rt.sync_ledger()
+                    .await
+                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
+            );
+            hash
+        } else {
+            rt.admit_member(
+                membership_id,
+                user_id,
+                request_id,
+                key_bundle,
+                evidence_cbor,
+                expires_at,
+            )
+            .await
+            .map_err(|e| self.handle_runtime_err(workspace_id, e))?
+        };
+
+        if role != Role::Member {
+            let custody = self.unseal_workspace_custody(workspace_id).await?;
+            let (head_hash, expected_head_seq) = custody.checkpoint.unwrap_or((rec_hash, 1));
+            let signature_seed = custody.signature_seed();
+            let profile = ProtocolProfile::LODY_V1;
+            let op = Operation::SetRole {
+                membership_id,
+                role,
+            };
+            let (set_role_cbor, set_role_hash) = sign_ordinary_record_with_rng(
+                &signature_seed,
+                &custody.device_id,
+                &head_hash,
+                &op,
+                &mut OsCryptoRng,
+                &profile,
+            )
+            .map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("sign SetRole record: {e}"))
+            })?;
+            let _receipt = self
+                .control_adapter(workspace_id)
+                .append_ledger_event(&custody.scope.group_id, expected_head_seq, set_role_cbor)
+                .await
+                .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+            drop(
+                rt.sync_ledger()
+                    .await
+                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
+            );
+            rec_hash = set_role_hash;
+        }
+        Ok(rec_hash)
     }
 
     pub(super) async fn handle_admit_member(
@@ -522,18 +737,25 @@ impl LoroE2eeRuntimeEngine {
             PortError::new(PortErrorKind::InvalidInput, format!("evidenceCborB64: {e}"))
         })?;
         let expires_at = payload.get("expiresAt").and_then(Value::as_u64);
+        let role = match optional_str(payload, "role") {
+            Some("admin") => Role::Admin,
+            Some("guest") => Role::Guest,
+            _ => Role::Member,
+        };
+        let cred_hash = optional_str(payload, "credentialHash").map(ToOwned::to_owned);
 
-        let rec_hash = self
-            .admit_member_typed(
-                workspace_id,
-                membership_id,
-                user_id,
-                request_id,
-                key_bundle,
-                &evidence_cbor,
-                expires_at,
-            )
-            .await?;
+        let rec_hash = Box::pin(self.admit_member_typed(
+            workspace_id,
+            membership_id,
+            user_id,
+            request_id,
+            key_bundle,
+            &evidence_cbor,
+            expires_at,
+            role,
+            cred_hash,
+        ))
+        .await?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
         Ok(json!({
             "workspaceId": workspace_id.0,
@@ -776,7 +998,158 @@ impl LoroE2eeRuntimeEngine {
                     .current_account_id()
                     .await
                     .unwrap_or_else(|_| "account@lody".to_string());
-                let device_name = p.device_label.unwrap_or_else(|| "lody-mobile".to_string());
+                let device_name = p
+                    .device_label
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "lody-mobile".to_string());
+
+                if let Some(raw_code) = p
+                    .pairing_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let normalized_code = normalize_pairing_code(raw_code);
+                    let secret = parse_pairing_string(&normalized_code).map_err(|_| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid pairingCode format or checksum",
+                        )
+                    })?;
+                    let keys = derive_pairing_keys(secret.as_bytes());
+                    let pairing_session_id = hex::encode(keys.lookup_id);
+                    let server_id = self
+                        .control_backend
+                        .profile()
+                        .server_id
+                        .as_str()
+                        .to_string();
+                    let scope = CustodyScope {
+                        server_id,
+                        group_id: gid,
+                    };
+                    let profile = ProtocolProfile::LODY_V1;
+                    let transport_seed = Zeroizing::new(random_bytes::<32>()?);
+                    let encryption_seed = Zeroizing::new(random_bytes::<32>()?);
+                    let signature_seed = Zeroizing::new(random_bytes::<32>()?);
+                    let secrets = NodeDeviceSecrets {
+                        transport_seed: *transport_seed,
+                        encryption_seed: *encryption_seed,
+                        signature_seed: *signature_seed,
+                    };
+                    let dev_id_info = secrets.derive_identity(&profile).map_err(|e| {
+                        PortError::new(PortErrorKind::Internal, format!("derive identity: {e}"))
+                    })?;
+                    let key_bundle = KeyBundle::from_parts(
+                        &dev_id_info.control_public_key,
+                        &dev_id_info.signing_public_key,
+                        &dev_id_info.encryption_public_key,
+                        &dev_id_info.transport_public_key,
+                    )
+                    .map_err(|e| {
+                        PortError::new(PortErrorKind::Internal, format!("build key bundle: {e}"))
+                    })?;
+                    let device_id = dev_id_info.device_id;
+                    let rnd = random_bytes::<32>()?;
+                    let ev_fields = DeviceEvidenceFields {
+                        genesis: gid,
+                        target_membership_id: member_id,
+                        kind: DeviceKind::Personal,
+                        key_bundle,
+                        machine_id: None,
+                    };
+                    let (evidence, _) = sign_device_evidence_with_rnd(
+                        &secrets.signature_seed,
+                        &ev_fields,
+                        &rnd,
+                        &profile,
+                    )
+                    .map_err(|e| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            format!("sign device evidence: {e}"),
+                        )
+                    })?;
+                    let now_ms = self.clock.now_epoch_ms().as_u64();
+                    let expires_at_ms = now_ms.saturating_add(DEFAULT_PAIRING_TTL_MS);
+                    let device_credential = Zeroizing::new(random_bytes::<32>()?);
+                    let cred_hash: [u8; 32] = Sha256::digest(device_credential.as_slice()).into();
+                    let req = PairingRequestV2 {
+                        account,
+                        lookup_id: keys.lookup_id,
+                        direction: PairingDirection::ApproverShows,
+                        device_name: device_name.clone(),
+                        expires_at: expires_at_ms,
+                        rows: vec![PairingRequestRowV2 {
+                            genesis: gid,
+                            possession_evidence: evidence,
+                            credential_hash: cred_hash,
+                        }],
+                    };
+                    let req_bytes = encode_pairing_request(&req).map_err(|e| {
+                        PortError::new(PortErrorKind::Internal, format!("encode request: {e}"))
+                    })?;
+                    let req_tag = pairing_request_tag(&keys, &req).map_err(|e| {
+                        PortError::new(PortErrorKind::Internal, format!("tag request: {e}"))
+                    })?;
+                    let request_digest = pairing_request_digest(&req).map_err(|e| {
+                        PortError::new(PortErrorKind::Internal, format!("digest request: {e}"))
+                    })?;
+                    let submit_req = AccountPairingSubmitRequest {
+                        lookup_id: pairing_session_id.clone(),
+                        request_hex: hex::encode(&req_bytes),
+                        request_tag_hex: hex::encode(req_tag),
+                        direction: AccountPairingDirection::ApproverShows,
+                        device_name,
+                        expires_at: expires_at_ms,
+                        workspaces: vec![AccountPairingWorkspaceDto {
+                            workspace_id: ws.0.clone(),
+                            genesis_hash: hex::encode(gid),
+                        }],
+                    };
+                    let summary = self
+                        .control_adapter(&ws)
+                        .pairing_submit(submit_req)
+                        .await
+                        .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+                    let safety_number = format_safety_number_from_bytes(&device_id);
+                    approver_shows_requester_map().lock().await.insert(
+                        pairing_session_id.clone(),
+                        ApproverShowsRequesterSession {
+                            workspace_id: ws.clone(),
+                            scope,
+                            keys,
+                            request_digest,
+                            request_id: Some(summary.request_id),
+                            secrets,
+                            device_id,
+                            device_credential,
+                            expires_at_ms,
+                        },
+                    );
+                    self.pending_pairing_workspaces
+                        .lock()
+                        .await
+                        .insert(pairing_session_id.clone(), ws.clone());
+                    if let Some(attempt_id) = p.attempt_id.as_deref() {
+                        requester_attempts_map()
+                            .lock()
+                            .await
+                            .insert(attempt_id.to_string(), (ws, pairing_session_id.clone()));
+                    }
+                    return encode_s5(
+                        "e2eePairStart",
+                        E2eePairStartResult {
+                            pairing_session_id,
+                            status: "awaiting_approval".to_string(),
+                            pairing_code: Some(normalized_code),
+                            qr_payload: None,
+                            safety_number: Some(safety_number),
+                            device_label: None,
+                        },
+                    );
+                }
+
                 let session = self
                     .pair_initiate_typed(
                         &ws,
@@ -791,13 +1164,22 @@ impl LoroE2eeRuntimeEngine {
                 let pairing_session_id = session.channel_id.clone();
                 let pairing_code =
                     (!session.pairing_code.is_empty()).then_some(session.pairing_code.clone());
-                let safety_number = (!pairing_session_id.is_empty())
-                    .then(|| pairing_safety_number(&pairing_session_id));
+                let safety_number = Some(format_safety_number_from_bytes(&session.device_id));
                 if !pairing_session_id.is_empty() {
                     self.pending_pairing_workspaces
                         .lock()
                         .await
-                        .insert(pairing_session_id.clone(), ws);
+                        .insert(pairing_session_id.clone(), ws.clone());
+                    requester_shows_meta_map().lock().await.insert(
+                        pairing_session_id.clone(),
+                        (session.device_id, session.request_id.clone()),
+                    );
+                    if let Some(attempt_id) = p.attempt_id.as_deref() {
+                        requester_attempts_map()
+                            .lock()
+                            .await
+                            .insert(attempt_id.to_string(), (ws, pairing_session_id.clone()));
+                    }
                 }
                 let qr_payload = pairing_code.as_deref().map(|code| {
                     let compact = code.replace(['-', ' '], "");
@@ -816,64 +1198,96 @@ impl LoroE2eeRuntimeEngine {
                 )
             }
             E2eePairStartMode::Approver => {
-                let raw_code = p.pairing_code.or(p.attempt_id).ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "invalid_params: e2eePairStart approver requires pairingCode or attemptId",
-                    )
-                })?;
-                let normalized_code = normalize_pairing_code(&raw_code);
                 let ws = resolve_approver_pairing_workspace(self, p.workspace_id.as_deref(), None)
                     .await?;
-                let rt = self.resolve_runtime_for_command(&ws, None).await?;
-                let summary = rt
-                    .read_pairing_request(&normalized_code)
-                    .await
-                    .map_err(|e| map_runtime_err(&e))?
-                    .ok_or_else(|| {
-                        PortError::new(PortErrorKind::NotFound, "pairing request not found")
+                if let Some(raw_code) = p
+                    .pairing_code
+                    .or(p.attempt_id)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let normalized_code = normalize_pairing_code(&raw_code);
+                    let secret = parse_pairing_string(&normalized_code).map_err(|_| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid pairingCode format or checksum",
+                        )
                     })?;
-                let secret = parse_pairing_string(&normalized_code).map_err(|_| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "invalid pairingCode format or checksum",
-                    )
-                })?;
-                let keys = derive_pairing_keys(secret.as_bytes());
-                let req_bytes = hex::decode(&summary.request_hex).map_err(|_| {
-                    PortError::new(PortErrorKind::Forbidden, "invalid pairing requestHex")
-                })?;
-                let req_tag = hex::decode(&summary.request_tag_hex).map_err(|_| {
-                    PortError::new(PortErrorKind::Forbidden, "invalid pairing requestTagHex")
-                })?;
-                drop(
-                    verify_pairing_request_bytes_and_tag(&keys, &req_bytes, &req_tag).map_err(
-                        |_| {
-                            PortError::new(
-                                PortErrorKind::Forbidden,
-                                "pairing request authentication tag mismatch",
-                            )
+                    let keys = derive_pairing_keys(secret.as_bytes());
+                    let lookup_id = hex::encode(keys.lookup_id);
+                    let rt = self.resolve_runtime_for_command(&ws, None).await?;
+                    self.pending_pairing_codes
+                        .lock()
+                        .await
+                        .insert(lookup_id.clone(), Zeroizing::new(normalized_code.clone()));
+                    self.pending_pairing_workspaces
+                        .lock()
+                        .await
+                        .insert(lookup_id.clone(), ws.clone());
+                    approver_sessions_map()
+                        .lock()
+                        .await
+                        .insert(lookup_id.clone(), (ws, normalized_code.clone()));
+
+                    if let Some(summary) = rt
+                        .read_pairing_request(&normalized_code)
+                        .await
+                        .map_err(|e| map_runtime_err(&e))?
+                    {
+                        let safety = verify_approver_request_summary(&keys, &summary)?;
+                        return encode_s5(
+                            "e2eePairStart",
+                            E2eePairStartResult {
+                                pairing_session_id: summary.lookup_id,
+                                status: "request_received".to_string(),
+                                pairing_code: Some(normalized_code),
+                                qr_payload: None,
+                                safety_number: safety,
+                                device_label: Some(summary.summary.device_name),
+                            },
+                        );
+                    }
+
+                    return encode_s5(
+                        "e2eePairStart",
+                        E2eePairStartResult {
+                            pairing_session_id: lookup_id,
+                            status: "awaiting_requester".to_string(),
+                            pairing_code: Some(normalized_code),
+                            qr_payload: None,
+                            safety_number: None,
+                            device_label: None,
                         },
-                    )?,
-                );
-                self.pending_pairing_codes.lock().await.insert(
-                    summary.lookup_id.clone(),
-                    Zeroizing::new(normalized_code.clone()),
-                );
+                    );
+                }
+
+                let secret: Zeroizing<[u8; 16]> = Zeroizing::new(random_bytes::<16>()?);
+                let raw_code = encode_pairing_secret(&secret);
+                let formatted_code = format_pairing_string(&raw_code);
+                let qr_payload = format!("lody://pair/{raw_code}");
+                let keys = derive_pairing_keys(&secret);
+                let lookup_id = hex::encode(keys.lookup_id);
+                self.pending_pairing_codes
+                    .lock()
+                    .await
+                    .insert(lookup_id.clone(), Zeroizing::new(formatted_code.clone()));
                 self.pending_pairing_workspaces
                     .lock()
                     .await
-                    .insert(summary.lookup_id.clone(), ws);
-                let safety = pairing_safety_number(&summary.lookup_id);
+                    .insert(lookup_id.clone(), ws.clone());
+                approver_sessions_map()
+                    .lock()
+                    .await
+                    .insert(lookup_id.clone(), (ws, formatted_code.clone()));
                 encode_s5(
                     "e2eePairStart",
                     E2eePairStartResult {
-                        pairing_session_id: summary.lookup_id,
-                        status: "pending".to_string(),
-                        pairing_code: Some(normalized_code),
-                        qr_payload: None,
-                        safety_number: Some(safety),
-                        device_label: Some(summary.summary.device_name),
+                        pairing_session_id: lookup_id,
+                        status: "awaiting_requester".to_string(),
+                        pairing_code: Some(formatted_code),
+                        qr_payload: Some(qr_payload),
+                        safety_number: None,
+                        device_label: None,
                     },
                 )
             }
@@ -882,6 +1296,198 @@ impl LoroE2eeRuntimeEngine {
 
     pub(super) async fn s5_e2ee_pair_poll(&self, params: Value) -> PortResult<Value> {
         let p: E2eePairPollParams = decode_s5("e2eePairPoll", params)?;
+
+        let approver_sess = {
+            approver_sessions_map()
+                .lock()
+                .await
+                .get(&p.pairing_session_id)
+                .cloned()
+        };
+        if let Some((approver_ws, pairing_code)) = approver_sess {
+            let rt = self.resolve_runtime_for_command(&approver_ws, None).await?;
+            return match rt
+                .read_pairing_request(&pairing_code)
+                .await
+                .map_err(|e| map_runtime_err(&e))?
+            {
+                Some(summary) => match summary.summary.status {
+                    AccountPairingStatus::Declined | AccountPairingStatus::Withdrawn => {
+                        approver_sessions_map()
+                            .lock()
+                            .await
+                            .remove(&p.pairing_session_id);
+                        poll_status_reply(p.pairing_session_id, "declined", None)
+                    }
+                    AccountPairingStatus::Expired => {
+                        approver_sessions_map()
+                            .lock()
+                            .await
+                            .remove(&p.pairing_session_id);
+                        poll_status_reply(p.pairing_session_id, "expired", None)
+                    }
+                    AccountPairingStatus::Pending | AccountPairingStatus::Approved => {
+                        let secret = parse_pairing_string(&pairing_code).map_err(|_| {
+                            PortError::new(PortErrorKind::InvalidInput, "invalid pairingCode")
+                        })?;
+                        let keys = derive_pairing_keys(secret.as_bytes());
+                        let safety = verify_approver_request_summary(&keys, &summary)?;
+                        encode_s5(
+                            "e2eePairPoll",
+                            E2eePairPollResult {
+                                pairing_session_id: p.pairing_session_id,
+                                status: "request_received".to_string(),
+                                safety_number: safety,
+                                device_label: Some(summary.summary.device_name),
+                                completed_workspace_id: None,
+                                unfinished_workspace_ids: None,
+                                error_code: None,
+                            },
+                        )
+                    }
+                },
+                None => poll_status_reply(p.pairing_session_id, "awaiting_requester", None),
+            };
+        }
+
+        let approver_shows_sess = {
+            approver_shows_requester_map()
+                .lock()
+                .await
+                .get(&p.pairing_session_id)
+                .cloned()
+        };
+        if let Some(sess) = approver_shows_sess {
+            if self.clock.now_epoch_ms().as_u64() >= sess.expires_at_ms {
+                approver_shows_requester_map()
+                    .lock()
+                    .await
+                    .remove(&p.pairing_session_id);
+                return poll_status_reply(
+                    p.pairing_session_id,
+                    "expired",
+                    Some(vec![sess.workspace_id.0]),
+                );
+            }
+            let claim_opt = self
+                .control_adapter(&sess.workspace_id)
+                .pairing_claim(&p.pairing_session_id)
+                .await
+                .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+            let Some(claim) = claim_opt else {
+                return poll_status_reply(
+                    p.pairing_session_id,
+                    "pending",
+                    Some(vec![sess.workspace_id.0]),
+                );
+            };
+            match claim.status {
+                AccountPairingStatus::Declined | AccountPairingStatus::Withdrawn => {
+                    approver_shows_requester_map()
+                        .lock()
+                        .await
+                        .remove(&p.pairing_session_id);
+                    return poll_status_reply(
+                        p.pairing_session_id,
+                        "declined",
+                        Some(vec![sess.workspace_id.0]),
+                    );
+                }
+                AccountPairingStatus::Expired => {
+                    approver_shows_requester_map()
+                        .lock()
+                        .await
+                        .remove(&p.pairing_session_id);
+                    return poll_status_reply(
+                        p.pairing_session_id,
+                        "expired",
+                        Some(vec![sess.workspace_id.0]),
+                    );
+                }
+                AccountPairingStatus::Pending | AccountPairingStatus::Approved => {}
+            }
+            let verified_approval = claim.approvals.iter().any(|app_dto| {
+                let Ok(app_bytes) = hex::decode(&app_dto.approval_hex) else {
+                    return false;
+                };
+                let Ok(app_tag) = hex::decode(&app_dto.approval_tag_hex) else {
+                    return false;
+                };
+                verify_pairing_approval_bytes_and_tag(
+                    &sess.keys,
+                    &app_bytes,
+                    &app_tag,
+                    Some(&sess.request_digest),
+                    None,
+                )
+                .is_ok()
+            });
+            if !verified_approval {
+                return poll_status_reply(
+                    p.pairing_session_id,
+                    "pending",
+                    Some(vec![sess.workspace_id.0]),
+                );
+            }
+
+            let cloud = self.require_cloud_rpc()?;
+            let (_recs, view) = fetch_and_verify_ledger_from_cloud(
+                self,
+                &cloud,
+                &sess.workspace_id.0,
+                sess.scope.group_id,
+            )
+            .await?;
+            if !view.inspect_state().devices.contains_key(&sess.device_id) {
+                return poll_status_reply(
+                    p.pairing_session_id,
+                    "pending",
+                    Some(vec![sess.workspace_id.0]),
+                );
+            }
+            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                sess.workspace_id.clone(),
+                GenesisHash::from_bytes(sess.scope.group_id),
+            ))?;
+            let installed = try_install_custody_from_mailbox(
+                self,
+                &cloud,
+                &sess.workspace_id,
+                &sess.scope,
+                &view,
+                &sess.secrets,
+                &sess.device_credential,
+            )
+            .await?;
+            if installed {
+                approver_shows_requester_map()
+                    .lock()
+                    .await
+                    .remove(&p.pairing_session_id);
+                self.pending_pairing_workspaces
+                    .lock()
+                    .await
+                    .remove(&p.pairing_session_id);
+                return encode_s5(
+                    "e2eePairPoll",
+                    E2eePairPollResult {
+                        pairing_session_id: p.pairing_session_id,
+                        status: "completed".to_string(),
+                        safety_number: Some(format_safety_number_from_bytes(&sess.device_id)),
+                        device_label: None,
+                        completed_workspace_id: Some(sess.workspace_id.0),
+                        unfinished_workspace_ids: None,
+                        error_code: None,
+                    },
+                );
+            }
+            return poll_status_reply(
+                p.pairing_session_id,
+                "awaiting_keys",
+                Some(vec![sess.workspace_id.0]),
+            );
+        }
+
         let ws = match p.workspace_id.as_deref() {
             Some(ws_id) => WorkspaceId(ws_id.to_string()),
             None => self
@@ -898,21 +1504,30 @@ impl LoroE2eeRuntimeEngine {
                 })?,
         };
         let ws_id = ws.0.clone();
-        let default_user_id = parse_user_id_or_default(&Value::Null)?;
-        match self.pair_complete_typed(&ws, default_user_id, None).await {
-            Ok(_done) => {
+        let account_id = self.current_account_id().await?;
+        let account_user_id = Self::account_user_id_bytes(&account_id);
+        match self.pair_complete_typed(&ws, account_user_id, None).await {
+            Ok(done) => {
                 drop(self.refresh_and_emit_status(&ws).await?);
                 self.pending_pairing_workspaces
                     .lock()
                     .await
                     .remove(&p.pairing_session_id);
-                let safety = (!p.pairing_session_id.is_empty())
-                    .then(|| pairing_safety_number(&p.pairing_session_id));
+                let stored_meta = requester_shows_meta_map()
+                    .lock()
+                    .await
+                    .remove(&p.pairing_session_id);
+                let safety = done
+                    .device_id
+                    .as_deref()
+                    .and_then(|hex_str| decode_hex_32(hex_str, "deviceId").ok())
+                    .or_else(|| stored_meta.map(|(did, _)| did))
+                    .map(|did| format_safety_number_from_bytes(&did));
                 encode_s5(
                     "e2eePairPoll",
                     E2eePairPollResult {
                         pairing_session_id: p.pairing_session_id,
-                        status: "approved".to_string(),
+                        status: "completed".to_string(),
                         safety_number: safety,
                         device_label: None,
                         completed_workspace_id: Some(ws_id),
@@ -921,19 +1536,45 @@ impl LoroE2eeRuntimeEngine {
                     },
                 )
             }
-            Err(err) if matches!(err.kind, PortErrorKind::NotFound | PortErrorKind::Conflict) => {
-                encode_s5(
-                    "e2eePairPoll",
-                    E2eePairPollResult {
-                        pairing_session_id: p.pairing_session_id,
-                        status: "pending".to_string(),
-                        safety_number: None,
-                        device_label: None,
-                        completed_workspace_id: None,
-                        unfinished_workspace_ids: Some(vec![ws_id]),
-                        error_code: None,
-                    },
-                )
+            Err(err)
+                if matches!(
+                    err.kind,
+                    PortErrorKind::NotFound | PortErrorKind::Conflict | PortErrorKind::InvalidInput
+                ) =>
+            {
+                let expired_locally = {
+                    let guard = self.workspaces.read();
+                    match guard.get(&ws) {
+                        Some(WorkspaceE2eeSlot::Encrypted(slot)) => {
+                            slot.pending_pairing.as_ref().is_some_and(|pend| {
+                                self.clock.now_epoch_ms().as_u64() >= pend.session.expires_at_ms
+                            })
+                        }
+                        _ => false,
+                    }
+                };
+                if expired_locally {
+                    clear_requester_shows_state(self, &ws, &p.pairing_session_id).await;
+                    return poll_status_reply(p.pairing_session_id, "expired", Some(vec![ws_id]));
+                }
+                let claim_status = self
+                    .control_adapter(&ws)
+                    .pairing_claim(&p.pairing_session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|c| c.status);
+                match claim_status {
+                    Some(AccountPairingStatus::Declined | AccountPairingStatus::Withdrawn) => {
+                        clear_requester_shows_state(self, &ws, &p.pairing_session_id).await;
+                        poll_status_reply(p.pairing_session_id, "declined", Some(vec![ws_id]))
+                    }
+                    Some(AccountPairingStatus::Expired) => {
+                        clear_requester_shows_state(self, &ws, &p.pairing_session_id).await;
+                        poll_status_reply(p.pairing_session_id, "expired", Some(vec![ws_id]))
+                    }
+                    _ => poll_status_reply(p.pairing_session_id, "pending", Some(vec![ws_id])),
+                }
             }
             Err(err) => encode_s5(
                 "e2eePairPoll",
@@ -1021,10 +1662,171 @@ impl LoroE2eeRuntimeEngine {
             );
         }
 
-        let session_ref = p.pairing_session_id.as_deref().or(p.attempt_id.as_deref());
+        let attempt_resolved = if let Some(attempt_id) = p.attempt_id.as_deref() {
+            requester_attempts_map().lock().await.remove(attempt_id)
+        } else {
+            None
+        };
+        let session_ref = p
+            .pairing_session_id
+            .as_deref()
+            .or_else(|| attempt_resolved.as_ref().map(|(_, sid)| sid.as_str()))
+            .or(p.attempt_id.as_deref());
+
+        if !p.approve {
+            if p.pairing_session_id.is_none()
+                && p.attempt_id.is_some()
+                && attempt_resolved.is_none()
+            {
+                return encode_s5(
+                    "e2eePairApprove",
+                    E2eePairApproveResult {
+                        ok: true,
+                        status: "declined".to_string(),
+                    },
+                );
+            }
+            let ws = if let Some((ref aws, _)) = attempt_resolved {
+                aws.clone()
+            } else {
+                resolve_approver_pairing_workspace(self, p.workspace_id.as_deref(), session_ref)
+                    .await?
+            };
+            let resolved_sid = if let Some((_, ref sid)) = attempt_resolved {
+                Some(sid.clone())
+            } else if let Some(sid) = session_ref {
+                Some(sid.to_string())
+            } else if let Some(ref raw_code) = p.pairing_code {
+                let normalized = normalize_pairing_code(raw_code);
+                let secret = parse_pairing_string(&normalized).map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid pairingCode for decline",
+                    )
+                })?;
+                let keys = derive_pairing_keys(secret.as_bytes());
+                Some(hex::encode(keys.lookup_id))
+            } else {
+                None
+            };
+
+            let removed_approver_shows = match resolved_sid.as_deref() {
+                Some(sid) => {
+                    let sess = approver_shows_requester_map().lock().await.remove(sid);
+                    sess.map(|s| (sid.to_string(), s))
+                }
+                None => None,
+            };
+            if let Some((sid, sess)) = removed_approver_shows {
+                let req_id = if let Some(req_id) = sess.request_id {
+                    Some(req_id)
+                } else if let Ok(Some(rec)) = self.control_adapter(&ws).pairing_read(&sid).await {
+                    Some(rec.summary.request_id)
+                } else {
+                    None
+                };
+                if let Some(req_id) = req_id {
+                    match self.control_adapter(&ws).pairing_withdraw(&sid).await {
+                        Ok(_) => {}
+                        Err(loro_e2ee::BackendError::Unsupported(_)) => {
+                            let _reply = self
+                                .control_adapter(&ws)
+                                .pairing_decline(&req_id)
+                                .await
+                                .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
+                        }
+                        Err(err) => return Err(map_runtime_err(&RuntimeError::Backend(err))),
+                    }
+                }
+                self.pending_pairing_workspaces.lock().await.remove(&sid);
+                return encode_s5(
+                    "e2eePairApprove",
+                    E2eePairApproveResult {
+                        ok: true,
+                        status: "declined".to_string(),
+                    },
+                );
+            }
+
+            let is_requester_withdraw = {
+                let is_approver = match resolved_sid.as_deref() {
+                    Some(sid) => approver_sessions_map().lock().await.contains_key(sid),
+                    None => false,
+                };
+                if is_approver {
+                    false
+                } else {
+                    let has_requester_meta = match resolved_sid.as_deref() {
+                        Some(sid) => requester_shows_meta_map().lock().await.contains_key(sid),
+                        None => false,
+                    };
+                    let has_pending_slot = matches!(
+                        self.workspaces.read().get(&ws),
+                        Some(WorkspaceE2eeSlot::Encrypted(slot)) if slot.pending_pairing.is_some()
+                    );
+                    attempt_resolved.is_some()
+                        || has_requester_meta
+                        || has_pending_slot
+                        || !self.unlocked_encrypted_workspaces().contains(&ws)
+                }
+            };
+
+            if is_requester_withdraw {
+                let (withdrawn_sid, _status) = self
+                    .pair_withdraw_typed(&ws, resolved_sid.as_deref())
+                    .await?;
+                drop(self.refresh_and_emit_status(&ws).await?);
+                self.pending_pairing_workspaces
+                    .lock()
+                    .await
+                    .remove(&withdrawn_sid);
+                requester_shows_meta_map()
+                    .lock()
+                    .await
+                    .remove(&withdrawn_sid);
+                return encode_s5(
+                    "e2eePairApprove",
+                    E2eePairApproveResult {
+                        ok: true,
+                        status: "declined".to_string(),
+                    },
+                );
+            }
+
+            let lookup_id = resolved_sid.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: pairingCode or pairingSessionId is required",
+                )
+            })?;
+            let rt = self.resolve_runtime_for_command(&ws, None).await?;
+            let real_request_id = rt
+                .read_pairing_request(&lookup_id)
+                .await
+                .map_err(|e| map_runtime_err(&e))?
+                .map(|rec| rec.summary.request_id);
+            if let Some(req_id) = real_request_id {
+                let _decline_status = self.pair_decline_typed(&ws, &req_id).await?;
+                drop(self.refresh_and_emit_status(&ws).await?);
+            }
+            approver_sessions_map().lock().await.remove(&lookup_id);
+            self.pending_pairing_codes.lock().await.remove(&lookup_id);
+            self.pending_pairing_workspaces
+                .lock()
+                .await
+                .remove(&lookup_id);
+            return encode_s5(
+                "e2eePairApprove",
+                E2eePairApproveResult {
+                    ok: true,
+                    status: "declined".to_string(),
+                },
+            );
+        }
+
         let ws = resolve_approver_pairing_workspace(self, p.workspace_id.as_deref(), session_ref)
             .await?;
-        if p.approve {
+        {
             let normalized_input = p.pairing_code.as_deref().map(normalize_pairing_code);
             let stored_code = if normalized_input.is_none()
                 && let Some(sid) = session_ref
@@ -1056,6 +1858,7 @@ impl LoroE2eeRuntimeEngine {
             let _approved_dev = self.pair_approve_typed(&ws, &pairing_code).await?;
             drop(self.refresh_and_emit_status(&ws).await?);
             if let Some(sid) = session_ref {
+                approver_sessions_map().lock().await.remove(sid);
                 self.pending_pairing_codes.lock().await.remove(sid);
                 self.pending_pairing_workspaces.lock().await.remove(sid);
             }
@@ -1064,39 +1867,6 @@ impl LoroE2eeRuntimeEngine {
                 E2eePairApproveResult {
                     ok: true,
                     status: "approved".to_string(),
-                },
-            )
-        } else {
-            let request_id = if let Some(sid) = session_ref {
-                sid.to_string()
-            } else if let Some(ref raw_code) = p.pairing_code {
-                let normalized = normalize_pairing_code(raw_code);
-                let secret = parse_pairing_string(&normalized).map_err(|_| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "invalid pairingCode for decline",
-                    )
-                })?;
-                let keys = derive_pairing_keys(secret.as_bytes());
-                hex::encode(keys.lookup_id)
-            } else {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "invalid_params: pairingCode or pairingSessionId is required",
-                ));
-            };
-            let _decline_status = self.pair_decline_typed(&ws, &request_id).await?;
-            drop(self.refresh_and_emit_status(&ws).await?);
-            self.pending_pairing_codes.lock().await.remove(&request_id);
-            self.pending_pairing_workspaces
-                .lock()
-                .await
-                .remove(&request_id);
-            encode_s5(
-                "e2eePairApprove",
-                E2eePairApproveResult {
-                    ok: true,
-                    status: "declined".to_string(),
                 },
             )
         }
@@ -1398,7 +2168,7 @@ impl LoroE2eeRuntimeEngine {
                     }
                 }
                 let final_status = match status_str.as_str() {
-                    "admitted" | "ready" | "approved" => "approved".to_string(),
+                    "admitted" | "ready" | "approved" | "registered" => "registered".to_string(),
                     "canceled" => "cancelled".to_string(),
                     _ => status_str,
                 };
@@ -1935,9 +2705,65 @@ fn verify_machine_claim_mac(
     .unwrap_or(false)
 }
 
-fn pairing_safety_number(lookup_id: &str) -> String {
-    let digest: [u8; 32] = Sha256::digest(lookup_id.as_bytes()).into();
-    format_safety_number_from_bytes(&digest)
+fn verify_approver_request_summary(
+    keys: &PairingKeys,
+    summary: &AccountPairingRequestRecord,
+) -> PortResult<Option<String>> {
+    let req_bytes = hex::decode(&summary.request_hex)
+        .map_err(|_| PortError::new(PortErrorKind::Forbidden, "invalid pairing requestHex"))?;
+    let req_tag = hex::decode(&summary.request_tag_hex)
+        .map_err(|_| PortError::new(PortErrorKind::Forbidden, "invalid pairing requestTagHex"))?;
+    let (req, _) =
+        verify_pairing_request_bytes_and_tag(keys, &req_bytes, &req_tag).map_err(|_| {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "pairing request authentication tag mismatch",
+            )
+        })?;
+    Ok(req
+        .rows
+        .first()
+        .and_then(|row| decode_device_evidence_key_bundle(&row.possession_evidence).ok())
+        .map(|kb| format_safety_number_from_bytes(&kb.device_id(&ProtocolProfile::LODY_V1))))
+}
+
+fn poll_status_reply(
+    pairing_session_id: String,
+    status: &str,
+    unfinished_workspace_ids: Option<Vec<String>>,
+) -> PortResult<Value> {
+    encode_s5(
+        "e2eePairPoll",
+        E2eePairPollResult {
+            pairing_session_id,
+            status: status.to_string(),
+            safety_number: None,
+            device_label: None,
+            completed_workspace_id: None,
+            unfinished_workspace_ids,
+            error_code: None,
+        },
+    )
+}
+
+async fn clear_requester_shows_state(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+    pairing_session_id: &str,
+) {
+    engine
+        .pending_pairing_workspaces
+        .lock()
+        .await
+        .remove(pairing_session_id);
+    requester_shows_meta_map()
+        .lock()
+        .await
+        .remove(pairing_session_id);
+    let mut guard = engine.workspaces.write();
+    if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = guard.get_mut(ws) {
+        slot.pending_pairing = None;
+    }
 }
 
 fn normalize_pairing_code(raw: &str) -> String {

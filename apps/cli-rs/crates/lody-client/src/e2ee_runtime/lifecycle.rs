@@ -37,7 +37,7 @@ use std::fs::symlink_metadata;
 use std::sync::Arc;
 
 pub(super) const LEGACY_PHASE: &str = "local-data-incompatible";
-pub(super) const LEGACY_REASON: &str = "This device has local encryption data from the previous engine. Pair this device again or restore it from a Recovery Vault.";
+pub(super) const LEGACY_REASON: &str = "local_data_incompatible";
 
 pub(super) struct PendingPairingEntry {
     pub(super) session: PendingPairingSession,
@@ -476,8 +476,7 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         snap: &RuntimeStatusSnapshot,
     ) -> bool {
-        snap.scope.is_some()
-            && snap.persisted_revision.is_none()
+        snap.persisted_revision.is_none()
             && snap.pending_wipe.is_none()
             && snap.wiped_reason.is_none()
             && snap.upgrade_required.is_none()
