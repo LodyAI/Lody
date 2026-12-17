@@ -2696,6 +2696,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "hex",
  "lody-backend",
  "lody-client",
  "lody-core",
