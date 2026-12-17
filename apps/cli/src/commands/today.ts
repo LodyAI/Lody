@@ -11,15 +11,24 @@ import {
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
 import { buildOpenTodayDeepLink } from '@/lib/desktop-deep-link';
+import { createCommandTodayCloud } from '@/lib/cloud-cli-port';
+import { readExistingMachineId } from '@/lib/machine-identity';
+import { composeTodayAssetContext } from '@/lib/today/today-assets';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   addToTodayPage,
   collectTodayExportPages,
   editTodayNode,
+  getTodayImage,
   listTodayPages,
   moveTodayNodes,
   readTodayPage,
+  removeTodayImage,
   removeTodayNodes,
+  renderTodayNodesMarkdown,
   resolveTodayTargetRef,
+  todayTrustedWebOrigins,
+  uploadTodayImage,
   searchTodayPages,
   serializeTodayExportPage,
   updateTodayTodos,
@@ -78,13 +87,30 @@ async function resolveTextArg(textArg: string | undefined): Promise<string> {
 
 function renderHumanNodeLine(node: TodayOutputNode): string {
   const indent = '  '.repeat(node.depth);
-  const checkbox = node.todo === 'done' ? '[x] ' : node.todo === 'open' ? '[ ] ' : '';
-  const body = node.text.replace(/\n/g, `\n${indent}  `);
   const suffix =
     node.descendantCount > 0 && node.childCount > 0
       ? `  (${node.childCount} children, ${node.descendantCount} total)`
       : '';
-  return `${indent}[${node.id}] - ${checkbox}${body}${suffix}`;
+  // The node's own Markdown (code fence, table or text, then its image), unindented.
+  const body = renderTodayNodesMarkdown([{ ...node, depth: 0 }]).replace(/^- /u, '');
+  return `${indent}[${node.id}] - ${body.replace(/\n/g, `\n${indent}  `)}${suffix}`;
+}
+
+function parseKindOption(value: string | undefined): 'text' | 'code' | undefined {
+  if (value === undefined) return undefined;
+  const kind = value.trim().toLowerCase();
+  if (kind === 'text' || kind === 'code') return kind;
+  if (kind === 'table')
+    throw new Error('Writing Today tables is not available yet; table nodes are read-only.');
+  throw new Error(`Invalid --kind "${value}". Use "text" or "code".`);
+}
+
+function parsePositiveNumberOption(value: string, flag: string): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${flag} must be a positive number.`);
+  }
+  return parsed;
 }
 
 async function runWithTodayContext<T>(
@@ -107,6 +133,12 @@ async function runWithTodayContext<T>(
         requesterUserId: auth.userId,
         offline: options.offline,
         origin: 'cli:today',
+        baseDir: process.cwd(),
+        ...composeTodayAssetContext({
+          cloud: createCommandTodayCloud(auth.token),
+          dataDir: getLodyDataDir(),
+          machineId: readExistingMachineId(),
+        }),
       }),
     { offline: options.offline }
   );
@@ -334,6 +366,7 @@ const todayOpenCommand = addTodayCommonOptions(
       if (options.node) {
         const resolved = resolveTodayTargetRef(options.node, {
           workspaceId: workspace.id,
+          trustedWebOrigins: todayTrustedWebOrigins(createCommandTodayCloud(auth.token) ?? {}),
           userId,
           date,
         });
@@ -378,12 +411,21 @@ const todayAddCommand = addTodayCommonOptions(
     )
     .argument('[text]', 'Node text, or - to read from stdin')
     .option('--date <date>', 'Target date (default: today)')
-    .option('--under <ref>', 'Parent node reference (TreeID or lody://today/... link)')
+    .option(
+      '--under <ref>',
+      'Parent node reference (TreeID, lody://today/... link, or https Today URL)'
+    )
     .option('--top', 'Insert as first sibling')
     .option('--before <ref>', 'Insert immediately before anchor node')
     .option('--after <ref>', 'Insert immediately after anchor node')
     .option('--todo', 'Mark created root node(s) as open to-do')
-    .option('--outline', 'Parse indented Markdown bullets into a subtree'),
+    .option('--outline', 'Parse indented Markdown bullets into a subtree')
+    .option(
+      '--markdown',
+      'Parse Markdown into a subtree (headings nest by level, fenced code becomes code nodes)'
+    )
+    .option('--kind <kind>', 'Node form: text (default) or code')
+    .option('--lang <lang>', 'Code language for --kind code'),
   { offlineDesc: 'Write to local cache without syncing remotely' }
 ).action(
   async (
@@ -396,9 +438,13 @@ const todayAddCommand = addTodayCommonOptions(
       after?: string;
       todo?: boolean;
       outline?: boolean;
+      markdown?: boolean;
+      kind?: string;
+      lang?: string;
     }
   ) => {
     await runOneShotCommand('today-add', options, async () => {
+      const kind = parseKindOption(options.kind);
       const text = await resolveTextArg(textArg);
       const result = await runWithTodayContext('today-add', options, (ctx) =>
         addToTodayPage(ctx, {
@@ -411,6 +457,9 @@ const todayAddCommand = addTodayCommonOptions(
           after: options.after,
           todo: options.todo,
           outline: options.outline,
+          markdown: options.markdown,
+          kind,
+          lang: options.lang,
           timeZone: options.tz,
         })
       );
@@ -433,11 +482,14 @@ const todayEditCommand = addTodayCommonOptions(
     .description(
       'Replace one existing node text (preserves newlines, children, todo, and protects mentions)'
     )
-    .argument('<ref>', 'Target node reference (TreeID or lody://today/... link)')
+    .argument('<ref>', 'Target node reference (TreeID, lody://today/... link, or https Today URL)')
     .argument('[text]', 'Replacement text, or - to read from stdin')
     .option('--date <date>', 'Page date when <ref> is a bare TreeID')
     .option('--expect-text <text>', 'Fail if current node text differs from expected text')
-    .option('--allow-drop-mentions', 'Allow removing existing mentions from the node'),
+    .option('--allow-drop-mentions', 'Allow removing existing mentions from the node')
+    .option('--markdown', 'Parse the text as Markdown for this one node (a fence makes it code)')
+    .option('--kind <kind>', 'Change the node form: text or code (default: keep)')
+    .option('--lang <lang>', 'Code language for a code node'),
   {
     memberDesc: 'Page member when <ref> is a bare TreeID',
     offlineDesc: 'Write to local cache without syncing remotely',
@@ -450,9 +502,13 @@ const todayEditCommand = addTodayCommonOptions(
       date?: string;
       expectText?: string;
       allowDropMentions?: boolean;
+      markdown?: boolean;
+      kind?: string;
+      lang?: string;
     }
   ) => {
     await runOneShotCommand('today-edit', options, async () => {
+      const kind = parseKindOption(options.kind);
       const text = await resolveTextArg(textArg);
       const result = await runWithTodayContext('today-edit', options, (ctx) =>
         editTodayNode(ctx, {
@@ -462,6 +518,9 @@ const todayEditCommand = addTodayCommonOptions(
           member: options.member,
           expectText: options.expectText,
           allowDropMentions: options.allowDropMentions,
+          markdown: options.markdown,
+          kind,
+          lang: options.lang,
           timeZone: options.tz,
         })
       );
@@ -480,7 +539,10 @@ const todayEditCommand = addTodayCommonOptions(
 const todayTodoCommand = addTodayCommonOptions(
   new Command('todo')
     .description('Toggle or set to-do state (open | done | clear) for one or more nodes')
-    .argument('<refs...>', 'One or more node references (TreeID or lody://today/... link)')
+    .argument(
+      '<refs...>',
+      'One or more node references (TreeID, lody://today/... link, or https Today URL)'
+    )
     .option('--date <date>', 'Page date when refs are bare TreeIDs')
     .option('--done', 'Mark nodes as done')
     .option('--open', 'Mark nodes as open to-do')
@@ -607,6 +669,112 @@ const todayRmCommand = addTodayCommonOptions(
   }
 );
 
+const imageWriteOptions = {
+  memberDesc: 'Page member when <ref> is a bare TreeID',
+  offlineDesc: 'Write to local cache without syncing remotely',
+};
+
+const todayImageUploadCommand = addTodayCommonOptions(
+  new Command('upload')
+    .description(
+      'Attach an image (local file or http(s) URL) below a node, replacing any previous image'
+    )
+    .argument('<ref>', 'Target node (TreeID, lody://today/... link, or https Today URL)')
+    .argument('<source>', 'Image file path or http(s) URL (PNG, JPEG, WebP, GIF; at most 10 MB)')
+    .option('--date <date>', 'Page date when <ref> is a bare TreeID')
+    .option('--alt <text>', 'Alternative text (default: the file name)')
+    .option('--display-width <px>', 'Display width in CSS pixels (default: intrinsic)', (v) =>
+      parsePositiveNumberOption(v, '--display-width')
+    ),
+  imageWriteOptions
+).action(
+  async (
+    ref: string,
+    source: string,
+    options: TodayCommonOptions & { date?: string; alt?: string; displayWidth?: number }
+  ) => {
+    await runOneShotCommand('today-image-upload', options, async () => {
+      const isUrl = /^https?:\/\//iu.test(source.trim());
+      const result = await runWithTodayContext('today-image-upload', options, (ctx) =>
+        uploadTodayImage(ctx, {
+          ref,
+          ...(isUrl ? { url: source } : { path: source }),
+          alt: options.alt,
+          displayWidth: options.displayWidth,
+          date: options.date,
+          member: options.member,
+          timeZone: options.tz,
+        })
+      );
+      if (options.json) {
+        printJson({ ok: true, ...result });
+        return;
+      }
+      console.log(result.node.link);
+      if (result.sync === 'pending') console.error('Saved locally; remote sync pending.');
+    });
+  }
+);
+
+const todayImageRemoveCommand = addTodayCommonOptions(
+  new Command('remove')
+    .description("Remove a node's image (the stored file is kept)")
+    .argument('<ref>', 'Target node (TreeID, lody://today/... link, or https Today URL)')
+    .option('--date <date>', 'Page date when <ref> is a bare TreeID'),
+  imageWriteOptions
+).action(async (ref: string, options: TodayCommonOptions & { date?: string }) => {
+  await runOneShotCommand('today-image-remove', options, async () => {
+    const result = await runWithTodayContext('today-image-remove', options, (ctx) =>
+      removeTodayImage(ctx, {
+        ref,
+        date: options.date,
+        member: options.member,
+        timeZone: options.tz,
+      })
+    );
+    if (options.json) {
+      printJson({ ok: true, ...result });
+      return;
+    }
+    console.log(result.removed ? `Removed image from ${result.node.link}` : 'Node had no image.');
+  });
+});
+
+const todayImageGetCommand = addTodayCommonOptions(
+  new Command('get')
+    .description("Download a node's original image and print the file path")
+    .argument('<ref>', 'Target node (TreeID, lody://today/... link, or https Today URL)')
+    .option('--date <date>', 'Page date when <ref> is a bare TreeID')
+    .option('-o, --out <path>', 'Destination file (default: a cache file)'),
+  { memberDesc: 'Page member when <ref> is a bare TreeID' }
+).action(async (ref: string, options: TodayCommonOptions & { date?: string; out?: string }) => {
+  await runOneShotCommand('today-image-get', options, async () => {
+    const { data: _data, ...result } = await runWithTodayContext(
+      'today-image-get',
+      options,
+      (ctx) =>
+        getTodayImage(ctx, {
+          ref,
+          out: options.out,
+          date: options.date,
+          member: options.member,
+          timeZone: options.tz,
+        })
+    );
+    if (options.json) {
+      printJson({ ok: true, ...result });
+      return;
+    }
+    console.log(result.path);
+  });
+});
+
+const todayImageCommand = new Command('image')
+  .description('Upload, remove, or download the image of a Today node')
+  .addCommand(todayImageUploadCommand)
+  .addCommand(todayImageRemoveCommand)
+  .addCommand(todayImageGetCommand);
+
 export const todayCommand = addTodayCommonOptions(
   new Command('today')
     .description('Read, search, export, and edit Today outline notes')
@@ -620,8 +788,12 @@ export const todayCommand = addTodayCommonOptions(
     .addCommand(todayTodoCommand)
     .addCommand(todayMoveCommand)
     .addCommand(todayRmCommand)
+    .addCommand(todayImageCommand)
     .argument('[date]', 'Date to read (default: today)')
-    .option('--under <ref>', 'Focus on one node subtree (TreeID or lody://today/... link)')
+    .option(
+      '--under <ref>',
+      'Focus on one node subtree (TreeID, lody://today/... link, or https Today URL)'
+    )
     .option('--depth <count>', 'Maximum outline depth to print (default: 3)', (v) =>
       parsePositiveIntOption(v, '--depth')
     )

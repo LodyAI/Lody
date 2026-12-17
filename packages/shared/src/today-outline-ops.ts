@@ -13,6 +13,13 @@ import {
   type TodayTodoState,
 } from './today-outline';
 import { encodeTodayUserId, parseTodayDate, type TodayDate } from './today-types';
+import { parseTodayMarkdown } from './today-markdown';
+import {
+  normalizeTodayCodeLang,
+  type TodayImageRef,
+  type TodayNodeBlock,
+  type TodayNodeKind,
+} from './today-rich-node';
 
 /**
  * Shared headless operations over a Today outline (used by both CLI and MCP).
@@ -33,6 +40,8 @@ export type TodayNodeSummary = {
   text: string;
   mentions: readonly TodayMention[];
   todo?: TodayTodoState;
+  block?: TodayNodeBlock;
+  image?: TodayImageRef;
   collapsed: boolean;
   childCount: number;
   descendantCount: number;
@@ -311,6 +320,9 @@ function hydrateFragments(
   hydrate: TodayMentionHydrator
 ): TodayFragment[] {
   return fragments.map((fragment) => {
+    if (fragment.block) {
+      return { ...fragment, children: hydrateFragments(fragment.children, hydrate) };
+    }
     const rich = hydrateTodayText(fragment.text, hydrate);
     return {
       ...fragment,
@@ -377,6 +389,8 @@ function toSummary(node: TodayNodeView, index: TreeIndex, depthOffset = 0): Toda
     text: node.text,
     mentions: node.mentions,
     ...(node.todo ? { todo: node.todo } : {}),
+    ...(node.block ? { block: node.block } : {}),
+    ...(node.image ? { image: node.image } : {}),
     collapsed: node.collapsed,
     childCount: children.length,
     descendantCount: index.descendantCount.get(node.id) ?? 0,
@@ -552,6 +566,42 @@ function resolveInsertionTarget(
 }
 
 /**
+ * Table storage is under review (.agents/docs/today-rich-nodes.md §1), so headless
+ * writers create and edit no table nodes; existing tables stay readable.
+ */
+const TABLE_WRITES_UNAVAILABLE =
+  'Writing Today tables is not available yet; table nodes are read-only.';
+
+function rejectTableFragments(fragments: readonly TodayFragment[]): void {
+  for (const fragment of fragments) {
+    if (fragment.block?.kind === 'table') {
+      throw new Error(`${TABLE_WRITES_UNAVAILABLE} The Markdown contains a table.`);
+    }
+    rejectTableFragments(fragment.children);
+  }
+}
+
+/** A code node's stored form: the code verbatim, without mention characters. */
+function codeContent(
+  text: string,
+  lang: string | undefined
+): { text: string; block: TodayNodeBlock } {
+  const plain = text.replace(/\r\n?/g, '\n').replaceAll(TODAY_MENTION_CHAR, '');
+  return { text: plain, block: { kind: 'code', lang: normalizeTodayCodeLang(lang) } };
+}
+
+/** The single node an edit's Markdown describes: one fragment without children. */
+function singleMarkdownFragment(text: string): TodayFragment {
+  const parsed = parseTodayMarkdown(text);
+  if (parsed.length !== 1 || parsed[0]!.children.length > 0) {
+    throw new Error(
+      `Markdown for an edit must describe exactly one node without children (got ${parsed.length} top-level node(s)); use add for a subtree.`
+    );
+  }
+  return parsed[0]!;
+}
+
+/**
  * Add one node (default, preserving newlines) or an indented Markdown outline (`outline: true`).
  * Returns the newly created root node IDs.
  */
@@ -566,13 +616,39 @@ export function addTodayOutlineNodes(
     after?: TodayNodeId;
     todo?: boolean;
     outline?: boolean;
+    /** Parse `text` as Markdown (headings, lists, code fences) into a subtree; no tables yet. */
+    markdown?: boolean;
+    kind?: TodayNodeKind;
+    lang?: string;
   }
 ): TodayNodeId[] {
   const hydrate = createTodayMentionHydrator(input.workspaceId);
   const target = resolveInsertionTarget(outline, input);
   let fragments: TodayFragment[];
+  if (input.kind === 'table') throw new Error(TABLE_WRITES_UNAVAILABLE);
+  const modes = [input.outline, input.markdown, input.kind && input.kind !== 'text'].filter(
+    Boolean
+  ).length;
+  if (modes > 1) throw new Error('Pass at most one of outline, markdown, or kind "code".');
+  if (input.lang !== undefined && input.kind !== 'code') {
+    throw new Error('lang applies only to kind "code".');
+  }
 
-  if (input.outline) {
+  if (input.kind === 'code') {
+    fragments = [{ ...codeContent(input.text, input.lang), children: [] }];
+  } else if (input.markdown) {
+    const parsed = parseTodayMarkdown(input.text);
+    if (parsed.length === 0) {
+      throw new Error('Input Markdown is empty.');
+    }
+    rejectTableFragments(parsed);
+    fragments = hydrateFragments(parsed, hydrate);
+    if (input.todo) {
+      fragments = fragments.map((fragment) =>
+        fragment.todo || fragment.block ? fragment : { ...fragment, todo: 'todo' }
+      );
+    }
+  } else if (input.outline) {
     const parsed = parseTodayPasteText(input.text);
     if (parsed.length === 0) {
       throw new Error('Input outline is empty.');
@@ -619,6 +695,11 @@ export function editTodayOutlineNode(
     expectText?: string;
     formatMentionForExpect?: TodayMentionDisplay;
     allowDropMentions?: boolean;
+    /** Parse `text` as Markdown describing this one node (a fence makes it a code node). */
+    markdown?: boolean;
+    /** Change the node's form; omitted keeps it. Table nodes are read-only for now. */
+    kind?: TodayNodeKind;
+    lang?: string;
   }
 ): TodayNodeView {
   const existing = outline.getNode(input.id);
@@ -635,8 +716,37 @@ export function editTodayOutlineNode(
     }
   }
 
+  if (existing.block?.kind === 'table' || input.kind === 'table') {
+    throw new Error(TABLE_WRITES_UNAVAILABLE);
+  }
   const hydrate = createTodayMentionHydrator(input.workspaceId);
-  const nextRich = hydrateTodayText(input.text, hydrate);
+  if (input.markdown && input.kind !== undefined) {
+    throw new Error('Pass either markdown or kind, not both.');
+  }
+  let nextBlock: TodayNodeBlock | undefined;
+  let nextRich: TodayRichText;
+  if (input.markdown) {
+    const fragment = singleMarkdownFragment(input.text);
+    rejectTableFragments([fragment]);
+    nextBlock = fragment.block;
+    nextRich = nextBlock
+      ? { text: fragment.text, mentions: [] }
+      : hydrateTodayText(fragment.text, hydrate);
+  } else {
+    const kind = input.kind ?? existing.block?.kind ?? 'text';
+    if (input.lang !== undefined && kind !== 'code') {
+      throw new Error('lang applies only to kind "code".');
+    }
+    if (kind === 'code') {
+      const lang =
+        input.lang ?? (existing.block?.kind === 'code' ? existing.block.lang : undefined);
+      const content = codeContent(input.text, lang);
+      nextBlock = content.block;
+      nextRich = { text: content.text, mentions: [] };
+    } else {
+      nextRich = hydrateTodayText(input.text, hydrate);
+    }
+  }
 
   if (!input.allowDropMentions && existing.mentions.length > 0) {
     const beforeCounts = mentionMultiset(existing.mentions);
@@ -652,10 +762,26 @@ export function editTodayOutlineNode(
     }
   }
 
-  if (!outline.replaceText(input.id, nextRich)) {
+  outline.setBlock(input.id, nextBlock);
+  const written =
+    nextBlock && existing.mentions.length === 0
+      ? outline.updatePlainText(input.id, nextRich.text)
+      : outline.replaceText(input.id, nextRich);
+  if (!written) {
     throw new Error(`Node not found: ${input.id}`);
   }
   return outline.getNode(input.id)!;
+}
+
+/** Attach, replace or (with `undefined`) remove a node's image. */
+export function setTodayOutlineImage(
+  outline: TodayOutline,
+  id: TodayNodeId,
+  image: TodayImageRef | undefined
+): { node: TodayNodeView; changed: boolean } {
+  if (!outline.getNode(id)) throw new Error(`Node not found: ${id}`);
+  const changed = outline.setImage(id, image);
+  return { node: outline.getNode(id)!, changed };
 }
 
 export function updateTodayOutlineTodos(

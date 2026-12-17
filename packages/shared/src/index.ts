@@ -127,6 +127,7 @@ export * from './today-outline';
 export * from './today-outline-ops';
 export * from './today-rich-node';
 export * from './today-markdown';
+export * from './today-asset-client';
 export * from './today-table';
 export * from './today-redirects';
 export * from './task-index';

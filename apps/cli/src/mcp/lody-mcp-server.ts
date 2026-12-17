@@ -47,7 +47,9 @@ import {
   parseGitHubPullRequestUrl,
 } from '@lody/shared';
 import { prepareSessionInputAttachments } from '@/lib/session-input-attachments';
-import { createCommandAttachmentTransfer } from '@/lib/cloud-cli-port';
+import { createCommandAttachmentTransfer, createCommandTodayCloud } from '@/lib/cloud-cli-port';
+import { composeTodayAssetContext } from '@/lib/today/today-assets';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   enrichAgentMessageAuthorModel,
   snapshotAgentRole,
@@ -6588,15 +6590,22 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
   );
 
   const runTodayMcpContext: RunTodayMcpContext = (fn) =>
-    withMcpWorkspace('mcp-today', ({ source, workspace, manager }) =>
-      fn({
+    withMcpWorkspace('mcp-today', ({ ctx, source, auth, workspace, manager }) => {
+      const localOnly = !!getSessionCommandEnvironment();
+      return fn({
         manager,
         workspace,
         requesterUserId: source.userId,
-        offline: !!getSessionCommandEnvironment(),
+        offline: localOnly,
         origin: 'mcp:today',
-      })
-    );
+        baseDir: ctx.workdir,
+        ...composeTodayAssetContext({
+          cloud: createCommandTodayCloud(auth.token, localOnly),
+          dataDir: getLodyDataDir(),
+          machineId: ctx.machineId,
+        }),
+      });
+    });
 
   const catalogActions = {
     ...discoveryCatalogActions((read) =>

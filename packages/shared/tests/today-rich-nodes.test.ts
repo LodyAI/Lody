@@ -4,8 +4,12 @@ import { LoroDoc } from 'loro-crdt';
 import { describe, expect, it } from 'vitest';
 import {
   TODAY_IMAGE_MAX_BYTES,
+  addTodayOutlineNodes,
+  createTodayAssetClient,
   createTodayAssetId,
+  editTodayOutlineNode,
   followTodayRedirects,
+  sniffTodayImage,
   isTodayAssetId,
   looksLikeTodayMarkdown,
   openTodayOutline,
@@ -333,5 +337,251 @@ describe('Today Web URLs', () => {
     expect(
       parseTodayWebUrl(url.replace('https://lody.ai', 'https://staging.lody.ai'))
     ).not.toBeNull();
+  });
+});
+
+/** A PNG whose header declares `width`×`height`; the body is never decoded. */
+function pngHeader(width: number, height: number, padding = 0): Uint8Array {
+  const bytes = new Uint8Array(33 + padding);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13], 0);
+  bytes.set(
+    [...'IHDR'].map((char) => char.charCodeAt(0)),
+    12
+  );
+  const view = new DataView(bytes.buffer);
+  view.setUint32(16, width);
+  view.setUint32(20, height);
+  return bytes;
+}
+
+describe('Today image headers', () => {
+  it('reads type and size of PNG, JPEG, WebP and GIF, and tells animated GIFs apart', () => {
+    expect(sniffTodayImage(pngHeader(1200, 800))).toEqual({
+      mime: 'image/png',
+      width: 1200,
+      height: 800,
+      animated: false,
+    });
+
+    const jpeg = Uint8Array.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x2c,
+      0x02, 0x58, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    expect(sniffTodayImage(jpeg)).toMatchObject({ mime: 'image/jpeg', width: 600, height: 300 });
+
+    const webp = new Uint8Array(30);
+    webp.set(
+      [...'RIFF\0\0\0\0WEBPVP8X'].map((char) => char.charCodeAt(0)),
+      0
+    );
+    webp[20] = 0x02;
+    webp.set([0x1f, 0x03, 0x00, 0xc7, 0x00, 0x00], 24); // 800 × 200
+    expect(sniffTodayImage(webp)).toEqual({
+      mime: 'image/webp',
+      width: 800,
+      height: 200,
+      animated: true,
+    });
+
+    const frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, 0x02, 0x01, 0x00, 0x00];
+    const gif = (frames: number) =>
+      Uint8Array.from([
+        ...[...'GIF89a'].map((char) => char.charCodeAt(0)),
+        0x10,
+        0x00,
+        0x08,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        ...Array.from({ length: frames }, () => frame).flat(),
+        0x3b,
+      ]);
+    expect(sniffTodayImage(gif(1))).toEqual({
+      mime: 'image/gif',
+      width: 16,
+      height: 8,
+      animated: false,
+    });
+    expect(sniffTodayImage(gif(2))?.animated).toBe(true);
+
+    expect(sniffTodayImage(new TextEncoder().encode('{"not":"an image"}'))).toBeNull();
+    expect(
+      sniffTodayImage(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'))
+    ).toBeNull();
+  });
+});
+
+describe('Today asset client', () => {
+  it('uploads multipart {assetId, file} and downloads the original with the bearer token', async () => {
+    const assetId = createTodayAssetId(0, (bytes) => bytes.fill(3));
+    const requests: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const body = request.method === 'POST' ? await request.formData() : null;
+      requests.push({
+        url: request.url,
+        method: request.method,
+        auth: request.headers.get('authorization'),
+        body,
+      });
+      return request.method === 'POST'
+        ? new Response('{}', { status: 200 })
+        : new Response(pngHeader(4, 4), { status: 200 });
+    };
+    const client = createTodayAssetClient({
+      baseUrl: 'https://api.example.test/',
+      token: () => 'tok',
+      fetch: fakeFetch,
+    });
+
+    await client.upload({
+      workspaceId: 'ws_1',
+      assetId,
+      bytes: pngHeader(4, 4),
+      mime: 'image/png',
+      fileName: 'a.png',
+    });
+    const downloaded = await client.download({ workspaceId: 'ws_1', assetId });
+
+    expect(requests[0]).toMatchObject({
+      url: 'https://api.example.test/api/workspaces/ws_1/today-assets/upload',
+      method: 'POST',
+      auth: 'Bearer tok',
+    });
+    const form = requests[0]!.body as FormData;
+    expect(form.get('assetId')).toBe(assetId);
+    expect((form.get('file') as File).type).toBe('image/png');
+    expect(requests[1]).toMatchObject({
+      url: `https://api.example.test/api/workspaces/ws_1/today-assets/${assetId}`,
+      method: 'GET',
+      auth: 'Bearer tok',
+    });
+    expect(downloaded).toEqual(pngHeader(4, 4));
+  });
+
+  it('surfaces a refused upload with its status', async () => {
+    const client = createTodayAssetClient({
+      baseUrl: 'https://api.example.test',
+      token: () => 'tok',
+      fetch: async () => new Response('too large', { status: 413 }),
+    });
+    await expect(
+      client.upload({
+        workspaceId: 'ws_1',
+        assetId: createTodayAssetId(),
+        bytes: pngHeader(4, 4),
+        mime: 'image/png',
+        fileName: 'a.png',
+      })
+    ).rejects.toThrow(/upload Today image \(413\): too large/);
+  });
+});
+
+describe('Today headless code and Markdown writes', () => {
+  const workspaceId = 'ws_1';
+
+  it('adds code nodes and Markdown subtrees, and refuses table writes while their storage is under review', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    const [code] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      text: 'const a = 1;\nconst b = lody://member/bob;',
+      kind: 'code',
+      lang: 'TypeScript extra',
+    });
+    expect(outline.getNode(code!)).toMatchObject({
+      text: 'const a = 1;\nconst b = lody://member/bob;',
+      mentions: [],
+      block: { kind: 'code', lang: 'typescript' },
+    });
+
+    const roots = addTodayOutlineNodes(outline, {
+      workspaceId,
+      markdown: true,
+      text: '# Plan\n\n- step with lody://member/bob\n\n```sh\npnpm check\n```',
+    });
+    const [plan] = outline.extract(roots);
+    expect(plan).toMatchObject({
+      text: 'Plan',
+      children: [
+        { text: 'step with \uFFFC', mentions: [{ kind: 'member', id: 'bob' }] },
+        { text: 'pnpm check', block: { kind: 'code', lang: 'sh' } },
+      ],
+    });
+
+    expect(() =>
+      addTodayOutlineNodes(outline, { workspaceId, markdown: true, text: '| a |\n| - |\n| 1 |' })
+    ).toThrow(/tables is not available yet/);
+    expect(() =>
+      addTodayOutlineNodes(outline, { workspaceId, kind: 'table', text: '| a |\n| - |' })
+    ).toThrow(/tables is not available yet/);
+  });
+
+  it('edits keep a code node, convert forms, and leave existing tables untouched', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    const [code] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      text: 'x',
+      kind: 'code',
+      lang: 'js',
+    });
+    editTodayOutlineNode(outline, { id: code!, workspaceId, text: 'y = 2' });
+    expect(outline.getNode(code!)).toMatchObject({
+      text: 'y = 2',
+      block: { kind: 'code', lang: 'js' },
+    });
+
+    editTodayOutlineNode(outline, {
+      id: code!,
+      workspaceId,
+      text: '```py\nprint(1)\n```',
+      markdown: true,
+    });
+    expect(outline.getNode(code!)).toMatchObject({
+      text: 'print(1)',
+      block: { kind: 'code', lang: 'py' },
+    });
+
+    editTodayOutlineNode(outline, { id: code!, workspaceId, text: 'plain again', kind: 'text' });
+    expect(outline.getNode(code!)?.block).toBeUndefined();
+
+    expect(() =>
+      editTodayOutlineNode(outline, { id: code!, workspaceId, text: '- a\n- b', markdown: true })
+    ).toThrow(/exactly one node/);
+
+    const [table] = outline.insertFragments({ parentId: null, index: 0 }, [
+      { text: '| a |\n| --- |\n| 1 |', block: { kind: 'table' }, children: [] },
+    ]);
+    expect(() =>
+      editTodayOutlineNode(outline, { id: table!, workspaceId, text: 'other', kind: 'text' })
+    ).toThrow(/table nodes are read-only/);
+    expect(outline.getNode(table!)?.text).toBe('| a |\n| --- |\n| 1 |');
+  });
+
+  it('merges concurrent edits to different lines of a code node', () => {
+    const base = new LoroDoc();
+    base.setPeerId(1n);
+    const baseOutline = openTodayOutline(base);
+    const [id] = addTodayOutlineNodes(baseOutline, {
+      workspaceId,
+      text: 'line one\nline two',
+      kind: 'code',
+    });
+    const left = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    left.setPeerId(2n);
+    const right = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    right.setPeerId(3n);
+    editTodayOutlineNode(openTodayOutline(left), {
+      id: id!,
+      workspaceId,
+      text: 'line ONE\nline two',
+    });
+    editTodayOutlineNode(openTodayOutline(right), {
+      id: id!,
+      workspaceId,
+      text: 'line one\nline TWO',
+    });
+    left.import(right.export({ mode: 'update' }));
+    expect(openTodayOutline(left).getNode(id!)?.text).toBe('line ONE\nline TWO');
   });
 });

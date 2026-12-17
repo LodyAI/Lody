@@ -182,6 +182,12 @@ export type TodayOutline = {
   /** Replace one node's rich text in a single commit, keeping its children, todo and fold. */
   replaceText(id: TodayNodeId, rich: TodayRichText): boolean;
   /**
+   * Replace a mention-free node's text by a minimal diff, so concurrent edits to other
+   * parts of it (such as other table cells) merge. False when the node is missing or
+   * holds a mention.
+   */
+  updatePlainText(id: TodayNodeId, text: string): boolean;
+  /**
    * Fold or unfold a node for this viewer and in the document. Not an undo
    * step (its commit uses a `sys:` origin).
    */
@@ -1229,6 +1235,18 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       if (sameTodayRich(readTodayText(text), rich)) return true;
       if (text.length > 0) text.delete(0, text.length);
       insertTodayRich(text, 0, rich);
+      commit();
+      return true;
+    },
+
+    updatePlainText: (id, next) => {
+      const node = live(id);
+      const text = node && textOf(node);
+      if (!text) return false;
+      const current = readTodayText(text);
+      if (current.mentions.length > 0 || next.includes(TODAY_MENTION_CHAR)) return false;
+      if (current.text === next) return true;
+      text.update(next);
       commit();
       return true;
     },

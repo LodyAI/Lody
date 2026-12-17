@@ -20,16 +20,21 @@ import {
 } from '@lody/shared';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { loadEnv } from '@/utils/const';
+import { todayLocalAssetPath } from './today-assets';
 import type { Logger } from '@/utils/logger';
 import { bindTestPresenceApplication } from '../../../tests/presence-application-fixture';
 import {
   addToTodayPage,
   collectTodayExportPages,
+  editTodayNode,
+  getTodayImage,
   listTodayPages,
   moveTodayNodes,
   readTodayPage,
+  removeTodayImage,
   resolveTodayTargetRef,
   updateTodayTodos,
+  uploadTodayImage,
   writeTodayExportFile,
   writeTodayExportToDirectory,
   type TodayServiceContext,
@@ -256,5 +261,109 @@ describe('today-service real-boundary invariants', () => {
         under: second.createdLinks[0]!,
       })
     ).rejects.toThrow(/Cross-day or cross-member Today move is not supported in v1/);
+  });
+
+  it('reads and writes rich nodes: code, Markdown, https refs, and local-store images', async () => {
+    const day = '2026-12-09' as TodayDate;
+    const dataDir = path.join(tempDir, 'store');
+    const ctx = makeCtx({
+      workspace: { id: workspaceId, slug: 'team', name: 'Team', role: 'member' },
+      webOrigin: 'https://app.example.test',
+      assets: { transport: 'local', machineId: 'mach_1', dataDir },
+      baseDir: tempDir,
+    });
+
+    const added = await addToTodayPage(ctx, {
+      date: day,
+      markdown: true,
+      text: '# Release\n\n```ts\nconst a = 1;\n```',
+    });
+    await expect(
+      addToTodayPage(ctx, { date: day, markdown: true, text: '| a |\n| - |\n| 1 |' })
+    ).rejects.toThrow(/tables is not available yet/);
+
+    const read = await readTodayPage(ctx, { date: day });
+    const [heading, code] = read.nodes;
+    expect(heading).toMatchObject({ kind: 'text', text: 'Release' });
+    expect(heading).not.toHaveProperty('lang');
+    expect(code).toMatchObject({ kind: 'code', lang: 'ts', text: 'const a = 1;', depth: 1 });
+    expect(code!.webUrl).toBe(
+      `https://app.example.test/team/today?member=alice&date=${day}&workspace=${workspaceId}&focus=${encodeURIComponent(code!.id)}`
+    );
+    expect(read.markdown).toBe(
+      [
+        `- Release  [${heading!.id}]`,
+        `  - [${code!.id}]`,
+        '    ```ts',
+        '    const a = 1;',
+        '    ```',
+      ].join('\n')
+    );
+
+    // The https form addresses the node; an untrusted origin does not.
+    const edited = await editTodayNode(ctx, { ref: code!.webUrl!, text: 'const b = 2;' });
+    expect(edited.node).toMatchObject({ kind: 'code', lang: 'ts', text: 'const b = 2;' });
+    await expect(
+      editTodayNode(ctx, { ref: code!.webUrl!.replace('app.example.test', 'evil.test'), text: 'x' })
+    ).rejects.toThrow(/Not a Today URL/);
+
+    const png = new Uint8Array(40);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(png.buffer).setUint32(16, 320);
+    new DataView(png.buffer).setUint32(20, 200);
+    writeFileSync(path.join(tempDir, 'shot.png'), png);
+    const uploaded = await uploadTodayImage(ctx, {
+      ref: added.createdLinks[0]!,
+      path: 'shot.png',
+      displayWidth: 160,
+    });
+    expect(uploaded.node.image).toEqual({
+      assetId: expect.stringMatching(/^ta_[0-9A-Z]{26}$/),
+      mime: 'image/png',
+      width: 320,
+      height: 200,
+      displayWidth: 160,
+      alt: 'shot.png',
+    });
+    const assetId = uploaded.node.image!.assetId as Parameters<typeof todayLocalAssetPath>[2];
+    const stored = todayLocalAssetPath(dataDir, workspaceId, assetId);
+    expect(readFileSync(stored)).toEqual(Buffer.from(png));
+
+    const withImage = await readTodayPage(ctx, { date: day });
+    expect(withImage.markdown.split('\n')[1]).toBe(`  ![shot.png](${withImage.nodes[0]!.webUrl})`);
+
+    const fetched = await getTodayImage(ctx, { ref: heading!.id, date: day, out: 'copy.png' });
+    expect(fetched.path).toBe(path.join(tempDir, 'copy.png'));
+    expect(readFileSync(fetched.path)).toEqual(Buffer.from(png));
+    await expect(
+      getTodayImage(
+        makeCtx({ ...ctx, assets: { transport: 'local', machineId: 'mach_2', dataDir } }),
+        { ref: heading!.id, date: day }
+      )
+    ).rejects.toThrow(/stored on machine mach_1/);
+
+    // Still images over 4096 px are refused: the CLI carries no encoder.
+    new DataView(png.buffer).setUint32(16, 5000);
+    writeFileSync(path.join(tempDir, 'wide.png'), png);
+    await expect(
+      uploadTodayImage(ctx, { ref: heading!.id, date: day, path: 'wide.png' })
+    ).rejects.toThrow(/cannot re-encode images/);
+    writeFileSync(path.join(tempDir, 'notes.txt'), 'hello');
+    await expect(
+      uploadTodayImage(ctx, { ref: heading!.id, date: day, path: 'notes.txt' })
+    ).rejects.toThrow(/not a PNG, JPEG, WebP or GIF/);
+
+    const removed = await removeTodayImage(ctx, { ref: heading!.id, date: day });
+    expect(removed.removed).toBe(true);
+    expect(removed.node).not.toHaveProperty('image');
+    expect(existsSync(stored)).toBe(true);
+
+    const local = await readTodayPage(makeCtx({ ...ctx, webOrigin: undefined }), { date: day });
+    expect(local.nodes[0]).not.toHaveProperty('webUrl');
+
+    const exported = await collectTodayExportPages(ctx, { date: day });
+    expect(exported.pages[0]!.markdown).toContain(
+      '- Release\n  - ```ts\n    const b = 2;\n    ```'
+    );
   });
 });

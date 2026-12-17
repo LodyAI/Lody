@@ -21,11 +21,13 @@ import {
   resolveTodayDateInput,
   resolveTodayDateRange,
   searchTodayOutlineNodes,
-  serializeTodayOutlineMarkdown,
   statusViewTier,
   statusViewUnread,
   summarizeTodayOutlineNodes,
   updateTodayOutlineTodos,
+  createTodayAssetId,
+  setTodayOutlineImage,
+  todayNodeMarkdownLines,
   type MachineId,
   type SessionId,
   type SessionMeta,
@@ -41,8 +43,16 @@ import {
   type TodaySearchHit,
   type TodayTimeZone,
   type TodayTodoState,
+  type TodayImageRef,
+  type TodayNodeKind,
+  type TodayNodeBlock,
 } from '@lody/shared';
-import { buildSessionLink, parseTodayLink } from '@lody/shared/session-link';
+import {
+  buildSessionLink,
+  buildTodayWebUrl,
+  parseTodayLink,
+  parseTodayWebUrl,
+} from '@lody/shared/session-link';
 import { resolveSessionVisibilityState } from '@lody/shared/session-visibility';
 import {
   listAliveRoomIds,
@@ -53,6 +63,14 @@ import {
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { mapWithConcurrency } from '@/lib/session-export/concurrency';
 import type { WorkspaceSummary } from '@/lib/workspace';
+import {
+  checkTodayImageUpload,
+  downloadTodayImageUrl,
+  fetchTodayAsset,
+  putTodayAsset,
+  readTodayImageFile,
+  type TodayAssetStore,
+} from './today-assets';
 
 export type TodaySyncState = 'synced' | 'pending' | 'offline';
 
@@ -62,6 +80,15 @@ export type TodayServiceContext = {
   requesterUserId: string;
   offline?: boolean;
   origin?: string;
+  /**
+   * The Web app origin of a cloud workspace (nodes gain `webUrl`, and https Today
+   * URLs on it are accepted as targets). Absent for local-only workspaces.
+   */
+  webOrigin?: string;
+  /** Image storage; absent when this composition cannot store Today images. */
+  assets?: TodayAssetStore;
+  /** Relative image paths resolve here (the caller's working directory). */
+  baseDir?: string;
 };
 
 declare const TODAY_WRITE_AUTHORIZED: unique symbol;
@@ -112,8 +139,25 @@ export type TodayOutputNode = {
   collapsed: boolean;
   childCount: number;
   descendantCount: number;
+  kind: TodayNodeKind;
+  /** `kind: 'code'` only. */
+  lang?: string;
   text: string;
   mentions: TodayResolvedMention[];
+  image?: TodayOutputImage;
+  /** https address of the node; omitted for local-only workspaces. */
+  webUrl?: string;
+};
+
+/** The agent-facing projection of a node's `image` (contract §6). */
+export type TodayOutputImage = {
+  assetId: string;
+  mime: string;
+  width: number;
+  height: number;
+  displayWidth?: number;
+  displayHeight?: number;
+  alt?: string;
 };
 
 export type TodaySearchOutputHit = TodayOutputNode & {
@@ -172,15 +216,39 @@ function encodeSafeExportSegment(userId: string): string {
   return /^\.+$/u.test(encoded) ? encoded.replace(/\./g, '%2E') : encoded;
 }
 
+/** Origins whose https Today URLs this context accepts besides `lody.ai` and its subdomains. */
+export function todayTrustedWebOrigins(ctx: Pick<TodayServiceContext, 'webOrigin'>): string[] {
+  if (!ctx.webOrigin) return [];
+  try {
+    return [new URL(ctx.webOrigin).origin];
+  } catch {
+    return [];
+  }
+}
+
 export function resolveTodayTargetRef(
   rawRef: string,
-  defaults: { workspaceId: string; userId: string; date: TodayDate }
+  defaults: {
+    workspaceId: string;
+    userId: string;
+    date: TodayDate;
+    trustedWebOrigins?: readonly string[];
+  }
 ): TodayTargetRef {
   const trimmed = rawRef.trim();
   if (!trimmed) throw new Error('Node reference cannot be empty.');
   if (trimmed.includes('://')) {
-    const parsed = parseTodayLink(trimmed);
-    if (!parsed) throw new Error(`Invalid Today node link: ${trimmed}`);
+    const isWeb = /^https?:\/\//iu.test(trimmed);
+    const parsed = isWeb
+      ? parseTodayWebUrl(trimmed, defaults.trustedWebOrigins ?? [])
+      : parseTodayLink(trimmed);
+    if (!parsed) {
+      throw new Error(
+        isWeb
+          ? `Not a Today URL from lody.ai or this workspace's app origin: ${trimmed}`
+          : `Invalid Today node link: ${trimmed}`
+      );
+    }
     if (parsed.workspaceId !== defaults.workspaceId) {
       throw new Error(
         `Today link targets workspace ${parsed.workspaceId}, which conflicts with workspace ${defaults.workspaceId}.`
@@ -198,7 +266,7 @@ export function resolveTodayTargetRef(
   const focus = parseTodayFocus(trimmed);
   if (!focus || focus === 'day') {
     throw new Error(
-      `Invalid node reference "${rawRef}". Pass a TreeID (e.g. 0@1) or a full lody://today/...&focus=... link.`
+      `Invalid node reference "${rawRef}". Pass a TreeID (e.g. 0@1), a lody://today/...&focus=... link, or a Today https URL with &focus=.`
     );
   }
   return {
@@ -246,6 +314,8 @@ function derivePersistentSessionStatus(
 type SessionResolver = {
   resolveMention(mention: TodayMentionTarget): TodayResolvedMention;
   formatMention(mention: TodayMentionTarget): string;
+  /** Web address parts of a cloud workspace; absent for local-only workspaces. */
+  web?: { origin: string; slug: string };
 };
 
 async function createSessionResolver(ctx: TodayServiceContext): Promise<SessionResolver> {
@@ -318,11 +388,25 @@ async function createSessionResolver(ctx: TodayServiceContext): Promise<SessionR
     });
   };
 
-  return { resolveMention, formatMention };
+  const slug = ctx.workspace.slug?.trim();
+  const web = ctx.webOrigin && slug ? { origin: ctx.webOrigin, slug } : undefined;
+  return { resolveMention, formatMention, ...(web ? { web } : {}) };
 }
 
 function mapTodoToCli(todo: TodayTodoState | undefined): TodayCliTodoFilter | undefined {
   return todo === 'todo' ? 'open' : todo === 'done' ? 'done' : undefined;
+}
+
+function toOutputImage(image: TodayImageRef): TodayOutputImage {
+  return {
+    assetId: image.assetId,
+    mime: image.mime,
+    width: image.width,
+    height: image.height,
+    ...(image.displayWidth !== undefined ? { displayWidth: image.displayWidth } : {}),
+    ...(image.displayHeight !== undefined ? { displayHeight: image.displayHeight } : {}),
+    ...(image.alt !== undefined ? { alt: image.alt } : {}),
+  };
 }
 
 function toOutputNode(
@@ -346,9 +430,69 @@ function toOutputNode(
     collapsed: summary.collapsed,
     childCount: summary.childCount,
     descendantCount: summary.descendantCount,
+    kind: summary.block?.kind ?? 'text',
+    ...(summary.block?.kind === 'code' ? { lang: summary.block.lang } : {}),
     text: renderTodayRichText(summary, resolver.formatMention),
     mentions,
+    ...(summary.image ? { image: toOutputImage(summary.image) } : {}),
+    ...(resolver.web
+      ? {
+          webUrl: buildTodayWebUrl(resolver.web.origin, resolver.web.slug, {
+            workspaceId: page.workspaceId,
+            userId: page.userId,
+            date: page.date,
+            focus: summary.id,
+          }),
+        }
+      : {}),
   };
+}
+
+function outputNodeBlock(node: TodayOutputNode): TodayNodeBlock | undefined {
+  if (node.kind === 'code') return { kind: 'code', lang: node.lang ?? '' };
+  if (node.kind === 'table') return { kind: 'table' };
+  return undefined;
+}
+
+/**
+ * Outline Markdown of output nodes in document order (contract §5 export): code
+ * fences, GFM tables and `![alt](url)` images indented under their list item.
+ * `withIds` appends each node's `[TreeID]` (on its own bullet line for blocks).
+ */
+export function renderTodayNodesMarkdown(
+  nodes: readonly TodayOutputNode[],
+  options: { withIds?: boolean; foldedHint?: (node: TodayOutputNode) => string } = {}
+): string {
+  const out: string[] = [];
+  for (const node of nodes) {
+    const indent = '  '.repeat(node.depth);
+    const nested = `${indent}  `;
+    const hint = options.foldedHint?.(node) ?? '';
+    const id = options.withIds ? `  [${node.id}]` : '';
+    const block = outputNodeBlock(node);
+    const body = todayNodeMarkdownLines({ text: node.text, ...(block ? { block } : {}) });
+    if (block) {
+      if (options.withIds || hint) {
+        const label = [options.withIds ? `[${node.id}]` : '', hint.trim()].filter(Boolean);
+        out.push(`${indent}- ${label.join(' ')}`);
+        out.push(...body.map((line) => `${nested}${line}`));
+      } else {
+        const [first = '', ...rest] = body;
+        out.push(`${indent}- ${first}`, ...rest.map((line) => `${nested}${line}`));
+      }
+    } else {
+      const marker = node.todo ? (node.todo === 'done' ? '[x] ' : '[ ] ') : '';
+      const lines = body.length > 0 ? body : [''];
+      lines[lines.length - 1] = `${lines[lines.length - 1]}${hint}${id}`;
+      const [first = '', ...rest] = lines;
+      out.push(`${indent}- ${marker}${first}`, ...rest.map((line) => `${nested}${line}`));
+    }
+    if (node.image) {
+      const alt = (node.image.alt ?? '').replace(/[[\]]/g, '');
+      out.push(`${nested}![${alt}](${node.webUrl ?? node.link})`);
+    }
+  }
+  return out.join('\n');
 }
 
 async function isTodayPageRegistered(
@@ -465,7 +609,7 @@ function mergeSyncStates(left: TodaySyncState, right: TodaySyncState): TodaySync
 
 function groupTodayTargetsByPage(
   refs: readonly string[],
-  defaults: { workspaceId: string; userId: string; date: TodayDate }
+  defaults: Parameters<typeof resolveTodayTargetRef>[1]
 ): Map<TodayDocId, { userId: string; date: TodayDate; nodeIds: TodayNodeId[] }> {
   const grouped = new Map<
     TodayDocId,
@@ -648,6 +792,7 @@ export async function readTodayPage(
   if (options.under) {
     const target = resolveTodayTargetRef(options.under, {
       workspaceId: ctx.workspace.id,
+      trustedWebOrigins: todayTrustedWebOrigins(ctx),
       userId,
       date,
     });
@@ -673,19 +818,13 @@ export async function readTodayPage(
       const nodes = read.nodes.map((node) =>
         toOutputNode(node, { workspaceId: ctx.workspace.id, userId, date, docId }, resolver)
       );
-      const markdown = nodes
-        .map((node) => {
-          const indent = '  '.repeat(node.depth);
-          const marker = node.todo ? (node.todo === 'done' ? '[x] ' : '[ ] ') : '';
-          const foldedHint =
-            node.descendantCount > 0 &&
-            options.all !== true &&
-            node.depth + 1 >= (options.depth ?? 3)
-              ? ` (${node.descendantCount} nested)`
-              : '';
-          return `${indent}- ${marker}${node.text.replace(/\n/g, `\n${indent}  `)}${foldedHint}  [${node.id}]`;
-        })
-        .join('\n');
+      const markdown = renderTodayNodesMarkdown(nodes, {
+        withIds: true,
+        foldedHint: (node) =>
+          node.descendantCount > 0 && options.all !== true && node.depth + 1 >= (options.depth ?? 3)
+            ? ` (${node.descendantCount} nested)`
+            : '',
+      });
       return {
         totalNodes: read.totalNodes,
         returnedNodes: read.returnedNodes,
@@ -814,6 +953,9 @@ export async function addToTodayPage(
     after?: string;
     todo?: boolean;
     outline?: boolean;
+    markdown?: boolean;
+    kind?: TodayNodeKind;
+    lang?: string;
     timeZone?: string;
   }
 ): Promise<{
@@ -837,7 +979,12 @@ export async function addToTodayPage(
 
   const resolveOptionalRef = (raw?: string): TodayNodeId | undefined => {
     if (!raw) return undefined;
-    const target = resolveTodayTargetRef(raw, { workspaceId: writeCtx.workspace.id, userId, date });
+    const target = resolveTodayTargetRef(raw, {
+      workspaceId: writeCtx.workspace.id,
+      trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
+      userId,
+      date,
+    });
     if (pageLockedByAnchor && (target.userId !== userId || target.date !== date)) {
       throw new Error(
         `Conflicting Today pages across anchor references (${userId}/${date} vs ${target.userId}/${target.date}).`
@@ -867,6 +1014,9 @@ export async function addToTodayPage(
         after,
         todo: input.todo,
         outline: input.outline,
+        markdown: input.markdown,
+        kind: input.kind,
+        lang: input.lang,
       });
       return { value: createdIds, mutated: createdIds.length > 0 };
     }
@@ -894,6 +1044,9 @@ export async function editTodayNode(
     member?: string;
     expectText?: string;
     allowDropMentions?: boolean;
+    markdown?: boolean;
+    kind?: TodayNodeKind;
+    lang?: string;
     timeZone?: string;
   }
 ): Promise<{
@@ -905,6 +1058,7 @@ export async function editTodayNode(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const target = resolveTodayTargetRef(input.ref, {
     workspaceId: writeCtx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
     userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   });
@@ -922,6 +1076,9 @@ export async function editTodayNode(
         expectText: input.expectText,
         formatMentionForExpect: resolver.formatMention,
         allowDropMentions: input.allowDropMentions,
+        markdown: input.markdown,
+        kind: input.kind,
+        lang: input.lang,
       });
       const [summary] = summarizeTodayOutlineNodes(outline, [target.nodeId]);
       return {
@@ -938,6 +1095,195 @@ export async function editTodayNode(
     throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
   }
   return { node: tx.value, sync: tx.sync };
+}
+
+type TodayNodeWriteInput = {
+  ref: string;
+  date?: string;
+  member?: string;
+  timeZone?: string;
+};
+
+function resolveSingleTarget(
+  writeCtx: TodayServiceContext,
+  input: TodayNodeWriteInput
+): TodayTargetRef {
+  const { date } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
+  return resolveTodayTargetRef(input.ref, {
+    workspaceId: writeCtx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
+    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
+    date,
+  });
+}
+
+/** One write to one existing node, returning its output form. */
+async function writeTodayNode(
+  writeCtx: WritableTodayContext,
+  target: TodayTargetRef,
+  reason: string,
+  write: (outline: TodayOutline) => boolean
+): Promise<{ node: TodayOutputNode; sync: TodaySyncState }> {
+  const resolver = await createSessionResolver(writeCtx);
+  const tx = await withWritableTodayPage(
+    writeCtx,
+    { userId: target.userId, date: target.date },
+    { allowCreate: false, reason: `${reason}:${getTodayDocId(target.userId, target.date)}` },
+    (outline, docId) => {
+      const mutated = write(outline);
+      const [summary] = summarizeTodayOutlineNodes(outline, [target.nodeId]);
+      return {
+        value: toOutputNode(
+          summary!,
+          { workspaceId: writeCtx.workspace.id, userId: target.userId, date: target.date, docId },
+          resolver
+        ),
+        mutated,
+      };
+    }
+  );
+  if (!tx) throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
+  return { node: tx.value, sync: tx.sync };
+}
+
+function requireImageStore(ctx: TodayServiceContext): TodayAssetStore {
+  if (ctx.workspace.contentMode === 'e2ee') {
+    throw new Error(
+      'Images in encrypted workspaces cannot be uploaded or read by the lody CLI yet.'
+    );
+  }
+  if (!ctx.assets) throw new Error('Today image storage is unavailable in this environment.');
+  return ctx.assets;
+}
+
+/**
+ * Upload an image (local file or http(s) URL) under the §3 size rules and set it
+ * on the target node. The node is checked before the upload, so a bad target
+ * never leaves an orphan upload behind.
+ */
+export async function uploadTodayImage(
+  ctx: TodayServiceContext,
+  input: TodayNodeWriteInput & {
+    path?: string;
+    url?: string;
+    alt?: string;
+    displayWidth?: number;
+    fetch?: typeof fetch;
+  }
+): Promise<{ node: TodayOutputNode; sync: TodaySyncState }> {
+  const writeCtx = authorizeTodayWrite(ctx);
+  const store = requireImageStore(writeCtx);
+  if (Boolean(input.path) === Boolean(input.url)) {
+    throw new Error('Pass exactly one of path or url.');
+  }
+  if (
+    input.displayWidth !== undefined &&
+    !(Number.isFinite(input.displayWidth) && input.displayWidth > 0)
+  ) {
+    throw new Error('displayWidth must be a positive number of CSS pixels.');
+  }
+  await syncMetaIfOnline(writeCtx, `today.image:${writeCtx.workspace.id}:prewrite`);
+  const target = resolveSingleTarget(writeCtx, input);
+  const docId = getTodayDocId(target.userId, target.date);
+  const exists = await withExistingTodayOutline(
+    writeCtx,
+    docId,
+    `today.image:${docId}:check`,
+    (outline) => Boolean(outline.getNode(target.nodeId))
+  );
+  if (exists === null)
+    throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
+  if (!exists) throw new Error(`Node not found: ${target.nodeId}`);
+
+  const source = input.path
+    ? await readTodayImageFile(input.path, writeCtx.baseDir)
+    : await downloadTodayImageUrl(input.url!, input.fetch);
+  const info = checkTodayImageUpload(source);
+  const assetId = createTodayAssetId();
+  await putTodayAsset(store, {
+    workspaceId: writeCtx.workspace.id,
+    assetId,
+    bytes: source.bytes,
+    info,
+    fileName: source.fileName,
+  });
+  const alt = input.alt?.trim() || source.fileName;
+  const image: TodayImageRef = {
+    assetId,
+    transport: store.transport,
+    ...(store.transport === 'local' ? { machineId: store.machineId } : {}),
+    mime: info.mime,
+    bytes: source.bytes.byteLength,
+    width: info.width,
+    height: info.height,
+    ...(input.displayWidth !== undefined ? { displayWidth: input.displayWidth } : {}),
+    ...(alt ? { alt } : {}),
+  };
+  return await writeTodayNode(writeCtx, target, 'today.image', (outline) => {
+    setTodayOutlineImage(outline, target.nodeId, image);
+    return true;
+  });
+}
+
+/** Remove a node's image; the stored asset is kept (undo and history may restore it). */
+export async function removeTodayImage(
+  ctx: TodayServiceContext,
+  input: TodayNodeWriteInput
+): Promise<{ node: TodayOutputNode; removed: boolean; sync: TodaySyncState }> {
+  const writeCtx = authorizeTodayWrite(ctx);
+  await syncMetaIfOnline(writeCtx, `today.image:${writeCtx.workspace.id}:prewrite`);
+  const target = resolveSingleTarget(writeCtx, input);
+  let removed = false;
+  const result = await writeTodayNode(writeCtx, target, 'today.image', (outline) => {
+    removed = setTodayOutlineImage(outline, target.nodeId, undefined).changed;
+    return removed;
+  });
+  return { ...result, removed };
+}
+
+/** Download a node's original image to `out` (or a cache file) and return where it is. */
+export async function getTodayImage(
+  ctx: TodayServiceContext,
+  input: TodayNodeWriteInput & { out?: string }
+): Promise<{
+  link: string;
+  path: string;
+  image: TodayOutputImage;
+  bytes: number;
+  data: Uint8Array;
+}> {
+  const store = requireImageStore(ctx);
+  await syncMetaIfOnline(ctx, `today.image:${ctx.workspace.id}`);
+  const target = resolveSingleTarget(ctx, input);
+  const docId = getTodayDocId(target.userId, target.date);
+  const page = await withExistingTodayOutline(ctx, docId, `today.image:${docId}`, (outline) => {
+    const node = outline.getNode(target.nodeId);
+    if (!node) throw new Error(`Node not found: ${target.nodeId}`);
+    return { image: node.image };
+  });
+  if (page === null)
+    throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
+  const found = page.image;
+  if (!found) {
+    throw new Error(`Node ${target.nodeId} on ${target.userId}/${target.date} has no image.`);
+  }
+  const out = input.out
+    ? ctx.baseDir
+      ? path.resolve(ctx.baseDir, input.out)
+      : path.resolve(input.out)
+    : undefined;
+  const fetched = await fetchTodayAsset(store, {
+    workspaceId: ctx.workspace.id,
+    image: found,
+    ...(out ? { out } : {}),
+  });
+  return {
+    link: buildTodayLink(ctx.workspace.id, target.userId, target.date, target.nodeId),
+    path: fetched.path,
+    image: toOutputImage(found),
+    bytes: fetched.bytes.byteLength,
+    data: fetched.bytes,
+  };
 }
 
 export async function updateTodayTodos(
@@ -959,6 +1305,7 @@ export async function updateTodayTodos(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const grouped = groupTodayTargetsByPage(input.refs, {
     workspaceId: writeCtx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
     userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   });
@@ -1049,6 +1396,7 @@ export async function moveTodayNodes(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const defaults = {
     workspaceId: writeCtx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
     userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   };
@@ -1064,7 +1412,12 @@ export async function moveTodayNodes(
     }
   }
 
-  const pageDefaults = { workspaceId: writeCtx.workspace.id, userId: pageUser, date: pageDate };
+  const pageDefaults = {
+    workspaceId: writeCtx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
+    userId: pageUser,
+    date: pageDate,
+  };
   const resolveSamePageAnchor = (raw?: string): TodayNodeId | 'root' | undefined => {
     if (!raw) return undefined;
     if (raw.trim() === 'root') return 'root';
@@ -1127,6 +1480,7 @@ export async function removeTodayNodes(
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
   const grouped = groupTodayTargetsByPage(input.refs, {
     workspaceId: writeCtx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
     userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
     date: defaultDate,
   });
@@ -1207,8 +1561,19 @@ export async function collectTodayExportPages(
       `today.export:${entry.docId}`,
       (outline) => {
         if (outline.getSnapshot().isEmpty) return null;
-        const fragments = outline.extract(outline.childIds(null));
-        const body = serializeTodayOutlineMarkdown(fragments, resolver.formatMention);
+        const all = readTodayOutlineNodes(outline, { all: true });
+        const nodes = all.nodes.map((node) =>
+          toOutputNode(
+            node,
+            {
+              workspaceId: ctx.workspace.id,
+              userId: entry.userId,
+              date: entry.date,
+              docId: entry.docId,
+            },
+            resolver
+          )
+        );
         const frontmatter = [
           '---',
           `date: ${entry.date}`,
@@ -1216,26 +1581,14 @@ export async function collectTodayExportPages(
           `user_id: ${entry.userId}`,
           '---',
         ].join('\n');
-        const all = readTodayOutlineNodes(outline, { all: true });
         return {
           workspaceId: ctx.workspace.id,
           userId: entry.userId,
           date: entry.date,
           docId: entry.docId,
           link: entry.link,
-          markdown: `${frontmatter}\n\n${body}\n`,
-          nodes: all.nodes.map((node) =>
-            toOutputNode(
-              node,
-              {
-                workspaceId: ctx.workspace.id,
-                userId: entry.userId,
-                date: entry.date,
-                docId: entry.docId,
-              },
-              resolver
-            )
-          ),
+          markdown: `${frontmatter}\n\n${renderTodayNodesMarkdown(nodes)}\n`,
+          nodes,
         };
       }
     );
