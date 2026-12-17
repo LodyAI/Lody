@@ -1,5 +1,18 @@
 #[path = "mcp_today_mentions.rs"]
 mod mentions;
+#[path = "mcp_today_rich.rs"]
+mod rich;
+
+use self::rich::{
+    TodayWebContext, UploadImageArgs, code_text, fetch_image, image_json, kind_str,
+    read_node_block, read_node_image, reject_table_fragments, requested_code_lang,
+    require_image_store, save_image, single_markdown_fragment, table_writes_unavailable,
+    upload_image, write_node_block, write_node_image,
+};
+use lody_core::today::{
+    TodayImageRef, TodayNodeBlock, TodayParsedFragment, parse_today_markdown,
+    today_node_markdown_lines,
+};
 
 use self::mentions::{
     TodayMentionResolver, TodayRichText, check_mentions_preserved, configure_today_text_styles,
@@ -233,6 +246,7 @@ struct TargetRef {
 }
 
 fn parse_target_ref(
+    web: &TodayWebContext,
     raw: &str,
     workspace_id: &str,
     default_user_id: &str,
@@ -244,6 +258,33 @@ fn parse_target_ref(
             PortErrorKind::InvalidInput,
             "Node reference cannot be empty",
         ));
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let (link_ws, user_id, date, focus) = web.parse_web_ref(trimmed).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Not a trusted Today link: {trimmed}"),
+            )
+        })?;
+        if link_ws != workspace_id {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!(
+                    "Today link targets workspace {link_ws}, which conflicts with {workspace_id}"
+                ),
+            ));
+        }
+        let node_id = focus.filter(|f| f != "day").ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Today link does not point to a specific node: {trimmed}"),
+            )
+        })?;
+        return Ok(TargetRef {
+            user_id,
+            date,
+            node_id,
+        });
     }
     if trimmed.contains("://") {
         let parsed = Url::parse(trimmed).map_err(|err| {
@@ -529,6 +570,8 @@ struct FlatNode {
     rich: TodayRichText,
     todo: Option<&'static str>,
     collapsed: bool,
+    block: Option<TodayNodeBlock>,
+    image: Option<TodayImageRef>,
     child_count: usize,
     descendant_count: usize,
     ancestors: Vec<(String, TodayRichText)>,
@@ -571,13 +614,18 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
         let kids = collect_tree_children(tree, parent_id);
         for tid in kids {
             let id_str = tid.to_string();
-            let (rich, todo, collapsed) = match tree.get_meta(tid) {
-                Ok(meta) => (
-                    read_node_rich_text(&meta),
-                    read_node_todo(&meta),
-                    read_node_collapsed(&meta),
-                ),
-                Err(_) => (TodayRichText::default(), None, false),
+            let (rich, todo, collapsed, block, image) = match tree.get_meta(tid) {
+                Ok(meta) => {
+                    let block = read_node_block(&meta);
+                    (
+                        read_node_rich_text(&meta),
+                        read_node_todo(&meta).filter(|_| block.is_none()),
+                        read_node_collapsed(&meta),
+                        block,
+                        read_node_image(&meta),
+                    )
+                }
+                Err(_) => (TodayRichText::default(), None, false, None, None),
             };
             let direct_kids = collect_tree_children(tree, TreeParentId::Node(tid));
             let child_count = direct_kids.len();
@@ -590,6 +638,8 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
                 rich: rich.clone(),
                 todo,
                 collapsed,
+                block,
+                image,
                 child_count,
                 descendant_count,
                 ancestors: ancestors.to_vec(),
@@ -606,7 +656,9 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn node_to_json(
+    web: &TodayWebContext,
     workspace_id: &str,
     user_id: &str,
     date: &str,
@@ -629,7 +681,17 @@ fn node_to_json(
             &node.id_str
         )),
     );
+    if let Some(url) = web.web_url(workspace_id, user_id, date, Some(&node.id_str)) {
+        obj.insert("webUrl".into(), json!(url));
+    }
     obj.insert("parentId".into(), json!(node.parent_str));
+    obj.insert("kind".into(), json!(kind_str(node.block.as_ref())));
+    if let Some(TodayNodeBlock::Code { lang }) = &node.block {
+        obj.insert("lang".into(), json!(lang));
+    }
+    if let Some(image) = &node.image {
+        obj.insert("image".into(), image_json(image));
+    }
     obj.insert("depth".into(), json!(node.depth));
     if let Some(todo) = node.todo {
         obj.insert("todo".into(), json!(todo));
@@ -637,7 +699,7 @@ fn node_to_json(
     obj.insert("collapsed".into(), json!(node.collapsed));
     obj.insert("childCount".into(), json!(node.child_count));
     obj.insert("descendantCount".into(), json!(node.descendant_count));
-    obj.insert("text".into(), json!(resolver.render_rich_text(&node.rich)));
+    obj.insert("text".into(), json!(node_text(node, resolver)));
     obj.insert(
         "mentions".into(),
         Value::Array(resolver.resolve_mentions(&node.rich.mentions)),
@@ -645,7 +707,22 @@ fn node_to_json(
     Value::Object(obj)
 }
 
-fn render_markdown(nodes: &[FlatNode], resolver: &TodayMentionResolver) -> String {
+/// Code and table text is verbatim; text nodes render mentions as titles.
+fn node_text(node: &FlatNode, resolver: &TodayMentionResolver) -> String {
+    if node.block.is_some() {
+        node.rich.text.clone()
+    } else {
+        resolver.render_rich_text(&node.rich)
+    }
+}
+
+/// Indented Markdown list (contract §5 export): code as fences, tables as stored GFM,
+/// images as `![alt](url)` with the node's https address (or `lody://` link).
+fn render_markdown(
+    nodes: &[FlatNode],
+    resolver: &TodayMentionResolver,
+    image_url: &dyn Fn(&FlatNode) -> String,
+) -> String {
     let mut lines = Vec::with_capacity(nodes.len());
     for node in nodes {
         let indent = "  ".repeat(node.depth);
@@ -654,9 +731,22 @@ fn render_markdown(nodes: &[FlatNode], resolver: &TodayMentionResolver) -> Strin
             Some("done") => "- [x] ",
             _ => "- ",
         };
-        let rendered = resolver.render_rich_text(&node.rich);
-        let escaped = rendered.replace('\n', &format!("\n{indent}  "));
-        lines.push(format!("{indent}{prefix}{escaped}"));
+        let url = image_url(node);
+        let url_of = |_: &TodayImageRef| url.clone();
+        let body = today_node_markdown_lines(
+            &node_text(node, resolver),
+            node.block.as_ref(),
+            node.image.as_ref(),
+            Some(&url_of),
+        );
+        let mut body = body.iter();
+        lines.push(format!(
+            "{indent}{prefix}{}",
+            body.next().map_or("", String::as_str)
+        ));
+        for extra in body {
+            lines.push(format!("{indent}  {extra}"));
+        }
     }
     lines.join("\n")
 }
@@ -711,6 +801,7 @@ pub(crate) fn handle_today_read(
 ) -> PortResult<Value> {
     let dp = require_dp(runtime)?;
     let caller_uid = prepare_today(runtime, caller, workspace_id)?;
+    let web = TodayWebContext::load(runtime, workspace_id);
     let obj = args.as_object();
     let time_zone = obj
         .and_then(|m| m.get("timeZone"))
@@ -731,7 +822,8 @@ pub(crate) fn handle_today_read(
             let mut date = default_date;
             let under_tid = match obj.and_then(|m| m.get("under")).and_then(Value::as_str) {
                 Some(raw_under) => {
-                    let target = parse_target_ref(raw_under, &workspace_id.0, &user_id, &date)?;
+                    let target =
+                        parse_target_ref(&web, raw_under, &workspace_id.0, &user_id, &date)?;
                     user_id = target.user_id;
                     date = target.date;
                     Some(parse_tree_id(&target.node_id)?)
@@ -772,10 +864,26 @@ pub(crate) fn handle_today_read(
             let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
             let resolver =
                 TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
-            let markdown = render_markdown(&bounded, &resolver);
+            let image_url = |node: &FlatNode| {
+                web.web_url(&workspace_id.0, &user_id, &date, Some(&node.id_str))
+                    .unwrap_or_else(|| {
+                        build_today_node_link(&workspace_id.0, &user_id, &date, &node.id_str)
+                    })
+            };
+            let markdown = render_markdown(&bounded, &resolver, &image_url);
             let nodes_json: Vec<Value> = bounded
                 .iter()
-                .map(|n| node_to_json(&workspace_id.0, &user_id, &date, &doc_id, n, &resolver))
+                .map(|n| {
+                    node_to_json(
+                        &web,
+                        &workspace_id.0,
+                        &user_id,
+                        &date,
+                        &doc_id,
+                        n,
+                        &resolver,
+                    )
+                })
                 .collect();
 
             Ok(json!({
@@ -785,6 +893,7 @@ pub(crate) fn handle_today_read(
                 "timeZone": time_zone,
                 "docId": doc_id,
                 "link": link,
+                "webUrl": web.web_url(&workspace_id.0, &user_id, &date, None),
                 "exists": exists,
                 "totalNodes": total_nodes,
                 "returnedNodes": nodes_json.len(),
@@ -926,8 +1035,15 @@ pub(crate) fn handle_today_read(
                         truncated = true;
                         break;
                     }
-                    let mut val =
-                        node_to_json(&workspace_id.0, &uid, &date, &doc_id, &node, &resolver);
+                    let mut val = node_to_json(
+                        &web,
+                        &workspace_id.0,
+                        &uid,
+                        &date,
+                        &doc_id,
+                        &node,
+                        &resolver,
+                    );
                     if let Some(map) = val.as_object_mut() {
                         let ancestors_json: Vec<Value> = node
                             .ancestors
@@ -951,6 +1067,57 @@ pub(crate) fn handle_today_read(
                 "scannedPages": scanned_pages,
                 "truncated": truncated,
                 "timeZone": time_zone,
+            }))
+        }
+        "getImage" => {
+            require_image_store(runtime, workspace_id)?;
+            let raw_ref = obj
+                .and_then(|m| m.get("target"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "target is required"))?;
+            let default_user = resolve_member_id(
+                obj.and_then(|m| m.get("member")).and_then(Value::as_str),
+                &caller_uid,
+            )?;
+            let default_date = format_ymd(resolve_date_input(
+                runtime,
+                obj.and_then(|m| m.get("date")).and_then(Value::as_str),
+                Some(time_zone),
+            )?);
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let tid = parse_tree_id(&target.node_id)?;
+            let doc_id = today_doc_id(&target.user_id, &target.date);
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+            if !tree.contains(tid) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("Node not found: {}", target.node_id),
+                ));
+            }
+            let image =
+                read_node_image(&tree.get_meta(tid).map_err(map_loro_err)?).ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::NotFound,
+                        format!(
+                            "Node {} on {}/{} has no image.",
+                            target.node_id, target.user_id, target.date
+                        ),
+                    )
+                })?;
+            let (bytes, store_file) = fetch_image(runtime, workspace_id, &image)?;
+            let path = save_image(
+                &image,
+                &bytes,
+                store_file,
+                obj.and_then(|m| m.get("out")).and_then(Value::as_str),
+            )?;
+            Ok(json!({
+                "link": build_today_node_link(&workspace_id.0, &target.user_id, &target.date, &target.node_id),
+                "path": path.to_string_lossy(),
+                "image": image_json(&image),
+                "bytes": bytes.len(),
             }))
         }
         other => Err(PortError::new(
@@ -1066,6 +1233,47 @@ fn create_node_with_content(
     Ok(tid)
 }
 
+/// Creates one parsed Markdown fragment and its children (pre-order ids into `created`).
+/// Callers reject table fragments first (`reject_table_fragments`).
+fn create_parsed_fragment(
+    tree: &LoroTree,
+    parent: TreeParentId,
+    index: usize,
+    fragment: &TodayParsedFragment,
+    workspace_id: &str,
+    created: &mut Vec<TreeID>,
+) -> PortResult<TreeID> {
+    let code = matches!(fragment.block, Some(TodayNodeBlock::Code { .. }));
+    let rich = if fragment.block.is_some() {
+        TodayRichText {
+            text: fragment.text.clone(),
+            mentions: Vec::new(),
+        }
+    } else {
+        hydrate_today_text(&fragment.text, workspace_id)
+    };
+    let todo = fragment.todo.filter(|_| !code).map(|todo| todo.as_str());
+    let tid = create_node_with_content(tree, parent, index, &rich, todo)?;
+    if code {
+        write_node_block(
+            &tree.get_meta(tid).map_err(map_loro_err)?,
+            fragment.block.as_ref(),
+        )?;
+    }
+    created.push(tid);
+    for (child_index, child) in fragment.children.iter().enumerate() {
+        create_parsed_fragment(
+            tree,
+            TreeParentId::Node(tid),
+            child_index,
+            child,
+            workspace_id,
+            created,
+        )?;
+    }
+    Ok(tid)
+}
+
 fn is_descendant_of(tree: &LoroTree, candidate: TreeID, ancestor: TreeID) -> bool {
     let mut cur = tree.parent(candidate);
     while let Some(TreeParentId::Node(p)) = cur {
@@ -1105,6 +1313,7 @@ pub(crate) fn handle_today_edit(
         Some(time_zone),
     )?);
     let default_user = resolve_member_id(obj.get("member").and_then(Value::as_str), &caller_uid)?;
+    let web = TodayWebContext::load(runtime, workspace_id);
 
     match action {
         "add" => {
@@ -1112,6 +1321,11 @@ pub(crate) fn handle_today_edit(
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let is_markdown = obj
+                .get("markdown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let code_lang = requested_code_lang(obj, None)?;
             let top = obj.get("top").and_then(Value::as_bool).unwrap_or(false);
             let is_todo = obj.get("todo").and_then(Value::as_bool).unwrap_or(false);
             let is_outline = obj.get("outline").and_then(Value::as_bool).unwrap_or(false);
@@ -1120,7 +1334,7 @@ pub(crate) fn handle_today_edit(
             let mut date = default_date;
             let under_tid = match obj.get("under").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    let t = parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1129,7 +1343,7 @@ pub(crate) fn handle_today_edit(
             };
             let before_tid = match obj.get("before").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    let t = parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1138,7 +1352,7 @@ pub(crate) fn handle_today_edit(
             };
             let after_tid = match obj.get("after").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    let t = parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1155,7 +1369,60 @@ pub(crate) fn handle_today_edit(
             let mut created_ids = Vec::new();
             let mut created_links = Vec::new();
 
-            if is_outline {
+            if is_markdown {
+                let mut fragments = parse_today_markdown(text);
+                if fragments.is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "Input Markdown is empty.",
+                    ));
+                }
+                reject_table_fragments(&fragments)?;
+                if is_todo {
+                    for fragment in &mut fragments {
+                        if fragment.todo.is_none() && fragment.block.is_none() {
+                            fragment.todo = Some(lody_core::today::TodayTodoState::Todo);
+                        }
+                    }
+                }
+                let mut created = Vec::new();
+                for fragment in &fragments {
+                    create_parsed_fragment(
+                        &tree,
+                        base_parent,
+                        base_idx,
+                        fragment,
+                        &workspace_id.0,
+                        &mut created,
+                    )?;
+                    base_idx += 1;
+                }
+                for tid in created {
+                    let id_str = tid.to_string();
+                    created_links.push(build_today_node_link(
+                        &workspace_id.0,
+                        &user_id,
+                        &date,
+                        &id_str,
+                    ));
+                    created_ids.push(id_str);
+                }
+            } else if let Some(lang) = code_lang {
+                let tid =
+                    create_node_with_content(&tree, base_parent, base_idx, &code_text(text), None)?;
+                write_node_block(
+                    &tree.get_meta(tid).map_err(map_loro_err)?,
+                    Some(&TodayNodeBlock::Code { lang }),
+                )?;
+                let id_str = tid.to_string();
+                created_links.push(build_today_node_link(
+                    &workspace_id.0,
+                    &user_id,
+                    &date,
+                    &id_str,
+                ));
+                created_ids.push(id_str);
+            } else if is_outline {
                 let items = parse_outline_lines(text, is_todo);
                 if items.is_empty() {
                     return Err(PortError::new(
@@ -1231,13 +1498,18 @@ pub(crate) fn handle_today_edit(
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let is_markdown = obj
+                .get("markdown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let expect_text = obj.get("expectText").and_then(Value::as_str);
             let allow_drop = obj
                 .get("allowDropMentions")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let target = parse_target_ref(raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
             let tid = parse_tree_id(&target.node_id)?;
             let doc_id = today_doc_id(&target.user_id, &target.date);
             let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
@@ -1265,9 +1537,35 @@ pub(crate) fn handle_today_edit(
                     ));
                 }
             }
-            let next_rich = hydrate_today_text(new_text, &workspace_id.0);
+            let existing_block = read_node_block(&meta);
+            if matches!(existing_block, Some(TodayNodeBlock::Table)) {
+                return Err(table_writes_unavailable());
+            }
+            let (next_block, next_rich) = if is_markdown {
+                let fragment = single_markdown_fragment(new_text)?;
+                match fragment.block {
+                    Some(block) => (
+                        Some(block),
+                        TodayRichText {
+                            text: fragment.text,
+                            mentions: Vec::new(),
+                        },
+                    ),
+                    None => (None, hydrate_today_text(&fragment.text, &workspace_id.0)),
+                }
+            } else {
+                let existing_lang = match &existing_block {
+                    Some(TodayNodeBlock::Code { lang }) => Some(lang.as_str()),
+                    _ => None,
+                };
+                match requested_code_lang(obj, existing_lang)? {
+                    Some(lang) => (Some(TodayNodeBlock::Code { lang }), code_text(new_text)),
+                    None => (None, hydrate_today_text(new_text, &workspace_id.0)),
+                }
+            };
             check_mentions_preserved(&existing_rich.mentions, &next_rich.mentions, allow_drop)?;
             write_node_rich_text(&meta, &next_rich)?;
+            write_node_block(&meta, next_block.as_ref())?;
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
 
             let updated_flat = flatten_tree(&tree, None)
@@ -1277,9 +1575,68 @@ pub(crate) fn handle_today_edit(
                     PortError::new(PortErrorKind::Internal, "Updated node missing after edit")
                 })?;
             Ok(json!({
-                "node": node_to_json(&workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat, &resolver),
+                "node": node_to_json(&web, &workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat, &resolver),
                 "sync": sync,
             }))
+        }
+        "uploadImage" | "removeImage" => {
+            if action == "uploadImage" {
+                require_image_store(runtime, workspace_id)?;
+            }
+            let raw_ref = obj
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "target is required"))?;
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let tid = parse_tree_id(&target.node_id)?;
+            let doc_id = today_doc_id(&target.user_id, &target.date);
+            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
+            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+            if !tree.contains(tid) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!(
+                        "Today node '{}' not found on {}",
+                        target.node_id, target.date
+                    ),
+                ));
+            }
+            let meta = tree.get_meta(tid).map_err(map_loro_err)?;
+            let mut removed = None;
+            if action == "uploadImage" {
+                let image = upload_image(
+                    runtime,
+                    workspace_id,
+                    &web,
+                    &UploadImageArgs {
+                        path: obj.get("path").and_then(Value::as_str),
+                        url: obj.get("url").and_then(Value::as_str),
+                        alt: obj.get("alt").and_then(Value::as_str),
+                        display_width: obj.get("displayWidth").and_then(Value::as_f64),
+                    },
+                )?;
+                write_node_image(&meta, Some(&image))?;
+            } else {
+                removed = Some(read_node_image(&meta).is_some());
+                write_node_image(&meta, None)?;
+            }
+            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let updated = flatten_tree(&tree, None)
+                .into_iter()
+                .find(|n| n.id == tid)
+                .ok_or_else(|| PortError::new(PortErrorKind::Internal, "Updated node missing"))?;
+            let mut result = json!({
+                "node": node_to_json(&web, &workspace_id.0, &target.user_id, &target.date, &doc_id, &updated, &resolver),
+                "sync": sync,
+            });
+            if let (Some(removed), Some(map)) = (removed, result.as_object_mut()) {
+                map.insert("removed".into(), json!(removed));
+            }
+            Ok(result)
         }
         "todo" => {
             let refs = obj
@@ -1294,7 +1651,8 @@ pub(crate) fn handle_today_edit(
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                let target = parse_target_ref(raw, &workspace_id.0, &default_user, &default_date)?;
+                let target =
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?;
                 let tid = parse_tree_id(&target.node_id)?;
                 by_page
                     .entry((target.user_id.clone(), target.date.clone()))
@@ -1319,6 +1677,14 @@ pub(crate) fn handle_today_edit(
                         ));
                     }
                     let meta = tree.get_meta(tid).map_err(map_loro_err)?;
+                    if read_node_block(&meta).is_some() {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!(
+                                "Today node '{tid}' is a code or table block and has no to-do state"
+                            ),
+                        ));
+                    }
                     let current = read_node_todo(&meta);
                     let next = match mode {
                         "open" => Some("todo"),
@@ -1345,7 +1711,15 @@ pub(crate) fn handle_today_edit(
                     if let Some(node) = flat.iter().find(|n| n.id == tid) {
                         updated_map.insert(
                             (uid.clone(), date.clone(), tid),
-                            node_to_json(&workspace_id.0, &uid, &date, &doc_id, node, &resolver),
+                            node_to_json(
+                                &web,
+                                &workspace_id.0,
+                                &uid,
+                                &date,
+                                &doc_id,
+                                node,
+                                &resolver,
+                            ),
                         );
                     }
                 }
@@ -1371,6 +1745,7 @@ pub(crate) fn handle_today_edit(
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
                 targets.push(parse_target_ref(
+                    &web,
                     raw,
                     &workspace_id.0,
                     &default_user,
@@ -1425,7 +1800,7 @@ pub(crate) fn handle_today_edit(
             let under_opt = match obj.get("under").and_then(Value::as_str) {
                 Some("root") => Some(TreeParentId::Root),
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?;
                     if t.user_id != page_user || t.date != page_date {
                         return Err(PortError::new(
                             PortErrorKind::InvalidInput,
@@ -1445,14 +1820,14 @@ pub(crate) fn handle_today_edit(
             };
             let before_tid = match obj.get("before").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
             };
             let after_tid = match obj.get("after").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
@@ -1487,7 +1862,8 @@ pub(crate) fn handle_today_edit(
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                let target = parse_target_ref(raw, &workspace_id.0, &default_user, &default_date)?;
+                let target =
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?;
                 let tid = parse_tree_id(&target.node_id)?;
                 by_page
                     .entry((target.user_id, target.date))

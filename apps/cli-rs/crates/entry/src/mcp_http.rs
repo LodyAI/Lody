@@ -419,11 +419,11 @@ fn builtin_mcp_tool_definitions() -> Value {
     for (tool, actions) in [
         (
             &mut today,
-            "read{date?,member?,under?,depth?,limit?,timeZone?} | list | search{query?,todo?,date?,last?,from?,to?,member?,allMembers?,limit?,timeZone?}",
+            "read{date?,member?,under?,depth?,limit?,timeZone?} | list | search{query?,todo?,date?,last?,from?,to?,member?,allMembers?,limit?,timeZone?} | getImage{target,out?}",
         ),
         (
             &mut edit,
-            "add{text,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,date?,member?,expectText?,allowDropMentions?,timeZone?} | todo | move | rm",
+            "add{text,markdown?,kind?,lang?,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,markdown?,kind?,lang?,date?,member?,expectText?,allowDropMentions?,timeZone?} | todo | move | rm | uploadImage{target,path|url,alt?,displayWidth?} | removeImage{target}",
         ),
     ] {
         let fields = &mut tool["inputSchema"]["properties"];

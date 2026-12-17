@@ -18,6 +18,7 @@ fd-lock.workspace = true
 flock-rs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+image.workspace = true
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-core.workspace = true

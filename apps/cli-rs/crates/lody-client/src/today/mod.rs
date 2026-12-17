@@ -1,6 +1,7 @@
 //! Native Rust Today outline CRDT engine (`today-outline.ts` + `today.ts` port)
 //! over `loro::LoroDoc` (`LoroTree` + `LoroText` + `U+FFFC` mention marks + `UndoManager`).
 
+pub mod assets;
 pub mod manager;
 pub mod outline;
 pub mod repo_meta;
@@ -16,8 +17,8 @@ pub use outline::{TodayOutline, ViewChangeListener};
 pub use repo_meta::{MetaSessionTitleResolver, RepoTodayMetaStore};
 pub use rich_text::{
     configure_today_text_styles, diff_minimal_rich_text, hydrate_session_links_in_fragments,
-    insert_today_rich, mention_rich, parse_session_links_in_rich_text, parse_today_paste_text,
-    read_today_text, same_today_rich, serialize_fragments_to_markdown,
+    insert_today_rich, mention_rich, parse_session_links_in_rich_text, parse_today_paste,
+    parse_today_paste_text, read_today_text, same_today_rich, serialize_fragments_to_markdown,
     serialize_rich_text_to_markdown, slice_today_rich, utf16_len,
 };
 pub use types::{
@@ -36,4 +37,12 @@ pub use types::{
 pub use undo::{
     LinkedStepDirection, MoveBetweenPagesOptions, RestoreListener, TodayLinkedHistory,
     TodayMovablePage, TodayPageUndo, TodayUndoCheckpoint, move_today_nodes_between_pages,
+};
+
+/// The shared Today rich node contract (`lody_core::today`): Markdown grammar, GFM table
+/// helpers, image references and size rules, https node addresses.
+pub use lody_core::today as markdown;
+pub use lody_core::today::{
+    TodayImageDisplayBox, TodayImageRef, TodayImageTransport, TodayNodeBlock, build_today_web_url,
+    parse_today_web_url, read_today_image_ref, today_image_display_box,
 };

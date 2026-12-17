@@ -78,6 +78,8 @@ async-trait = "=0.1.92"
 axum = "=0.8.9"
 base64 = "=0.23.1"
 cargo_metadata = "0.19"
+fancy-regex = "=0.14.0"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 chacha20poly1305 = "=0.10.1"
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }

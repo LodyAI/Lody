@@ -5,8 +5,9 @@ use lody_client::today::{
     TodayPastePosition, TodaySelection, TodayTitleResolverPort, TodayTodoState, build_today_link,
     get_loro_today_stream_id, get_today_doc_id, get_today_doc_id_prefix, is_today_doc_of_user,
     move_today_nodes_between_pages, parse_session_links_in_rich_text, parse_today_date,
-    parse_today_doc_id, parse_today_paste_text, read_today_text,
+    parse_today_doc_id, parse_today_paste, parse_today_paste_text, read_today_text,
 };
+use lody_client::today::{TodayNodeBlock, read_today_image_ref};
 use lody_ports::VirtualClock;
 use loro::{ExportMode, LoroDoc, LoroValue};
 use std::collections::HashMap;
@@ -355,6 +356,8 @@ fn convert_to_mention_and_paste_and_todos_and_subtree() {
                 }],
                 collapsed: None,
                 todo: None,
+                block: None,
+                image: None,
                 children: Vec::new(),
             },
             TodayFragment {
@@ -362,6 +365,8 @@ fn convert_to_mention_and_paste_and_todos_and_subtree() {
                 mentions: Vec::new(),
                 collapsed: None,
                 todo: None,
+                block: None,
+                image: None,
                 children: Vec::new(),
             },
         ],
@@ -1014,4 +1019,89 @@ fn extract_and_move_across_dedup_descendants_covered_by_ancestor() {
     assert_eq!(target.visible[0].text, "parent");
     assert_eq!(target.visible[1].text, "child");
     assert_eq!(target.visible[2].text, "grandchild");
+}
+
+#[test]
+fn rich_nodes_keep_block_and_image_contract_across_peers() {
+    let doc = LoroDoc::new();
+    let outline = TodayOutline::open(doc.clone());
+    // Markdown paste: a fenced block becomes a code node; tables stay plain text for now.
+    outline
+        .paste(
+            &TodayPastePosition::PageEnd,
+            &parse_today_paste("# Title\n```Rust x\nfn a() {}\n```\n| a |\n|---|\n| 1 |"),
+        )
+        .expect("paste");
+    let nodes = outline.get_all_nodes();
+    let code = nodes
+        .iter()
+        .find(|node| node.text == "fn a() {}")
+        .expect("code node");
+    assert_eq!(
+        code.block,
+        Some(TodayNodeBlock::Code {
+            lang: "rust".into()
+        })
+    );
+    let table_text = nodes.iter().find(|node| node.text.starts_with("| a |"));
+    assert_eq!(table_text.map(|node| node.block.clone()), Some(None));
+
+    // A block never carries a to-do state.
+    assert!(
+        !outline
+            .set_todo(std::slice::from_ref(&code.id), Some(TodayTodoState::Todo))
+            .expect("todo")
+    );
+    assert!(
+        outline
+            .set_block(&code.id, Some(&TodayNodeBlock::Table))
+            .is_err()
+    );
+
+    // A peer writes an image (valid, then malformed); the cached snapshot follows both.
+    let peer = LoroDoc::new();
+    peer.import(&doc.export(ExportMode::Snapshot).expect("export"))
+        .expect("import");
+    let peer_outline = TodayOutline::open(peer.clone());
+    let image = serde_json::json!({
+        "assetId": "ta_01JFZ8Y8Q0000000000000000A", "transport": "cloud",
+        "mime": "image/png", "bytes": 10, "width": 4, "height": 2, "alt": "chart",
+    });
+    let image_ref = read_today_image_ref(&image).expect("valid image");
+    assert!(
+        peer_outline
+            .set_image(&code.id, Some(&image_ref))
+            .expect("image")
+    );
+    let _ = outline.get_snapshot();
+    doc.import(&peer.export(ExportMode::Snapshot).expect("export"))
+        .expect("sync");
+    let snapshot = outline.get_snapshot();
+    let row = snapshot
+        .visible
+        .iter()
+        .find(|row| row.id == code.id)
+        .expect("row");
+    assert_eq!(row.image.as_ref(), Some(&image_ref));
+    let extracted = outline.extract(std::slice::from_ref(&code.id));
+    assert_eq!(extracted[0].image.as_ref(), Some(&image_ref));
+
+    let tree = peer.get_tree("outline");
+    let tid = loro::TreeID::try_from(code.id.as_str()).expect("tree id");
+    let mut broken = image;
+    broken["mime"] = serde_json::json!("image/bmp");
+    tree.get_meta(tid)
+        .expect("meta")
+        .insert("image", LoroValue::from(broken))
+        .expect("insert");
+    peer.commit();
+    doc.import(&peer.export(ExportMode::Snapshot).expect("export"))
+        .expect("sync");
+    let snapshot = outline.get_snapshot();
+    let row = snapshot
+        .visible
+        .iter()
+        .find(|row| row.id == code.id)
+        .expect("row");
+    assert_eq!(row.image, None);
 }

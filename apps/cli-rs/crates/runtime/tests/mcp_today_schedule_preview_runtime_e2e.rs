@@ -494,6 +494,161 @@ fn today_read_edit_list_search_roundtrip_persists_in_loro() {
     assert_eq!(after_rm["nodes"][0]["id"], child2_id);
 }
 
+#[test]
+fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _hub, ws, caller) = build_fixture(dir.path(), None, Some(dir.path()));
+
+    // Table writes are refused while the table storage model is under review.
+    let with_table = runtime.today_edit(
+        &caller,
+        &ws,
+        "add",
+        json!({ "text": "# Report\n| a |\n|---|\n| 1 |", "markdown": true }),
+    );
+    assert_eq!(with_table.unwrap_err().kind, PortErrorKind::InvalidInput);
+    let added = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "# Report\n```TS\nconst a = 1;\n```\n- step", "markdown": true }),
+        )
+        .unwrap();
+    let ids: Vec<String> = added["createdIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let read = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    let nodes = read["nodes"].as_array().unwrap();
+    assert_eq!(nodes[0]["kind"], "text");
+    assert_eq!(nodes[1]["kind"], "code");
+    assert_eq!(nodes[1]["lang"], "ts");
+    assert_eq!(nodes[1]["text"], "const a = 1;");
+    assert_eq!(nodes[2]["kind"], "text");
+    assert_eq!(nodes[2]["text"], "step");
+    // Local-only workspaces have no https address.
+    assert!(nodes[0].get("webUrl").is_none());
+    assert!(
+        read["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("  - ```ts\n    const a = 1;\n    ```")
+    );
+
+    let table = runtime.today_edit(
+        &caller,
+        &ws,
+        "add",
+        json!({ "text": "| a |", "kind": "table" }),
+    );
+    assert_eq!(table.unwrap_err().kind, PortErrorKind::InvalidInput);
+    let todo = runtime.today_edit(
+        &caller,
+        &ws,
+        "todo",
+        json!({ "refs": [ids[1]], "mode": "open" }),
+    );
+    assert_eq!(todo.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // An edit's Markdown describes one node: a fence turns a text node into code, and
+    // omitting kind keeps the form.
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": ids[2], "text": "```sh\nls\n```", "markdown": true }),
+        )
+        .unwrap();
+    assert_eq!(
+        (&edited["node"]["kind"], &edited["node"]["lang"]),
+        (&json!("code"), &json!("sh"))
+    );
+    let kept = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": ids[2], "text": "ls -la" }),
+        )
+        .unwrap();
+    assert_eq!(
+        (&kept["node"]["kind"], &kept["node"]["text"]),
+        (&json!("code"), &json!("ls -la"))
+    );
+    let back = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": ids[2], "text": "done", "kind": "text" }),
+        )
+        .unwrap();
+    assert_eq!(back["node"]["kind"], "text");
+    assert!(back["node"].get("lang").is_none());
+
+    // Images in a local-only workspace live in the daemon store and come back byte-identical.
+    let png_path = dir.path().join("chart.png");
+    image::RgbaImage::from_pixel(8, 4, image::Rgba([1, 2, 3, 255]))
+        .save(&png_path)
+        .unwrap();
+    let original = std::fs::read(&png_path).unwrap();
+    let uploaded = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "uploadImage",
+            json!({ "target": ids[0], "path": png_path.to_str().unwrap(), "displayWidth": 200 }),
+        )
+        .unwrap();
+    let image = &uploaded["node"]["image"];
+    assert_eq!(image["mime"], "image/png");
+    assert_eq!(
+        (image["width"].as_u64(), image["height"].as_u64()),
+        (Some(8), Some(4))
+    );
+    assert_eq!(image["alt"], "chart.png");
+    assert_eq!(image["displayWidth"], 200.0);
+    let asset_id = image["assetId"].as_str().unwrap().to_string();
+    let stored = dir.path().join("today-assets").join(&ws.0).join(&asset_id);
+    assert_eq!(std::fs::read(&stored).unwrap(), original);
+
+    // Without out, a local-store image answers with its store file.
+    let got = runtime
+        .today_read(&caller, &ws, "getImage", json!({ "target": ids[0] }))
+        .unwrap();
+    assert_eq!(got["path"], stored.to_str().unwrap());
+    assert_eq!(got["bytes"], original.len());
+    let out = dir.path().join("out.png");
+    let got = runtime
+        .today_read(
+            &caller,
+            &ws,
+            "getImage",
+            json!({ "target": ids[0], "out": out.to_str().unwrap() }),
+        )
+        .unwrap();
+    assert_eq!(got["path"], out.to_str().unwrap());
+    assert_eq!(got["image"]["assetId"], asset_id.as_str());
+    assert_eq!(std::fs::read(&out).unwrap(), original);
+    let read = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    assert!(read["markdown"].as_str().unwrap().starts_with(
+        "- Report\n  ![chart.png](lody://today/alice/2026-12-15?workspace=ws-p2d2&focus="
+    ));
+
+    let removed = runtime
+        .today_edit(&caller, &ws, "removeImage", json!({ "target": ids[0] }))
+        .unwrap();
+    assert!(removed["node"].get("image").is_none());
+    assert_eq!(removed["removed"], true);
+    // Removing an image never deletes the asset (undo and history may restore it).
+    assert!(stored.exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_agent_feedback_rejects_secrets_offline_and_submits_to_cloud() {
     let dir = tempfile::tempdir().unwrap();

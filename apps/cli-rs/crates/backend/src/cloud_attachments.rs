@@ -32,6 +32,9 @@ const DEFAULT_BINARY_MIME: &str = "application/octet-stream";
 
 static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[path = "cloud_today_assets.rs"]
+mod today_assets;
+
 /// Configuration required to upload plaintext cloud session images and files.
 #[derive(Clone)]
 pub struct CloudAttachmentClient {
@@ -587,6 +590,24 @@ impl CloudAttachmentUploadPort for CloudAttachmentClient {
                 )
             })
         })
+    }
+
+    fn upload_today_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> PortResult<()> {
+        self.today_asset_upload(workspace_id, asset_id, mime_type, bytes)
+    }
+
+    fn download_today_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+    ) -> PortResult<Vec<u8>> {
+        self.today_asset_get(workspace_id, asset_id)
     }
 
     fn download_session_image_bytes(

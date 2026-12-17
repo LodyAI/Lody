@@ -3,13 +3,13 @@ use crate::error::map_client_err;
 use crate::today::outline::TodayOutline;
 use crate::today::rich_text::{
     configure_today_text_styles, diff_minimal_rich_text, hydrate_session_links_in_fragments,
-    insert_today_rich, parse_today_paste_text, read_today_text, serialize_fragments_to_markdown,
+    insert_today_rich, parse_today_paste, read_today_text, serialize_fragments_to_markdown,
     slice_today_rich,
 };
 use crate::today::types::{
     FocusIntent, TodayAppendSessionResult, TodayBreadcrumb, TodayCommand, TodayCommandResult,
     TodayDate, TodayDatesChangedEvent, TodayEvent, TodayExtractResult, TodayFragment,
-    TodayListDatesResult, TodayMentionTarget, TodayMoveTarget, TodayNodeView,
+    TodayImageRef, TodayListDatesResult, TodayMentionTarget, TodayMoveTarget, TodayNodeView,
     TodayPageSnapshotPayload, TodayPasteKind, TodayPastePosition, TodayRichText, TodayRow,
     TodaySelection, TodaySubtreePayload, TodaySyncState, get_loro_today_stream_id,
     get_today_doc_id, parse_today_date,
@@ -1055,7 +1055,7 @@ impl TodayManager {
                         text,
                     } => {
                         let position = build_paste_position(position_kind, node_id, offset)?;
-                        let parsed = parse_today_paste_text(&text);
+                        let parsed = parse_today_paste(&text);
                         let hydrated = hydrate_session_links_in_fragments(parsed, workspace_id);
                         intent = page
                             .undo
@@ -1189,6 +1189,8 @@ impl TodayManager {
                         mentions: anc.mentions,
                         collapsed: None,
                         todo: anc.todo,
+                        block: anc.block,
+                        image: anc.image,
                         children: vec![wrapped],
                     };
                 }
@@ -1343,6 +1345,24 @@ impl TodayManager {
     }
 
     /// Exports the raw Loro snapshot bytes of an open page (useful for testing and persistence).
+    /// The validated `image` of one node on an open page (`None` when it has none).
+    pub fn node_image(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+        node_id: &str,
+    ) -> PortResult<Option<TodayImageRef>> {
+        let page = self.require_open_page(workspace_id, user_id, date)?;
+        let node = page.outline.get_node(node_id).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::NotFound,
+                format!("Today node '{node_id}' not found"),
+            )
+        })?;
+        Ok(node.image)
+    }
+
     pub fn export_snapshot_bytes(
         &self,
         workspace_id: &str,
@@ -2115,6 +2135,8 @@ fn to_contract_rows(rows: &[TodayNodeView], counts: &HashMap<String, usize>) -> 
             has_children: row.has_children,
             descendant_count: counts.get(&row.id).copied().unwrap_or(0),
             todo: row.todo,
+            block: row.block.clone(),
+            image: row.image.clone(),
         })
         .collect()
 }

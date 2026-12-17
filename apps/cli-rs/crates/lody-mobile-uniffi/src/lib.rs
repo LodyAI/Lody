@@ -14,6 +14,7 @@ pub mod command_json;
 mod prod_backend;
 mod system_clock;
 pub mod today;
+pub mod today_rich;
 pub mod types;
 
 pub use attachments_ffi::{MobileEncryptedAttachmentChunk, MobileSealedAttachment};

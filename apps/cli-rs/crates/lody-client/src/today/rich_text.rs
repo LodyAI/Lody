@@ -2,6 +2,7 @@ use crate::today::types::{
     TODAY_MENTION_CHAR, TODAY_MENTION_MARK, TODAY_MENTION_STR, TodayFragment, TodayMention,
     TodayMentionTarget, TodayRichText, TodayTodoState,
 };
+use lody_core::today::{TodayNodeBlock, TodayParsedFragment, today_node_markdown_lines};
 use lody_ports::{PortError, PortErrorKind, PortResult, encode_uri_component};
 use loro::cursor::PosType;
 use loro::{ExpandType, LoroDoc, LoroText, LoroValue, StyleConfig, StyleConfigMap, TextDelta};
@@ -452,6 +453,8 @@ pub fn parse_today_paste_text(input: &str) -> Vec<TodayFragment> {
                     mentions: Vec::new(),
                     collapsed: None,
                     todo: None,
+                    block: None,
+                    image: None,
                     children: Vec::new(),
                 },
             });
@@ -477,6 +480,8 @@ pub fn parse_today_paste_text(input: &str) -> Vec<TodayFragment> {
                 mentions: Vec::new(),
                 collapsed: None,
                 todo,
+                block: None,
+                image: None,
                 children: Vec::new(),
             },
         });
@@ -637,7 +642,8 @@ pub fn hydrate_session_links_in_fragments(
     fragments
         .into_iter()
         .map(|fragment| {
-            let hydrated = if !fragment.mentions.is_empty() {
+            // Code and table text is verbatim: links there never become mentions.
+            let hydrated = if !fragment.mentions.is_empty() || fragment.block.is_some() {
                 TodayRichText {
                     text: fragment.text,
                     mentions: fragment.mentions,
@@ -650,9 +656,34 @@ pub fn hydrate_session_links_in_fragments(
                 mentions: hydrated.mentions,
                 collapsed: fragment.collapsed,
                 todo: fragment.todo,
+                block: fragment.block,
+                image: fragment.image,
                 children: hydrate_session_links_in_fragments(fragment.children, workspace_id),
             }
         })
+        .collect()
+}
+
+/// Pasted text → fragments (contract §5 `parseTodayPaste`): Markdown when it has a heading,
+/// a fence or a table, else the plain line rule. Tables arrive as plain text nodes holding
+/// the canonical GFM until the table storage model is settled.
+pub fn parse_today_paste(input: &str) -> Vec<TodayFragment> {
+    fn convert(parsed: TodayParsedFragment) -> TodayFragment {
+        TodayFragment {
+            text: parsed.text,
+            mentions: Vec::new(),
+            collapsed: None,
+            todo: parsed.todo,
+            block: parsed
+                .block
+                .filter(|block| !matches!(block, TodayNodeBlock::Table)),
+            image: None,
+            children: parsed.children.into_iter().map(convert).collect(),
+        }
+    }
+    lody_core::today::parse_today_paste(input)
+        .into_iter()
+        .map(convert)
         .collect()
 }
 
@@ -730,14 +761,22 @@ where
                 Some(TodayTodoState::Todo) => "- [ ] ",
                 None => "- ",
             };
-            let body = serialize_rich_text_to_markdown(
-                &item.to_rich(),
-                workspace_id,
-                resolve_session_title,
-                resolve_member_name,
-            );
-            let mut body_lines = body.split('\n');
-            let first = body_lines.next().unwrap_or_default();
+            // Code and tables export as fences / stored GFM (contract §5), indented under the item.
+            let body_lines: Vec<String> = if item.block.is_some() {
+                today_node_markdown_lines(&item.text, item.block.as_ref(), None, None)
+            } else {
+                serialize_rich_text_to_markdown(
+                    &item.to_rich(),
+                    workspace_id,
+                    resolve_session_title,
+                    resolve_member_name,
+                )
+                .split('\n')
+                .map(str::to_string)
+                .collect()
+            };
+            let mut body_lines = body_lines.iter();
+            let first = body_lines.next().map_or("", String::as_str);
             lines.push(format!("{indent}{prefix}{first}"));
             for extra in body_lines {
                 lines.push(format!("{indent}  {extra}"));
