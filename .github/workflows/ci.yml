@@ -295,6 +295,12 @@ jobs:
           key: ci-e2ee-xcheck
           cache-on-failure: 'true'
 
+      - name: Pre-build e2ee_xcheck Rust binaries
+        if: matrix.group == 'rest' && env.LODY_SKIP_RUST_XCHECK != '1'
+        run: |
+          cargo build --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --features loro-e2ee-core/content --example e2ee_xcheck
+          cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --test e2ee_xcheck --no-run
+
       - name: Run tests
         env:
           GROUP: ${{ matrix.group }}
