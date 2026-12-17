@@ -1,5 +1,7 @@
 use crate::DaemonRuntime;
-use lody_app::{PortError, PortErrorKind, PortResult, StorageLeaseMode, WorkspaceId};
+use lody_app::{
+    ApplicationService, PortError, PortErrorKind, PortResult, StorageLeaseMode, WorkspaceId,
+};
 use lody_ports::{
     WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
     WorkspaceSecurityMode, workspace_catalog::has_e2ee_catalog_evidence,
@@ -492,6 +494,11 @@ fn scan_e2ee_dir_for_workspace(data_dir: &Path, workspace_id: &str) -> (bool, bo
     let mut active_binding = false;
     let mut wiped_or_removed = false;
     for acc in accounts.flatten() {
+        // controller-index.json is a sibling of the account directories. Probing
+        // through it would turn NotADirectory into binding evidence for every ID.
+        if acc.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let ws_dir = acc.path().join(workspace_id);
         let binding_meta = std::fs::symlink_metadata(ws_dir.join("binding.json"));
         let has_binding = match binding_meta {
@@ -631,6 +638,19 @@ pub(crate) fn sync_cloud_workspace_mount_state(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) {
+    reconcile_cloud_mount(runtime, workspace_id, MountTrigger::RoomChange);
+}
+
+enum MountTrigger {
+    RoomChange,
+    CatalogScan,
+}
+
+fn reconcile_cloud_mount(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    trigger: MountTrigger,
+) {
     if runtime.root_cancel.is_cancelled()
         || !is_cloud_sync_enabled(runtime)
         || !is_cloud_workspace_id(workspace_id)
@@ -638,10 +658,22 @@ pub(crate) fn sync_cloud_workspace_mount_state(
         return;
     }
 
+    // A live prepare or remote claim precedes binding.json. Sealed prepared
+    // files may outlive their session, so only the controller can attest to it.
+    let controller_e2ee = runtime.is_workspace_encrypted(&workspace_id.0);
     let disk = inspect_cloud_workspace_disk_status(
         runtime.project_catalog_data_dir.as_deref(),
         workspace_id,
     );
+    // A directory left by an interrupted prepare supplies an ID, not a reason
+    // to open its namespace. A targeted room event can still discover a workspace.
+    if matches!(trigger, MountTrigger::CatalogScan)
+        && disk == CloudWorkspaceDiskStatus::Absent
+        && !controller_e2ee
+        && runtime.workspaces.read().get(workspace_id).is_none()
+    {
+        return;
+    }
     if is_removed_on_disk(disk) {
         let mounted = {
             let guard = runtime.workspaces.read();
@@ -667,7 +699,7 @@ pub(crate) fn sync_cloud_workspace_mount_state(
             WorkspaceSecurityMode::Encrypted { genesis_hash }
         }
         Ok(WorkspaceSecurityMode::Plaintext) => {
-            if disk_e2ee {
+            if controller_e2ee || disk_e2ee {
                 // Keep fail-closed Unknown until the E2EE hub namespace is loaded and reports
                 // the authoritative Encrypted genesis hash.
                 WorkspaceSecurityMode::Unknown
@@ -748,6 +780,6 @@ pub(crate) fn reconcile_cloud_catalog_mounts(runtime: &DaemonRuntime) {
         }
     }
     for id in candidates {
-        sync_cloud_workspace_mount_state(runtime, &WorkspaceId(id));
+        reconcile_cloud_mount(runtime, &WorkspaceId(id), MountTrigger::CatalogScan);
     }
 }

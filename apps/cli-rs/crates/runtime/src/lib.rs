@@ -685,7 +685,10 @@ impl DaemonRuntime {
         let Some(mount) = guard.get_mut(workspace_id) else {
             return;
         };
-        if mount.supervisor_is_alive() {
+        // The supervisor's first Meta scan opens the workspace namespace.
+        if matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
+            || mount.supervisor_is_alive()
+        {
             return;
         }
         let Some(resources) = mount.supervisor_resources() else {
