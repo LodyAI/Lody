@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::catalog::Session;
+use crate::catalog::{
+    PinSection, Session, compare_fractional_indices, fractional_index_key_between, is_pin_order_key,
+};
 
 // ---------------------------------------------------------------------------
 // Collaboration & Discovery contracts
@@ -1016,13 +1018,66 @@ pub enum PlannedStatusViewWrite {
 
 /// Computes an order key midway between `prev` and `next` (matching fractional ordering).
 pub fn order_key_between(prev: Option<&str>, next: Option<&str>) -> String {
-    let left = prev.unwrap_or("0000");
-    let right = next.unwrap_or("zzzz");
-    if left < right {
-        format!("{left}m")
-    } else {
-        format!("{right}m")
+    let p = prev.map(str::trim).filter(|s| !s.is_empty());
+    let n = next.map(str::trim).filter(|s| !s.is_empty());
+
+    // Handle explicit all-zero lower bound edge case (`None, Some("0000")`) cleanly:
+    // any valid key strictly `< "0000"` in ASCII must start below `'0'` (`'/'`).
+    if p.is_none()
+        && let Some(right) = n
+        && right.bytes().all(|b| b == b'0')
+    {
+        return "/".to_string();
     }
+
+    let valid_hex_or_none = |v: Option<&str>| match v {
+        None => true,
+        Some(s) => is_pin_order_key(s),
+    };
+    if valid_hex_or_none(p) && valid_hex_or_none(n) {
+        return fractional_index_key_between(p, n);
+    }
+
+    // Fallback for legacy non-hex keys (e.g. `"k..."` or mixed bounds) so result always
+    // satisfies `prev < key < next` lexicographically when `prev < next`.
+    let lb = p.map(|s| s.as_bytes()).unwrap_or(&[]);
+    let rb = n.map(|s| s.as_bytes()).unwrap_or(b"~");
+    if !lb.is_empty() && lb >= rb {
+        let mut out = lb.to_vec();
+        out.push(b'm');
+        return String::from_utf8_lossy(&out).into_owned();
+    }
+    let mut mid = Vec::with_capacity(lb.len().max(rb.len()) + 1);
+    let max_len = lb.len().max(rb.len());
+    for i in 0..max_len {
+        let lo = *lb.get(i).unwrap_or(&b'0');
+        let hi = *rb.get(i).unwrap_or(&b'z');
+        if lo == hi {
+            mid.push(lo);
+            continue;
+        }
+        if lo < hi {
+            if hi - lo > 1 {
+                mid.push(lo + (hi - lo) / 2);
+                return String::from_utf8_lossy(&mid).into_owned();
+            }
+            mid.push(lo);
+            let next_lo = *lb.get(i + 1).unwrap_or(&b'0');
+            if next_lo < b'm' {
+                mid.push(b'm');
+            } else if next_lo < b'z' {
+                mid.push(next_lo + 1);
+            } else {
+                mid.push(b'z');
+                mid.push(b'm');
+            }
+            return String::from_utf8_lossy(&mid).into_owned();
+        }
+        break;
+    }
+    let mut out = lb.to_vec();
+    out.push(b'm');
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Pure statusView command planner generating Meta/Workspace Flock writes.
@@ -1031,7 +1086,19 @@ pub fn plan_status_view_writes(
     command: &StatusViewCommand,
     now_ms: i64,
 ) -> Vec<PlannedStatusViewWrite> {
+    plan_status_view_writes_with_sections(sessions, &[], command, now_ms)
+}
+
+/// Pure statusView command planner using known workspace `pin_sections` so
+/// section rename/move/create and pinned/focus moves preserve metadata and order cleanly.
+pub fn plan_status_view_writes_with_sections(
+    sessions: &[Session],
+    pin_sections: &[PinSection],
+    command: &StatusViewCommand,
+    now_ms: i64,
+) -> Vec<PlannedStatusViewWrite> {
     let mut writes = Vec::new();
+    let by_id: HashMap<&str, &Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
     let opened_descendants = |root_id: &str| -> Vec<String> {
         let mut ids = vec![root_id.to_string()];
         let mut idx = 0;
@@ -1049,6 +1116,11 @@ pub fn plan_status_view_writes(
         }
         ids
     };
+
+    let mut ordered_sections: Vec<&PinSection> = pin_sections.iter().collect();
+    ordered_sections.sort_by(|a, b| {
+        compare_fractional_indices(&a.order_key, &b.order_key).then_with(|| a.id.cmp(&b.id))
+    });
 
     match command {
         StatusViewCommand::Snooze {
@@ -1084,16 +1156,32 @@ pub fn plan_status_view_writes(
                 vec![session_id.clone()]
             };
             for sid in targets {
+                let s = by_id.get(sid.as_str()).copied();
+                let last_msg = s
+                    .and_then(|sess| sess.last_message_at.as_ref().and_then(|n| n.as_i64()))
+                    .unwrap_or(0);
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
                     field: "settledAt".to_string(),
-                    value: json!(now_ms),
+                    value: json!(now_ms.max(last_msg)),
                 });
                 writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: sid,
+                    session_id: sid.clone(),
                     field: "snoozedUntil".to_string(),
                     value: Value::Null,
                 });
+                if s.is_some_and(|sess| sess.pinned || sess.pin_section_id.is_some()) {
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: sid.clone(),
+                        field: "isPinned".to_string(),
+                        value: json!(false),
+                    });
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: sid,
+                        field: "pinSectionId".to_string(),
+                        value: Value::Null,
+                    });
+                }
             }
         }
         StatusViewCommand::MoveToFocus {
@@ -1106,11 +1194,17 @@ pub fn plan_status_view_writes(
                 vec![session_id.clone()]
             };
             for sid in targets {
-                writes.push(PlannedStatusViewWrite::MetaField {
-                    session_id: sid.clone(),
-                    field: "snoozedUntil".to_string(),
-                    value: Value::Null,
-                });
+                let expired = by_id
+                    .get(sid.as_str())
+                    .and_then(|s| s.snoozed_until.as_ref().and_then(|n| n.as_i64()))
+                    .is_some_and(|u| u <= now_ms);
+                if !expired {
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: sid.clone(),
+                        field: "snoozedUntil".to_string(),
+                        value: Value::Null,
+                    });
+                }
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
                     field: "settledAt".to_string(),
@@ -1126,14 +1220,36 @@ pub fn plan_status_view_writes(
         StatusViewCommand::SetPinned { session_id, pinned } => {
             writes.push(PlannedStatusViewWrite::MetaField {
                 session_id: session_id.clone(),
-                field: "pinned".to_string(),
+                field: "isPinned".to_string(),
                 value: json!(*pinned),
             });
-            if !pinned {
+            writes.push(PlannedStatusViewWrite::MetaField {
+                session_id: session_id.clone(),
+                field: "pinSectionId".to_string(),
+                value: Value::Null,
+            });
+            if *pinned {
+                let mut default_pins: Vec<&Session> = sessions
+                    .iter()
+                    .filter(|s| {
+                        !s.archived && s.pinned && s.pin_section_id.is_none() && s.id != *session_id
+                    })
+                    .collect();
+                default_pins.sort_by(|a, b| {
+                    match (a.order_key.as_deref(), b.order_key.as_deref()) {
+                        (Some(lk), Some(rk)) => {
+                            compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.id.cmp(&b.id),
+                    }
+                });
+                let first_key = default_pins.first().and_then(|s| s.order_key.as_deref());
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: session_id.clone(),
-                    field: "pinSectionId".to_string(),
-                    value: Value::Null,
+                    field: "orderKey".to_string(),
+                    value: json!(order_key_between(None, first_key)),
                 });
             }
         }
@@ -1143,9 +1259,52 @@ pub fn plan_status_view_writes(
             before_id,
         } => match to {
             StatusViewMoveTarget::Focus {} => {
+                let mut focus_peers: Vec<&Session> = sessions
+                    .iter()
+                    .filter(|s| {
+                        !s.archived
+                            && s.parent_session_id.is_none()
+                            && !s.pinned
+                            && s.id != *session_id
+                            && s.snoozed_until
+                                .as_ref()
+                                .and_then(|n| n.as_i64())
+                                .is_none_or(|u| u <= now_ms)
+                            && s.settled_at
+                                .as_ref()
+                                .and_then(|n| n.as_i64())
+                                .is_none_or(|st| {
+                                    st <= s
+                                        .last_message_at
+                                        .as_ref()
+                                        .and_then(|n| n.as_i64())
+                                        .unwrap_or(0)
+                                })
+                    })
+                    .collect();
+                focus_peers.sort_by(|a, b| {
+                    match (a.order_key.as_deref(), b.order_key.as_deref()) {
+                        (Some(lk), Some(rk)) => {
+                            compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.id.cmp(&b.id),
+                    }
+                });
+                let idx = before_id
+                    .as_deref()
+                    .and_then(|bid| focus_peers.iter().position(|s| s.id == bid))
+                    .unwrap_or(focus_peers.len());
+                let prev_key = idx
+                    .checked_sub(1)
+                    .and_then(|i| focus_peers[i].order_key.as_deref());
+                let next_key = focus_peers.get(idx).and_then(|s| s.order_key.as_deref());
+                let new_key = order_key_between(prev_key, next_key);
+
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: session_id.clone(),
-                    field: "pinned".to_string(),
+                    field: "isPinned".to_string(),
                     value: json!(false),
                 });
                 writes.push(PlannedStatusViewWrite::MetaField {
@@ -1155,14 +1314,58 @@ pub fn plan_status_view_writes(
                 });
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: session_id.clone(),
+                    field: "snoozedUntil".to_string(),
+                    value: Value::Null,
+                });
+                writes.push(PlannedStatusViewWrite::MetaField {
+                    session_id: session_id.clone(),
+                    field: "settledAt".to_string(),
+                    value: Value::Null,
+                });
+                writes.push(PlannedStatusViewWrite::MetaField {
+                    session_id: session_id.clone(),
                     field: "focusRestoredAt".to_string(),
                     value: json!(now_ms),
                 });
-            }
-            StatusViewMoveTarget::Pinned { section_id } => {
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: session_id.clone(),
-                    field: "pinned".to_string(),
+                    field: "orderKey".to_string(),
+                    value: json!(new_key),
+                });
+            }
+            StatusViewMoveTarget::Pinned { section_id } => {
+                let mut peers: Vec<&Session> = sessions
+                    .iter()
+                    .filter(|s| {
+                        !s.archived
+                            && s.pinned
+                            && s.id != *session_id
+                            && s.pin_section_id.as_deref() == section_id.as_deref()
+                    })
+                    .collect();
+                peers.sort_by(
+                    |a, b| match (a.order_key.as_deref(), b.order_key.as_deref()) {
+                        (Some(lk), Some(rk)) => {
+                            compare_fractional_indices(lk, rk).then_with(|| a.id.cmp(&b.id))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.id.cmp(&b.id),
+                    },
+                );
+                let idx = before_id
+                    .as_deref()
+                    .and_then(|bid| peers.iter().position(|s| s.id == bid))
+                    .unwrap_or(peers.len());
+                let prev_key = idx
+                    .checked_sub(1)
+                    .and_then(|i| peers[i].order_key.as_deref());
+                let next_key = peers.get(idx).and_then(|s| s.order_key.as_deref());
+                let new_key = order_key_between(prev_key, next_key);
+
+                writes.push(PlannedStatusViewWrite::MetaField {
+                    session_id: session_id.clone(),
+                    field: "isPinned".to_string(),
                     value: json!(true),
                 });
                 writes.push(PlannedStatusViewWrite::MetaField {
@@ -1170,37 +1373,41 @@ pub fn plan_status_view_writes(
                     field: "pinSectionId".to_string(),
                     value: section_id.as_ref().map(|s| json!(s)).unwrap_or(Value::Null),
                 });
-                let next_key = before_id.as_deref().and_then(|bid| {
-                    sessions
-                        .iter()
-                        .find(|s| s.id == bid)
-                        .and_then(|s| s.order_key.as_deref())
-                });
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: session_id.clone(),
                     field: "orderKey".to_string(),
-                    value: json!(order_key_between(None, next_key)),
+                    value: json!(new_key),
                 });
             }
         },
         StatusViewCommand::CreateSection { section_id, name } => {
-            writes.push(PlannedStatusViewWrite::WorkspacePinSection {
-                section_id: section_id.clone(),
-                value: Some(json!({
-                    "id": section_id,
-                    "name": name.trim(),
-                    "orderKey": format!("k{now_ms:013}"),
-                })),
-            });
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !pin_sections.iter().any(|s| s.id == *section_id) {
+                let last_key = ordered_sections.last().map(|s| s.order_key.as_str());
+                writes.push(PlannedStatusViewWrite::WorkspacePinSection {
+                    section_id: section_id.clone(),
+                    value: Some(json!({
+                        "id": section_id,
+                        "name": trimmed,
+                        "orderKey": fractional_index_key_between(last_key, None),
+                    })),
+                });
+            }
         }
         StatusViewCommand::RenameSection { section_id, name } => {
-            writes.push(PlannedStatusViewWrite::WorkspacePinSection {
-                section_id: section_id.clone(),
-                value: Some(json!({
-                    "id": section_id,
-                    "name": name.trim(),
-                })),
-            });
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && let Some(existing) = pin_sections.iter().find(|s| s.id == *section_id)
+            {
+                writes.push(PlannedStatusViewWrite::WorkspacePinSection {
+                    section_id: section_id.clone(),
+                    value: Some(json!({
+                        "id": section_id,
+                        "name": trimmed,
+                        "orderKey": existing.order_key,
+                    })),
+                });
+            }
         }
         StatusViewCommand::DeleteSection { section_id } => {
             for s in sessions {
@@ -1219,15 +1426,29 @@ pub fn plan_status_view_writes(
         }
         StatusViewCommand::MoveSection {
             section_id,
-            before_id: _,
+            before_id,
         } => {
-            writes.push(PlannedStatusViewWrite::WorkspacePinSection {
-                section_id: section_id.clone(),
-                value: Some(json!({
-                    "id": section_id,
-                    "orderKey": format!("k{now_ms:013}"),
-                })),
-            });
+            if let Some(existing) = pin_sections.iter().find(|s| s.id == *section_id) {
+                let others: Vec<&PinSection> = ordered_sections
+                    .into_iter()
+                    .filter(|s| s.id != *section_id)
+                    .collect();
+                let idx = before_id
+                    .as_deref()
+                    .and_then(|bid| others.iter().position(|s| s.id == bid))
+                    .unwrap_or(others.len());
+                let prev_key = idx.checked_sub(1).map(|i| others[i].order_key.as_str());
+                let next_key = others.get(idx).map(|s| s.order_key.as_str());
+                let new_key = order_key_between(prev_key, next_key);
+                writes.push(PlannedStatusViewWrite::WorkspacePinSection {
+                    section_id: section_id.clone(),
+                    value: Some(json!({
+                        "id": section_id,
+                        "name": existing.name,
+                        "orderKey": new_key,
+                    })),
+                });
+            }
         }
     }
     writes

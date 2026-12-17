@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lody_mobile_projection::s5::ops::plan_status_view_writes_with_sections;
 use lody_mobile_projection::{
     CatalogLabels, FlockRow, MachineSettingsParams, PlannedStatusViewWrite, ProjectSettingsParams,
     RemoteSetting, RemoteSettingKind, RemoteSettingsParams, RemoteSettingsResult,
     ScheduleDetailParams, SchedulesParams, StatusViewCommandParams, StatusViewCommandResult,
-    doc_fields_from_meta, merge_workspace_catalog, plan_status_view_writes,
+    build_mcp_catalog, doc_fields_from_meta, merge_workspace_catalog,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::ReadMode;
@@ -33,7 +34,12 @@ fn build_schedule_item_json(
     current_user_id: Option<&str>,
     online_machines: &BTreeSet<String>,
 ) -> Value {
-    let owner_id = row["ownerId"].as_str().unwrap_or("").to_string();
+    let owner_id = row
+        .get("ownerUserId")
+        .or_else(|| row.get("ownerId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let machine_id = row["machineId"].as_str().unwrap_or("").to_string();
     let enabled = row["enabled"].as_bool().unwrap_or(true);
     let runtime_row = runtime_row.filter(|r| {
@@ -84,7 +90,7 @@ pub(super) async fn handle_schedules(
     params: Value,
 ) -> PortResult<Value> {
     let p: SchedulesParams = decode_params("schedules", params)?;
-    let (ws, _ns, coord) = resolve_s1_ctx(
+    let (ws, ns, coord) = resolve_s1_ctx(
         runtime,
         Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
     )
@@ -92,19 +98,36 @@ pub(super) async fn handle_schedules(
     let current_user = runtime.resolved_user_id().await;
     let presence = coord.machine_presence();
     let online_machines: BTreeSet<String> = presence.online_machine_ids.iter().cloned().collect();
-    let scan = scan_flock_room_all(
-        runtime.repo_client(),
-        &ws,
-        RoomKey::flock(schedule_registry_flock_id(&ws)),
-    )
-    .await?;
+    let sr_id = schedule_registry_flock_id(&ws);
+    let entries = match ns
+        .flock(&sr_id)
+        .scan(
+            loro_repo_client::loro_repo_types::FlockScanQuery::default(),
+            read_mode(runtime),
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            let mapped = map_client_err(err);
+            if mapped.kind == PortErrorKind::NotFound {
+                Vec::new()
+            } else {
+                return Err(mapped);
+            }
+        }
+    };
 
     let mut tombstones = BTreeSet::new();
     let mut schedules = BTreeMap::new();
     let mut runtimes = BTreeMap::new();
-    for (_c, (key, val)) in scan.rows {
-        let kind = key.first().and_then(Value::as_str);
-        let id = key.get(1).and_then(Value::as_str);
+    for entry in entries {
+        let key = flock_entry_key_strings(&entry);
+        let Ok(val) = json_from_wire_value(entry.value) else {
+            continue;
+        };
+        let kind = key.first().map(String::as_str);
+        let id = key.get(1).map(String::as_str);
         if let (Some(k), Some(sid)) = (kind, id) {
             match k {
                 "tombstone" if !val.is_null() => {
@@ -114,7 +137,7 @@ pub(super) async fn handle_schedules(
                     schedules.insert(sid.to_string(), val);
                 }
                 "runtime" if !val.is_null() => {
-                    if let Some(mid) = key.get(2).and_then(Value::as_str) {
+                    if let Some(mid) = key.get(2).map(String::as_str) {
                         runtimes.insert((sid.to_string(), mid.to_string()), val);
                     }
                 }
@@ -150,7 +173,10 @@ pub(super) async fn handle_schedules(
                 machine_time_zones.insert(mid.clone(), Value::String(tz.to_string()));
             }
             if current_user.as_deref().is_some()
-                && m.get("ownerId").and_then(Value::as_str) == current_user.as_deref()
+                && m.get("ownerUserId")
+                    .or_else(|| m.get("ownerId"))
+                    .and_then(Value::as_str)
+                    == current_user.as_deref()
             {
                 owned_machine_ids.push(mid);
             }
@@ -570,41 +596,52 @@ pub(super) async fn handle_project_settings(
             repo_full_name,
             ..
         } => {
-            let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            let ns = runtime.open_namespace(&ws).await?;
-            let key_id = if project_kind == "github" {
-                format!("github:{}", repo_full_name.unwrap_or_default())
-            } else {
-                format!(
-                    "{}:local:{}",
-                    machine_id.unwrap_or_default(),
-                    local_project_id.unwrap_or_default()
-                )
+            let (ws, ns, coord) = resolve_s1_ctx(
+                runtime,
+                Some(effective_workspace.unwrap_or(WorkspaceId(workspace_id))),
+            )
+            .await?;
+            let wf_id = workspace_flock_id(&ws);
+            if !runtime.read_only_offline() {
+                drop(
+                    ns.sync_rooms(
+                        vec![RoomKey::flock(&wf_id)],
+                        runtime.effective_remote_id_for(&ws).as_deref(),
+                        true,
+                    )
+                    .await,
+                );
+            }
+            let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+            let ws_scan =
+                scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::flock(&wf_id)).await;
+            let ws_rows = match ws_scan {
+                Ok(s) => map_to_flock_rows(&s.rows),
+                Err(_) => snap.workspace_rows.clone(),
             };
+            let key_id = project_mcp_key_json(
+                &project_kind,
+                machine_id.as_deref(),
+                local_project_id.as_deref(),
+                repo_full_name.as_deref(),
+            )?;
             let entry = ns
-                .flock(settings_flock_id(&ws))
+                .flock(&wf_id)
                 .get(
-                    flock_key(&["projectDefaultMcp", &key_id]),
+                    flock_key(&["projectMcpDefault", &key_id]),
                     read_mode(runtime),
                 )
                 .await
                 .map_err(map_client_err)?;
-            let selected_ids: Vec<String> = if entry.found {
-                serde_json::from_value(json_from_wire_value(WireValue(entry.value))?)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            Ok(json!({
-                "outcome": "defaultMcp",
-                "state": {
-                    "servers": [],
-                    "selectedIds": selected_ids.clone(),
-                    "customized": !selected_ids.is_empty(),
-                    "inheritingMachineDefault": selected_ids.is_empty(),
-                    "canManage": true,
-                }
-            }))
+            build_default_mcp_response(
+                &ws_rows,
+                snap.workspace_synced || entry.found,
+                entry
+                    .found
+                    .then(|| json_from_wire_value(WireValue(entry.value)))
+                    .transpose()?,
+                !runtime.workspace_read_only(),
+            )
         }
         ProjectSettingsParams::SetDefaultMcp {
             workspace_id,
@@ -615,37 +652,33 @@ pub(super) async fn handle_project_settings(
             server_ids,
             ..
         } => {
-            let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            let ns = runtime.open_namespace(&ws).await?;
-            let key_id = if project_kind == "github" {
-                format!("github:{}", repo_full_name.unwrap_or_default())
-            } else {
-                format!(
-                    "{}:local:{}",
-                    machine_id.unwrap_or_default(),
-                    local_project_id.unwrap_or_default()
-                )
-            };
-            ns.flock(settings_flock_id(&ws))
+            super::require_writable(runtime)?;
+            let (ws, ns, coord) = resolve_s1_ctx(
+                runtime,
+                Some(effective_workspace.unwrap_or(WorkspaceId(workspace_id))),
+            )
+            .await?;
+            let wf_id = workspace_flock_id(&ws);
+            let key_id = project_mcp_key_json(
+                &project_kind,
+                machine_id.as_deref(),
+                local_project_id.as_deref(),
+                repo_full_name.as_deref(),
+            )?;
+            let val = json!({ "ids": server_ids });
+            ns.flock(&wf_id)
                 .batch(
-                    vec![flock_put(
-                        &["projectDefaultMcp", &key_id],
-                        &json!(server_ids),
-                    )?],
+                    vec![flock_put(&["projectMcpDefault", &key_id], &val)?],
                     None,
                 )
                 .await
                 .map_err(map_client_err)?;
-            Ok(json!({
-                "outcome": "defaultMcp",
-                "state": {
-                    "servers": [],
-                    "selectedIds": server_ids,
-                    "customized": true,
-                    "inheritingMachineDefault": false,
-                    "canManage": true,
-                }
-            }))
+            drop(coord.flush_after_mutation().await);
+            let ws_rows = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::flock(&wf_id))
+                .await
+                .map(|s| map_to_flock_rows(&s.rows))
+                .unwrap_or_default();
+            build_default_mcp_response(&ws_rows, true, Some(val), !runtime.workspace_read_only())
         }
         ProjectSettingsParams::DeleteLocalProject {
             workspace_id,
@@ -676,7 +709,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            project_history_request(
+            let raw = project_history_request(
                 runtime,
                 &ws,
                 &machine_id,
@@ -686,7 +719,13 @@ pub(super) async fn handle_project_settings(
                     "provider": provider,
                 }),
             )
-            .await
+            .await?;
+            let state =
+                build_history_provider_state(&raw, &provider, Some(now_epoch_ms(runtime) as f64));
+            Ok(json!({
+                "outcome": "historySynced",
+                "provider": state,
+            }))
         }
         ProjectSettingsParams::ImportHistory {
             workspace_id,
@@ -697,7 +736,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            project_history_request(
+            let raw = project_history_request(
                 runtime,
                 &ws,
                 &machine_id,
@@ -708,7 +747,19 @@ pub(super) async fn handle_project_settings(
                     "acpSessionIds": acp_session_ids,
                 }),
             )
-            .await
+            .await?;
+            let catalog_obj = raw.get("catalog").unwrap_or(&raw);
+            let state = build_history_provider_state(
+                catalog_obj,
+                &provider,
+                Some(now_epoch_ms(runtime) as f64),
+            );
+            let summary = build_history_sync_summary(raw.get("summary"));
+            Ok(json!({
+                "outcome": "historyImported",
+                "provider": state,
+                "summary": summary,
+            }))
         }
         ProjectSettingsParams::ResolveHistoryConflict {
             workspace_id,
@@ -720,7 +771,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            project_history_request(
+            let raw = project_history_request(
                 runtime,
                 &ws,
                 &machine_id,
@@ -732,7 +783,17 @@ pub(super) async fn handle_project_settings(
                     "acpSessionId": acp_session_id,
                 }),
             )
-            .await
+            .await?;
+            let catalog_obj = raw.get("catalog").unwrap_or(&raw);
+            let state = build_history_provider_state(
+                catalog_obj,
+                &provider,
+                Some(now_epoch_ms(runtime) as f64),
+            );
+            Ok(json!({
+                "outcome": "historyConflictResolved",
+                "provider": state,
+            }))
         }
     }
 }
@@ -895,7 +956,12 @@ pub(super) async fn handle_status_view_command(
         &CatalogLabels::default(),
     );
     let now_ms = i64::try_from(now_epoch_ms(runtime)).unwrap_or(i64::MAX);
-    let planned = plan_status_view_writes(&catalog.sessions, &p.command, now_ms);
+    let planned = plan_status_view_writes_with_sections(
+        &catalog.sessions,
+        catalog.pin_sections.as_deref().unwrap_or(&[]),
+        &p.command,
+        now_ms,
+    );
     if planned.is_empty() {
         return encode_result("statusViewCommand", StatusViewCommandResult { writes: 0 });
     }
@@ -910,11 +976,15 @@ pub(super) async fn handle_status_view_command(
                 value,
             } => {
                 let doc_id = session_doc_id(&SessionId(session_id.clone()));
-                meta_ops.push(set_doc_meta_field(
-                    &doc_id,
-                    field,
-                    wire_value_from_json(value)?,
-                ));
+                if value.is_null() {
+                    meta_ops.push(flock_delete(&["m", &doc_id, field]));
+                } else {
+                    meta_ops.push(set_doc_meta_field(
+                        &doc_id,
+                        field,
+                        wire_value_from_json(value)?,
+                    ));
+                }
             }
             PlannedStatusViewWrite::WorkspacePinSection { section_id, value } => match value {
                 Some(v) => ws_ops.push(flock_put(&["pinSection", section_id], v)?),
@@ -923,6 +993,7 @@ pub(super) async fn handle_status_view_command(
         }
     }
 
+    let any_written = !meta_ops.is_empty() || !ws_ops.is_empty();
     if !meta_ops.is_empty() {
         for attempt in 0..S3_S4_CAS_RETRIES {
             let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
@@ -937,12 +1008,13 @@ pub(super) async fn handle_status_view_command(
                 Err(err) => return Err(map_client_err(err)),
             }
         }
-        coord.flush_after_mutation().await?;
     }
 
     if !ws_ops.is_empty() {
         let wf = ns.flock(workspace_flock_id(&ws));
         wf.batch(ws_ops, None).await.map_err(map_client_err)?;
+    }
+    if any_written {
         coord.flush_after_mutation().await?;
     }
 
@@ -952,4 +1024,277 @@ pub(super) async fn handle_status_view_command(
             writes: planned.len(),
         },
     )
+}
+
+fn project_mcp_key_json(
+    project_kind: &str,
+    machine_id: Option<&str>,
+    local_project_id: Option<&str>,
+    repo_full_name: Option<&str>,
+) -> PortResult<String> {
+    let parts: Vec<String> = if project_kind == "github" {
+        let repo = repo_full_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: repoFullName required for github project",
+                )
+            })?
+            .to_ascii_lowercase();
+        vec!["v1".to_string(), "github".to_string(), repo]
+    } else {
+        let mid = machine_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: machineId required for local project",
+                )
+            })?;
+        let lp_id = local_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: localProjectId required for local project",
+                )
+            })?;
+        vec![
+            "v1".to_string(),
+            "local".to_string(),
+            mid.to_string(),
+            lp_id.to_string(),
+        ]
+    };
+    serde_json::to_string(&parts)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode mcp key: {e}")))
+}
+
+fn build_default_mcp_response(
+    ws_rows: &[FlockRow],
+    ws_synced: bool,
+    row_value: Option<Value>,
+    can_manage: bool,
+) -> PortResult<Value> {
+    let mcp = build_mcp_catalog(ws_rows, ws_synced);
+    let stored_ids: Option<Vec<String>> = row_value
+        .as_ref()
+        .and_then(|v| v.get("ids").and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        });
+    let customized = stored_ids.is_some();
+    let selected_ids: Vec<String> = match stored_ids {
+        Some(ids) => ids,
+        None => mcp
+            .servers
+            .iter()
+            .filter(|s| s.enabled_by_default)
+            .map(|s| s.id.clone())
+            .collect(),
+    };
+    let servers: Vec<Value> = mcp
+        .servers
+        .into_iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "transport": s.transport,
+                "description": s.description,
+                "connectionSummary": s.connection_summary,
+                "enabledByDefault": s.enabled_by_default,
+                "configured": true,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "outcome": "defaultMcp",
+        "state": {
+            "servers": servers,
+            "selectedIds": selected_ids,
+            "customized": customized,
+            "inheritingMachineDefault": !customized,
+            "canManage": can_manage,
+        }
+    }))
+}
+
+fn build_history_provider_state(
+    raw_catalog: &Value,
+    provider_param: &Value,
+    now_ms: Option<f64>,
+) -> Value {
+    let cli_type = provider_param
+        .get("cliType")
+        .and_then(Value::as_str)
+        .unwrap_or("custom");
+    let agent_type = provider_param
+        .get("agentType")
+        .and_then(Value::as_str)
+        .unwrap_or("custom");
+    let agent_config_id = provider_param
+        .get("agentConfigId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut provider_ref = json!({
+        "cliType": cli_type,
+        "agentType": agent_type,
+    });
+    if let Some(cfg_id) = agent_config_id {
+        provider_ref["agentConfigId"] = json!(cfg_id);
+    }
+
+    let provider_key = raw_catalog
+        .get("providerKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{cli_type}:{agent_type}"));
+    let label = raw_catalog
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| match agent_type {
+            "claude" => "Claude".to_string(),
+            "codex" => "Codex".to_string(),
+            "grok" => "Grok".to_string(),
+            other => other.to_string(),
+        });
+    let can_sync = raw_catalog
+        .get("canSync")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let last_listed_at = raw_catalog
+        .get("lastListedAt")
+        .and_then(Value::as_f64)
+        .or(now_ms);
+
+    let sessions: Vec<Value> = raw_catalog
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let acp_id = item
+                        .get("acpSessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled")
+                        .to_string();
+                    let updated_at = match item.get("updatedAt") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                        Some(Value::Number(n)) => n
+                            .as_i64()
+                            .or_else(|| n.as_f64().map(|f| f as i64))
+                            .and_then(chrono::DateTime::from_timestamp_millis)
+                            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()),
+                        _ => None,
+                    };
+                    let imported_sid = item
+                        .get("importedSessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let status = match item.get("status").and_then(Value::as_str) {
+                        Some(s @ ("available" | "imported" | "sync_conflict")) => s,
+                        _ if item.get("conflict").and_then(Value::as_bool) == Some(true) => {
+                            "sync_conflict"
+                        }
+                        _ if item.get("imported").and_then(Value::as_bool) == Some(true)
+                            || imported_sid.is_some() =>
+                        {
+                            "imported"
+                        }
+                        _ => "available",
+                    };
+                    Some(json!({
+                        "acpSessionId": acp_id,
+                        "title": title,
+                        "updatedAt": updated_at,
+                        "importedSessionId": imported_sid,
+                        "status": status,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "providerKey": provider_key,
+        "provider": provider_ref,
+        "label": label,
+        "canSync": can_sync,
+        "lastListedAt": last_listed_at,
+        "sessions": sessions,
+    })
+}
+
+fn build_history_sync_summary(raw: Option<&Value>) -> Value {
+    let map = raw.and_then(Value::as_object);
+    let get_int = |k: &str| -> i64 {
+        map.and_then(|m| m.get(k))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    };
+    let imported = get_int("imported");
+    let refreshed = map
+        .and_then(|m| m.get("refreshed").or_else(|| m.get("updated")))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let skipped = get_int("skipped");
+    let conflicted = map
+        .and_then(|m| m.get("conflicted").or_else(|| m.get("conflicts")))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let failures: Vec<Value> = map
+        .and_then(|m| m.get("failures"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let acp_id = f.get("acpSessionId").and_then(Value::as_str)?;
+                    let msg = f.get("message").and_then(Value::as_str).unwrap_or("Failed");
+                    Some(json!({
+                        "acpSessionId": acp_id,
+                        "message": msg,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let failed = map
+        .and_then(|m| m.get("failed"))
+        .and_then(Value::as_i64)
+        .unwrap_or(failures.len() as i64);
+    let listed = map
+        .and_then(|m| m.get("listed"))
+        .and_then(Value::as_i64)
+        .unwrap_or(imported + refreshed + skipped + conflicted + failed);
+
+    json!({
+        "listed": listed,
+        "imported": imported,
+        "refreshed": refreshed,
+        "skipped": skipped,
+        "conflicted": conflicted,
+        "failed": failed,
+        "failures": failures,
+    })
 }

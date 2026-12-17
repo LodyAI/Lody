@@ -5,11 +5,14 @@ use crate::rooms::{
     DEFAULT_REMOTE_ID, json_from_wire_value, machine_flock_id, parse_session_id_from_doc_id,
     session_doc_id, workspace_flock_id,
 };
+use lody_mobile_projection::catalog::{
+    StatusViewContext, merge_workspace_catalog_with_status_view,
+};
 use lody_mobile_projection::{
     Catalog, CatalogDeltaEmitter, CatalogLabels, FlockRow, MachinePresence, Project,
     SyncErrorReason, build_creation_options, creation_options_changed_envelope,
-    doc_fields_from_meta, machine_presence_envelope, merge_workspace_catalog,
-    project_machine_presence, project_rows, sync_error_envelope,
+    doc_fields_from_meta, machine_presence_envelope, project_machine_presence, project_rows,
+    sync_error_envelope,
 };
 use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
@@ -25,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 
 const FLOCK_SCAN_MAX_ROWS: usize = 1024;
@@ -33,6 +36,9 @@ const FLOCK_SCAN_MAX_BYTES: usize = 262_144;
 const PUBLISH_INITIAL_MS: u64 = 16;
 const PUBLISH_ISOLATED_MS: u64 = 50;
 const PUBLISH_MIN_INTERVAL_MS: u64 = 500;
+const PRESENCE_TTL_SWEEP_INTERVAL_SECS: u64 = 1;
+const PRESENCE_PROBE_IDLE_MS: u64 = 1_500;
+const PRESENCE_PROBE_TIMEOUT_MS: u64 = 1_000;
 
 pub(crate) type FlockRowMap = BTreeMap<String, (Vec<Value>, Value)>;
 
@@ -180,7 +186,11 @@ struct WorkspaceCatalogData {
     machine_synced: BTreeSet<String>,
     presence_entries: Vec<(String, Value)>,
     presence_live: bool,
+    last_presence_activity_ms: Option<u64>,
     presence: MachinePresence,
+    current_user_id: Option<String>,
+    read_only: bool,
+    next_status_change_ms: Option<u64>,
     known_projects: Vec<Project>,
     emitter: CatalogDeltaEmitter,
     last_creation_options_sig: Option<Value>,
@@ -222,7 +232,7 @@ impl WorkspaceCatalogData {
         }
     }
 
-    fn build_catalog(&mut self) -> Catalog {
+    fn build_catalog(&mut self, now_ms: u64) -> Catalog {
         let meta_flock = map_to_flock_rows(&self.meta_rows);
         let ws_flock = map_to_flock_rows(&self.workspace_rows);
         let machine_flock: BTreeMap<String, Vec<FlockRow>> = self
@@ -231,13 +241,38 @@ impl WorkspaceCatalogData {
             .map(|(mid, rows)| (mid.clone(), map_to_flock_rows(rows)))
             .collect();
         let labels = CatalogLabels::default();
-        let cat = merge_workspace_catalog(
+        let ctx = StatusViewContext {
+            now_ms,
+            current_user_id: self.current_user_id.as_deref(),
+            sections_loaded: self.workspace_synced,
+            can_manage_workspace: !self.read_only,
+            can_prefer: !self.read_only,
+            presence_entries: &self.presence_entries,
+        };
+        let cat = merge_workspace_catalog_with_status_view(
             &meta_flock,
             &machine_flock,
             &ws_flock,
             &self.known_projects,
             &labels,
+            Some(&ctx),
         );
+        self.next_status_change_ms = cat.status_view.as_ref().and_then(|sv| {
+            let m = sv
+                .pointer("/mine/nextChangeAt")
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0);
+            let t = sv
+                .pointer("/team/nextChangeAt")
+                .and_then(Value::as_f64)
+                .filter(|t| t.is_finite() && *t > 0.0);
+            match (m, t) {
+                (Some(a), Some(b)) => Some(a.min(b) as u64),
+                (Some(a), None) => Some(a as u64),
+                (None, Some(b)) => Some(b as u64),
+                (None, None) => None,
+            }
+        });
         self.known_projects = cat.projects.clone();
         cat
     }
@@ -364,6 +399,7 @@ pub(crate) struct WorkspaceCatalogCoordinator {
     publish_gate: AsyncMutex<()>,
     dirty_notify: Arc<Notify>,
     change_tx: watch::Sender<u64>,
+    meta_notify_tx: broadcast::Sender<WorkspaceId>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     machine_tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
 }
@@ -376,6 +412,7 @@ impl WorkspaceCatalogCoordinator {
         clock: Arc<dyn ClockPort>,
         event_bus: Arc<ClientEventBus>,
         runtime_gen: Arc<Mutex<u64>>,
+        meta_notify_tx: broadcast::Sender<WorkspaceId>,
     ) -> Arc<Self> {
         let (change_tx, _) = watch::channel(0u64);
         Arc::new(Self {
@@ -390,6 +427,7 @@ impl WorkspaceCatalogCoordinator {
             publish_gate: AsyncMutex::new(()),
             dirty_notify: Arc::new(Notify::new()),
             change_tx,
+            meta_notify_tx,
             tasks: Mutex::new(Vec::new()),
             machine_tasks: Mutex::new(BTreeMap::new()),
         })
@@ -435,10 +473,27 @@ impl WorkspaceCatalogCoordinator {
         self.data.lock().presence.clone()
     }
 
+    pub(crate) fn set_scope_context(&self, user_id: Option<String>, read_only: bool) {
+        let changed = {
+            let mut data = self.data.lock();
+            let c = data.current_user_id != user_id || data.read_only != read_only;
+            data.current_user_id = user_id;
+            data.read_only = read_only;
+            c
+        };
+        if changed && self.data.lock().baseline_ready {
+            self.mark_dirty();
+        }
+    }
+
     fn notify_session_observers(&self) {
         self.change_tx.send_modify(|v| {
             *v = v.wrapping_add(1);
         });
+    }
+
+    fn notify_meta_observers(&self) {
+        drop(self.meta_notify_tx.send(self.workspace_id.clone()));
     }
 
     fn current_gen(&self) -> u64 {
@@ -510,7 +565,7 @@ impl WorkspaceCatalogCoordinator {
             if force_reset {
                 data.emitter.reset();
             }
-            let catalog = data.build_catalog();
+            let catalog = data.build_catalog(now_ms);
             let streams = 1 + data.machine_synced.len();
             let (_changed, envelopes) = data
                 .emitter
@@ -698,9 +753,11 @@ impl WorkspaceCatalogCoordinator {
             }
             data.presence_entries = presence_entries;
             data.presence_live = true;
+            data.last_presence_activity_ms = Some(now_ms);
             data.recompute_presence(now_ms);
         }
         self.notify_session_observers();
+        self.notify_meta_observers();
         Ok(())
     }
 
@@ -715,10 +772,20 @@ impl WorkspaceCatalogCoordinator {
         let _gate = self.publish_gate.lock().await;
         let meta_scan =
             scan_flock_room_all(&self.repo_client, &self.workspace_id, RoomKey::meta()).await?;
+        let ws_scan = scan_flock_room_all(
+            &self.repo_client,
+            &self.workspace_id,
+            RoomKey::flock(workspace_flock_id(&self.workspace_id)),
+        )
+        .await;
         {
             let mut data = self.data.lock();
             data.meta_rows = meta_scan.rows;
             data.meta_room_tx_id = meta_scan.room_tx_id;
+            if let Ok(ws) = ws_scan {
+                data.workspace_rows = ws.rows;
+                data.workspace_synced = true;
+            }
             let now_ms = self.clock.now_epoch_ms().as_u64();
             data.recompute_presence(now_ms);
         }
@@ -792,6 +859,7 @@ impl WorkspaceCatalogCoordinator {
                                     data.recompute_presence(now_ms);
                                 }
                                 meta_coord.reconcile_machine_observers();
+                                meta_coord.notify_meta_observers();
                                 meta_coord.mark_dirty();
                             }
                             Err(_) => {
@@ -804,6 +872,7 @@ impl WorkspaceCatalogCoordinator {
                             meta_coord.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
                         } else {
                             meta_coord.reconcile_machine_observers();
+                            meta_coord.notify_meta_observers();
                             meta_coord.mark_dirty();
                         }
                     }
@@ -858,6 +927,19 @@ impl WorkspaceCatalogCoordinator {
         spawned.push(tokio::spawn(async move {
             let mut presence = crate::rooms::PresenceRows::default();
             while let Some(ev) = pres_obs.next().await {
+                if matches!(ev, Observed::Invalidated) {
+                    let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
+                    let changed = {
+                        let mut data = pres_coord.data.lock();
+                        data.presence_live = false;
+                        data.recompute_presence(now_ms)
+                    };
+                    if let Some(p) = changed {
+                        pres_coord.emit_presence_if_changed(Some(p), false);
+                        pres_coord.mark_dirty();
+                    }
+                    continue;
+                }
                 let Some(entries) = presence.apply(ev) else {
                     continue;
                 };
@@ -866,6 +948,7 @@ impl WorkspaceCatalogCoordinator {
                     let mut data = pres_coord.data.lock();
                     data.presence_entries = entries;
                     data.presence_live = true;
+                    data.last_presence_activity_ms = Some(now_ms);
                     data.recompute_presence(now_ms)
                 };
                 if let Some(p) = changed {
@@ -873,6 +956,87 @@ impl WorkspaceCatalogCoordinator {
                     pres_coord.mark_dirty();
                 } else {
                     pres_coord.notify_session_observers();
+                }
+            }
+        }));
+
+        // 4b. Periodic presence TTL expiry, remote connectivity probe, + StatusView sweep
+        let sweep_coord = Arc::clone(self);
+        spawned.push(tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(Duration::from_secs(PRESENCE_TTL_SWEEP_INTERVAL_SECS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let now_check_ms = sweep_coord.clock.now_epoch_ms().as_u64();
+                let probe_due = sweep_coord.remote_configured.load(Ordering::Acquire) && {
+                    let data = sweep_coord.data.lock();
+                    data.last_presence_activity_ms
+                        .is_none_or(|t| now_check_ms.saturating_sub(t) >= PRESENCE_PROBE_IDLE_MS)
+                };
+                if probe_due {
+                    let ns = sweep_coord.namespace();
+                    let probe = tokio::time::timeout(
+                        Duration::from_millis(PRESENCE_PROBE_TIMEOUT_MS),
+                        ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true),
+                    )
+                    .await;
+                    let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();
+                    match probe {
+                        Ok(Ok(_)) => {
+                            let refreshed = ns
+                                .ephemeral(RoomKey::meta(), "presence")
+                                .read()
+                                .await
+                                .ok()
+                                .map(|entries| {
+                                    crate::rooms::PresenceRows::from_wire_entries(&entries)
+                                });
+                            let changed = {
+                                let mut data = sweep_coord.data.lock();
+                                data.last_presence_activity_ms = Some(now_ms);
+                                if let Some(entries) = refreshed {
+                                    data.presence_entries = entries;
+                                }
+                                data.presence_live = true;
+                                data.recompute_presence(now_ms)
+                            };
+                            if let Some(p) = changed {
+                                sweep_coord.emit_presence_if_changed(Some(p), false);
+                                sweep_coord.mark_dirty();
+                            }
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            let changed = {
+                                let mut data = sweep_coord.data.lock();
+                                data.last_presence_activity_ms = Some(now_ms);
+                                data.presence_live = false;
+                                data.recompute_presence(now_ms)
+                            };
+                            if let Some(p) = changed {
+                                sweep_coord.emit_presence_if_changed(Some(p), false);
+                                sweep_coord.mark_dirty();
+                            }
+                        }
+                    }
+                }
+                let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();
+                let (changed_presence, status_transition) = {
+                    let mut data = sweep_coord.data.lock();
+                    let p = if data.presence_live {
+                        data.recompute_presence(now_ms)
+                    } else {
+                        None
+                    };
+                    let sv_due = data.next_status_change_ms.is_some_and(|due| now_ms >= due);
+                    (p, sv_due)
+                };
+                if let Some(p) = changed_presence {
+                    sweep_coord.emit_presence_if_changed(Some(p), false);
+                    sweep_coord.mark_dirty();
+                } else if status_transition {
+                    sweep_coord.mark_dirty();
                 }
             }
         }));
@@ -912,7 +1076,57 @@ impl WorkspaceCatalogCoordinator {
     }
 
     fn handle_remote_statuses(&self, statuses: &[RemoteStatus]) {
-        for status in statuses {
+        let relevant: Vec<&RemoteStatus> = statuses
+            .iter()
+            .filter(|s| s.namespace == self.workspace_id.0)
+            .collect();
+        if relevant.is_empty() {
+            return;
+        }
+        let disconnected = relevant.iter().any(|status| {
+            status.paused
+                || matches!(
+                    status.health,
+                    RemoteHealthState::AuthRequired
+                        | RemoteHealthState::WriteDenied
+                        | RemoteHealthState::ProtectionBlocked
+                        | RemoteHealthState::Retrying
+                        | RemoteHealthState::Paused
+                )
+        });
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        if disconnected {
+            let changed = {
+                let mut data = self.data.lock();
+                data.presence_live = false;
+                data.recompute_presence(now_ms)
+            };
+            if let Some(p) = changed {
+                self.emit_presence_if_changed(Some(p), false);
+                self.mark_dirty();
+            }
+        } else if relevant.iter().all(|s| {
+            matches!(
+                s.health,
+                RemoteHealthState::Current | RemoteHealthState::Idle
+            )
+        }) {
+            let changed = {
+                let mut data = self.data.lock();
+                if data.has_published && !data.presence_live {
+                    data.presence_live = true;
+                    data.recompute_presence(now_ms)
+                } else {
+                    None
+                }
+            };
+            if let Some(p) = changed {
+                self.emit_presence_if_changed(Some(p), false);
+                self.mark_dirty();
+            }
+        }
+
+        for status in relevant {
             let has_error = matches!(
                 status.health,
                 RemoteHealthState::AuthRequired
@@ -1024,6 +1238,7 @@ pub(crate) struct CatalogSyncHub {
     event_bus: Arc<ClientEventBus>,
     runtime_gen: Arc<Mutex<u64>>,
     workspaces: Mutex<BTreeMap<WorkspaceId, Arc<WorkspaceCatalogCoordinator>>>,
+    meta_notify_tx: broadcast::Sender<WorkspaceId>,
 }
 
 impl CatalogSyncHub {
@@ -1032,13 +1247,19 @@ impl CatalogSyncHub {
         clock: Arc<dyn ClockPort>,
         event_bus: Arc<ClientEventBus>,
     ) -> Self {
+        let (meta_notify_tx, _) = broadcast::channel(64);
         Self {
             repo_client,
             clock,
             event_bus,
             runtime_gen: Arc::new(Mutex::new(1)),
             workspaces: Mutex::new(BTreeMap::new()),
+            meta_notify_tx,
         }
+    }
+
+    pub(crate) fn subscribe_meta_updates(&self) -> broadcast::Receiver<WorkspaceId> {
+        self.meta_notify_tx.subscribe()
     }
 
     pub(crate) fn set_generation(&self, generation: u64) {
@@ -1064,11 +1285,21 @@ impl CatalogSyncHub {
             Arc::clone(&self.clock),
             Arc::clone(&self.event_bus),
             Arc::clone(&self.runtime_gen),
+            self.meta_notify_tx.clone(),
         );
         guard.insert(workspace_id.clone(), Arc::clone(&coord));
         drop(guard);
         coord.start(remote_configured);
         coord
+    }
+
+    pub(crate) fn set_read_only_all(&self, read_only: bool) {
+        let coords: Vec<Arc<WorkspaceCatalogCoordinator>> =
+            self.workspaces.lock().values().cloned().collect();
+        for coord in coords {
+            let current_user = coord.data.lock().current_user_id.clone();
+            coord.set_scope_context(current_user, read_only);
+        }
     }
 
     pub(crate) fn get_workspace(

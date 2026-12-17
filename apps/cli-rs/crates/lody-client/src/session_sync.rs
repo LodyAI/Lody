@@ -6,6 +6,7 @@ use std::time::Duration;
 use lody_mobile_projection::roost_history::{
     RawRoostTurn, merge_loro_and_roost_entries, reconstruct_roost_entries,
 };
+use lody_mobile_projection::session::resolve_session_presence_banner;
 use lody_mobile_projection::{
     DEFAULT_ROOST_WINDOW, ItemDetailParams, ItemDetailResult, LoadOlderSessionParams,
     MachinePresence, OpenSessionParams, RestoreSessionSubscriptionsParams, RoostHistorySyncState,
@@ -333,15 +334,21 @@ impl WorkspaceSessionCoordinator {
             .chain(catalog_presence.iter())
             .map(|(k, v)| (k.as_str(), Some(v)))
             .collect();
-        let presence_detail =
-            resolve_session_presence_detail(combined_presence, &session_id.0, now_ms);
-        let presence_live_json = presence_detail.map(|d| {
-            let status_type = match d {
-                lody_mobile_projection::SessionLiveDetail::Running => "running",
-                lody_mobile_projection::SessionLiveDetail::Initializing => "initializing",
-                lody_mobile_projection::SessionLiveDetail::Waiting => "waiting",
-            };
-            serde_json::json!({ "type": status_type })
+        let presence_live_json =
+            resolve_session_presence_banner(combined_presence, &session_id.0, now_ms)
+                .and_then(|banner| serde_json::to_value(banner).ok());
+
+        let context_window = extract_context_window_usage(
+            st.doc_value
+                .as_ref()
+                .and_then(|d| d.pointer("/session/contextWindowUsage")),
+        )
+        .or_else(|| {
+            extract_context_window_usage(
+                session_meta
+                    .as_ref()
+                    .and_then(|m| m.get("contextWindowUsage")),
+            )
         });
 
         let history_sync = Some(RoostHistorySyncState {
@@ -385,7 +392,7 @@ impl WorkspaceSessionCoordinator {
                 history_anchor_id: st.history_anchor_id.as_deref(),
                 steer_receipts: &steer_receipts,
                 rpc_delivered_turns: &rpc_delivered,
-                context_window: None,
+                context_window,
                 model_id,
                 model_label,
             },
@@ -847,8 +854,8 @@ impl WorkspaceSessionCoordinator {
                 st.doc_value = Some(Value::Object(Map::new()));
             }
             if roost_non_empty {
-                merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost);
-                if st.roost_oldest_cursor.is_none() {
+                let reset = merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost);
+                if reset || st.roost_oldest_cursor.is_none() {
                     st.roost_has_more = Some(latest_has_more);
                     st.roost_oldest_cursor = oldest_in_head;
                 }
@@ -947,8 +954,8 @@ impl WorkspaceSessionCoordinator {
                         let mut s = roost_coord.store.lock();
                         if let Some(st) = s.sessions.get_mut(&roost_sid) {
                             let prev_working = st.is_working;
-                            merge_latest_roost_turns_into(&mut st.roost_turns, page);
-                            if st.roost_oldest_cursor.is_none() {
+                            let reset = merge_latest_roost_turns_into(&mut st.roost_turns, page);
+                            if reset || st.roost_oldest_cursor.is_none() {
                                 st.roost_has_more = Some(has_more);
                                 st.roost_oldest_cursor = oldest;
                             }
@@ -1570,14 +1577,51 @@ fn doc_or_roost_is_working_quick(st: &TrackedSession) -> bool {
     lody_mobile_projection::session_is_working(&merged, mq)
 }
 
-fn merge_latest_roost_turns_into(existing: &mut Vec<RawRoostTurn>, latest_page: Vec<RawRoostTurn>) {
+fn extract_context_window_usage(raw: Option<&Value>) -> Option<(u64, u64)> {
+    let map = raw?.as_object()?;
+    let to_u64 = |v: &Value| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
+    };
+    let used = to_u64(map.get("used")?)?;
+    let size = to_u64(map.get("size")?)?;
+    (size > 0).then_some((used, size))
+}
+
+fn merge_latest_roost_turns_into(
+    existing: &mut Vec<RawRoostTurn>,
+    latest_page: Vec<RawRoostTurn>,
+) -> bool {
     if existing.is_empty() {
         *existing = latest_page;
-        return;
+        return true;
     }
+    if latest_page.is_empty() {
+        return false;
+    }
+    let existing_ids: HashSet<&str> = existing.iter().map(|t| t.turn_id.as_str()).collect();
     let latest_ids: HashSet<String> = latest_page.iter().map(|t| t.turn_id.clone()).collect();
+    let has_overlap = existing
+        .iter()
+        .any(|t| latest_ids.contains(t.turn_id.as_str()));
+    let directly_chains = latest_page.first().is_some_and(|first| {
+        first
+            .parents
+            .iter()
+            .any(|(pid, _)| existing_ids.contains(pid.as_str()))
+    });
+    if !has_overlap && !directly_chains {
+        // Discontinuous gap (>40 turns): reset to contiguous tail window rather than
+        // concatenating disjoint history segments.
+        *existing = latest_page;
+        return true;
+    }
     existing.retain(|t| !latest_ids.contains(&t.turn_id));
     existing.extend(latest_page);
+    false
 }
 
 fn prepend_older_roost_turns_into(existing: &mut Vec<RawRoostTurn>, older_page: Vec<RawRoostTurn>) {

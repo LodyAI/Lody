@@ -729,6 +729,7 @@ impl MobileTodayState {
         self.manager.attach_runtime(runtime);
         self.manager
             .attach_repo_client(repo_client, e2ee_engine, remote_id);
+        self.manager.start_meta_watcher();
     }
 
     pub(crate) fn close_all(&self) {
@@ -761,6 +762,8 @@ impl MobileLodyClient {
         if let Ok(mut guard) = self.today.listener.lock() {
             *guard = listener.map(Arc::from);
         }
+        let _rt = self.tokio_runtime.enter();
+        self.today.manager.start_meta_watcher();
     }
 
     /// Lists registered non-empty Today dates (`YYYY-MM-DD`, newest first) for a member.
@@ -771,6 +774,8 @@ impl MobileLodyClient {
     ) -> Result<MobileTodayListDatesResult, MobileClientError> {
         self.ensure_ready()?;
         self.require_plaintext_today_workspace(&workspace_id)?;
+        let _rt = self.tokio_runtime.enter();
+        self.today.manager.start_meta_watcher();
         let res = self.today.manager.list_dates(&workspace_id, &user_id)?;
         Ok(res.into())
     }
@@ -874,11 +879,20 @@ impl MobileLodyClient {
                 .manager
                 .run_command(&workspace_id, &user_id, &date, command.into())?;
         if result.changed && self.today.manager.has_repo_client() {
-            drop(self.tokio_runtime.block_on(self.today.manager.sync_page(
-                &workspace_id,
-                &user_id,
-                &date,
-            ))?);
+            self.tokio_runtime
+                .block_on(
+                    self.today
+                        .manager
+                        .flush_page_updates(&workspace_id, &user_id, &date),
+                )?;
+            if let Some(ref other) = result.other_page {
+                self.tokio_runtime
+                    .block_on(self.today.manager.flush_page_updates(
+                        &workspace_id,
+                        &user_id,
+                        &other.date,
+                    ))?;
+            }
         }
         result.try_into()
     }

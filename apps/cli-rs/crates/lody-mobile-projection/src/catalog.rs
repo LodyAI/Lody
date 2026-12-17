@@ -302,6 +302,72 @@ pub struct PinSection {
     pub order_key: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StatusViewRowTier {
+    Pinned,
+    Focus,
+    Later,
+    Settled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusViewRow {
+    pub id: String,
+    pub tier: StatusViewRowTier,
+    pub children: Vec<StatusViewRow>,
+    pub activity_at: f64,
+    pub unread: bool,
+    pub snoozed_until: Option<f64>,
+    pub woken: bool,
+    pub idle: bool,
+    pub can_manage: bool,
+    pub can_prefer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusViewPinnedSection {
+    pub section_id: Option<String>,
+    pub name: Option<String>,
+    pub rows: Vec<StatusViewRow>,
+    pub hidden_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusViewLayout {
+    pub pinned: Vec<StatusViewPinnedSection>,
+    pub focus: Vec<StatusViewRow>,
+    pub later: Vec<StatusViewRow>,
+    pub settled: Vec<StatusViewRow>,
+    pub can_manage_sections: bool,
+    pub next_change_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogStatusView {
+    pub mine: StatusViewLayout,
+    pub team: StatusViewLayout,
+    pub now_ms: f64,
+    pub sections_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parents: Option<BTreeMap<String, String>>,
+}
+
+/// Host context supplied when projecting [`Catalog::status_view`].
+#[derive(Debug, Clone, Default)]
+pub struct StatusViewContext<'a> {
+    pub now_ms: u64,
+    pub current_user_id: Option<&'a str>,
+    pub sections_loaded: bool,
+    pub can_manage_workspace: bool,
+    pub can_prefer: bool,
+    pub presence_entries: &'a [(String, Value)],
+}
+
 /// Complete projected workspace catalog matching `models/catalog.ts`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -567,7 +633,9 @@ pub fn pin_section_rows(rows: &[FlockRow]) -> Vec<PinSection> {
             order_key: order_key.to_string(),
         });
     }
-    sections.sort_by(|a, b| a.order_key.cmp(&b.order_key).then_with(|| a.id.cmp(&b.id)));
+    sections.sort_by(|a, b| {
+        compare_fractional_indices(&a.order_key, &b.order_key).then_with(|| a.id.cmp(&b.id))
+    });
     sections
 }
 
@@ -926,6 +994,26 @@ pub fn merge_workspace_catalog(
     known_projects: &[Project],
     labels: &CatalogLabels,
 ) -> Catalog {
+    merge_workspace_catalog_with_status_view(
+        meta_rows,
+        machine_rows,
+        workspace_rows,
+        known_projects,
+        labels,
+        None,
+    )
+}
+
+/// Merges a workspace's Meta/Machine/Workspace Flocks and populates `status_view`
+/// using the supplied runtime clock, presence, and user/permission scope context.
+pub fn merge_workspace_catalog_with_status_view(
+    meta_rows: &[FlockRow],
+    machine_rows: &BTreeMap<String, Vec<FlockRow>>,
+    workspace_rows: &[FlockRow],
+    known_projects: &[Project],
+    labels: &CatalogLabels,
+    status_ctx: Option<&StatusViewContext<'_>>,
+) -> Catalog {
     let mut meta = project_rows(meta_rows, "meta", labels);
     let mut projects_by_id: BTreeMap<String, Project> = meta
         .projects
@@ -992,7 +1080,21 @@ pub fn merge_workspace_catalog(
     meta.projects = projects;
     meta.agent_usage = Some(merged_usage);
     meta.pin_sections = Some(pin_section_rows(workspace_rows));
-    keep_repos(meta, known_projects)
+    let mut catalog = keep_repos(meta, known_projects);
+
+    let default_now = fallback_status_now_ms(&catalog.sessions);
+    let default_ctx = StatusViewContext {
+        now_ms: default_now,
+        current_user_id: None,
+        sections_loaded: true,
+        can_manage_workspace: true,
+        can_prefer: true,
+        presence_entries: &[],
+    };
+    let effective_ctx = status_ctx.unwrap_or(&default_ctx);
+    let sv = build_catalog_status_view(&catalog, effective_ctx);
+    catalog.status_view = serde_json::to_value(sv).ok();
+    catalog
 }
 
 // ---------------------------------------------------------------------------
@@ -1879,6 +1981,820 @@ fn hex_digit(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loro FractionalIndex & StatusView layout projection
+// ---------------------------------------------------------------------------
+
+const FI_TERMINATOR: u8 = 0x80;
+const FI_DEFAULT: &str = "80";
+
+fn fi_hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+        let hi = hex_digit(hi_b)?;
+        let lo = hex_digit(lo_b)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn fi_bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Returns `true` when `value` is a valid non-zero `@loro-dev/fractional-index` key.
+pub fn is_pin_order_key(value: &str) -> bool {
+    let Some(bytes) = fi_hex_to_bytes(value) else {
+        return false;
+    };
+    bytes.iter().any(|&b| b != 0)
+}
+
+/// Compares two order keys matching `FractionalIndex.compare` (falling back to lexical order).
+pub fn compare_fractional_indices(left: &str, right: &str) -> std::cmp::Ordering {
+    match (fi_hex_to_bytes(left), fi_hex_to_bytes(right)) {
+        (Some(lb), Some(rb)) => lb.cmp(&rb),
+        _ => left.cmp(right),
+    }
+}
+
+fn fi_from_unterminated(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    out.push(FI_TERMINATOR);
+    out
+}
+
+fn fi_new_before_unterminated(bytes: &[u8]) -> Option<Vec<u8>> {
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte > FI_TERMINATOR {
+            return Some(bytes[..i].to_vec());
+        }
+        if byte > 0 {
+            let mut out = bytes[..=i].to_vec();
+            out[i] = byte - 1;
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn fi_new_after_unterminated(bytes: &[u8]) -> Vec<u8> {
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte < FI_TERMINATOR {
+            return bytes[..i].to_vec();
+        }
+        if byte < 0xFF {
+            let mut out = bytes[..=i].to_vec();
+            out[i] = byte + 1;
+            return out;
+        }
+    }
+    bytes.to_vec()
+}
+
+fn fi_new_between_at(left: &[u8], right: &[u8], i: usize) -> Vec<u8> {
+    let lb = left[i];
+    let diff = right[i] - lb;
+    if diff > 1 {
+        let mut out = left[..=i].to_vec();
+        out[i] = lb + (diff / 2);
+        return out;
+    }
+    let mut out = left[..=i].to_vec();
+    out.extend_from_slice(&fi_new_after_unterminated(&left[i + 1..]));
+    out
+}
+
+fn fi_new_between_unterminated(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    let min_len = left.len().min(right.len());
+    if min_len == 0 {
+        return None;
+    }
+    let shorter_len = min_len - 1;
+    for i in 0..shorter_len {
+        if right[i] > left[i] {
+            return Some(fi_new_between_at(left, right, i));
+        }
+        if right[i] < left[i] {
+            return None;
+        }
+    }
+    let i = shorter_len;
+    let split = shorter_len + 1;
+    if left.len() < right.len() {
+        if right[i] < left[i] {
+            return None;
+        }
+        let suffix = &right[split..];
+        if suffix.iter().all(|&b| b == 0) {
+            return if left[i] < right[i] {
+                Some(fi_new_between_at(left, right, i))
+            } else {
+                None
+            };
+        }
+        let mut out = right[..split].to_vec();
+        out.extend_from_slice(&fi_new_before_unterminated(suffix)?);
+        return Some(out);
+    }
+    if left.len() == right.len() {
+        return if left[i] < right[i] {
+            Some(fi_new_between_at(left, right, i))
+        } else {
+            None
+        };
+    }
+    if left[i] >= right[i] {
+        return None;
+    }
+    let mut out = left[..split].to_vec();
+    out.extend_from_slice(&fi_new_after_unterminated(&left[split..]));
+    Some(out)
+}
+
+/// Computes a `@loro-dev/fractional-index` key strictly between optional `lower` and `upper`.
+pub fn fractional_index_key_between(lower: Option<&str>, upper: Option<&str>) -> String {
+    let lb = lower.filter(|s| !s.is_empty()).and_then(fi_hex_to_bytes);
+    let ub = upper.filter(|s| !s.is_empty()).and_then(fi_hex_to_bytes);
+    match (lb, ub) {
+        (Some(l), Some(u)) => {
+            if l >= u {
+                fi_bytes_to_hex(&fi_from_unterminated(&fi_new_after_unterminated(&l)))
+            } else if let Some(mid) = fi_new_between_unterminated(&l, &u) {
+                fi_bytes_to_hex(&fi_from_unterminated(&mid))
+            } else {
+                fi_bytes_to_hex(&fi_from_unterminated(&fi_new_after_unterminated(&l)))
+            }
+        }
+        (Some(l), None) => fi_bytes_to_hex(&fi_from_unterminated(&fi_new_after_unterminated(&l))),
+        (None, Some(u)) => fi_new_before_unterminated(&u)
+            .map(|b| fi_bytes_to_hex(&fi_from_unterminated(&b)))
+            .unwrap_or_else(|| FI_DEFAULT.to_string()),
+        (None, None) => FI_DEFAULT.to_string(),
+    }
+}
+
+const STATUS_VIEW_IDLE_AFTER_MS: f64 = 7.0 * 86_400_000.0;
+
+#[derive(Debug, Clone)]
+struct StatusViewSessionInput {
+    id: String,
+    title: String,
+    last_message_at: Option<f64>,
+    unread_message_at: Option<Option<f64>>,
+    activity_at: f64,
+    last_read_at: Option<f64>,
+    is_pinned: bool,
+    pin_section_id: Option<String>,
+    order_key: Option<String>,
+    snoozed_until: Option<f64>,
+    settled_at: Option<f64>,
+    focus_restored_at: Option<f64>,
+    opened_by_id: Option<String>,
+    is_working: bool,
+    is_waiting_permission: bool,
+    can_manage: bool,
+    can_prefer: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawTier {
+    Focus,
+    Later,
+    Settled,
+}
+
+fn parse_session_created_ms(raw: &str) -> f64 {
+    if let Some(ms) = crate::session::parse_iso8601_epoch_ms(raw) {
+        return ms;
+    }
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn fallback_status_now_ms(sessions: &[Session]) -> u64 {
+    let mut best = 0.0_f64;
+    for s in sessions {
+        for ts in [
+            s.last_message_at.as_ref().and_then(|n| n.as_f64()),
+            s.settled_at.as_ref().and_then(|n| n.as_f64()),
+            s.snoozed_until.as_ref().and_then(|n| n.as_f64()),
+            s.focus_restored_at.as_ref().and_then(|n| n.as_f64()),
+            Some(parse_session_created_ms(&s.created_at)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if ts.is_finite() && ts > best {
+                best = ts;
+            }
+        }
+    }
+    best.max(0.0) as u64
+}
+
+fn expired_snooze_ts(snoozed_until: Option<f64>, now_ms: f64) -> Option<f64> {
+    snoozed_until.filter(|u| u.is_finite() && *u <= now_ms)
+}
+
+fn status_view_woken_at(
+    snoozed_until: Option<f64>,
+    focus_restored_at: Option<f64>,
+    now_ms: f64,
+) -> Option<f64> {
+    let woke = expired_snooze_ts(snoozed_until, now_ms)?;
+    if woke > focus_restored_at.unwrap_or(0.0) {
+        Some(woke)
+    } else {
+        None
+    }
+}
+
+fn sv_row_activity(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
+    let base = session.activity_at.max(0.0);
+    match expired_snooze_ts(session.snoozed_until, now_ms) {
+        Some(u) => base.max(u),
+        None => base,
+    }
+}
+
+fn sv_unread(session: &StatusViewSessionInput, now_ms: f64) -> bool {
+    let message = match session.unread_message_at {
+        Some(None) => None,
+        Some(Some(ts)) if ts.is_finite() => Some(ts),
+        _ => session.last_message_at.filter(|n| n.is_finite()),
+    };
+    let woken = expired_snooze_ts(session.snoozed_until, now_ms);
+    let effective = match (message, woken) {
+        (Some(m), Some(w)) => Some(m.max(w)),
+        (Some(m), None) => Some(m),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    };
+    let Some(eff) = effective else {
+        return false;
+    };
+    session
+        .last_read_at
+        .filter(|n| n.is_finite())
+        .is_none_or(|read| eff > read)
+}
+
+fn sv_tier(session: &StatusViewSessionInput, now_ms: f64) -> RawTier {
+    if session.is_waiting_permission {
+        return RawTier::Focus;
+    }
+    if let Some(until) = session.snoozed_until
+        && until.is_finite()
+        && until > now_ms
+    {
+        return RawTier::Later;
+    }
+    let effective_msg = sv_row_activity(session, now_ms);
+    if let Some(settled) = session.settled_at
+        && settled.is_finite()
+        && settled > 0.0
+        && effective_msg <= settled
+    {
+        return RawTier::Settled;
+    }
+    RawTier::Focus
+}
+
+fn sv_attention_at(session: &StatusViewSessionInput, now_ms: f64) -> f64 {
+    sv_row_activity(session, now_ms).max(session.focus_restored_at.unwrap_or(0.0))
+}
+
+fn sv_idle(session: &StatusViewSessionInput, now_ms: f64) -> bool {
+    if session.is_waiting_permission || session.is_working {
+        return false;
+    }
+    if sv_tier(session, now_ms) != RawTier::Focus {
+        return false;
+    }
+    let at = sv_attention_at(session, now_ms);
+    at > 0.0 && (now_ms - at) >= STATUS_VIEW_IDLE_AFTER_MS
+}
+
+fn sv_tier_change_at(session: &StatusViewSessionInput, now_ms: f64) -> Option<f64> {
+    if let Some(until) = session.snoozed_until
+        && until.is_finite()
+        && until > now_ms
+    {
+        return Some(until);
+    }
+    if session.is_waiting_permission || session.is_working {
+        return None;
+    }
+    if sv_tier(session, now_ms) != RawTier::Focus {
+        return None;
+    }
+    let at = sv_attention_at(session, now_ms);
+    if at <= 0.0 {
+        return None;
+    }
+    let idle_at = at + STATUS_VIEW_IDLE_AFTER_MS;
+    (idle_at > now_ms).then_some(idle_at)
+}
+
+fn normalize_row_id(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_logical_parent_id(session: &Session) -> Option<String> {
+    match &session.parent_conversation_id {
+        Some(None) => None,
+        Some(Some(id)) => normalize_row_id(Some(id.as_str()))
+            .or_else(|| normalize_row_id(session.opened_by_session_id.as_deref())),
+        None => normalize_row_id(session.opened_by_session_id.as_deref()),
+    }
+}
+
+fn resolve_status_view_parent_id<F>(
+    session: &Session,
+    by_id: &HashMap<&str, &Session>,
+    is_visible: F,
+) -> Option<String>
+where
+    F: Fn(&Session) -> bool,
+{
+    let mut cursor = resolve_logical_parent_id(session);
+    if let Some(ref cid) = cursor
+        && session.parent_conversation_id.is_none()
+        && !by_id.contains_key(cid.as_str())
+    {
+        cursor = normalize_row_id(session.opened_by_root_session_id.as_deref()).or(cursor);
+    }
+    let mut seen = HashSet::new();
+    seen.insert(session.id.clone());
+    while let Some(cur_id) = cursor {
+        if !seen.insert(cur_id.clone()) {
+            return None;
+        }
+        let Some(&ancestor) = by_id.get(cur_id.as_str()) else {
+            return Some(cur_id);
+        };
+        if let Some(owner) = normalize_row_id(ancestor.parent_session_id.as_deref()) {
+            cursor = Some(owner);
+        } else if is_visible(ancestor) {
+            return Some(cur_id);
+        } else {
+            cursor = resolve_logical_parent_id(ancestor);
+        }
+    }
+    None
+}
+
+fn tree_rows(
+    ordered: &[&StatusViewSessionInput],
+    tier: StatusViewRowTier,
+    now_ms: f64,
+) -> Vec<StatusViewRow> {
+    let mut index_by_id = HashMap::new();
+    for (idx, item) in ordered.iter().enumerate() {
+        index_by_id.entry(item.id.as_str()).or_insert(idx);
+    }
+    let mut candidates = HashMap::new();
+    for item in ordered {
+        let mut cursor = normalize_row_id(item.opened_by_id.as_deref());
+        let mut topmost_visible = None;
+        if cursor.is_some() {
+            let mut seen = HashSet::new();
+            seen.insert(item.id.clone());
+            while let Some(cur) = cursor {
+                let Some(&idx) = index_by_id.get(cur.as_str()) else {
+                    break;
+                };
+                if !seen.insert(cur.clone()) {
+                    break;
+                }
+                topmost_visible = Some(cur);
+                cursor = normalize_row_id(ordered[idx].opened_by_id.as_deref());
+            }
+        }
+        candidates.insert(item.id.as_str(), topmost_visible);
+    }
+    let mut opener_by_id = HashMap::new();
+    for (id, cand) in &candidates {
+        let resolved = cand
+            .as_deref()
+            .filter(|cid| candidates.get(cid).is_some_and(Option::is_none))
+            .map(ToOwned::to_owned);
+        opener_by_id.insert(*id, resolved);
+    }
+
+    let make_row = |s: &StatusViewSessionInput| StatusViewRow {
+        id: s.id.clone(),
+        tier,
+        children: Vec::new(),
+        activity_at: sv_row_activity(s, now_ms),
+        unread: sv_unread(s, now_ms),
+        snoozed_until: if tier == StatusViewRowTier::Later {
+            s.snoozed_until
+        } else {
+            None
+        },
+        woken: tier == StatusViewRowTier::Focus
+            && status_view_woken_at(s.snoozed_until, s.focus_restored_at, now_ms).is_some(),
+        idle: matches!(tier, StatusViewRowTier::Focus | StatusViewRowTier::Pinned)
+            && sv_idle(s, now_ms),
+        can_manage: s.can_manage,
+        can_prefer: s.can_prefer,
+    };
+
+    let mut children_by_root: HashMap<&str, Vec<StatusViewRow>> = HashMap::new();
+    let mut roots: Vec<StatusViewRow> = Vec::new();
+    for item in ordered {
+        let row = make_row(item);
+        if let Some(Some(parent)) = opener_by_id.get(item.id.as_str()) {
+            children_by_root
+                .entry(parent.as_str())
+                .or_default()
+                .push(row);
+        } else {
+            roots.push(row);
+        }
+    }
+    for root in &mut roots {
+        if let Some(kids) = children_by_root.remove(root.id.as_str()) {
+            root.children = kids;
+        }
+    }
+    roots
+}
+
+fn pinned_tree_ids(sessions: &[StatusViewSessionInput]) -> HashSet<&str> {
+    let by_id: HashMap<&str, &StatusViewSessionInput> =
+        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut pinned = HashSet::new();
+    for s in sessions {
+        let mut cursor = Some(s);
+        let mut seen = HashSet::new();
+        while let Some(c) = cursor {
+            if c.is_pinned {
+                pinned.insert(s.id.as_str());
+                break;
+            }
+            if !seen.insert(c.id.as_str()) {
+                break;
+            }
+            cursor = c
+                .opened_by_id
+                .as_deref()
+                .and_then(|pid| by_id.get(pid).copied());
+        }
+    }
+    pinned
+}
+
+fn pinned_owner<'a>(
+    session: &'a StatusViewSessionInput,
+    by_id: &HashMap<&str, &'a StatusViewSessionInput>,
+) -> Option<&'a StatusViewSessionInput> {
+    let mut cursor = Some(session);
+    let mut seen = HashSet::new();
+    while let Some(c) = cursor {
+        if c.is_pinned {
+            return Some(c);
+        }
+        if !seen.insert(c.id.as_str()) {
+            return None;
+        }
+        cursor = c
+            .opened_by_id
+            .as_deref()
+            .and_then(|pid| by_id.get(pid).copied());
+    }
+    None
+}
+
+fn build_status_view_layout_for_scope(
+    sessions: &[StatusViewSessionInput],
+    sections: &[PinSection],
+    sections_loaded: bool,
+    can_manage_sections: bool,
+    scope_hidden_counts: &BTreeMap<String, usize>,
+    now_ms: f64,
+) -> StatusViewLayout {
+    let by_id: HashMap<&str, &StatusViewSessionInput> =
+        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    let pinned_ids = pinned_tree_ids(sessions);
+    let mut ordered_sections: Vec<&PinSection> = sections.iter().collect();
+    ordered_sections.sort_by(|a, b| {
+        compare_fractional_indices(&a.order_key, &b.order_key).then_with(|| a.id.cmp(&b.id))
+    });
+    let known_section_ids: HashSet<&str> = ordered_sections.iter().map(|s| s.id.as_str()).collect();
+
+    type PinnedBucketEntry<'a> = (
+        &'a StatusViewSessionInput,
+        Option<&'a str>,
+        Option<&'a str>,
+        f64,
+    );
+    let mut buckets: HashMap<Option<&str>, Vec<PinnedBucketEntry<'_>>> = HashMap::new();
+    buckets.insert(None, Vec::new());
+    for sec in &ordered_sections {
+        buckets.insert(Some(sec.id.as_str()), Vec::new());
+    }
+
+    for s in sessions {
+        if !pinned_ids.contains(s.id.as_str()) {
+            continue;
+        }
+        let owner = pinned_owner(s, &by_id);
+        let raw_sec = owner.and_then(|o| o.pin_section_id.as_deref());
+        if !sections_loaded && raw_sec.is_some() {
+            continue;
+        }
+        let resolved_sec = raw_sec.filter(|sid| known_section_ids.contains(*sid));
+        let order_key = owner
+            .and_then(|o| o.order_key.as_deref())
+            .filter(|k| is_pin_order_key(k));
+        let recency = sv_row_activity(s, now_ms);
+        buckets
+            .entry(resolved_sec)
+            .or_default()
+            .push((s, resolved_sec, order_key, recency));
+    }
+
+    let mut hidden: HashMap<Option<&str>, usize> = HashMap::new();
+    if sections_loaded {
+        for (key, count) in scope_hidden_counts {
+            if *count == 0 {
+                continue;
+            }
+            let sec_key = if !key.is_empty() && known_section_ids.contains(key.as_str()) {
+                Some(key.as_str())
+            } else {
+                None
+            };
+            *hidden.entry(sec_key).or_insert(0) += count;
+        }
+    }
+
+    fn sort_pinned<'a>(
+        mut entries: Vec<(&'a StatusViewSessionInput, Option<&str>, Option<&str>, f64)>,
+    ) -> Vec<&'a StatusViewSessionInput> {
+        entries.sort_by(|a, b| match (a.2, b.2) {
+            (Some(lk), Some(rk)) => {
+                compare_fractional_indices(lk, rk).then_with(|| a.0.id.cmp(&b.0.id))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.3.total_cmp(&a.3).then_with(|| a.0.id.cmp(&b.0.id)),
+        });
+        entries.into_iter().map(|e| e.0).collect()
+    }
+
+    let mut pinned = Vec::with_capacity(ordered_sections.len() + 1);
+    let default_items = sort_pinned(buckets.remove(&None).unwrap_or_default());
+    pinned.push(StatusViewPinnedSection {
+        section_id: None,
+        name: None,
+        rows: tree_rows(&default_items, StatusViewRowTier::Pinned, now_ms),
+        hidden_count: *hidden.get(&None).unwrap_or(&0),
+    });
+    for sec in &ordered_sections {
+        let sec_items = sort_pinned(buckets.remove(&Some(sec.id.as_str())).unwrap_or_default());
+        pinned.push(StatusViewPinnedSection {
+            section_id: Some(sec.id.clone()),
+            name: Some(sec.name.clone()),
+            rows: tree_rows(&sec_items, StatusViewRowTier::Pinned, now_ms),
+            hidden_count: *hidden.get(&Some(sec.id.as_str())).unwrap_or(&0),
+        });
+    }
+
+    let mut focus_raw = Vec::new();
+    let mut later_raw = Vec::new();
+    let mut settled_raw = Vec::new();
+    for s in sessions {
+        if pinned_ids.contains(s.id.as_str()) {
+            continue;
+        }
+        match sv_tier(s, now_ms) {
+            RawTier::Focus => focus_raw.push(s),
+            RawTier::Later => later_raw.push(s),
+            RawTier::Settled => settled_raw.push(s),
+        }
+    }
+
+    let mut woken: Vec<&StatusViewSessionInput> = Vec::new();
+    let mut regular: Vec<&StatusViewSessionInput> = Vec::new();
+    for s in focus_raw {
+        if status_view_woken_at(s.snoozed_until, s.focus_restored_at, now_ms).is_some() {
+            woken.push(s);
+        } else {
+            regular.push(s);
+        }
+    }
+    woken.sort_by(|a, b| {
+        b.snoozed_until
+            .unwrap_or(0.0)
+            .total_cmp(&a.snoozed_until.unwrap_or(0.0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    regular.sort_by(|a, b| {
+        let lk = a.order_key.as_deref().filter(|k| is_pin_order_key(k));
+        let rk = b.order_key.as_deref().filter(|k| is_pin_order_key(k));
+        match (lk, rk) {
+            (Some(l), Some(r)) => compare_fractional_indices(l, r).then_with(|| a.id.cmp(&b.id)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
+        }
+    });
+    woken.extend(regular);
+
+    later_raw.sort_by(|a, b| {
+        a.snoozed_until
+            .unwrap_or(f64::MAX)
+            .total_cmp(&b.snoozed_until.unwrap_or(f64::MAX))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    settled_raw.sort_by(|a, b| {
+        b.settled_at
+            .unwrap_or(0.0)
+            .total_cmp(&a.settled_at.unwrap_or(0.0))
+            .then_with(|| sv_row_activity(b, now_ms).total_cmp(&sv_row_activity(a, now_ms)))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut next_change_at: Option<f64> = None;
+    let mut consider = |at: Option<f64>| {
+        if let Some(t) = at
+            && t.is_finite()
+            && t > now_ms
+            && next_change_at.is_none_or(|cur| t < cur)
+        {
+            next_change_at = Some(t);
+        }
+    };
+    for s in sessions {
+        if pinned_ids.contains(s.id.as_str()) {
+            consider(s.snoozed_until);
+        } else {
+            consider(sv_tier_change_at(s, now_ms));
+        }
+    }
+
+    StatusViewLayout {
+        pinned,
+        focus: tree_rows(&woken, StatusViewRowTier::Focus, now_ms),
+        later: tree_rows(&later_raw, StatusViewRowTier::Later, now_ms),
+        settled: tree_rows(&settled_raw, StatusViewRowTier::Settled, now_ms),
+        can_manage_sections,
+        next_change_at,
+    }
+}
+
+/// Computes `Catalog.statusView` (`mine`, `team`, `nowMs`, `sectionsLoaded`, `parents`)
+/// matching `packages/shared/src/status-view/` and `mobile-status-view.ts`.
+pub fn build_catalog_status_view(
+    catalog: &Catalog,
+    ctx: &StatusViewContext<'_>,
+) -> CatalogStatusView {
+    let now_ms = ctx.now_ms as f64;
+    let sections = catalog.pin_sections.as_deref().unwrap_or(&[]);
+    let by_id: HashMap<&str, &Session> = catalog
+        .sessions
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let is_visible = |s: &Session| s.parent_session_id.is_none() && !s.archived;
+
+    let mut tab_max_by_owner: HashMap<String, f64> = HashMap::new();
+    for s in &catalog.sessions {
+        if s.archived {
+            continue;
+        }
+        if let Some(owner_id) = normalize_row_id(s.parent_session_id.as_deref())
+            && let Some(msg_at) = s.last_message_at.as_ref().and_then(|n| n.as_f64())
+        {
+            let entry = tab_max_by_owner.entry(owner_id).or_insert(0.0);
+            if msg_at > *entry {
+                *entry = msg_at;
+            }
+        }
+    }
+
+    let mut parents = BTreeMap::new();
+    let mut team_inputs = Vec::new();
+    let mut mine_inputs = Vec::new();
+    let mut scope_hidden_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for s in &catalog.sessions {
+        if !is_visible(s) {
+            continue;
+        }
+        let parent_id = resolve_status_view_parent_id(s, &by_id, is_visible);
+        if let Some(ref pid) = parent_id {
+            parents.insert(s.id.clone(), pid.clone());
+        }
+
+        let live_banner = crate::session::resolve_session_presence_banner(
+            ctx.presence_entries
+                .iter()
+                .map(|(k, v)| (k.as_str(), Some(v))),
+            &s.id,
+            ctx.now_ms,
+        );
+        let eff_status = live_banner
+            .as_ref()
+            .map(|b| b.status_type.as_str())
+            .unwrap_or(s.status.as_str());
+        let is_waiting_permission = matches!(eff_status, "requestPermission" | "waiting");
+        let is_working = matches!(eff_status, "running" | "initializing");
+
+        let last_msg = s.last_message_at.as_ref().and_then(|n| n.as_f64());
+        let tab_max = tab_max_by_owner.get(&s.id).copied();
+        let activity_at = match (last_msg, tab_max) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => parse_session_created_ms(&s.created_at),
+        };
+        let unread_message_at = match &s.unread_message_at {
+            Some(None) => Some(None),
+            Some(Some(n)) => Some(n.as_f64()),
+            None => None,
+        };
+        let is_mine = ctx
+            .current_user_id
+            .is_none_or(|uid| s.user_id.as_deref().is_none_or(|owner| owner == uid));
+
+        let row_input = StatusViewSessionInput {
+            id: s.id.clone(),
+            title: s.title.clone(),
+            last_message_at: last_msg,
+            unread_message_at,
+            activity_at,
+            last_read_at: s.last_read_at.as_ref().and_then(|n| n.as_f64()),
+            is_pinned: s.pinned,
+            pin_section_id: s.pin_section_id.clone(),
+            order_key: s.order_key.clone(),
+            snoozed_until: s.snoozed_until.as_ref().and_then(|n| n.as_f64()),
+            settled_at: s.settled_at.as_ref().and_then(|n| n.as_f64()),
+            focus_restored_at: s.focus_restored_at.as_ref().and_then(|n| n.as_f64()),
+            opened_by_id: parent_id,
+            is_working,
+            is_waiting_permission,
+            can_manage: ctx.can_manage_workspace && (is_mine || !s.project_id.contains(":local:")),
+            can_prefer: ctx.can_prefer,
+        };
+        if is_mine {
+            mine_inputs.push(row_input.clone());
+        } else if row_input.is_pinned {
+            let key = row_input.pin_section_id.clone().unwrap_or_default();
+            *scope_hidden_counts.entry(key).or_insert(0) += 1;
+        }
+        team_inputs.push(row_input);
+    }
+
+    let can_manage_sections = ctx.can_manage_workspace && ctx.sections_loaded;
+    let mine = build_status_view_layout_for_scope(
+        &mine_inputs,
+        sections,
+        ctx.sections_loaded,
+        can_manage_sections,
+        &scope_hidden_counts,
+        now_ms,
+    );
+    let empty_hidden = BTreeMap::new();
+    let team = build_status_view_layout_for_scope(
+        &team_inputs,
+        sections,
+        ctx.sections_loaded,
+        can_manage_sections,
+        &empty_hidden,
+        now_ms,
+    );
+
+    CatalogStatusView {
+        mine,
+        team,
+        now_ms,
+        sections_loaded: ctx.sections_loaded,
+        parents: Some(parents),
     }
 }
 

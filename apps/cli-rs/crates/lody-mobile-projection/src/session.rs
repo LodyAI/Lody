@@ -428,14 +428,40 @@ pub struct SessionProjectionOutput {
 
 /// Parses a `SessionLiveStatusBanner` matching `SessionLiveStatus.parse` in Swift.
 pub fn parse_live_session_status(raw: Option<&Value>) -> Option<SessionLiveStatusBanner> {
-    let map = raw?.as_object()?;
-    let status_type = trimmed_non_empty(map.get("type"))?;
+    let status_type;
+    let mut stage = None;
+    let mut detail = None;
+    let mut phase = None;
+    let mut activity = None;
+    match raw {
+        Some(Value::Object(map)) => {
+            let raw_type = trimmed_non_empty(map.get("type"))?;
+            status_type = match raw_type.as_str() {
+                "idle" => return None,
+                "waiting" => "requestPermission".to_string(),
+                _ => raw_type,
+            };
+            stage = trimmed_non_empty(map.get("stage"));
+            detail = trimmed_non_empty(map.get("detail"));
+            phase = trimmed_non_empty(map.get("phase"));
+            activity = trimmed_non_empty(map.get("activity"));
+        }
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            status_type = match trimmed {
+                "" | "idle" => return None,
+                "waiting" => "requestPermission".to_string(),
+                other => other.to_string(),
+            };
+        }
+        _ => return None,
+    }
     Some(SessionLiveStatusBanner {
         status_type,
-        stage: trimmed_non_empty(map.get("stage")),
-        detail: trimmed_non_empty(map.get("detail")),
-        phase: trimmed_non_empty(map.get("phase")),
-        activity: trimmed_non_empty(map.get("activity")),
+        stage,
+        detail,
+        phase,
+        activity,
     })
 }
 
@@ -815,9 +841,17 @@ pub fn project_session_snapshot(
         });
 
     let live_status = parse_live_session_status(input.presence_live_status)
-        .or_else(|| parse_live_session_status(session_map.and_then(|s| s.get("liveStatus"))))
         .or_else(|| {
-            parse_live_session_status(input.session_meta.and_then(|r| r.get("liveStatus")))
+            parse_live_session_status(
+                session_map.and_then(|s| s.get("status").or_else(|| s.get("liveStatus"))),
+            )
+        })
+        .or_else(|| {
+            parse_live_session_status(
+                input
+                    .session_meta
+                    .and_then(|r| r.get("status").or_else(|| r.get("liveStatus"))),
+            )
         });
 
     let working = session_is_working(&merged_raw, &raw_mq);
@@ -1387,14 +1421,15 @@ pub fn has_fresh_pending_user_turn_activation(
     }
 }
 
-/// Parses fresh `session` presence status (`running` / `initializing` / `waiting`) from raw
-/// ephemeral presence records matching `sessionPresenceDetail` in `machine-presence.ts`.
-pub fn resolve_session_presence_detail<'a>(
+/// Parses fresh `session` presence banner (`running` / `initializing` / `requestPermission`,
+/// preserving `stage`/`detail`/`phase`/`activity`) from raw ephemeral presence records.
+/// Supports both object form (`{ type, stage?, detail?, phase?, activity? }`) and legacy strings.
+pub fn resolve_session_presence_banner<'a>(
     entries: impl IntoIterator<Item = (&'a str, Option<&'a Value>)>,
     session_id: &str,
     now_ms: u64,
-) -> Option<SessionLiveDetail> {
-    let mut best: Option<(i64, SessionLiveDetail)> = None;
+) -> Option<SessionLiveStatusBanner> {
+    let mut best: Option<(i64, SessionLiveStatusBanner)> = None;
     for (_key, raw_value) in entries {
         let Some(entry) = raw_value.and_then(Value::as_object) else {
             continue;
@@ -1415,17 +1450,39 @@ pub fn resolve_session_presence_detail<'a>(
         if (now_ms as i64) - updated_i64 > SESSION_PRESENCE_TTL_MS {
             continue;
         }
-        let detail = match entry.get("status").and_then(Value::as_str) {
-            Some("running") => SessionLiveDetail::Running,
-            Some("initializing") => SessionLiveDetail::Initializing,
-            Some("waiting") => SessionLiveDetail::Waiting,
-            _ => continue,
+        let Some(banner) = parse_live_session_status(entry.get("status")) else {
+            continue;
         };
-        if best.is_none_or(|(prev_ts, _)| updated_i64 >= prev_ts) {
-            best = Some((updated_i64, detail));
+        if !matches!(
+            banner.status_type.as_str(),
+            "running" | "initializing" | "requestPermission"
+        ) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(prev_ts, _)| updated_i64 >= *prev_ts)
+        {
+            best = Some((updated_i64, banner));
         }
     }
-    best.map(|(_, detail)| detail)
+    best.map(|(_, banner)| banner)
+}
+
+/// Parses fresh `session` presence status (`running` / `initializing` / `waiting`) from raw
+/// ephemeral presence records matching `sessionPresenceDetail` in `machine-presence.ts`.
+pub fn resolve_session_presence_detail<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a Value>)>,
+    session_id: &str,
+    now_ms: u64,
+) -> Option<SessionLiveDetail> {
+    let banner = resolve_session_presence_banner(entries, session_id, now_ms)?;
+    match banner.status_type.as_str() {
+        "running" => Some(SessionLiveDetail::Running),
+        "initializing" => Some(SessionLiveDetail::Initializing),
+        "requestPermission" | "waiting" => Some(SessionLiveDetail::Waiting),
+        _ => None,
+    }
 }
 
 /// Pure classifier matching `inspectBoundSessionLiveStatus` in `session-live-status.ts`.
@@ -1509,7 +1566,7 @@ pub fn inspect_session_live_status(
 
 /// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.fff)Z`) into epoch milliseconds
 /// without pulling in external date/time crates (since `lody-mobile-projection` is pure).
-fn parse_iso8601_epoch_ms(s: &str) -> Option<f64> {
+pub(crate) fn parse_iso8601_epoch_ms(s: &str) -> Option<f64> {
     let trimmed = s.trim();
     let core = trimmed.strip_suffix('Z')?;
     let (date_part, time_part) = core.split_once('T')?;

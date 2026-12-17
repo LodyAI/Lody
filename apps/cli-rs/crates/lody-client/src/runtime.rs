@@ -271,12 +271,12 @@ impl RuntimeRpcMethod {
             | Self::ReadFileChunk
             | Self::FileDiff
             | Self::WorkspaceChanges
+            | Self::RestoreSessions
             | Self::TurnDiff => RuntimeRpcAccessClass::ReadOnly,
 
             Self::RenameSession
             | Self::ArchiveSession
             | Self::DeleteSession
-            | Self::RestoreSessions
             | Self::PinSession
             | Self::MarkSessionRead
             | Self::MarkSessionUnread
@@ -931,6 +931,7 @@ impl LodyClientRuntime {
         } else {
             WorkspaceRolePolicy::ReadWrite
         });
+        self.catalog_sync.set_read_only_all(read_only);
     }
 
     /// Returns whether write operations are blocked by a read-only workspace role.
@@ -1260,8 +1261,9 @@ impl LodyClientRuntime {
         };
         let (sync_url, auth_token) = match minted {
             Ok((tok, host_tok_opt)) => {
-                let url = if tok.sync_url.trim().is_empty() {
-                    configured_sync_url.as_str().to_string()
+                let configured = configured_sync_url.as_str().trim();
+                let url = if !configured.is_empty() {
+                    configured.to_string()
                 } else {
                     tok.sync_url
                 };
@@ -1408,6 +1410,7 @@ impl LodyClientRuntime {
         let cat_coord =
             self.catalog_sync
                 .attach_workspace(workspace_id, ns.clone(), remote_configured);
+        cat_coord.set_scope_context(self.resolved_user_id().await, self.workspace_read_only());
         drop(self.session_sync.ensure_workspace(
             workspace_id,
             ns,
@@ -1765,7 +1768,7 @@ mod tests {
 
         assert_eq!(
             RuntimeRpcMethod::RestoreSessions.access_class(&json!({})),
-            RuntimeRpcAccessClass::WorkspaceWrite
+            RuntimeRpcAccessClass::ReadOnly
         );
         assert_eq!(
             RuntimeRpcMethod::PromptShortcuts.access_class(&json!({ "action": "save" })),
@@ -1838,7 +1841,6 @@ mod tests {
                     "renameSession",
                     json!({ "workspaceId": "ws-1", "sessionId": "s1", "title": "x" }),
                 ),
-                ("restoreSessions", json!({ "workspaceId": "ws-1" })),
                 (
                     "promptShortcuts",
                     json!({ "workspaceId": "ws-1", "action": "save" }),
