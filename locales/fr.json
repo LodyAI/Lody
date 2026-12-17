@@ -1007,6 +1007,7 @@
   "archive.multiSelect.selected": "{{count}} sélectionné(s)",
   "archive.restore": "Restaurer la session",
   "archive.restoreFailed": "Échec de la restauration de la conversation.",
+  "archive.restoreInputCleanupPending": "Les messages en file d'attente avant l'archivage n'ont pas encore pu être annulés. Réessayez de restaurer dans un instant.",
   "archive.route.loadingDescription": "Préparation des sessions archivées.",
   "archive.search": "Rechercher dans les archives",
   "archive.searchPlaceholder": "Rechercher des sessions archivées…",
