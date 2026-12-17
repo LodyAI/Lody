@@ -129,6 +129,7 @@ export * from './today-rich-node';
 export * from './today-markdown';
 export * from './today-table';
 export * from './today-redirects';
+export * from './today-asset-client';
 export * from './task-index';
 export * from './pr-prompts';
 export * from './preview-comment-mutation';

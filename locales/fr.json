@@ -8665,5 +8665,16 @@
   "today.turnInto.table": "Tableau",
   "today.code.plainText": "Texte brut",
   "today.code.language": "Langage du code",
-  "today.code.languageSearch": "Langage"
+  "today.code.languageSearch": "Langage",
+  "today.image.open": "Ouvrir l’image",
+  "today.image.storedOn": "Stockée sur {{machine}}",
+  "today.image.anotherMachine": "une autre machine",
+  "today.image.unavailable": "Image indisponible",
+  "today.image.expand": "Développer",
+  "today.image.collapse": "Réduire",
+  "today.image.add": "Ajouter une image…",
+  "today.image.remove": "Retirer l’image",
+  "today.image.tooLarge": "Les images doivent faire 10 Mo au maximum",
+  "today.image.unsupported": "Seules les images PNG, JPEG, WebP et GIF peuvent être ajoutées",
+  "today.image.uploadFailed": "Impossible d’ajouter l’image"
 }

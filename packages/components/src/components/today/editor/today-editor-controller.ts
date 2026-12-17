@@ -37,6 +37,7 @@ import {
   type TodayMentionTarget,
   type TodayNodeId,
   type TodayTableEdit,
+  type TodayImageRef,
 } from '@lody/shared';
 import { buildTodayWebUrl, parseTodayLink, type TodayLink } from '@lody/shared/session-link';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
@@ -86,12 +87,20 @@ import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
 import { openTodayDeepLink } from '@/lib/session-deep-link';
+import { uploadTodayImage, type TodayImageEnvironment } from '../today-image-assets';
+
 import {
   paintTodayLinks,
   todayLinkAtPoint,
   todayLinkRanges,
   type TodayLinkRange,
 } from './link-highlights';
+
+/** Image files on a clipboard or drop, in order. */
+export function todayImageFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return [];
+  return Array.from(data.files ?? []).filter((file) => file.type.startsWith('image/'));
+}
 
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
@@ -259,6 +268,13 @@ export class TodayEditorController {
    * host) or `lody://` links (local-only workspaces).
    */
   webLinks = false;
+  /** Where images of this surface are stored (set by the host); null disables inserting. */
+  imageEnv: TodayImageEnvironment | null = null;
+  /** Reports an image that could not be inserted (set by the host). */
+  onImageError: ((error: unknown) => void) | null = null;
+  /** Stores one picked image and returns its ref (replaced in tests). */
+  uploadImage: (env: TodayImageEnvironment, file: Blob) => Promise<TodayImageRef> =
+    uploadTodayImage;
   private pendingCaret: CaretTarget = 'end';
   private root: HTMLElement | null = null;
   private binding: { dispose(): void } | null = null;
@@ -1058,6 +1074,18 @@ export class TodayEditorController {
     if (located && target) this.dropAt(located.store, target, null, sessionId);
   }
 
+  /** Image files dropped on a day: into the row under the pointer, else the page's end. */
+  dropImages(files: readonly File[], x: number, y: number) {
+    const located = this.dayAt(x, y);
+    if (!located) return;
+    const stack = this.surface?.ownerDocument.elementsFromPoint?.(x, y) ?? [];
+    const row = stack
+      .map((element) => element.closest('[data-today-node]'))
+      .find((element) => element && located.day.contains(element));
+    const nodeId = row?.getAttribute('data-today-node') as TodayNodeId | null | undefined;
+    void this.insertImages(located.store, nodeId ?? null, files);
+  }
+
   private projectExternal(x: number, y: number) {
     const located = this.dayAt(x, y);
     const previewOffsetX = getInFlightSessionMentionPreviewOffsetX();
@@ -1475,6 +1503,13 @@ export class TodayEditorController {
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
     const selection = this.selection;
+    const images = todayImageFiles(event.clipboardData);
+    if (selection && images.length > 0 && this.imageEnv) {
+      event.preventDefault();
+      const after = topLevelSelection(this.rowsOf(selection.store), selection.ids).at(-1);
+      void this.insertImages(selection.store, after ?? null, images);
+      return true;
+    }
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
     const fragments =
       event.clipboardData && this.readPastedFragments(event.clipboardData, plainLinkPaste);
@@ -1634,6 +1669,12 @@ export class TodayEditorController {
     const active = this.active;
     if (!active || !event || !('clipboardData' in event) || !event.clipboardData) return false;
     const data = event.clipboardData;
+    const images = todayImageFiles(data);
+    if (images.length > 0 && this.imageEnv) {
+      event.preventDefault();
+      void this.insertImages(active.store, active.nodeId, images);
+      return true;
+    }
     const structured = data.getData(TODAY_CLIPBOARD_MIME);
     const text = data.getData('text/plain');
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
@@ -2150,6 +2191,60 @@ export class TodayEditorController {
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(lang) })
     );
+  }
+
+  /**
+   * Upload picked, pasted or dropped images, then place them as one undo step:
+   * the first fills an empty `nodeId`, the rest (or all) become siblings after
+   * it. A node is written only once its bytes are stored; nothing is inlined.
+   */
+  async insertImages(
+    store: TodayPageStore,
+    nodeId: TodayNodeId | null,
+    files: readonly Blob[]
+  ): Promise<void> {
+    const env = this.imageEnv;
+    if (!env) return;
+    const refs: TodayImageRef[] = [];
+    for (const file of files) {
+      try {
+        refs.push(await this.uploadImage(env, file));
+      } catch (error) {
+        this.onImageError?.(error);
+      }
+    }
+    if (refs.length === 0) return;
+    const outline = store.outline;
+    const target = nodeId ? outline.getNode(nodeId) : undefined;
+    // The page may have closed while uploading; the stored assets stay unreferenced.
+    if (this.days.get(store.date) !== store) return;
+    this.apply(
+      store,
+      store.undo.structural(() => {
+        // One commit: the first image fills an empty node, the rest follow it.
+        const fragments = refs.map((image) => ({ text: '', image, children: [] }));
+        return outline.paste(
+          target ? { kind: 'text', nodeId: target.id, offset: 0 } : { kind: 'page-end' },
+          fragments
+        );
+      })
+    );
+  }
+
+  /** Resize or (with `undefined`) remove a node's image as one undo step. */
+  setNodeImageSize(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    size: { displayWidth: number; displayHeight?: number } | undefined
+  ) {
+    const image = store.outline.getNode(nodeId)?.image;
+    if (!image) return;
+    const { displayWidth: _width, displayHeight: _height, ...rest } = image;
+    store.undo.structural(() => store.outline.setImage(nodeId, size ? { ...rest, ...size } : rest));
+  }
+
+  removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {
+    store.undo.structural(() => store.outline.setImage(nodeId, undefined));
   }
 
   /** Turn a node into a code block or back into text, keeping its text, as one undo step. */

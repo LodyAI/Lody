@@ -1366,11 +1366,12 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       const text = textOf(node);
       if (!text) return null;
       const [head, ...rest] = fragments as [TodayFragment, ...TodayFragment[]];
-      if (fragments.some((fragment) => fragment.block)) {
-        // A code block or table is a node of its own: it fills an empty text
-        // node, and otherwise follows the node the caret is in.
+      if (fragments.some((fragment) => fragment.block || fragment.image)) {
+        // A code block, table or image is a node of its own: it fills an empty
+        // text node, and otherwise follows the node the caret is in.
+        const current = blockAndImageOf(node);
         const emptyText =
-          text.length === 0 && childrenOf(node).length === 0 && !blockAndImageOf(node).block;
+          text.length === 0 && childrenOf(node).length === 0 && !current.block && !current.image;
         if (!emptyText) return insertAll(node.parent(), indexOf(node) + 1);
         insertTodayRich(text, 0, head);
         if (head.block) writeBlock(node, head.block);

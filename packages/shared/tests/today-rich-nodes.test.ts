@@ -4,8 +4,12 @@ import { LoroDoc } from 'loro-crdt';
 import { describe, expect, it } from 'vitest';
 import {
   TODAY_IMAGE_MAX_BYTES,
+  TodayAssetError,
   createTodayAssetId,
   followTodayRedirects,
+  downloadTodayAsset,
+  uploadTodayAsset,
+  type TodayAssetTransport,
   isTodayAssetId,
   looksLikeTodayMarkdown,
   openTodayOutline,
@@ -127,6 +131,33 @@ describe('Today rich nodes pasted into a node and copied out', () => {
       ['let a', 'code'],
     ]);
     expect(focus).toEqual({ nodeId: rows[1]!.id, offset: 'end' });
+  });
+
+  it('keeps pasted images on their own nodes: the first fills an empty node', () => {
+    const outline = openTodayOutline(new LoroDoc());
+    outline.insertFirst('');
+    const [empty] = outline.getAllNodes();
+    const pictures = [image(), image({ assetId: createTodayAssetId(9) })];
+    outline.paste(
+      { kind: 'text', nodeId: empty!.id, offset: 0 },
+      pictures.map((picture) => ({ text: '', image: picture, children: [] }))
+    );
+    expect(outline.getAllNodes().map((row) => [row.id === empty!.id, row.image?.assetId])).toEqual([
+      [true, pictures[0]!.assetId],
+      [false, pictures[1]!.assetId],
+    ]);
+
+    // A node that already holds an image or text is never overwritten.
+    const [first] = outline.getAllNodes();
+    const third = image({ assetId: createTodayAssetId(10) });
+    outline.paste({ kind: 'text', nodeId: first!.id, offset: 0 }, [
+      { text: '', image: third, children: [] },
+    ]);
+    expect(outline.getAllNodes().map((row) => row.image?.assetId)).toEqual([
+      pictures[0]!.assetId,
+      third.assetId,
+      pictures[1]!.assetId,
+    ]);
   });
 
   it('copies code and tables as Markdown blocks under their bullets', () => {
@@ -403,5 +434,142 @@ describe('Today Web URLs', () => {
     expect(
       parseTodayWebUrl(url.replace('https://lody.ai', 'https://staging.lody.ai'))
     ).not.toBeNull();
+  });
+});
+
+describe('Today image asset transfer', () => {
+  const workspaceId = 'ws_today_assets';
+  const memoryTransport = () => {
+    const plain = new Map<string, Uint8Array>();
+    const chunks = new Map<string, Uint8Array>();
+    const body = (bytes: Uint8Array | undefined) =>
+      bytes
+        ? new Response(bytes.slice() as Uint8Array<ArrayBuffer>)
+        : new Response(null, { status: 404 });
+    const transport: TodayAssetTransport = {
+      upload: async ({ workspaceId: ws, assetId, bytes }) => {
+        plain.set(`${ws}/${assetId}`, bytes.slice());
+      },
+      download: async ({ workspaceId: ws, assetId }) => body(plain.get(`${ws}/${assetId}`)),
+      putChunk: async ({ workspaceId: ws, assetId, index, bytes }) => {
+        chunks.set(`${ws}/${assetId}/${index}`, bytes.slice());
+      },
+      getChunk: async ({ workspaceId: ws, assetId, index }) =>
+        body(chunks.get(`${ws}/${assetId}/${index}`)),
+    };
+    return { transport, plain, chunks };
+  };
+  const source = (length: number) => Uint8Array.from({ length }, (_, i) => (i * 7) % 251);
+
+  it('round trips an encrypted image across chunks without plaintext or key in the transport', async () => {
+    const { transport, plain, chunks } = memoryTransport();
+    const assetId = createTodayAssetId(1);
+    const bytes = source(4 * 1024 * 1024 + 9);
+    const { encryption } = await uploadTodayAsset({
+      transport,
+      workspaceId,
+      assetId,
+      mime: 'image/png',
+      bytes,
+      encrypted: true,
+    });
+    expect(plain.size).toBe(0);
+    expect([...chunks.keys()]).toEqual([
+      `${workspaceId}/${assetId}/0`,
+      `${workspaceId}/${assetId}/1`,
+    ]);
+    const manifest = JSON.parse(encryption!) as { key: string };
+    for (const chunk of chunks.values())
+      expect(Buffer.from(chunk).includes(Buffer.from(manifest.key))).toBe(false);
+    const ref = { assetId, mime: 'image/png' as const, bytes: bytes.length, encryption };
+    const read = await downloadTodayAsset({ transport, workspaceId, image: ref });
+    expect(Buffer.from(read).equals(Buffer.from(bytes))).toBe(true);
+  });
+
+  it('binds encrypted chunks to the workspace and asset id', async () => {
+    const { transport, chunks } = memoryTransport();
+    const assetId = createTodayAssetId(2);
+    const other = createTodayAssetId(3);
+    const bytes = source(100);
+    const { encryption } = await uploadTodayAsset({
+      transport,
+      workspaceId,
+      assetId,
+      mime: 'image/webp',
+      bytes,
+      encrypted: true,
+    });
+    // The same ciphertext served under another asset or workspace never decrypts.
+    chunks.set(`${workspaceId}/${other}/0`, chunks.get(`${workspaceId}/${assetId}/0`)!);
+    chunks.set(`ws_other/${assetId}/0`, chunks.get(`${workspaceId}/${assetId}/0`)!);
+    const manifest = JSON.parse(encryption!) as Record<string, unknown>;
+    const moved = JSON.stringify({ ...manifest, fileName: other });
+    await expect(
+      downloadTodayAsset({
+        transport,
+        workspaceId,
+        image: { assetId: other, mime: 'image/webp', bytes: 100, encryption: moved },
+      })
+    ).rejects.toThrow();
+    await expect(
+      downloadTodayAsset({
+        transport,
+        workspaceId: 'ws_other',
+        image: { assetId, mime: 'image/webp', bytes: 100, encryption },
+      })
+    ).rejects.toThrow();
+  });
+
+  it('refuses images over 10 MB before any transfer, and rejects a manifest that disagrees with its ref', async () => {
+    const { transport, plain } = memoryTransport();
+    const assetId = createTodayAssetId(4);
+    await expect(
+      uploadTodayAsset({
+        transport,
+        workspaceId,
+        assetId,
+        mime: 'image/png',
+        bytes: new Uint8Array(TODAY_IMAGE_MAX_BYTES + 1),
+        encrypted: false,
+      })
+    ).rejects.toMatchObject({ reason: 'too-large' });
+    expect(plain.size).toBe(0);
+    const { encryption } = await uploadTodayAsset({
+      transport,
+      workspaceId,
+      assetId,
+      mime: 'image/png',
+      bytes: source(10),
+      encrypted: true,
+    });
+    await expect(
+      downloadTodayAsset({
+        transport,
+        workspaceId,
+        image: { assetId, mime: 'image/jpeg', bytes: 10, encryption },
+      })
+    ).rejects.toBeInstanceOf(TodayAssetError);
+  });
+
+  it('reads a plaintext asset back as uploaded', async () => {
+    const { transport } = memoryTransport();
+    const assetId = createTodayAssetId(5);
+    const bytes = source(64);
+    expect(
+      await uploadTodayAsset({
+        transport,
+        workspaceId,
+        assetId,
+        mime: 'image/gif',
+        bytes,
+        encrypted: false,
+      })
+    ).toEqual({});
+    const read = await downloadTodayAsset({
+      transport,
+      workspaceId,
+      image: { assetId, mime: 'image/gif', bytes: 64 },
+    });
+    expect([...read]).toEqual([...bytes]);
   });
 });

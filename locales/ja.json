@@ -8665,5 +8665,16 @@
   "today.turnInto.table": "表",
   "today.code.plainText": "プレーンテキスト",
   "today.code.language": "コードの言語",
-  "today.code.languageSearch": "言語"
+  "today.code.languageSearch": "言語",
+  "today.image.open": "画像を開く",
+  "today.image.storedOn": "{{machine}} に保存",
+  "today.image.anotherMachine": "別のマシン",
+  "today.image.unavailable": "画像を表示できません",
+  "today.image.expand": "展開",
+  "today.image.collapse": "折りたたむ",
+  "today.image.add": "画像を追加…",
+  "today.image.remove": "画像を削除",
+  "today.image.tooLarge": "画像は 10 MB 以下にしてください",
+  "today.image.unsupported": "追加できるのは PNG、JPEG、WebP、GIF 画像のみです",
+  "today.image.uploadFailed": "画像を追加できませんでした"
 }

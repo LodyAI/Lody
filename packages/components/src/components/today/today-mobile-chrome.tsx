@@ -22,6 +22,8 @@ import {
   IndentIncrease,
   KeyboardOff,
   Link2,
+  ImageOff,
+  ImagePlus,
   ListChecks,
   Mail,
   MailOpen,
@@ -38,6 +40,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
+import { pickTodayImageFiles } from './today-image-assets';
 import {
   TODAY_MENTION_CHAR,
   getServerNow,
@@ -1369,6 +1372,31 @@ export function TodayMobileNodeMenuSheet(props: {
               controller.beginMultiSelect(store, [nodeId]);
             },
           },
+        ]
+      : []),
+    ...(controller.imageEnv && !node.block
+      ? [
+          node.image
+            ? {
+                id: 'remove-image',
+                icon: <ImageOff size={16} />,
+                label: t('today.image.remove', 'Remove image'),
+                onClick: () => {
+                  close(false);
+                  controller.removeNodeImage(store, nodeId);
+                },
+              }
+            : {
+                id: 'add-image',
+                icon: <ImagePlus size={16} />,
+                label: t('today.image.add', 'Add image…'),
+                onClick: () => {
+                  close(false);
+                  void pickTodayImageFiles().then((files) =>
+                    controller.insertImages(store, nodeId, files)
+                  );
+                },
+              },
         ]
       : []),
     {

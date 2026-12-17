@@ -8665,5 +8665,16 @@
   "today.turnInto.table": "表格",
   "today.code.plainText": "純文字",
   "today.code.language": "程式語言",
-  "today.code.languageSearch": "語言"
+  "today.code.languageSearch": "語言",
+  "today.image.open": "開啟圖片",
+  "today.image.storedOn": "儲存在 {{machine}}",
+  "today.image.anotherMachine": "另一台機器",
+  "today.image.unavailable": "圖片無法使用",
+  "today.image.expand": "展開",
+  "today.image.collapse": "收合",
+  "today.image.add": "新增圖片…",
+  "today.image.remove": "移除圖片",
+  "today.image.tooLarge": "圖片不能超過 10 MB",
+  "today.image.unsupported": "只能新增 PNG、JPEG、WebP 和 GIF 圖片",
+  "today.image.uploadFailed": "無法新增圖片"
 }

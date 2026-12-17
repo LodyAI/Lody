@@ -8661,5 +8661,16 @@
   "today.turnInto.table": "表格",
   "today.code.plainText": "纯文本",
   "today.code.language": "代码语言",
-  "today.code.languageSearch": "语言"
+  "today.code.languageSearch": "语言",
+  "today.image.open": "打开图片",
+  "today.image.storedOn": "存储在 {{machine}}",
+  "today.image.anotherMachine": "另一台机器",
+  "today.image.unavailable": "图片不可用",
+  "today.image.expand": "展开",
+  "today.image.collapse": "收起",
+  "today.image.add": "添加图片…",
+  "today.image.remove": "移除图片",
+  "today.image.tooLarge": "图片不能超过 10 MB",
+  "today.image.unsupported": "只能添加 PNG、JPEG、WebP 和 GIF 图片",
+  "today.image.uploadFailed": "无法添加图片"
 }

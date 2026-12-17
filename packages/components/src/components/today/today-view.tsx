@@ -7,6 +7,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  ImageOff,
+  ImagePlus,
   Copy,
   Link2,
   Maximize2,
@@ -70,7 +72,8 @@ import {
 } from '@/ui/window-drag-region';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
-import { runtimeAtom } from '@/atoms/runtime';
+import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useGlobalShortcuts } from '@/hooks/use-global-shortcuts';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
@@ -90,7 +93,15 @@ import {
 } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
 import { TodayEditorContext } from './editor/today-editor-context';
-import { TodayEditorController } from './editor/today-editor-controller';
+import { TodayEditorController, todayImageFiles } from './editor/today-editor-controller';
+import { pickTodayImageFiles } from './today-image-assets';
+
+/** A drag that carries files whose type is an image (names are unknown until drop). */
+const hasDraggedImageFiles = (data: DataTransfer | null) =>
+  !!data &&
+  Array.from(data.items ?? []).some(
+    (item) => item.kind === 'file' && item.type.startsWith('image/')
+  );
 import { TodayLiveSessionPicker } from './today-mention-picker';
 import { TodayMembersContext } from './today-members';
 import { TodayDaySection } from './today-day-section';
@@ -132,7 +143,7 @@ import {
 } from './today-mobile-chrome';
 import { buildConvertPrompt, todayMentionMarkdown } from './editor/block-selection';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
-import type { TodayNodeId } from '@lody/shared';
+import { TodayAssetError, type TodayNodeId } from '@lody/shared';
 import { buildDayStream, localTodayDate, todayDateToLocalDate } from './today-stream';
 import { TodayBreadcrumb, type TodayCrumb } from './today-breadcrumb';
 import { useTodayClock } from './use-today-clock';
@@ -385,6 +396,28 @@ export function TodayView(props: {
     created.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
     // Local-only workspaces have no Web address: their links stay `lody://`.
     created.webLinks = runtime?.cloudStreamsEnabled !== false;
+    created.imageEnv = workspaceId
+      ? {
+          workspaceId,
+          storage: runtime?.cloudStreamsEnabled === false ? 'local' : 'cloud',
+          encrypted: runtime?.contentMode === 'e2ee',
+          get localMachineId() {
+            return jotai.get(localMachineIdAtom);
+          },
+          token: () => jotai.get(authTokenAtom),
+          ...(runtime?.attachmentToken ? { attachmentToken: runtime.attachmentToken } : {}),
+        }
+      : null;
+    created.onImageError = (error) => {
+      const reason = error instanceof TodayAssetError ? error.reason : 'unavailable';
+      toast.error(
+        reason === 'too-large'
+          ? t('today.image.tooLarge', 'Images must be 10 MB or smaller')
+          : reason === 'unsupported-type'
+            ? t('today.image.unsupported', 'Only PNG, JPEG, WebP and GIF images can be added')
+            : t('today.image.uploadFailed', 'Could not add the image')
+      );
+    };
     created.mentionTitle = (mention) =>
       mention.kind === 'session'
         ? (jotai.get(sessionMetaAtomFamily(getSessionRoomId(mention.id as SessionId)))?.title ?? '')
@@ -966,6 +999,31 @@ function TodayNodeMenu(props: {
           ))}
         </Menu.Group>
         <Menu.Separator />
+        {controller.imageEnv && !node.block ? (
+          node.image ? (
+            <Menu.Item
+              icon={<ImageOff size={16} />}
+              onClick={() => {
+                controller.removeNodeImage(store, nodeId);
+                props.onClose(false);
+              }}
+            >
+              {t('today.image.remove', 'Remove image')}
+            </Menu.Item>
+          ) : (
+            <Menu.Item
+              icon={<ImagePlus size={16} />}
+              onClick={() => {
+                props.onClose(false);
+                void pickTodayImageFiles().then((files) =>
+                  controller.insertImages(store, nodeId, files)
+                );
+              }}
+            >
+              {t('today.image.add', 'Add image…')}
+            </Menu.Item>
+          )
+        ) : null}
         <Menu.Item
           icon={<MessageSquarePlus size={16} />}
           disabled={!canConvert}
@@ -1194,6 +1252,12 @@ export function TodayOutlineSurface(props: {
         controller?.attachSurface(element);
       }}
       onDragOverCapture={(event) => {
+        if (controller?.imageEnv && hasDraggedImageFiles(event.dataTransfer)) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = 'copy';
+          return;
+        }
         if (!controller || !hasAcceptableSessionMentionTransfer(event.dataTransfer)) return;
         // Captured so the node editor never inserts the dragged title as text.
         event.preventDefault();
@@ -1213,6 +1277,13 @@ export function TodayOutlineSurface(props: {
         }
       }}
       onDropCapture={(event) => {
+        const images = controller?.imageEnv ? todayImageFiles(event.dataTransfer) : [];
+        if (controller && images.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          controller.dropImages(images, event.clientX, event.clientY);
+          return;
+        }
         if (!controller || !hasAcceptableSessionMentionTransfer(event.dataTransfer)) return;
         event.preventDefault();
         event.stopPropagation();

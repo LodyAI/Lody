@@ -17,9 +17,12 @@ import {
   buildTodayLink,
   getTodayDocId,
   openTodayOutline,
+  createTodayAssetId,
   parseTodayPaste,
   type TodayDate,
+  type TodayImageRef,
 } from '@lody/shared';
+import { prepareTodayImage, seedTodayImage } from '@/components/today/today-image-assets';
 import { TodayEditorContext } from '@/components/today/editor/today-editor-context';
 import { TodayEditorController } from '@/components/today/editor/today-editor-controller';
 import { TodayDaySection } from '@/components/today/today-day-section';
@@ -30,6 +33,54 @@ const USER = 'demo-user';
 const TODAY = '2026-11-20' as TodayDate;
 const LINKS_DAY = '2026-11-19' as TodayDate;
 const RICH_DAY = '2026-11-17' as TodayDate;
+const IMAGES_DAY = '2026-11-16' as TodayDate;
+const STORY_WORKSPACE = 'ws';
+/** Synthetic pictures: a wide chart, a tall screenshot (collapsed at 480 px), one held elsewhere. */
+const STORY_IMAGES: (TodayImageRef & { hue: number })[] = [
+  {
+    assetId: createTodayAssetId(1, (b) => b.fill(1)),
+    transport: 'cloud',
+    mime: 'image/png',
+    bytes: 1,
+    width: 1200,
+    height: 600,
+    hue: 210,
+  },
+  {
+    assetId: createTodayAssetId(2, (b) => b.fill(2)),
+    transport: 'cloud',
+    mime: 'image/png',
+    bytes: 1,
+    width: 600,
+    height: 1400,
+    displayWidth: 320,
+    hue: 30,
+  },
+  {
+    assetId: createTodayAssetId(3, (b) => b.fill(3)),
+    transport: 'local',
+    machineId: 'other-mac',
+    mime: 'image/png',
+    bytes: 1,
+    width: 800,
+    height: 400,
+    hue: 140,
+  },
+];
+
+async function seedStoryImages() {
+  for (const image of STORY_IMAGES) {
+    if (image.transport !== 'cloud') continue;
+    const canvas = new OffscreenCanvas(image.width, image.height);
+    const context = canvas.getContext('2d')!;
+    const gradient = context.createLinearGradient(0, 0, image.width, image.height);
+    gradient.addColorStop(0, `hsl(${image.hue} 70% 60%)`);
+    gradient.addColorStop(1, `hsl(${image.hue + 60} 70% 35%)`);
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, image.width, image.height);
+    seedTodayImage(STORY_WORKSPACE, image, await canvas.convertToBlob({ type: 'image/png' }));
+  }
+}
 const LONG_CODE = Array.from({ length: 28 }, (_, index) => `  step(${index + 1});`).join('\n');
 const PAGES: Record<string, string> = {
   [getTodayDocId(USER, TODAY)]:
@@ -38,6 +89,7 @@ const PAGES: Record<string, string> = {
     'Ideas\n  Pin Today next to the sidebar\n  Drag nodes between days',
   [getTodayDocId(USER, LINKS_DAY)]:
     'Read https://lody.ai/docs before the review, then reply on the thread.\n看这个https://www.notion.so/help/links-and-backlinks，链接样式参考它\n  Talk to watch\n    https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Post to quote\n    https://x.com/jack/status/20',
+  [getTodayDocId(USER, IMAGES_DAY)]: 'Screens from the review',
   [getTodayDocId(USER, RICH_DAY)]: [
     '# Deploy notes',
     '',
@@ -91,6 +143,16 @@ function useDemoCache() {
             if (seed) {
               const outline = openTodayOutline(doc);
               outline.paste({ kind: 'page-start' }, parseTodayPaste(seed));
+              if (docId === getTodayDocId(USER, IMAGES_DAY)) {
+                outline.paste(
+                  { kind: 'page-end' },
+                  STORY_IMAGES.map(({ hue: _hue, ...image }, index) => ({
+                    text: ['Latency chart', 'Settings screenshot', ''][index]!,
+                    image,
+                    children: [],
+                  }))
+                );
+              }
               if (docId === getTodayDocId(USER, RICH_DAY)) {
                 // A link to the first node, as a pasted node link renders; the
                 // day still ends in a code block.
@@ -141,6 +203,28 @@ function DayStream(props: {
   useEffect(() => {
     const created = new TodayEditorController(cache);
     created.today = TODAY;
+    created.imageEnv = {
+      workspaceId: STORY_WORKSPACE,
+      storage: 'cloud',
+      encrypted: false,
+      localMachineId: 'this-mac',
+      token: () => null,
+    };
+    // No service here: a pasted or dropped image is compressed and kept in memory.
+    created.uploadImage = async (_env, file) => {
+      const prepared = await prepareTodayImage(file);
+      const image: TodayImageRef = {
+        assetId: createTodayAssetId(),
+        transport: 'cloud',
+        mime: prepared.mime,
+        bytes: prepared.blob.size,
+        width: prepared.width,
+        height: prepared.height,
+      };
+      seedTodayImage(STORY_WORKSPACE, image, prepared.blob);
+      return image;
+    };
+    void seedStoryImages();
     setController(created);
     return () => created.dispose();
   }, [cache]);
@@ -200,6 +284,11 @@ export const LinksAndEmbeds: StoryObj<typeof DayStream> = {
 /** Markdown pasted as structure: headings nest, a code block (one folded), a table, a node link. */
 export const CodeTablesAndNodeLinks: StoryObj<typeof DayStream> = {
   args: { dates: [RICH_DAY] },
+};
+
+/** Images under their text: fit to the column, a tall one collapsed, one stored on another machine. */
+export const Images: StoryObj<typeof DayStream> = {
+  args: { dates: [IMAGES_DAY] },
 };
 
 export const EmptyToday: StoryObj<typeof DayStream> = {

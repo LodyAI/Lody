@@ -4,6 +4,7 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import { TODAY_ASSET_ID_PATTERN, TODAY_IMAGE_MIME_TYPES } from './today-rich-node';
 import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
@@ -1907,6 +1908,42 @@ export const SessionImageResolveLocalResponseSchema = z
   })
   .strict();
 
+/** Local-only workspaces: the daemon keeps Today image bytes in its data dir. */
+export const TodayAssetStoreLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-store-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+    mime: z.enum(TODAY_IMAGE_MIME_TYPES),
+    // 10 MB as base64.
+    base64: z.string().min(1).max(13981016),
+  })
+  .strict();
+export const TodayAssetStoreLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-store-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+  })
+  .strict();
+export const TodayAssetResolveLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+  })
+  .strict();
+export const TodayAssetResolveLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+    path: SharedOptionalStringSchema,
+  })
+  .strict();
+
 export const SessionAttachmentPrepareRequestSchema = z
   .object({
     type: z.literal('session/attachment-prepare'),
@@ -2593,6 +2630,8 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalRequestSchema,
   SessionImagePrepareLocalRequestSchema,
   SessionImageResolveLocalRequestSchema,
+  TodayAssetStoreLocalRequestSchema,
+  TodayAssetResolveLocalRequestSchema,
   SessionAttachmentPrepareRequestSchema,
   SessionHistoryReadRequestSchema,
   SessionHistorySubscriptionRequestSchema,
@@ -2633,6 +2672,8 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalResponseSchema,
   SessionImagePrepareLocalResponseSchema,
   SessionImageResolveLocalResponseSchema,
+  TodayAssetStoreLocalResponseSchema,
+  TodayAssetResolveLocalResponseSchema,
   SessionAttachmentPrepareResponseSchema,
   SessionHistoryReadResponseSchema,
   SessionHistorySubscriptionResponseSchema,

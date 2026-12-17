@@ -8805,5 +8805,16 @@
   "today.turnInto.table": "Таблица",
   "today.code.plainText": "Обычный текст",
   "today.code.language": "Язык кода",
-  "today.code.languageSearch": "Язык"
+  "today.code.languageSearch": "Язык",
+  "today.image.open": "Открыть изображение",
+  "today.image.storedOn": "Хранится на {{machine}}",
+  "today.image.anotherMachine": "другой машине",
+  "today.image.unavailable": "Изображение недоступно",
+  "today.image.expand": "Развернуть",
+  "today.image.collapse": "Свернуть",
+  "today.image.add": "Добавить изображение…",
+  "today.image.remove": "Удалить изображение",
+  "today.image.tooLarge": "Изображение должно быть не больше 10 МБ",
+  "today.image.unsupported": "Можно добавлять только изображения PNG, JPEG, WebP и GIF",
+  "today.image.uploadFailed": "Не удалось добавить изображение"
 }

@@ -8662,5 +8662,16 @@
   "today.turnInto.table": "Table",
   "today.code.plainText": "Plain text",
   "today.code.language": "Code language",
-  "today.code.languageSearch": "Language"
+  "today.code.languageSearch": "Language",
+  "today.image.open": "Open image",
+  "today.image.storedOn": "Stored on {{machine}}",
+  "today.image.anotherMachine": "another machine",
+  "today.image.unavailable": "Image unavailable",
+  "today.image.expand": "Expand",
+  "today.image.collapse": "Collapse",
+  "today.image.add": "Add image…",
+  "today.image.remove": "Remove image",
+  "today.image.tooLarge": "Images must be 10 MB or smaller",
+  "today.image.unsupported": "Only PNG, JPEG, WebP and GIF images can be added",
+  "today.image.uploadFailed": "Could not add the image"
 }

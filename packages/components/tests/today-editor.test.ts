@@ -3562,3 +3562,177 @@ describe('Today code blocks and node links in the editor', () => {
     ctx.done();
   });
 });
+
+describe('Today images in the editor', () => {
+  async function mount(lines: string) {
+    const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
+    const { TodayEditorController } =
+      await import('../src/components/today/editor/today-editor-controller');
+    const { createTodayAssetId, getTodayDocId, parseTodayPasteText } = await import('@lody/shared');
+    const cache = createTodayPageStoreCache({
+      releaseDelayMs: 1000,
+      idleCap: 2,
+      setTimer: () => () => {},
+      retryDelayMs: () => 1000,
+      repo: {
+        openDoc: async () => ({ doc: new LoroDoc(), joinRoom: async () => null }),
+        isRegistered: async () => true,
+        upsertDocMeta: async () => {},
+        unloadDoc: async () => {},
+        observeDocs: () => ({ docIds: [], unsubscribe: () => {} }),
+      },
+    });
+    const date = '2026-12-17' as never;
+    const store = await cache.acquire(getTodayDocId('me', date));
+    if (lines) store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
+    const controller = new TodayEditorController(cache);
+    const unregister = controller.registerDay(date, store);
+    controller.imageEnv = {
+      workspaceId: 'ws1',
+      storage: 'cloud',
+      encrypted: false,
+      localMachineId: null,
+      token: () => 'token',
+    };
+    const failures: unknown[] = [];
+    controller.onImageError = (error) => failures.push(error);
+    let seq = 0;
+    controller.uploadImage = async (_env, file) => {
+      if (file.size === 0) throw new Error('rejected');
+      seq += 1;
+      return {
+        assetId: createTodayAssetId(seq),
+        transport: 'cloud',
+        mime: 'image/png',
+        bytes: file.size,
+        width: 800,
+        height: 600,
+      };
+    };
+    const rows = () => store.getSnapshot().visible;
+    const done = () => {
+      unregister();
+      controller.dispose();
+    };
+    return { store, controller, rows, failures, done };
+  }
+  const png = (size = 4) => new Blob([new Uint8Array(size)], { type: 'image/png' });
+
+  it('fills an empty node with the first image and adds the rest as siblings, as one undo step', async () => {
+    const ctx = await mount('Notes');
+    const [notes] = ctx.rows();
+    ctx.store.outline.paste({ kind: 'after', nodeId: notes!.id }, [{ text: '', children: [] }]);
+    const [, empty] = ctx.rows();
+    await ctx.controller.insertImages(ctx.store, empty!.id, [png(), png(), png(0)]);
+    const after = ctx.rows();
+    expect(after.map((row) => [row.text, !!row.image])).toEqual([
+      ['Notes', false],
+      ['', true],
+      ['', true],
+    ]);
+    expect(after[1]!.id).toBe(empty!.id);
+    expect(ctx.failures).toHaveLength(1);
+    ctx.store.undo.undo();
+    expect(ctx.rows().map((row) => !!row.image)).toEqual([false, false]);
+    ctx.done();
+  });
+
+  it('puts images after a node with text, and resizes then removes one as single undo steps', async () => {
+    const ctx = await mount('Notes');
+    const [notes] = ctx.rows();
+    await ctx.controller.insertImages(ctx.store, notes!.id, [png()]);
+    const [, imageRow] = ctx.rows();
+    expect(ctx.rows()[0]!.image).toBeUndefined();
+    expect(imageRow!.image).toMatchObject({ width: 800, height: 600 });
+    ctx.controller.setNodeImageSize(ctx.store, imageRow!.id, { displayWidth: 320 });
+    expect(ctx.store.outline.getNode(imageRow!.id)?.image).toMatchObject({ displayWidth: 320 });
+    ctx.controller.setNodeImageSize(ctx.store, imageRow!.id, {
+      displayWidth: 300,
+      displayHeight: 100,
+    });
+    ctx.store.undo.undo();
+    const back = ctx.store.outline.getNode(imageRow!.id)?.image;
+    expect(back?.displayWidth).toBe(320);
+    expect(back?.displayHeight).toBeUndefined();
+    ctx.controller.removeNodeImage(ctx.store, imageRow!.id);
+    expect(ctx.store.outline.getNode(imageRow!.id)?.image).toBeUndefined();
+    ctx.done();
+  });
+
+  it('writes nothing when the page closed while uploading', async () => {
+    const ctx = await mount('Notes');
+    const [notes] = ctx.rows();
+    const pending = ctx.controller.insertImages(ctx.store, notes!.id, [png()]);
+    ctx.done();
+    await pending;
+    expect(ctx.rows()).toHaveLength(1);
+  });
+});
+
+describe('Today image compression before upload', () => {
+  type Encode = { width: number; height: number; mime: string; quality: number };
+  /** Encoded size shrinks with quality and area; `webp: false` mimics a JPEG-only encoder. */
+  const codec = (source: { width: number; height: number; hasAlpha?: boolean }, webp = true) => {
+    const calls: Encode[] = [];
+    return {
+      calls,
+      measure: async () => source,
+      encode: async (_blob: Blob, target: Encode) => {
+        calls.push(target);
+        const type = target.mime === 'image/webp' && !webp ? 'image/png' : target.mime;
+        const size = Math.round(target.width * target.height * target.quality * 0.5);
+        return new Blob([new Uint8Array(size)], { type });
+      },
+    };
+  };
+  const file = (bytes: number, type = 'image/png') => new Blob([new Uint8Array(bytes)], { type });
+
+  it('uploads small images unchanged and rejects unsupported or oversize animated ones', async () => {
+    const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
+    const small = file(1000, 'image/jpeg');
+    const prepared = await prepareTodayImage(small, codec({ width: 800, height: 600 }));
+    expect(prepared).toEqual({ blob: small, mime: 'image/jpeg', width: 800, height: 600 });
+    await expect(
+      prepareTodayImage(file(10, 'image/svg+xml'), codec({ width: 1, height: 1 }))
+    ).rejects.toMatchObject({ reason: 'unsupported-type' });
+    await expect(
+      prepareTodayImage(file(10 * 1024 * 1024 + 1, 'image/gif'), codec({ width: 1, height: 1 }))
+    ).rejects.toMatchObject({ reason: 'too-large' });
+  });
+
+  it('re-encodes a large opaque image as WebP at the planned size, JPEG where WebP is unavailable', async () => {
+    const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
+    const big = file(6 * 1024 * 1024);
+    const webp = await prepareTodayImage(
+      big,
+      codec({ width: 6000, height: 3000, hasAlpha: false })
+    );
+    expect(webp).toMatchObject({ mime: 'image/webp', width: 4096, height: 2048 });
+    expect(webp.blob.size).toBeLessThanOrEqual(5 * 1024 * 1024);
+    const jpeg = await prepareTodayImage(
+      big,
+      codec({ width: 6000, height: 3000, hasAlpha: false }, false)
+    );
+    expect(jpeg.mime).toBe('image/jpeg');
+  });
+
+  it('keeps a translucent PNG when it fits, and otherwise steps quality to 0.6 before scaling', async () => {
+    const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
+    const alpha = codec({ width: 5000, height: 400, hasAlpha: true });
+    const kept = await prepareTodayImage(file(6 * 1024 * 1024), alpha);
+    // A long strip keeps its readable short side (§3 long screenshots).
+    expect(kept).toMatchObject({ mime: 'image/png', width: 5000, height: 400 });
+
+    const huge = codec({ width: 4096, height: 4096 });
+    const fitted = await prepareTodayImage(file(30 * 1024 * 1024, 'image/jpeg'), huge);
+    expect(fitted.blob.size).toBeLessThanOrEqual(5 * 1024 * 1024);
+    const steps = huge.calls.map((call) => [call.width, call.quality]);
+    expect(steps.slice(0, 4)).toEqual([
+      [4096, 0.85],
+      [4096, 0.75],
+      [4096, 0.65],
+      [3277, 0.65],
+    ]);
+    expect(fitted.width).toBeLessThan(4096);
+  });
+});
