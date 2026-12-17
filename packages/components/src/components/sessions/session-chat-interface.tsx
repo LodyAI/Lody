@@ -26,7 +26,11 @@ import { useLocalSessionContinuation } from './use-local-session-continuation';
 import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
 import { SessionContinuationTweaks } from './session-continuation-tweaks';
-import { AutoDeliveryDialog, SessionAutoDeliveryNote } from './session-auto-delivery';
+import {
+  AutoDeliveryDialog,
+  AutoDeliveryInfoBarSwitch,
+  SessionAutoDeliveryNote,
+} from './session-auto-delivery';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
@@ -403,6 +407,7 @@ import {
   type WorkspaceLocationKind,
 } from './session-info-chips';
 import {
+  resolveSessionInfoBarAutoDeliveryToggle,
   resolveSessionInfoBarGitHubActionIds,
   shouldDisableSessionInfoBarGitHubActionForHydration,
 } from './session-info-action-state';
@@ -2956,7 +2961,6 @@ export const SessionChatInterface = memo(
       isVisible
     );
     const continuationNow = useStableNow(10_000).getTime();
-    const canAutoDeliver = !!continuation.value && !continuation.value.autoDeliver;
     const [autoDeliveryDialogOpen, setAutoDeliveryDialogOpen] = useState(false);
     const autoDeliveryStatus = session.autoDelivery ?? null;
     const autoDeliveryActiveKey =
@@ -7292,7 +7296,6 @@ export const SessionChatInterface = memo(
         prQueuedForMerge: activePrQueuedForMerge,
         prAutoMergeEnabled: activePrAutoMergeEnabled,
         canEnableAutoMerge: activePrCanEnableAutoMerge,
-        canAutoDeliver,
       }).map((actionId) => {
         const disabledForHydration = shouldDisableSessionInfoBarGitHubActionForHydration(
           actionId,
@@ -7369,13 +7372,6 @@ export const SessionChatInterface = memo(
               onMerge: handleEnableAutoMerge,
               onSelectMethod: setPreferredPrMergeMethod,
             };
-          case 'auto-deliver':
-            return {
-              id: actionId,
-              label: t('sessions.autoDelivery.title', 'Auto delivery'),
-              onClick: () => setAutoDeliveryDialogOpen(true),
-              disabled: continuation.busy || continuation.settingsUnavailable,
-            };
           default: {
             const unsupportedActionId: never = actionId;
             throw new Error(`Unsupported Info Bar action: ${unsupportedActionId}`);
@@ -7387,9 +7383,6 @@ export const SessionChatInterface = memo(
       activePrCanEnableAutoMerge,
       activePrMergeQueueEnabled,
       activePrQueuedForMerge,
-      canAutoDeliver,
-      continuation.busy,
-      continuation.settingsUnavailable,
       canShowGitHubActions,
       hasHostedGitHub,
       handleCommitAndPush,
@@ -7419,6 +7412,20 @@ export const SessionChatInterface = memo(
       workspaceUnpushed,
       hasChanges,
     ]);
+    const autoDeliveryToggle = resolveSessionInfoBarAutoDeliveryToggle({
+      hasObservableRemote: canShowGitHubActions,
+      workspaceDirty,
+      workspaceUnpushed,
+      hasExistingPr,
+      prStatus: effectivePrStatus,
+      // While the owning machine is unreachable, the synced status line is the
+      // only evidence that delivery is on.
+      autoDeliveryOn: continuation.value
+        ? continuation.value.autoDeliver
+        : autoDeliveryStatus !== null && autoDeliveryStatus.state !== 'merged',
+      isEncryptedWorkspace: runtime?.contentMode === 'e2ee',
+      automationSettingsAvailable: !!continuation.value && !continuation.settingsUnavailable,
+    });
 
     // Bridge the "Resolve conflicts" action to the PR tab (a separate subtree).
     // It is offerable exactly when the info bar would show it, so both buttons
@@ -9084,6 +9091,18 @@ export const SessionChatInterface = memo(
                         onOpenAllChanges={onOpenAllChanges}
                         // Opener + every Session/Tab created here: the in-stream
                         // creation cards scroll away with the conversation.
+                        autoDelivery={
+                          autoDeliveryToggle ? (
+                            <AutoDeliveryInfoBarSwitch
+                              {...autoDeliveryToggle}
+                              busy={continuation.busy}
+                              onCheckedChange={(checked) => {
+                                if (checked) setAutoDeliveryDialogOpen(true);
+                                else void continuation.setAutoDeliver(false);
+                              }}
+                            />
+                          ) : undefined
+                        }
                         projectMembers={
                           sessionProjectRun && projectMemberRows.length > 0 ? (
                             <SessionProjectMembersChip

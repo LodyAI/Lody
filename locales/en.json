@@ -2921,6 +2921,7 @@
   "sessions.autoDelivery.start": "Start",
   "sessions.autoDelivery.turnOff": "Turn off",
   "sessions.autoDelivery.encryptedUnavailable": "Encrypted workspaces do not observe pull requests yet.",
+  "sessions.autoDelivery.machineUnreachable": "Connect to the machine running this conversation to change Auto delivery.",
   "sessions.autoDelivery.option.fixCi": "Fix CI",
   "sessions.autoDelivery.option.resolveConflicts": "Fix conflicts",
   "sessions.autoDelivery.option.merge": "Merge",

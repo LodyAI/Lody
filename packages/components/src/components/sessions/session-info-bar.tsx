@@ -106,6 +106,10 @@ export type SessionInfoBarProps = {
   /** Repositories of a multi-repository conversation: a plain cluster action
    *  with its own popover, placed before Related sessions; never staged. */
   projectMembers?: ReactNode;
+  /** The standing Auto delivery switch (`AutoDeliveryInfoBarSwitch`): a plain
+   *  cluster control after the preview actions, never staged and never in the
+   *  repository action menu. Pass it only when the switch applies. */
+  autoDelivery?: ReactNode;
   /** Open the session Browser panel. Renders a
    *  plain action chip in the cluster zone (no stage form). */
   onOpenBrowser?: () => void;
@@ -309,6 +313,7 @@ export function SessionInfoBar({
   onOpenAllChanges,
   relations,
   projectMembers,
+  autoDelivery,
   onOpenBrowser,
   onOpenIosSimulator,
   onOpenAndroidEmulator,
@@ -409,6 +414,7 @@ export function SessionInfoBar({
     onOpenBrowser ||
     onOpenIosSimulator ||
     onOpenAndroidEmulator ||
+    autoDelivery ||
     ambientSync ||
     privateAccessStatus
   );
@@ -506,7 +512,8 @@ export function SessionInfoBar({
     !!relations ||
     !!onOpenBrowser ||
     !!onOpenIosSimulator ||
-    !!onOpenAndroidEmulator;
+    !!onOpenAndroidEmulator ||
+    !!autoDelivery;
 
   const surfaceStyleProps = stylex.props(
     styles.surface,
@@ -567,6 +574,7 @@ export function SessionInfoBar({
             onOpenBrowser ||
             onOpenIosSimulator ||
             onOpenAndroidEmulator ||
+            autoDelivery ||
             stagedKey) ? (
             <span aria-hidden="true" {...stylex.props(styles.divider)} />
           ) : null}
@@ -622,6 +630,7 @@ export function SessionInfoBar({
               onAction={(onOpenIosSimulator ?? onOpenAndroidEmulator)!}
             />
           ) : null}
+          {autoDelivery}
           {/* The divider is what marks the staged item as active (the stage
               icon has no highlight bg), so it must stay clearly visible —
               plain bg-border melts into the pill in light theme. */}

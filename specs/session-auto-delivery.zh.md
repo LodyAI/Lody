@@ -14,13 +14,20 @@ PR、等 CI、修失败的检查、解决冲突，以及在用户选择时于 CI
 ## 决定
 
 自动交付是每个会话的一项自动化设置，默认关闭。它在对话中途开启，从不在新建会话时开
-启。三个入口共用同一个设置：信息栏的“自动交付”动作、会话菜单里的自动化设置，以及用
+启。三个入口共用同一个设置：信息栏上常驻的“自动交付”开关、会话菜单里的自动化设置，以及用
 户在对话里提出要求时 agent 通过 `lody_automation configure` 自行开启。开启时选择 Lody
 可以请求哪些步骤：修 CI、解冲突、CI 通过后合入（三项默认均开启），并可选合入方式（仓
 库默认、Squash、Merge、Rebase）。设置覆盖会话当前所有打开或草稿状态的 PR/MR（多 PR
 时也可勾选子集），按顺序逐个推进并在全部合入后自动关闭。开启前已经合入或关闭的 PR 属
 于之前的工作，Lody 会改为请求新建 PR。对话里的一行状态会一直显示，直到用户关闭自动交
 付，或在合入后把它关掉；两种操作都会在所有设备上清除它。
+
+信息栏开关和合入等仓库操作分开放置，也不进入它们的菜单。会话所在仓库有 Lody 能观测
+PR/MR 的托管远程（GitHub，或经同一契约接入的 GitLab），并且会话有未提交的改动、未推送
+的提交，或有打开或草稿状态的 PR 时，开关才会出现。纯本地仓库不显示开关。开启后，开关会
+一直显示，直到被关闭。agent 正在工作时也能开启，因为请求会等会话空闲后才发出。设置无法
+更改时，例如在加密工作区或连不上运行该会话的机器时，开关仍然显示，处于禁用态并说明原
+因。创建 PR 不会顺带开启自动交付。
 
 本机 Host 根据与平台无关的标准化 PR/MR 观测快照决定每一步（GitHub 由 PR 轮询器写入，
 其他 Git 后端复用同一标准化观测契约）。它给 agent 发送与对应信息栏按钮相同的请求，前面
@@ -58,7 +65,10 @@ PR、等 CI、修失败的检查、解决冲突，以及在用户选择时于 CI
 - 实现：`apps/cli/src/automations/policies/delivery.ts`、
   `apps/cli/src/automations/policies/session.ts`、自动化
   [README](../apps/cli/src/automations/README.md#built-in-session-behavior)。
-- 界面：`packages/components/src/components/sessions/session-auto-delivery.tsx`。
+- 界面：`packages/components/src/components/sessions/session-auto-delivery.tsx`；开关的
+  可见条件和禁用原因由 `session-info-action-state.ts` 里的
+  `resolveSessionInfoBarAutoDeliveryToggle` 决定，由
+  `packages/components/tests/session-info-action-state.test.ts` 覆盖。
 - 理由：[决策笔记](../.agents/notes/proposed/feature/2026-11-16-session-auto-delivery.zh.md)。
 - 验证：`apps/cli/src/automations/automations.test.ts` 中的合成账本测试覆盖请求顺序、
   次数上限、守卫和请求文字，另有一个属性测试在生成的观察与结果序列上检查次数上限、

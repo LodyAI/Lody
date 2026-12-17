@@ -3030,6 +3030,7 @@
   "sessions.autoDelivery.start": "開始",
   "sessions.autoDelivery.turnOff": "關閉",
   "sessions.autoDelivery.encryptedUnavailable": "加密工作區目前尚不監控 Pull Request。",
+  "sessions.autoDelivery.machineUnreachable": "連上執行這個對話的機器後才能變更自動交付。",
   "sessions.autoDelivery.option.fixCi": "修復 CI",
   "sessions.autoDelivery.option.resolveConflicts": "解決衝突",
   "sessions.autoDelivery.option.merge": "合併",
