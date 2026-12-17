@@ -78,9 +78,19 @@ pub const TODAY_IMAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// Still images above this, or with a side above [`TODAY_IMAGE_MAX_SIDE`], are compressed first.
 pub const TODAY_IMAGE_COMPRESS_ABOVE_BYTES: u64 = 5 * 1024 * 1024;
 pub const TODAY_IMAGE_MAX_SIDE: u32 = 4096;
-/// Long screenshots: the long side may reach this to keep the short side readable.
+/// Absolute cap on a long image's long side.
 pub const TODAY_IMAGE_MAX_LONG_SIDE: u32 = 16384;
-pub const TODAY_IMAGE_MIN_SHORT_SIDE: u32 = 1080;
+/// Pixel budget of an uploaded image, under Safari's 16,777,216 px canvas area cap.
+pub const TODAY_IMAGE_MAX_PIXELS: f64 = 16_000_000.0;
+/// A long image (scrolling screenshot) has a long side at least this many times its short side.
+pub const TODAY_IMAGE_LONG_RATIO: f64 = 3.0;
+/// Lossy quality range searched by bisection.
+pub const TODAY_IMAGE_QUALITY_MIN: f64 = 0.6;
+pub const TODAY_IMAGE_QUALITY_MAX: f64 = 0.92;
+/// Keep the original unless the re-encode saves at least this share.
+pub const TODAY_IMAGE_MIN_SAVING: f64 = 0.1;
+/// Inputs above this are refused before decoding.
+pub const TODAY_IMAGE_MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 pub const TODAY_IMAGE_QUALITY: f64 = 0.85;
 /// Rendered height cap before "Expand".
 pub const TODAY_IMAGE_COLLAPSED_MAX_HEIGHT: u32 = 480;
@@ -152,6 +162,19 @@ pub struct TodayImageRef {
     /// Encrypted workspaces: the encrypted attachment manifest as JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption: Option<String>,
+    /// ThumbHash, standard base64: a blurred placeholder shown before the bytes load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbhash: Option<String>,
+}
+
+/// A ThumbHash is at most 25 bytes: 4–36 base64 characters plus padding.
+fn is_thumbhash(value: &str) -> bool {
+    let body = value.trim_end_matches('=');
+    value.len() - body.len() <= 2
+        && (4..=36).contains(&body.len())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 // Validated refs never hold NaN, so equality is total.
@@ -211,6 +234,11 @@ pub fn read_today_image_ref(value: &Value) -> Option<TodayImageRef> {
         display_height: display_width.and(positive(record.get("displayHeight"))),
         alt: non_empty_string(record.get("alt")),
         encryption: non_empty_string(record.get("encryption")),
+        thumbhash: record
+            .get("thumbhash")
+            .and_then(Value::as_str)
+            .filter(|hash| is_thumbhash(hash))
+            .map(str::to_string),
     })
 }
 
@@ -236,21 +264,29 @@ pub enum TodayRejectReason {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TodayImageUploadPlan {
     Upload,
-    /// Scale to `width`×`height`, re-encode at `quality`; above `max_bytes` step quality
-    /// down to 0.6 and then scale by 0.8 per step until it fits.
+    /// Apply EXIF orientation and drop metadata; scale to `width`×`height`; when
+    /// `lossless_first`, keep a lossless encode within `max_bytes`; else bisect lossy quality
+    /// in `quality_min..=quality_max`, scaling down further while the lowest quality is too
+    /// large. Upload the original instead when it is within the limits and the result saves
+    /// under [`TODAY_IMAGE_MIN_SAVING`].
     Compress {
         width: u32,
         height: u32,
         max_bytes: u64,
-        quality: f64,
+        lossless_first: bool,
+        quality_min: f64,
+        quality_max: f64,
     },
     Reject(TodayRejectReason),
 }
 
-/// The §3 size plan. Animated GIFs are never re-encoded.
+/// The §3 size plan (TS `planTodayImageUpload`). Animated GIFs are never re-encoded.
 pub fn plan_today_image_upload(input: TodayImageUploadInput<'_>) -> TodayImageUploadPlan {
     if !is_today_image_mime(input.mime) {
         return TodayImageUploadPlan::Reject(TodayRejectReason::UnsupportedType);
+    }
+    if input.bytes > TODAY_IMAGE_MAX_INPUT_BYTES {
+        return TodayImageUploadPlan::Reject(TodayRejectReason::TooLarge);
     }
     if input.mime == "image/gif" && input.animated != Some(false) {
         return if input.bytes <= TODAY_IMAGE_MAX_BYTES {
@@ -260,23 +296,27 @@ pub fn plan_today_image_upload(input: TodayImageUploadInput<'_>) -> TodayImageUp
         };
     }
     let long = f64::from(input.width.max(input.height));
-    let short = f64::from(input.width.min(input.height));
-    if input.bytes <= TODAY_IMAGE_COMPRESS_ABOVE_BYTES && long <= f64::from(TODAY_IMAGE_MAX_SIDE) {
+    let short = f64::from(input.width.min(input.height).max(1));
+    let pixels = f64::from(input.width) * f64::from(input.height);
+    let side_cap = if long / short >= TODAY_IMAGE_LONG_RATIO {
+        TODAY_IMAGE_MAX_LONG_SIDE
+    } else {
+        TODAY_IMAGE_MAX_SIDE
+    };
+    let scale = 1f64
+        .min(f64::from(side_cap) / long)
+        .min((TODAY_IMAGE_MAX_PIXELS / pixels).sqrt());
+    if scale >= 1.0 && input.bytes <= TODAY_IMAGE_COMPRESS_ABOVE_BYTES {
         return TodayImageUploadPlan::Upload;
     }
-    let mut scale = (f64::from(TODAY_IMAGE_MAX_SIDE) / long).min(1.0);
-    let min_short = f64::from(TODAY_IMAGE_MIN_SHORT_SIDE).min(short);
-    if short * scale < min_short {
-        scale = 1f64
-            .min(min_short / short)
-            .min(f64::from(TODAY_IMAGE_MAX_LONG_SIDE) / long);
-    }
-    let side = |value: u32| (f64::from(value) * scale).round().max(1.0) as u32;
+    let side = |value: u32| (f64::from(value) * scale).floor().max(1.0) as u32;
     TodayImageUploadPlan::Compress {
         width: side(input.width),
         height: side(input.height),
         max_bytes: TODAY_IMAGE_COMPRESS_ABOVE_BYTES,
-        quality: TODAY_IMAGE_QUALITY,
+        lossless_first: matches!(input.mime, "image/png" | "image/webp"),
+        quality_min: TODAY_IMAGE_QUALITY_MIN,
+        quality_max: TODAY_IMAGE_QUALITY_MAX,
     }
 }
 
@@ -350,23 +390,50 @@ mod tests {
     }
 
     #[test]
-    fn upload_plan_keeps_long_screenshots_readable() {
-        // 1200×20000 at 6 MB: the long side may grow to 16384 so the short side stays ≥ 1080.
-        let plan = plan_today_image_upload(TodayImageUploadInput {
-            mime: "image/png",
-            bytes: 6 * 1024 * 1024,
-            width: 1200,
-            height: 20000,
-            animated: None,
-        });
+    fn upload_plan_follows_the_pixel_budget_and_long_image_rule() {
+        let plan = |mime, bytes, width, height| {
+            plan_today_image_upload(TodayImageUploadInput {
+                mime,
+                bytes,
+                width,
+                height,
+                animated: None,
+            })
+        };
+        let compress = |width, height, lossless_first| TodayImageUploadPlan::Compress {
+            width,
+            height,
+            max_bytes: TODAY_IMAGE_COMPRESS_ABOVE_BYTES,
+            lossless_first,
+            quality_min: TODAY_IMAGE_QUALITY_MIN,
+            quality_max: TODAY_IMAGE_QUALITY_MAX,
+        };
+        // Same cases as packages/shared/tests/today-rich-nodes.test.ts.
         assert_eq!(
-            plan,
-            TodayImageUploadPlan::Compress {
-                width: 983,
-                height: 16384,
-                max_bytes: TODAY_IMAGE_COMPRESS_ABOVE_BYTES,
-                quality: TODAY_IMAGE_QUALITY
-            }
+            plan("image/png", 2_000_000, 8000, 4000),
+            compress(4096, 2048, true)
+        );
+        // A long screenshot: the pixel budget, not 4096, binds it.
+        assert_eq!(
+            plan("image/png", 9_000_000, 1290, 20000),
+            compress(1015, 15749, true)
+        );
+        // Within the size limits but over 5 MB: same dimensions, re-encoded.
+        assert_eq!(
+            plan("image/png", 8_000_000, 1600, 900),
+            compress(1600, 900, true)
+        );
+        assert_eq!(
+            plan("image/jpeg", 8_000_000, 1600, 900),
+            compress(1600, 900, false)
+        );
+        assert_eq!(
+            plan("image/png", 4_000_000, 1600, 900),
+            TodayImageUploadPlan::Upload
+        );
+        assert_eq!(
+            plan("image/png", TODAY_IMAGE_MAX_INPUT_BYTES + 1, 10, 10),
+            TodayImageUploadPlan::Reject(TodayRejectReason::TooLarge)
         );
         let gif = |bytes| TodayImageUploadInput {
             mime: "image/gif",
@@ -382,6 +449,23 @@ mod tests {
         assert_eq!(
             plan_today_image_upload(gif(TODAY_IMAGE_MAX_BYTES + 1)),
             TodayImageUploadPlan::Reject(TodayRejectReason::TooLarge)
+        );
+    }
+
+    #[test]
+    fn thumbhash_is_kept_only_when_well_formed() {
+        let base = |thumbhash: &str| {
+            json!({"assetId": create_today_asset_id(1, [7; 16]), "transport": "cloud",
+                "mime": "image/png", "bytes": 10, "width": 1, "height": 1, "thumbhash": thumbhash})
+        };
+        assert_eq!(
+            read_today_image_ref(&base("1QcSHQRnh493V4dIh4eXh1h4kJUI"))
+                .and_then(|image| image.thumbhash),
+            Some("1QcSHQRnh493V4dIh4eXh1h4kJUI".to_string())
+        );
+        assert_eq!(
+            read_today_image_ref(&base("not a hash!")).map(|image| image.thumbhash),
+            Some(None)
         );
     }
 

@@ -2,7 +2,7 @@ use crate::today::types::{
     TODAY_MENTION_CHAR, TODAY_MENTION_MARK, TODAY_MENTION_STR, TodayFragment, TodayMention,
     TodayMentionTarget, TodayRichText, TodayTodoState,
 };
-use lody_core::today::{TodayNodeBlock, TodayParsedFragment, today_node_markdown_lines};
+use lody_core::today::{TodayParsedFragment, today_node_markdown_lines};
 use lody_ports::{PortError, PortErrorKind, PortResult, encode_uri_component};
 use loro::cursor::PosType;
 use loro::{ExpandType, LoroDoc, LoroText, LoroValue, StyleConfig, StyleConfigMap, TextDelta};
@@ -664,9 +664,9 @@ pub fn hydrate_session_links_in_fragments(
         .collect()
 }
 
-/// Pasted text → fragments (contract §5 `parseTodayPaste`): Markdown when it has a heading,
-/// a fence or a table, else the plain line rule. Tables arrive as plain text nodes holding
-/// the canonical GFM until the table storage model is settled.
+/// Pasted text → fragments (contract §5 `parseTodayPaste`): Markdown by
+/// `looks_like_today_markdown`, else the plain line rule. A table fragment carries its
+/// canonical GFM; inserting it builds the structure (§1).
 pub fn parse_today_paste(input: &str) -> Vec<TodayFragment> {
     fn convert(parsed: TodayParsedFragment) -> TodayFragment {
         TodayFragment {
@@ -674,9 +674,7 @@ pub fn parse_today_paste(input: &str) -> Vec<TodayFragment> {
             mentions: Vec::new(),
             collapsed: None,
             todo: parsed.todo,
-            block: parsed
-                .block
-                .filter(|block| !matches!(block, TodayNodeBlock::Table)),
+            block: parsed.block,
             image: None,
             children: parsed.children.into_iter().map(convert).collect(),
         }

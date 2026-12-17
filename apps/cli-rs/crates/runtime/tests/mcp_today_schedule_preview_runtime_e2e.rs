@@ -499,14 +499,6 @@ fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, _hub, ws, caller) = build_fixture(dir.path(), None, Some(dir.path()));
 
-    // Table writes are refused while the table storage model is under review.
-    let with_table = runtime.today_edit(
-        &caller,
-        &ws,
-        "add",
-        json!({ "text": "# Report\n| a |\n|---|\n| 1 |", "markdown": true }),
-    );
-    assert_eq!(with_table.unwrap_err().kind, PortErrorKind::InvalidInput);
     let added = runtime
         .today_edit(
             &caller,
@@ -647,6 +639,117 @@ fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
     assert_eq!(removed["removed"], true);
     // Removing an image never deletes the asset (undo and history may restore it).
     assert!(stored.exists());
+}
+
+#[test]
+fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, hub, ws, caller) = build_fixture(dir.path(), None, Some(dir.path()));
+
+    let added = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "| a | b |\n|---|--:|\n| 1 | 2 |", "markdown": true }),
+        )
+        .unwrap();
+    let id = added["createdIds"][0].as_str().unwrap().to_string();
+    let read = runtime.today_read(&caller, &ws, "read", json!({})).unwrap();
+    let node = &read["nodes"][0];
+    assert_eq!(node["kind"], "table");
+    assert_eq!(
+        node["table"],
+        json!({ "header": ["a", "b"], "align": [null, "right"], "rows": [["1", "2"]] })
+    );
+    assert_eq!(node["text"], "| a | b |\n| --- | --: |\n| 1 | 2 |");
+
+    let cell = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "cell",
+            json!({ "target": id, "row": 1, "col": 1, "text": "x|y" }),
+        )
+        .unwrap();
+    assert_eq!(cell["node"]["table"]["rows"], json!([["1", "x|y"]]));
+    assert_eq!(
+        cell["node"]["text"],
+        "| a | b |\n| --- | --: |\n| 1 | x\\|y |"
+    );
+    let out_of_range = runtime.today_edit(
+        &caller,
+        &ws,
+        "cell",
+        json!({ "target": id, "row": 5, "col": 0, "text": "z" }),
+    );
+    assert_eq!(out_of_range.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // Editing a table node with a GFM table replaces it; anything else is refused.
+    let replaced = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": id, "text": "| a |\n|---|\n| 9 |\n| 10 |" }),
+        )
+        .unwrap();
+    assert_eq!(
+        replaced["node"]["table"],
+        json!({ "header": ["a"], "align": [null], "rows": [["9"], ["10"]] })
+    );
+    let not_table = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": id, "text": "plain" }));
+    assert_eq!(not_table.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // A node moved to 2026-12-16 by a client: its old page keeps a redirect record.
+    let moved_to = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "add",
+            json!({ "text": "wish", "date": "2026-12-16" }),
+        )
+        .unwrap();
+    let new_id = moved_to["createdIds"][0].as_str().unwrap().to_string();
+    let new_link = moved_to["createdLinks"][0].as_str().unwrap().to_string();
+    let room = DataPlaneRoom::Doc {
+        doc_id: "today-alice-2026-12-15".into(),
+    };
+    let page = loro::LoroDoc::new();
+    if let Some(lody_ports::DataPlaneDelta::DocUpdate { data_base64 }) =
+        hub.export_room_delta(&ws, &room, None).unwrap().payload
+    {
+        page.import(&b64.decode(data_base64).unwrap()).unwrap();
+    }
+    page.get_map("redirects")
+        .insert("77@9", new_link.as_str())
+        .unwrap();
+    page.commit();
+    hub.import_room_delta(
+        &ws,
+        &room,
+        lody_ports::DataPlaneDelta::DocUpdate {
+            data_base64: b64.encode(page.export(loro::ExportMode::Snapshot).unwrap()),
+        },
+    )
+    .unwrap();
+
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({ "ref": "77@9", "text": "wish!" }),
+        )
+        .unwrap();
+    assert_eq!(edited["moved"], true);
+    assert_eq!(edited["link"], new_link.as_str());
+    assert_eq!(edited["node"]["id"], new_id.as_str());
+    assert_eq!(edited["node"]["text"], "wish!");
+    let missing = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": "78@9", "text": "x" }));
+    assert_eq!(missing.unwrap_err().kind, PortErrorKind::NotFound);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

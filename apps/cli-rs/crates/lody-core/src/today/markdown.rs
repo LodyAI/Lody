@@ -36,6 +36,9 @@ static LIST_ITEM: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(\s*)(?:[-*+•]|[0-9]{1,9}[.)])\s+(.*)$"));
 static TASK: LazyLock<Regex> = LazyLock::new(|| regex(r"^\[([ xX])\]\s+"));
 static QUOTE: LazyLock<Regex> = LazyLock::new(|| regex(r"^(\s*)>\s?"));
+static MATH_FENCE: LazyLock<Regex> = LazyLock::new(|| regex(r"^(\s*)\$\$\s*$"));
+static DETECT_HEADING: LazyLock<Regex> = LazyLock::new(|| regex(r"^ {0,3}#{1,6}[ \t]+\S"));
+static DETECT_QUOTE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s*>"));
 static FENCE_CLOSE: LazyLock<Regex> = LazyLock::new(|| regex(r"^[`~]+$"));
 
 static INLINE_IMAGE: LazyLock<Regex> =
@@ -79,13 +82,28 @@ fn normalize_newlines(input: &str) -> String {
     input.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Input is parsed as Markdown when it has a heading, a code fence or a table.
+/// Input is parsed as Markdown when it has a code fence, a GFM table or a `$$` block, two
+/// or more ATX headings, or one heading plus a list item or quote; otherwise as lines. One
+/// `# comment` line alone (shell, Python) stays text.
 pub fn looks_like_today_markdown(input: &str) -> bool {
     let normalized = normalize_newlines(input);
     let lines: Vec<&str> = normalized.split('\n').collect();
-    lines.iter().enumerate().any(|(index, line)| {
-        matches(&ATX_HEADING, line) || matches(&FENCE, line) || is_today_table_start(&lines, index)
-    })
+    let mut headings = 0;
+    let mut list_or_quote = false;
+    for (index, line) in lines.iter().enumerate() {
+        if matches(&FENCE, line)
+            || matches(&MATH_FENCE, line)
+            || is_today_table_start(&lines, index)
+        {
+            return true;
+        }
+        if matches(&DETECT_HEADING, line) {
+            headings += 1;
+        } else if matches(&LIST_ITEM, line) || matches(&DETECT_QUOTE, line) {
+            list_or_quote = true;
+        }
+    }
+    headings >= 2 || (headings == 1 && list_or_quote)
 }
 
 /// Inline Markdown markers removed; the text itself kept (§5).
@@ -117,6 +135,7 @@ pub fn strip_today_inline_markdown(text: &str) -> String {
 fn starts_block(lines: &[String], index: usize) -> bool {
     let line = lines[index].as_str();
     matches(&FENCE, line)
+        || matches(&MATH_FENCE, line)
         || matches(&ATX_HEADING, line)
         || matches(&RULE, line)
         || matches(&LIST_ITEM, line)
@@ -252,6 +271,32 @@ pub fn parse_today_markdown(input: &str) -> Vec<TodayParsedFragment> {
                 TodayParsedFragment {
                     block: Some(TodayNodeBlock::Code {
                         lang: normalize_today_code_lang(group(&fence, 3)),
+                    }),
+                    ..leaf(body.join("\n"))
+                },
+            );
+            index = end + 1;
+            continue;
+        }
+
+        if matches(&MATH_FENCE, line) {
+            let mut body = Vec::new();
+            let mut end = index + 1;
+            while end < lines.len() && !matches(&MATH_FENCE, &lines[end]) {
+                let raw = lines[end].as_str();
+                body.push(
+                    raw.chars()
+                        .skip(indent.min(indent_of(raw)))
+                        .collect::<String>(),
+                );
+                end += 1;
+            }
+            let parent = builder.container_for(indent);
+            builder.push(
+                parent,
+                TodayParsedFragment {
+                    block: Some(TodayNodeBlock::Code {
+                        lang: "math".to_string(),
                     }),
                     ..leaf(body.join("\n"))
                 },
@@ -544,6 +589,19 @@ mod tests {
     fn fixture_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../packages/shared/tests/fixtures/today-markdown")
+    }
+
+    #[test]
+    fn a_lone_comment_heading_is_not_markdown() {
+        for (input, expected) in [
+            ("# just a shell comment\nls", false),
+            ("# Title\n- item", true),
+            ("# A\n## B", true),
+            ("$$\nx\n$$", true),
+            ("plain\nlines", false),
+        ] {
+            assert_eq!(looks_like_today_markdown(input), expected, "{input:?}");
+        }
     }
 
     /// The shared fixtures are the conformance standard for TS and Rust alike.

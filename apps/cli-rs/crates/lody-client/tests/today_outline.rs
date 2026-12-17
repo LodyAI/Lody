@@ -1,4 +1,8 @@
 use lody_client::today::{
+    MoveBetweenPagesOptions, TodayNodeBlock, TodayTableEdit, has_today_table_structure,
+    read_today_image_ref,
+};
+use lody_client::today::{
     TODAY_MENTION_CHAR, TODAY_MENTION_STR, TODAY_TYPING_GROUP_IDLE_MS, TodayCommand, TodayEvent,
     TodayFragment, TodayLinkedHistory, TodayManager, TodayMention, TodayMentionTarget,
     TodayMoveTarget, TodayNodeView, TodayOutline, TodayPageUndo, TodayPasteKind,
@@ -7,7 +11,6 @@ use lody_client::today::{
     move_today_nodes_between_pages, parse_session_links_in_rich_text, parse_today_date,
     parse_today_doc_id, parse_today_paste, parse_today_paste_text, read_today_text,
 };
-use lody_client::today::{TodayNodeBlock, read_today_image_ref};
 use lody_ports::VirtualClock;
 use loro::{ExportMode, LoroDoc, LoroValue};
 use std::collections::HashMap;
@@ -1025,7 +1028,7 @@ fn extract_and_move_across_dedup_descendants_covered_by_ancestor() {
 fn rich_nodes_keep_block_and_image_contract_across_peers() {
     let doc = LoroDoc::new();
     let outline = TodayOutline::open(doc.clone());
-    // Markdown paste: a fenced block becomes a code node; tables stay plain text for now.
+    // Markdown paste: a fenced block becomes a code node, a GFM table a table node.
     outline
         .paste(
             &TodayPastePosition::PageEnd,
@@ -1043,19 +1046,17 @@ fn rich_nodes_keep_block_and_image_contract_across_peers() {
             lang: "rust".into()
         })
     );
-    let table_text = nodes.iter().find(|node| node.text.starts_with("| a |"));
-    assert_eq!(table_text.map(|node| node.block.clone()), Some(None));
+    let table = nodes.iter().find(|node| node.text.starts_with("| a |"));
+    assert_eq!(
+        table.map(|node| node.block.clone()),
+        Some(Some(TodayNodeBlock::Table))
+    );
 
     // A block never carries a to-do state.
     assert!(
         !outline
             .set_todo(std::slice::from_ref(&code.id), Some(TodayTodoState::Todo))
             .expect("todo")
-    );
-    assert!(
-        outline
-            .set_block(&code.id, Some(&TodayNodeBlock::Table))
-            .is_err()
     );
 
     // A peer writes an image (valid, then malformed); the cached snapshot follows both.
@@ -1104,4 +1105,131 @@ fn rich_nodes_keep_block_and_image_contract_across_peers() {
         .find(|row| row.id == code.id)
         .expect("row");
     assert_eq!(row.image, None);
+}
+
+#[test]
+fn structured_tables_follow_peer_edits_and_drop_their_structure_as_text() {
+    const GFM: &str = "| a | b |\n| --- | --: |\n| 1 | 2 |";
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).expect("peer");
+    let outline = TodayOutline::open(doc.clone());
+    outline
+        .paste(&TodayPastePosition::PageEnd, &parse_today_paste(GFM))
+        .expect("paste");
+    let id = outline.get_all_nodes()[0].id.clone();
+    let tid = loro::TreeID::try_from(id.as_str()).expect("tree id");
+    assert!(has_today_table_structure(
+        &doc.get_tree("outline").get_meta(tid).expect("meta")
+    ));
+
+    // A peer edits a cell; the open outline's cached row follows the structure.
+    let peer = LoroDoc::new();
+    peer.set_peer_id(2).expect("peer");
+    peer.import(&doc.export(ExportMode::Snapshot).expect("export"))
+        .expect("import");
+    let peer_outline = TodayOutline::open(peer.clone());
+    assert!(
+        peer_outline
+            .edit_table(
+                &id,
+                &TodayTableEdit::Cell {
+                    row: 1,
+                    col: 1,
+                    value: "x|y".into()
+                }
+            )
+            .expect("edit")
+    );
+    let _ = outline.get_snapshot();
+    doc.import(&peer.export(ExportMode::all_updates()).expect("export"))
+        .expect("sync");
+    let expected = "| a | b |\n| --- | --: |\n| 1 | x\\|y |";
+    assert_eq!(outline.get_snapshot().visible[0].text, expected);
+
+    // Rows read the structure, not the projection, which can lag after a merge: a cell
+    // written without touching `text` still shows.
+    let cells = match peer
+        .get_tree("outline")
+        .get_meta(tid)
+        .expect("meta")
+        .get("table")
+    {
+        Some(loro::ValueOrContainer::Container(table)) => {
+            match table.into_map().expect("table map").get("cells") {
+                Some(loro::ValueOrContainer::Container(cells)) => cells.into_map().expect("cells"),
+                _ => panic!("cells"),
+            }
+        }
+        _ => panic!("table"),
+    };
+    let first_cell = cells.keys().next().expect("a cell").to_string();
+    match cells.get(&first_cell) {
+        Some(loro::ValueOrContainer::Container(text)) => {
+            text.into_text()
+                .expect("text")
+                .insert(0, "!")
+                .expect("insert");
+        }
+        _ => panic!("cell text"),
+    }
+    peer.commit();
+    doc.import(&peer.export(ExportMode::all_updates()).expect("export"))
+        .expect("sync");
+    assert_eq!(
+        outline.get_snapshot().visible[0].text.matches('!').count(),
+        1
+    );
+    let expected = outline.get_snapshot().visible[0].text.clone();
+    assert!(
+        !outline
+            .edit_table(&id, &TodayTableEdit::DeleteRow { row: 0 })
+            .expect("header row")
+    );
+
+    // Text again: the structure goes, the projection stays as the node's text.
+    assert!(outline.set_block(&id, None).expect("text"));
+    let meta = doc.get_tree("outline").get_meta(tid).expect("meta");
+    assert!(meta.get("table").is_none());
+    assert_eq!(outline.get_node(&id).expect("node").text, expected);
+}
+
+#[test]
+fn cross_day_moves_leave_redirects_that_undo_removes() {
+    let clock = Arc::new(VirtualClock::default());
+    let d1 = LoroDoc::new();
+    let o1 = TodayOutline::open(d1.clone());
+    let u1 = TodayPageUndo::new(d1, Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>);
+    o1.paste(
+        &TodayPastePosition::PageStart,
+        &parse_today_paste_text("wish\n  step"),
+    )
+    .expect("p1");
+    u1.clear();
+    let d2 = LoroDoc::new();
+    let o2 = TodayOutline::open(d2.clone());
+    let u2 = TodayPageUndo::new(d2, clock);
+    let old: Vec<String> = o1.get_all_nodes().into_iter().map(|n| n.id).collect();
+
+    let link = |id: &str| format!("lody://today/u1/2026-12-11?workspace=ws1&focus={id}");
+    let moved = move_today_nodes_between_pages(
+        &(&o1, &u1),
+        std::slice::from_ref(&old[0]),
+        &(&o2, &u2),
+        &TodayMoveTarget {
+            parent_id: None,
+            index: 0,
+        },
+        MoveBetweenPagesOptions {
+            node_link: Some(&link),
+            ..Default::default()
+        },
+    )
+    .expect("move");
+    let new: Vec<String> = o2.get_all_nodes().into_iter().map(|n| n.id).collect();
+    assert_eq!(moved, vec![new[0].clone()]);
+    // Every node of the moved subtree redirects to its counterpart.
+    assert_eq!(o1.redirect_of(&old[0]), Some(link(&new[0])));
+    assert_eq!(o1.redirect_of(&old[1]), Some(link(&new[1])));
+    u1.undo().expect("undo");
+    assert_eq!(o1.redirect_of(&old[0]), None);
 }

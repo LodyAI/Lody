@@ -11,13 +11,16 @@ const MAX_BATCH_REFS: usize = 100;
 const MAX_READ_LIMIT: i64 = 500;
 const MAX_SEARCH_LIMIT: i64 = 100;
 const MAX_READ_DEPTH: i64 = 32;
-const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// `getImage` replies carry the inline copy (§6: scaled to 1568 px, ≤ 1 MB) under this
+/// key; it becomes an MCP image content block and leaves the JSON.
+const INLINE_IMAGE_KEY: &str = "inlineImage";
 /// Node refs may be https Today URLs, which run longer than `lody://` links.
 const MAX_REF_CHARS: usize = 2048;
 const READ_ACTIONS: [&str; 4] = ["read", "list", "search", "getImage"];
-const EDIT_ACTIONS: [&str; 7] = [
+const EDIT_ACTIONS: [&str; 8] = [
     "add",
     "edit",
+    "cell",
     "todo",
     "move",
     "rm",
@@ -29,7 +32,7 @@ pub(crate) fn today_tool_definition() -> Value {
     json!({
         "name": TODAY_TOOL_NAME,
         "title": "Read Lody Today notes",
-        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an image block up to 5 MB).",
+        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, table, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an inline image block when a copy scaled to 1568 px is at most 1 MB). Targets moved to another day resolve to their current node (moved: true, link).",
         "annotations": { "readOnlyHint": true },
         "inputSchema": {
             "type": "object",
@@ -54,14 +57,14 @@ pub(crate) fn today_edit_tool_definition() -> Value {
     json!({
         "name": TODAY_EDIT_TOOL_NAME,
         "title": "Edit Lody Today notes",
-        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), and uploadImage/removeImage (one image per node). Table nodes are read-only for now.",
+        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions; a GFM table replaces a table node), cell (one table cell; row 0 is the header), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), and uploadImage/removeImage (one image per node). Targets moved to another day resolve to their current node (moved: true, link).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": EDIT_ACTIONS,
-                    "description": "add{text, markdown, kind, lang, date, member, under, top, before, after, todo, outline, timeZone} | edit{ref, text, markdown, kind, lang, date, member, expectText, allowDropMentions, timeZone} | todo | move | rm | uploadImage{target, path | url, alt, displayWidth} | removeImage{target}"
+                    "description": "add{text, markdown, kind, lang, date, member, under, top, before, after, todo, outline, timeZone} | edit{ref, text, markdown, kind, lang, date, member, expectText, allowDropMentions, timeZone} | cell{target, row, col, text, date, member, timeZone} | todo | move | rm | uploadImage{target, path | url, alt, displayWidth} | removeImage{target}"
                 },
                 "arguments": {
                     "type": "object",
@@ -554,6 +557,35 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
             }
         }
         "uploadImage" | "removeImage" => validate_image_args(action, sub, &mut out)?,
+        "cell" => {
+            reject_unknown_keys(
+                sub,
+                &["target", "row", "col", "text", "date", "member", "timeZone"],
+            )?;
+            out.insert(
+                "target".into(),
+                required_trimmed_str(sub, "target", MAX_REF_CHARS)?.into(),
+            );
+            for key in ["row", "col"] {
+                let index = optional_int_range(sub, key, 0, 10_000)?
+                    .ok_or_else(|| format!("{key} is required"))?;
+                out.insert(key.into(), index.into());
+            }
+            let Some(text) = sub.get("text").and_then(Value::as_str) else {
+                return Err("text is required and must be a string".to_string());
+            };
+            if utf16_len(text) > MAX_NODE_TEXT_CHARS {
+                return Err(format!(
+                    "text must be at most {MAX_NODE_TEXT_CHARS} characters"
+                ));
+            }
+            out.insert("text".into(), text.into());
+            for key in ["date", "member", "timeZone"] {
+                if let Some(v) = optional_trimmed_str(sub, key, 256)? {
+                    out.insert(key.into(), v.into());
+                }
+            }
+        }
         other => return Err(format!("Unknown action '{other}'")),
     }
     Ok(Value::Object(out))
@@ -612,7 +644,7 @@ fn validate_image_args(
     Ok(())
 }
 
-/// `kind` (`text` | `code`; tables are not writable yet) and `lang` (code fence word).
+/// `kind` (`text` | `code`; tables are written as Markdown) and `lang` (code fence word).
 fn copy_block_args(sub: &Map<String, Value>, out: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(kind) = sub.get("kind") {
         match kind.as_str() {
@@ -621,7 +653,7 @@ fn copy_block_args(sub: &Map<String, Value>, out: &mut Map<String, Value>) -> Re
             }
             Some("table") => {
                 return Err(
-                    "kind 'table' is not writable yet; the table storage model is under review"
+                    "kind 'table' is not set directly: add a GFM table with markdown: true, or edit a table node with a GFM table"
                         .to_string(),
                 );
             }
@@ -640,18 +672,13 @@ fn copy_block_args(sub: &Map<String, Value>, out: &mut Map<String, Value>) -> Re
     Ok(())
 }
 
-/// `getImage`: the downloaded image also returns as MCP image content when ≤ 5 MB (§6).
-fn image_content(payload: &Value) -> Option<Value> {
-    use base64::Engine as _;
-    let bytes = payload.get("bytes")?.as_u64()?;
-    if bytes > MAX_INLINE_IMAGE_BYTES {
-        return None;
-    }
-    let data = std::fs::read(payload.get("path")?.as_str()?).ok()?;
+/// `getImage`: the inline copy (if any) leaves the JSON and becomes MCP image content.
+fn take_image_content(payload: &mut Value) -> Option<Value> {
+    let inline = payload.as_object_mut()?.remove(INLINE_IMAGE_KEY)?;
     Some(json!({
         "type": "image",
-        "data": base64::engine::general_purpose::STANDARD.encode(data),
-        "mimeType": payload.get("image")?.get("mime")?.as_str()?,
+        "data": inline.get("data")?.as_str()?,
+        "mimeType": inline.get("mimeType")?.as_str()?,
     }))
 }
 
@@ -720,10 +747,8 @@ pub(crate) async fn handle_mcp_lody_today(
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
     .and_then(|inner| inner);
     match res {
-        Ok(payload) => {
-            let image = (action == "getImage")
-                .then(|| image_content(&payload))
-                .flatten();
+        Ok(mut payload) => {
+            let image = take_image_content(&mut payload);
             let mut result = mcp_tool_result(&wrap_ok_payload(payload), false);
             if let (Some(image), Some(content)) = (
                 image,

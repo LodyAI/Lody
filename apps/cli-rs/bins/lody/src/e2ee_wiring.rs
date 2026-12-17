@@ -988,6 +988,34 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
             }))
         })
     }
+
+    fn put_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        ciphertext: &[u8],
+    ) -> PortResult<()> {
+        block_on_controller_fut(self.controller.put_today_asset_chunk(
+            workspace_id,
+            asset_id,
+            index,
+            ciphertext,
+        ))
+    }
+
+    fn get_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        block_on_controller_fut(self.controller.get_today_asset_chunk(
+            workspace_id,
+            asset_id,
+            index,
+        ))
+    }
 }
 
 fn block_on_controller_fut<F, T>(fut: F) -> PortResult<T>

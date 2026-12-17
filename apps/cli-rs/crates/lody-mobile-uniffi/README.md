@@ -15,25 +15,36 @@ fields and functions are unchanged.
 `MobileTodayRow` (rows of `today_open_page`, `today_command`, `today_get_subtree`
 and `TodayPageUpdated`) gains:
 
-| Field   | Type                       | Meaning                                                            |
-| ------- | -------------------------- | ------------------------------------------------------------------ |
-| `kind`  | `MobileTodayNodeKind`      | `Text`, `Code` (monospace `text`, no wrap) or `Table` (GFM `text`). |
-| `lang`  | `Option<String>`           | Code blocks: lowercase fence language, may be empty.               |
-| `image` | `Option<MobileTodayImage>` | One image shown below the row text.                                |
+| Field   | Type                       | Meaning                                                             |
+| ------- | -------------------------- | ------------------------------------------------------------------- |
+| `kind`  | `MobileTodayNodeKind`      | `Text`, `Code` (monospace `text`, no wrap) or `Table`.              |
+| `lang`  | `Option<String>`           | Code blocks: lowercase fence language, may be empty.                |
+| `table` | `Option<MobileTodayTable>` | Table rows: the grid to render; `text` holds its GFM projection.    |
+| `image` | `Option<MobileTodayImage>` | One image shown below the row text.                                 |
+
+`MobileTodayTable`: `header: Vec<String>`, `align: Vec<Option<MobileTodayTableAlign>>`
+(`Left` / `Center` / `Right`, `None` = unaligned), `rows: Vec<Vec<String>>`. Every row
+has one cell per header column; cell text is plain (pipes unescaped, `<br>` as
+newlines).
 
 `MobileTodayImage`: `asset_id`, `transport` (`Cloud` / `Local`), `machine_id`
 (local only), `mime`, `bytes`, `width`, `height`, `display_width?`,
-`display_height?`, `alt?`, `encrypted`. Encrypted images cannot be resolved yet (the
-`today-asset` attachment context is not specified); show a placeholder.
+`display_height?`, `alt?`, `encrypted`, `thumbhash?` (standard base64; draw it in the
+reserved box until the file loads, a neutral box when absent).
 
 Functions:
 
 - `MobileLodyClient::today_resolve_image(workspace_id, user_id, date, node_id) -> String`:
   the image of a node on an open page as a local file path. The first call downloads
-  from `/api/workspaces/:ws/today-assets/:assetId` with the host session token into `<base_data_dir>/today-assets/<ws>/<assetId>`;
-  later calls return the cached file. `NotFound` when the node has no image,
-  `Unavailable` when a local-only image lives on another machine (show "stored on
-  <machine>") or the image is encrypted.
+  from `/api/workspaces/:ws/today-assets/:assetId` with the host session token (an
+  encrypted image: its `chunks/:n` with the workspace attachment grant, then decrypts)
+  into `<base_data_dir>/today-assets/<ws>/<assetId>`; later calls return the cached
+  file. `NotFound` when the node has no image, `Unavailable` when a local-only image
+  lives on another machine (show "stored on <machine>"); a locked or revoked encrypted
+  workspace fails like `e2ee_attachment_token`.
+- `today_thumbhash_rgba(hash) -> MobileTodayThumbHashImage { width, height, rgba }`:
+  decodes `MobileTodayImage.thumbhash` into a small RGBA bitmap (≤ 32 px per side) to
+  scale into the image box as a placeholder; `InvalidInput` for a malformed hash.
 - `today_image_display_box_for(image, available, expanded) -> MobileTodayImageBox`:
   the §4 box (`width`, `height`, `full_height`, `cropped`); reserve it before the file
   loads so rows do not jump; `cropped` means show the bottom fade and "Expand".

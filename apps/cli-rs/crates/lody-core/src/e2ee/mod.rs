@@ -23,12 +23,13 @@ use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro_e2ee_core::{CborError, HpkeError, PqSigError};
 
 pub use encrypted_attachment::{
-    AttachmentContext, ENCRYPTED_ATTACHMENT_AAD_DOMAIN, ENCRYPTED_ATTACHMENT_CHUNK_BYTES,
-    ENCRYPTED_ATTACHMENT_IMAGE_ALLOWED_MIME_TYPES, ENCRYPTED_ATTACHMENT_IMAGE_MAX_BYTES,
-    ENCRYPTED_ATTACHMENT_MAX_BYTES, ENCRYPTED_ATTACHMENT_MAX_PARTS, ENCRYPTED_ATTACHMENT_TAG_BYTES,
-    ENCRYPTED_ATTACHMENT_VERSION, EncryptedAttachmentChunk, EncryptedAttachmentDecryptor,
-    EncryptedAttachmentEncryptor, EncryptedAttachmentKind, EncryptedAttachmentManifest,
-    attachment_chunk_aad, attachment_chunk_iv, strip_encrypted_attachment_metadata,
+    AttachmentAadContext, AttachmentContext, ENCRYPTED_ATTACHMENT_AAD_DOMAIN,
+    ENCRYPTED_ATTACHMENT_CHUNK_BYTES, ENCRYPTED_ATTACHMENT_IMAGE_ALLOWED_MIME_TYPES,
+    ENCRYPTED_ATTACHMENT_IMAGE_MAX_BYTES, ENCRYPTED_ATTACHMENT_MAX_BYTES,
+    ENCRYPTED_ATTACHMENT_MAX_PARTS, ENCRYPTED_ATTACHMENT_TAG_BYTES, ENCRYPTED_ATTACHMENT_VERSION,
+    EncryptedAttachmentChunk, EncryptedAttachmentDecryptor, EncryptedAttachmentEncryptor,
+    EncryptedAttachmentKind, EncryptedAttachmentManifest, attachment_chunk_aad,
+    attachment_chunk_aad_for, attachment_chunk_iv, strip_encrypted_attachment_metadata,
 };
 pub use execution_intent::{
     EXECUTION_INTENT_MAX_FIELD_BYTES, EXECUTION_INTENT_MAX_LEDGER_POSITION,

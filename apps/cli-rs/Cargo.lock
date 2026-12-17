@@ -2434,6 +2434,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libwebp-sys"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54cd30df7c7165ce74a456e4ca9732c603e8dc5e60784558c1c6dc047f876733"
+dependencies = [
+ "cc",
+ "glob",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2687,6 +2697,7 @@ dependencies = [
  "hmac",
  "lody-ports",
  "lody-telemetry",
+ "loro",
  "loro-e2ee-core",
  "percent-encoding",
  "serde",
@@ -2800,6 +2811,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thumbhash",
  "tokio",
  "tracing",
  "uniffi",
@@ -2849,10 +2861,12 @@ dependencies = [
  "sha2 0.11.1",
  "sysinfo",
  "tempfile",
+ "thumbhash",
  "tokio",
  "tokio-util",
  "url",
  "uuid",
+ "webp",
  "zeroize",
  "zip",
 ]
@@ -5100,6 +5114,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "thumbhash"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b7726e0245a7331bd0c9a1fb4fd99fd695bcd478ca569f0eda2ff2cb14e7a00"
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5797,6 +5817,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webp"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c071456adef4aca59bf6a583c46b90ff5eb0b4f758fc347cea81290288f37ce1"
+dependencies = [
+ "libwebp-sys",
 ]
 
 [[package]]

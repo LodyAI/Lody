@@ -43,6 +43,7 @@ pub use undo::{
 /// helpers, image references and size rules, https node addresses.
 pub use lody_core::today as markdown;
 pub use lody_core::today::{
-    TodayImageDisplayBox, TodayImageRef, TodayImageTransport, TodayNodeBlock, build_today_web_url,
-    parse_today_web_url, read_today_image_ref, today_image_display_box,
+    TodayImageDisplayBox, TodayImageRef, TodayImageTransport, TodayNodeBlock, TodayTable,
+    TodayTableAlign, TodayTableEdit, build_today_web_url, has_today_table_structure,
+    parse_today_table, parse_today_web_url, read_today_image_ref, today_image_display_box,
 };

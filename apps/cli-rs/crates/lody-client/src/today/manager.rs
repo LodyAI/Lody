@@ -11,8 +11,8 @@ use crate::today::types::{
     TodayDate, TodayDatesChangedEvent, TodayEvent, TodayExtractResult, TodayFragment,
     TodayImageRef, TodayListDatesResult, TodayMentionTarget, TodayMoveTarget, TodayNodeView,
     TodayPageSnapshotPayload, TodayPasteKind, TodayPastePosition, TodayRichText, TodayRow,
-    TodaySelection, TodaySubtreePayload, TodaySyncState, get_loro_today_stream_id,
-    get_today_doc_id, parse_today_date,
+    TodaySelection, TodaySubtreePayload, TodaySyncState, build_today_link,
+    get_loro_today_stream_id, get_today_doc_id, parse_today_date,
 };
 use crate::today::undo::{
     LinkedStepDirection, MoveBetweenPagesOptions, TodayLinkedHistory, TodayMovablePage,
@@ -20,7 +20,9 @@ use crate::today::undo::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, encode_uri_component,
+};
 use lody_telemetry::tracing;
 use loro::{ExportMode, LoroDoc, Subscription};
 use loro_repo_client::loro_repo_types::{RemoteHealthState, RoomKey};
@@ -806,6 +808,16 @@ impl TodayManager {
                     }));
                     let target_index = index
                         .unwrap_or_else(|| target.outline.child_ids(parent_id.as_deref()).len());
+                    let target_link = parse_today_date(&target_date)
+                        .map(|date| build_today_link(workspace_id, user_id, &date))
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::InvalidInput,
+                                format!("Invalid Today date '{target_date}'"),
+                            )
+                        })?;
+                    let node_link =
+                        |id: &str| format!("{target_link}&focus={}", encode_uri_component(id));
                     let moved = move_today_nodes_between_pages(
                         page.as_ref(),
                         &ids,
@@ -817,6 +829,7 @@ impl TodayManager {
                         MoveBetweenPagesOptions {
                             within: within.as_deref(),
                             expand_parent: true,
+                            node_link: Some(&node_link),
                         },
                     )?;
                     if !moved.is_empty() {

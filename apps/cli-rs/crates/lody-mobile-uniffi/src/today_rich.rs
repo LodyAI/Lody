@@ -1,15 +1,17 @@
 //! Today rich nodes for native renderers (`.agents/docs/today-rich-nodes.md`): row
-//! kinds and images, image file resolution through the shared disk cache, node
-//! links for "Copy link", and the §4 image display box.
+//! kinds, tables and images, image file resolution through the shared disk cache
+//! (encrypted workspaces included), ThumbHash placeholders, node links for "Copy
+//! link", and the §4 image display box.
 
 use crate::MobileLodyClient;
 use crate::types::MobileClientError;
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use lody_client::ClientHostBridge;
 use lody_client::today::assets::{TodayAssetCache, TodayAssetTransport};
 use lody_client::today::{
-    TodayImageRef, TodayImageTransport, TodayNodeBlock, build_today_link, build_today_web_url,
-    today_image_display_box,
+    TodayImageRef, TodayImageTransport, TodayNodeBlock, TodayTable, TodayTableAlign,
+    build_today_link, build_today_web_url, parse_today_table, today_image_display_box,
 };
 use lody_core::ServerId;
 use lody_ports::{PortError, PortErrorKind, PortResult, encode_uri_component};
@@ -21,6 +23,51 @@ pub enum MobileTodayNodeKind {
     Text,
     Code,
     Table,
+}
+
+/// Column alignment of a table (`None` in `align` = unaligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileTodayTableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// A table row's cells (§1): `header` and every row have one entry per column; cell
+/// text is plain (pipes unescaped, `<br>` as newlines).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileTodayTable {
+    pub header: Vec<String>,
+    pub align: Vec<Option<MobileTodayTableAlign>>,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl From<TodayTable> for MobileTodayTable {
+    fn from(table: TodayTable) -> Self {
+        Self {
+            header: table.header,
+            align: table
+                .align
+                .into_iter()
+                .map(|align| {
+                    align.map(|align| match align {
+                        TodayTableAlign::Left => MobileTodayTableAlign::Left,
+                        TodayTableAlign::Center => MobileTodayTableAlign::Center,
+                        TodayTableAlign::Right => MobileTodayTableAlign::Right,
+                    })
+                })
+                .collect(),
+            rows: table.rows,
+        }
+    }
+}
+
+/// The table of a table row, read from its text (the projection of the structure).
+pub(crate) fn row_table(kind: MobileTodayNodeKind, text: &str) -> Option<MobileTodayTable> {
+    (kind == MobileTodayNodeKind::Table)
+        .then(|| parse_today_table(text))
+        .flatten()
+        .map(Into::into)
 }
 
 /// Where an image's bytes live.
@@ -46,6 +93,9 @@ pub struct MobileTodayImage {
     pub display_height: Option<f64>,
     pub alt: Option<String>,
     pub encrypted: bool,
+    /// ThumbHash (standard base64) to draw in the reserved box until the file loads;
+    /// decode it with `today_thumbhash_rgba`. `None` = a neutral box.
+    pub thumbhash: Option<String>,
 }
 
 // Validated images never hold NaN sizes.
@@ -68,6 +118,7 @@ impl From<TodayImageRef> for MobileTodayImage {
             display_height: image.display_height,
             alt: image.alt,
             encrypted: image.encryption.is_some(),
+            thumbhash: image.thumbhash,
         }
     }
 }
@@ -111,6 +162,7 @@ pub fn today_image_display_box_for(
         display_height: image.display_height,
         alt: None,
         encryption: None,
+        thumbhash: None,
     };
     let laid_out = today_image_display_box(&reference, available, expanded);
     MobileTodayImageBox {
@@ -119,6 +171,28 @@ pub fn today_image_display_box_for(
         full_height: laid_out.full_height,
         cropped: laid_out.cropped,
     }
+}
+
+/// A decoded ThumbHash placeholder: `width`×`height` RGBA pixels (≤ 32 px per side),
+/// meant to be scaled up into the image box.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileTodayThumbHashImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Decodes a `MobileTodayImage.thumbhash` into RGBA pixels for a native placeholder.
+#[uniffi::export]
+pub fn today_thumbhash_rgba(hash: String) -> Result<MobileTodayThumbHashImage, MobileClientError> {
+    let invalid = || MobileClientError::invalid_input("thumbhash is not a valid ThumbHash");
+    let bytes = BASE64.decode(hash.trim()).map_err(|_| invalid())?;
+    let (width, height, rgba) = thumbhash::thumb_hash_to_rgba(&bytes).map_err(|()| invalid())?;
+    Ok(MobileTodayThumbHashImage {
+        width: u32::try_from(width).map_err(|_| invalid())?,
+        height: u32::try_from(height).map_err(|_| invalid())?,
+        rgba,
+    })
 }
 
 /// Clipboard content for a node's "Copy link" (§2).
@@ -202,12 +276,14 @@ pub fn today_node_link(
     })
 }
 
-/// Today asset routes over the host's session token (`/api/workspaces/:ws/today-assets`).
+/// Today asset routes over the host's session token (`/api/workspaces/:ws/today-assets`);
+/// encrypted chunks use the workspace attachment grant minted before the call.
 struct MobileTodayAssetHttp {
     http: reqwest::Client,
     base: String,
     server_id: ServerId,
     host: Arc<dyn ClientHostBridge>,
+    attachment_token: Option<String>,
 }
 
 impl MobileTodayAssetHttp {
@@ -229,18 +305,36 @@ impl MobileTodayAssetHttp {
             .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "not signed in"))
     }
 
+    fn chunk_url(&self, workspace_id: &str, asset_id: &str, index: u32) -> String {
+        format!("{}/chunks/{index}", self.url(workspace_id, asset_id))
+    }
+
+    fn grant(&self) -> PortResult<String> {
+        self.attachment_token.clone().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unauthorized,
+                "encrypted attachment grant unavailable",
+            )
+        })
+    }
+
     async fn send(&self, request: reqwest::RequestBuilder) -> PortResult<Vec<u8>> {
+        let token = self.token().await?;
+        self.send_with(request, &token).await
+    }
+
+    async fn send_with(
+        &self,
+        request: reqwest::RequestBuilder,
+        token: &str,
+    ) -> PortResult<Vec<u8>> {
         let failure = |err: reqwest::Error| {
             PortError::new(
                 PortErrorKind::Unavailable,
                 format!("today asset request failed: {err}"),
             )
         };
-        let response = request
-            .bearer_auth(self.token().await?)
-            .send()
-            .await
-            .map_err(failure)?;
+        let response = request.bearer_auth(token).send().await.map_err(failure)?;
         let status = response.status();
         if !status.is_success() {
             let kind = match status.as_u16() {
@@ -300,10 +394,38 @@ impl TodayAssetTransport for MobileTodayAssetHttp {
         self.send(self.http.get(self.url(workspace_id, asset_id)))
             .await
     }
+
+    async fn put_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        bytes: Vec<u8>,
+    ) -> PortResult<()> {
+        let request = self
+            .http
+            .put(self.chunk_url(workspace_id, asset_id, index))
+            .header("content-type", "application/octet-stream")
+            .body(bytes);
+        self.send_with(request, &self.grant()?).await.map(|_| ())
+    }
+
+    async fn get_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        let request = self.http.get(self.chunk_url(workspace_id, asset_id, index));
+        self.send_with(request, &self.grant()?).await
+    }
 }
 
 impl MobileLodyClient {
-    fn today_asset_cache(&self) -> Result<TodayAssetCache, MobileClientError> {
+    fn today_asset_cache(
+        &self,
+        attachment_token: Option<String>,
+    ) -> Result<TodayAssetCache, MobileClientError> {
         let origin = self
             .production_plan
             .as_ref()
@@ -314,6 +436,7 @@ impl MobileLodyClient {
                 base,
                 server_id: self.server_id.clone(),
                 host,
+                attachment_token,
             }) as Arc<dyn TodayAssetTransport>),
             _ => None,
         };
@@ -325,9 +448,10 @@ impl MobileLodyClient {
 impl MobileLodyClient {
     /// Resolves the image of `node_id` on an open Today page to a local file path,
     /// downloading into the disk cache at
-    /// `<base_data_dir>/today-assets/<workspace>/<assetId>` on first use. Errors with
-    /// `NotFound` when the node has no image and `Unavailable` when a local-only image
-    /// lives on another machine or the image is encrypted.
+    /// `<base_data_dir>/today-assets/<workspace>/<assetId>` on first use. Encrypted
+    /// images are fetched as chunks with the workspace attachment grant and decrypted
+    /// into the cache. Errors with `NotFound` when the node has no image and
+    /// `Unavailable` when a local-only image lives on another machine.
     pub fn today_resolve_image(
         &self,
         workspace_id: String,
@@ -346,7 +470,15 @@ impl MobileLodyClient {
                     "Today node has no image",
                 ))
             })?;
-        let cache = self.today_asset_cache()?;
+        let cached = TodayAssetCache::new(self.base_data_dir.clone(), None)
+            .path_for(&workspace_id, &image.asset_id)?
+            .is_file();
+        let grant = if image.encryption.is_some() && !cached {
+            Some(self.e2ee_attachment_token(workspace_id.clone())?)
+        } else {
+            None
+        };
+        let cache = self.today_asset_cache(grant)?;
         let path = self
             .tokio_runtime
             .block_on(cache.fetch(&workspace_id, &image))?;
@@ -357,6 +489,29 @@ impl MobileLodyClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbhash_placeholders_decode_and_tables_read_from_row_text() {
+        let pixels: Vec<u8> = (0..16 * 8).flat_map(|i| [i as u8, 80, 200, 255]).collect();
+        let hash = BASE64.encode(thumbhash::rgba_to_thumb_hash(16, 8, &pixels));
+        let decoded = today_thumbhash_rgba(hash).expect("decode");
+        assert!(decoded.width > decoded.height, "aspect ratio kept");
+        assert_eq!(
+            decoded.rgba.len(),
+            (decoded.width * decoded.height * 4) as usize
+        );
+        assert!(today_thumbhash_rgba("%%".into()).is_err());
+
+        let table = row_table(
+            MobileTodayNodeKind::Table,
+            "| a | b |\n| --- | --: |\n| x\\|y | 2 |",
+        )
+        .expect("table");
+        assert_eq!(table.header, ["a", "b"]);
+        assert_eq!(table.align, [None, Some(MobileTodayTableAlign::Right)]);
+        assert_eq!(table.rows, [["x|y", "2"]]);
+        assert_eq!(row_table(MobileTodayNodeKind::Text, "| a |\n| --- |"), None);
+    }
 
     #[test]
     fn copy_link_prefers_web_url_and_falls_back_to_date_label() {
