@@ -526,3 +526,64 @@ test('a resize handle steps 16 px with the arrow keys, and a double click resets
   await handle.dblclick();
   await expect.poll(() => widthOf(image)).toBeGreaterThan(320);
 });
+
+test('an image file dropped over a row at real coordinates lands under that row', async ({
+  page,
+}) => {
+  await page.goto(IMAGES);
+  const rows = page.locator('[data-today-date] [data-today-node]');
+  const target = rows.filter({ hasText: 'Screens from the review' }).first();
+  await target.waitFor();
+  await page.locator('[data-today-image] img:not([data-today-image-thumbhash])').first().waitFor();
+  const before = await page.locator('[data-today-image]').count();
+  const box = (await target.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  // The whole OS drag sequence on whatever element really sits under the pointer,
+  // carrying a decodable PNG made by the page itself.
+  const landed = await page.evaluate(
+    async ({ x, y }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 120;
+      canvas.height = 80;
+      const context = canvas.getContext('2d')!;
+      context.fillStyle = '#3a7bd5';
+      context.fillRect(0, 0, 120, 80);
+      const blob = await new Promise<Blob>((resolve) =>
+        canvas.toBlob((b) => resolve(b!), 'image/png')
+      );
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([blob], 'dropped.png', { type: 'image/png' }));
+      const hit = document.elementFromPoint(x, y)!;
+      const init = {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        dataTransfer: transfer,
+      };
+      hit.dispatchEvent(new DragEvent('dragenter', init));
+      const over = new DragEvent('dragover', init);
+      hit.dispatchEvent(over);
+      const drop = new DragEvent('drop', init);
+      hit.dispatchEvent(drop);
+      return { accepted: over.defaultPrevented, handled: drop.defaultPrevented };
+    },
+    { x, y }
+  );
+  expect(landed).toEqual({ accepted: true, handled: true });
+  await expect(page.locator('[data-today-image]')).toHaveCount(before + 1);
+  // The new image node directly follows the row it was dropped on.
+  const order = await rows.evaluateAll((elements) =>
+    elements.map((element) => ({
+      text: element.textContent ?? '',
+      image: element.querySelector('[data-today-image]') !== null,
+    }))
+  );
+  const at = order.findIndex((row) => row.text.includes('Screens from the review'));
+  expect(order[at + 1]?.image).toBe(true);
+  expect(order[at + 1]?.text).not.toContain('Latency chart');
+  await expect(
+    rows.nth(at + 1).locator('[data-today-image] img:not([data-today-image-thumbhash])')
+  ).toBeVisible();
+});

@@ -1,13 +1,12 @@
 import { ProductWindowIpcService } from '../product-window-ipc-service'
-import { join } from 'node:path'
 import { getLodyDataDir } from '@lody/shared/node/installation-profile'
 import { mainPlatformKind } from '../../platform'
 import {
   LocalFilePreviewRequestSchema,
   previewLocalFile,
-  readFileMachineId,
   type LocalFilePreviewRequest
 } from '../../services/local-file-preview'
+import { readLocalMachineId } from '../../services/local-machine-identity'
 import {
   getResourceOwner,
   isCurrentResourceOwner,
@@ -31,10 +30,7 @@ export class MachineRpcIpc extends ProductWindowIpcService {
   async isLocalFileMachine(machineId: string) {
     assertProductWindowSender(getIpcContext().event)
     if (typeof machineId !== 'string' || !machineId) return false
-    return (
-      machineId ===
-      (await readFileMachineId(join(getLodyDataDir(mainPlatformKind), 'credentials.json')))
-    )
+    return machineId === (await readLocalMachineId(getLodyDataDir(mainPlatformKind)))
   }
 
   @IpcMethod()
@@ -44,9 +40,7 @@ export class MachineRpcIpc extends ProductWindowIpcService {
     assertProductWindowSender(event)
     const owner = event.sender
     const generation = getResourceOwner(owner)
-    const machineId = await readFileMachineId(
-      join(getLodyDataDir(mainPlatformKind), 'credentials.json')
-    )
+    const machineId = await readLocalMachineId(getLodyDataDir(mainPlatformKind))
     if (!isCurrentResourceOwner(owner, generation)) throw new Error('Preview window closed.')
     const response = await previewLocalFile(localFileResources, generation, parsed, machineId)
     if (!isCurrentResourceOwner(owner, generation)) {
@@ -64,9 +58,7 @@ export class MachineRpcIpc extends ProductWindowIpcService {
     assertProductWindowSender(event)
     const owner = event.sender
     const generation = getResourceOwner(owner)
-    const machineId = await readFileMachineId(
-      join(getLodyDataDir(mainPlatformKind), 'credentials.json')
-    )
+    const machineId = await readLocalMachineId(getLodyDataDir(mainPlatformKind))
     if (!isCurrentResourceOwner(owner, generation)) throw new Error('Preview window closed.')
     return openLocalHtmlPreview(localHtmlPreviewSites, generation, parsed, machineId)
   }
