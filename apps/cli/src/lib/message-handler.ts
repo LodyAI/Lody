@@ -1061,6 +1061,7 @@ export class MessageHandler {
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
+  private detachUsageOnlineFlushListener: (() => void) | null = null;
   private localProjectWorktreeRemovalInFlight = 0;
   private readonly deleteLocalProjectInFlight = new Set<LocalProjectId>();
   private machineFlockCommandWatcher: MachineFlockCommandWatcher;
@@ -1097,6 +1098,7 @@ export class MessageHandler {
   // presence scope, so an unbounded Convex call keeps the UI "thinking" after
   // the agent finished (specs/local-first-two-plane.md).
   private static readonly TURN_CLOUD_SIDE_EFFECT_WAIT_MS = 10_000;
+  private static readonly CLEANUP_USAGE_FLUSH_WAIT_MS = 2_000;
 
   private static readonly ACP_INITIAL_UPDATE_BATCH_WINDOW_MS = 10;
   private static readonly ACP_SUBSEQUENT_UPDATE_BATCH_WINDOW_MS = 100;
@@ -1449,11 +1451,62 @@ export class MessageHandler {
     }
 
     // Skipped/failed flushes keep the usage staged in the tracking service;
-    // the next flush (later turn or shutdown, once online) sends the merged
-    // totals.
+    // the next flush (later turn, Streams reconnect, or shutdown) sends the
+    // merged totals.
     await this.runTurnCloudSideEffect(sessionId, 'session usage flush', async () => {
       await usageTrackingService.flushSessionUsage(sessionId);
     });
+  }
+
+  private startUsageOnlineFlush(): void {
+    if (!this.usageTrackingService) return;
+    this.detachUsageOnlineFlushListener = this.workspaceDocument.onStreamsOnline(() => {
+      void this.flushWorkspaceUsageOnOnline();
+    });
+  }
+
+  private async flushWorkspaceUsageOnOnline(): Promise<void> {
+    if (this.cleanedUp || !this.usageTrackingService) return;
+    if (!this.workspaceDocument.isTransportConnected()) return;
+    try {
+      await this.usageTrackingService.flushWorkspaceUsage(this.workspaceId);
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Workspace usage flush on online did not complete: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  private async drainPendingUsageHandlers(): Promise<void> {
+    for (;;) {
+      const pending = this.store
+        .sessionIds()
+        .flatMap((sessionId) => [...this.store.get(sessionId).pendingUsageHandlers]);
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+  }
+
+  private async flushWorkspaceUsageForCleanup(): Promise<void> {
+    if (!this.usageTrackingService) return;
+    if (!this.workspaceDocument.isTransportConnected()) return;
+    const usageTrackingService = this.usageTrackingService;
+    const flushPromise = (async () => {
+      await this.drainPendingUsageHandlers();
+      await usageTrackingService.flushWorkspaceUsage(this.workspaceId);
+    })();
+    void flushPromise.catch(() => {});
+    try {
+      await withTimeout(
+        flushPromise,
+        MessageHandler.CLEANUP_USAGE_FLUSH_WAIT_MS,
+        `Timed out waiting for workspace usage flush during cleanup (workspace=${this.workspaceId})`
+      );
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Workspace usage flush during cleanup did not complete: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   /**
@@ -5254,6 +5307,7 @@ export class MessageHandler {
     // This prevents dispatch from racing ahead of local session startup prerequisites.
     this.setupSessionLifecycleWatchers();
     this.startWorktreeGc();
+    this.startUsageOnlineFlush();
     void this.machineFlockCommandWatcher.start();
     void this.discardLegacySessionCommands();
   }
@@ -14852,6 +14906,8 @@ export class MessageHandler {
     }
     this.detachWorktreeGcSyncListener?.();
     this.detachWorktreeGcSyncListener = null;
+    this.detachUsageOnlineFlushListener?.();
+    this.detachUsageOnlineFlushListener = null;
     this.machineFlockCommandWatcher.stop();
     this.providerSetupManager.stop();
     // Terminating sessions is the producer barrier: agent callbacks may still
@@ -14870,6 +14926,7 @@ export class MessageHandler {
       .filter((p): p is Promise<void> => p !== null);
     await Promise.all(inFlightPromises);
     await this.drainCodeCollabTurnPersistenceForCleanup();
+    await this.flushWorkspaceUsageForCleanup();
     const cleanupErrors: unknown[] = [];
     for (const close of [
       async () => await this.diffBlobStoreReader?.close(),
