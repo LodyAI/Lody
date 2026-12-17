@@ -46,9 +46,22 @@ export const TODAY_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 /** Still images above this, or with a side above the max side, are compressed first. */
 export const TODAY_IMAGE_COMPRESS_ABOVE_BYTES = 5 * 1024 * 1024;
 export const TODAY_IMAGE_MAX_SIDE = 4096;
-/** Long screenshots: the long side may reach this to keep the short side readable. */
+/**
+ * Pixel budget of an uploaded image: Safari's canvas area limit is 16,777,216
+ * px, so every uploader stays under it. Long screenshots (one side at least 3x
+ * the other) skip the side cap and only keep within this budget.
+ */
+export const TODAY_IMAGE_MAX_PIXELS = 16_000_000;
+export const TODAY_IMAGE_LONG_RATIO = 3;
+/** Absolute cap on a long screenshot's long side. */
 export const TODAY_IMAGE_MAX_LONG_SIDE = 16384;
-export const TODAY_IMAGE_MIN_SHORT_SIDE = 1080;
+/** Quality range searched by bisection, lossy encodes only. */
+export const TODAY_IMAGE_QUALITY_MIN = 0.6;
+export const TODAY_IMAGE_QUALITY_MAX = 0.92;
+/** Keep the original unless the re-encode saves at least this share. */
+export const TODAY_IMAGE_MIN_SAVING = 0.1;
+/** Uploaders accept inputs up to this size before compressing them. */
+export const TODAY_IMAGE_MAX_INPUT_BYTES = 50 * 1024 * 1024;
 export const TODAY_IMAGE_QUALITY = 0.85;
 /** Rendered height cap before "Expand". */
 export const TODAY_IMAGE_COLLAPSED_MAX_HEIGHT = 480;
@@ -99,7 +112,12 @@ export type TodayImageRef = {
   alt?: string;
   /** Encrypted workspaces: the encrypted attachment manifest as JSON. */
   encryption?: string;
+  /** ThumbHash of the image, base64; a blurred placeholder shown before the bytes load. */
+  thumbhash?: string;
 };
+
+/** A ThumbHash is at most 25 bytes: 36 base64 characters (padding included). */
+const THUMBHASH_PATTERN = /^[A-Za-z0-9+/]{4,36}={0,2}$/;
 
 const positiveInt = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value > 0;
@@ -133,19 +151,34 @@ export function readTodayImageRef(value: unknown): TodayImageRef | undefined {
     ...(typeof record.encryption === 'string' && record.encryption
       ? { encryption: record.encryption }
       : {}),
+    ...(typeof record.thumbhash === 'string' && THUMBHASH_PATTERN.test(record.thumbhash)
+      ? { thumbhash: record.thumbhash }
+      : {}),
   };
 }
 
 export type TodayImageUploadPlan =
   | { action: 'upload' }
-  | { action: 'compress'; width: number; height: number; maxBytes: number; quality: number }
+  | {
+      action: 'compress';
+      width: number;
+      height: number;
+      maxBytes: number;
+      /** Try a lossless encode (PNG, or lossless WebP) at this size first: screenshots keep crisp text. */
+      losslessFirst: boolean;
+      quality: { min: number; max: number };
+    }
   | { action: 'reject'; reason: 'unsupported-type' | 'too-large' };
 
 /**
- * What an uploader does with a picked image before upload (§3). `animated`
- * GIFs are never re-encoded. After compressing, an uploader that still exceeds
- * `maxBytes` steps quality down to 0.6 and then scale by 0.8 per step until it
- * fits; above the hard limit it rejects.
+ * What an uploader does with a picked image before upload (§3). Compressing:
+ * apply EXIF orientation, convert to sRGB and drop metadata; scale to the plan
+ * size; if `losslessFirst`, keep a lossless encode that fits `maxBytes`;
+ * otherwise bisect lossy quality in `quality` (WebP where the platform can
+ * encode it, checked on the output type, else JPEG); if the lowest quality
+ * still exceeds `maxBytes`, scale by 0.8 and repeat. Upload the original
+ * instead when it is within the hard limit and the result saves less than
+ * `TODAY_IMAGE_MIN_SAVING`. Animated GIFs are never re-encoded.
  */
 export function planTodayImageUpload(input: {
   mime: string;
@@ -155,27 +188,26 @@ export function planTodayImageUpload(input: {
   animated?: boolean;
 }): TodayImageUploadPlan {
   if (!isTodayImageMime(input.mime)) return { action: 'reject', reason: 'unsupported-type' };
+  if (input.bytes > TODAY_IMAGE_MAX_INPUT_BYTES) return { action: 'reject', reason: 'too-large' };
   if (input.mime === 'image/gif' && input.animated !== false) {
     return input.bytes <= TODAY_IMAGE_MAX_BYTES
       ? { action: 'upload' }
       : { action: 'reject', reason: 'too-large' };
   }
   const long = Math.max(input.width, input.height);
-  const short = Math.min(input.width, input.height);
-  if (input.bytes <= TODAY_IMAGE_COMPRESS_ABOVE_BYTES && long <= TODAY_IMAGE_MAX_SIDE) {
-    return { action: 'upload' };
-  }
-  let scale = Math.min(1, TODAY_IMAGE_MAX_SIDE / long);
-  const minShort = Math.min(TODAY_IMAGE_MIN_SHORT_SIDE, short);
-  if (short * scale < minShort) {
-    scale = Math.min(1, minShort / short, TODAY_IMAGE_MAX_LONG_SIDE / long);
-  }
+  const short = Math.max(1, Math.min(input.width, input.height));
+  const pixels = input.width * input.height;
+  const isLong = long / short >= TODAY_IMAGE_LONG_RATIO;
+  const sideScale = isLong ? TODAY_IMAGE_MAX_LONG_SIDE / long : TODAY_IMAGE_MAX_SIDE / long;
+  const scale = Math.min(1, sideScale, Math.sqrt(TODAY_IMAGE_MAX_PIXELS / pixels));
+  if (scale >= 1 && input.bytes <= TODAY_IMAGE_COMPRESS_ABOVE_BYTES) return { action: 'upload' };
   return {
     action: 'compress',
-    width: Math.max(1, Math.round(input.width * scale)),
-    height: Math.max(1, Math.round(input.height * scale)),
+    width: Math.max(1, Math.floor(input.width * scale)),
+    height: Math.max(1, Math.floor(input.height * scale)),
     maxBytes: TODAY_IMAGE_COMPRESS_ABOVE_BYTES,
-    quality: TODAY_IMAGE_QUALITY,
+    losslessFirst: input.mime === 'image/png' || input.mime === 'image/webp',
+    quality: { min: TODAY_IMAGE_QUALITY_MIN, max: TODAY_IMAGE_QUALITY_MAX },
   };
 }
 

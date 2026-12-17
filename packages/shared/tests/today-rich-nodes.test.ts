@@ -5,7 +5,9 @@ import { describe, expect, it } from 'vitest';
 import {
   TODAY_IMAGE_MAX_BYTES,
   createTodayAssetId,
+  followTodayRedirects,
   isTodayAssetId,
+  looksLikeTodayMarkdown,
   openTodayOutline,
   parseTodayPaste,
   parseTodayTable,
@@ -108,10 +110,152 @@ describe('Today tables', () => {
   });
 });
 
+describe('Today structured tables', () => {
+  const GFM = '| a | b |\n| --- | --: |\n| 1 | 2 |';
+  function tablePage() {
+    const doc = new LoroDoc();
+    doc.setPeerId(1n);
+    const outline = openTodayOutline(doc);
+    outline.paste({ kind: 'page-end' }, parseTodayPaste(GFM));
+    const [row] = outline.getAllNodes();
+    return { doc, outline, id: row!.id };
+  }
+  const fork = (doc: LoroDoc, peer: bigint) => {
+    const copy = new LoroDoc();
+    copy.setPeerId(peer);
+    copy.import(doc.export({ mode: 'snapshot' }));
+    return { doc: copy, outline: openTodayOutline(copy) };
+  };
+  const sync = (a: LoroDoc, b: LoroDoc) => {
+    a.import(b.export({ mode: 'update' }));
+    b.import(a.export({ mode: 'update' }));
+  };
+
+  it('keeps a valid table when two peers add columns and edit cells at once', () => {
+    const left = tablePage();
+    const right = fork(left.doc, 2n);
+    left.outline.editTable(left.id, { type: 'insertColumn', index: 1 });
+    left.outline.editTable(left.id, { type: 'cell', row: 0, col: 1, value: 'L' });
+    right.outline.editTable(left.id, { type: 'insertColumn', index: 2 });
+    right.outline.editTable(left.id, { type: 'cell', row: 0, col: 2, value: 'R' });
+    right.outline.editTable(left.id, { type: 'cell', row: 1, col: 0, value: '10' });
+    left.outline.editTable(left.id, { type: 'cell', row: 1, col: 1, value: 'x|y' });
+    sync(left.doc, right.doc);
+
+    const a = left.outline.getNode(left.id)!;
+    const b = right.outline.getNode(left.id)!;
+    expect(a.text).toBe(b.text);
+    const table = parseTodayTable(a.text)!;
+    expect(table.header).toHaveLength(4);
+    expect(table.header).toEqual(expect.arrayContaining(['a', 'b', 'L', 'R']));
+    expect(table.rows[0]).toEqual(expect.arrayContaining(['10', 'x|y', '2']));
+  });
+
+  it('turns an old text table into a structure on its first edit and keeps it in the projection', () => {
+    const doc = new LoroDoc();
+    const outline = openTodayOutline(doc);
+    outline.insertFirst(GFM);
+    const [row] = outline.getAllNodes();
+    // Written by a client that predates the structure: kind only, text holds the table.
+    doc.getTree('outline').getNodeByID(row!.id)!.data.set('kind', 'table');
+    doc.commit();
+    expect(outline.editTable(row!.id, { type: 'cell', row: 1, col: 1, value: '3' })).toBe(true);
+    expect(outline.getNode(row!.id)?.text).toBe('| a | b |\n| --- | --: |\n| 1 | 3 |');
+    // Clients that predate the structure read the node's own text.
+    const raw = doc.getTree('outline').getNodeByID(row!.id)!.data.get('text');
+    expect(String(raw)).toBe('| a | b |\n| --- | --: |\n| 1 | 3 |');
+    expect(outline.editTable(row!.id, { type: 'deleteRow', row: 0 })).toBe(false);
+  });
+
+  it('replaces a table from GFM keeping row and column identity by position', () => {
+    const left = tablePage();
+    const right = fork(left.doc, 2n);
+    // One peer rewrites the table as Markdown, the other edits a cell that survives.
+    left.outline.editTable(left.id, {
+      type: 'replace',
+      table: {
+        header: ['a', 'b'],
+        align: [null, 'right'],
+        rows: [
+          ['1', '2'],
+          ['5', '6'],
+        ],
+      },
+    });
+    right.outline.editTable(left.id, { type: 'cell', row: 1, col: 0, value: '1!' });
+    sync(left.doc, right.doc);
+    expect(parseTodayTable(left.outline.getNode(left.id)!.text)?.rows).toEqual([
+      ['1!', '2'],
+      ['5', '6'],
+    ]);
+  });
+
+  it('drops the structure when the node becomes text again', () => {
+    const page = tablePage();
+    page.outline.setBlock(page.id, undefined);
+    expect(page.doc.getTree('outline').getNodeByID(page.id)!.data.get('table')).toBeUndefined();
+    expect(page.outline.getNode(page.id)?.text).toBe(GFM);
+  });
+});
+
+describe('Today Markdown detection', () => {
+  it.each([
+    ['# just a shell comment\nls', false],
+    ['# Title\n- item', true],
+    ['# A\n## B', true],
+    ['$$\nx\n$$', true],
+    ['plain\nlines', false],
+  ])('%j → %s', (input, expected) => {
+    expect(looksLikeTodayMarkdown(input)).toBe(expected);
+  });
+});
+
+describe('Today redirects', () => {
+  const ws = 'ws1';
+  const link = (date: string, focus: string) =>
+    parseTodayLink(`lody://today/u1/${date}?workspace=${ws}&focus=${encodeURIComponent(focus)}`)!;
+
+  it('follows moves across days and stops on loops and missing pages', async () => {
+    const pages: Record<string, { nodes: string[]; redirects: Record<string, string> }> = {
+      '2026-12-15': {
+        nodes: [],
+        redirects: { '1@1': `lody://today/u1/2026-12-16?workspace=${ws}&focus=2%402` },
+      },
+      '2026-12-16': {
+        nodes: [],
+        redirects: { '2@2': `lody://today/u1/2026-12-17?workspace=${ws}&focus=3%403` },
+      },
+      '2026-12-17': {
+        nodes: ['3@3'],
+        redirects: { '9@9': `lody://today/u1/2026-12-15?workspace=${ws}&focus=8%408` },
+      },
+    };
+    pages['2026-12-15']!.redirects['8@8'] =
+      `lody://today/u1/2026-12-17?workspace=${ws}&focus=9%409`;
+    const lookup = async (at: ReturnType<typeof link>) => {
+      const page = pages[at.date];
+      return { exists: !!page?.nodes.includes(at.focus), redirect: page?.redirects[at.focus] };
+    };
+    expect(await followTodayRedirects(link('2026-12-15', '1@1'), lookup)).toEqual({
+      link: link('2026-12-17', '3@3'),
+      moved: true,
+    });
+    expect(await followTodayRedirects(link('2026-12-17', '3@3'), lookup)).toMatchObject({
+      moved: false,
+    });
+    expect(await followTodayRedirects(link('2026-12-15', '8@8'), lookup)).toBeNull();
+    expect(await followTodayRedirects(link('2026-12-14', '1@1'), lookup)).toBeNull();
+  });
+});
+
 describe('Today images', () => {
   it('creates asset ids in the contract form', () => {
     expect(isTodayAssetId(createTodayAssetId())).toBe(true);
     expect(readTodayImageRef({ ...image(), displayHeight: 50 })?.displayHeight).toBeUndefined();
+    expect(
+      readTodayImageRef({ ...image(), thumbhash: '1QcSHQRnh493V4dIh4eXh1h4kJUI' })?.thumbhash
+    ).toBe('1QcSHQRnh493V4dIh4eXh1h4kJUI');
+    expect(readTodayImageRef({ ...image(), thumbhash: 'not a hash!' })?.thumbhash).toBeUndefined();
   });
 
   it('plans uploads by the size rules', () => {
@@ -121,10 +265,14 @@ describe('Today images', () => {
     expect(
       planTodayImageUpload({ mime: 'image/png', bytes: 2e6, width: 8000, height: 4000 })
     ).toMatchObject({ action: 'compress', width: 4096, height: 2048 });
-    // A long screenshot keeps a readable width instead of shrinking to 4096 tall.
+    // A long screenshot keeps a readable width: the pixel budget, not 4096, binds it.
     expect(
       planTodayImageUpload({ mime: 'image/png', bytes: 9e6, width: 1290, height: 20000 })
-    ).toMatchObject({ action: 'compress', width: 1057, height: 16384 });
+    ).toMatchObject({ action: 'compress', width: 1015, height: 15749, losslessFirst: true });
+    // Within the size limits but over 5 MB: same dimensions, re-encoded.
+    expect(
+      planTodayImageUpload({ mime: 'image/png', bytes: 8e6, width: 1600, height: 900 })
+    ).toMatchObject({ action: 'compress', width: 1600, height: 900 });
     expect(
       planTodayImageUpload({
         mime: 'image/gif',

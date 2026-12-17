@@ -154,17 +154,23 @@ User decisions (2026-12-17); the shared data and protocol contract is
   with `[node text](address)` as rich text, so it pastes as the node's text elsewhere. Opening the address on
   the Web, or the `lody://` link on desktop, opens that node. Pasted into a Today node, a Today link becomes a
   reference that shows the target's current text and opens it on click. Agents use the same address through CLI
-  and MCP; there is no separate agent item.
+  and MCP; there is no separate agent item. A node moved to another day leaves a forwarding record on its old
+  page, so its old links and references still open it (and agents act on it there).
 - A node can be a multi-line code block (monospace, language label, copy button, horizontal scroll, long code
   folded to 20 lines) or a table (rendered as a grid with horizontal scroll inside its row; desktop and Web edit
-  cells in place). Typing ` ``` ` and Enter in an empty node starts a code block.
+  cells in place and insert, delete, move and align rows and columns). Two people editing one table at once,
+  including adding columns or rows, always end with a well-formed table. Typing ` ``` ` and Enter in an empty node
+  starts a code block; a `$$` block pastes as a math code block.
 - Any text node can hold one image below its text, inserted by paste, drop or the node menu on desktop and Web.
   Images are always uploaded, never stored in the page: to storage separate from conversation attachments that
   is never reclaimed, or to the machine's daemon in local-only workspaces. An image may be at most 10 MB; a larger
-  still image is scaled and re-encoded before upload. A corner handle resizes with the aspect ratio locked (Shift
+  still image is scaled and re-encoded before upload (screenshots stay sharp: lossless first, and long
+  screenshots keep a readable width). Before an image loads its box shows a blurred preview. A corner handle resizes with the aspect ratio locked (Shift
   unlocks it). Every client fits images to the column; an image taller than 480 px shows its top with a fade and
   "Expand", and a click opens a viewer with zoom and pan.
-- Pasting Markdown (text with a heading, code fence or table) keeps its structure: each heading becomes a node
+- Pasting Markdown (text with a code fence, table or math block, several headings, or a heading with a list)
+  keeps its structure; a single `# comment` line stays plain text. When the clipboard has both, the Markdown
+  text wins over the rich-text copy chat apps add. Structure: each heading becomes a node
   holding the content below it, nested by heading level; code fences and tables become their own nodes; list
   nesting and task markers are kept; inline markers are dropped. Other multi-line text keeps the line rule above.
 - Native iOS and Android show code blocks, tables and images and keep text editing; inserting images and editing
@@ -382,7 +388,9 @@ switching, live conversation mentions and Convert to task capabilities, adapted 
 - Page content: a `LoroTree` holds the outline structure (fractional-index ordering); each node's data holds a
   `LoroText` for its text (conversation mentions are marked characters in it); fold state and the to-do state
   (`todo: 'todo' | 'done'`, absent for plain text) are stored alongside, as are a block form (`kind: 'code' | 'table'`,
-  `lang`) and one image reference (`image`). A client that does not know a key ignores it and shows the node as text.
+  `lang`, and for tables a structured `table` whose GFM copy is kept in the node's text) and one image reference
+  (`image`). A client that does not know a key ignores it and shows the node as text. The page also keeps a
+  `redirects` map from nodes moved to another day to their new links.
 - Data is workspace-shared: every member can read and write every member's Today; neither the UI nor the sync
   layer distinguishes the page owner.
 - Encrypted workspaces: document rooms are encrypted by docId automatically and the meta flock is protected too,

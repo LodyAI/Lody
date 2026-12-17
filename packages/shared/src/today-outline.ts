@@ -9,6 +9,25 @@ import {
   type TreeID,
 } from 'loro-crdt';
 import {
+  createTodayTableStructure,
+  deleteTodayTableColumn,
+  deleteTodayTableRow,
+  hasTodayTableStructure,
+  insertTodayTableColumn,
+  insertTodayTableRow,
+  moveTodayTableColumn,
+  moveTodayTableRow,
+  readTodayTableStructure,
+  replaceTodayTableStructure,
+  setTodayTableAlign,
+  setTodayTableStructureCell,
+  TODAY_TABLE_KEY,
+} from './today-table';
+import {
+  parseTodayTable,
+  serializeTodayTable,
+  type TodayTable,
+  type TodayTableAlign,
   readTodayImageRef,
   readTodayNodeBlock,
   type TodayImageRef,
@@ -31,6 +50,8 @@ import {
  */
 export const TODAY_OUTLINE_TREE = 'outline';
 export const TODAY_OUTLINE_EDIT_ORIGIN = 'today:edit';
+/** Root map: node id moved to another day → the new node's `lody://today` link. */
+export const TODAY_REDIRECTS_MAP = 'redirects';
 /** Fold toggles: synced with the page but never undo steps. */
 export const TODAY_OUTLINE_FOLD_ORIGIN = 'sys:today-fold';
 /** Fractional-index jitter: fewer rearranges when peers insert at the same spot. */
@@ -74,6 +95,18 @@ export type TodayNodeView = {
   block?: TodayNodeBlock;
   image?: TodayImageRef;
 };
+
+/** Edits of a structured table (row 0 is the header; see `today-table.ts`). */
+export type TodayTableEdit =
+  | { type: 'cell'; row: number; col: number; value: string }
+  | { type: 'insertRow'; index: number }
+  | { type: 'insertColumn'; index: number }
+  | { type: 'deleteRow'; row: number }
+  | { type: 'deleteColumn'; col: number }
+  | { type: 'moveRow'; from: number; to: number }
+  | { type: 'moveColumn'; from: number; to: number }
+  | { type: 'align'; col: number; align: TodayTableAlign }
+  | { type: 'replace'; table: TodayTable };
 
 export type TodayPageSnapshot = {
   /** Nodes in document order, excluding children of folded nodes. */
@@ -142,6 +175,8 @@ export type TodayOutline = {
   setTodo(ids: readonly TodayNodeId[], state: TodayTodoState | undefined): boolean;
   /** Make a node a code or table block, or text again (`undefined`); its text is kept. */
   setBlock(id: TodayNodeId, block: TodayNodeBlock | undefined): boolean;
+  /** One structured-table edit on a table node, as one commit. */
+  editTable(id: TodayNodeId, edit: TodayTableEdit): boolean;
   /** Attach, replace or (with `undefined`) remove a node's image. */
   setImage(id: TodayNodeId, image: TodayImageRef | undefined): boolean;
   /** Replace one node's rich text in a single commit, keeping its children, todo and fold. */
@@ -158,7 +193,16 @@ export type TodayOutline = {
   onViewChange(listener: () => void): () => void;
   dispose(): void;
   /** Focus moves to the previous surviving row (of a zoomed root's subtree with `within`). */
-  deleteNodes(ids: readonly TodayNodeId[], options?: { within?: TodayNodeId }): FocusIntent;
+  /**
+   * `redirects`: moved-away node id → its new node's `lody://today` link, written
+   * to the page's `redirects` map in the same commit (§2 of the contract).
+   */
+  deleteNodes(
+    ids: readonly TodayNodeId[],
+    options?: { within?: TodayNodeId; redirects?: ReadonlyMap<TodayNodeId, string> }
+  ): FocusIntent;
+  /** Where a node moved to another day went: its new `lody://today` link, if recorded. */
+  redirectOf(id: TodayNodeId): string | undefined;
   /** Replace `deleteCount` characters at `offset` with one mention; the caret lands after it. */
   insertMention(
     id: TodayNodeId,
@@ -341,6 +385,13 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
   };
   const stopCacheWatch = doc.subscribe((batch) => {
     for (const event of batch.events) {
+      // A structured table's cells and lists: its row text is their projection.
+      if (event.path[0] === TODAY_OUTLINE_TREE && event.path[2] === TODAY_TABLE_KEY) {
+        const owner = String(event.path[1]);
+        richCache.delete(owner);
+        dirtyText.add(owner);
+        continue;
+      }
       if (event.diff.type === 'tree') {
         structureDirty = true;
         if (mirrorBroken) continue;
@@ -462,7 +513,15 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     const value = node.data.get('text');
     return value instanceof LoroText ? value : undefined;
   };
+  /** A structured table's rows read from its structure, never from the (possibly stale) projection. */
+  const tableRich = (node: Node): TodayRichText | undefined => {
+    if (node.data.get('kind') !== 'table') return undefined;
+    const table = readTodayTableStructure(node.data);
+    return table ? { text: serializeTodayTable(table), mentions: [] } : undefined;
+  };
   const readRich = (node: Node): TodayRichText => {
+    const structured = tableRich(node);
+    if (structured) return structured;
     const text = textOf(node);
     return text ? readTodayText(text) : { text: '', mentions: [] };
   };
@@ -478,12 +537,20 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     if (!block) {
       node.data.delete('kind');
       node.data.delete('lang');
+      node.data.delete(TODAY_TABLE_KEY);
       return true;
     }
     node.data.set('kind', block.kind);
     if (block.kind === 'code') node.data.set('lang', block.lang);
     else node.data.delete('lang');
     node.data.delete('todo');
+    if (block.kind === 'table' && !hasTodayTableStructure(node.data)) {
+      const text = textOf(node)?.toString() ?? '';
+      createTodayTableStructure(
+        node.data,
+        parseTodayTable(text) ?? { header: [text.trim()], align: [null], rows: [] }
+      );
+    } else if (block.kind !== 'table') node.data.delete(TODAY_TABLE_KEY);
     return true;
   };
   const writeImage = (node: Node, image: TodayImageRef | undefined) => {
@@ -515,7 +582,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     if (cached) return cached;
     const text = textOf(node);
     if (text) textOwner.set(String(text.id), id);
-    const rich = text ? readTodayText(text) : { text: '', mentions: [] };
+    const rich = tableRich(node) ?? (text ? readTodayText(text) : { text: '', mentions: [] });
     richCache.set(id, rich);
     return rich;
   };
@@ -1109,6 +1176,45 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       return true;
     },
 
+    editTable: (id, edit) => {
+      const node = live(id);
+      if (!node || node.data.get('kind') !== 'table') return false;
+      const data = node.data;
+      let changed: boolean;
+      switch (edit.type) {
+        case 'cell':
+          changed = setTodayTableStructureCell(data, edit.row, edit.col, edit.value);
+          break;
+        case 'insertRow':
+          changed = insertTodayTableRow(data, edit.index);
+          break;
+        case 'insertColumn':
+          changed = insertTodayTableColumn(data, edit.index);
+          break;
+        case 'deleteRow':
+          changed = deleteTodayTableRow(data, edit.row);
+          break;
+        case 'deleteColumn':
+          changed = deleteTodayTableColumn(data, edit.col);
+          break;
+        case 'moveRow':
+          changed = moveTodayTableRow(data, edit.from, edit.to);
+          break;
+        case 'moveColumn':
+          changed = moveTodayTableColumn(data, edit.from, edit.to);
+          break;
+        case 'align':
+          changed = setTodayTableAlign(data, edit.col, edit.align);
+          break;
+        case 'replace':
+          replaceTodayTableStructure(data, edit.table);
+          changed = true;
+          break;
+      }
+      if (changed) commit();
+      return changed;
+    },
+
     setImage: (id, image) => {
       const node = live(id);
       if (!node || !writeImage(node, image)) return false;
@@ -1163,8 +1269,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
           tree.delete(node.id);
         }
       }
+      if (options?.redirects?.size) {
+        const redirects = doc.getMap(TODAY_REDIRECTS_MAP);
+        for (const [from, to] of options.redirects) redirects.set(from, to);
+      }
       commit();
       return survivor ? { nodeId: survivor, offset: 'end' } : null;
+    },
+
+    redirectOf: (id) => {
+      const value = doc.getMap(TODAY_REDIRECTS_MAP).get(id);
+      return typeof value === 'string' ? value : undefined;
     },
 
     insertMention: (id, offset, deleteCount, mention) => {
@@ -1502,7 +1617,34 @@ export function createTodayPageUndo(
 }
 
 /** A Today page as the cross-day move and its undo see it. */
-export type TodayMovablePage = { outline: TodayOutline; undo: TodayPageUndo };
+export type TodayMovablePage = {
+  outline: TodayOutline;
+  undo: TodayPageUndo;
+  /** The `lody://today` link of a node on this page; enables redirect records on moves away. */
+  nodeLink?: (id: TodayNodeId) => string;
+};
+
+/** Old id → new id for every node of the moved subtrees, matched by position. */
+function pairMovedNodes(
+  source: TodayOutline,
+  sourceIds: readonly TodayNodeId[],
+  target: TodayOutline,
+  targetIds: readonly TodayNodeId[]
+): Map<TodayNodeId, TodayNodeId> {
+  const pairs = new Map<TodayNodeId, TodayNodeId>();
+  const visit = (from: TodayNodeId, to: TodayNodeId) => {
+    pairs.set(from, to);
+    const fromKids = source.childIds(from);
+    const toKids = target.childIds(to);
+    fromKids.forEach((child, index) => {
+      if (toKids[index]) visit(child, toKids[index]);
+    });
+  };
+  sourceIds.forEach((id, index) => {
+    if (targetIds[index]) visit(id, targetIds[index]);
+  });
+  return pairs;
+}
 
 /**
  * Move subtrees from one day's page to another's (another document): they are
@@ -1527,7 +1669,17 @@ export function moveTodayNodesBetweenPages(
     return target.outline.insertFragments(at, fragments);
   });
   if (moved.length === 0) return [];
-  source.undo.structural(() => source.outline.deleteNodes(ids, { within: options.within }));
+  const link = target.nodeLink;
+  const redirects = link
+    ? new Map(
+        [...pairMovedNodes(source.outline, ids, target.outline, moved)].map(
+          ([from, to]) => [from, link(to)] as const
+        )
+      )
+    : undefined;
+  source.undo.structural(() =>
+    source.outline.deleteNodes(ids, { within: options.within, ...(redirects ? { redirects } : {}) })
+  );
   return moved;
 }
 

@@ -22,6 +22,19 @@ implementation needs a change here, change this page first in its own PR.
   under `##` nests below the nearest shallower heading.
 - Work runs in parallel per surface after this contract lands.
 
+Second round (2026-12-17), after the best-practice research:
+
+- Tables are structured CRDT data; the GFM `text` is a derived projection (§1). Text-backed
+  tables corrupt under concurrent structural edits (a `|` lands inside a cell, header and
+  delimiter widths diverge) and no surveyed product repairs that after a merge.
+- A node moved to another day leaves a redirect record on its old page, so old links and
+  agent references follow it (§2). A global node id is deferred.
+- Images carry an optional ThumbHash placeholder (§1, §3).
+- The Node CLI does not add an image encoder: it refuses an image the §3 rules would
+  compress and names the Rust daemon, which compresses (§6).
+- `uploadImage` keeps reading any local path the daemon can read; URL fetches get SSRF
+  guards (§6).
+
 ## 1. Node data (LoroTree `outline`, node data map)
 
 Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `collapsed`,
@@ -31,16 +44,32 @@ Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `col
 | ------- | ---------------------------- | ------------------------------------------------------------ |
 | `kind`  | `'code' \| 'table'` (string) | Absent = text node. Unknown values render as text.           |
 | `lang`  | string                       | `kind: 'code'` only. Lowercase fence info word, may be `''`. |
+| `table` | LoroMap (see below)          | `kind: 'table'` only. The table's structure.                 |
 | `image` | JSON object (see below)      | Any text node may carry one image, shown below its text.     |
 
 - `code`: `text` holds the code verbatim, no fences, no mentions, `\n` line breaks. `todo`
   is ignored on code nodes. Old clients show the code as multi-line text.
-- `table`: `text` holds a canonical GFM table: header row, delimiter row (`---`, `:--`,
-  `--:`, `:-:`), body rows; each line `| a | b |`; `|` inside a cell escaped as `\|`;
-  in-cell line breaks as `<br>`. No mentions in v1. Cell edits rewrite only the changed
-  cell range (via `text-diff`) so concurrent edits to different cells merge. Writers
-  normalize with the shared `normalizeTodayTable` (TS) / `normalize_today_table` (Rust);
-  readers accept any valid GFM table and ragged rows (padded on render).
+- `table` (AFFiNE-style; TS `today-table.ts`, Rust mirrors it): a LoroMap holding
+  - `cols`: LoroMovableList of column ids (`c_` + 10 base32 chars);
+  - `rows`: LoroMovableList of row ids (`r_` + 10), `rows[0]` being the header row;
+  - `cells`: LoroMap `<rowId>:<colId>` → LoroText; a missing cell reads as `''`. Inserting
+    a row or column creates its cells in the same commit, so no two peers create one cell;
+  - `align`: LoroMap colId → `'left' | 'center' | 'right'`; absent = none.
+
+  Concurrent row/column inserts, moves and cell edits merge without breaking the table.
+  A cell edit is a minimal splice of that cell's LoroText. No mentions in cells in v1.
+  Every write through the shared functions also rewrites the node's `text` (by minimal
+  diff, same commit) to the canonical GFM projection: header row, delimiter row (`---`,
+  `:--`, `--:`, `:-:`), body rows, `|` escaped as `\|`, line breaks as `<br>`. Clients and
+  agents that predate the structure read and show that text. Readers that know `table`
+  derive everything from the structure and ignore `text`, which can lag after a merge until
+  the next write. A table node without `table` (written by an old client or old version)
+  is read from its `text` and gets its structure built on its first structured write.
+  Making the node text again deletes `table` and keeps the projection as its text.
+  Ops (TS `TodayOutline.editTable`): `cell`, `insertRow`, `insertColumn`, `deleteRow` (never
+  the header), `deleteColumn` (never the last), `moveRow`, `moveColumn`, `align`, and
+  `replace` (a whole table from GFM: ids kept by position, cells changed by minimal edits).
+
 - `image` is one plain JSON value written whole (last writer wins), so every runtime reads it
   without nested containers. Keys:
 
@@ -56,6 +85,7 @@ Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `col
   | `displayHeight`  | number | Optional; set only when the user unlocked the aspect ratio.  |
   | `alt`            | string | Optional; defaults to the file name.                         |
   | `encryption`     | string | Encrypted workspaces: the JSON manifest of §3.               |
+  | `thumbhash`      | string | Optional ThumbHash, standard base64 (≤ 36 chars) (§3).       |
 
   A malformed value reads as no image. TS: `readTodayImageRef`; ids from `createTodayAssetId`.
 
@@ -65,7 +95,16 @@ Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `col
 ## 2. Links and anchors
 
 - Anchor: the Loro TreeID `counter@peer` (existing `focus`). It is stable across moves on
-  the same page; a move to another date creates a new node and the old link dangles.
+  the same page. A move to another date creates a new node with a new id.
+- Redirects: the page document's root LoroMap `redirects` maps a moved-away TreeID to the
+  `lody://today` link of the node that replaced it, for every node of each moved subtree.
+  The cross-day move writes it in the same commit as the deletion (TS
+  `moveTodayNodesBetweenPages` when the target page supplies `nodeLink`), so undo removes
+  it and redo restores it. Entries are never pruned. Resolution (TS
+  `followTodayRedirects`): when the focused id is not on its page, follow `redirects` page
+  by page, at most 8 hops, within the same workspace, stopping on a loop. UI opens the
+  final node (and shows "moved" briefly); agents act on it and reply `moved: true` with its
+  current `link`. A node absent with no redirect is "not found" as before.
 - Forms, all resolving to `{workspaceId, userId, date, focus}`:
   - `lody://today/<enc userId>/<date>?workspace=<workspaceId>&focus=<enc id>` (exists).
   - `https://<app origin>/<workspaceSlug>/today?member=<enc userId>&date=<date>&workspace=<id>[&focus=<enc id>]`;
@@ -78,8 +117,9 @@ Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `col
   The label is the node's plain text (mentions as their titles), trimmed to 80 chars;
   an empty node uses the date.
 - Paste of a Today link into a Today node: becomes a mention `{kind: 'today', id: <lody://
-link>, label: <snapshot text>}`. It renders the target node's live text when its page is
-  loaded, the `label` otherwise, and clicking opens the node. Old clients show the existing
+link>, label: <snapshot text>}`. The `mention` mark on its U+FFFC stores all three keys
+  (`label` optional; readers that ignore it still get `kind` and `id`). It renders the target
+  node's live text when its page is loaded, the `label` otherwise, and clicking opens the node. Old clients show the existing
   unknown-kind grey placeholder. Chat composer and chat Markdown render Today links as the
   existing chips, labelled with the Markdown link text.
 - CLI/MCP target refs accept both URL forms (https only from `lody.ai`, `*.lody.ai` or the
@@ -88,13 +128,15 @@ link>, label: <snapshot text>}`. It renders the target node's live text when its
 
 ## 3. Image assets
 
-Cloud protocol (DTOs and paths in `packages/cloud-api`). The hosted service keeps
+Cloud protocol (DTOs, paths and the HTTP transport in `packages/cloud-api/today-assets`;
+paths below are relative to the API's `/api` prefix, as session images are). The hosted service keeps
 Today assets in storage separate from session attachments and never reclaims them
 on the session-attachment schedule; that service is not in this repository. Any
 workspace member may read and write (Today is workspace-shared):
 
 - `POST /workspaces/:ws/today-assets/upload` multipart `{assetId, file}`, plaintext
-  workspaces; 10 MB cap, the four image MIME types; idempotent per `assetId`.
+  workspaces; 10 MB cap, the four image MIME types; idempotent per `assetId`. Replies
+  `{asset: {assetId, mime, bytes}}`; 413 and 415 mean too large and unsupported type.
 - `GET /workspaces/:ws/today-assets/:assetId` and `/thumbnail?width=` (resized
   server-side, like session images).
 - `PUT /workspaces/:ws/today-assets/:assetId/chunks/:n` and `GET …/chunks/:n`:
@@ -102,23 +144,47 @@ workspace member may read and write (Today is workspace-shared):
   service never sees keys and makes no thumbnails.
 - Deleting a workspace or account deletes its Today assets.
 
-Size limit and client compression (every uploader: Web/desktop, Node CLI, Rust daemon):
+Size limit and client compression (Web/desktop and Rust daemon; the Node CLI refuses
+instead, §6). TS `planTodayImageUpload` is the reference; Rust mirrors its numbers.
 
-- Hard limit 10 MB per image, enforced by the service and by every client before upload.
-- A still image over 5 MB, or with a side longer than 4096 px, is compressed before upload:
-  scale so the longest side is at most 4096 px, re-encode (keep PNG when it has transparency
-  and fits, else WebP, falling back to JPEG where WebP encoding is unavailable) at quality
-  0.85, then step quality and scale down until it is at most 5 MB. `width`/`height` record the
-  uploaded image. Very long screenshots keep their full height by scaling only the long side
-  limit to 16384 px when the short side would drop below 1080 px.
+- Hard limit 10 MB per uploaded image, enforced by the service and by every client.
+  Inputs over 50 MB are refused before decoding.
+- Target size: scale (never up) so the image has at most 16,000,000 pixels (under
+  Safari's 16,777,216 canvas cap) and its long side is at most 4096 px, or 16384 px for a
+  long image (long side ≥ 3 × short side, i.e. scrolling screenshots, which keep readable
+  text). An image already within both and ≤ 5 MB is uploaded unchanged.
+- Otherwise re-encode at the target size, aiming at ≤ 5 MB: first lossless (PNG for PNG
+  sources, which are usually screenshots; WebP lossless where available), then lossy WebP
+  (JPEG where the runtime cannot encode WebP: Safari's `toBlob` silently returns PNG, so
+  check the returned type; the Rust daemon uses the `webp` crate) with quality bisected in
+  0.6–0.92, and only then scale down further by 0.85 steps. Keep the original when the
+  re-encode saves under 10 % and the original is within the limits. Apply EXIF orientation,
+  then drop metadata (EXIF, GPS); convert to sRGB. `width`/`height` record the uploaded image.
 - An animated GIF is uploaded as is when at most 10 MB and refused with a message otherwise.
-- The result that still exceeds 10 MB is refused with a message; nothing is inlined.
+- A result still over 10 MB is refused with a message; nothing is inlined.
+- ThumbHash: the uploader computes it from the uploaded image scaled to ≤ 100 px and
+  writes it with the ref. Readers draw it in the reserved box until the image loads (it
+  matters most in encrypted workspaces, which have no server thumbnails). Absent = a
+  neutral box.
 
 Encryption reuses `encrypted-attachment.ts` with associated-data context
-`{purpose: 'today-asset', workspaceId, assetId}` instead of the session context.
+`{purpose: 'today-asset', workspaceId, assetId}` instead of the session context. Each
+chunk's AES-GCM associated data is the JSON array `['lody-encrypted-attachment-v1',
+'today-asset', workspaceId, assetId, resourceId, kind, sizeBytes, fileName, mimeType,
+4194304, chunkIndex]` (session attachments keep `[…, workspaceId, sessionId, …]`). The
+manifest has `kind: 'file'` (the `image` kind is capped at the 5 MB session limit),
+`fileName` = the asset id, `mimeType` = the ref's `mime`, and `parts` = `["0", "1", …]`,
+the chunk indices of the `chunks/:n` route. It is stored as JSON in the ref's
+`encryption`, which readers check against the ref (`assetId`, `mime`, `bytes`) before
+decrypting. Chunk routes take the workspace's encrypted-attachment grant as bearer; the
+plaintext routes take the account bearer. TS: `uploadTodayAsset`/`downloadTodayAsset`
+in `@lody/shared` over a `TodayAssetTransport`.
 
 Local-only workspaces: the daemon stores `<lodyDataDir>/today-assets/<ws>/<assetId>` with
-no retention sweep, served through the existing `previewFile` path; other machines show
+no retention sweep, served through the existing `previewFile` path. Desktop reaches it
+through local control `today/asset-store-local` `{machineId, workspaceId, assetId, mime,
+base64}` and `today/asset-resolve-local` `{machineId, workspaceId, assetId}` → `{path}`
+(same-machine local socket only); other machines show
 a "stored on <machine>" placeholder.
 
 Clients resolve an `image` to a displayable URL through one function per runtime:
@@ -137,7 +203,10 @@ UniFFI.
   `displayHeight` scaled by the same factor). Rendered height caps at 480 px: taller images
   crop from the top with a bottom fade and "Expand"; expanded shows the full height. Tap/click
   opens a viewer with zoom and pan. Load lazily near the viewport; reserve the box from
-  `width/height` so rows do not jump.
+  `width/height` so rows do not jump, filled with the ThumbHash when present.
+- Table editing (desktop/Web): click a cell to edit it in place (Enter commits, Tab moves to
+  the next cell, adding a row after the last); a row/column menu inserts, deletes, moves and
+  aligns. Each action is one `editTable` call and one undo step.
 - Editing (desktop/Web): a corner handle resizes with locked aspect, Shift unlocks; the
   write sets `displayWidth` (and `displayHeight` only when unlocked) as one undo step.
   Paste or drop of image files inserts into an empty current node or new sibling nodes.
@@ -150,8 +219,12 @@ UniFFI.
 One grammar, implemented in TS (`packages/shared/src/today-markdown.ts`) and Rust
 (`parse_today_markdown`), both validated against the shared fixtures
 `packages/shared/tests/fixtures/today-markdown/` (`*.md`/`*.txt` → `*.json`). Paste entry
-`parseTodayPaste`: input with an ATX heading, a code fence or a GFM table is Markdown
-(`parseTodayMarkdown`); anything else keeps today's line rule (`parseTodayPasteText`).
+`parseTodayPaste`: input is Markdown (`parseTodayMarkdown`) when it has a code fence, a `$$`
+block or a GFM table, two or more ATX headings, or one ATX heading plus a list item or
+quote (`looksLikeTodayMarkdown`); a lone `# comment` line (shell, Python) is not enough.
+Anything else keeps today's line rule (`parseTodayPasteText`). On paste, clients prefer
+the clipboard's `text/plain` when it is Markdown by that test: chat UIs put a lossy HTML
+re-render beside the original Markdown.
 Rules:
 
 - ATX/Setext headings: node with text; nests under the nearest previous heading of a
@@ -162,14 +235,22 @@ Rules:
 - Fenced code (` ``` ` or `~~~`): one `code` node, `lang` from the info string. Indented
   code is not recognized (indentation means nesting in an outline).
 - Setext headings (`===`/`---` under a single line) count as levels 1 and 2.
-- GFM tables: one `table` node, normalized.
+- `$$` … `$$` blocks: one `code` node with `lang: 'math'`, body kept verbatim.
+- GFM tables: one `table` node, normalized; inserting it builds its structure (§1).
 - Blockquotes: their content as nodes, `> ` stripped. `---` rules dropped.
 - Inline formatting markers are removed (`**a**` → `a`, `` `a` `` → `a`); links keep
   `text (url)` unless text equals url; images `![alt](url)` stay as text `alt (url)`.
 
-Export (copy, `lody today export`, MCP `markdown`) writes code as fenced blocks, tables as
-the stored GFM, images as `![alt](<webUrl or lody asset link>)`, all indented under their
-list item.
+Export (copy, `lody today export`, MCP `markdown`) writes code as fenced blocks (`math`
+as `$$`), tables as the GFM projection of their structure, images as `![alt](<webUrl or lody asset link>)`, all indented under their
+list item. A code or table node is written as its block alone at the node's indent, without a
+`- ` bullet, so the parser nests it under the item above again (TS:
+`serializeTodayOutlineMarkdown`).
+
+- Paste into a node: a fragment list containing a code, table or image node never merges
+  into the node's text. It fills the node when that node is an empty text node without
+  children or image, and otherwise lands as siblings after it (`TodayOutline.paste`), in
+  one commit. Inserted images use the same rule.
 
 ## 6. Agent surface (Node CLI and Rust daemon, identical JSON)
 
@@ -177,14 +258,48 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
 (`{assetId, mime, width, height, displayWidth?, displayHeight?, alt?}`), `webUrl`.
 `lody_today_edit` / `lody today` gain:
 
-- `add` / `edit` accept `kind`, `lang`, and `markdown` (parsed by §5; `edit` with
-  `kind: 'table'` replaces the table text).
+- `add` / `edit` accept `kind`, `lang`, and `markdown` (parsed by §5). A table in `add`
+  Markdown creates a structured table; `edit` of a table node with a GFM table in `text`
+  is a `replace` (ids kept by position).
 - `uploadImage {target, path | url, alt?, displayWidth?}` reads the local file (or downloads
   the URL), applies the §3 size rules, uploads it (or stores it in the daemon store for
   local-only workspaces) and sets `image` on the target node; `removeImage {target}`.
-- `getImage {target, out?}` downloads the original to a file path and returns it; MCP also
-  returns it as an image content block when ≤ 5 MB.
-- `cell {target, row, col, text}` rewrites one table cell (row 0 = header).
+- `getImage {target, out?}` downloads the original to a file path and returns it. MCP also
+  returns an inline image content block only when a copy scaled to a 1568 px long side
+  encodes to ≤ 1 MB (larger inline images cost agents far more tokens than they help);
+  otherwise only the path.
+- `cell {target, row, col, text}` rewrites one table cell (row 0 = header). Structural
+  table changes go through `edit` with the whole table (`replace`).
+- A target that moved to another day resolves through §2 redirects; the reply carries
+  `moved: true` and the node's current `link`.
+
+Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon follows them:
+
+- `markdown` is a boolean: `text` holds the Markdown. On `edit` it must describe exactly
+  one node without children (a fence makes it a code node). `kind` and `lang` accept
+  `'text' | 'code'`; omitting `kind` on `edit` keeps the node's form.
+- Tables are written only through the structured functions of §1; nothing writes table
+  `text` directly. Table JSON in read output adds `table: {header, align, rows}`.
+- `uploadImage` and `removeImage` belong to `lody_today_edit`; `getImage` belongs to the
+  read-only `lody_today`. Their node field is `target`. `out` and relative `path` resolve
+  against the calling Session's working directory; without `out`, a local-store image
+  returns its store file and a cloud image a temp file. The JSON reply is
+  `{ok, link, path, image, bytes}`.
+- Images are sniffed from their bytes (the file extension is ignored); `alt` defaults to
+  the file name. The Node CLI has no image encoder: it refuses an image the §3 rules would
+  compress, naming its size and dimensions and that the Rust daemon compresses. Both
+  agent surfaces implement the §3 encrypted format (as the Web client does) rather than
+  refusing encrypted workspaces.
+- `path` may be any file the daemon user can read (owner decision); it must sniff as one
+  of the four image types and is size-checked before it is read whole.
+- `url` fetches: `http`/`https` only; resolve the host and refuse loopback, private,
+  link-local, CGNAT, multicast and unspecified addresses (IPv4 and IPv6, including
+  IPv4-mapped IPv6); connect to the resolved address (no second lookup); follow at most 3
+  redirects, re-checking each; 20 s timeout; stop reading past 50 MB.
+- Cloud routes are under the server API prefix: `/api/workspaces/:ws/today-assets/…`.
+- `webUrl` uses the configured app origin (`SITE_URL`, default `https://lody.ai`) and the
+  workspace slug; it is omitted for local-only workspaces and workspaces without a slug.
+  Markdown writes an image as `![alt](<node webUrl, else node lody:// link>)`.
 
 ## 7. Work split
 

@@ -37,12 +37,24 @@ function indentOf(line: string): number {
   return width;
 }
 
-/** Input is parsed as Markdown when it has a heading, a code fence or a table; otherwise as lines. */
+const MATH_FENCE = /^(\s*)\$\$\s*$/;
+
+/**
+ * Input is parsed as Markdown when it has a code fence, a GFM table or a `$$`
+ * block, two or more ATX headings, or one heading plus a list item or quote;
+ * otherwise as lines. One `# comment` line alone (shell, Python) stays text.
+ */
 export function looksLikeTodayMarkdown(input: string): boolean {
   const lines = input.replace(/\r\n?/g, '\n').split('\n');
-  return lines.some(
-    (line, index) => ATX_HEADING.test(line) || FENCE.test(line) || isTodayTableStart(lines, index)
-  );
+  let headings = 0;
+  let listOrQuote = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (FENCE.test(line) || MATH_FENCE.test(line) || isTodayTableStart(lines, index)) return true;
+    if (/^ {0,3}#{1,6}[ \t]+\S/.test(line)) headings += 1;
+    else if (LIST_ITEM.test(line) || /^\s*>/.test(line)) listOrQuote = true;
+  }
+  return headings >= 2 || (headings === 1 && listOrQuote);
 }
 
 /** Inline Markdown markers removed; the text itself kept (§5). */
@@ -125,6 +137,18 @@ export function parseTodayMarkdown(input: string): TodayFragment[] {
       continue;
     }
 
+    if (MATH_FENCE.test(line)) {
+      const body: string[] = [];
+      let end = index + 1;
+      while (end < lines.length && !MATH_FENCE.test(lines[end]!)) {
+        body.push(lines[end]!.slice(Math.min(indent, indentOf(lines[end]!))));
+        end += 1;
+      }
+      containerFor(indent).push(leaf(body.join('\n'), { block: { kind: 'code', lang: 'math' } }));
+      index = end;
+      continue;
+    }
+
     const heading = indent < 4 ? ATX_HEADING.exec(line) : null;
     const setext =
       !heading &&
@@ -202,6 +226,7 @@ function startsBlock(lines: readonly string[], index: number): boolean {
   const line = lines[index]!;
   return (
     FENCE.test(line) ||
+    MATH_FENCE.test(line) ||
     ATX_HEADING.test(line) ||
     RULE.test(line) ||
     LIST_ITEM.test(line) ||
