@@ -94,7 +94,6 @@ impl WiredE2eeBundle {
 
         let keyring_bridge = Arc::new(HubKeyringBridgeAdapter::deferred(
             LocalFsE2eeWipeFence::new(effective_data_dir),
-            host_env.e2ee_at_rest,
         ));
         let wipe_fence_store = Arc::new(E2eeWipeFenceStore::new(effective_data_dir));
         let wipe_fence: Arc<dyn E2eeWipeFencePort> =
@@ -107,7 +106,6 @@ impl WiredE2eeBundle {
             Arc::clone(&clock),
         );
         cfg.custody_mode = custody_mode;
-        cfg.at_rest_encryption = host_env.e2ee_at_rest;
         cfg.auth_token = auth_token;
         cfg.keyring_bridge = Arc::clone(&keyring_bridge) as Arc<dyn E2eeKeyringBridgePort>;
         cfg.wipe_fence = wipe_fence;
@@ -321,34 +319,22 @@ fn resolve_profile_and_token(
 // 1. HubKeyringBridgeAdapter (`LoroEngineHub` + `HubKeyringAdapter` -> `E2eeKeyringBridgePort`)
 // ---------------------------------------------------------------------------
 
-/// Bridges the lifecycle controller to the engine hub's keyring and R19 at-rest key registry.
-///
-/// With at-rest sealing required, `apply_state` refuses a workspace whose at-rest key is not
-/// installed, because applying state opens the namespace database and an open without the key
-/// would create (or keep) plaintext content for an encrypted workspace.
+/// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
-    require_at_rest: bool,
-    at_rest_workspaces: Mutex<BTreeSet<String>>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
 impl HubKeyringBridgeAdapter {
-    pub fn new(
-        hub: Arc<LoroEngineHub>,
-        fallback_fence: LocalFsE2eeWipeFence,
-        require_at_rest: bool,
-    ) -> Self {
-        let bridge = Self::deferred(fallback_fence, require_at_rest);
+    pub fn new(hub: Arc<LoroEngineHub>, fallback_fence: LocalFsE2eeWipeFence) -> Self {
+        let bridge = Self::deferred(fallback_fence);
         bridge.attach_hub(hub);
         bridge
     }
 
-    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence, require_at_rest: bool) -> Self {
+    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
         Self {
             adapter: OnceLock::new(),
-            require_at_rest,
-            at_rest_workspaces: Mutex::new(BTreeSet::new()),
             _fallback_fence: fallback_fence,
         }
     }
@@ -383,12 +369,6 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         state: &NamespaceKeyringState,
     ) -> PortResult<()> {
         let adapter = self.require_adapter()?;
-        if self.require_at_rest && !self.has_at_rest_key(workspace_id) {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "e2ee_at_rest_key_required: encrypted workspace at-rest key is not installed",
-            ));
-        }
         let hub_state = HubKeyringState {
             genesis: state.genesis,
             content_version: state.content_version,
@@ -433,22 +413,16 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
         key: Zeroizing<[u8; 32]>,
     ) -> PortResult<()> {
         let hub = self.require_hub()?;
-        hub.install_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()), *key);
-        self.at_rest_workspaces
-            .lock()
-            .insert(workspace_id.to_string());
-        Ok(())
+        hub.install_workspace_at_rest_key(
+            &WorkspaceId(workspace_id.to_string()),
+            lody_engine::hub::AtRestKey::from_zeroizing(key),
+        )
     }
 
     fn forget_at_rest_key(&self, workspace_id: &str) {
-        self.at_rest_workspaces.lock().remove(workspace_id);
         if let Some((hub, _)) = self.adapter.get() {
             hub.forget_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()));
         }
-    }
-
-    fn has_at_rest_key(&self, workspace_id: &str) -> bool {
-        self.at_rest_workspaces.lock().contains(workspace_id)
     }
 }
 

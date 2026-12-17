@@ -481,13 +481,13 @@ pub fn open_mobile_lody_client_with_ca(
     let protector: Arc<dyn ContentProtector> = Arc::new(LodyKeyringProtector::new());
     let at_rest_keys = AtRestKeyRing::new();
     let at_rest_ring = Arc::clone(&at_rest_keys);
-    // R19: encrypted workspaces get their key only after E2EE unlock; plaintext ones never do.
-    let at_rest_provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
+    // Only legacy schema 2 files consult the ring populated on E2EE unlock.
+    let migration_provider: Arc<dyn AtRestKeyProvider> = Arc::new(move |namespace: &str| {
         Ok(at_rest_ring
             .key_for(namespace)
             .map(AtRestKey::from_zeroizing))
     });
-    let repo_engine = RepoEngine::open_dir_with_at_rest_keys(
+    let repo_engine = RepoEngine::open_dir_with_at_rest_migration_keys(
         &repo_dir,
         OpenDirOptions {
             lock_directory: true,
@@ -496,7 +496,7 @@ pub fn open_mobile_lody_client_with_ca(
             // the E2EE anti-downgrade gate and minting a scoped content grant (`R18` safe).
             default_streams_url: None,
         },
-        at_rest_provider,
+        migration_provider,
     )
     .map_err(|err| {
         MobileClientError::unavailable(format!("failed to open mobile RepoEngine: {err}"))

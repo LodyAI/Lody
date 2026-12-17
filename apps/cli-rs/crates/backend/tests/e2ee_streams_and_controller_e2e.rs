@@ -716,10 +716,6 @@ impl E2eeKeyringBridgePort for RecordingKeyringBridge {
     }
 
     fn forget_at_rest_key(&self, _workspace_id: &str) {}
-
-    fn has_at_rest_key(&self, _workspace_id: &str) -> bool {
-        false
-    }
 }
 
 struct OwnerGroupFixture {

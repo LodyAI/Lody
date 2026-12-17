@@ -1076,7 +1076,7 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         .expect("D cold restore from Recovery Vault");
     assert!(
         device_d.at_rest_keys.key_for(&ws.0).is_some(),
-        "a restored workspace must seal its namespace at rest"
+        "restore supplies the legacy namespace migration key"
     );
     let recovered = &restored["recovered"];
     assert_eq!(recovered["genesisHash"], genesis_hex);
@@ -1164,7 +1164,7 @@ async fn loop_5_recovery_vault_v1_multi_slot_restore_and_last_method_guard() {
         .expect("passkey unlock still works");
     assert_eq!(pk_unlock["unlocked"], true);
 
-    // Locking drops the at-rest key, so the namespace cannot be reopened until unlock.
+    // Locking drops the legacy migration key.
     device_d
         .exec_e2ee(&ws, "lock", json!({}))
         .await

@@ -1,6 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
-import { mkdir, mkdtemp, writeFile, readFile, stat, readdir, copyFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  writeFile,
+  readFile,
+  stat,
+  readdir,
+  copyFile,
+  rename
+} from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { request } from 'node:https'
 import { DatabaseSync } from 'node:sqlite'
@@ -100,7 +109,7 @@ async function checkLocks(dataDir: string) {
   }
 }
 
-test('Step 3 creates, seals and reopens an encrypted Today page through the renderer bridge', async () => {
+test('Step 3 creates, syncs and reopens an encrypted Today page through the renderer bridge', async () => {
   const { closeDesktopApp } = await fixture()
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
@@ -375,9 +384,7 @@ test('Step 3 creates, seals and reopens an encrypted Today page through the rend
           expect(wal).toBeDefined()
           const walBytes = (await stat(join(loro, wal!))).size
           expect(walBytes).toBeGreaterThan(0)
-          const hits = await scanDirectoryForCanaries(loro, { today })
-          console.log({ bytes, walBytes, liveFiles: live.length, liveHits: hits.length })
-          expect(hits).toEqual([])
+          console.log({ bytes, walBytes, liveFiles: live.length })
         }
         expect(await invoke('cli.getState')).toMatchObject({ phase: 'stopped' })
         expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
@@ -413,7 +420,6 @@ test('Step 3 creates, seals and reopens an encrypted Today page through the rend
       expect(files).toEqual(expect.arrayContaining(['riverrun.sqlite', 'riverrun.sqlite-wal']))
       for (const file of files) await copyFile(join(source, file), join(audit, file))
       const serverHits = await scanDirectoryForCanaries(audit, { today })
-      const localHits = await scanDirectoryForCanaries(loro, { today })
       const ns = 'ns_' + Buffer.from(workspaceId).toString('hex') + '.sqlite3'
       const localFiles = await readdir(loro, { recursive: true })
       const db = new DatabaseSync(
@@ -435,16 +441,15 @@ test('Step 3 creates, seals and reopens an encrypted Today page through the rend
           serverFiles: files,
           serverHits: serverHits.length,
           localFiles: localFiles.length,
-          localHits: localHits.length,
           schema,
           pageErrors,
           reactErrors
         })
-        expect(schema).toBe(2)
+        expect(schema).toBe(1)
       } finally {
         db.close()
       }
-      for (const errors of [violations, serverHits, localHits, pageErrors, reactErrors])
+      for (const errors of [violations, serverHits, pageErrors, reactErrors])
         expect(errors).toEqual([])
     }
   } finally {
@@ -501,6 +506,12 @@ test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth sessio
       wrappedKekB64
     })
     expect(wrong.error?.code).toBe(-32005)
+    const invalid = await peer.request('host/kek-unwrap', {
+      ...scope,
+      wrappedKekB64: randomBytes(60).toString('base64')
+    })
+    expect(invalid.error?.code).toBe(-32005)
+    expect(invalid.result).toBeUndefined()
   } finally {
     try {
       await d.dispose()
@@ -601,7 +612,9 @@ test('Step 2 UI attachment coexists with the paired Rust daemon across cold rest
       .fill('[MARK:' + prompt + '] [SCRIPTED:HOLD:' + barrier + ']', { timeout: 15000 })
     await d.page.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 10000 })
     await expect(d.page.getByText('Hold started.', { exact: true })).toBeVisible({ timeout: 30000 })
-    await writeFile(join(barrier, 'release'), reply)
+    const pending = join(barrier, 'reply.tmp')
+    await writeFile(pending, reply)
+    await rename(pending, join(barrier, 'release'))
     await expect(d.page.getByText('Hold released: ' + reply)).toBeVisible({ timeout: 20000 })
     await expect(d.page.getByRole('button', { name: 'Stop', exact: true })).toBeHidden()
     const events = async () =>

@@ -1681,8 +1681,8 @@ fn build_local_client_runtime(cfg: LocalClientRuntimeConfig) -> Arc<LodyClientRu
     ))
 }
 
-/// Exposes `ring` to `RepoEngine` as its R19 `AtRestKeyProvider`.
-fn at_rest_provider(ring: Arc<AtRestKeyRing>) -> Arc<dyn AtRestKeyProvider> {
+/// Exposes `ring` to `RepoEngine` only for legacy namespace decryption.
+fn migration_provider(ring: Arc<AtRestKeyRing>) -> Arc<dyn AtRestKeyProvider> {
     Arc::new(move |namespace: &str| Ok(ring.key_for(namespace).map(AtRestKey::from_zeroizing)))
 }
 
@@ -1917,8 +1917,7 @@ pub async fn build_assembled_server_state(
 
     let host_bridge: Arc<dyn ClientHostBridge> =
         Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
-    // R19: the E2EE engine installs an encrypted workspace's key here on unlock, before the
-    // owned hub first opens its namespace; plaintext and locked workspaces never get one.
+    // Unlock supplies legacy decryption keys before the owned hub opens a namespace.
     let at_rest_keys = AtRestKeyRing::new();
     let (repo_client, owned_in_process_repo_client, owned_engine_hub) = match config.repo_client {
         Some(client) => (client, None, None),
@@ -1936,10 +1935,10 @@ pub async fn build_assembled_server_state(
                     })
                     .with_clock(Arc::clone(&config.clock));
                     let machine_id = identity_store.get_or_create_machine_id()?;
-                    let hub = LoroEngineHub::open_dir_with_at_rest_provider(
+                    let hub = LoroEngineHub::open_dir_with_migration_provider(
                         &config.data_dir,
                         machine_id,
-                        at_rest_provider(Arc::clone(&at_rest_keys)),
+                        migration_provider(Arc::clone(&at_rest_keys)),
                     )?;
                     daemon_config.in_memory_hub = Some(Arc::clone(&hub));
                     (Arc::clone(&hub), Some(hub))

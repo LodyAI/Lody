@@ -1,11 +1,11 @@
-//! R19 at-rest keys for encrypted workspace namespace databases on the desktop daemon.
+//! Legacy schema 2 migration keys for encrypted workspace namespace databases on the desktop daemon.
 //!
 //! The key is derived in memory from the device encryption seed held in the unsealed workspace
 //! custody, bound to `(server_id, group_id, device_id)` with the same HKDF-SHA256 domain
 //! separation as `lody-client`'s mobile runtime, so one device secret yields the same key on
 //! every unlock without ever persisting it. The custody DEK is not used because `rewrap_kek`
 //! rotates it. The key reaches the engine through [`super::E2eeKeyringBridgePort`] before the
-//! runtime pushes keyring state, because that push opens the namespace database.
+//! runtime pushes keyring state, so sealed files can migrate before content access.
 
 use super::E2eeMachineLifecycleController;
 use lody_ports::{PortError, PortErrorKind, PortResult};
@@ -32,8 +32,8 @@ pub(super) fn derive_workspace_at_rest_key(
 }
 
 impl E2eeMachineLifecycleController {
-    /// Installs the workspace at-rest key on the keyring bridge when R19 sealing is enabled.
-    /// Call it before `E2eeRuntime::unlock`, whose keyring push opens the namespace database.
+    /// Supplies the legacy decryption key to the migration-only provider.
+    /// Call it before `E2eeRuntime::unlock` can access the namespace.
     pub(super) async fn install_workspace_at_rest_key(
         &self,
         workspace_id: &str,
@@ -41,9 +41,6 @@ impl E2eeMachineLifecycleController {
         device_id: &DeviceId,
         encryption_seed: &[u8; 32],
     ) -> PortResult<()> {
-        if !self.cfg.at_rest_encryption {
-            return Ok(());
-        }
         let key = derive_workspace_at_rest_key(
             self.cfg.profile.server_id.as_str(),
             genesis_hash,
