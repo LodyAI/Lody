@@ -30,6 +30,16 @@ import {
 } from '@lody/shared';
 
 import { getRunnableAgentConfigsAtom } from '@/atoms';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { onlineMachineResourcesAtom } from '@/atoms/presence';
+import {
+  AgentQuotaHoverCard,
+  AgentWeeklyQuotaChip,
+} from '@/components/sessions/agent-quota-indicator';
+import {
+  resolveAgentConfigQuotaSummary,
+  type AgentQuotaSummary,
+} from '@/lib/session-usage';
 import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { useAgentConfigRefresh } from '@/hooks/use-agent-config-refresh';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
@@ -82,7 +92,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, duration, ease, focus, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { Menu } from '@/ui/menu';
@@ -107,6 +117,26 @@ const styles = stylex.create({
   visualSwitch: { pointerEvents: 'none' },
   machineTooltip: { [tooltip.maxWidth]: 'calc(var(--spacing) * 64)' },
   permissionTooltip: { whiteSpace: 'pre-wrap', [tooltip.maxWidth]: 'calc(var(--spacing) * 72)' },
+  agentQuotaTooltip: {
+    [tooltip.paddingX]: '0px',
+    [tooltip.paddingY]: '0px',
+    [tooltip.radius]: radius.large,
+    [tooltip.maxWidth]: '240px',
+  },
+  agentRowEnd: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    flexShrink: 0,
+  },
+  agentCheckSlot: {
+    width: '14px',
+    height: '14px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
   /** A row's current value, after its name: the secondary label, truncating. */
   rowValue: {
     display: 'flex',
@@ -337,6 +367,89 @@ function OptionItem({
     >
       {label}
     </Menu.Item>
+  );
+}
+
+/* Agent option row with optional weekly quota ring + fixed-width check slot +
+   on-hover full quota card (5-hour & Weekly + machine CPU/RAM). */
+function AgentOptionItem({
+  config,
+  selected,
+  onSelect,
+  quotaSummary,
+  machineName,
+  machineResources,
+  reserveCheckSlot,
+}: {
+  config: AgentConfigMeta;
+  selected: boolean;
+  onSelect: () => void;
+  quotaSummary: AgentQuotaSummary | null;
+  machineName?: string | null;
+  machineResources?: LodyMachinePresenceResources | null;
+  reserveCheckSlot: boolean;
+}) {
+  const weekly = quotaSummary?.weekly ?? null;
+  const endContent =
+    weekly || selected || reserveCheckSlot ? (
+      <span {...stylex.props(styles.agentRowEnd)}>
+        {weekly ? (
+          <AgentWeeklyQuotaChip remainingPercent={weekly.remainingPercent} tone={weekly.tone} />
+        ) : null}
+        {reserveCheckSlot || selected ? (
+          <span {...stylex.props(styles.agentCheckSlot)}>
+            {selected ? <Check {...stylex.props(surface.glyph14)} aria-hidden="true" /> : null}
+          </span>
+        ) : null}
+      </span>
+    ) : null;
+
+  const item = (
+    <Menu.Item
+      data-testid="chat-agent-option"
+      data-agent-config-id={config.id}
+      data-machine-id={config.machineId}
+      role="menuitemradio"
+      aria-checked={selected}
+      closeOnClick={false}
+      onClick={onSelect}
+      icon={
+        <AgentIcon
+          cliType={config.cliType}
+          agentType={config.agentType}
+          brandId={config.brandId}
+          env={config.env}
+          className={stylex.props(surface.glyph16).className}
+        />
+      }
+      endContent={endContent}
+    >
+      {config.name}
+    </Menu.Item>
+  );
+
+  if (!quotaSummary || quotaSummary.windows.length === 0) {
+    return item;
+  }
+
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger delay={150} render={item} />
+      <Tooltip.Content
+        side="right"
+        align="start"
+        sideOffset={8}
+        className={stylex.props(styles.agentQuotaTooltip).className}
+      >
+        <AgentQuotaHoverCard
+          agentName={config.name}
+          summary={quotaSummary}
+          machineName={machineName}
+          machineResources={machineResources}
+          bare
+        />
+      </Tooltip.Content>
+    </Tooltip.Root>
   );
 }
 
@@ -765,6 +878,8 @@ export function DesktopRunConfigMenu({
     collisionAvoidance: { side: 'flip', align: 'shift', fallbackAxisSide: 'none' },
   } satisfies Pick<ComponentProps<typeof Menu.Content>, 'align' | 'collisionAvoidance'>;
   const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
+  const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
+  const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
   const onlineMachines = useOnlineMachines(allowedMachineIds);
   const selectableAgentConfigs = availableAgentConfigs ?? executorConfigs;
   const {
@@ -1188,32 +1303,46 @@ export function DesktopRunConfigMenu({
                   {...COMPACT_OPTION_SUBMENU_BOUNDS}
                   xstyle={styles.compactOption}
                 >
-                  {agentOptions.map(({ config }) => (
-                    <OptionItem
-                      key={`${config.id}:${config.machineId}`}
-                      identity={config}
-                      icon={
-                        <AgentIcon
-                          cliType={config.cliType}
-                          agentType={config.agentType}
-                          brandId={config.brandId}
-                          env={config.env}
-                          className={stylex.props(surface.glyph16).className}
-                        />
-                      }
-                      label={config.name}
-                      selected={
+                  {(() => {
+                    const resolvedAgentRows = agentOptions.map(({ config }) => {
+                      const isSelected =
                         config.id === agentSelection?.agentId &&
-                        config.machineId === agentSelection.machineId
-                      }
-                      onSelect={() =>
-                        onAgentConfigChange?.({
-                          agentId: config.id as AgentSelection['agentId'],
-                          machineId: config.machineId as MachineId,
-                        })
-                      }
-                    />
-                  ))}
+                        config.machineId === agentSelection.machineId;
+                      const machine = machineMetaMap.get(config.machineId);
+                      const quotaSummary = resolveAgentConfigQuotaSummary({
+                        config,
+                        machine,
+                        modelId: isSelected ? modelValue : null,
+                      });
+                      return {
+                        config,
+                        isSelected,
+                        machineName: machine?.name ?? null,
+                        machineResources: onlineMachineResources.get(config.machineId) ?? null,
+                        quotaSummary,
+                      };
+                    });
+                    const hasAnyWeeklyQuota = resolvedAgentRows.some(
+                      (row) => row.quotaSummary?.weekly != null
+                    );
+                    return resolvedAgentRows.map((row) => (
+                      <AgentOptionItem
+                        key={`${row.config.id}:${row.config.machineId}`}
+                        config={row.config}
+                        selected={row.isSelected}
+                        quotaSummary={row.quotaSummary}
+                        machineName={row.machineName}
+                        machineResources={row.machineResources}
+                        reserveCheckSlot={hasAnyWeeklyQuota}
+                        onSelect={() =>
+                          onAgentConfigChange?.({
+                            agentId: row.config.id as AgentSelection['agentId'],
+                            machineId: row.config.machineId as MachineId,
+                          })
+                        }
+                      />
+                    ));
+                  })()}
                   {agentRefresh.available && selectedAgentConfig ? (
                     <>
                       <Menu.Separator />

@@ -380,4 +380,93 @@ describe('SessionUsagePopover', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('renders dual 5h & Weekly remaining rings in desktop-strip mode for new chats and Ctx + 5h + Weekly in sessions', async () => {
+    const dualLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('claude', 'claude')]: {
+        limitId: 'claude',
+        scope: { providerId: 'claude' },
+        planName: 'Claude Max',
+        windows: [
+          { usedPercent: 36, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+          { usedPercent: 22, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+        ],
+      },
+    };
+
+    // New chat (no context): explicit 5h + Weekly remaining rings.
+    await renderUsage({
+      agentType: 'claude',
+      rateLimits: dualLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')).toBeNull();
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h64%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly78%');
+
+    // Existing session: Ctx + 5h + Weekly side by side.
+    await renderUsage({
+      agentType: 'claude',
+      contextWindowUsage: { used: 34_000, size: 100_000 },
+      rateLimits: dualLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx34%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h64%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly78%');
+  });
+
+  it('labels Gemini 5-hour and Weekly windows cleanly and omits missing windows in desktop-strip mode', async () => {
+    const geminiLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('gemini', 'gemini')]: {
+        limitId: 'gemini',
+        scope: { providerId: 'gemini' },
+        windows: [
+          { usedPercent: 5, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+          { usedPercent: 8, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+        ],
+      },
+    };
+
+    await renderUsage({
+      agentType: 'gemini',
+      modelId: 'gemini-3.1-pro',
+      rateLimits: geminiLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+    });
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h95%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly92%');
+
+    await act(async () => {
+      container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const meters = document.body
+      .querySelector('[aria-label="Usage"]')
+      ?.querySelectorAll('[role="progressbar"]');
+    expect(Array.from(meters ?? []).map((m) => m.getAttribute('aria-label'))).toEqual([
+      'Weekly Gemini: 8% used',
+      '5-hour Gemini: 5% used',
+    ]);
+
+    // Single-window provider: only renders the window that actually exists (no fabricated 5h).
+    const weeklyOnlyLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('kimi', 'kimi')]: {
+        limitId: 'kimi',
+        scope: { providerId: 'kimi' },
+        windows: [{ usedPercent: 92, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null }],
+      },
+    };
+    await renderUsage({
+      agentType: 'kimi',
+      rateLimits: weeklyOnlyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+    });
+    expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly8%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.getAttribute('data-usage-tone')).toBe('critical');
+  });
 });

@@ -385,6 +385,7 @@ const landingStyles = stylex.create({
   },
   topSelectorRowEmbedded: { display: 'contents' },
   footerSlot: { display: 'contents' },
+  desktopUsagePushEnd: { marginInlineStart: 'auto' },
   glyph14: { width: themeSpace[3.5], height: themeSpace[3.5] },
   glyph14Muted: {
     width: themeSpace[3.5],
@@ -585,6 +586,19 @@ import {
 } from '@/components/sessions/desktop-run-config-menu';
 import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
+import {
+  buildMachineAgentQuotaSummaryText,
+  buildSlashHubAgentOptions,
+  buildSlashHubRoleItems,
+  buildSlashHubRunConfigParts,
+} from '@/components/mentions/slash-hub-controller-helpers';
+import type {
+  SlashHubController,
+  SlashHubMachineOption,
+  SlashHubProjectOption,
+  SlashHubRoleItem,
+} from '@/components/mentions/slash-hub-types';
+import { resolveAgentQuotaSummary } from '@/lib/session-usage';
 import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
 import { useMachinePairingEntry, usePairedMachineAutoSelect } from './use-machine-pairing-flow';
 import {
@@ -5219,10 +5233,357 @@ function WorkspaceChatLanding({
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
           showRateLimitWithoutContext
+          displayMode={isEmbedded ? 'compact' : 'desktop-strip'}
+          xstyle={!isEmbedded && landingStyles.desktopUsagePushEnd}
         />
       </div>
     </ErrorBoundary>
   );
+
+  const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
+    if (isMobile) return undefined;
+
+    const runConfigParts = buildSlashHubRunConfigParts({
+      modelOptions,
+      selectedModelId,
+      onModelChange: setSelectedModelName,
+      modeOptions,
+      selectedModeId,
+      onModeChange: setSelectedModeId,
+      configOptionSelectors,
+      configOptionValues,
+      onConfigOptionChange: handleConfigOptionChange,
+      permissionLockedByRole: agentRolePinsPermissionMode,
+    });
+
+    const machineOptions: SlashHubMachineOption[] = desktopMachineOptions.map((opt) => {
+      const meta = machines.get(opt.value);
+      return {
+        id: opt.value,
+        name: opt.label,
+        selected: opt.value === desktopSelectedMachineId,
+        online: !opt.disabled,
+        isLocal: opt.value === visibleLocalMachineId,
+        resources: opt.resources ?? null,
+        cloud: opt.cloud ?? null,
+        agentQuotaSummaryText: buildMachineAgentQuotaSummaryText({
+          machine: meta,
+          configs: executorConfigs,
+        }),
+      };
+    });
+
+    const scopedConfigs = desktopAgentMachineIds
+      ? executorConfigs.filter((cfg) => desktopAgentMachineIds.includes(cfg.machineId))
+      : executorConfigs;
+    const agentOptions = buildSlashHubAgentOptions({
+      agentConfigs: scopedConfigs,
+      agentSelection: selectedAgent,
+      machineMetaMap: machines,
+      onlineMachineResources,
+      selectedModelId,
+    });
+
+    const roleItems = buildSlashHubRoleItems({
+      surface: 'new-chat',
+      roles: workspaceAgentRoles,
+      currentMachineId: desktopSelectedMachineId ?? null,
+      agentConfigs: executorConfigs,
+      machineMetaMap: machines,
+      onlineMachineResources,
+      resolveAvailability: resolveAgentRoleAvailability,
+      t,
+    });
+
+    // Project options for Slash Hub (No project + local projects + GitHub + GitLab + groups).
+    const projectOptions: SlashHubProjectOption[] = [
+      {
+        id: 'none',
+        label: t('slashHub.project.none', 'No project'),
+        kind: 'none',
+        selected: desktopProjectSelection.kind === 'none',
+      },
+      ...desktopLocalProjectOptions.map((local) => ({
+        id: `local:${local.machineId}:${local.localProjectId}`,
+        label: local.name,
+        detail: local.rootPath,
+        kind: 'local' as const,
+        selected:
+          desktopProjectSelection.kind === 'local' &&
+          desktopProjectSelection.machineId === local.machineId &&
+          desktopProjectSelection.localProjectId === local.localProjectId,
+      })),
+      ...(repositories ?? []).map((repo) => ({
+        id: `github:${repo.fullName}`,
+        label: repo.fullName,
+        detail: repo.description ?? undefined,
+        kind: 'github' as const,
+        selected:
+          desktopProjectSelection.kind === 'github' &&
+          desktopProjectSelection.repoFullName === repo.fullName,
+      })),
+      ...(desktopSelectedMachineId
+        ? (gitlabProjects ?? []).map((repo) => ({
+            id: `gitlab:${repo.remoteRepo.baseUrl}|${repo.remoteRepo.repoPath}`,
+            label: repo.name,
+            detail: repo.remoteRepo.repoPath,
+            kind: 'gitlab' as const,
+            selected:
+              desktopProjectSelection.kind === 'gitlab' &&
+              desktopProjectSelection.machineId === desktopSelectedMachineId &&
+              desktopProjectSelection.remoteRepo.baseUrl === repo.remoteRepo.baseUrl &&
+              desktopProjectSelection.remoteRepo.repoPath === repo.remoteRepo.repoPath,
+          }))
+        : []),
+    ];
+
+    const selectedProjectOption = projectOptions.find((p) => p.selected);
+    const currentUsageSummary = selectedConfig
+      ? resolveAgentQuotaSummary({
+          rateLimits: selectedRateLimits,
+          agentType: selectedConfig.agentType,
+          agentConfigId: selectedConfig.id,
+          modelId: selectedModelId,
+        })
+      : null;
+
+    const handleSlashRoleSelect = (roleItem: SlashHubRoleItem) => {
+      if (!roleItem.selectable) return undefined;
+      const { role, machineId } = roleItem;
+      const isCrossMachine = Boolean(desktopSelectedMachineId && machineId !== desktopSelectedMachineId);
+      if (isCrossMachine) {
+        const hadLocalProject =
+          (contextType === 'local' && selectedLocalProject != null) ||
+          selectedGitLabRepo != null ||
+          selectedProjectGroupId != null;
+        machineChangedByUserRef.current = true;
+        setSelectedMachineId(machineId);
+        if (selectedProjectGroupId) selectProjectGroup(null);
+        if (selectedGitLabRepo) {
+          setSelectedGitLabRepo(null);
+          setSelectedGitLabBranch(null);
+          setGitLabBranchQuery('');
+        }
+        if (contextType === 'local' && selectedLocalProject) {
+          handleSelectedLocalProjectChange(null);
+          setContextType('chat');
+        }
+        setPendingRecentRunConfig(null);
+        setSelectedAgent({ agentId: role.agentConfigId, machineId });
+        updateLandingRunConfigDraft({
+          type: 'select-role',
+          draftKey: chatLandingDraftKey,
+          roleId: role.id,
+          targetKey: `${machineId}:${role.agentConfigId}`,
+        });
+        return {
+          clearedLocalProject: hadLocalProject,
+          machineName: roleItem.machineName,
+        };
+      }
+      handleAgentRoleSelect(role.id);
+      return undefined;
+    };
+
+    const captureUndoSnapshot = () => {
+      const prevMachineId = selectedMachineId;
+      const prevContextType = contextType;
+      const prevLocalProject = selectedLocalProject;
+      const prevProjectGroupId = selectedProjectGroupId;
+      const prevGitLabRepo = selectedGitLabRepo;
+      const prevRepo = selectedRepo;
+      const prevBranch = selectedBranch;
+      const prevLocalBranch = selectedLocalBranch;
+      const prevAgent = selectedAgent;
+      const prevModelId = selectedModelId;
+      const prevModeId = selectedModeId;
+      const prevConfigValues = { ...configOptionValues };
+      const prevRoleId = activeAgentRole?.id ?? null;
+      const prevMcpIds = mcpSelection.menu ? [...mcpSelection.menu.selectedIds] : null;
+
+      return () => {
+        if (prevMachineId) setSelectedMachineId(prevMachineId);
+        setContextType(prevContextType);
+        handleSelectedLocalProjectChange(prevLocalProject);
+        selectProjectGroup(prevProjectGroupId);
+        setSelectedGitLabRepo(prevGitLabRepo);
+        setSelectedRepo(prevRepo);
+        setSelectedBranch(prevBranch);
+        if (prevLocalBranch) handleSelectedLocalBranchChange(prevLocalBranch);
+        setSelectedAgent(prevAgent);
+        if (prevRoleId) {
+          updateLandingRunConfigDraft({
+            type: 'select-role',
+            draftKey: chatLandingDraftKey,
+            roleId: prevRoleId,
+            targetKey: prevAgent ? `${prevAgent.machineId}:${prevAgent.agentId}` : '',
+          });
+        } else {
+          updateLandingRunConfigDraft({ type: 'clear-role', draftKey: chatLandingDraftKey });
+          if (prevModelId) setSelectedModelName(prevModelId);
+          if (prevModeId) setSelectedModeId(prevModeId);
+          for (const [cfgId, cfgVal] of Object.entries(prevConfigValues)) {
+            handleConfigOptionChange(cfgId, cfgVal);
+          }
+        }
+        if (prevMcpIds) {
+          mcpSelection.menu?.onSelectedIdsChange(prevMcpIds);
+        }
+      };
+    };
+
+    return {
+      surface: 'new-chat',
+      currentMachineId: desktopSelectedMachineId ?? null,
+      currentMachineName: desktopSelectedMachineLabel ?? null,
+      currentMachineResources: desktopSelectedMachineId
+        ? (onlineMachineResources.get(desktopSelectedMachineId) ?? null)
+        : null,
+      machines: {
+        options: machineOptions,
+        onSelect: handleMachineChange,
+      },
+      project: {
+        currentLabel:
+          selectedProjectOption && selectedProjectOption.kind !== 'none'
+            ? selectedProjectOption.label
+            : null,
+        currentBranchLabel: currentBranch ?? null,
+        options: projectOptions,
+        onSelect: (optionId) => {
+          if (optionId === 'none') {
+            handleDesktopProjectChange({ kind: 'none' });
+          } else if (optionId.startsWith('local:')) {
+            const [, machineId, ...rest] = optionId.split(':');
+            const localProjectId = rest.join(':') as LocalProjectId;
+            if (machineId && localProjectId) {
+              handleDesktopProjectChange({
+                kind: 'local',
+                machineId: machineId as MachineId,
+                localProjectId,
+              });
+            }
+          } else if (optionId.startsWith('github:')) {
+            handleDesktopProjectChange({
+              kind: 'github',
+              repoFullName: optionId.slice('github:'.length),
+            });
+          } else if (optionId.startsWith('gitlab:') && desktopSelectedMachineId) {
+            const rest = optionId.slice('gitlab:'.length);
+            const sepIdx = rest.indexOf('|');
+            if (sepIdx !== -1) {
+              const baseUrl = rest.slice(0, sepIdx);
+              const repoPath = rest.slice(sepIdx + 1);
+              const matched = (gitlabProjects ?? []).find(
+                (repo) =>
+                  repo.remoteRepo.baseUrl === baseUrl && repo.remoteRepo.repoPath === repoPath
+              );
+              if (matched) {
+                handleDesktopProjectChange({
+                  kind: 'gitlab',
+                  machineId: desktopSelectedMachineId,
+                  remoteRepo: matched.remoteRepo,
+                  defaultBranch: matched.defaultBranch ?? undefined,
+                });
+              }
+            }
+          }
+        },
+      },
+      branch:
+        branchOptions.length > 0
+          ? {
+              currentLabel: currentBranch ?? null,
+              options: branchOptions.map((opt) => ({
+                name: opt.value,
+                selected: opt.value === currentBranch,
+                detail: opt.label !== opt.value ? opt.label : undefined,
+              })),
+              onSelect: (branchName) => setCurrentBranch(branchName),
+            }
+          : undefined,
+      agent: {
+        currentConfig: selectedConfig ?? null,
+        options: agentOptions,
+        onSelect: setSelectedAgent,
+      },
+      ...runConfigParts,
+      usage: {
+        summary: currentUsageSummary,
+        onRefresh: refreshQuota,
+      },
+      roles: {
+        activeRoleId: activeAgentRole?.id ?? null,
+        activeRoleName: activeAgentRole?.name ?? null,
+        items: roleItems,
+        onSelectRole: handleSlashRoleSelect,
+      },
+      mcp: mcpSelection.menu,
+      onAttach:
+        submitting || (!canAddMoreImages && !canAddMoreFiles)
+          ? undefined
+          : handleOpenAttachmentPicker,
+      captureUndoSnapshot,
+    };
+  }, [
+    activeAgentRole?.id,
+    activeAgentRole?.name,
+    agentRolePinsPermissionMode,
+    branchOptions,
+    canAddMoreFiles,
+    canAddMoreImages,
+    chatLandingDraftKey,
+    configOptionSelectors,
+    configOptionValues,
+    contextType,
+    currentBranch,
+    desktopAgentMachineIds,
+    desktopLocalProjectOptions,
+    desktopMachineOptions,
+    desktopProjectSelection,
+    desktopSelectedMachineId,
+    desktopSelectedMachineLabel,
+    executorConfigs,
+    gitlabProjects,
+    handleAgentRoleSelect,
+    handleConfigOptionChange,
+    handleDesktopProjectChange,
+    handleMachineChange,
+    handleOpenAttachmentPicker,
+    handleSelectedLocalBranchChange,
+    handleSelectedLocalProjectChange,
+    isMobile,
+    machines,
+    mcpSelection.menu,
+    modeOptions,
+    modelOptions,
+    onlineMachineResources,
+    refreshQuota,
+    repositories,
+    resolveAgentRoleAvailability,
+    selectProjectGroup,
+    selectedAgent,
+    selectedBranch,
+    selectedConfig,
+    selectedGitLabRepo,
+    selectedLocalBranch,
+    selectedLocalProject,
+    selectedMachineId,
+    selectedModeId,
+    selectedModelId,
+    selectedProjectGroupId,
+    selectedRateLimits,
+    selectedRepo,
+    setCurrentBranch,
+    setSelectedAgent,
+    setSelectedModeId,
+    setSelectedModelName,
+    submitting,
+    t,
+    updateLandingRunConfigDraft,
+    visibleLocalMachineId,
+    workspaceAgentRoles,
+  ]);
 
   const bottomBarNode = null;
 
@@ -8525,6 +8886,7 @@ function WorkspaceChatLanding({
             onFileRemove={handleRemoveFile}
             onFileRetry={handleRetryFile}
             mcp={mcpSelection.menu}
+            slashHub={desktopSlashHubController}
             topSelector={
               isEmbedded ? (
                 topSelectorNode
