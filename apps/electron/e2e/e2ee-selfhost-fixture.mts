@@ -191,7 +191,8 @@ export async function createDesktop(appServer?: {
     const host = await engine().catch(() => null)
     // A quit event can precede a hung Chromium shutdown. Bound cleanup and
     // fail the journey on any forced exit, including during a cold restart.
-    const deadline = setTimeout(() => child.kill('SIGKILL'), 20000)
+    const quitTimeoutMs = process.env.LODY_E2E_SLOW_QUIT === '1' ? 45000 : 20000
+    const deadline = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
     try {
       await app.close()
     } finally {
