@@ -292,6 +292,11 @@ test('find_android_llvm_strip resolves symlinked llvm-strip and scripts canonica
     const outDirMatches = scriptText.match(/out_dir="\$\(cd "\$out_dir" && pwd\)"/g) ?? [];
     assert.equal(outDirMatches.length, 2, 'both cmd_ios and cmd_android must canonicalize --out-dir before cd');
     assert.match(scriptText, /--platform "\$min_sdk"/, 'cargo-ndk v4 requires --platform instead of -p');
+    assert.doesNotMatch(
+      scriptText,
+      /^\s*strip\s+-S\b/m,
+      'iOS staticlibs must not run strip -S because Xcode 27.2 ld_prime rejects stripped aws-lc-sys unwind relocations'
+    );
     assert.match(scriptText, /--package lody-mobile-uniffi/, 'use explicit --package for cargo-ndk v4 compatibility');
   } finally {
     rmSync(workDir, { recursive: true, force: true });

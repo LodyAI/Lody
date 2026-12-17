@@ -254,14 +254,9 @@ EOF
       -o "$work_dir/dsym/ios-arm64-simulator/liblody_mobile_uniffi.dylib.dSYM"
     dsym_slices=("ios-arm64-simulator")
 
-    if [[ "$profile" == "release" ]]; then
-      echo "==> Stripping debug symbols for simulator staticlib (--sim-only release)..."
-      strip -S -o "$work_dir/sim/liblody_mobile_uniffi.a" "$sim_arm_a"
-    else
-      # Xcode 27.2+ rejects s2n assembly objects inside dev-sim staticlibs after `strip -S`.
-      echo "==> Preserving simulator staticlib symbols for --profile $profile (--sim-only)..."
-      cp "$sim_arm_a" "$work_dir/sim/liblody_mobile_uniffi.a"
-    fi
+    # Xcode 27.2+ ld_prime rejects aws-lc-sys/s2n assembly __compact_unwind relocations after `strip -S`.
+    echo "==> Preserving simulator staticlib symbols for --profile $profile (--sim-only)..."
+    cp "$sim_arm_a" "$work_dir/sim/liblody_mobile_uniffi.a"
     lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch arm64
 
     echo "==> Creating simulator-only staticlib lody_mobile_uniffiFFI.xcframework..."
@@ -284,13 +279,11 @@ EOF
     rm -rf "$work_dir/sim_dylib"
     dsym_slices=("ios-arm64" "ios-arm64_x86_64-simulator")
 
-    echo "==> Stripping debug symbols and creating universal simulator staticlib..."
-    strip -S -o "$work_dir/device/liblody_mobile_uniffi.a" "$dev_a"
-    strip -S -o "$work_dir/sim_arm64.a" "$sim_arm_a"
-    strip -S -o "$work_dir/sim_x86_64.a" "$sim_x64_a"
-    lipo -create "$work_dir/sim_arm64.a" "$work_dir/sim_x86_64.a" \
+    # Xcode 27.2+ ld_prime rejects aws-lc-sys/s2n assembly __compact_unwind relocations after `strip -S`.
+    echo "==> Preserving staticlib symbols and creating universal simulator staticlib..."
+    cp "$dev_a" "$work_dir/device/liblody_mobile_uniffi.a"
+    lipo -create "$sim_arm_a" "$sim_x64_a" \
       -output "$work_dir/sim/liblody_mobile_uniffi.a"
-    rm -f "$work_dir/sim_arm64.a" "$work_dir/sim_x86_64.a"
 
     lipo "$work_dir/device/liblody_mobile_uniffi.a" -verify_arch arm64
     lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch arm64

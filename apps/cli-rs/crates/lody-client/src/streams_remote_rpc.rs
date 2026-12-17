@@ -153,6 +153,7 @@ impl StreamsRemoteMachineRpc {
                 Duration::from_secs(120)
             }
             "session/generate-title" => Duration::from_secs(70),
+            "session/dispatch-turn" => Duration::from_secs(3).min(self.timeout),
             _ => self.timeout,
         }
     }

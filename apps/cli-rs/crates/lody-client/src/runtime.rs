@@ -1407,6 +1407,13 @@ impl LodyClientRuntime {
             workspace_id,
             remote_configured && matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
         );
+        drop(
+            self.event_bus
+                .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached {
+                    workspace_id: workspace_id.clone(),
+                    security_mode: security_mode.clone(),
+                })),
+        );
         let cat_coord =
             self.catalog_sync
                 .attach_workspace(workspace_id, ns.clone(), remote_configured);
@@ -1417,13 +1424,6 @@ impl LodyClientRuntime {
             Some(cat_coord),
             remote_configured,
         ));
-        drop(
-            self.event_bus
-                .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached {
-                    workspace_id: workspace_id.clone(),
-                    security_mode: security_mode.clone(),
-                })),
-        );
         Ok(security_mode)
     }
 
