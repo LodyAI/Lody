@@ -3790,6 +3790,113 @@ describe('machine RPC response live transport fallback', () => {
     }
   );
 
+  it.each(['ordinary', 'wake', 'foreground', 'rate-limited'])(
+    'keeps reading for appended calls after a failed %s probe without another online event',
+    async (trigger) => {
+      let unavailable = true;
+      let retryAfterMs = 0;
+      const h = inputRecoveryHarness(undefined, false, false, () =>
+        unavailable
+          ? new LoroStreamsGatewayError('unavailable', 503, undefined, retryAfterMs)
+          : undefined
+      );
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        if (trigger === 'rate-limited') retryAfterMs = 20_000;
+        if (trigger === 'wake') h.dispatcher.wake();
+        const pending =
+          trigger === 'foreground'
+            ? h.input()
+            : h.client.requestMachineStatus({ timeoutMs: retryAfterMs ? 30_000 : 15_000 });
+        await h.waitForAppends(1);
+        const restart =
+          trigger === 'ordinary'
+            ? h.client.requestMachineRestart({
+                requesterUserId: 'user-1',
+                requestToken: 'test',
+                requestId: 'restart-1',
+              })
+            : undefined;
+        if (restart) await h.waitForAppends(2);
+        await vi.advanceTimersByTimeAsync(
+          trigger === 'foreground' ? HISTORY_INPUT_RESPONSE_RECOVERY_MS : 0
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        unavailable = false;
+        await vi.advanceTimersByTimeAsync((retryAfterMs || 10_000) - 1_001);
+        expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42']);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(h.reads[8]?.offset).toBe('42');
+        await h.reads[8]!.reply([
+          trigger === 'foreground'
+            ? await h.receipt()
+            : machineStatusResponse(h.requests[0]!.id, 'machine-1'),
+          ...(restart
+            ? [
+                {
+                  jsonrpc: '2.0',
+                  id: h.requests[1]!.id,
+                  method: 'machine/restart',
+                  rpcVersion: '1',
+                  machineId: 'machine-1',
+                  result: {
+                    type: 'machine/restart_response',
+                    machineId: 'machine-1',
+                    requestId: 'restart-1',
+                    success: true,
+                    accepted: true,
+                    disposition: 'accepted',
+                  },
+                },
+              ]
+            : []),
+        ]);
+        await expect(pending).resolves.toMatchObject({ success: true });
+        if (restart)
+          await expect(restart).resolves.toMatchObject({ success: true, accepted: true });
+        expect(h.requests).toHaveLength(restart ? 2 : 1);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it.each(['timeout', 'cancel', 'reply'])(
+    'restores background backoff after %s despite an idle watch',
+    async (end) => {
+      const h = inputRecoveryHarness(undefined, false, false, () => new Error('offline'));
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        void h.dispatcher.registerPending('watch', {
+          method: 'session/history-subscribe',
+          machineId: 'machine-1',
+          timeoutMs: 120_000,
+          startedAtMs: Date.now(),
+        });
+        h.dispatcher.markAppendFinished('watch');
+        const status = h.client.requestMachineStatus({ timeoutMs: 5_000 });
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.reads[7]?.offset).toBe('42');
+        if (end === 'cancel') h.client.stop();
+        if (end === 'reply')
+          await h.dispatcher.acceptAuthenticatedResponse(
+            machineStatusResponse(h.requests[0]!.id, 'machine-1')
+          );
+        await vi.advanceTimersByTimeAsync(59_999);
+        if (end === 'reply') await expect(status).resolves.toMatchObject({ success: true });
+        else await expect(status).resolves.toBeNull();
+        expect(h.reads).toHaveLength(8);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(h.reads[8]?.offset).toBe('42');
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
   it('coalesces wake probes, honors Retry-After and retains backoff when probes fail', async () => {
     let retryAfterMs = 0;
     const h = inputRecoveryHarness(

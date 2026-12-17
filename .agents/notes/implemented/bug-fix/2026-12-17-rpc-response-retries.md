@@ -24,10 +24,13 @@ the delay. An empty read ending at the same offset also waits. One immediate
 reset to the retained start allows recovery from a missing or expired stream.
 
 A minute of waiting can outlast a new call even when connectivity has returned.
-A wake or the two-second foreground renewal can bring the next read forward.
-Both share a ten-second interval between early reads at the same position, short
-enough for a fresh 15-second deadline. Repeated signals coalesce. Server retry
-hints still apply and a failed probe retains the accumulated backoff.
+A gateway can recover without a browser online event, even just after a failed
+foreground renewal. While appended calls await replies, the dispatcher can bring
+long waits forward every ten seconds, leaving time within a fresh 15-second
+deadline. Wake and the two-second renewal share this limit. Server hints still
+apply and a failed probe retains the accumulated backoff. A reply, timeout or
+cancellation removes demand for these reads. An idle history subscription would
+otherwise shorten the backoff indefinitely, so it cannot trigger them.
 
 The SDK can start the next HTTP page before the application finishes the current
 one. A response header alone cannot confirm delivery. Version 0.17.2 emits JSON
