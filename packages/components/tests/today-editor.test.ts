@@ -3671,68 +3671,181 @@ describe('Today images in the editor', () => {
 
 describe('Today image compression before upload', () => {
   type Encode = { width: number; height: number; mime: string; quality: number };
-  /** Encoded size shrinks with quality and area; `webp: false` mimics a JPEG-only encoder. */
-  const codec = (source: { width: number; height: number; hasAlpha?: boolean }, webp = true) => {
+  /**
+   * Encoded size is area × quality × `perPixel`; `webp: false` mimics Safari,
+   * whose encoder answers a WebP request with PNG.
+   */
+  const codec = (
+    source: { width: number; height: number; hasAlpha?: boolean },
+    options: { webp?: boolean; perPixel?: number } = {}
+  ) => {
     const calls: Encode[] = [];
+    const thumbs: number[] = [];
     return {
       calls,
+      thumbs,
       measure: async () => source,
       encode: async (_blob: Blob, target: Encode) => {
         calls.push(target);
-        const type = target.mime === 'image/webp' && !webp ? 'image/png' : target.mime;
-        const size = Math.round(target.width * target.height * target.quality * 0.5);
+        const type =
+          target.mime === 'image/webp' && options.webp === false ? 'image/png' : target.mime;
+        const size = Math.round(
+          target.width * target.height * target.quality * (options.perPixel ?? 0.5)
+        );
         return new Blob([new Uint8Array(size)], { type });
+      },
+      pixels: async (_blob: Blob, maxSide: number) => {
+        thumbs.push(maxSide);
+        const rgba = new Uint8Array(4 * 4 * 4);
+        for (let index = 0; index < rgba.length; index += 4) rgba.set([200, 80, 40, 255], index);
+        return { width: 4, height: 4, rgba };
       },
     };
   };
   const file = (bytes: number, type = 'image/png') => new Blob([new Uint8Array(bytes)], { type });
+  const MB = 1024 * 1024;
 
-  it('uploads small images unchanged and rejects unsupported or oversize animated ones', async () => {
-    const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
+  it('uploads small images unchanged with a ThumbHash, and refuses what §3 refuses', async () => {
+    const { prepareTodayImage, todayThumbHashDataUrl } =
+      await import('../src/components/today/today-image-assets');
+    const { rgbaToThumbHash } = await import('thumbhash');
     const small = file(1000, 'image/jpeg');
-    const prepared = await prepareTodayImage(small, codec({ width: 800, height: 600 }));
-    expect(prepared).toEqual({ blob: small, mime: 'image/jpeg', width: 800, height: 600 });
+    const fake = codec({ width: 800, height: 600 });
+    const prepared = await prepareTodayImage(small, fake);
+    expect(prepared).toMatchObject({ blob: small, mime: 'image/jpeg', width: 800, height: 600 });
+    expect(fake.calls).toEqual([]);
+    // The hash of the image scaled to ≤ 100 px, as standard base64.
+    expect(fake.thumbs).toEqual([100]);
+    const rgba = new Uint8Array(64);
+    for (let index = 0; index < 64; index += 4) rgba.set([200, 80, 40, 255], index);
+    expect(prepared.thumbhash).toBe(btoa(String.fromCharCode(...rgbaToThumbHash(4, 4, rgba))));
+    expect(todayThumbHashDataUrl(prepared.thumbhash)).toMatch(/^data:image\/png;base64,/);
+    expect(todayThumbHashDataUrl('not base64!')).toBeNull();
+
     await expect(
       prepareTodayImage(file(10, 'image/svg+xml'), codec({ width: 1, height: 1 }))
     ).rejects.toMatchObject({ reason: 'unsupported-type' });
     await expect(
-      prepareTodayImage(file(10 * 1024 * 1024 + 1, 'image/gif'), codec({ width: 1, height: 1 }))
+      prepareTodayImage(file(10 * MB + 1, 'image/gif'), codec({ width: 1, height: 1 }))
+    ).rejects.toMatchObject({ reason: 'too-large' });
+    await expect(
+      prepareTodayImage(file(50 * MB + 1, 'image/jpeg'), codec({ width: 100, height: 100 }))
     ).rejects.toMatchObject({ reason: 'too-large' });
   });
 
-  it('re-encodes a large opaque image as WebP at the planned size, JPEG where WebP is unavailable', async () => {
+  it('tries lossless first for PNG, then WebP, falling back to JPEG when the output type is not WebP', async () => {
     const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
-    const big = file(6 * 1024 * 1024);
-    const webp = await prepareTodayImage(
-      big,
-      codec({ width: 6000, height: 3000, hasAlpha: false })
-    );
-    expect(webp).toMatchObject({ mime: 'image/webp', width: 4096, height: 2048 });
-    expect(webp.blob.size).toBeLessThanOrEqual(5 * 1024 * 1024);
-    const jpeg = await prepareTodayImage(
-      big,
-      codec({ width: 6000, height: 3000, hasAlpha: false }, false)
-    );
-    expect(jpeg.mime).toBe('image/jpeg');
+    // A screenshot whose lossless encode fits stays PNG at the planned size.
+    const shot = codec({ width: 3000, height: 2000 }, { perPixel: 0.8 });
+    expect(await prepareTodayImage(file(6 * MB), shot)).toMatchObject({
+      mime: 'image/png',
+      width: 3000,
+      height: 2000,
+    });
+    expect(shot.calls).toEqual([{ width: 3000, height: 2000, mime: 'image/png', quality: 1 }]);
+
+    // A photo too big losslessly goes lossy; Safari's PNG answer switches to JPEG.
+    const safari = codec({ width: 6000, height: 3000 }, { webp: false });
+    const photo = await prepareTodayImage(file(20 * MB, 'image/jpeg'), safari);
+    expect(photo).toMatchObject({ mime: 'image/jpeg', width: 4096, height: 2048 });
+    expect(safari.calls.slice(0, 2).map((call) => [call.mime, call.quality])).toEqual([
+      ['image/webp', 0.92],
+      ['image/jpeg', 0.92],
+    ]);
+    expect(safari.calls.slice(2).every((call) => call.mime === 'image/jpeg')).toBe(true);
   });
 
-  it('keeps a translucent PNG when it fits, and otherwise steps quality to 0.6 before scaling', async () => {
+  it('bisects quality within 0.6–0.92 before it scales down by 0.85 steps', async () => {
     const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
-    const alpha = codec({ width: 5000, height: 400, hasAlpha: true });
-    const kept = await prepareTodayImage(file(6 * 1024 * 1024), alpha);
-    // A long strip keeps its readable short side (§3 long screenshots).
-    expect(kept).toMatchObject({ mime: 'image/png', width: 5000, height: 400 });
+    // 4000² (the 16 MP budget) at 0.5 bytes a pixel fits 5 MB only up to quality 0.655.
+    const bisect = codec({ width: 4000, height: 4000 });
+    const fitted = await prepareTodayImage(file(30 * MB, 'image/jpeg'), bisect);
+    expect(fitted).toMatchObject({ mime: 'image/webp', width: 4000 });
+    expect(fitted.blob.size).toBeLessThanOrEqual(5 * MB);
+    const quality = bisect.calls.at(-1)!.quality;
+    const chosen = bisect.calls.find((call) => {
+      const size = Math.round(call.width * call.height * call.quality * 0.5);
+      return size === fitted.blob.size;
+    })!.quality;
+    expect(chosen).toBeGreaterThan(0.6);
+    expect(chosen).toBeLessThanOrEqual(0.655);
+    expect(quality).toBeGreaterThanOrEqual(0.6);
+    expect(bisect.calls.every((call) => call.width === 4000)).toBe(true);
 
-    const huge = codec({ width: 4096, height: 4096 });
-    const fitted = await prepareTodayImage(file(30 * 1024 * 1024, 'image/jpeg'), huge);
-    expect(fitted.blob.size).toBeLessThanOrEqual(5 * 1024 * 1024);
-    const steps = huge.calls.map((call) => [call.width, call.quality]);
-    expect(steps.slice(0, 4)).toEqual([
-      [4096, 0.85],
-      [4096, 0.75],
-      [4096, 0.65],
-      [3277, 0.65],
-    ]);
-    expect(fitted.width).toBeLessThan(4096);
+    // Even quality 0.6 is too big at 1 byte a pixel: scale by 0.85 until it fits.
+    const scale = codec({ width: 4000, height: 4000 }, { perPixel: 1 });
+    const scaled = await prepareTodayImage(file(30 * MB, 'image/jpeg'), scale);
+    expect([...new Set(scale.calls.map((call) => call.width))]).toEqual([4000, 3400, 2890]);
+    expect(scaled).toMatchObject({ width: 2890, height: 2890 });
+    expect(scaled.blob.size).toBeLessThanOrEqual(5 * MB);
+  });
+
+  it('draws the stored ThumbHash in the reserved box until the picture loads', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { prepareTodayImage, seedTodayImage } =
+      await import('../src/components/today/today-image-assets');
+    const { TodayImageView } = await import('../src/components/today/today-image-view');
+    const { thumbhash } = await prepareTodayImage(
+      file(1000, 'image/jpeg'),
+      codec({ width: 800, height: 600 })
+    );
+    const image = {
+      assetId: 'a_thumbhashview01',
+      transport: 'cloud' as const,
+      mime: 'image/jpeg' as const,
+      bytes: 1000,
+      width: 800,
+      height: 600,
+      thumbhash,
+    };
+    const env = {
+      workspaceId: 'ws1',
+      storage: 'cloud' as const,
+      encrypted: false,
+      localMachineId: null,
+      token: () => 'token',
+    };
+    seedTodayImage('ws1', image, new Blob([new Uint8Array(4)], { type: 'image/jpeg' }));
+    class Observer {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('ResizeObserver', Observer);
+    vi.stubGlobal('IntersectionObserver', Observer);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const reactRoot = createRoot(host);
+    await act(async () =>
+      reactRoot.render(
+        withTestI18n(createElement(TodayImageView, { image, env }), createTestI18n())
+      )
+    );
+    const placeholder = () => host.querySelector('[data-today-image-thumbhash]');
+    expect(placeholder()?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
+    const picture = [...host.querySelectorAll('img')].find((img) => img !== placeholder())!;
+    await act(async () => void picture.dispatchEvent(new Event('load')));
+    expect(placeholder()).toBeNull();
+    act(() => reactRoot.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps the original when it is within the limits and the re-encode saves under 10 %', async () => {
+    const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
+    const original = file(5.5 * MB, 'image/jpeg');
+    // 2000² at quality 0.92 encodes to ~5.07 MB: fits, but saves only ~8 %.
+    const kept = await prepareTodayImage(
+      original,
+      codec({ width: 2000, height: 2000 }, { perPixel: 1.445 })
+    );
+    expect(kept.blob).toBe(original);
+    // A bigger saving uploads the re-encode.
+    const smaller = await prepareTodayImage(original, codec({ width: 2000, height: 2000 }));
+    expect(smaller.blob).not.toBe(original);
+    expect(smaller.mime).toBe('image/webp');
   });
 });

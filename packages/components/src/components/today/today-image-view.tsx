@@ -12,6 +12,7 @@ import {
   peekTodayImage,
   resolveTodayImage,
   type TodayImageEnvironment,
+  todayThumbHashDataUrl,
 } from './today-image-assets';
 
 /**
@@ -35,6 +36,16 @@ const styles = stylex.create({
   },
   // The frame crops a collapsed image from the top; the picture keeps its full box.
   img: { display: 'block', width: '100%', userSelect: 'none', objectFit: 'fill' },
+  /** The ThumbHash drawn in the reserved box until the picture loads (§3). */
+  thumb: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    display: 'block',
+    width: '100%',
+    userSelect: 'none',
+    pointerEvents: 'none',
+  },
   fade: {
     position: 'absolute',
     insetInline: 0,
@@ -108,6 +119,8 @@ export function TodayImageView(props: {
   const elsewhere = env ? isTodayImageElsewhere(env, image) : false;
   const [url, setUrl] = useState<string | null>(() => (env ? peekTodayImage(env, image) : null));
   const [failed, setFailed] = useState(false);
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const thumb = useMemo(() => todayThumbHashDataUrl(image.thumbhash), [image.thumbhash]);
   const owner = useAtomValue(
     getMachineMetaByIdAtomFamily((elsewhere ? image.machineId : undefined) as MachineId | undefined)
   );
@@ -234,7 +247,19 @@ export function TodayImageView(props: {
             src={url}
             alt={image.alt ?? ''}
             draggable={false}
+            onLoad={() => setLoadedUrl(url)}
             {...stylex.props(styles.img)}
+            style={{ height: box.fullHeight }}
+          />
+        ) : null}
+        {!elsewhere && !failed && thumb && loadedUrl !== url ? (
+          <img
+            data-today-image-thumbhash=""
+            src={thumb}
+            alt=""
+            aria-hidden
+            draggable={false}
+            {...stylex.props(styles.thumb)}
             style={{ height: box.fullHeight }}
           />
         ) : null}

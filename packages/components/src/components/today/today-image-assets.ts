@@ -12,11 +12,13 @@ import {
   planTodayImageUpload,
   TodayAssetError,
   TODAY_IMAGE_MAX_BYTES,
+  TODAY_IMAGE_MIN_SAVING,
   uploadTodayAsset,
   type TodayImageMime,
   type TodayImageRef,
 } from '@lody/shared';
 import { createTodayAssetHttpTransport } from '@lody/cloud-api/today-assets';
+import { rgbaToThumbHash, thumbHashToDataURL } from 'thumbhash';
 import { API_BASE_URL } from '@/lib';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { loadCachedImageUrl, peekCachedImageUrl, seedCachedImage } from '@/lib/session-image-cache';
@@ -36,13 +38,25 @@ export type TodayImageEnvironment = {
 // Compression
 
 export type TodayImageCodec = {
-  /** Intrinsic size; `hasAlpha` only needs to be answered for PNG. */
+  /**
+   * Intrinsic size after EXIF orientation; `hasAlpha` only needs to be answered
+   * for PNG.
+   */
   measure(blob: Blob): Promise<{ width: number; height: number; hasAlpha?: boolean }>;
-  /** Re-encode at an exact size; resolves the blob the platform produced (its type may differ). */
+  /**
+   * Re-encode at an exact size with EXIF orientation applied and no metadata
+   * kept; resolves the blob the platform produced (its type may differ: Safari
+   * answers a WebP request with PNG). `quality` 1 asks for lossless.
+   */
   encode(
     blob: Blob,
     target: { width: number; height: number; mime: TodayImageMime; quality: number }
   ): Promise<Blob>;
+  /** RGBA pixels of the oriented image scaled to fit `maxSide` (for the ThumbHash). */
+  pixels(
+    blob: Blob,
+    maxSide: number
+  ): Promise<{ width: number; height: number; rgba: Uint8Array | Uint8ClampedArray }>;
 };
 
 export type PreparedTodayImage = {
@@ -50,17 +64,26 @@ export type PreparedTodayImage = {
   mime: TodayImageMime;
   width: number;
   height: number;
+  /** Standard base64 ThumbHash of the uploaded image; absent when it could not be computed. */
+  thumbhash?: string;
 };
 
-const QUALITY_FLOOR = 0.6;
-const QUALITY_STEP = 0.1;
-const SCALE_STEP = 0.8;
+/** Each further downscale after the lowest quality still does not fit (§3). */
+const SCALE_STEP = 0.85;
+/** Quality bisection rounds between `quality.min` and `quality.max`. */
+const QUALITY_ROUNDS = 4;
+/** Never scale a side below this while looking for a size that fits. */
 const MIN_SIDE = 64;
+/** ThumbHash input: the image scaled to at most this many pixels a side. */
+const THUMBHASH_MAX_SIDE = 100;
 
 /**
- * Apply `planTodayImageUpload`: small images go up as they are; large ones are
- * re-encoded (PNG kept when it has alpha and fits, else WebP, JPEG where WebP
- * encoding is unavailable), stepping quality then scale down until they fit.
+ * Apply `planTodayImageUpload` (contract §3): images within the targets go up
+ * as they are; others are re-encoded at the plan size (orientation applied,
+ * metadata dropped): lossless first for PNG/WebP sources, then lossy WebP —
+ * JPEG when the platform's output type shows it cannot encode WebP — with
+ * quality bisected in the plan's range, then 0.85 scale steps. The original is
+ * kept when it is within the limits and the re-encode saves under 10 %.
  */
 export async function prepareTodayImage(
   file: Blob,
@@ -71,46 +94,107 @@ export async function prepareTodayImage(
   const measured = await codec.measure(file);
   const plan = planTodayImageUpload({ mime, bytes: file.size, ...measured });
   if (plan.action === 'reject') throw new TodayAssetError(plan.reason);
-  if (plan.action === 'upload') return { blob: file, mime, ...pick(measured) };
+  const original = { blob: file, mime, width: measured.width, height: measured.height };
+  const result = plan.action === 'upload' ? original : await compress(file, mime, plan, codec);
+  const keepOriginal =
+    result !== original &&
+    file.size <= TODAY_IMAGE_MAX_BYTES &&
+    plan.action === 'compress' &&
+    plan.width === measured.width &&
+    plan.height === measured.height &&
+    result.blob.size > file.size * (1 - TODAY_IMAGE_MIN_SAVING);
+  const chosen = keepOriginal ? original : result;
+  if (chosen.blob.size > TODAY_IMAGE_MAX_BYTES) throw new TodayAssetError('too-large');
+  const thumbhash = await todayImageThumbHash(chosen.blob, codec).catch(() => undefined);
+  return thumbhash ? { ...chosen, thumbhash } : chosen;
+}
 
+type CompressPlan = Extract<ReturnType<typeof planTodayImageUpload>, { action: 'compress' }>;
+
+async function compress(
+  file: Blob,
+  mime: TodayImageMime,
+  plan: CompressPlan,
+  codec: TodayImageCodec
+): Promise<PreparedTodayImage> {
   let width = plan.width;
   let height = plan.height;
-  if (mime === 'image/png' && measured.hasAlpha) {
-    const png = await codec.encode(file, { width, height, mime: 'image/png', quality: 1 });
-    if (png.type === 'image/png' && png.size <= plan.maxBytes)
-      return { blob: png, mime: 'image/png', width, height };
+  const sized = (blob: Blob) => ({ blob, mime: blob.type as TodayImageMime, width, height });
+
+  if (plan.losslessFirst) {
+    const lossless: TodayImageMime = mime === 'image/png' ? 'image/png' : 'image/webp';
+    const encoded = await codec.encode(file, { width, height, mime: lossless, quality: 1 });
+    if (encoded.type === lossless && encoded.size <= plan.maxBytes) return sized(encoded);
   }
+
   let target: TodayImageMime = 'image/webp';
-  let quality = plan.quality;
-  for (;;) {
+  const encode = async (quality: number) => {
     let encoded = await codec.encode(file, { width, height, mime: target, quality });
     if (encoded.type !== target && target === 'image/webp') {
       target = 'image/jpeg';
       encoded = await codec.encode(file, { width, height, mime: target, quality });
     }
-    const encodedMime = encoded.type as TodayImageMime;
-    if (encoded.size <= plan.maxBytes || Math.min(width, height) * SCALE_STEP < MIN_SIDE) {
-      if (encoded.size > TODAY_IMAGE_MAX_BYTES || !isTodayImageMime(encodedMime))
-        throw new TodayAssetError('too-large');
-      return { blob: encoded, mime: encodedMime, width, height };
+    return encoded;
+  };
+  for (;;) {
+    const best = await encode(plan.quality.max);
+    if (best.size <= plan.maxBytes) return sized(best);
+    const worst = await encode(plan.quality.min);
+    if (worst.size <= plan.maxBytes) {
+      // The highest quality in range that still fits.
+      let fits = worst;
+      let low = plan.quality.min;
+      let high = plan.quality.max;
+      for (let round = 0; round < QUALITY_ROUNDS; round += 1) {
+        const quality = Math.round(((low + high) / 2) * 1000) / 1000;
+        const encoded = await encode(quality);
+        if (encoded.size <= plan.maxBytes) {
+          fits = encoded;
+          low = quality;
+        } else {
+          high = quality;
+        }
+      }
+      return sized(fits);
     }
-    if (quality - QUALITY_STEP >= QUALITY_FLOOR - 1e-9) {
-      quality = Math.round((quality - QUALITY_STEP) * 100) / 100;
-    } else {
-      width = Math.max(1, Math.round(width * SCALE_STEP));
-      height = Math.max(1, Math.round(height * SCALE_STEP));
-    }
+    const nextWidth = Math.floor(width * SCALE_STEP);
+    const nextHeight = Math.floor(height * SCALE_STEP);
+    if (Math.min(nextWidth, nextHeight) < MIN_SIDE) return sized(worst);
+    width = nextWidth;
+    height = nextHeight;
   }
 }
 
-const pick = (size: { width: number; height: number }) => ({
-  width: size.width,
-  height: size.height,
-});
+/** The ThumbHash of an image (scaled to ≤ 100 px a side), as standard base64. */
+export async function todayImageThumbHash(
+  blob: Blob,
+  codec: TodayImageCodec = browserTodayImageCodec
+): Promise<string> {
+  const { width, height, rgba } = await codec.pixels(blob, THUMBHASH_MAX_SIDE);
+  const hash = rgbaToThumbHash(width, height, rgba);
+  let binary = '';
+  for (const byte of hash) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+/** A data URL drawing a stored ThumbHash; null when it does not decode. */
+export function todayThumbHashDataUrl(thumbhash: string | undefined): string | null {
+  if (!thumbhash) return null;
+  try {
+    const binary = atob(thumbhash);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return thumbHashToDataURL(bytes);
+  } catch {
+    return null;
+  }
+}
+
+const orientation = { imageOrientation: 'from-image' } as const;
 
 const browserTodayImageCodec: TodayImageCodec = {
   async measure(blob) {
-    const bitmap = await createImageBitmap(blob);
+    const bitmap = await createImageBitmap(blob, orientation);
     try {
       const size = { width: bitmap.width, height: bitmap.height };
       if (blob.type !== 'image/png') return size;
@@ -131,14 +215,18 @@ const browserTodayImageCodec: TodayImageCodec = {
     }
   },
   async encode(blob, target) {
+    // Drawing the decoded bitmap onto a fresh canvas drops EXIF/GPS and writes sRGB.
     const bitmap = await createImageBitmap(blob, {
+      ...orientation,
       resizeWidth: target.width,
       resizeHeight: target.height,
       resizeQuality: 'high',
     });
     try {
       const canvas = createCanvas(target.width, target.height);
-      const context = canvas.getContext('2d') as CanvasRenderingContext2D | null;
+      const context = canvas.getContext('2d', {
+        colorSpace: 'srgb',
+      }) as CanvasRenderingContext2D | null;
       if (!context) throw new Error('Image encoding unavailable');
       if (target.mime === 'image/jpeg') {
         context.fillStyle = '#fff';
@@ -156,6 +244,22 @@ const browserTodayImageCodec: TodayImageCodec = {
       );
     } finally {
       bitmap.close();
+    }
+  },
+  async pixels(blob, maxSide) {
+    const probe = await createImageBitmap(blob, orientation);
+    const scale = Math.min(1, maxSide / Math.max(probe.width, probe.height));
+    const width = Math.max(1, Math.round(probe.width * scale));
+    const height = Math.max(1, Math.round(probe.height * scale));
+    try {
+      const context = createCanvas(width, height).getContext(
+        '2d'
+      ) as CanvasRenderingContext2D | null;
+      if (!context) throw new Error('Image decoding unavailable');
+      context.drawImage(probe, 0, 0, width, height);
+      return { width, height, rgba: context.getImageData(0, 0, width, height).data };
+    } finally {
+      probe.close();
     }
   },
 };
@@ -218,6 +322,7 @@ export async function uploadTodayImage(
       bytes: bytes.byteLength,
       width: prepared.width,
       height: prepared.height,
+      ...(prepared.thumbhash ? { thumbhash: prepared.thumbhash } : {}),
     };
   } else {
     const { encryption } = await uploadTodayAsset({
@@ -236,6 +341,7 @@ export async function uploadTodayImage(
       bytes: bytes.byteLength,
       width: prepared.width,
       height: prepared.height,
+      ...(prepared.thumbhash ? { thumbhash: prepared.thumbhash } : {}),
       ...(encryption ? { encryption } : {}),
     };
   }

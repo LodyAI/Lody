@@ -4,7 +4,11 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
-import { TODAY_ASSET_ID_PATTERN, TODAY_IMAGE_MIME_TYPES } from './today-rich-node';
+import {
+  TODAY_ASSET_ID_PATTERN,
+  TODAY_IMAGE_MAX_BYTES,
+  TODAY_IMAGE_MIME_TYPES,
+} from './today-rich-node';
 import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
@@ -1916,8 +1920,10 @@ export const TodayAssetStoreLocalRequestSchema = z
     workspaceId: WorkspaceIdSchema,
     assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
     mime: z.enum(TODAY_IMAGE_MIME_TYPES),
-    // 10 MB as base64.
-    base64: z.string().min(1).max(13981016),
+    base64: z
+      .string()
+      .min(1)
+      .max(Math.ceil(TODAY_IMAGE_MAX_BYTES / 3) * 4),
   })
   .strict();
 export const TodayAssetStoreLocalResponseSchema = z

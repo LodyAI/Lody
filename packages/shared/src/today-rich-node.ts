@@ -176,7 +176,7 @@ export type TodayImageUploadPlan =
  * size; if `losslessFirst`, keep a lossless encode that fits `maxBytes`;
  * otherwise bisect lossy quality in `quality` (WebP where the platform can
  * encode it, checked on the output type, else JPEG); if the lowest quality
- * still exceeds `maxBytes`, scale by 0.8 and repeat. Upload the original
+ * still exceeds `maxBytes`, scale by 0.85 and repeat. Upload the original
  * instead when it is within the hard limit and the result saves less than
  * `TODAY_IMAGE_MIN_SAVING`. Animated GIFs are never re-encoded.
  */
