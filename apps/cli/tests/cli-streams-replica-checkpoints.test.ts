@@ -8,6 +8,8 @@
  * Drives the real CLI composition (`createCliSqliteRepoStore` +
  * `createCliStreamsTransport` + `LoroRepo`) against a scripted Streams server.
  */
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -1234,12 +1236,21 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
       );
     await closeCliProcess(first);
 
-    const recovery = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    let context: string | null = null;
+    const recovery = createStreamsServer(
+      remote.export({ mode: 'snapshot' }),
+      (url, _method, init) => {
+        if (url.pathname.endsWith('/bootstrap'))
+          context = new Headers(init?.headers).get('X-Loro-Context');
+        return undefined;
+      }
+    );
     const second = await openCliProcess('process');
     const secondDoc = (await second.repo.openPersistedDoc(docId)).doc;
     expect(secondDoc.getText('t').toString()).toBe('A');
     expect((await syncDoc(second, docId, secondDoc)).ok).toBe(true);
     expect(recovery.bootstraps()).toBe(1);
+    expect(context).toContain('cursor=coverage_failed');
     expect(secondDoc.getText('t').toString()).toBe('AB');
   });
 
@@ -1482,4 +1493,30 @@ describe('CLI Flock snapshot catch-up cost', () => {
       .load(streamUrl);
     expect(checkpoint?.nextOffset).toBe(tail);
   });
+});
+
+it('adds only stable client metadata to a Streams WS upgrade and preserves the negotiated protocol', async () => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  try {
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing local address');
+    for (const path of ['/ds/ws', '/other']) {
+      const accepted = once(server, 'connection');
+      const socket = new WebSocket('ws://127.0.0.1:' + address.port + path, [
+        'loro-ds-v1.1',
+        'loro-ds-v1',
+      ]);
+      const [[peer, request]] = await Promise.all([accepted, once(socket, 'open')]);
+      peer.terminate();
+      expect(request.url).toBe(path);
+      expect(socket.protocol).toBe('loro-ds-v1.1');
+      expect(request.headers['x-loro-context']).toBeUndefined();
+      if (path === '/ds/ws') expect(request.headers['x-loro-client']).toContain('v=1;app=lody;');
+      else expect(request.headers['x-loro-client']).toBeUndefined();
+    }
+  } finally {
+    for (const peer of server.clients) peer.terminate();
+    server.close();
+  }
 });

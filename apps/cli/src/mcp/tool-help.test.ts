@@ -1,3 +1,5 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -581,4 +583,63 @@ describe('Lody command help over MCP', () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+});
+
+it('attributes concurrent daemon Session tool reads and retires their source on return', async () => {
+  const server = new McpServer({ name: 'synthetic', version: '1' });
+  const handlers: SessionToolHandlers = new Map();
+  const register = createSessionToolRegistrar(
+    createToolHelpServer(server),
+    async (_name, _args, execute) => execute(),
+    handlers
+  );
+  const tags: string[] = [];
+  const target = 'https://gateway.example.test/ds/lody/synthetic';
+  const { fetch: send } = createStreamsAttribution(
+    { ...cliStreamsHost, runtime: 'daemon' },
+    {
+      target,
+      fetch: async (_, init) => {
+        tags.push(new Headers(init?.headers).get('X-Loro-Context')!);
+        return new Response(null);
+      },
+    }
+  );
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const later = Promise.withResolvers<void>();
+  let background: Promise<Response> | undefined;
+  for (const name of ['lody_session_history', 'lody_session_status_many']) {
+    register(
+      name,
+      { title: 'Read', summary: 'Read', description: 'Read', inputSchema: z.object({}) },
+      async () => {
+        if (name === 'lody_session_history') {
+          entered.resolve();
+          await release.promise;
+          background = later.promise.then(() => send(target));
+        }
+        await send(target);
+        return { content: [] };
+      }
+    );
+  }
+  try {
+    const read = handlers.get('lody_session_history')!({});
+    await entered.promise;
+    await handlers.get('lody_session_status_many')!({});
+    release.resolve();
+    await read;
+    later.resolve();
+    await background;
+    await send(target);
+    expect(tags.map((tag) => tag.split(';phase')[0])).toEqual([
+      'entry=mcp;action=session_status',
+      'entry=mcp;action=session_history',
+      'entry=background;action=sync',
+      'entry=cli;action=sync',
+    ]);
+  } finally {
+    await server.close();
+  }
 });

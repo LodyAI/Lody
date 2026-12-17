@@ -1,3 +1,4 @@
+import { rendererStreamsHost } from '../lib/streams-host';
 import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import {
@@ -308,55 +309,57 @@ export function PromptShortcutProvider({
               () => !encrypted || current.current.shortcutRole?.get() === 'write'
             )
           : undefined;
-      const sync = !nativeEngine && cloudSyncEnabled
-        ? new PromptShortcutSync({
-            content: encrypted ? streamsContent! : { mode: 'plaintext' },
-            canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
-            repo,
-            workspaceId,
-            authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
-            webSocketEnabled: streamsWebSocketEnabled,
-            webSocketAuth,
-            now: Date.now,
-            grant: async (resource, write, force) => {
-              check();
-              if (encrypted && write && current.current.shortcutRole?.get() !== 'write')
-                throw new Error('e2ee_shortcuts_read_only');
-              if (resource.kind !== 'workspace-index' && resource.kind !== 'workspace-body') {
-                throw new Error(
-                  encrypted ? 'e2ee_shortcut_legacy_forbidden' : 'shortcut_legacy_forbidden'
-                );
-              }
-              const getWorkspaceGrant = current.current.getWorkspaceStreamsGrant;
-              if (!getWorkspaceGrant) {
-                throw new Error('Workspace Streams grant provider unavailable');
-              }
-              const result = await getWorkspaceGrant({
-                write,
-                forceRefresh: force,
-              });
-              check();
-              return {
-                ...result,
-                expiresIn: 300,
-                streamId: getShortcutResourceStreamId(resource),
-              };
-            },
-          })
-        : undefined;
+      const sync =
+        !nativeEngine && cloudSyncEnabled
+          ? new PromptShortcutSync({
+              host: rendererStreamsHost(),
+              content: encrypted ? streamsContent! : { mode: 'plaintext' },
+              canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
+              repo,
+              workspaceId,
+              authPoolKey: loroStreamsWebSocketAuthPoolKey(workspaceId, wsAuthPoolAccountId),
+              webSocketEnabled: streamsWebSocketEnabled,
+              webSocketAuth,
+              now: Date.now,
+              grant: async (resource, write, force) => {
+                check();
+                if (encrypted && write && current.current.shortcutRole?.get() !== 'write')
+                  throw new Error('e2ee_shortcuts_read_only');
+                if (resource.kind !== 'workspace-index' && resource.kind !== 'workspace-body') {
+                  throw new Error(
+                    encrypted ? 'e2ee_shortcut_legacy_forbidden' : 'shortcut_legacy_forbidden'
+                  );
+                }
+                const getWorkspaceGrant = current.current.getWorkspaceStreamsGrant;
+                if (!getWorkspaceGrant) {
+                  throw new Error('Workspace Streams grant provider unavailable');
+                }
+                const result = await getWorkspaceGrant({
+                  write,
+                  forceRefresh: force,
+                });
+                check();
+                return {
+                  ...result,
+                  expiresIn: 300,
+                  streamId: getShortcutResourceStreamId(resource),
+                };
+              },
+            })
+          : undefined;
       owned = new PromptShortcutRuntime(
         store,
         nativeRemote ??
-        (sync
-          ? {
-              canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
-              acquire: (resource, write) => {
-                check();
-                return sync.acquire(resource, write);
-              },
-              dispose: () => sync.dispose(),
-            }
-          : undefined)
+          (sync
+            ? {
+                canWrite: () => !encrypted || current.current.shortcutRole?.get() === 'write',
+                acquire: (resource, write) => {
+                  check();
+                  return sync.acquire(resource, write);
+                },
+                dispose: () => sync.dispose(),
+              }
+            : undefined)
       );
       check();
       setInstance({

@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { createHash } from 'node:crypto';
 import {
   Cause,
@@ -1290,7 +1292,11 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                               maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
                               releaseTimeoutMs,
                               shardUrls,
-                              fetch: fetchImpl,
+                              fetch: createStreamsAttribution(cliStreamsHost, {
+                                target: streamUrl,
+                                shardUrls,
+                                fetch: fetchImpl,
+                              }).fetch,
                               ...(options.payloadProtection
                                 ? {
                                     payloadProtectionRequired: true,

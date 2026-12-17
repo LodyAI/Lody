@@ -56,9 +56,29 @@ still equals `previousToken` (or the last issued token), other reasons map to
 actual token callback has no `status` parameter. Provider failures reject the
 callback and an absent token is an error, never an anonymous connection.
 
-The pinned `@loro-dev/streams-client` 0.17.1, `@loro-dev/streams-crdt` 0.26.2,
+The pinned `@loro-dev/streams-client` 0.17.2, `@loro-dev/streams-crdt` 0.26.2,
 and `loro-repo` 0.29.2 packages implement `webSocket.url`, Repo forwarding,
 per-lease WS pool auth failover, startup/outage WS recovery, wake liveness
 probing (`verifyLive`), and ephemeral error self-healing; enabling the flag
 remains a separate rollout step. Physical connection reuse still needs
 acceptance against a live WS gateway.
+
+### Streams request attribution
+
+Cloud Streams HTTP requests carry optional, untrusted `X-Loro-Client` and
+`X-Loro-Context` diagnostics. The shared adapter limits these to the configured
+gateway and shards. Use `runtime` for the process and `entry` for the caller.
+The MCP router scopes the action to the active tool. Work that survives its
+return becomes background sync. An in-memory random `instance` identifies
+the running JS context across rooms. Each room or adapter has its own random
+`sync`. Both rotate together every 15 minutes. Workers have independent IDs.
+`attempt` counts HTTP sends within that scope, including auth retries.
+`cursor` describes a known reason for bootstrap. Missing fields are unknown.
+Never use these headers for access decisions or add user, room or device IDs.
+
+Node can declare the stable client on WS upgrade. Browsers can only tag the
+HTTP probe and subsequent HTTP reads. The local SDK patches distinguish WS
+catch-up from ordinary replay without altering v1/v1.1 frames or URLs.
+The installing pnpm workspace must apply the three pinned patches in
+`patches/` for streams-client, streams-crdt and loro-repo until upstream
+packages expose the same hooks.

@@ -1152,7 +1152,12 @@ describe('cloud prefetch checkpoints', () => {
       const h = harness();
       // Exercise actual loopback HTTP with the published SDK, not a simulated
       // transport outcome. Only the server's CRDT bytes and clock are controlled.
+      const diagnostics: { client: unknown; context: unknown }[] = [];
       const server = createServer(async (request, response) => {
+        diagnostics.push({
+          client: request.headers['x-loro-client'],
+          context: request.headers['x-loro-context'],
+        });
         const result = await h.fetch(`http://127.0.0.1${request.url}`, { method: request.method });
         response.writeHead(result.status, Object.fromEntries(result.headers));
         response.end(Buffer.from(await result.arrayBuffer()));
@@ -1173,6 +1178,12 @@ describe('cloud prefetch checkpoints', () => {
       const perAttemptBootstraps: number[] = [];
       try {
         expect(await runEagerSyncWorkerTask(h.request, h.deps)).toBe('synced');
+        expect(diagnostics).toContainEqual({
+          client: expect.stringContaining('runtime=worker'),
+          context: expect.stringMatching(
+            /^entry=background;action=prefetch;phase=bootstrap;.*cursor=empty_store$/u
+          ),
+        });
         const before = (await h.read())!;
         h.remote.getText('body').insert(0, 'missing');
         h.remote.commit();

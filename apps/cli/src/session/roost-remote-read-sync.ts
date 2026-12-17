@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { access, mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -1689,7 +1691,11 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                 streamUrl,
                 ...(shardUrls ? { shardUrls } : {}),
                 ...webSocketOptions,
-                fetch: fetchImpl,
+                fetch: createStreamsAttribution(cliStreamsHost, {
+                  target: streamUrl,
+                  shardUrls,
+                  fetch: fetchImpl,
+                }).fetch,
                 releaseTimeoutMs,
                 maxBatchPlaintextBytes: ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
                 backwardPageBytes: BACKWARD_PAGE_BYTES,

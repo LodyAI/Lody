@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
 import {
   requirePlaintextWorkspaceStreamsContent,
@@ -221,7 +223,11 @@ export async function openMigrationTarget(
     new StreamsClient({
       url: urlFor(id),
       auth: provider.createAuthCallback(),
-      fetch: fetchFor(signal),
+      fetch: createStreamsAttribution(cliStreamsHost, {
+        target: baseUrl,
+        shardUrls: getLoroStreamsShardUrls(baseUrl, provider.getShardHostSuffix()),
+        fetch: fetchFor(signal),
+      }).fetch as typeof fetch,
       timeout: { connectTimeoutMs: 30_000, pollTimeoutMs: 30_000 },
       retry: { maxAttempts: 0 },
     });
@@ -230,7 +236,11 @@ export async function openMigrationTarget(
       streamUrl: urlFor(id),
       adapter,
       auth: provider.createAuthCallback(),
-      fetch: fetchFor(signal),
+      fetch: createStreamsAttribution(cliStreamsHost, {
+        target: baseUrl,
+        shardUrls: getLoroStreamsShardUrls(baseUrl, provider.getShardHostSuffix()),
+        fetch: fetchFor(signal),
+      }).fetch as typeof fetch,
       snapshotCodec:
         content.mode === 'protected'
           ? (content.snapshotCodec ?? streamsSnapshotCodec)

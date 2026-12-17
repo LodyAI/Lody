@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { rendererStreamsHost } from '@/lib/streams-host';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
 import {
   MachineAcpAuthenticateResponseSchema,
@@ -2380,6 +2382,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? streamsTokenAuthCallback
           : provider.createAuthCallback();
       jsonStreamClient = createLoroStreamsJsonStreamClient({
+        host: rendererStreamsHost(),
         bucketId: LORO_STREAMS_BUCKET_ID,
         getToken: async () => await provider.getToken(),
         auth: authCallback,
@@ -2488,6 +2491,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           const rpcWsEnabled = streamsWebSocketEnabled && Boolean(signingPublicKey);
           const rpcWsAuthPoolKey = `${wsAuthPoolKey}:e2ee-rpc:${signingPublicKey}`;
           return createLoroStreamsJsonStreamClient({
+            host: rendererStreamsHost(),
             bucketId,
             baseUrl: streamsBaseUrl,
             getBaseUrl: () => getStreamsBaseUrlForProvider(provider),
@@ -5637,6 +5641,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           baseUrl: streamsBaseUrl,
         }),
         webSocket: 'disabled',
+        fetch: createStreamsAttribution(rendererStreamsHost(), {
+          target: streamsBaseUrl,
+          shardUrls: getLoroStreamsShardUrls(
+            streamsBaseUrl,
+            getStreamsShardHostSuffixForProvider(provider)
+          ),
+        }).fetch,
         auth: provider.createAuthCallback(),
         adapter: createLoroDocAdapter(new LoroDoc()),
         shardUrls:

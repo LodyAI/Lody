@@ -103,11 +103,13 @@ function createMetaServer() {
   server.put(keyA, 'A');
   const snapshot = server.exportFile();
   const requests: URL[] = [];
+  const diagnosticHeaders: Headers[] = [];
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input);
       requests.push(url);
+      diagnosticHeaders.push(new Headers(init?.headers));
       if (init?.method === 'POST') {
         const headers = new Headers(init.headers);
         return new Response(null, {
@@ -146,7 +148,7 @@ function createMetaServer() {
     })
   );
   const bootstraps = () => requests.filter((url) => url.pathname.endsWith('/bootstrap')).length;
-  return { bootstraps };
+  return { bootstraps, diagnosticHeaders };
 }
 
 type Tab = { repo: LoroRepo; workspaceId: WorkspaceId; cursorDbName: string };
@@ -237,6 +239,13 @@ describe('renderer Streams checkpoints are bound to the replica that loaded them
     };
     const first = await openTab(workspace);
     await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    expect(
+      server.diagnosticHeaders.some(
+        (headers) =>
+          headers.get('X-Loro-Client')?.includes('runtime=renderer') &&
+          headers.get('X-Loro-Context')?.includes('cursor=empty_store')
+      )
+    ).toBe(true);
     await first.repo.destroy();
     openTabs.delete(first);
     await sync(await openTab(workspace), DEFAULT_LORO_STREAMS_BASE_URL);

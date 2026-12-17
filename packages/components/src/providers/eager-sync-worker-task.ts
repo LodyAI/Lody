@@ -1,3 +1,5 @@
+import { createStreamsAttribution, type CursorReason } from '@lody/shared/streams-attribution';
+import { rendererStreamsHost } from '@/lib/streams-host';
 import { requirePlaintextWorkspaceStreamsContent } from '@lody/shared/workspace-streams-content';
 import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
@@ -99,12 +101,16 @@ export async function runEagerSyncWorkerTask(
       subscription = undefined;
     } else {
       const { streamUrl, shardUrls } = request.transport;
+      let cursorMiss: CursorReason | undefined;
       const restoredCursor = coveredEagerSyncCursor(
         cached,
         request.scope,
         request.roomId,
         streamUrl,
-        doc
+        doc,
+        (reason) => {
+          cursorMiss = reason;
+        }
       );
       if (restoredCursor) await cursors.save(restoredCursor);
       transport = createStreamsCrdt({
@@ -113,7 +119,12 @@ export async function runEagerSyncWorkerTask(
         shardUrls: shardUrls ?? 'disabled',
         adapter: createLoroDocAdapter(doc),
         auth: deps.auth,
-        fetch: deps.fetch,
+        fetch: createStreamsAttribution(rendererStreamsHost(true), {
+          target: streamUrl,
+          shardUrls,
+          fetch: deps.fetch,
+          cursor: cursorMiss,
+        }).fetch,
         snapshotCodec: streamsSnapshotCodec,
         // This store is task-local. No durable cursor changes until the final
         // snapshot and progress commit together; failed tasks retain the old row.
