@@ -486,6 +486,12 @@ export type AcpCapabilityCacheEntry = {
    * capability row itself; see `acp-model-config-options.ts`.
    */
   observedModelConfigOptions?: Record<string, AcpConfigOptionSummary[]>;
+  /**
+   * The source version that recorded each `observedModelConfigOptions` list.
+   * Attached beside it, so destructive maintenance can ignore an answer an
+   * older runtime gave; absent when the lists came from the probe itself.
+   */
+  observedModelConfigOptionSourceVersions?: Record<string, string>;
   /** Probe commands shown before a session reports its own list; [] confirms an empty probe. */
   availableCommands?: AcpCommandSummary[];
   /**
