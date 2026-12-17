@@ -206,10 +206,11 @@ dispatcher. It picks the mode per read and falls back to long-poll on unsupporte
 SSE, read failures or response starvation. A new subscription retains the
 [response retry delay](../notes/implemented/bug-fix/2026-12-17-rpc-response-retries.md)
 and the last processed position. While calls await receipts after append, they
-share early reads with wake and foreground recovery. These reads respect server
-delays and occur at most once every ten seconds without progress. Before an early
-read for pending calls, the dispatcher checks that at least one still needs a
-reply. Idle history watches alone keep the regular backoff.
+share early reads with wake and foreground recovery. Without progress, allow
+one early read per ten seconds and one extra per ten seconds if the next read
+would leave too little time for delivery. Measure intervals from read start and
+server delays from failure. Before an early read for pending calls, recheck that
+at least one still needs a reply. Idle history watches keep the regular backoff.
 
 Stable shard selection exists for the same kind of reason: a randomly picked
 write shard re-runs the cross-origin CORS preflight on every append, while a

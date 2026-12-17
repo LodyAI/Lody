@@ -3658,7 +3658,7 @@ describe('machine RPC response live transport fallback', () => {
     policy = new LoroStreamsLiveModePolicy(),
     holdAppend = false,
     abortThrows = false,
-    readFailure?: () => Error | undefined
+    readFailure?: () => Error | undefined | Promise<Error>
   ) => {
     const appendEntered = signal(),
       appendReleased = signal(),
@@ -3691,7 +3691,7 @@ describe('machine RPC response live transport fallback', () => {
           },
         });
         await onBatch({ messages: [], nextOffset: '42', cursor: 'cursor-42', upToDate: true });
-        const failure = readFailure?.();
+        const failure = await readFailure?.();
         if (failure) throw failure;
         await untilAborted(options?.signal);
         if (abortThrows) throw new DOMException('Aborted', 'AbortError');
@@ -3862,13 +3862,97 @@ describe('machine RPC response live transport fallback', () => {
     }
   );
 
-  it.each(['timeout', 'cancel', 'reply'])(
-    'restores background backoff after %s despite an idle watch',
-    async (end) => {
-      const h = inputRecoveryHarness(undefined, false, false, () => new Error('offline'));
+  it.each(['goal', 'preview'])(
+    'leaves time for the %s receipt after an early 503',
+    async (method) => {
+      const failure = new LoroStreamsGatewayError('unavailable', 503);
+      let recovering = false;
+      let ready = false;
+      const h = inputRecoveryHarness(undefined, false, false, () => {
+        if (ready) return;
+        if (recovering && method === 'preview')
+          return new Promise<Error>((resolve) => setTimeout(() => resolve(failure), 3_500));
+        return failure;
+      });
       try {
         await h.dispatcher.start();
         await vi.advanceTimersByTimeAsync(64_000);
+        recovering = true;
+        const goal = method === 'goal';
+        const pending = goal
+          ? h.client.requestSessionGoal({
+              sessionId: 'session-1',
+              action: 'pause',
+              userId: 'user-1',
+            })
+          : h.client.requestPreviewControl();
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(goal ? 1_000 : 6_000);
+        ready = true;
+        expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42']);
+        await vi.advanceTimersByTimeAsync(goal ? 7_000 : 6_000);
+        expect(h.reads[8]?.offset).toBe('42');
+        const result = goal
+          ? {
+              type: 'session/goal_response',
+              sessionId: 'session-1',
+              action: 'pause',
+              accepted: true,
+              disposition: 'applied',
+            }
+          : {
+              type: 'machine/preview-control_response',
+              machineId: 'machine-1',
+              success: true,
+              runtimeNonce: '00000000-0000-4000-8000-000000000099',
+            };
+        await h.reads[8]!.reply([
+          { jsonrpc: '2.0', ...h.requests[0], rpcVersion: '1', machineId: 'machine-1', result },
+        ]);
+        await expect(pending).resolves.toEqual(result);
+        expect(h.requests).toHaveLength(1);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it('shares one deadline probe across short calls and keeps the regular probe budget', async () => {
+    const h = inputRecoveryHarness(undefined, false, false, () => new Error('offline'));
+    try {
+      await h.dispatcher.start();
+      await vi.advanceTimersByTimeAsync(64_000);
+      const short = [2_000, 5_000, 10_000].map((timeoutMs) =>
+        h.client.requestMachineStatus({ timeoutMs })
+      );
+      await h.waitForAppends(3);
+      await vi.advanceTimersByTimeAsync(1_333);
+      expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42']);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[8]?.offset).toBe('42');
+      await vi.advanceTimersByTimeAsync(8_666);
+      await expect(Promise.all(short)).resolves.toEqual([null, null, null]);
+      expect(h.reads).toHaveLength(9);
+      expect(h.requests).toHaveLength(3);
+    } finally {
+      h.dispatcher.stop();
+    }
+  });
+
+  it.each(['timeout', 'cancel', 'reply'])(
+    'restores background backoff after %s despite an idle watch',
+    async (end) => {
+      let retryAfterMs = 0;
+      const h = inputRecoveryHarness(
+        undefined,
+        false,
+        false,
+        () => new LoroStreamsGatewayError('unavailable', 503, undefined, retryAfterMs)
+      );
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        if (end === 'timeout') retryAfterMs = 7_000;
         void h.dispatcher.registerPending('watch', {
           method: 'session/history-subscribe',
           machineId: 'machine-1',

@@ -2820,6 +2820,7 @@ export class LoroStreamsRpcResponseDispatcher {
   private currentReadController: AbortController | null = null;
   private requestProbe?: (source: 'wake' | 'append' | 'recovery') => void;
   private nextProbeAtMs = 0;
+  private nextDeadlineProbeAtMs = 0;
   private lastReportedTransport: LoroStreamsLiveTransport | undefined;
   private startedPromise: Promise<void> | null = null;
   private stopped = false;
@@ -3083,57 +3084,67 @@ export class LoroStreamsRpcResponseDispatcher {
     this.currentReadController?.abort();
   }
 
-  private hasPendingReceipt(): boolean {
-    for (const pending of this.pending.values()) {
-      if (
-        pending.appendFinishedAtMs !== undefined &&
-        pending.method !== 'session/history-subscribe' &&
-        pending.responseRecoveryAtMs === undefined
-      )
-        return true;
-    }
-    return false;
-  }
-
-  private waitForResponseRetry(retryMs: number, retryAfterMs: number): Promise<void> {
+  private waitForResponseRetry(
+    readStartedAt: number,
+    retryMs: number,
+    retryAfterMs: number
+  ): Promise<void> {
     const stop = this.stopController.signal;
     return new Promise((resolve) => {
       if (stop.aborted) return resolve();
-      const now = Date.now();
-      const retryAt = now + Math.max(retryMs, retryAfterMs);
-      const earliestProbeAt = Math.max(now + retryAfterMs, this.nextProbeAtMs);
+      const failedAt = Date.now();
+      const serverAt = failedAt + retryAfterMs;
+      const retryAt = Math.max(failedAt + retryMs, serverAt);
+      const earliestProbe = Math.max(serverAt, this.nextProbeAtMs);
+      const deadlineFloor = Math.max(serverAt, readStartedAt + 1_000, this.nextDeadlineProbeAtMs);
+      let probeAt = Math.max(earliestProbe, readStartedAt + RESPONSE_PROBE_INTERVAL_MS);
+      let woken = false;
+      let timer: ReturnType<typeof setTimeout>;
       const finish = () => {
         clearTimeout(timer);
         stop.removeEventListener('abort', finish);
         this.requestProbe = undefined;
         resolve();
       };
-      let timer = setTimeout(finish, retryAt - now);
-      stop.addEventListener('abort', finish, { once: true });
-      if (earliestProbeAt >= retryAt) return;
-      let woken = false;
-      const probe = () => {
-        if (!woken && !this.hasPendingReceipt()) {
-          timer = setTimeout(finish, Math.max(0, retryAt - Date.now()));
+      const schedule = () => {
+        clearTimeout(timer);
+        const now = Date.now();
+        if (now >= retryAt) return finish();
+        let next = woken ? Math.min(retryAt, probeAt) : retryAt;
+        let deadlineProbe = Infinity;
+        for (const pending of this.pending.values()) {
+          if (
+            pending.appendFinishedAtMs === undefined ||
+            pending.method === 'session/history-subscribe' ||
+            pending.responseRecoveryAtMs !== undefined
+          )
+            continue;
+          const expires = pending.timeoutArmedAtMs + pending.timeoutMs;
+          if (expires <= now) continue;
+          next = Math.min(next, probeAt);
+          const reserve = Math.min(2_000, Math.floor(pending.timeoutMs / 3));
+          const at = Math.max(deadlineFloor, expires - reserve);
+          if (at < expires) deadlineProbe = Math.min(deadlineProbe, at);
+        }
+        const due = Math.min(next, deadlineProbe);
+        if (due > now) {
+          timer = setTimeout(due === retryAt ? finish : schedule, due - now);
           return;
         }
-        this.nextProbeAtMs = Date.now() + RESPONSE_PROBE_INTERVAL_MS;
+        if (deadlineProbe < next) {
+          this.nextDeadlineProbeAtMs = now + RESPONSE_PROBE_INTERVAL_MS;
+        } else {
+          this.nextProbeAtMs = now + RESPONSE_PROBE_INTERVAL_MS;
+        }
         finish();
       };
-      const schedule = (at: number) => {
-        if (at >= retryAt) return;
-        clearTimeout(timer);
-        const remaining = at - Date.now();
-        if (remaining <= 0) probe();
-        else timer = setTimeout(probe, remaining);
-      };
+      stop.addEventListener('abort', finish, { once: true });
       this.requestProbe = (source) => {
-        if (source === 'append' && retryMs <= RESPONSE_PROBE_INTERVAL_MS) return;
         woken ||= source === 'wake';
-        schedule(earliestProbeAt);
+        if (source !== 'append' || retryMs > RESPONSE_PROBE_INTERVAL_MS) probeAt = earliestProbe;
+        schedule();
       };
-      if (this.hasPendingReceipt())
-        schedule(Math.max(earliestProbeAt, now + RESPONSE_PROBE_INTERVAL_MS));
+      schedule();
     });
   }
 
@@ -3208,6 +3219,7 @@ export class LoroStreamsRpcResponseDispatcher {
     let notifications = new WeakMap<LoroStreamsRpcPendingRequest, number>();
     let resetAttempted = false;
     while (!this.stopped) {
+      const readStartedAt = Date.now();
       const startOffset = this.responseState.nextOffset;
       let position = committedPosition;
       let retryAfterMs = 0;
@@ -3249,6 +3261,7 @@ export class LoroStreamsRpcResponseDispatcher {
               committedPosition = position;
               retryMs = 1_000;
               this.nextProbeAtMs = 0;
+              this.nextDeadlineProbeAtMs = 0;
               resetAttempted = false;
             }
           },
@@ -3309,7 +3322,7 @@ export class LoroStreamsRpcResponseDispatcher {
         this.currentReadController = null;
         this.reportLiveModeChange();
       }
-      await this.waitForResponseRetry(retryMs, retryAfterMs);
+      await this.waitForResponseRetry(readStartedAt, retryMs, retryAfterMs);
       retryMs = Math.min(60_000, retryMs * 2);
     }
   }
