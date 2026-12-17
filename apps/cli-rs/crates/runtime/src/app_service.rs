@@ -9,6 +9,8 @@ use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
     revoke_preview_candidate_in_workspace,
 };
+use crate::mcp_mounts::MountEnv;
+use crate::mcp_mounts::auth_local::{SystemMcpCredentialStore, local_rpc};
 use crate::{
     DaemonRuntime, acp_helpers, code_collab_rpc, machine_agent_config, startup_supervisors,
     ts_schedule_sync_gate,
@@ -18,6 +20,7 @@ use lody_app::{
     PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink, UserId, VerifiedPrincipal,
     WorkspaceId,
 };
+use lody_env::HostEnv;
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, ClockPort, IdGeneratorPort,
@@ -27,6 +30,35 @@ use lody_ports::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Run a local-only MCP RPC against the OS vault as this machine's authenticated account.
+fn local_mcp_rpc<T>(
+    deps: &crate::DaemonDependencies,
+    workspace: &WorkspaceId,
+    run: impl FnOnce(&local_rpc::LocalMcpRpc<'_>) -> PortResult<T>,
+) -> PortResult<T> {
+    let owner = deps
+        .backend
+        .as_ref()
+        .map(|backend| backend.control_plane().authenticated_user_id())
+        .transpose()?
+        .flatten();
+    let host = MountEnv(
+        HostEnv::from_process()
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err))?
+            .automation_command_env(),
+    );
+    let clock = Arc::clone(&deps.clock);
+    let now_ms = move || clock.now_epoch_ms().0;
+    run(&local_rpc::LocalMcpRpc {
+        machine: &deps.machine_id,
+        workspace,
+        owner: owner.as_ref(),
+        store: &SystemMcpCredentialStore,
+        host: &host,
+        now_ms: &now_ms,
+    })
+}
 
 fn e2ee_pairing_unavailable() -> PortError {
     PortError::with_code(ErrorCode::CapabilityUnavailable, "e2ee_pairing_unavailable")
@@ -470,6 +502,24 @@ impl ApplicationService for DaemonRuntime {
         params: Value,
     ) -> PortResult<Value> {
         machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
+    }
+
+    fn mcp_local_authentication(
+        &self,
+        workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        local_mcp_rpc(&self.deps, workspace_id, |rpc| rpc.authentication(&params))
+    }
+
+    fn mcp_list_tools(&self, workspace_id: &WorkspaceId, params: Value) -> PortResult<Value> {
+        let (url, headers) = local_mcp_rpc(&self.deps, workspace_id, |rpc| {
+            rpc.list_tools_target(&params)
+        })?;
+        self.block_on_sync(
+            "tokio runtime unavailable",
+            local_rpc::list_http_tools(&url, &headers),
+        )
     }
 
     fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {

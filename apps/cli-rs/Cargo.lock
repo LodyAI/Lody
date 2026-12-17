@@ -2756,6 +2756,7 @@ dependencies = [
  "portable-pty",
  "reqwest 0.13.5",
  "rustix",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.11.1",
