@@ -28,6 +28,10 @@ import {
   createTodayAssetId,
   setTodayOutlineImage,
   todayNodeMarkdownLines,
+  followTodayRedirects,
+  parseTodayTable,
+  setTodayOutlineTableCell,
+  type TodayTable,
   type MachineId,
   type SessionId,
   type SessionMeta,
@@ -70,6 +74,7 @@ import {
   putTodayAsset,
   readTodayImageFile,
   type TodayAssetStore,
+  type TodayImageFetchOptions,
 } from './today-assets';
 
 export type TodaySyncState = 'synced' | 'pending' | 'offline';
@@ -140,9 +145,10 @@ export type TodayOutputNode = {
   childCount: number;
   descendantCount: number;
   kind: TodayNodeKind;
-  /** `kind: 'code'` only. */
   lang?: string;
   text: string;
+  /** `kind: 'table'` only: the table read from its structure. */
+  table?: TodayTable;
   mentions: TodayResolvedMention[];
   image?: TodayOutputImage;
   /** https address of the node; omitted for local-only workspaces. */
@@ -417,6 +423,7 @@ function toOutputNode(
   const mentions = summary.mentions
     .filter((m): m is TodayMention => Boolean(m.kind))
     .map((m) => resolver.resolveMention(m));
+  const table = summary.block?.kind === 'table' ? parseTodayTable(summary.text) : null;
   return {
     id: summary.id,
     docId: page.docId,
@@ -433,6 +440,7 @@ function toOutputNode(
     kind: summary.block?.kind ?? 'text',
     ...(summary.block?.kind === 'code' ? { lang: summary.block.lang } : {}),
     text: renderTodayRichText(summary, resolver.formatMention),
+    ...(table ? { table } : {}),
     mentions,
     ...(summary.image ? { image: toOutputImage(summary.image) } : {}),
     ...(resolver.web
@@ -477,8 +485,7 @@ export function renderTodayNodesMarkdown(
         out.push(`${indent}- ${label.join(' ')}`);
         out.push(...body.map((line) => `${nested}${line}`));
       } else {
-        const [first = '', ...rest] = body;
-        out.push(`${indent}- ${first}`, ...rest.map((line) => `${nested}${line}`));
+        out.push(...body.map((line) => `${indent}${line}`));
       }
     } else {
       const marker = node.todo ? (node.todo === 'done' ? '[x] ' : '[ ] ') : '';
@@ -489,7 +496,8 @@ export function renderTodayNodesMarkdown(
     }
     if (node.image) {
       const alt = (node.image.alt ?? '').replace(/[[\]]/g, '');
-      out.push(`${nested}![${alt}](${node.webUrl ?? node.link})`);
+      const imageIndent = block && !options.withIds && !hint ? indent : nested;
+      out.push(`${imageIndent}![${alt}](${node.webUrl ?? node.link})`);
     }
   }
   return out.join('\n');
@@ -1052,16 +1060,20 @@ export async function editTodayNode(
 ): Promise<{
   node: TodayOutputNode;
   sync: TodaySyncState;
+  moved?: true;
 }> {
   const writeCtx = authorizeTodayWrite(ctx);
   await syncMetaIfOnline(writeCtx, `today.edit:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  const target = resolveTodayTargetRef(input.ref, {
-    workspaceId: writeCtx.workspace.id,
-    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
-    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
-    date: defaultDate,
-  });
+  const target = await followTodayTarget(
+    writeCtx,
+    resolveTodayTargetRef(input.ref, {
+      workspaceId: writeCtx.workspace.id,
+      trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
+      userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
+      date: defaultDate,
+    })
+  );
 
   const resolver = await createSessionResolver(writeCtx);
   const tx = await withWritableTodayPage(
@@ -1094,7 +1106,7 @@ export async function editTodayNode(
   if (!tx) {
     throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
   }
-  return { node: tx.value, sync: tx.sync };
+  return { node: tx.value, sync: tx.sync, ...movedFlag(target) };
 }
 
 type TodayNodeWriteInput = {
@@ -1104,17 +1116,67 @@ type TodayNodeWriteInput = {
   timeZone?: string;
 };
 
-function resolveSingleTarget(
-  writeCtx: TodayServiceContext,
+/** A resolved target; `moved` when it was reached through another page's redirects. */
+type TodayFollowedTarget = TodayTargetRef & { moved: boolean };
+
+/**
+ * Follow a node that is no longer on its page through the redirects its old
+ * pages hold (contract §2). A node that is absent without a redirect resolves to
+ * itself, so the caller reports "not found" as before.
+ */
+async function followTodayTarget(
+  ctx: TodayServiceContext,
+  target: TodayTargetRef
+): Promise<TodayFollowedTarget> {
+  const followed = await followTodayRedirects(
+    {
+      workspaceId: ctx.workspace.id,
+      userId: target.userId,
+      date: target.date,
+      focus: target.nodeId,
+    },
+    async (link) => {
+      const docId = getTodayDocId(link.userId, link.date);
+      const found = await withExistingTodayOutline(
+        ctx,
+        docId,
+        `today.redirect:${docId}`,
+        (outline) => ({
+          exists: Boolean(outline.getNode(link.focus as TodayNodeId)),
+          redirect: outline.redirectOf(link.focus as TodayNodeId),
+        })
+      );
+      if (!found) return { exists: false };
+      return {
+        exists: found.exists,
+        ...(found.redirect !== undefined ? { redirect: found.redirect } : {}),
+      };
+    }
+  );
+  const focus = followed?.link.focus;
+  if (!followed || !followed.moved || !focus || focus === 'day') {
+    return { ...target, moved: false };
+  }
+  return {
+    userId: followed.link.userId,
+    date: followed.link.date,
+    nodeId: focus as TodayNodeId,
+    moved: true,
+  };
+}
+
+async function resolveSingleTarget(
+  ctx: TodayServiceContext,
   input: TodayNodeWriteInput
-): TodayTargetRef {
+): Promise<TodayFollowedTarget> {
   const { date } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  return resolveTodayTargetRef(input.ref, {
-    workspaceId: writeCtx.workspace.id,
-    trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
-    userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
+  const target = resolveTodayTargetRef(input.ref, {
+    workspaceId: ctx.workspace.id,
+    trustedWebOrigins: todayTrustedWebOrigins(ctx),
+    userId: resolveTodayMemberId(input.member, ctx.requesterUserId),
     date,
   });
+  return await followTodayTarget(ctx, target);
 }
 
 /** One write to one existing node, returning its output form. */
@@ -1123,7 +1185,7 @@ async function writeTodayNode(
   target: TodayTargetRef,
   reason: string,
   write: (outline: TodayOutline) => boolean
-): Promise<{ node: TodayOutputNode; sync: TodaySyncState }> {
+): Promise<{ node: TodayOutputNode; sync: TodaySyncState; moved?: true }> {
   const resolver = await createSessionResolver(writeCtx);
   const tx = await withWritableTodayPage(
     writeCtx,
@@ -1143,15 +1205,36 @@ async function writeTodayNode(
     }
   );
   if (!tx) throw new Error(`Today page not found for ${target.userId} on ${target.date}.`);
-  return { node: tx.value, sync: tx.sync };
+  return { node: tx.value, sync: tx.sync, ...movedFlag(target) };
+}
+
+function movedFlag(target: TodayTargetRef & { moved?: boolean }): { moved?: true } {
+  return target.moved ? { moved: true } : {};
+}
+
+/** Rewrite one cell of a table node (row 0 is the header). */
+export async function setTodayTableNodeCell(
+  ctx: TodayServiceContext,
+  input: TodayNodeWriteInput & { row: number; col: number; text: string }
+): Promise<{ node: TodayOutputNode; sync: TodaySyncState; moved?: true }> {
+  const writeCtx = authorizeTodayWrite(ctx);
+  await syncMetaIfOnline(writeCtx, `today.cell:${writeCtx.workspace.id}:prewrite`);
+  const target = await resolveSingleTarget(writeCtx, input);
+  return await writeTodayNode(
+    writeCtx,
+    target,
+    'today.cell',
+    (outline) =>
+      setTodayOutlineTableCell(outline, {
+        id: target.nodeId,
+        row: input.row,
+        col: input.col,
+        text: input.text,
+      }).changed
+  );
 }
 
 function requireImageStore(ctx: TodayServiceContext): TodayAssetStore {
-  if (ctx.workspace.contentMode === 'e2ee') {
-    throw new Error(
-      'Images in encrypted workspaces cannot be uploaded or read by the lody CLI yet.'
-    );
-  }
   if (!ctx.assets) throw new Error('Today image storage is unavailable in this environment.');
   return ctx.assets;
 }
@@ -1168,9 +1251,10 @@ export async function uploadTodayImage(
     url?: string;
     alt?: string;
     displayWidth?: number;
-    fetch?: typeof fetch;
+    /** URL fetch policy; tests substitute the resolver and address check. */
+    fetchOptions?: TodayImageFetchOptions;
   }
-): Promise<{ node: TodayOutputNode; sync: TodaySyncState }> {
+): Promise<{ node: TodayOutputNode; sync: TodaySyncState; moved?: true }> {
   const writeCtx = authorizeTodayWrite(ctx);
   const store = requireImageStore(writeCtx);
   if (Boolean(input.path) === Boolean(input.url)) {
@@ -1183,7 +1267,7 @@ export async function uploadTodayImage(
     throw new Error('displayWidth must be a positive number of CSS pixels.');
   }
   await syncMetaIfOnline(writeCtx, `today.image:${writeCtx.workspace.id}:prewrite`);
-  const target = resolveSingleTarget(writeCtx, input);
+  const target = await resolveSingleTarget(writeCtx, input);
   const docId = getTodayDocId(target.userId, target.date);
   const exists = await withExistingTodayOutline(
     writeCtx,
@@ -1197,15 +1281,14 @@ export async function uploadTodayImage(
 
   const source = input.path
     ? await readTodayImageFile(input.path, writeCtx.baseDir)
-    : await downloadTodayImageUrl(input.url!, input.fetch);
+    : await downloadTodayImageUrl(input.url ?? '', input.fetchOptions);
   const info = checkTodayImageUpload(source);
   const assetId = createTodayAssetId();
-  await putTodayAsset(store, {
+  const { encryption } = await putTodayAsset(store, {
     workspaceId: writeCtx.workspace.id,
     assetId,
     bytes: source.bytes,
-    info,
-    fileName: source.fileName,
+    mime: info.mime,
   });
   const alt = input.alt?.trim() || source.fileName;
   const image: TodayImageRef = {
@@ -1218,6 +1301,7 @@ export async function uploadTodayImage(
     height: info.height,
     ...(input.displayWidth !== undefined ? { displayWidth: input.displayWidth } : {}),
     ...(alt ? { alt } : {}),
+    ...(encryption ? { encryption } : {}),
   };
   return await writeTodayNode(writeCtx, target, 'today.image', (outline) => {
     setTodayOutlineImage(outline, target.nodeId, image);
@@ -1229,10 +1313,10 @@ export async function uploadTodayImage(
 export async function removeTodayImage(
   ctx: TodayServiceContext,
   input: TodayNodeWriteInput
-): Promise<{ node: TodayOutputNode; removed: boolean; sync: TodaySyncState }> {
+): Promise<{ node: TodayOutputNode; removed: boolean; sync: TodaySyncState; moved?: true }> {
   const writeCtx = authorizeTodayWrite(ctx);
   await syncMetaIfOnline(writeCtx, `today.image:${writeCtx.workspace.id}:prewrite`);
-  const target = resolveSingleTarget(writeCtx, input);
+  const target = await resolveSingleTarget(writeCtx, input);
   let removed = false;
   const result = await writeTodayNode(writeCtx, target, 'today.image', (outline) => {
     removed = setTodayOutlineImage(outline, target.nodeId, undefined).changed;
@@ -1251,10 +1335,11 @@ export async function getTodayImage(
   image: TodayOutputImage;
   bytes: number;
   data: Uint8Array;
+  moved?: true;
 }> {
   const store = requireImageStore(ctx);
   await syncMetaIfOnline(ctx, `today.image:${ctx.workspace.id}`);
-  const target = resolveSingleTarget(ctx, input);
+  const target = await resolveSingleTarget(ctx, input);
   const docId = getTodayDocId(target.userId, target.date);
   const page = await withExistingTodayOutline(ctx, docId, `today.image:${docId}`, (outline) => {
     const node = outline.getNode(target.nodeId);
@@ -1283,6 +1368,7 @@ export async function getTodayImage(
     image: toOutputImage(found),
     bytes: fetched.bytes.byteLength,
     data: fetched.bytes,
+    ...movedFlag(target),
   };
 }
 

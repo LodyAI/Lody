@@ -16,9 +16,12 @@ import { encodeTodayUserId, parseTodayDate, type TodayDate } from './today-types
 import { parseTodayMarkdown } from './today-markdown';
 import {
   normalizeTodayCodeLang,
+  parseTodayTable,
+  serializeTodayTable,
   type TodayImageRef,
   type TodayNodeBlock,
   type TodayNodeKind,
+  type TodayTable,
 } from './today-rich-node';
 
 /**
@@ -565,20 +568,15 @@ function resolveInsertionTarget(
   };
 }
 
-/**
- * Table storage is under review (.agents/docs/today-rich-nodes.md §1), so headless
- * writers create and edit no table nodes; existing tables stay readable.
- */
-const TABLE_WRITES_UNAVAILABLE =
-  'Writing Today tables is not available yet; table nodes are read-only.';
-
-function rejectTableFragments(fragments: readonly TodayFragment[]): void {
-  for (const fragment of fragments) {
-    if (fragment.block?.kind === 'table') {
-      throw new Error(`${TABLE_WRITES_UNAVAILABLE} The Markdown contains a table.`);
-    }
-    rejectTableFragments(fragment.children);
+/** A GFM table's text parsed for a table node; anything else is refused. */
+function requireTodayTable(text: string): TodayTable {
+  const table = parseTodayTable(text);
+  if (!table) {
+    throw new Error(
+      'Text for a table node must be a GFM table: a header row, a delimiter row such as | --- | --- |, then body rows.'
+    );
   }
+  return table;
 }
 
 /** A code node's stored form: the code verbatim, without mention characters. */
@@ -616,7 +614,7 @@ export function addTodayOutlineNodes(
     after?: TodayNodeId;
     todo?: boolean;
     outline?: boolean;
-    /** Parse `text` as Markdown (headings, lists, code fences) into a subtree; no tables yet. */
+    /** Parse `text` as Markdown (headings, lists, code fences, GFM tables) into a subtree. */
     markdown?: boolean;
     kind?: TodayNodeKind;
     lang?: string;
@@ -625,23 +623,24 @@ export function addTodayOutlineNodes(
   const hydrate = createTodayMentionHydrator(input.workspaceId);
   const target = resolveInsertionTarget(outline, input);
   let fragments: TodayFragment[];
-  if (input.kind === 'table') throw new Error(TABLE_WRITES_UNAVAILABLE);
   const modes = [input.outline, input.markdown, input.kind && input.kind !== 'text'].filter(
     Boolean
   ).length;
-  if (modes > 1) throw new Error('Pass at most one of outline, markdown, or kind "code".');
+  if (modes > 1) throw new Error('Pass at most one of outline, markdown, or a non-text kind.');
   if (input.lang !== undefined && input.kind !== 'code') {
     throw new Error('lang applies only to kind "code".');
   }
 
   if (input.kind === 'code') {
     fragments = [{ ...codeContent(input.text, input.lang), children: [] }];
+  } else if (input.kind === 'table') {
+    const table = requireTodayTable(input.text);
+    fragments = [{ text: serializeTodayTable(table), block: { kind: 'table' }, children: [] }];
   } else if (input.markdown) {
     const parsed = parseTodayMarkdown(input.text);
     if (parsed.length === 0) {
       throw new Error('Input Markdown is empty.');
     }
-    rejectTableFragments(parsed);
     fragments = hydrateFragments(parsed, hydrate);
     if (input.todo) {
       fragments = fragments.map((fragment) =>
@@ -697,7 +696,7 @@ export function editTodayOutlineNode(
     allowDropMentions?: boolean;
     /** Parse `text` as Markdown describing this one node (a fence makes it a code node). */
     markdown?: boolean;
-    /** Change the node's form; omitted keeps it. Table nodes are read-only for now. */
+    /** Change the node's form; omitted keeps it. A table node's text is a whole GFM table. */
     kind?: TodayNodeKind;
     lang?: string;
   }
@@ -716,9 +715,6 @@ export function editTodayOutlineNode(
     }
   }
 
-  if (existing.block?.kind === 'table' || input.kind === 'table') {
-    throw new Error(TABLE_WRITES_UNAVAILABLE);
-  }
   const hydrate = createTodayMentionHydrator(input.workspaceId);
   if (input.markdown && input.kind !== undefined) {
     throw new Error('Pass either markdown or kind, not both.');
@@ -727,7 +723,6 @@ export function editTodayOutlineNode(
   let nextRich: TodayRichText;
   if (input.markdown) {
     const fragment = singleMarkdownFragment(input.text);
-    rejectTableFragments([fragment]);
     nextBlock = fragment.block;
     nextRich = nextBlock
       ? { text: fragment.text, mentions: [] }
@@ -737,7 +732,10 @@ export function editTodayOutlineNode(
     if (input.lang !== undefined && kind !== 'code') {
       throw new Error('lang applies only to kind "code".');
     }
-    if (kind === 'code') {
+    if (kind === 'table') {
+      nextBlock = { kind: 'table' };
+      nextRich = { text: input.text, mentions: [] };
+    } else if (kind === 'code') {
       const lang =
         input.lang ?? (existing.block?.kind === 'code' ? existing.block.lang : undefined);
       const content = codeContent(input.text, lang);
@@ -762,6 +760,20 @@ export function editTodayOutlineNode(
     }
   }
 
+  if (nextBlock?.kind === 'table') {
+    const table = requireTodayTable(nextRich.text);
+    if (existing.block?.kind === 'table') {
+      outline.editTable(input.id, { type: 'replace', table });
+    } else {
+      // The structure is built from the projection when the node becomes a table.
+      if (!outline.replaceText(input.id, { text: serializeTodayTable(table), mentions: [] })) {
+        throw new Error(`Node not found: ${input.id}`);
+      }
+      outline.setBlock(input.id, nextBlock);
+    }
+    return outline.getNode(input.id)!;
+  }
+
   outline.setBlock(input.id, nextBlock);
   const written =
     nextBlock && existing.mentions.length === 0
@@ -771,6 +783,32 @@ export function editTodayOutlineNode(
     throw new Error(`Node not found: ${input.id}`);
   }
   return outline.getNode(input.id)!;
+}
+
+/** Set one cell of a table node (row 0 is the header). */
+export function setTodayOutlineTableCell(
+  outline: TodayOutline,
+  input: { id: TodayNodeId; row: number; col: number; text: string }
+): { node: TodayNodeView; changed: boolean } {
+  const existing = outline.getNode(input.id);
+  if (!existing) throw new Error(`Node not found: ${input.id}`);
+  if (existing.block?.kind !== 'table') throw new Error(`Node ${input.id} is not a table.`);
+  const table = parseTodayTable(existing.text);
+  const height = (table?.rows.length ?? 0) + 1;
+  const width = table?.header.length ?? 0;
+  if (!Number.isInteger(input.row) || input.row < 0 || input.row >= height) {
+    throw new Error(`row must be an integer from 0 (header) to ${height - 1}.`);
+  }
+  if (!Number.isInteger(input.col) || input.col < 0 || input.col >= width) {
+    throw new Error(`col must be an integer from 0 to ${width - 1}.`);
+  }
+  const changed = outline.editTable(input.id, {
+    type: 'cell',
+    row: input.row,
+    col: input.col,
+    value: input.text.replace(/\r\n?/g, '\n'),
+  });
+  return { node: outline.getNode(input.id)!, changed };
 }
 
 /** Attach, replace or (with `undefined`) remove a node's image. */

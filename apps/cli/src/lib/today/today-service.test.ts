@@ -20,7 +20,7 @@ import {
 } from '@lody/shared';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { loadEnv } from '@/utils/const';
-import { todayLocalAssetPath } from './today-assets';
+import { todayAssetPath } from './today-asset-store';
 import type { Logger } from '@/utils/logger';
 import { bindTestPresenceApplication } from '../../../tests/presence-application-fixture';
 import {
@@ -32,7 +32,9 @@ import {
   moveTodayNodes,
   readTodayPage,
   removeTodayImage,
+  removeTodayNodes,
   resolveTodayTargetRef,
+  setTodayTableNodeCell,
   updateTodayTodos,
   uploadTodayImage,
   writeTodayExportFile,
@@ -265,11 +267,10 @@ describe('today-service real-boundary invariants', () => {
 
   it('reads and writes rich nodes: code, Markdown, https refs, and local-store images', async () => {
     const day = '2026-12-09' as TodayDate;
-    const dataDir = path.join(tempDir, 'store');
     const ctx = makeCtx({
       workspace: { id: workspaceId, slug: 'team', name: 'Team', role: 'member' },
       webOrigin: 'https://app.example.test',
-      assets: { transport: 'local', machineId: 'mach_1', dataDir },
+      assets: { transport: 'local', machineId: 'mach_1' },
       baseDir: tempDir,
     });
 
@@ -278,9 +279,6 @@ describe('today-service real-boundary invariants', () => {
       markdown: true,
       text: '# Release\n\n```ts\nconst a = 1;\n```',
     });
-    await expect(
-      addToTodayPage(ctx, { date: day, markdown: true, text: '| a |\n| - |\n| 1 |' })
-    ).rejects.toThrow(/tables is not available yet/);
 
     const read = await readTodayPage(ctx, { date: day });
     const [heading, code] = read.nodes;
@@ -300,7 +298,6 @@ describe('today-service real-boundary invariants', () => {
       ].join('\n')
     );
 
-    // The https form addresses the node; an untrusted origin does not.
     const edited = await editTodayNode(ctx, { ref: code!.webUrl!, text: 'const b = 2;' });
     expect(edited.node).toMatchObject({ kind: 'code', lang: 'ts', text: 'const b = 2;' });
     await expect(
@@ -325,8 +322,7 @@ describe('today-service real-boundary invariants', () => {
       displayWidth: 160,
       alt: 'shot.png',
     });
-    const assetId = uploaded.node.image!.assetId as Parameters<typeof todayLocalAssetPath>[2];
-    const stored = todayLocalAssetPath(dataDir, workspaceId, assetId);
+    const stored = todayAssetPath({ workspaceId, assetId: uploaded.node.image!.assetId });
     expect(readFileSync(stored)).toEqual(Buffer.from(png));
 
     const withImage = await readTodayPage(ctx, { date: day });
@@ -336,18 +332,18 @@ describe('today-service real-boundary invariants', () => {
     expect(fetched.path).toBe(path.join(tempDir, 'copy.png'));
     expect(readFileSync(fetched.path)).toEqual(Buffer.from(png));
     await expect(
-      getTodayImage(
-        makeCtx({ ...ctx, assets: { transport: 'local', machineId: 'mach_2', dataDir } }),
-        { ref: heading!.id, date: day }
-      )
+      getTodayImage(makeCtx({ ...ctx, assets: { transport: 'local', machineId: 'mach_2' } }), {
+        ref: heading!.id,
+        date: day,
+      })
     ).rejects.toThrow(/stored on machine mach_1/);
 
-    // Still images over 4096 px are refused: the CLI carries no encoder.
     new DataView(png.buffer).setUint32(16, 5000);
+    new DataView(png.buffer).setUint32(20, 4000);
     writeFileSync(path.join(tempDir, 'wide.png'), png);
     await expect(
       uploadTodayImage(ctx, { ref: heading!.id, date: day, path: 'wide.png' })
-    ).rejects.toThrow(/cannot re-encode images/);
+    ).rejects.toThrow(/5000×4000 px.*the Rust daemon compresses them/s);
     writeFileSync(path.join(tempDir, 'notes.txt'), 'hello');
     await expect(
       uploadTodayImage(ctx, { ref: heading!.id, date: day, path: 'notes.txt' })
@@ -362,8 +358,120 @@ describe('today-service real-boundary invariants', () => {
     expect(local.nodes[0]).not.toHaveProperty('webUrl');
 
     const exported = await collectTodayExportPages(ctx, { date: day });
-    expect(exported.pages[0]!.markdown).toContain(
-      '- Release\n  - ```ts\n    const b = 2;\n    ```'
+    expect(exported.pages[0]!.markdown).toContain('- Release\n  ```ts\n  const b = 2;\n  ```');
+  });
+
+  it('writes structured tables: Markdown add, GFM replace on edit, single cells, and table JSON', async () => {
+    const day = '2026-12-10' as TodayDate;
+    const ctx = makeCtx({ workspace: { ...makeCtx().workspace, contentMode: 'plaintext' } });
+    const added = await addToTodayPage(ctx, {
+      date: day,
+      markdown: true,
+      text: '| task | owner |\n| :-- | --- |\n| ship | bob |',
+    });
+    const ref = added.createdLinks[0]!;
+
+    const cell = await setTodayTableNodeCell(ctx, { ref, row: 1, col: 1, text: 'alice' });
+    expect(cell.node).toMatchObject({
+      kind: 'table',
+      table: { header: ['task', 'owner'], align: ['left', null], rows: [['ship', 'alice']] },
+    });
+    await expect(setTodayTableNodeCell(ctx, { ref, row: 2, col: 0, text: 'x' })).rejects.toThrow(
+      /row must be an integer from 0 \(header\) to 1/
     );
+
+    const edited = await editTodayNode(ctx, {
+      ref,
+      text: '| task | owner | due |\n| --- | --- | --- |\n| ship | alice | fri |',
+    });
+    expect(edited.node.table).toEqual({
+      header: ['task', 'owner', 'due'],
+      align: [null, null, null],
+      rows: [['ship', 'alice', 'fri']],
+    });
+
+    const read = await readTodayPage(ctx, { date: day });
+    expect(read.nodes[0]).toMatchObject({ kind: 'table', table: edited.node.table });
+    const exported = await collectTodayExportPages(ctx, { date: day });
+    expect(exported.pages[0]!.markdown).toContain(
+      '| task | owner | due |\n| --- | --- | --- |\n| ship | alice | fri |'
+    );
+  });
+
+  it('follows a node moved to another day and reports moved with its current link', async () => {
+    const ctx = makeCtx({ workspace: { ...makeCtx().workspace, contentMode: 'plaintext' } });
+    const from = '2026-12-11' as TodayDate;
+    const to = '2026-12-12' as TodayDate;
+    const old = await addToTodayPage(ctx, { date: from, text: 'moving' });
+    await addToTodayPage(ctx, { date: from, text: 'stays' });
+    const moved = await addToTodayPage(ctx, { date: to, text: 'moving' });
+    await removeTodayNodes(ctx, { refs: [old.createdLinks[0]!] });
+    const { doc } = await manager.repo.openPersistedDoc(getTodayDocId('alice', from));
+    doc.getMap('redirects').set(old.createdIds[0]!, moved.createdLinks[0]!);
+    doc.commit();
+    await manager.repo.flush();
+
+    const edited = await editTodayNode(ctx, { ref: old.createdLinks[0]!, text: 'moved here' });
+    expect(edited).toMatchObject({
+      moved: true,
+      node: { link: moved.createdLinks[0]!, date: to, text: 'moved here' },
+    });
+    const direct = await editTodayNode(ctx, { ref: moved.createdLinks[0]!, text: 'again' });
+    expect(direct).not.toHaveProperty('moved');
+    await expect(
+      editTodayNode(ctx, {
+        ref: `lody://today/alice/${from}?workspace=${workspaceId}&focus=77%4077`,
+        text: 'x',
+      })
+    ).rejects.toThrow(/Node not found/);
+  });
+
+  it('uploads and reads images of an encrypted workspace in the §3 encrypted format', async () => {
+    const day = '2026-12-13' as TodayDate;
+    const plaintextUploads: unknown[] = [];
+    const chunks = new Map<string, Uint8Array>();
+    const ctx = makeCtx({
+      assets: {
+        transport: 'cloud',
+        encrypted: true,
+        assets: {
+          upload: async (args) => {
+            plaintextUploads.push(args);
+          },
+          download: async () => new Response(null, { status: 404 }),
+          putChunk: async ({ assetId, index, bytes }) => {
+            chunks.set(`${assetId}/${index}`, bytes);
+          },
+          getChunk: async ({ assetId, index }) => {
+            const bytes = chunks.get(`${assetId}/${index}`);
+            return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+          },
+        },
+      },
+      baseDir: tempDir,
+    });
+    const added = await addToTodayPage(ctx, { date: day, text: 'secret diagram' });
+    const png = new Uint8Array(64);
+    png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(png.buffer).setUint32(16, 40);
+    new DataView(png.buffer).setUint32(20, 30);
+    png.set(new TextEncoder().encode('PLAINTEXT-MARKER'), 40);
+    writeFileSync(path.join(tempDir, 'secret.png'), png);
+
+    const uploaded = await uploadTodayImage(ctx, {
+      ref: added.createdLinks[0]!,
+      path: 'secret.png',
+    });
+    expect(plaintextUploads).toEqual([]);
+    expect(chunks.size).toBe(1);
+    const [stored] = [...chunks.values()];
+    expect(Buffer.from(stored!).includes(Buffer.from('PLAINTEXT-MARKER'))).toBe(false);
+    expect(uploaded.node.image).not.toHaveProperty('encryption');
+
+    const fetched = await getTodayImage(ctx, { ref: added.createdLinks[0]!, out: 'copy.png' });
+    expect(readFileSync(fetched.path)).toEqual(Buffer.from(png));
+    if (process.platform !== 'win32') {
+      expect(statSync(fetched.path).mode & 0o777).toBe(0o600);
+    }
   });
 });

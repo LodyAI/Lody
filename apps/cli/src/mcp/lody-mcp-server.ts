@@ -49,7 +49,6 @@ import {
 import { prepareSessionInputAttachments } from '@/lib/session-input-attachments';
 import { createCommandAttachmentTransfer, createCommandTodayCloud } from '@/lib/cloud-cli-port';
 import { composeTodayAssetContext } from '@/lib/today/today-assets';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   enrichAgentMessageAuthorModel,
   snapshotAgentRole,
@@ -6600,8 +6599,10 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         origin: 'mcp:today',
         baseDir: ctx.workdir,
         ...composeTodayAssetContext({
-          cloud: createCommandTodayCloud(auth.token, localOnly),
-          dataDir: getLodyDataDir(),
+          cloud: createCommandTodayCloud(auth.token, localOnly, () =>
+            manager.getEncryptedAttachmentToken()
+          ),
+          encrypted: workspace.contentMode === 'e2ee',
           machineId: ctx.machineId,
         }),
       });

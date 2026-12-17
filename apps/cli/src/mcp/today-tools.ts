@@ -12,10 +12,12 @@ import {
   removeTodayImage,
   removeTodayNodes,
   searchTodayPages,
+  setTodayTableNodeCell,
   uploadTodayImage,
   updateTodayTodos,
   type TodayServiceContext,
 } from '@/lib/today/today-service';
+import { isTodayImageInlineable } from '@/lib/today/today-assets';
 import { defineToolAction, type LodyToolAction } from './tool-help';
 
 export type RunTodayMcpContext = <T>(fn: (ctx: TodayServiceContext) => Promise<T>) => Promise<T>;
@@ -32,15 +34,11 @@ const timeZoneField = () => z.string().trim().min(1).max(128).optional();
 const REF_DESCRIPTION =
   'TreeID, lody://today/...&focus=<treeId> link, or https Today URL (lody.ai or the configured app origin) with &focus=.';
 const refField = () => z.string().trim().min(1).max(2048);
-/** MCP returns an image block for originals up to this size. */
-const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const kindField = () =>
   z
     .enum(['text', 'code'])
     .optional()
-    .describe(
-      'Node form: text (default) or code (text is the code verbatim). Table nodes are read-only for now.'
-    );
+    .describe('Node form: text (default) or code (text is the code verbatim).');
 const langField = () =>
   z.string().trim().max(32).optional().describe('Code language (fence info word); kind code only.');
 const markdownField = () =>
@@ -48,7 +46,7 @@ const markdownField = () =>
     .boolean()
     .optional()
     .describe(
-      'Parse text as Markdown: headings nest by level, lists by indentation, fenced code becomes code nodes. Tables are refused for now.'
+      'Parse text as Markdown: headings nest by level, lists by indentation, fenced code becomes code nodes, a GFM table becomes a table node.'
     );
 const refsField = () => z.array(refField()).min(1).max(MAX_BATCH_REFS);
 
@@ -101,7 +99,7 @@ export function createTodayReadActions(run: RunTodayMcpContext, errorResult: Tod
     read: defineToolAction({
       summary: 'Read a Today outline page (bounded by depth and limit; traverses folded subtrees).',
       description:
-        'Read one member page for a date (defaults to the active user and today). Each node has kind (text | code | table), lang for code, image metadata when it carries one, its lody://today/...&focus=<treeId> link, webUrl (https; omitted for local-only workspaces) and resolved visible session mentions. markdown renders code as fences, tables as GFM and images as ![alt](url).',
+        'Read one member page for a date (defaults to the active user and today). Each node has kind (text | code | table), lang for code, table {header, align, rows} for tables, image metadata when it carries one, its lody://today/...&focus=<treeId> link, webUrl (https; omitted for local-only workspaces) and resolved visible session mentions. markdown renders code as fences, tables as GFM and images as ![alt](url).',
       inputSchema: z
         .object({
           date: dateField().describe('YYYY-MM-DD, today, yesterday, or tomorrow.'),
@@ -188,7 +186,7 @@ export function createTodayReadActions(run: RunTodayMcpContext, errorResult: Tod
     getImage: defineToolAction({
       summary: "Download a node's original image to a file and return it.",
       description:
-        'Writes the original image to out (relative to the session working directory) or a cache file and returns its path. Images up to 5 MB are also returned as an image content block.',
+        'Writes the original image to out (relative to the session working directory) or a cache file and returns its path. An original of at most 1 MB with a long side of at most 1568 px is also returned as an image content block. A target moved to another day is followed; the reply then has moved: true.',
       inputSchema: z
         .object({
           target: refField().describe(REF_DESCRIPTION),
@@ -205,7 +203,7 @@ export function createTodayReadActions(run: RunTodayMcpContext, errorResult: Tod
           return {
             content: [
               { type: 'text', text: JSON.stringify({ ok: true, ...summary }) },
-              ...(data.byteLength <= MAX_INLINE_IMAGE_BYTES
+              ...(isTodayImageInlineable(result.image, data.byteLength)
                 ? [
                     {
                       type: 'image' as const,
@@ -269,7 +267,7 @@ export function createTodayEditActions(run: RunTodayMcpContext, errorResult: Tod
     edit: defineToolAction({
       summary: 'Replace one node text or form (preserves children, todo and protects mentions).',
       description:
-        'Fails if an existing mention would be dropped unless allowDropMentions is true. Pass expectText to guard against concurrent edits.',
+        "Fails if an existing mention would be dropped unless allowDropMentions is true. Pass expectText to guard against concurrent edits. A target moved to another day is followed; the reply then has moved: true and the node's current link.",
       inputSchema: z
         .object({
           ref: refField().describe(REF_DESCRIPTION),
@@ -282,7 +280,7 @@ export function createTodayEditActions(run: RunTodayMcpContext, errorResult: Tod
             'Parse text as Markdown describing this one node; a fenced block makes it a code node.'
           ),
           kind: kindField().describe(
-            'Change the node to text or code; omitted keeps its current form. Table nodes are read-only for now.'
+            'Change the node to text or code; omitted keeps its current form. For a table node, text is the whole table as GFM and replaces it.'
           ),
           lang: langField(),
           timeZone: timeZoneField(),
@@ -355,7 +353,7 @@ export function createTodayEditActions(run: RunTodayMcpContext, errorResult: Tod
     uploadImage: defineToolAction({
       summary: 'Upload an image file or URL and attach it below a node.',
       description:
-        'Reads a local PNG, JPEG, WebP or GIF (path relative to the session working directory) or downloads an http(s) URL, uploads it (or stores it on this machine for local-only workspaces) and sets it as the node image, replacing any previous one. Images are limited to 10 MB; still images above 5 MB or 4096 px on a side are refused because this tool does not re-encode images.',
+        'Reads a local PNG, JPEG, WebP or GIF (path relative to the session working directory) or downloads an http(s) URL, uploads it (or stores it on this machine for local-only workspaces) and sets it as the node image, replacing any previous one. Images are limited to 10 MB; still images that would need compression (above 5 MB, above 4096 px on a side, or above the pixel limit) are refused: this Node implementation has no image encoder, while the Rust daemon compresses them. URL fetches accept http(s) to public addresses only, follow at most 3 redirects, time out after 20 s and stop past 50 MB.',
       inputSchema: z
         .object({
           target: refField().describe(REF_DESCRIPTION),
@@ -380,6 +378,27 @@ export function createTodayEditActions(run: RunTodayMcpContext, errorResult: Tod
         }),
       run: ({ target, ...args }) =>
         runAction(() => run((ctx) => uploadTodayImage(ctx, { ref: target, ...args })), errorResult),
+    }),
+    cell: defineToolAction({
+      summary: 'Rewrite one table cell (row 0 is the header).',
+      description:
+        'Edits one cell of a table node; concurrent edits to other cells merge. Change the table shape with edit and the whole table as GFM.',
+      inputSchema: z
+        .object({
+          target: refField().describe(REF_DESCRIPTION),
+          row: z.number().int().min(0).max(10_000),
+          col: z.number().int().min(0).max(1_000),
+          text: z.string().max(MAX_NODE_TEXT_CHARS),
+          date: dateField(),
+          member: memberField(),
+          timeZone: timeZoneField(),
+        })
+        .strict(),
+      run: ({ target, ...args }) =>
+        runAction(
+          () => run((ctx) => setTodayTableNodeCell(ctx, { ref: target, ...args })),
+          errorResult
+        ),
     }),
     removeImage: defineToolAction({
       summary: "Remove a node's image (the stored file is kept).",

@@ -14,7 +14,6 @@ import { buildOpenTodayDeepLink } from '@/lib/desktop-deep-link';
 import { createCommandTodayCloud } from '@/lib/cloud-cli-port';
 import { readExistingMachineId } from '@/lib/machine-identity';
 import { composeTodayAssetContext } from '@/lib/today/today-assets';
-import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   addToTodayPage,
   collectTodayExportPages,
@@ -24,6 +23,7 @@ import {
   moveTodayNodes,
   readTodayPage,
   removeTodayImage,
+  setTodayTableNodeCell,
   removeTodayNodes,
   renderTodayNodesMarkdown,
   resolveTodayTargetRef,
@@ -91,7 +91,6 @@ function renderHumanNodeLine(node: TodayOutputNode): string {
     node.descendantCount > 0 && node.childCount > 0
       ? `  (${node.childCount} children, ${node.descendantCount} total)`
       : '';
-  // The node's own Markdown (code fence, table or text, then its image), unindented.
   const body = renderTodayNodesMarkdown([{ ...node, depth: 0 }]).replace(/^- /u, '');
   return `${indent}[${node.id}] - ${body.replace(/\n/g, `\n${indent}  `)}${suffix}`;
 }
@@ -100,8 +99,6 @@ function parseKindOption(value: string | undefined): 'text' | 'code' | undefined
   if (value === undefined) return undefined;
   const kind = value.trim().toLowerCase();
   if (kind === 'text' || kind === 'code') return kind;
-  if (kind === 'table')
-    throw new Error('Writing Today tables is not available yet; table nodes are read-only.');
   throw new Error(`Invalid --kind "${value}". Use "text" or "code".`);
 }
 
@@ -135,8 +132,10 @@ async function runWithTodayContext<T>(
         origin: 'cli:today',
         baseDir: process.cwd(),
         ...composeTodayAssetContext({
-          cloud: createCommandTodayCloud(auth.token),
-          dataDir: getLodyDataDir(),
+          cloud: createCommandTodayCloud(auth.token, false, () =>
+            manager.getEncryptedAttachmentToken()
+          ),
+          encrypted: workspace.contentMode === 'e2ee',
           machineId: readExistingMachineId(),
         }),
       }),
@@ -528,6 +527,60 @@ const todayEditCommand = addTodayCommonOptions(
         printJson({ ok: true, ...result });
         return;
       }
+      if (result.moved) console.error('The node moved to another day; edited it there.');
+      console.log(result.node.link);
+      if (result.sync === 'pending') {
+        console.error('Saved locally; remote sync pending.');
+      }
+    });
+  }
+);
+
+function parseCellIndex(value: string, name: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`<${name}> must be a non-negative integer.`);
+  }
+  return parsed;
+}
+
+const todayCellCommand = addTodayCommonOptions(
+  new Command('cell')
+    .description('Rewrite one table cell (row 0 is the header)')
+    .argument('<ref>', 'Table node (TreeID, lody://today/... link, or https Today URL)')
+    .argument('<row>', 'Row index; 0 is the header row')
+    .argument('<col>', 'Column index from 0')
+    .argument('[text]', 'Cell text (or "-" to read stdin)')
+    .option('--date <date>', 'Page date when <ref> is a bare TreeID'),
+  {
+    memberDesc: 'Page member when <ref> is a bare TreeID',
+    offlineDesc: 'Write to local cache without syncing remotely',
+  }
+).action(
+  async (
+    ref: string,
+    row: string,
+    col: string,
+    textArg: string | undefined,
+    options: TodayCommonOptions & { date?: string }
+  ) => {
+    await runOneShotCommand('today-cell', options, async () => {
+      const text = textArg === undefined ? '' : await resolveTextArg(textArg);
+      const result = await runWithTodayContext('today-cell', options, (ctx) =>
+        setTodayTableNodeCell(ctx, {
+          ref,
+          row: parseCellIndex(row, 'row'),
+          col: parseCellIndex(col, 'col'),
+          text,
+          date: options.date,
+          member: options.member,
+          timeZone: options.tz,
+        })
+      );
+      if (options.json) {
+        printJson({ ok: true, ...result });
+        return;
+      }
       console.log(result.node.link);
       if (result.sync === 'pending') {
         console.error('Saved locally; remote sync pending.');
@@ -785,6 +838,7 @@ export const todayCommand = addTodayCommonOptions(
     .addCommand(todayOpenCommand)
     .addCommand(todayAddCommand)
     .addCommand(todayEditCommand)
+    .addCommand(todayCellCommand)
     .addCommand(todayTodoCommand)
     .addCommand(todayMoveCommand)
     .addCommand(todayRmCommand)

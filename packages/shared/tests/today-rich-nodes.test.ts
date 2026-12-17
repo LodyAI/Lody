@@ -1,15 +1,13 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { LoroDoc } from 'loro-crdt';
+import { LoroDoc, LoroMap } from 'loro-crdt';
 import { describe, expect, it } from 'vitest';
 import {
   TODAY_IMAGE_MAX_BYTES,
   addTodayOutlineNodes,
-  createTodayAssetClient,
   createTodayAssetId,
   editTodayOutlineNode,
   followTodayRedirects,
-  sniffTodayImage,
   isTodayAssetId,
   looksLikeTodayMarkdown,
   openTodayOutline,
@@ -17,6 +15,7 @@ import {
   parseTodayTable,
   planTodayImageUpload,
   readTodayImageRef,
+  setTodayOutlineTableCell,
   setTodayTableCell,
   todayImageDisplayBox,
   todayNodeMarkdownLines,
@@ -53,6 +52,14 @@ describe('Today Markdown fixtures (shared with the Rust port)', () => {
     const lines = todayNodeMarkdownLines(code!);
     expect(lines[0]).toBe('````ts');
     expect(parseTodayPaste(lines.join('\n'))).toEqual([code]);
+  });
+
+  it('exports math code as a $$ block that parses back to math', () => {
+    const [math] = parseTodayPaste('$$\nE = mc^2\n$$');
+    expect(math).toMatchObject({ block: { kind: 'code', lang: 'math' } });
+    const lines = todayNodeMarkdownLines(math!);
+    expect(lines).toEqual(['$$', 'E = mc^2', '$$']);
+    expect(parseTodayPaste(lines.join('\n'))).toEqual([math]);
   });
 });
 
@@ -340,144 +347,6 @@ describe('Today Web URLs', () => {
   });
 });
 
-/** A PNG whose header declares `width`×`height`; the body is never decoded. */
-function pngHeader(width: number, height: number, padding = 0): Uint8Array {
-  const bytes = new Uint8Array(33 + padding);
-  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13], 0);
-  bytes.set(
-    [...'IHDR'].map((char) => char.charCodeAt(0)),
-    12
-  );
-  const view = new DataView(bytes.buffer);
-  view.setUint32(16, width);
-  view.setUint32(20, height);
-  return bytes;
-}
-
-describe('Today image headers', () => {
-  it('reads type and size of PNG, JPEG, WebP and GIF, and tells animated GIFs apart', () => {
-    expect(sniffTodayImage(pngHeader(1200, 800))).toEqual({
-      mime: 'image/png',
-      width: 1200,
-      height: 800,
-      animated: false,
-    });
-
-    const jpeg = Uint8Array.from([
-      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0x2c,
-      0x02, 0x58, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    ]);
-    expect(sniffTodayImage(jpeg)).toMatchObject({ mime: 'image/jpeg', width: 600, height: 300 });
-
-    const webp = new Uint8Array(30);
-    webp.set(
-      [...'RIFF\0\0\0\0WEBPVP8X'].map((char) => char.charCodeAt(0)),
-      0
-    );
-    webp[20] = 0x02;
-    webp.set([0x1f, 0x03, 0x00, 0xc7, 0x00, 0x00], 24); // 800 × 200
-    expect(sniffTodayImage(webp)).toEqual({
-      mime: 'image/webp',
-      width: 800,
-      height: 200,
-      animated: true,
-    });
-
-    const frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, 0x02, 0x01, 0x00, 0x00];
-    const gif = (frames: number) =>
-      Uint8Array.from([
-        ...[...'GIF89a'].map((char) => char.charCodeAt(0)),
-        0x10,
-        0x00,
-        0x08,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        ...Array.from({ length: frames }, () => frame).flat(),
-        0x3b,
-      ]);
-    expect(sniffTodayImage(gif(1))).toEqual({
-      mime: 'image/gif',
-      width: 16,
-      height: 8,
-      animated: false,
-    });
-    expect(sniffTodayImage(gif(2))?.animated).toBe(true);
-
-    expect(sniffTodayImage(new TextEncoder().encode('{"not":"an image"}'))).toBeNull();
-    expect(
-      sniffTodayImage(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>'))
-    ).toBeNull();
-  });
-});
-
-describe('Today asset client', () => {
-  it('uploads multipart {assetId, file} and downloads the original with the bearer token', async () => {
-    const assetId = createTodayAssetId(0, (bytes) => bytes.fill(3));
-    const requests: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
-    const fakeFetch: typeof fetch = async (input, init) => {
-      const request = new Request(input, init);
-      const body = request.method === 'POST' ? await request.formData() : null;
-      requests.push({
-        url: request.url,
-        method: request.method,
-        auth: request.headers.get('authorization'),
-        body,
-      });
-      return request.method === 'POST'
-        ? new Response('{}', { status: 200 })
-        : new Response(pngHeader(4, 4), { status: 200 });
-    };
-    const client = createTodayAssetClient({
-      baseUrl: 'https://api.example.test/',
-      token: () => 'tok',
-      fetch: fakeFetch,
-    });
-
-    await client.upload({
-      workspaceId: 'ws_1',
-      assetId,
-      bytes: pngHeader(4, 4),
-      mime: 'image/png',
-      fileName: 'a.png',
-    });
-    const downloaded = await client.download({ workspaceId: 'ws_1', assetId });
-
-    expect(requests[0]).toMatchObject({
-      url: 'https://api.example.test/api/workspaces/ws_1/today-assets/upload',
-      method: 'POST',
-      auth: 'Bearer tok',
-    });
-    const form = requests[0]!.body as FormData;
-    expect(form.get('assetId')).toBe(assetId);
-    expect((form.get('file') as File).type).toBe('image/png');
-    expect(requests[1]).toMatchObject({
-      url: `https://api.example.test/api/workspaces/ws_1/today-assets/${assetId}`,
-      method: 'GET',
-      auth: 'Bearer tok',
-    });
-    expect(downloaded).toEqual(pngHeader(4, 4));
-  });
-
-  it('surfaces a refused upload with its status', async () => {
-    const client = createTodayAssetClient({
-      baseUrl: 'https://api.example.test',
-      token: () => 'tok',
-      fetch: async () => new Response('too large', { status: 413 }),
-    });
-    await expect(
-      client.upload({
-        workspaceId: 'ws_1',
-        assetId: createTodayAssetId(),
-        bytes: pngHeader(4, 4),
-        mime: 'image/png',
-        fileName: 'a.png',
-      })
-    ).rejects.toThrow(/upload Today image \(413\): too large/);
-  });
-});
-
 describe('Today headless code and Markdown writes', () => {
   const workspaceId = 'ws_1';
 
@@ -509,15 +378,80 @@ describe('Today headless code and Markdown writes', () => {
       ],
     });
 
-    expect(() =>
-      addTodayOutlineNodes(outline, { workspaceId, markdown: true, text: '| a |\n| - |\n| 1 |' })
-    ).toThrow(/tables is not available yet/);
-    expect(() =>
-      addTodayOutlineNodes(outline, { workspaceId, kind: 'table', text: '| a |\n| - |' })
-    ).toThrow(/tables is not available yet/);
   });
 
-  it('edits keep a code node, convert forms, and leave existing tables untouched', () => {
+  it('creates structured tables from Markdown and kind "table", and refuses a non-table', () => {
+    const doc = new LoroDoc();
+    const outline = openTodayOutline(doc);
+    const [fromMarkdown] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      markdown: true,
+      text: '| a | b |\n| :-- | --: |\n| 1 | 2 |',
+    });
+    const [fromKind] = addTodayOutlineNodes(outline, {
+      workspaceId,
+      kind: 'table',
+      text: '|x|\n|-|\n|y|',
+    });
+    const structure = (id: string) =>
+      doc.getTree('outline').getNodeByID(id as never)!.data.get('table');
+    expect(structure(fromMarkdown!)).toBeInstanceOf(LoroMap);
+    expect(structure(fromKind!)).toBeInstanceOf(LoroMap);
+    expect(parseTodayTable(outline.getNode(fromMarkdown!)!.text)).toEqual({
+      header: ['a', 'b'],
+      align: ['left', 'right'],
+      rows: [['1', '2']],
+    });
+    expect(outline.getNode(fromKind!)?.text).toBe('| x |\n| --- |\n| y |');
+    expect(() =>
+      addTodayOutlineNodes(outline, { workspaceId, kind: 'table', text: 'not a table' })
+    ).toThrow(/must be a GFM table/);
+  });
+
+  it('edits a table through its structure: GFM replace and single cells merge across peers', () => {
+    const base = new LoroDoc();
+    base.setPeerId(1n);
+    const [id] = addTodayOutlineNodes(openTodayOutline(base), {
+      workspaceId,
+      kind: 'table',
+      text: '| a | b |\n| --- | --- |\n| 1 | 2 |',
+    });
+    const left = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    left.setPeerId(2n);
+    const right = LoroDoc.fromSnapshot(base.export({ mode: 'snapshot' }));
+    right.setPeerId(3n);
+    editTodayOutlineNode(openTodayOutline(left), {
+      id: id!,
+      workspaceId,
+      text: '| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |',
+    });
+    expect(
+      setTodayOutlineTableCell(openTodayOutline(right), { id: id!, row: 0, col: 1, text: 'B|' })
+        .changed
+    ).toBe(true);
+    left.import(right.export({ mode: 'update' }));
+    const merged = openTodayOutline(left);
+    expect(parseTodayTable(merged.getNode(id!)!.text)).toEqual({
+      header: ['a', 'B|'],
+      align: [null, null],
+      rows: [
+        ['1', '2'],
+        ['3', '4'],
+      ],
+    });
+
+    expect(() =>
+      setTodayOutlineTableCell(merged, { id: id!, row: 3, col: 0, text: 'x' })
+    ).toThrow(/row must be an integer from 0 \(header\) to 2/);
+    expect(() =>
+      setTodayOutlineTableCell(merged, { id: id!, row: 0, col: 2, text: 'x' })
+    ).toThrow(/col must be an integer from 0 to 1/);
+    expect(() =>
+      editTodayOutlineNode(merged, { id: id!, workspaceId, text: 'plain words' })
+    ).toThrow(/must be a GFM table/);
+  });
+
+  it('edits keep a code node, convert forms, and turn text into a table', () => {
     const outline = openTodayOutline(new LoroDoc());
     const [code] = addTodayOutlineNodes(outline, {
       workspaceId,
@@ -552,10 +486,19 @@ describe('Today headless code and Markdown writes', () => {
     const [table] = outline.insertFragments({ parentId: null, index: 0 }, [
       { text: '| a |\n| --- |\n| 1 |', block: { kind: 'table' }, children: [] },
     ]);
-    expect(() =>
-      editTodayOutlineNode(outline, { id: table!, workspaceId, text: 'other', kind: 'text' })
-    ).toThrow(/table nodes are read-only/);
-    expect(outline.getNode(table!)?.text).toBe('| a |\n| --- |\n| 1 |');
+    editTodayOutlineNode(outline, { id: table!, workspaceId, text: 'other', kind: 'text' });
+    expect(outline.getNode(table!)).toMatchObject({ text: 'other' });
+    expect(outline.getNode(table!)?.block).toBeUndefined();
+    editTodayOutlineNode(outline, {
+      id: table!,
+      workspaceId,
+      text: '| k | v |\n| - | - |',
+      kind: 'table',
+    });
+    expect(outline.getNode(table!)).toMatchObject({
+      text: '| k | v |\n| --- | --- |',
+      block: { kind: 'table' },
+    });
   });
 
   it('merges concurrent edits to different lines of a code node', () => {
