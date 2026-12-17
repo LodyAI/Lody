@@ -48,8 +48,6 @@ export class McpCatalogEditingPage {
     const editor = this.page.getByRole('dialog', {
       name: /^(Edit MCP server|编辑 MCP 服务器)$/u,
     });
-    // An existing entry leads with this machine's result; the definition every
-    // machine shares is folded until opened.
     await expect(editor.locator('[data-mcp-current-machine]')).toBeVisible();
     await expect(editor.getByLabel(/^(Server name|服务器名称)$/u)).toBeHidden();
     await editor
