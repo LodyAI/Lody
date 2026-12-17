@@ -2805,6 +2805,42 @@ pub fn build_catalog_status_view(
     }
 }
 
+/// Whether `session_id` appears in `layout` (as a root or nested child row).
+pub fn status_view_layout_contains(layout: &StatusViewLayout, session_id: &str) -> bool {
+    let in_rows = |rows: &[StatusViewRow]| {
+        rows.iter()
+            .any(|row| row.id == session_id || row.children.iter().any(|c| c.id == session_id))
+    };
+    layout.pinned.iter().any(|section| in_rows(&section.rows))
+        || in_rows(&layout.focus)
+        || in_rows(&layout.later)
+        || in_rows(&layout.settled)
+}
+
+/// Visible sub-conversation row ids rendered under `session_id` in the same
+/// Status view partition (same Focus / Later / Settled tier, or same Pinned
+/// section). A nested row has none of its own.
+pub fn status_view_visible_child_ids(layout: &StatusViewLayout, session_id: &str) -> Vec<String> {
+    let mut lists: Vec<&[StatusViewRow]> = Vec::with_capacity(layout.pinned.len() + 3);
+    for section in &layout.pinned {
+        lists.push(&section.rows);
+    }
+    lists.push(&layout.focus);
+    lists.push(&layout.later);
+    lists.push(&layout.settled);
+    for rows in lists {
+        for row in rows {
+            if row.id == session_id {
+                return row.children.iter().map(|child| child.id.clone()).collect();
+            }
+            if row.children.iter().any(|child| child.id == session_id) {
+                return Vec::new();
+            }
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

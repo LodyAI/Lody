@@ -66,6 +66,11 @@ import debug from 'debug';
 import { toast } from '@/lib/toast';
 import i18next from 'i18next';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
+import {
+  buildStatusViewSessionsWithPresence,
+  readActiveStatusViewState,
+} from '@/atoms/status-view-state';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
@@ -1462,12 +1467,28 @@ export function useSessionActions(): SessionActions {
     async (requested: StatusViewCommand, state?: StatusViewState) => {
       if (!runtime) throw new Error('Runtime not ready');
       let command = requested;
-      const base = state ?? emptyStatusViewState();
+      const isVisiblePartitionCommand = command.type === 'snooze' || command.type === 'settle';
+      const commandSessionId = 'sessionId' in command ? command.sessionId : undefined;
+      const activeVisibleState =
+        !state && isVisiblePartitionCommand
+          ? readActiveStatusViewState(store, runtime.workspaceId)
+          : null;
+      const base =
+        state ??
+        (activeVisibleState &&
+        commandSessionId !== undefined &&
+        activeVisibleState.sessions.some((session) => session.id === commandSessionId)
+          ? activeVisibleState
+          : emptyStatusViewState());
       const listed = new Set(base.sessions.map((session) => session.id));
       let reached: SessionMeta[] = [];
       switch (command.type) {
         case 'snooze':
         case 'settle':
+          if (!listed.has(command.sessionId)) {
+            reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+          }
+          break;
         case 'moveToFocus':
           reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
           break;
@@ -1503,9 +1524,18 @@ export function useSessionActions(): SessionActions {
         default:
           break;
       }
-      const related = statusViewSessionsFromMetas(reached, {
-        keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
-      }).filter((session) => !listed.has(session.id));
+      const related = (
+        isVisiblePartitionCommand
+          ? buildStatusViewSessionsWithPresence(
+              reached,
+              store.get(lodyPresenceStatesAtom),
+              store.get(lodyPresenceNowMsAtom),
+              { keepArchivedId: 'sessionId' in command ? command.sessionId : undefined }
+            )
+          : statusViewSessionsFromMetas(reached, {
+              keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
+            })
+      ).filter((session) => !listed.has(session.id));
       const writes = planStatusViewCommand(
         { ...base, related: [...(base.related ?? []), ...related] },
         command,

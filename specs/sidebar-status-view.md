@@ -103,13 +103,17 @@ and what can wait or has settled.
   Settling a pinned conversation unpins it (clearing `pinSectionId` while
   retaining `orderKey`) and moves it into **Settled**. A Later row's wake-up
   countdown parks at the row's right edge in neutral ink.
-- Snoozing, settling, or moving a conversation back to Focus when it has
-  active opened sub-conversations first asks whether they should follow —
-  apply to this conversation only, or to the whole opened-session tree.
-  Contained Tabs follow their owner's bucket and are never written separately,
-  matching the sub-conversation summary the Archive confirmation already
-  shows. Dragging a row into Focus restores its opened sub-conversations with
-  it without asking; only the dropped row gains an `orderKey`.
+- Snoozing or settling a conversation only considers its visible opened
+  sub-conversations rendered in the same Status partition (e.g. when the
+  conversation is in Focus, only visible Focus sub-conversations; when it has
+  none in that partition, Settle or Later applies directly without popping a
+  confirmation modal). Moving a conversation back to Focus still asks across
+  all active opened sub-conversations — apply to this conversation only, or to
+  the whole opened-session tree. Contained Tabs follow their owner's bucket and
+  are never written separately, matching the sub-conversation summary the
+  Archive confirmation already shows. Dragging a row into Focus restores its
+  opened sub-conversations with it without asking; only the dropped row gains
+  an `orderKey`.
 - Sending a message in a snoozed or settled conversation clears its
   `snoozedUntil` / `settledAt` state so it returns to Focus.
 - Dragging a row in Focus materializes real `orderKey`s for any expired-snooze
