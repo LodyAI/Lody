@@ -1058,7 +1058,7 @@ export type LocalSessionControlRequest =
   | SessionBotTriggersRequest
   | SessionBotRequestsRequest;
 
-export type SessionBotRequestsRequest = {
+type SessionBotRequestsRequest = {
   type: 'session/bot-requests';
   machineId: MachineId;
   workspaceId: WorkspaceId;
@@ -1077,7 +1077,7 @@ export type SessionBotRequestsResponse = {
   draftReplyText?: string;
 };
 
-export type SessionBotTriggersRequest = {
+type SessionBotTriggersRequest = {
   type: 'session/bot-triggers';
   machineId: MachineId;
   workspaceId: WorkspaceId;
@@ -1110,7 +1110,7 @@ export type SessionBotTriggersResponse = {
   knownGroups?: import('./bot-connectors').BotConnectionGroupSummary[];
 };
 
-export type SessionBotDiagnosticsRequest = {
+type SessionBotDiagnosticsRequest = {
   type: 'session/bot-diagnostics';
   machineId: MachineId;
   workspaceId: WorkspaceId;

@@ -19,7 +19,6 @@ import {
   readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotFromFlock,
   readWorkspaceBotRequestsFromFlock,
-  readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceFlockRowsFromFlock,
   selectPrunableCollabRequestIds,
@@ -48,11 +47,11 @@ import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 import { resolveBotSystemPrompt } from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
-export type WorkspaceFlockRepoLike = {
+type WorkspaceFlockRepoLike = {
   openFlockDoc?: (docId: string) => Promise<{ flock: WorkspaceFlockReadableFlock }>;
 };
 
-export type WorkspaceFlockWritableRepoLike = {
+type WorkspaceFlockWritableRepoLike = {
   openFlockDoc?: (docId: string) => Promise<{ flock: WorkspaceFlockWritableFlock }>;
 };
 
@@ -264,23 +263,6 @@ export async function upsertBotWorkItemInRepo(
   return next;
 }
 
-/** Deletes one Bot-owned WorkItem from Workspace Flock. */
-export async function deleteBotWorkItemInRepo(
-  repo: WorkspaceFlockWritableRepoLike | null | undefined,
-  workspaceId: WorkspaceId,
-  botId: BotId,
-  workItemId: string
-): Promise<boolean> {
-  if (typeof repo?.openFlockDoc !== 'function') return false;
-  try {
-    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    return deleteWorkspaceBotWorkItemFromFlock(handle.flock, botId, workItemId);
-  } catch (error) {
-    reportIfWasmFault(error);
-    return false;
-  }
-}
-
 /**
  * Prunes the oldest settled (`done`, accepted, or archived) `origin === 'trigger'`
  * WorkItems for `botId` in Workspace Flock beyond `maxRetained` so recurring
@@ -308,22 +290,6 @@ export async function pruneCompletedTriggerWorkItemsInRepo(
   } catch (error) {
     reportIfWasmFault(error);
     return [];
-  }
-}
-
-/** Reads all Bot-owned trigger projections from Workspace Flock (`['botTrigger', botId, triggerId]`). */
-export async function readBotTriggersFromRepo(
-  repo: WorkspaceFlockRepoLike | null | undefined,
-  workspaceId: WorkspaceId | null | undefined,
-  botId: BotId | null | undefined
-): Promise<Record<string, BotTriggerDoc>> {
-  if (!workspaceId || !botId || typeof repo?.openFlockDoc !== 'function') return {};
-  try {
-    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
-    return readWorkspaceBotTriggersFromFlock(handle.flock, botId);
-  } catch (error) {
-    reportIfWasmFault(error);
-    return {};
   }
 }
 
@@ -357,7 +323,7 @@ export async function deleteBotTriggerInRepo(
 }
 
 /** Reads all Bot-owned persistent connection projections from Workspace Flock (`['botConnection', botId, connectionId]`). */
-export async function readBotConnectionsFromRepo(
+async function readBotConnectionsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
   botId: BotId | null | undefined

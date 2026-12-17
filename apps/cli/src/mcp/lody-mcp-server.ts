@@ -710,7 +710,7 @@ const BotTriggerToolInputSchema = z
         'Short human-readable trigger title in the user language (required for "propose").'
       ),
     config: ConnectorTriggerConfigSchema.optional().describe(
-      'Plugin-specific connector config: { pluginId: "schedule", trigger } (cron/interval/once/manual), { pluginId: "github", repoFullName, events, ... }, or { pluginId: "webhook", sourceLabel, eventFilter }. When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
+      'Plugin-specific connector config: { pluginId: "schedule", trigger } (cron/interval/once/manual) or { pluginId: "github", repoFullName, events, ... }. When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
     ),
     repoFullName: z
       .string()
@@ -7654,10 +7654,10 @@ export function buildSessionToolServer(
         BOT_TRIGGER_TOOL_NAME,
         {
           summary:
-            'List mounted Bot triggers, propose a connector trigger (Schedule, GitHub, Webhook, etc.) for user confirmation, or pause a trigger.',
+            'List mounted Bot triggers, propose a connector trigger (Schedule or GitHub) for user confirmation, or pause a trigger.',
           title: 'Manage Bot triggers',
           description:
-            'Manage standing triggers on this Bot (bound to this Bot across conversation resets and running in isolated background contexts). Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a Schedule, GitHub, or Webhook trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). Ready to call directly without lody_help.',
+            'Manage standing triggers on this Bot (bound to this Bot across conversation resets and running in isolated background contexts). Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a Schedule or GitHub trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). Ready to call directly without lody_help.',
           inputSchema: BotTriggerToolInputSchema,
           exemptFromHelp: true,
         },

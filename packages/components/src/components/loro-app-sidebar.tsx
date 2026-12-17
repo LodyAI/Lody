@@ -26,7 +26,17 @@ import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { SessionWindowMenuItem } from './session-window-menu-item';
 import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import {
   closestCenter,
@@ -414,7 +424,6 @@ import {
 } from '@/atoms';
 import { archivedSessionListAtom, docMetaCacheScopeAtom } from '@/atoms/doc-meta';
 import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
-import { SpecialistBotDialog } from '@/components/bot/specialist-bot-dialog';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
@@ -620,6 +629,10 @@ import {
   useOpenParentConversationPicker,
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
+
+const LazySpecialistBotDialog = lazy(() =>
+  import('@/components/bot/specialist-bot-dialog').then((m) => ({ default: m.SpecialistBotDialog }))
+);
 
 /** A machine's sidebar label: its name without the mDNS `.local` suffix. */
 const sidebarMachineLabel = (name: string): string => name.trim().replace(/\.local$/i, '');
@@ -5306,32 +5319,34 @@ export function LoroAppSidebar({
         }}
       />
 
-      {botModeEnabled ? (
-        <SpecialistBotDialog
-          open={specialistBotDialog.open}
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) setSpecialistBotDialog({ open: false });
-          }}
-          mode={specialistBotDialog.open ? specialistBotDialog.mode : 'create'}
-          editBot={editingSpecialistBot}
-          preferredMachineId={primaryBot?.machineId ?? null}
-          onCreated={(newBotId) => {
-            if (!workspaceSlug) return;
-            closeMobileDrawer();
-            void router.navigate({
-              to: '/$workspaceName/bots/$botId',
-              params: { workspaceName: workspaceSlug, botId: newBotId },
-            });
-          }}
-          onArchived={(archivedBotId) => {
-            if (selectedBotId === archivedBotId && workspaceSlug) {
+      {botModeEnabled && specialistBotDialog.open ? (
+        <Suspense fallback={null}>
+          <LazySpecialistBotDialog
+            open
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) setSpecialistBotDialog({ open: false });
+            }}
+            mode={specialistBotDialog.mode}
+            editBot={editingSpecialistBot}
+            preferredMachineId={primaryBot?.machineId ?? null}
+            onCreated={(newBotId) => {
+              if (!workspaceSlug) return;
+              closeMobileDrawer();
               void router.navigate({
-                to: '/$workspaceName/chat',
-                params: { workspaceName: workspaceSlug },
+                to: '/$workspaceName/bots/$botId',
+                params: { workspaceName: workspaceSlug, botId: newBotId },
               });
-            }
-          }}
-        />
+            }}
+            onArchived={(archivedBotId) => {
+              if (selectedBotId === archivedBotId && workspaceSlug) {
+                void router.navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceSlug },
+                });
+              }
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {updateBanner ? (

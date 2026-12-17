@@ -9,12 +9,12 @@ const botSessionIdSchema = z
   .max(200)
   .transform((value) => value as SessionId);
 
-export const BOT_REPLY_PREVIEW_MAX_CHARS = 280;
+const BOT_REPLY_PREVIEW_MAX_CHARS = 280;
 export const BOT_ANCHOR_ID_MAX_CHARS = 320;
 export const BOT_THREAD_ROOTS_MAX_CHARS = 4096;
 export const BOT_LINKED_SESSIONS_MAX_COUNT = 16;
 
-export const BotAnchorRefSchema = z.discriminatedUnion('kind', [
+const BotAnchorRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('user_turn'),
@@ -32,8 +32,8 @@ export const BotAnchorRefSchema = z.discriminatedUnion('kind', [
 
 export type BotAnchorRef = z.infer<typeof BotAnchorRefSchema>;
 
-export const BotReplyAuthorSchema = z.enum(['user', 'bot']);
-export type BotReplyAuthor = z.infer<typeof BotReplyAuthorSchema>;
+const BotReplyAuthorSchema = z.enum(['user', 'bot']);
+type BotReplyAuthor = z.infer<typeof BotReplyAuthorSchema>;
 
 export const BotReplyRefSchema = z
   .object({
@@ -80,7 +80,7 @@ export function parseBotAnchorId(raw: string | null | undefined): BotAnchorRef |
  * Collapses Markdown syntax and whitespace into a compact single-line excerpt
  * suitable for reply banners and quote headers without hydrating older pages.
  */
-export function buildBotReplyPreview(raw: string, maxChars = BOT_REPLY_PREVIEW_MAX_CHARS): string {
+function buildBotReplyPreview(raw: string, maxChars = BOT_REPLY_PREVIEW_MAX_CHARS): string {
   const cleaned = raw
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')

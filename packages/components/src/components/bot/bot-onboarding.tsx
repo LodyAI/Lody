@@ -481,7 +481,7 @@ const styles = stylex.create({
   },
 });
 
-export type BotOnboardingMachineOption = {
+type BotOnboardingMachineOption = {
   readonly id: MachineId;
   readonly name: string;
   readonly isOnline: boolean;

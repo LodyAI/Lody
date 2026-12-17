@@ -1,25 +1,19 @@
 import type { AgentConfigId, BotId, MachineId, McpServerId, SessionId } from './ids';
 import type { SessionMeta } from './schema';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
-import {
-  BOT_PENDING_DECISION_TITLE_MAX_CHARS,
-  isBotBackgroundContextSession,
-  isBotSession,
-  readSessionBotId,
-} from './bot-session';
+import { isBotBackgroundContextSession, isBotSession, readSessionBotId } from './bot-session';
 
-export { BOT_PENDING_DECISION_TITLE_MAX_CHARS };
 export const WORKSPACE_BOT_VERSION = 1 as const;
 export const DEFAULT_BOT_NAME = 'Lody';
 export const DEFAULT_BOT_TONE =
   'Speak naturally and directly like a trusted, peer-level teammate. Match the user’s language and register (in Chinese, default to "你" rather than "您"), and avoid customer-service filler or overly deferential assistant phrasing.';
-export const BOT_NAME_MAX_CHARS = 120;
+const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
-export const BOT_PROMPT_MAX_CHARS = 16_000;
-export const BOT_LIST_MAX_ITEMS = 64;
+const BOT_PROMPT_MAX_CHARS = 16_000;
+const BOT_LIST_MAX_ITEMS = 64;
 
-export type BotKind = 'primary' | 'specialist';
+type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
 
 /**
@@ -77,7 +71,7 @@ export const derivePrimaryBotId = (workspaceId: string, ownerUserId: string): Bo
 export const createSpecialistBotId = (ownerUserId: string, nonce: string): BotId =>
   `bot:specialist:${ownerUserId.trim()}:${nonce.trim()}` as BotId;
 
-export type ParsedWorkspaceBotIdOwnership =
+type ParsedWorkspaceBotIdOwnership =
   | { readonly kind: 'primary'; readonly workspaceId: string; readonly ownerUserId: string }
   | { readonly kind: 'specialist'; readonly ownerUserId: string };
 
@@ -85,7 +79,7 @@ export type ParsedWorkspaceBotIdOwnership =
  * Extracts deterministic owner provenance from a structured `BotId` so senders and
  * receivers do not blindly trust mutable `ownerUserId` fields in Workspace Flock.
  */
-export const parseWorkspaceBotOwnerFromId = (
+const parseWorkspaceBotOwnerFromId = (
   botId: string | null | undefined
 ): ParsedWorkspaceBotIdOwnership | null => {
   if (typeof botId !== 'string') return null;
@@ -362,9 +356,9 @@ export const listSharedSpecialistWorkspaceBots = (
     .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
 };
 
-export type BotSessionAccessDenialReason = 'bot_archived' | 'bot_private' | 'bot_owner_only';
+type BotSessionAccessDenialReason = 'bot_archived' | 'bot_private' | 'bot_owner_only';
 
-export type BotSessionAccessVerdict =
+type BotSessionAccessVerdict =
   | { readonly allowed: true }
   | { readonly allowed: false; readonly reason: BotSessionAccessDenialReason };
 

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { MachineId, SessionId } from './ids';
 
-export const CONNECTOR_PLUGIN_IDS = [
+const CONNECTOR_PLUGIN_IDS = [
   'schedule',
   'github',
   'feishu',
@@ -14,19 +14,17 @@ export const CONNECTOR_PLUGIN_IDS = [
 export const ConnectorPluginIdSchema = z.enum(CONNECTOR_PLUGIN_IDS);
 export type ConnectorPluginId = z.infer<typeof ConnectorPluginIdSchema>;
 
-export const CONNECTOR_CAPABILITIES = ['channel', 'trigger', 'tool'] as const;
-export const ConnectorCapabilitySchema = z.enum(CONNECTOR_CAPABILITIES);
-export type ConnectorCapability = z.infer<typeof ConnectorCapabilitySchema>;
+const CONNECTOR_CAPABILITIES = ['channel', 'trigger', 'tool'] as const;
+export type ConnectorCapability = (typeof CONNECTOR_CAPABILITIES)[number];
 
-export const BOT_CHANNEL_ACCESS_POLICIES = ['owner_only', 'workspace_members'] as const;
-export const BotChannelAccessPolicySchema = z.enum(BOT_CHANNEL_ACCESS_POLICIES);
-export type BotChannelAccessPolicy = z.infer<typeof BotChannelAccessPolicySchema>;
+const BOT_CHANNEL_ACCESS_POLICIES = ['owner_only', 'workspace_members'] as const;
+const BotChannelAccessPolicySchema = z.enum(BOT_CHANNEL_ACCESS_POLICIES);
 
 /**
  * Shared bidirectional IM channel routing and access-control settings common to
  * all channel-capable connectors (Feishu, Slack, Telegram, Discord, etc.).
  */
-export const BotChannelSettingsSchema = z
+const BotChannelSettingsSchema = z
   .object({
     enableDm: z.boolean().default(true),
     enableGroupAt: z.boolean().default(false),
@@ -38,12 +36,11 @@ export const BotChannelSettingsSchema = z
   .strict();
 export type BotChannelSettings = z.infer<typeof BotChannelSettingsSchema>;
 
-export const BotConnectionSettingValueSchema = z.union([
+const BotConnectionSettingValueSchema = z.union([
   z.string().max(512),
   z.number().finite(),
   z.boolean(),
 ]);
-export type BotConnectionSettingValue = z.infer<typeof BotConnectionSettingValueSchema>;
 
 /**
  * Plugin-agnostic non-sensitive connection configuration.
@@ -78,9 +75,7 @@ export const BotConnectionSecretInputSchema = z.record(
   z.string().trim().min(1).max(64),
   z.string().trim().min(1).max(2048)
 );
-export type BotConnectionSecretInput = z.infer<typeof BotConnectionSecretInputSchema>;
-
-export const BOT_CONNECTION_STATES = [
+const BOT_CONNECTION_STATES = [
   'connecting',
   'connected',
   'reconnecting',
@@ -88,10 +83,10 @@ export const BOT_CONNECTION_STATES = [
   'disconnected',
   'paused',
 ] as const;
-export const BotConnectionStateSchema = z.enum(BOT_CONNECTION_STATES);
+const BotConnectionStateSchema = z.enum(BOT_CONNECTION_STATES);
 export type BotConnectionState = z.infer<typeof BotConnectionStateSchema>;
 
-export const BotConnectionIdentityBindingSchema = z
+const BotConnectionIdentityBindingSchema = z
   .object({
     externalUserId: z.string().trim().min(1).max(160),
     tenantKey: z.string().trim().max(160).default(''),
@@ -102,9 +97,9 @@ export const BotConnectionIdentityBindingSchema = z
   .strict();
 export type BotConnectionIdentityBinding = z.infer<typeof BotConnectionIdentityBindingSchema>;
 
-export const BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS = 256;
-export const BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS = 160;
-export const BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS = 160;
+const BOT_CONNECTION_ACCOUNT_LABEL_MAX_CHARS = 256;
+const BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS = 160;
+const BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS = 160;
 
 export const BotConnectionDocSchema = z
   .object({
@@ -207,7 +202,7 @@ export const BotConnectionGroupSummarySchema = z
   .strict();
 export type BotConnectionGroupSummary = z.infer<typeof BotConnectionGroupSummarySchema>;
 
-export interface ExternalConversationRef {
+interface ExternalConversationRef {
   readonly pluginId: ConnectorPluginId;
   readonly connectionId: string;
   readonly conversationKey: string;
@@ -252,7 +247,6 @@ export const BotConnectionUpsertPayloadSchema = z
     secrets: BotConnectionSecretInputSchema.optional(),
   })
   .strict();
-export type BotConnectionUpsertPayload = z.infer<typeof BotConnectionUpsertPayloadSchema>;
 
 export function maskExternalId(raw: string): string {
   const trimmed = raw.trim();
@@ -327,7 +321,7 @@ export function normalizeBotConnectionDoc(
   };
 }
 
-export interface BotChannelMessageHeader {
+interface BotChannelMessageHeader {
   v: 1;
   pluginId: ConnectorPluginId;
   connectionId: string;
@@ -409,94 +403,4 @@ export function formatBotChannelMessagePrompt(args: {
     parts.push(userText);
   }
   return parts.join('\n');
-}
-
-export function parseBotChannelMessagePrompt(text: string | null | undefined): {
-  header: BotChannelMessageHeader;
-  body: string;
-  quotedMessage?: ExternalQuotedMessage;
-} | null {
-  if (!text) return null;
-  const start = text.indexOf(CHANNEL_MSG_OPEN);
-  if (start === -1) return null;
-  const end = text.indexOf(CHANNEL_MSG_CLOSE, start + CHANNEL_MSG_OPEN.length);
-  if (end === -1) return null;
-  try {
-    const raw = JSON.parse(text.slice(start + CHANNEL_MSG_OPEN.length, end)) as Record<
-      string,
-      unknown
-    >;
-    if (
-      raw.v !== 1 ||
-      typeof raw.connectionId !== 'string' ||
-      typeof raw.chatId !== 'string' ||
-      typeof raw.messageId !== 'string' ||
-      typeof raw.senderId !== 'string'
-    ) {
-      return null;
-    }
-    const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
-    if (!pluginParsed.success) return null;
-    if (raw.chatType !== 'p2p' && raw.chatType !== 'group') return null;
-    const chatType = raw.chatType;
-    let body = text.slice(end + CHANNEL_MSG_CLOSE.length).trim();
-    let quotedMessage: ExternalQuotedMessage | undefined;
-
-    if (body.startsWith(QUOTED_MSG_OPEN)) {
-      const closeIdx = body.indexOf(QUOTED_MSG_CLOSE, QUOTED_MSG_OPEN.length);
-      if (closeIdx !== -1) {
-        const inner = body.slice(QUOTED_MSG_OPEN.length, closeIdx);
-        const newlineIdx = inner.indexOf('\n');
-        if (newlineIdx !== -1) {
-          try {
-            const meta = JSON.parse(inner.slice(0, newlineIdx)) as Record<string, unknown>;
-            const quotedText = inner.slice(newlineIdx + 1).trim();
-            if (typeof meta.messageId === 'string' && typeof meta.messageType === 'string') {
-              quotedMessage = {
-                messageId: meta.messageId,
-                messageType: meta.messageType,
-                text: quotedText,
-                ...(typeof meta.senderId === 'string' && meta.senderId
-                  ? { senderId: meta.senderId }
-                  : {}),
-                ...(typeof meta.senderType === 'string' && meta.senderType
-                  ? { senderType: meta.senderType }
-                  : {}),
-                ...(typeof meta.senderName === 'string' && meta.senderName
-                  ? { senderName: meta.senderName }
-                  : {}),
-                ...(meta.deleted === true ? { deleted: true } : {}),
-              };
-              body = body.slice(closeIdx + QUOTED_MSG_CLOSE.length).trim();
-            }
-          } catch {
-            // Preserve raw body if quoted metadata is malformed.
-          }
-        }
-      }
-    }
-
-    return {
-      header: {
-        v: 1,
-        pluginId: pluginParsed.data,
-        connectionId: raw.connectionId,
-        chatType,
-        chatId: raw.chatId,
-        messageId: raw.messageId,
-        ...(typeof raw.parentMessageId === 'string' && raw.parentMessageId
-          ? { parentMessageId: raw.parentMessageId }
-          : {}),
-        senderId: raw.senderId,
-        ...(typeof raw.senderName === 'string' && raw.senderName
-          ? { senderName: raw.senderName }
-          : {}),
-        verifiedOwner: raw.verifiedOwner === true,
-      },
-      body,
-      ...(quotedMessage ? { quotedMessage } : {}),
-    };
-  } catch {
-    return null;
-  }
 }

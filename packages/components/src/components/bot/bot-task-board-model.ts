@@ -29,7 +29,7 @@ import { isSessionInMyScope } from '@/lib/session-visibility';
  * Where a Bot-dispatched task runs: a local project folder on a machine, a
  * GitHub repository worktree, or a plain chat session on a machine.
  */
-export type BotTaskOrigin = {
+type BotTaskOrigin = {
   readonly kind: 'local' | 'github' | 'machine';
   readonly label: string;
   readonly detail?: string | null;
@@ -315,8 +315,6 @@ export type BotTaskBoardRow = {
   bucket: BotTaskBoardBucket;
   /** `T<n>` for a work item this coordinator opened, in creation order. */
   taskNumber: number | null;
-  /** In the project but not opened by this coordinator. */
-  createdManually: boolean;
   isWorking: boolean;
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
@@ -332,7 +330,7 @@ export type BotTaskBoardRow = {
   triggerPluginId?: ConnectorPluginId | null;
 };
 
-export type BotTaskBoardPullRequestSummary = {
+type BotTaskBoardPullRequestSummary = {
   readonly total: number;
   readonly mergeable: number;
   readonly merged: number;
@@ -380,22 +378,8 @@ export function summarizeBotTaskBoardPullRequests(
 
 export type BotTaskBoard = Record<BotTaskBoardBucket, BotTaskBoardRow[]>;
 
-/**
- * Stable task numbers: delegates to the shared `@lody/shared` WorkItem numbering
- * kernel so the Project Board, `<project_facts_delta>`, and CodeMode watches
- * always assign identical `T1..Tn` numbers across all `0..N`-member WorkItems.
- */
-export function buildBotTaskNumbers(
-  sessions: readonly SessionMeta[],
-  coordinatorSessionId: string | null,
-  workItems?: Readonly<Record<string, BotWorkItemDoc>>,
-  botId?: BotId | null
-): Map<string, number> {
-  return resolveBotWorkItemNumbers(sessions, coordinatorSessionId, workItems, botId);
-}
-
 /** Accepted only while nothing happened in the task after the user accepted it. */
-export function isBotTaskAccepted(
+function isBotTaskAccepted(
   session: Pick<SessionMeta, 'botTaskAcceptedAt'>,
   latestMessageAt: number
 ): boolean {
@@ -442,7 +426,7 @@ export function buildBotTaskBoard(options: {
   const board: BotTaskBoard = { needsYou: [], working: [], review: [], accepted: [] };
   const { coordinatorSessionId, botId } = options;
   const normalizedWorkItems = options.workItems ? normalizeBotWorkItemsMap(options.workItems) : {};
-  const taskNumbers = buildBotTaskNumbers(
+  const taskNumbers = resolveBotWorkItemNumbers(
     options.numberingSessions ?? options.sessions,
     coordinatorSessionId,
     normalizedWorkItems,
@@ -532,11 +516,7 @@ export function buildBotTaskBoard(options: {
       }
     }
 
-    const workItemTitle =
-      workItemDoc?.title?.trim() ||
-      (members.length === 1
-        ? lead.session.title?.trim() || null
-        : lead.session.title?.trim() || null);
+    const workItemTitle = workItemDoc?.title?.trim() || lead.session.title?.trim() || null;
 
     board[bucket].push({
       workItemId,
@@ -552,7 +532,6 @@ export function buildBotTaskBoard(options: {
       session: lead.session,
       bucket,
       taskNumber: taskNumbers.get(workItemId) ?? taskNumbers.get(lead.session.id) ?? null,
-      createdManually: false,
       isWorking,
       isWaitingPermission,
       hasUnreadMessages,
@@ -590,7 +569,6 @@ export function buildBotTaskBoard(options: {
       session: null,
       bucket,
       taskNumber: taskNumbers.get(workItemId) ?? null,
-      createdManually: false,
       isWorking: stage === 'working',
       isWaitingPermission: false,
       hasUnreadMessages: false,

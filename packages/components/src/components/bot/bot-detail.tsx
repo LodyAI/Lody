@@ -327,7 +327,7 @@ const styles = stylex.create({
   },
 });
 
-export interface BotDetailProps {
+interface BotDetailProps {
   /** First-class `BotId` from `/$workspaceName/bots/$botId` (also falls back to `activeSessionId`). */
   botId: BotId | string;
 }

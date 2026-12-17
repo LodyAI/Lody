@@ -71,11 +71,6 @@ function createdEpochMs(meta: Pick<SessionMeta, 'createdAt'>): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-function resolveWorkItemId(meta: SessionMeta): string {
-  const explicit = meta.workItemId?.trim();
-  return explicit && explicit.length > 0 ? explicit : meta.id;
-}
-
 function collectOwnerViewedSessionIds(
   presenceStates: LodyPresenceStateMap,
   ownerUserId: string,

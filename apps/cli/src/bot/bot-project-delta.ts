@@ -145,12 +145,12 @@ function formatPrSummaryList(meta: SessionMeta): string[] {
   return out;
 }
 
-export type DirectChildExchange = {
+type DirectChildExchange = {
   readonly userText: string;
   readonly assistantText?: string;
 };
 
-export type ChildDirectTailSummary = {
+type ChildDirectTailSummary = {
   readonly directExchanges: readonly DirectChildExchange[];
   readonly hasNonBotUserTurn: boolean;
 };

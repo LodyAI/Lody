@@ -8,9 +8,8 @@ import type { ConnectorHostContext, ConnectorPluginRuntime } from './types';
 
 export interface GitHubConnectorCursor {
   seededAt: number;
-  streamSince: Partial<Record<GitHubTriggerEventKind, number>>;
-  /** Per-repo watermarks (`${repo}:${kind}`) for multi-repo triggers. */
-  repoStreamSince?: Record<string, number>;
+  /** Per-repo watermarks (`${repo}:${kind}`). */
+  repoStreamSince: Record<string, number>;
   etags: Record<string, string>;
   seenKeys: string[];
 }
@@ -175,18 +174,15 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
   },
 
   seedCursor(config, now) {
-    const streamSince: Partial<Record<GitHubTriggerEventKind, number>> = {};
     const repoStreamSince: Record<string, number> = {};
     const repos = resolveGitHubTriggerRepos(config);
     for (const kind of config.events) {
-      streamSince[kind] = now;
       for (const repo of repos) {
         repoStreamSince[`${repo}:${kind}`] = now;
       }
     }
     return {
       seededAt: now,
-      streamSince,
       repoStreamSince,
       etags: {},
       seenKeys: [],
@@ -200,30 +196,18 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
     const cursor: GitHubConnectorCursor = prevCursor
       ? {
           seededAt: prevCursor.seededAt || now,
-          streamSince: { ...prevCursor.streamSince },
-          repoStreamSince: { ...(prevCursor.repoStreamSince ?? {}) },
+          repoStreamSince: { ...prevCursor.repoStreamSince },
           etags: { ...prevCursor.etags },
           seenKeys: [...(prevCursor.seenKeys ?? [])],
         }
       : this.seedCursor(config, now);
 
-    const hadRepoStreamSince = Boolean(
-      prevCursor?.repoStreamSince && Object.keys(prevCursor.repoStreamSince).length > 0
-    );
-    const repoStreamSince = cursor.repoStreamSince ?? (cursor.repoStreamSince = {});
+    const { repoStreamSince } = cursor;
     for (const kind of config.events) {
-      if (typeof cursor.streamSince[kind] !== 'number') {
-        cursor.streamSince[kind] = now;
-      }
       for (const repo of repos) {
         const key = `${repo}:${kind}`;
         if (typeof repoStreamSince[key] !== 'number') {
-          // Single-repo triggers upgrading from legacy cursors (without `repoStreamSince`)
-          // inherit `streamSince[kind]` for `config.repoFullName`; newly added or replaced repos start from `now`.
-          repoStreamSince[key] =
-            !hadRepoStreamSince && repo === config.repoFullName
-              ? (cursor.streamSince[kind] ?? now)
-              : now;
+          repoStreamSince[key] = now;
         }
       }
     }
@@ -247,7 +231,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
 
       const streamKey = (kind: GitHubTriggerEventKind) => `${repo}:${kind}`;
       const getSinceMs = (kind: GitHubTriggerEventKind) =>
-        repoStreamSince[streamKey(kind)] ?? cursor.streamSince[kind] ?? cursor.seededAt;
+        repoStreamSince[streamKey(kind)] ?? cursor.seededAt;
       const etagKey = (bucket: string) => `${repo}:${bucket}`;
       const issueSubject = (num: number) => `gh:${repo}#${num}`;
       const repoPrefix = isMultiRepo ? `${repo} ` : '';
@@ -261,10 +245,6 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
         const prevRepoMax = repoStreamSince[key] ?? cursor.seededAt;
         if (ev.occurredAt > prevRepoMax) {
           repoStreamSince[key] = ev.occurredAt;
-        }
-        const prevMax = cursor.streamSince[kind] ?? cursor.seededAt;
-        if (ev.occurredAt > prevMax) {
-          cursor.streamSince[kind] = ev.occurredAt;
         }
       };
 

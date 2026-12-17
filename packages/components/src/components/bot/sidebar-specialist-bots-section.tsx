@@ -198,7 +198,7 @@ export interface SidebarSpecialistBotItem {
   readonly badgeCount?: number;
 }
 
-export interface SidebarSpecialistBotsSectionProps {
+interface SidebarSpecialistBotsSectionProps {
   readonly items: readonly SidebarSpecialistBotItem[];
   readonly sharedItems?: readonly SidebarSpecialistBotItem[];
   readonly selectedSessionId?: string | null;

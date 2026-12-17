@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { extractLinkedSessionIdsFromText } from './bot-threads';
-import { ConnectorPluginIdSchema, type ConnectorPluginId } from './bot-triggers';
+import { ConnectorPluginIdSchema, type ConnectorPluginId } from './bot-connectors';
 import type { BotId, SessionId } from './ids';
 
 export const WORK_ITEM_ID_MAX_CHARS = 128;
@@ -10,15 +10,15 @@ export const WORK_ITEM_PROGRESS_NOTE_MAX_CHARS = 280;
 export const WORK_ITEM_PENDING_ACTION_MAX_CHARS = 180;
 export const WORK_ITEM_ROLE_MAX_CHARS = 48;
 export const WORK_ITEM_EXTERNAL_REFS_MAX_COUNT = 16;
-export const WORK_ITEM_EXTERNAL_REF_KIND_MAX_CHARS = 48;
-export const WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS = 512;
-export const WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS = 120;
+const WORK_ITEM_EXTERNAL_REF_KIND_MAX_CHARS = 48;
+const WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS = 512;
+const WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS = 120;
 export const WORK_ITEM_MEMBERS_MAX_COUNT = 32;
 export const BOT_WORK_ITEMS_MAX_COUNT = 500;
 /** Max settled (`done`/accepted/archived) trigger-originated WorkItems retained per Bot in Workspace Flock. */
 export const BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT = 40;
-export const BOT_CARD_SNAPSHOT_SESSIONS_MAX_COUNT = 32;
-export const BOT_CARD_SNAPSHOT_TURN_ID_MAX_CHARS = 160;
+const BOT_CARD_SNAPSHOT_SESSIONS_MAX_COUNT = 32;
+const BOT_CARD_SNAPSHOT_TURN_ID_MAX_CHARS = 160;
 
 export const BotCollaborationModeSchema = z.enum(['delegated', 'direct']);
 export type BotCollaborationMode = z.infer<typeof BotCollaborationModeSchema>;
@@ -26,8 +26,8 @@ export type BotCollaborationMode = z.infer<typeof BotCollaborationModeSchema>;
 export const BotWorkItemStageSchema = z.enum(['proposed', 'working', 'blocked', 'review', 'done']);
 export type BotWorkItemStage = z.infer<typeof BotWorkItemStageSchema>;
 
-export const BotWorkItemOriginSchema = z.enum(['chat', 'trigger', 'channel']);
-export type BotWorkItemOrigin = z.infer<typeof BotWorkItemOriginSchema>;
+const BotWorkItemOriginSchema = z.enum(['chat', 'trigger', 'channel']);
+type BotWorkItemOrigin = z.infer<typeof BotWorkItemOriginSchema>;
 
 function isHttpOrHttpsUrl(raw: string): boolean {
   try {
@@ -316,9 +316,9 @@ export function isBotCardStaleFromChildActivity(args: {
   return false;
 }
 
-export type BotWorkItemBucket = 'needsYou' | 'working' | 'review' | 'accepted';
+type BotWorkItemBucket = 'needsYou' | 'working' | 'review' | 'accepted';
 
-export type BotWorkItemSessionRef = {
+type BotWorkItemSessionRef = {
   readonly id: string;
   readonly parentSessionId?: string;
   readonly openedBySessionId?: string;

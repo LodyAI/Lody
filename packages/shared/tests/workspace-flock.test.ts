@@ -13,7 +13,6 @@ import type {
 import {
   applyWorkspaceFlockRowEvents,
   deleteWorkspaceBotConnectionFromFlock,
-  deleteWorkspaceBotFromFlock,
   deleteWorkspaceBotRequestFromFlock,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
@@ -23,11 +22,6 @@ import {
   getAllWorkspaceBotTriggers,
   getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
-  getWorkspaceBot,
-  getWorkspaceBotConnections,
-  getWorkspaceBotRequests,
-  getWorkspaceBotTriggers,
-  getWorkspaceBotWorkItems,
   getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
   listWorkspaceBots,
@@ -57,14 +51,9 @@ import {
   resolveBotWorkItemNumbers,
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
-import {
-  formatBotChannelMessagePrompt,
-  parseBotChannelMessagePrompt,
-  type BotConnectionDoc,
-} from '../src/bot-connectors';
+import { formatBotChannelMessagePrompt, type BotConnectionDoc } from '../src/bot-connectors';
 import {
   ConnectorTriggerConfigSchema,
-  NormalizedTriggerEventSchema,
   formatConnectorTriggerSummary,
   type BotTriggerDoc,
 } from '../src/bot-triggers';
@@ -462,7 +451,7 @@ describe('member git commit identity preferences', () => {
 });
 
 describe('WorkspaceBot first-class catalog rows', () => {
-  it('stores, normalizes, lists, updates, and deletes Bot entities in Workspace Flock', () => {
+  it('stores, normalizes, lists, and applies remote deletes for Bot entities in Workspace Flock', () => {
     const flock = new FakeWorkspaceFlock();
     const wsId = 'ws-bot-1' as WorkspaceId;
     const primaryId = derivePrimaryBotId(wsId, 'user-1');
@@ -526,7 +515,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     const listed = listWorkspaceBots(rows);
     expect(listed.map((b) => b.id)).toEqual([primaryId, teammateId, releaseId]);
 
-    const storedRelease = getWorkspaceBot(rows, releaseId)!;
+    const storedRelease = listed.find((b) => b.id === releaseId)!;
     expect(storedRelease.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
     expect(storedRelease.avatarUrl).toBeUndefined();
     expect(readWorkspaceBotFromFlock(flock, primaryId)).toEqual(primaryBot);
@@ -553,14 +542,10 @@ describe('WorkspaceBot first-class catalog rows', () => {
       skillNames: ['release-checklist'],
     });
 
-    expect(deleteWorkspaceBotFromFlock(flock, releaseId)).toBe(true);
-    expect(deleteWorkspaceBotFromFlock(flock, releaseId)).toBe(false);
-    expect(readWorkspaceBotFromFlock(flock, releaseId)).toBeUndefined();
-
     const afterRemoteDelete = applyWorkspaceFlockRowEvents(rows, [
       { key: workspaceFlockKeys.bot(teammateId) },
     ]);
-    expect(getWorkspaceBot(afterRemoteDelete, teammateId)).toBeUndefined();
+    expect(listWorkspaceBots(afterRemoteDelete).find((b) => b.id === teammateId)).toBeUndefined();
   });
 
   it('stores Bot-owned WorkItems and Trigger projections in 3-tuple Flock rows and matches openedByBotId across resets', () => {
@@ -607,12 +592,10 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(readWorkspaceBotTriggersFromFlock(flock, botB)).toEqual({});
 
     const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(getWorkspaceBotWorkItems(rows, botA)).toEqual({ 'wi-auth': wiA });
     expect(getAllWorkspaceBotWorkItems(rows)).toEqual({
       [botA]: { 'wi-auth': wiA },
       [botB]: { 'wi-release': wiB },
     });
-    expect(getWorkspaceBotTriggers(rows, botA)).toEqual({ trg_gh_1: trigA });
     expect(getAllWorkspaceBotTriggers(rows)).toEqual({ [botA]: { trg_gh_1: trigA } });
 
     // A child opened during an earlier Bot session still belongs to the Bot after reset via openedByBotId.
@@ -647,8 +630,8 @@ describe('WorkspaceBot first-class catalog rows', () => {
       { key: workspaceFlockKeys.botWorkItem(botB, 'wi-release') },
       { key: workspaceFlockKeys.botTrigger(botA, 'trg_gh_1') },
     ]);
-    expect(getWorkspaceBotWorkItems(afterRemoteEvents, botB)).toEqual({});
-    expect(getWorkspaceBotTriggers(afterRemoteEvents, botA)).toEqual({});
+    expect(getAllWorkspaceBotWorkItems(afterRemoteEvents)[botB]).toBeUndefined();
+    expect(getAllWorkspaceBotTriggers(afterRemoteEvents)[botA]).toBeUndefined();
   });
 
   it('lists team-shared specialist Bots, resolves per-member chat sessions, and enforces live visibility revocation', () => {
@@ -935,10 +918,9 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(Object.keys(scanned).sort()).toEqual(['req-1', 'req-2', 'req-3']);
 
     const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(getWorkspaceBotRequests(rows, alicePrimary.id)['req-2']?.replyText).toBe(
-      'Next Tuesday.'
-    );
-    expect(Object.keys(getAllWorkspaceBotRequests(rows))).toEqual([alicePrimary.id]);
+    const allRequests = getAllWorkspaceBotRequests(rows);
+    expect(allRequests[alicePrimary.id]?.['req-2']?.replyText).toBe('Next Tuesday.');
+    expect(Object.keys(allRequests)).toEqual([alicePrimary.id]);
 
     expect(selectPrunableCollabRequestIds(scanned, 1)).toEqual(['req-2']);
     expect(deleteWorkspaceBotRequestFromFlock(flock, alicePrimary.id, 'req-2')).toBe(true);
@@ -948,7 +930,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     ]);
   });
 
-  it('validates ScheduleTriggerConfig, formats schedule summaries, and preserves normalized event subjectKey', () => {
+  it('validates ScheduleTriggerConfig and formats schedule summaries', () => {
     const cronConfig = ConnectorTriggerConfigSchema.parse({
       pluginId: 'schedule',
       trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
@@ -976,18 +958,9 @@ describe('WorkspaceBot first-class catalog rows', () => {
       trigger: { kind: 'manual' },
     });
     expect(formatConnectorTriggerSummary(manualConfig)).toBe('Manual');
-
-    const normalized = NormalizedTriggerEventSchema.parse({
-      dedupKey: 'gh:pr:101',
-      eventKind: 'pr.opened',
-      occurredAt: 1_700_000_000_000,
-      title: '[PR #101] Add parallel contexts',
-      subjectKey: 'gh:101',
-    });
-    expect(normalized.subjectKey).toBe('gh:101');
   });
 
-  it('stores non-sensitive botConnection rows in Workspace Flock and round-trips channel message prompts', () => {
+  it('stores non-sensitive botConnection rows in Workspace Flock and formats channel message prompts', () => {
     const flock = new FakeWorkspaceFlock();
     const botId = derivePrimaryBotId('ws-1' as WorkspaceId, 'user-alice');
     const conn: BotConnectionDoc = {
@@ -1030,8 +1003,9 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(conn);
 
     const rows = readWorkspaceFlockRowsFromFlock(flock);
-    expect(getWorkspaceBotConnections(rows, botId)['conn_feishu_1']?.remoteBotName).toBe('Chief');
-    expect(Object.keys(getAllWorkspaceBotConnections(rows))).toEqual([botId]);
+    const allConnections = getAllWorkspaceBotConnections(rows);
+    expect(allConnections[botId]?.['conn_feishu_1']?.remoteBotName).toBe('Chief');
+    expect(Object.keys(allConnections)).toEqual([botId]);
 
     expect(deleteWorkspaceBotConnectionFromFlock(flock, botId, 'conn_feishu_1')).toBe(true);
     expect(readWorkspaceBotConnectionsFromFlock(flock, botId)).toEqual({});
@@ -1054,9 +1028,17 @@ describe('WorkspaceBot first-class catalog rows', () => {
         messageType: 'text',
       },
     });
-    const parsed = parseBotChannelMessagePrompt(formatted);
-    expect(parsed?.header.verifiedOwner).toBe(true);
-    expect(parsed?.header.connectionId).toBe('conn_feishu_1');
-    expect(parsed?.body).toBe('帮我处理第二个 PR 的 CI 问题');
+    expect(formatted.startsWith('<bot_channel_message>')).toBe(true);
+    const headerJson = formatted.slice(
+      '<bot_channel_message>'.length,
+      formatted.indexOf('</bot_channel_message>')
+    );
+    expect(JSON.parse(headerJson)).toMatchObject({
+      v: 1,
+      pluginId: 'feishu',
+      connectionId: 'conn_feishu_1',
+      verifiedOwner: true,
+    });
+    expect(formatted.endsWith('\n帮我处理第二个 PR 的 CI 问题')).toBe(true);
   });
 });

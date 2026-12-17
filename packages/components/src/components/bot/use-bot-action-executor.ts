@@ -51,7 +51,6 @@ import {
   BOT_CUSTOM_FEEDBACK_ACTION_ID,
   createBotActionCommandRegistry,
   type BotActionCommandContext,
-  type BotActionCommandHandler,
   type BotActionCommandRegistry,
 } from './bot-action-engine';
 import { useAcceptBotTasks } from './bot-task-board';
@@ -118,7 +117,6 @@ export function useBotActionExecutor(options: {
     activeThreadRootId?: string | null
   ) => void;
   onPrefillChildSession: (sessionId: SessionId, prompt: string) => void;
-  extraCommands?: Record<string, BotActionCommandHandler>;
 }): {
   executeBubbleAction: (req: BotBubbleActionExecutionRequest) => Promise<void>;
   submitCardFeedback: (req: BotCardFeedbackRequest) => Promise<boolean>;
@@ -135,7 +133,6 @@ export function useBotActionExecutor(options: {
     onSendCoordinatorPrompt,
     onPrefillCoordinatorPrompt,
     onPrefillChildSession,
-    extraCommands,
   } = options;
 
   const { t } = useTranslation();
@@ -532,16 +529,10 @@ export function useBotActionExecutor(options: {
       },
     });
 
-    if (extraCommands) {
-      for (const [cmd, handler] of Object.entries(extraCommands)) {
-        registry.register(cmd, handler);
-      }
-    }
     return registry;
   }, [
     acceptTasks,
     currentWorkspaceId,
-    extraCommands,
     hasHostedGitHub,
     onOpenExternalLink,
     onOpenPr,

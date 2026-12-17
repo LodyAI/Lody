@@ -7,7 +7,7 @@ import type {
   SessionBotMarker,
   SessionMeta,
 } from './schema';
-export const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
+const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 export const SESSION_BOT_MARKER: SessionBotMarker = { version: 1 };
 
 const normalizePendingDecisionTitle = (raw: unknown): string | undefined => {
@@ -118,11 +118,6 @@ export const readSessionPendingDecision = (
   return { at, ...(title ? { title } : {}) };
 };
 
-/** Lody Agent (`builtin:sorbet`). */
-export const isLodyAgentConfig = (
-  config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
-): boolean => config?.cliType === 'builtin' && config?.agentType === 'sorbet';
-
 /** Builtin Agent providers supported as Bot hosts (`builtin:sorbet` and `builtin:pi`). */
 export const isSupportedBotAgentConfig = (
   config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
@@ -168,7 +163,7 @@ export const isBotSession = (meta: Pick<SessionMeta, 'bot'> | null | undefined):
  * Whether an agent configuration may run a Bot conversation: its runtime
  * probe must have reported standard ACP `sessionCapabilities.systemPrompt`.
  */
-export const acpCapabilitySupportsBot = (
+const acpCapabilitySupportsBot = (
   capability: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null | undefined
 ): boolean => capability?.systemPrompt === true;
 

@@ -15,7 +15,6 @@ import { currentWorkspaceSlugAtom } from '@/atoms';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { sessionSendStatesAtom } from '@/atoms/session-send-status';
-import { extractActiveSessionIdFromPathname } from '@/components/bot/global-needs-you-toast';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
@@ -24,6 +23,7 @@ import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
+import { extractActiveSessionIdFromPathname } from './shared';
 
 const MAX_UNREAD_SESSION_NOTICES = 20;
 

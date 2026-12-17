@@ -144,9 +144,6 @@ export const writeWorkspaceBot = (
   bot: WorkspaceBot
 ): Promise<void> => putRow(deps, workspaceFlockKeys.bot(bot.id), serializeWorkspaceBotRow(bot));
 
-export const deleteWorkspaceBot = (deps: WorkspaceCatalogWriteDeps, id: BotId): Promise<void> =>
-  deleteRow(deps, workspaceFlockKeys.bot(id));
-
 /** Write a Bot-owned WorkItem row (`['botWorkItem', botId, workItemId]`) in Workspace Flock. */
 export const writeWorkspaceBotWorkItem = (
   deps: WorkspaceCatalogWriteDeps,
@@ -158,12 +155,6 @@ export const writeWorkspaceBotWorkItem = (
   return putRow(deps, workspaceFlockKeys.botWorkItem(botId, normalized.id), normalized);
 };
 
-export const deleteWorkspaceBotWorkItem = (
-  deps: WorkspaceCatalogWriteDeps,
-  botId: BotId,
-  workItemId: string
-): Promise<void> => deleteRow(deps, workspaceFlockKeys.botWorkItem(botId, workItemId));
-
 /** Write a cross-member Bot collaboration request (`['botRequest', toBotId, requestId]`) in Workspace Flock. */
 export const writeWorkspaceBotCollabRequest = (
   deps: WorkspaceCatalogWriteDeps,
@@ -173,12 +164,6 @@ export const writeWorkspaceBotCollabRequest = (
   if (!normalized) throw new Error('Invalid Bot collaboration request');
   return putRow(deps, workspaceFlockKeys.botRequest(normalized.toBotId, normalized.id), normalized);
 };
-
-export const deleteWorkspaceBotCollabRequest = (
-  deps: WorkspaceCatalogWriteDeps,
-  toBotId: BotId,
-  requestId: string
-): Promise<void> => deleteRow(deps, workspaceFlockKeys.botRequest(toBotId, requestId));
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */
 export const writeWorkspaceProject = (

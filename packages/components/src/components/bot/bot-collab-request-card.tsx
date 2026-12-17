@@ -150,7 +150,7 @@ const styles = stylex.create({
   },
 });
 
-export interface BotCollabRequestCardProps {
+interface BotCollabRequestCardProps {
   readonly meta: BotCollabRequestNoticeMeta;
 }
 

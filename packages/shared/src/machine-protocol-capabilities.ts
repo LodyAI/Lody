@@ -212,12 +212,8 @@ export const SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_DISPATCH_PROTOCOL_VERSION = 1;
 /** `machine/bug-report` accepts an optional `clientLog` and merges it into the upload. */
 export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
-/**
- * Coordinator session protocol: v1 delivers the coordinator system prompt, v2 adds
- * coordinator message/status MCP tools, and v3 adds structured bubble replies and thread roots.
- */
-export const BOT_SESSIONS_MIN_PROTOCOL_VERSION = 2;
-export const BOT_SESSIONS_PROTOCOL_VERSION = 3;
+/** Daemon honors `SessionMeta.bot`, Bot MCP tools, structured replies, and thread roots. */
+const BOT_SESSIONS_PROTOCOL_VERSION = 1;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -454,21 +450,11 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
 };
 
 /**
- * Whether the target daemon honors `SessionMeta.coordinator`. An older daemon
+ * Whether the target daemon honors `SessionMeta.bot`. An older daemon
  * ignores the marker and would run the conversation without its system prompt,
  * so creators must not write it there.
  */
 export function machineSupportsBotSessions(
-  machine: MachineProtocolCapabilityCarrier | null | undefined
-): boolean {
-  return machineSupportsProtocolCapability(
-    machine,
-    MACHINE_PROTOCOL_CAPABILITIES.botSessions,
-    BOT_SESSIONS_MIN_PROTOCOL_VERSION
-  );
-}
-
-export function machineSupportsBotThreads(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(

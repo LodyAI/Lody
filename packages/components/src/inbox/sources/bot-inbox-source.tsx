@@ -30,7 +30,6 @@ import { BotDecisionOptionsList } from '@/components/bot/bot-action-bar';
 import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
 import { useBotConversation } from '@/components/bot/bot-conversation';
 import { formatTaskNumber } from '@/components/bot/bot-task-board';
-import { extractActiveSessionIdFromPathname } from '@/components/bot/global-needs-you-toast';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
@@ -39,6 +38,7 @@ import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
+import { extractActiveSessionIdFromPathname } from './shared';
 
 const FIELD_FOCUS_RING = `inset 0 0 0 ${field.ringWidth} ${field.ring}`;
 

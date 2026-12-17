@@ -66,7 +66,7 @@ export const LodyErrorSchema = z
 export type LodyError = z.infer<typeof LodyErrorSchema>;
 
 const OperationTargetSchema = z.object({ sessionId: z.string(), userTurnId: z.string() }).strict();
-export const LodyOperationOutputAttachmentSchema = z
+const LodyOperationOutputAttachmentSchema = z
   .object({
     kind: z.enum(['image', 'file']),
     ref: z.string().trim().min(1).max(256),

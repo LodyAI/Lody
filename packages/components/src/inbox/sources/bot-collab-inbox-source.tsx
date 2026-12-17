@@ -15,7 +15,6 @@ import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-request-send';
-import { extractActiveSessionIdFromPathname } from '@/components/bot/global-needs-you-toast';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
@@ -25,6 +24,7 @@ import { toast } from '@/lib/toast';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxAction, InboxItem } from '../types';
+import { extractActiveSessionIdFromPathname } from './shared';
 
 const firstLineSnippet = (raw: string, maxChars = 120): string => {
   const first =

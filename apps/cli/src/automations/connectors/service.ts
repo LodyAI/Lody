@@ -66,15 +66,12 @@ import {
   type ConnectorSecretStore,
 } from './secret-store';
 import type {
-  ConnectorOutboundCardTone,
-  ConnectorOutboundLink,
-  ConnectorOutboundRichCard,
-} from './types';
-import type {
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
-  ConnectorPushHandle,
+  ConnectorOutboundCardTone,
+  ConnectorOutboundLink,
+  ConnectorOutboundRichCard,
   ConnectorWorkspaceHints,
   ResolvedConnectorCredential,
 } from './types';
@@ -98,9 +95,6 @@ type StoredTriggerRow = {
   id: string;
   bot_id: string | null;
   bot_session_id: string;
-  context_session_id: string | null;
-  context_turn_count: number;
-  context_created_at: number;
   owner_user_id: string;
   plugin_id: string;
   schedule_id: string | null;
@@ -327,9 +321,7 @@ function buildTriggerChannelDeliveryCard(args: {
       ? 'GitHub'
       : args.pluginId === 'schedule'
         ? '定时任务'
-        : args.pluginId === 'webhook'
-          ? 'Webhook'
-          : args.pluginId;
+        : args.pluginId;
   const footerParts = ['Lody Bot', pluginLabel];
   if (args.eventCount > 1) {
     footerParts.push(`${args.eventCount} 条动态`);
@@ -393,7 +385,7 @@ export interface BotTriggerServiceDeps {
   location?: DatabaseLocation;
   nowMs?: () => number;
   fetchImpl?: typeof fetch;
-  /** Extensible connector plugin registry (defaults to Feishu + Schedule + GitHub + Webhook). */
+  /** Extensible connector plugin registry (defaults to Feishu + Schedule + GitHub). */
   registry?: ConnectorPluginRegistry;
   /** Machine-local secret vault for persistent Connector Connections. */
   secretStore?: ConnectorSecretStore;
@@ -420,8 +412,6 @@ export class BotTriggerService {
   private readonly secretStore: ConnectorSecretStore;
   private readonly connectionRuntime: BotConnectionRuntime;
   private readonly credentialProviders = new Map<ConnectorAuthKind, ConnectorCredentialProvider>();
-  private readonly activePushHandles = new Map<string, ConnectorPushHandle>();
-  private readonly pushLocks = new Map<string, Promise<void>>();
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly triggerContextMaxTurns: number;
   private readonly triggerContextMaxAgeMs: number;
@@ -478,9 +468,6 @@ export class BotTriggerService {
         id TEXT PRIMARY KEY,
         bot_id TEXT,
         bot_session_id TEXT NOT NULL,
-        context_session_id TEXT,
-        context_turn_count INTEGER NOT NULL DEFAULT 0,
-        context_created_at INTEGER NOT NULL DEFAULT 0,
         owner_user_id TEXT NOT NULL,
         plugin_id TEXT NOT NULL,
         schedule_id TEXT,
@@ -536,24 +523,6 @@ export class BotTriggerService {
       );
       CREATE INDEX IF NOT EXISTS bot_trigger_contexts_used
         ON bot_trigger_contexts(trigger_id, last_used_at);
-    `);
-
-    this.ensureColumn('bot_triggers', 'bot_id', 'TEXT');
-    this.ensureColumn('bot_triggers', 'context_session_id', 'TEXT');
-    this.ensureColumn('bot_triggers', 'context_turn_count', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('bot_triggers', 'context_created_at', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('bot_trigger_turns', 'bot_id', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'primary_session_id', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'subject_key', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'ephemeral_context', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('bot_trigger_turns', 'work_item_id', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'plugin_id', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'trigger_title', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'event_count', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('bot_trigger_turns', 'external_refs_json', 'TEXT');
-    this.ensureColumn('bot_trigger_turns', 'settled_at', 'INTEGER');
-
-    this.connection.raw.exec(`
       CREATE INDEX IF NOT EXISTS bot_triggers_bot
         ON bot_triggers(bot_id);
       CREATE INDEX IF NOT EXISTS bot_trigger_turns_active
@@ -585,32 +554,11 @@ export class BotTriggerService {
         this.extractAssistantOutcome(contextSessionId, assistantTurnId),
       signalQueue: (doc) => this.signalQueue(doc),
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
-      onConnectionTriggerEvents: async (_connectionId, pluginId, input) => {
-        if (this.isDisposingOrDisposed) return;
-        const enabledTriggers = this.connection.raw
-          .prepare(`SELECT id FROM bot_triggers WHERE enabled = 1 AND plugin_id = ?`)
-          .all(pluginId) as Array<{ id: string }>;
-        for (const trig of enabledTriggers) {
-          if (this.isDisposingOrDisposed) return;
-          await this.ingestEvents(trig.id, input.events, {
-            ...(input.immediateFlush !== undefined ? { immediateFlush: input.immediateFlush } : {}),
-          });
-        }
-      },
     });
   }
 
   getConnectionRuntime(): BotConnectionRuntime {
     return this.connectionRuntime;
-  }
-
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const columns = this.connection.raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{
-      name: string;
-    }>;
-    if (!columns.some((col) => col.name === column)) {
-      this.connection.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
-    }
   }
 
   private get isDisposingOrDisposed(): boolean {
@@ -627,37 +575,6 @@ export class BotTriggerService {
       this.inflight.delete(tracked);
     });
     return promise;
-  }
-
-  private withPushLock<T>(triggerId: string, task: () => Promise<T>): Promise<T> {
-    const prev = this.pushLocks.get(triggerId) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(task);
-    const tail = next.then(
-      () => undefined,
-      () => undefined
-    );
-    this.pushLocks.set(triggerId, tail);
-    void tail.finally(() => {
-      if (this.pushLocks.get(triggerId) === tail) {
-        this.pushLocks.delete(triggerId);
-      }
-    });
-    return next;
-  }
-
-  private disposePushHandleSafely(triggerId: string, handle: ConnectorPushHandle): Promise<void> {
-    try {
-      return Promise.resolve(handle.dispose()).catch((error) => {
-        this.deps.logger.debug(
-          `[bot-triggers] Failed to stop push subscription ${triggerId}: ${error instanceof Error ? error.message : String(error)}`
-        );
-      });
-    } catch (error) {
-      this.deps.logger.debug(
-        `[bot-triggers] Failed to stop push subscription ${triggerId}: ${error instanceof Error ? error.message : String(error)}`
-      );
-      return Promise.resolve();
-    }
   }
 
   private pruneSettledTriggerTurns(): void {
@@ -681,13 +598,6 @@ export class BotTriggerService {
   start(): void {
     if (this.lifecycle !== 'idle') return;
     this.lifecycle = 'running';
-    this.trackInflight(
-      this.syncAllPushSubscriptions().catch((error) => {
-        this.deps.logger.debug(
-          `[bot-triggers] Failed to sync push subscriptions: ${error instanceof Error ? error.message : String(error)}`
-        );
-      })
-    );
     this.connectionRuntime.start();
     this.scheduleNextTick(1_000);
   }
@@ -703,25 +613,12 @@ export class BotTriggerService {
     this.dirty = false;
 
     const connDispose = this.connectionRuntime.dispose();
-    const pushDisposals: Array<Promise<unknown>> = [];
-    for (const [id, handle] of this.activePushHandles) {
-      this.activePushHandles.delete(id);
-      pushDisposals.push(this.disposePushHandleSafely(id, handle));
-    }
 
     this.disposePromise = (async () => {
-      await Promise.allSettled([connDispose, ...pushDisposals]);
+      await Promise.allSettled([connDispose]);
       while (this.inflight.size > 0) {
         const pending = [...this.inflight];
         await Promise.allSettled(pending);
-      }
-      if (this.activePushHandles.size > 0) {
-        const late: Array<Promise<unknown>> = [];
-        for (const [id, handle] of this.activePushHandles) {
-          this.activePushHandles.delete(id);
-          late.push(this.disposePushHandleSafely(id, handle));
-        }
-        await Promise.allSettled(late);
       }
       await this.connectionRuntime.dispose();
       this.connection.close();
@@ -774,71 +671,6 @@ export class BotTriggerService {
     };
   }
 
-  private async stopPushSubscriptionUnlocked(triggerId: string): Promise<void> {
-    const handle = this.activePushHandles.get(triggerId);
-    if (!handle) return;
-    this.activePushHandles.delete(triggerId);
-    await this.disposePushHandleSafely(triggerId, handle);
-  }
-
-  private stopPushSubscription(triggerId: string): Promise<void> {
-    return this.withPushLock(triggerId, () => this.stopPushSubscriptionUnlocked(triggerId));
-  }
-
-  private async syncPushSubscriptionForRow(row: StoredTriggerRow | undefined): Promise<void> {
-    if (!row) return;
-    await this.withPushLock(row.id, async () => {
-      if (!row.enabled || this.lifecycle !== 'running') {
-        await this.stopPushSubscriptionUnlocked(row.id);
-        return;
-      }
-      const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
-      if (!config) return;
-      const runtime = this.registry.get(config.pluginId);
-      if (!runtime?.startPush) return;
-
-      await this.stopPushSubscriptionUnlocked(row.id);
-      if (this.lifecycle !== 'running') return;
-      const beforeStart = this.getRow(row.id);
-      if (!beforeStart || !beforeStart.enabled) return;
-
-      try {
-        const handle = await runtime.startPush({
-          triggerId: row.id,
-          ctx: this.hostContext(row.bot_session_id as SessionId),
-          config,
-          emit: async (events, options) => await this.ingestEvents(row.id, events, options),
-        });
-        const latestRow = this.lifecycle === 'running' ? this.getRow(row.id) : undefined;
-        if (this.lifecycle !== 'running' || !latestRow || !latestRow.enabled) {
-          await this.disposePushHandleSafely(row.id, handle);
-          return;
-        }
-        const unexpectedOld = this.activePushHandles.get(row.id);
-        if (unexpectedOld && unexpectedOld !== handle) {
-          this.activePushHandles.delete(row.id);
-          await this.disposePushHandleSafely(row.id, unexpectedOld);
-        }
-        this.activePushHandles.set(row.id, handle);
-      } catch (error) {
-        this.deps.logger.debug(
-          `[bot-triggers] Push subscription failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`
-        );
-      }
-    });
-  }
-
-  private async syncAllPushSubscriptions(): Promise<void> {
-    if (this.lifecycle !== 'running') return;
-    const rows = this.connection.raw
-      .prepare(`SELECT * FROM bot_triggers WHERE enabled = 1 AND config_json IS NOT NULL`)
-      .all() as StoredTriggerRow[];
-    for (const row of rows) {
-      if (this.lifecycle !== 'running') return;
-      await this.syncPushSubscriptionForRow(row);
-    }
-  }
-
   private async resolveBotIdForSession(sessionId: SessionId): Promise<BotId | null> {
     const record = await this.deps.manager.repo
       .getDocMeta(getSessionRoomId(sessionId))
@@ -860,10 +692,10 @@ export class BotTriggerService {
     if (botId && row.bot_id) {
       return row.bot_id === botId;
     }
-    return row.bot_session_id === botSessionId || row.context_session_id === botSessionId;
+    return row.bot_session_id === botSessionId;
   }
 
-  listForBot(botId: BotId, fallbackSessionId?: string): BotTriggerDoc[] {
+  private listForBot(botId: BotId, fallbackSessionId?: string): BotTriggerDoc[] {
     const rows = fallbackSessionId
       ? (this.connection.raw
           .prepare(
@@ -966,90 +798,6 @@ export class BotTriggerService {
     } catch {
       return;
     }
-  }
-
-  /**
-   * Generic push-ingestion entry point shared by live push plugins (`startPush`),
-   * webhooks, CLI tools, and IPC actions. Runs plugin filtering/deduplication,
-   * 10-second coalescing (or immediate flush), and dispatches into the trigger's
-   * isolated background Bot context.
-   */
-  async ingestEvents(
-    triggerId: string,
-    incomingEvents: readonly NormalizedTriggerEvent[],
-    options: { immediateFlush?: boolean } = {}
-  ): Promise<number> {
-    if (this.isDisposingOrDisposed) return 0;
-    return await this.trackInflight(
-      (async () => {
-        const row = this.getRow(triggerId);
-        if (!row || !row.enabled) return 0;
-        const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
-        if (!config) return 0;
-        const runtime = this.registry.get(config.pluginId);
-        if (!runtime) return 0;
-
-        const now = this.now();
-        const prevCursor = parseCursorJson(row.cursor_json, this.deps.logger, row.id);
-        const filtered = runtime.filterPushEvents
-          ? runtime.filterPushEvents(config, incomingEvents, prevCursor, now)
-          : { events: [...incomingEvents], nextCursor: prevCursor };
-
-        const existingPending = parsePendingEvents(row.pending_events_json);
-        const seenDedup = new Set(existingPending.map((ev) => ev.dedupKey));
-        const merged = [...existingPending];
-        let acceptedCount = 0;
-        for (const ev of filtered.events) {
-          if (!seenDedup.has(ev.dedupKey)) {
-            seenDedup.add(ev.dedupKey);
-            merged.push(ev);
-            acceptedCount += 1;
-          }
-        }
-        const bounded = merged.slice(-MAX_PENDING_EVENTS_PER_BATCH);
-        const coalesceDue =
-          bounded.length === 0
-            ? 0
-            : options.immediateFlush
-              ? now
-              : row.coalesce_due_at > 0
-                ? row.coalesce_due_at
-                : now + COALESCE_WINDOW_MS;
-
-        const hadError = Boolean(row.last_error);
-        this.connection.withImmediate(() => {
-          this.connection.raw
-            .prepare(
-              `UPDATE bot_triggers
-           SET cursor_json = ?, pending_events_json = ?, coalesce_due_at = ?, last_check_at = ?, last_error = NULL, updated_at = ?
-           WHERE id = ?`
-            )
-            .run(
-              JSON.stringify(filtered.nextCursor),
-              JSON.stringify(bounded),
-              coalesceDue,
-              now,
-              hadError ? now : row.updated_at,
-              row.id
-            );
-        });
-
-        const refreshed = this.getRow(row.id);
-        if (refreshed) {
-          if (options.immediateFlush && bounded.length > 0) {
-            await this.flushPendingBatch(refreshed);
-          } else {
-            if (hadError) {
-              await this.syncTriggerDoc(refreshed);
-            }
-            if (bounded.length > 0) {
-              this.scheduleNextTick(COALESCE_WINDOW_MS);
-            }
-          }
-        }
-        return acceptedCount;
-      })()
-    );
   }
 
   private computeNextPollAt(
@@ -1157,9 +905,6 @@ export class BotTriggerService {
                 id: triggerId,
                 bot_id: botId ?? existing?.bot_id ?? null,
                 bot_session_id: botSessionId,
-                context_session_id: existing?.context_session_id ?? null,
-                context_turn_count: existing?.context_turn_count ?? 0,
-                context_created_at: existing?.context_created_at ?? 0,
                 owner_user_id: this.deps.userId,
                 plugin_id: payload.config.pluginId,
                 schedule_id: null,
@@ -1183,13 +928,13 @@ export class BotTriggerService {
                 this.connection.raw
                   .prepare(
                     `INSERT INTO bot_triggers (
-                  id, bot_id, bot_session_id, context_session_id, context_turn_count, context_created_at,
+                  id, bot_id, bot_session_id,
                   owner_user_id, plugin_id, schedule_id, title,
                   enabled, config_json, instruction, policy_json, cursor_json,
                   pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
                   last_triggered_at, last_error, created_at, updated_at
                 ) VALUES (
-                  @id, @bot_id, @bot_session_id, @context_session_id, @context_turn_count, @context_created_at,
+                  @id, @bot_id, @bot_session_id,
                   @owner_user_id, @plugin_id, @schedule_id, @title,
                   @enabled, @config_json, @instruction, @policy_json, @cursor_json,
                   @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
@@ -1214,7 +959,6 @@ export class BotTriggerService {
               });
 
               await this.syncTriggerDoc(row);
-              await this.syncPushSubscriptionForRow(row);
               if (nextPollAt > 0) {
                 this.scheduleNextTick(Math.max(TICK_MIN_SLEEP_MS, nextPollAt - now));
               }
@@ -1278,7 +1022,6 @@ export class BotTriggerService {
               });
               const updated = this.getRow(existing.id)!;
               await this.syncTriggerDoc(updated);
-              await this.syncPushSubscriptionForRow(updated);
               if (nextPollAt > 0) {
                 this.scheduleNextTick(Math.max(TICK_MIN_SLEEP_MS, nextPollAt - now));
               }
@@ -1296,32 +1039,26 @@ export class BotTriggerService {
                 throw new Error('Trigger belongs to another Bot');
               }
               const contextSessionIdsToArchive = new Set<SessionId>();
-              if (existing?.context_session_id) {
-                contextSessionIdsToArchive.add(existing.context_session_id as SessionId);
-              }
-              await this.withPushLock(action.triggerId, async () => {
-                await this.stopPushSubscriptionUnlocked(action.triggerId);
-                this.connection.withImmediate(() => {
-                  const contextRows = this.connection.raw
-                    .prepare(
-                      `SELECT context_session_id FROM bot_trigger_contexts WHERE trigger_id = ?`
-                    )
-                    .all(action.triggerId) as Array<{ context_session_id: string }>;
-                  for (const ctxRow of contextRows) {
-                    if (ctxRow.context_session_id) {
-                      contextSessionIdsToArchive.add(ctxRow.context_session_id as SessionId);
-                    }
+              this.connection.withImmediate(() => {
+                const contextRows = this.connection.raw
+                  .prepare(
+                    `SELECT context_session_id FROM bot_trigger_contexts WHERE trigger_id = ?`
+                  )
+                  .all(action.triggerId) as Array<{ context_session_id: string }>;
+                for (const ctxRow of contextRows) {
+                  if (ctxRow.context_session_id) {
+                    contextSessionIdsToArchive.add(ctxRow.context_session_id as SessionId);
                   }
-                  this.connection.raw
-                    .prepare(`DELETE FROM bot_trigger_turns WHERE trigger_id = ?`)
-                    .run(action.triggerId);
-                  this.connection.raw
-                    .prepare(`DELETE FROM bot_trigger_contexts WHERE trigger_id = ?`)
-                    .run(action.triggerId);
-                  this.connection.raw
-                    .prepare(`DELETE FROM bot_triggers WHERE id = ?`)
-                    .run(action.triggerId);
-                });
+                }
+                this.connection.raw
+                  .prepare(`DELETE FROM bot_trigger_turns WHERE trigger_id = ?`)
+                  .run(action.triggerId);
+                this.connection.raw
+                  .prepare(`DELETE FROM bot_trigger_contexts WHERE trigger_id = ?`)
+                  .run(action.triggerId);
+                this.connection.raw
+                  .prepare(`DELETE FROM bot_triggers WHERE id = ?`)
+                  .run(action.triggerId);
               });
               for (const contextSessionId of contextSessionIdsToArchive) {
                 await this.archiveContextSession(contextSessionId);
@@ -1368,9 +1105,6 @@ export class BotTriggerService {
                   id,
                   bot_id: botId,
                   bot_session_id: botSessionId,
-                  context_session_id: null,
-                  context_turn_count: 0,
-                  context_created_at: 0,
                   owner_user_id: this.deps.userId,
                   plugin_id: 'schedule',
                   schedule_id: action.scheduleId,
@@ -1393,13 +1127,13 @@ export class BotTriggerService {
                   this.connection.raw
                     .prepare(
                       `INSERT INTO bot_triggers (
-                    id, bot_id, bot_session_id, context_session_id, context_turn_count, context_created_at,
+                    id, bot_id, bot_session_id,
                     owner_user_id, plugin_id, schedule_id, title,
                     enabled, config_json, instruction, policy_json, cursor_json,
                     pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
                     last_triggered_at, last_error, created_at, updated_at
                   ) VALUES (
-                    @id, @bot_id, @bot_session_id, @context_session_id, @context_turn_count, @context_created_at,
+                    @id, @bot_id, @bot_session_id,
                     @owner_user_id, @plugin_id, @schedule_id, @title,
                     @enabled, @config_json, @instruction, @policy_json, @cursor_json,
                     @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
@@ -1440,23 +1174,6 @@ export class BotTriggerService {
                 ...(refreshed?.last_check_at !== null && refreshed?.last_check_at !== undefined
                   ? { lastCheckAtByTriggerId: { [existing.id]: refreshed.last_check_at } }
                   : {}),
-              };
-            }
-
-            case 'ingest_events': {
-              const existing = this.getRow(action.triggerId);
-              if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
-                throw new Error('Trigger not found');
-              }
-              const matchedCount = await this.ingestEvents(action.triggerId, action.events, {
-                immediateFlush: action.immediateFlush ?? true,
-              });
-              return {
-                type: 'session/bot-triggers_response',
-                sessionId: botSessionId,
-                ok: true,
-                triggerId: existing.id,
-                matchedCount,
               };
             }
 
@@ -1532,7 +1249,7 @@ export class BotTriggerService {
     const plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>> = {
       schedule: { status: 'builtin' },
     };
-    for (const plugin of this.registry.list()) {
+    for (const plugin of this.registry.values()) {
       try {
         plugins[plugin.pluginId] = await plugin.checkAuth(ctx, hints);
       } catch {
@@ -1665,17 +1382,7 @@ export class BotTriggerService {
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
     if (!config) return 0;
     const runtime = this.registry.get(config.pluginId);
-    if (!runtime) return 0;
-
-    // Pure push plugins flush any pending batch on `run_now` instead of polling.
-    if (!runtime.pollDelta) {
-      const pending = parsePendingEvents(row.pending_events_json);
-      if (options.immediateFlush && pending.length > 0) {
-        await this.flushPendingBatch(row);
-        return pending.length;
-      }
-      return 0;
-    }
+    if (!runtime?.pollDelta) return 0;
 
     const now = this.now();
     const backoffPollMs = runtime.getPollIntervalMs?.(config) ?? DEFAULT_POLL_INTERVAL_MS;
@@ -1833,7 +1540,7 @@ export class BotTriggerService {
    * Bot chat.
    *
    * - Ephemeral plugins (e.g. `schedule`) always get a fresh one-shot session archived on settle.
-   * - Stateful plugins (e.g. `github`, `webhook`) reuse one context per `subjectKey` (so different
+   * - Stateful plugins (e.g. `github`) reuse one context per `subjectKey` (so different
    *   PRs/issues run in parallel while follow-ups on the same PR share history) and rotate once
    *   turn or age limits are reached.
    */
@@ -1849,17 +1556,7 @@ export class BotTriggerService {
     const contextKey = isDefaultSubject ? `trigger:${row.id}` : `trigger:${row.id}:${subjectKey}`;
 
     if (!ephemeral) {
-      let existingCtx = this.getTriggerContextRow(row.id, subjectKey);
-      if (!existingCtx && isDefaultSubject && row.context_session_id) {
-        existingCtx = {
-          trigger_id: row.id,
-          subject_key: subjectKey,
-          context_session_id: row.context_session_id,
-          turn_count: row.context_turn_count,
-          created_at: row.context_created_at,
-          last_used_at: row.updated_at || now,
-        };
-      }
+      const existingCtx = this.getTriggerContextRow(row.id, subjectKey);
 
       if (existingCtx) {
         const existingContextId = existingCtx.context_session_id as SessionId;
@@ -1898,11 +1595,6 @@ export class BotTriggerService {
                   effectiveCreatedAt,
                   now
                 );
-              if (isDefaultSubject && row.context_created_at <= 0) {
-                this.connection.raw
-                  .prepare(`UPDATE bot_triggers SET context_created_at = ? WHERE id = ?`)
-                  .run(effectiveCreatedAt, row.id);
-              }
             });
             return { sessionId: existingContextId, meta: existingMeta };
           }
@@ -1949,15 +1641,6 @@ export class BotTriggerService {
              ) VALUES (?, ?, ?, 0, ?, ?)`
           )
           .run(row.id, subjectKey, contextSessionId, now, now);
-        if (isDefaultSubject) {
-          this.connection.raw
-            .prepare(
-              `UPDATE bot_triggers
-               SET context_session_id = ?, context_turn_count = 0, context_created_at = ?, updated_at = ?
-               WHERE id = ?`
-            )
-            .run(contextSessionId, now, now, row.id);
-        }
       });
       await this.pruneExcessIdleContexts(row.id, subjectKey);
     }
@@ -2332,20 +2015,12 @@ export class BotTriggerService {
             `UPDATE bot_triggers
              SET pending_events_json = ?,
                  coalesce_due_at = ?,
-                 context_turn_count = CASE WHEN ? = 1 THEN context_turn_count + 1 ELSE context_turn_count END,
                  last_triggered_at = ?,
                  last_error = NULL,
                  updated_at = ?
              WHERE id = ?`
           )
-          .run(
-            JSON.stringify(remainingPending),
-            nextCoalesceDue,
-            !ephemeral && subjectKey === DEFAULT_SUBJECT_KEY ? 1 : 0,
-            now,
-            now,
-            row.id
-          );
+          .run(JSON.stringify(remainingPending), nextCoalesceDue, now, now, row.id);
       });
 
       await this.signalQueue(contextDoc);
@@ -2428,7 +2103,7 @@ export class BotTriggerService {
               : 'completed';
 
           const triggerTitle = turnRow.trigger_title || 'Trigger';
-          const pluginId = (turnRow.plugin_id as ConnectorPluginId | null) ?? 'webhook';
+          const pluginId = (turnRow.plugin_id as ConnectorPluginId | null) ?? 'schedule';
           const workItemId =
             turnRow.work_item_id || `trg_${turnRow.trigger_id}_${turnRow.user_turn_id.slice(0, 8)}`;
           const externalRefs = parseExternalRefs(turnRow.external_refs_json);

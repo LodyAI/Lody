@@ -1,10 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import {
-  BOT_CLIENT_COMMANDS,
-  type BotActionSpec,
-  type BotCardKind,
-  type SessionPullRequestView,
-} from '@lody/shared';
+import { BOT_CLIENT_COMMANDS, type BotActionSpec, type BotCardKind } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -641,8 +636,6 @@ export function BotProactiveCard({
   onExecuteAction?: (action: BotActionSpec) => Promise<void> | void;
   onCustomReply?: () => void;
   onDismiss?: () => Promise<void> | void;
-  onOpenTask?: (sessionId: string) => void;
-  onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
 }) {
   const { t } = useTranslation();
   const [inFlightId, setInFlightId] = useState<string | null>(null);

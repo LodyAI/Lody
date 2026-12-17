@@ -32,7 +32,7 @@ export const FeishuConnectionSettingsSchema = z.object({
 });
 export type FeishuConnectionSettings = z.infer<typeof FeishuConnectionSettingsSchema>;
 
-export function parseFeishuConnectionSettings(
+function parseFeishuConnectionSettings(
   config: Pick<BotConnectionConfig, 'settings'>
 ): FeishuConnectionSettings {
   return FeishuConnectionSettingsSchema.parse(config.settings ?? {});
@@ -272,7 +272,7 @@ export function createFeishuConnectorPlugin(options?: {
     pluginId: 'feishu',
     displayName: 'Feishu',
     deliveryMode: 'push',
-    capabilities: ['channel', 'trigger'],
+    capabilities: ['channel'],
     requiredSecretKeys: ['appSecret'],
     ackReactionEmoji: 'OnIt',
 

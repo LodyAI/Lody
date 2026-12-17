@@ -1762,7 +1762,7 @@ export type ScheduleEditProposalMeta = {
 export type BotTriggerReceiptMeta = {
   readonly receiptId: string;
   readonly triggerId: string;
-  readonly pluginId: import('./bot-triggers').ConnectorPluginId;
+  readonly pluginId: import('./bot-connectors').ConnectorPluginId;
   readonly triggerTitle: string;
   readonly workItemId: string;
   readonly contextSessionId: SessionId;

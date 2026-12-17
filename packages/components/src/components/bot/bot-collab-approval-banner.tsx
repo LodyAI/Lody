@@ -170,7 +170,7 @@ const styles = stylex.create({
   },
 });
 
-export interface BotCollabApprovalBannerProps {
+interface BotCollabApprovalBannerProps {
   readonly bot: WorkspaceBot | null | undefined;
 }
 

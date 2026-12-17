@@ -831,7 +831,7 @@ export function useBotTasksData(
   }, [board]);
 }
 
-export interface BotTaskBoardCollabItem {
+interface BotTaskBoardCollabItem {
   readonly request: BotCollabRequestDoc;
   readonly direction?: 'outgoing' | 'incoming';
   readonly targetOwnerName: string;

@@ -32,20 +32,15 @@ import type { LodyOperationCoordinator } from '@/orchestration/operation-coordin
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import {
-  readMergedBotWorkItems,
-  resolveBotSessionBootstrap,
-  resolveSessionBotIdFromRepo,
-  type BotSessionBootstrap,
-} from './bot-catalog';
+import { readMergedBotWorkItems, resolveSessionBotIdFromRepo } from './bot-catalog';
 
-export interface BotTurnPromptHeaders {
+interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
   readonly projectFactsDeltaHeader?: string;
   readonly botMentionsHeader?: string;
 }
 
-export interface BotRuntimeServiceDeps {
+interface BotRuntimeServiceDeps {
   readonly machineId: MachineId;
   readonly workspaceId: WorkspaceId;
   readonly workspaceDocument: LoroDocumentManager;
@@ -195,16 +190,6 @@ export class BotRuntimeService {
 
   readDiagnostics(sessionId: SessionId) {
     return this.deps.operationCoordinator.readBotStoreDiagnostics(sessionId);
-  }
-
-  async resolveSessionBootstrap(
-    meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined
-  ): Promise<BotSessionBootstrap> {
-    return await resolveBotSessionBootstrap(
-      this.deps.workspaceDocument.repo,
-      this.deps.workspaceId,
-      meta
-    );
   }
 
   /**

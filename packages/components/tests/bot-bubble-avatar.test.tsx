@@ -46,12 +46,6 @@ import { BotTriggerReceiptRow } from '../src/components/bot/bot-trigger-receipt-
 import { BotTaskBoardView } from '../src/components/bot/bot-task-board';
 import { BotCollabRequestCard } from '../src/components/bot/bot-collab-request-card';
 import { SidebarSpecialistBotsSection } from '../src/components/bot/sidebar-specialist-bots-section';
-import {
-  GLOBAL_NEEDS_YOU_TOAST_MS,
-  GlobalNeedsYouToastView,
-  useGlobalNeedsYouToastController,
-  type GlobalNeedsYouItem,
-} from '../src/components/bot/global-needs-you-toast';
 import { initI18n } from '../src/i18n';
 import { mountBotLottieOnce, type BotLottieData } from '../src/components/bot/bot-lottie-player';
 
@@ -435,7 +429,6 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
                 session: null,
                 bucket: 'needsYou',
                 taskNumber: 1,
-                createdManually: false,
                 isWorking: false,
                 isWaitingPermission: false,
                 hasUnreadMessages: false,
@@ -461,7 +454,6 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
                 session: null,
                 bucket: 'review',
                 taskNumber: 3,
-                createdManually: false,
                 isWorking: false,
                 isWaitingPermission: false,
                 hasUnreadMessages: false,
@@ -496,7 +488,6 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
                 session: fakeSession,
                 bucket: 'review',
                 taskNumber: 2,
-                createdManually: false,
                 isWorking: false,
                 isWaitingPermission: false,
                 hasUnreadMessages: false,
@@ -661,27 +652,14 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
 
     expect(scheduleCard?.disabled).toBe(false);
     expect(githubCard?.disabled).toBe(false);
-    expect(webhookCard?.disabled).toBe(false);
+    expect(webhookCard?.disabled).toBe(true);
     expect(linearCard?.disabled).toBe(true);
     expect(slackCard?.disabled).toBe(true);
     expect(gmailCard?.disabled).toBe(true);
     expect(linearCard?.textContent).toContain('即将推出');
 
     await act(async () => {
-      webhookCard!.click();
-    });
-    expect(panel!.textContent).toContain('添加 Webhook 连接器');
-    expect(panel!.textContent).toContain('来源名称（可选）');
-
-    const backToCatalog = panel!.querySelector<HTMLButtonElement>('button[aria-label]');
-    await act(async () => {
-      backToCatalog!.click();
-    });
-    const githubCardAgain = panel!.querySelector<HTMLButtonElement>(
-      '[data-connector-card="github"]'
-    );
-    await act(async () => {
-      githubCardAgain!.click();
+      githubCard!.click();
     });
 
     expect(panel!.textContent).toContain('添加 GitHub 连接器');
@@ -1644,125 +1622,6 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
       container!.querySelector('[data-sidebar-specialist-bots-collapsed-badge]')?.textContent
     ).toBe('99+');
     expect(localStorage.getItem('lody-sidebar-specialist-bots-collapsed')).toBe('1');
-  });
-
-  it('announces newly arrived off-screen Needs-You tasks via GlobalNeedsYouToastView, suppresses pre-mount/active items, and opens or auto-dismisses', async () => {
-    vi.useFakeTimers();
-    await initI18n('zh_CN');
-    const opened: string[] = [];
-
-    const initialExisting: GlobalNeedsYouItem = {
-      key: 'await:old-1:100',
-      kind: 'permission',
-      targetSessionId: 'old-1',
-      botSessionId: 'bot-1',
-      botName: '塞尔达',
-      botAvatarUrl: null,
-      title: '已有旧审批',
-      createdAt: 100,
-      suppressedOnCurrentView: false,
-    };
-    const suppressedNew: GlobalNeedsYouItem = {
-      key: 'await:current-1:200',
-      kind: 'permission',
-      targetSessionId: 'current-1',
-      botSessionId: 'bot-1',
-      botName: '塞尔达',
-      botAvatarUrl: null,
-      title: '当前页面内审批',
-      createdAt: 200,
-      suppressedOnCurrentView: true,
-    };
-    const arrivingOffscreen: GlobalNeedsYouItem = {
-      key: 'decision:bot-2:300',
-      kind: 'decision',
-      targetSessionId: 'bot-2',
-      botSessionId: 'bot-2',
-      botName: '发布助手',
-      botAvatarUrl: null,
-      title: '是否立即推送 TestFlight？',
-      createdAt: 300,
-      suppressedOnCurrentView: false,
-    };
-
-    function ToastHarness({ items }: { items: readonly GlobalNeedsYouItem[] }) {
-      const { activeItem, extraCount, dismiss, setHovered } = useGlobalNeedsYouToastController({
-        workspaceId: 'ws-1',
-        items,
-      });
-      if (!activeItem) return null;
-      return React.createElement(GlobalNeedsYouToastView, {
-        item: activeItem,
-        extraCount,
-        onOpen: (item) => {
-          opened.push(item.targetSessionId);
-          dismiss();
-        },
-        onDismiss: dismiss,
-        onHoverChange: setHovered,
-      });
-    }
-
-    // 1. Pre-mount existing item stays quiet.
-    await act(async () => {
-      root!.render(React.createElement(ToastHarness, { items: [initialExisting] }));
-    });
-    expect(container!.querySelector('[data-global-needs-you-toast]')).toBeNull();
-
-    // 2. A newly arrived item that is suppressed on the active view stays quiet.
-    await act(async () => {
-      root!.render(React.createElement(ToastHarness, { items: [suppressedNew, initialExisting] }));
-    });
-    expect(container!.querySelector('[data-global-needs-you-toast]')).toBeNull();
-
-    // 3. A newly arrived off-screen decision pops the top-left toast with Bot name and +1 extra count.
-    await act(async () => {
-      root!.render(
-        React.createElement(ToastHarness, {
-          items: [arrivingOffscreen, suppressedNew, initialExisting],
-        })
-      );
-    });
-    const toastEl = container!.querySelector('[data-global-needs-you-toast]');
-    expect(toastEl).not.toBeNull();
-    expect(toastEl?.textContent).toContain('发布助手');
-    expect(toastEl?.textContent).toContain('是否立即推送 TestFlight？');
-    expect(toastEl?.textContent).toContain('+1');
-
-    // Clicking opens target session and closes toast.
-    await act(async () => {
-      container!.querySelector<HTMLButtonElement>('[data-global-needs-you-toast-open]')!.click();
-    });
-    expect(opened).toEqual(['bot-2']);
-    expect(container!.querySelector('[data-global-needs-you-toast]')).toBeNull();
-
-    // 4. Another arriving item auto-dismisses after GLOBAL_NEEDS_YOU_TOAST_MS.
-    const arrivingSecond: GlobalNeedsYouItem = {
-      key: 'failed:solo-2',
-      kind: 'failed',
-      targetSessionId: 'solo-2',
-      botSessionId: null,
-      botName: null,
-      botAvatarUrl: null,
-      title: '同步本地改动失败',
-      createdAt: 400,
-      suppressedOnCurrentView: false,
-    };
-    await act(async () => {
-      root!.render(
-        React.createElement(ToastHarness, {
-          items: [arrivingSecond, arrivingOffscreen, initialExisting],
-        })
-      );
-    });
-    expect(container!.querySelector('[data-global-needs-you-toast]')?.textContent).toContain(
-      '同步本地改动失败'
-    );
-    await act(async () => {
-      vi.advanceTimersByTime(GLOBAL_NEEDS_YOU_TOAST_MS);
-    });
-    expect(container!.querySelector('[data-global-needs-you-toast]')).toBeNull();
-    vi.useRealTimers();
   });
 
   it('renders separate My Bots and Team Bots sections in the sidebar with owner labels and no settings gear on shared Bots', async () => {

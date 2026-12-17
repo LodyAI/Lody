@@ -5,7 +5,6 @@ import {
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   formatBotAnchorId,
-  hasWorkspaceChanges,
   isBotCardStaleFromChildActivity,
   matchUserMessageToOpenBotCards,
   normalizeBotActionResolutions,
@@ -17,43 +16,19 @@ import {
   type BotActionSpec,
   type BotCardKind,
   type BotReplyRef,
-  type GitHubMergeMethod,
   type MessageContent,
   type OpenBotCardCandidate,
   type SessionHistory,
   type SessionHistoryParsed,
   type SessionId,
-  type SessionPullRequestView,
 } from '@lody/shared';
 import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
 import type { ChatStreamItem } from '@/components/ai-gui/view';
-import {
-  hasMultiplePullRequestRepos,
-  resolveOwnerSessionForPullRequest,
-  type BotTaskBoardRow,
-} from './bot-task-board-model';
+import type { BotTaskBoardRow } from './bot-task-board-model';
 
-export type BotTranslateFn = (
-  key: string,
-  fallback: string,
-  options?: Record<string, unknown>
-) => string;
+type BotTranslateFn = (key: string, fallback: string, options?: Record<string, unknown>) => string;
 
-export type BotActionRuleContext = {
-  readonly turnId: string;
-  readonly bubbleId: string;
-  readonly body: string;
-  readonly eligibleTasks: readonly BotTaskBoardRow[];
-  readonly preferredMergeMethod: GitHubMergeMethod;
-  readonly translate: BotTranslateFn;
-};
-
-export type BotActionRuleProvider = {
-  readonly id: string;
-  produce(ctx: BotActionRuleContext): readonly BotActionSpec[];
-};
-
-export type BotActionLiveState = 'ready' | 'running' | 'completed' | 'disabled' | 'dismissed';
+type BotActionLiveState = 'ready' | 'running' | 'completed' | 'disabled' | 'dismissed';
 
 export type ResolvedBotAction = {
   readonly spec: BotActionSpec;
@@ -90,12 +65,12 @@ export type BotActionCommandContext = {
   readonly tasks: ReadonlyMap<string, BotTaskBoardRow>;
 };
 
-export type BotActionCommandResult = {
+type BotActionCommandResult = {
   readonly persistResolution?: boolean;
   readonly summary?: string;
 } | void;
 
-export type BotActionCommandHandler = (
+type BotActionCommandHandler = (
   params: Record<string, unknown> | undefined,
   ctx: BotActionCommandContext
 ) => Promise<BotActionCommandResult> | BotActionCommandResult;
@@ -163,33 +138,6 @@ export function extractBubbleLinkedSessionIds(
   return out;
 }
 
-/**
- * Computes for each linked child `sessionId` the latest `bot_message`
- * bubble key (`turnId\0bubbleId`) in the stream that mentions it, so built-in
- * deterministic rules attach only to the freshest bubble per task rather than
- * repeating on every historical scrollback bubble.
- */
-export function buildLatestBotBubbleByTaskId(
-  items: readonly ChatStreamItem[]
-): ReadonlyMap<string, string> {
-  const map = new Map<string, string>();
-  for (const item of items) {
-    if (item.type !== 'message' || item.message.role !== 'assistant') continue;
-    for (const entry of item.message.items) {
-      if (entry.type !== 'bot_message') continue;
-      const bubbleKey = formatBotBubbleKey(item.message.id, entry.id);
-      for (const sessionId of extractBubbleLinkedSessionIds(entry)) {
-        map.set(sessionId, bubbleKey);
-      }
-    }
-  }
-  return map;
-}
-
-function formatTaskTag(row: BotTaskBoardRow): string | null {
-  return row.taskNumber !== null ? `T${row.taskNumber}` : null;
-}
-
 function readParamString(
   params: Record<string, unknown> | undefined,
   key: string
@@ -203,254 +151,6 @@ function readParamString(
   }
   return trimmed;
 }
-
-function formatPrRuleLabel(pr: SessionPullRequestView, showRepoPrefix: boolean): string {
-  const numPart = pr.number !== null ? `#${pr.number}` : 'PR';
-  if (!showRepoPrefix || !pr.repoFullName) return numPart;
-  const shortRepo = pr.repoFullName.split('/')[1]?.trim() || pr.repoFullName.trim();
-  return shortRepo ? `${shortRepo} ${numPart}` : numPart;
-}
-
-export const prWorkflowRuleProvider: BotActionRuleProvider = {
-  id: 'pr-workflow',
-  produce(ctx) {
-    const actions: BotActionSpec[] = [];
-    for (const task of ctx.eligibleTasks) {
-      if (!task.session) continue;
-      const sid = task.session.id;
-      const taskTag = formatTaskTag(task);
-      const prs =
-        task.pullRequests && task.pullRequests.length > 0
-          ? task.pullRequests
-          : task.pullRequest
-            ? [task.pullRequest]
-            : [];
-      if (prs.length > 0) {
-        const showRepo = hasMultiplePullRequestRepos(prs);
-        const multiPr = prs.length > 1;
-        for (const pr of prs) {
-          const ownerSid = resolveOwnerSessionForPullRequest(task, pr.url);
-          const keySuffix = multiPr ? `${ownerSid}:${pr.url}` : sid;
-          const prLabel = formatPrRuleLabel(pr, showRepo);
-          if (pr.status === 'draft') {
-            actions.push({
-              id: `rule:pr-ready:${keySuffix}`,
-              label: ctx.translate('bot.actions.markPrReady', 'Mark {{pr}} ready', {
-                pr: prLabel,
-              }),
-              tone: 'primary',
-              icon: 'git-pull-request',
-              dedupKey: `pr.ready:${keySuffix}`,
-              source: 'rule',
-              intent: {
-                kind: 'client_command',
-                command: BOT_CLIENT_COMMANDS.githubPrReady,
-                params: { sessionId: ownerSid, prUrl: pr.url },
-              },
-            });
-            actions.push({
-              id: `rule:pr-open:${keySuffix}`,
-              label: ctx.translate('bot.actions.viewPr', 'View {{pr}}', { pr: prLabel }),
-              tone: 'default',
-              icon: 'external-link',
-              dedupKey: `panel.open:pr:${keySuffix}`,
-              source: 'rule',
-              intent: {
-                kind: 'client_command',
-                command: BOT_CLIENT_COMMANDS.panelOpen,
-                params: { target: 'pr', sessionId: ownerSid, url: pr.url },
-              },
-            });
-          } else if (pr.status === 'open') {
-            if (pr.state?.m === 'd') {
-              actions.push({
-                id: `rule:pr-conflicts:${keySuffix}`,
-                label: ctx.translate('bot.actions.resolveConflicts', 'Resolve {{pr}} conflicts', {
-                  pr: prLabel,
-                }),
-                tone: 'primary',
-                icon: 'play',
-                dedupKey: `pr.resolve_conflicts:${keySuffix}`,
-                source: 'rule',
-                intent: {
-                  kind: 'session_dispatch',
-                  sessionId: ownerSid as SessionId,
-                  mode: 'send',
-                  prompt: ctx.translate(
-                    'bot.actions.prompts.resolveConflicts',
-                    'Resolve the merge conflicts on this pull request, verify checks pass, and push the updated branch.'
-                  ),
-                },
-              });
-            } else if (pr.state?.s === 'f' || pr.state?.s === 'e' || pr.state?.m === 'u') {
-              actions.push({
-                id: `rule:pr-fix-ci:${keySuffix}`,
-                label: ctx.translate('bot.actions.fixCi', 'Fix {{pr}} CI', { pr: prLabel }),
-                tone: 'primary',
-                icon: 'play',
-                dedupKey: `pr.fix_ci:${keySuffix}`,
-                source: 'rule',
-                intent: {
-                  kind: 'session_dispatch',
-                  sessionId: ownerSid as SessionId,
-                  mode: 'send',
-                  prompt: ctx.translate(
-                    'bot.actions.prompts.fixCi',
-                    'Investigate and fix the failing CI checks on this pull request, then push the fix.'
-                  ),
-                },
-              });
-            } else if (pr.readiness === 'y') {
-              actions.push({
-                id: `rule:pr-merge:${keySuffix}`,
-                label: ctx.translate('bot.actions.mergePr', 'Merge {{pr}}', {
-                  pr: prLabel,
-                }),
-                tone: 'primary',
-                icon: 'git-merge',
-                dedupKey: `pr.merge:${keySuffix}`,
-                source: 'rule',
-                intent: {
-                  kind: 'client_command',
-                  command: BOT_CLIENT_COMMANDS.githubPrMerge,
-                  params: {
-                    sessionId: ownerSid,
-                    prUrl: pr.url,
-                    method: ctx.preferredMergeMethod,
-                  },
-                },
-              });
-            }
-            actions.push({
-              id: `rule:pr-open:${keySuffix}`,
-              label: ctx.translate('bot.actions.viewPr', 'View {{pr}}', { pr: prLabel }),
-              tone: 'default',
-              icon: 'git-pull-request',
-              dedupKey: `panel.open:pr:${keySuffix}`,
-              source: 'rule',
-              intent: {
-                kind: 'client_command',
-                command: BOT_CLIENT_COMMANDS.panelOpen,
-                params: { target: 'pr', sessionId: ownerSid, url: pr.url },
-              },
-            });
-          }
-        }
-      } else if (
-        task.bucket === 'review' &&
-        hasWorkspaceChanges(task.session.diffStats?.allChange) &&
-        (task.session.project?.kind === 'github' || Boolean(task.session.repoFullName?.trim()))
-      ) {
-        actions.push({
-          id: `rule:pr-create:${sid}`,
-          label: taskTag
-            ? ctx.translate('bot.actions.createPrForTask', 'Create PR ({{task}})', {
-                task: taskTag,
-              })
-            : ctx.translate('bot.actions.createPr', 'Create PR'),
-          tone: 'primary',
-          icon: 'git-pull-request',
-          dedupKey: `pr.create:${sid}`,
-          source: 'rule',
-          intent: {
-            kind: 'session_dispatch',
-            sessionId: sid,
-            mode: 'send',
-            prompt: ctx.translate(
-              'bot.actions.prompts.createPr',
-              'Commit any remaining changes if needed, push the branch, and create a pull request summarizing the changes.'
-            ),
-          },
-        });
-      }
-    }
-    return actions;
-  },
-};
-
-export const needsYouRuleProvider: BotActionRuleProvider = {
-  id: 'needs-you',
-  produce(ctx) {
-    const actions: BotActionSpec[] = [];
-    for (const task of ctx.eligibleTasks) {
-      if (task.bucket !== 'needsYou' || !task.session) continue;
-      const sid = task.session.id;
-      const taskTag = formatTaskTag(task);
-      actions.push({
-        id: `rule:needs-you:${sid}`,
-        label: taskTag
-          ? ctx.translate('bot.actions.respondInTask', 'Respond in {{task}}', {
-              task: taskTag,
-            })
-          : ctx.translate('bot.actions.openTask', 'Open conversation'),
-        tone: 'primary',
-        icon: 'message-square',
-        dedupKey: `panel.open:session:${sid}`,
-        source: 'rule',
-        intent: {
-          kind: 'client_command',
-          command: BOT_CLIENT_COMMANDS.panelOpen,
-          params: { target: 'session', sessionId: sid },
-        },
-      });
-    }
-    return actions;
-  },
-};
-
-export const taskReviewAcceptRuleProvider: BotActionRuleProvider = {
-  id: 'task-review-accept',
-  produce(ctx) {
-    const actions: BotActionSpec[] = [];
-    for (const task of ctx.eligibleTasks) {
-      if (task.bucket !== 'review' || !task.session) continue;
-      const sid = task.session.id;
-      const taskTag = formatTaskTag(task);
-      actions.push({
-        id: `rule:task-accept:${sid}`,
-        label: taskTag
-          ? ctx.translate('bot.actions.acceptTask', 'Accept {{task}}', { task: taskTag })
-          : ctx.translate('bot.board.accept', 'Accept'),
-        tone: 'default',
-        icon: 'check',
-        dedupKey: `task.accept:${sid}`,
-        source: 'rule',
-        intent: {
-          kind: 'client_command',
-          command: BOT_CLIENT_COMMANDS.taskAccept,
-          params:
-            task.members && task.members.length > 1
-              ? { sessionId: sid, sessionIds: task.members.map((m) => m.session.id) }
-              : { sessionId: sid },
-        },
-      });
-      if (!task.pullRequest) {
-        actions.push({
-          id: `rule:task-open:${sid}`,
-          label: taskTag
-            ? ctx.translate('bot.actions.reviewTask', 'Review {{task}}', { task: taskTag })
-            : ctx.translate('bot.actions.openTask', 'Open conversation'),
-          tone: 'default',
-          icon: 'external-link',
-          dedupKey: `panel.open:session:${sid}`,
-          source: 'rule',
-          intent: {
-            kind: 'client_command',
-            command: BOT_CLIENT_COMMANDS.panelOpen,
-            params: { target: 'session', sessionId: sid },
-          },
-        });
-      }
-    }
-    return actions;
-  },
-};
-
-export const DEFAULT_BOT_RULE_PROVIDERS: readonly BotActionRuleProvider[] = [
-  prWorkflowRuleProvider,
-  needsYouRuleProvider,
-  taskReviewAcceptRuleProvider,
-];
 
 function resolveSingleActionLiveStatus(args: {
   spec: BotActionSpec;
@@ -581,99 +281,6 @@ function resolveSingleActionLiveStatus(args: {
     };
   }
   return { liveState: 'ready', displayLabel: spec.label };
-}
-
-/**
- * Merges agent-authored actions with deterministic rule-provider actions using
- * semantic deduplication (`agent` wins over `rule`), filters unsupported future
- * client commands, and reconciles every button against live `SessionMeta` state.
- */
-export function resolveBotBubbleActions(args: {
-  turnId: string;
-  entry: Extract<MessageContent, { type: 'bot_message' }>;
-  tasksById: ReadonlyMap<string, BotTaskBoardRow>;
-  latestBubbleByTaskId?: ReadonlyMap<string, string>;
-  preferredMergeMethod?: GitHubMergeMethod;
-  ruleProviders?: readonly BotActionRuleProvider[];
-  supportedCommands?: ReadonlySet<string>;
-  translate: BotTranslateFn;
-  maxActions?: number;
-}): ResolvedBotAction[] {
-  const {
-    turnId,
-    entry,
-    tasksById,
-    latestBubbleByTaskId,
-    preferredMergeMethod = 'squash',
-    ruleProviders = DEFAULT_BOT_RULE_PROVIDERS,
-    supportedCommands = BUILTIN_SUPPORTED_CLIENT_COMMANDS,
-    translate,
-    maxActions = 5,
-  } = args;
-
-  const bubbleKey = formatBotBubbleKey(turnId, entry.id);
-  const linkedIds = extractBubbleLinkedSessionIds(entry);
-  const eligibleTasks: BotTaskBoardRow[] = [];
-  for (const sid of linkedIds) {
-    if (latestBubbleByTaskId && latestBubbleByTaskId.get(sid) !== bubbleKey) continue;
-    const task = tasksById.get(sid);
-    if (task) eligibleTasks.push(task);
-  }
-
-  const agentSpecs = normalizeBotActionSpecs(entry.actions);
-  const ruleSpecs: BotActionSpec[] = [];
-  if (eligibleTasks.length > 0) {
-    const ruleCtx: BotActionRuleContext = {
-      turnId,
-      bubbleId: entry.id,
-      body: entry.body,
-      eligibleTasks,
-      preferredMergeMethod,
-      translate,
-    };
-    for (const provider of ruleProviders) {
-      for (const spec of provider.produce(ruleCtx)) {
-        ruleSpecs.push(spec);
-      }
-    }
-  }
-
-  if (agentSpecs.length === 0 && ruleSpecs.length === 0) return [];
-
-  const resolutions = normalizeBotActionResolutions(entry.actionResolutions);
-  const seenDedupKeys = new Set<string>();
-  const resolved: ResolvedBotAction[] = [];
-
-  for (const spec of [...agentSpecs, ...ruleSpecs]) {
-    if (resolved.length >= maxActions) break;
-    if (
-      spec.intent.kind === 'client_command' &&
-      !supportedCommands.has(spec.intent.command.trim())
-    ) {
-      continue;
-    }
-    const dedupKey = computeBotActionDedupKey(spec);
-    if (seenDedupKeys.has(dedupKey)) continue;
-    seenDedupKeys.add(dedupKey);
-
-    const { liveState, displayLabel } = resolveSingleActionLiveStatus({
-      spec,
-      dedupKey,
-      resolution: resolutions[spec.id],
-      tasksById,
-      translate,
-    });
-    if (liveState === 'dismissed') continue;
-
-    resolved.push({
-      spec,
-      dedupKey,
-      liveState,
-      displayLabel,
-    });
-  }
-
-  return resolved;
 }
 
 /**

@@ -20,7 +20,7 @@ import {
 } from './bot-task-board-model';
 import type { SidebarSpecialistBotItem } from './sidebar-specialist-bots-section';
 
-export interface WorkspaceBotsState {
+interface WorkspaceBotsState {
   primaryBot: WorkspaceBot | null;
   primaryBotSession: SessionMeta | null;
   primaryBotBadgeCount: number;

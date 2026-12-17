@@ -195,11 +195,6 @@ export interface BotConnectionRuntimeDeps {
   ) => Promise<ExtractedAssistantReply>;
   readonly signalQueue: (doc: SessionDocument) => Promise<void>;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
-  readonly onConnectionTriggerEvents?: (
-    connectionId: string,
-    pluginId: ConnectorPluginId,
-    input: Extract<ConnectorInput, { kind: 'event' }>
-  ) => Promise<void>;
 }
 
 function summarizeLine(raw: string, maxChars = 180): string {
@@ -437,24 +432,6 @@ export class BotConnectionRuntime {
       CREATE INDEX IF NOT EXISTS bot_channel_card_actions_conn
         ON bot_channel_card_actions(connection_id, created_at);
     `);
-    this.ensureChannelContextColumns();
-  }
-
-  private ensureChannelContextColumns(): void {
-    const columns = this.deps.connection.raw
-      .prepare(`PRAGMA table_info(bot_channel_contexts)`)
-      .all() as Array<{ name: string }>;
-    if (!columns.some((col) => col.name === 'thread_id')) {
-      this.deps.connection.raw.exec(`ALTER TABLE bot_channel_contexts ADD COLUMN thread_id TEXT`);
-    }
-    const idColumns = this.deps.connection.raw
-      .prepare(`PRAGMA table_info(bot_connector_identities)`)
-      .all() as Array<{ name: string }>;
-    if (!idColumns.some((col) => col.name === 'dm_chat_id')) {
-      this.deps.connection.raw.exec(
-        `ALTER TABLE bot_connector_identities ADD COLUMN dm_chat_id TEXT`
-      );
-    }
   }
 
   private get isDisposingOrDisposed(): boolean {
@@ -821,7 +798,7 @@ export class BotConnectionRuntime {
             }
           : {}),
         onInput: async (input) => {
-          return await this.handleIncomingInput(row.id, config.pluginId, input);
+          return await this.handleIncomingInput(row.id, input);
         },
         onStatusChange: (status) => {
           if (this.lifecycle !== 'running') return;
@@ -1816,16 +1793,11 @@ export class BotConnectionRuntime {
 
   private async handleIncomingInput(
     connectionId: string,
-    pluginId: ConnectorPluginId,
     input: ConnectorInput
   ): Promise<ExternalCardActionResponse | void> {
     if (this.isDisposingOrDisposed) return;
     return await this.trackInflight(
       (async (): Promise<ExternalCardActionResponse | void> => {
-        if (input.kind === 'event') {
-          await this.deps.onConnectionTriggerEvents?.(connectionId, pluginId, input);
-          return undefined;
-        }
         if (input.kind === 'card_action') {
           return await this.handleCardAction(connectionId, input.action);
         }
@@ -3313,7 +3285,7 @@ export class BotConnectionRuntime {
   }
 
   /**
-   * Proactively pushes a formatted summary (e.g. from a GitHub/Schedule/Webhook Trigger)
+   * Proactively pushes a formatted summary (e.g. from a GitHub/Schedule Trigger)
    * to a configured channel target belonging to the SAME Bot, with per-key idempotency.
    */
   async deliverProactiveMessage(args: {

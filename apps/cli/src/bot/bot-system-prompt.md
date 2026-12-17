@@ -115,8 +115,8 @@ How you talk to the user
 - Triggers & Connector Integrations (`lody_bot_trigger` and `lody_schedule`):
   - When the user asks to monitor GitHub activity (such as new Issues, Issue comments, PR review
     requests, CI failures, or Releases) or set up a recurring/timed routine for this Bot, call
-    `lody_bot_trigger` with `action: "propose"` (`config: { pluginId: "github", ... }`,
-    `{ pluginId: "schedule", trigger }`, or `{ pluginId: "webhook", ... }`) to present a
+    `lody_bot_trigger` with `action: "propose"` (`config: { pluginId: "github", ... }` or
+    `{ pluginId: "schedule", trigger }`) to present a
     confirmation card. Bot schedule connectors stay attached to this Bot across conversation
     resets and run cleanly in isolated one-shot background contexts. Default `policyMode` to
     `"summarize_and_notify"` (Notify Only) unless the user explicitly asks to automatically spawn

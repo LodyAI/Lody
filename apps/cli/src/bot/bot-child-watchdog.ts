@@ -14,24 +14,24 @@ import {
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { Logger } from '@/utils/logger';
 
-export const DEFAULT_WATCHDOG_SCAN_INTERVAL_MS = 30_000;
-export const DEFAULT_WATCHDOG_RUNTIME_DEAD_GRACE_MS = 90_000;
-export const DEFAULT_WATCHDOG_MACHINE_OFFLINE_GRACE_MS = 90_000;
-export const DEFAULT_WATCHDOG_STALL_TIMEOUT_MS = 5 * 60_000;
-export const DEFAULT_WATCHDOG_PERMISSION_TIMEOUT_MS = 5 * 60_000;
-export const DEFAULT_WATCHDOG_WAKE_COOLDOWN_MS = 10 * 60_000;
-export const DEFAULT_WATCHDOG_MAX_WAKES_PER_TURN = 2;
+const DEFAULT_WATCHDOG_SCAN_INTERVAL_MS = 30_000;
+const DEFAULT_WATCHDOG_RUNTIME_DEAD_GRACE_MS = 90_000;
+const DEFAULT_WATCHDOG_MACHINE_OFFLINE_GRACE_MS = 90_000;
+const DEFAULT_WATCHDOG_STALL_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_WATCHDOG_PERMISSION_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_WATCHDOG_WAKE_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_WATCHDOG_MAX_WAKES_PER_TURN = 2;
 
 export type WatchdogMachinePresence = 'online' | 'offline' | 'unknown';
 
-export type WatchdogChildTurnSnapshot = {
+type WatchdogChildTurnSnapshot = {
   readonly finished: boolean;
   readonly fingerprint: string;
   readonly awaitingPermission: boolean;
   readonly lastActivitySummary?: string;
 };
 
-export type BotChildWatchdogPorts = {
+type BotChildWatchdogPorts = {
   readonly machineId: MachineId;
   readonly logger: Pick<Logger, 'debug' | 'warn'>;
   readonly now?: () => number;
@@ -55,7 +55,7 @@ export type BotChildWatchdogPorts = {
   }) => Promise<void>;
 };
 
-export type BotChildWatchdogOptions = {
+type BotChildWatchdogOptions = {
   readonly scanIntervalMs?: number;
   readonly runtimeDeadGraceMs?: number;
   readonly machineOfflineGraceMs?: number;
@@ -82,7 +82,7 @@ function summarizeItemLength(value: unknown): number {
   return Object.keys(value).length;
 }
 
-export type WatchdogAssistantTurnLike = {
+type WatchdogAssistantTurnLike = {
   readonly finished?: boolean;
   readonly endedAt?: number;
   readonly items?: readonly unknown[];

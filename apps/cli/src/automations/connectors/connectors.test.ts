@@ -9,7 +9,6 @@ import {
   isBotBackgroundContextSession,
   normalizeBotTriggersMap,
   normalizeBotWorkItemsMap,
-  parseBotChannelMessagePrompt,
   parseBotTriggerWakePrompt,
   readSessionBotContextKind,
   readSessionPendingDecision,
@@ -34,15 +33,81 @@ import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../../tests/session-doc-fixture';
 import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
-import { ConnectorPluginRegistry, createDefaultConnectorRegistry } from './registry';
+import {
+  createDefaultConnectorRegistry,
+  type AnyConnectorPluginRuntime,
+  type ConnectorPluginRegistry,
+} from './registry';
 import { InMemoryConnectorSecretStore } from './secret-store';
 import { BotTriggerService } from './service';
 import type {
   ConnectorInput,
   ConnectorOutboundRichCard,
-  ConnectorPluginRuntime,
   ExternalCardActionResponse,
 } from './types';
+
+const SAMPLE_GITHUB_TRIGGER_CONFIG = {
+  pluginId: 'github' as const,
+  repoFullName: 'acme/app',
+  events: ['issue.opened' as const],
+  excludeBots: true,
+  pollIntervalSec: 60,
+};
+
+function createQueuedGitHubPollPlugin() {
+  const queued: NormalizedTriggerEvent[] = [];
+  const plugin: AnyConnectorPluginRuntime = {
+    pluginId: 'github',
+    deliveryMode: 'poll',
+    getPollIntervalMs: () => 60_000,
+    checkAuth: async () => ({ status: 'connected' }),
+    seedCursor: () => ({}),
+    pollDelta: async (_ctx, _config, cursor) => ({
+      events: queued.splice(0),
+      nextCursor: cursor ?? {},
+    }),
+  };
+  return {
+    plugin,
+    enqueue: (...events: NormalizedTriggerEvent[]) => {
+      queued.push(...events);
+    },
+  };
+}
+
+function parseChannelPrompt(text: string | null | undefined): {
+  header: Record<string, unknown>;
+  body: string;
+  quotedMessage?: Record<string, unknown>;
+} | null {
+  if (!text) return null;
+  const open = '<bot_channel_message>';
+  const close = '</bot_channel_message>';
+  const start = text.indexOf(open);
+  if (start === -1) return null;
+  const end = text.indexOf(close, start + open.length);
+  if (end === -1) return null;
+  const header = JSON.parse(text.slice(start + open.length, end)) as Record<string, unknown>;
+  let body = text.slice(end + close.length).trim();
+  let quotedMessage: Record<string, unknown> | undefined;
+  const qOpen = '<quoted_message>';
+  const qClose = '</quoted_message>';
+  if (body.startsWith(qOpen)) {
+    const qEnd = body.indexOf(qClose, qOpen.length);
+    if (qEnd !== -1) {
+      const inner = body.slice(qOpen.length, qEnd);
+      const nl = inner.indexOf('\n');
+      if (nl !== -1) {
+        quotedMessage = {
+          ...(JSON.parse(inner.slice(0, nl)) as Record<string, unknown>),
+          text: inner.slice(nl + 1).trim(),
+        };
+        body = body.slice(qEnd + qClose.length).trim();
+      }
+    }
+  }
+  return { header, body, ...(quotedMessage ? { quotedMessage } : {}) };
+}
 
 function createTriggerHarness(options?: {
   registry?: ConnectorPluginRegistry;
@@ -257,7 +322,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     const statusRes = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
     expect(statusRes.ok).toBe(true);
     expect(statusRes.connectors?.plugins.github?.status).toBe('connected');
-    expect(statusRes.connectors?.plugins.webhook?.status).toBe('builtin');
 
     const upsertRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'upsert',
@@ -403,83 +467,53 @@ describe('BotTriggerService & pluggable connectors', () => {
     h.service.dispose();
   });
 
-  it('supports Webhook push ingestion with eventFilter/dedup and escalates Needs You decision cards to the primary Bot chat', async () => {
-    let pushEmit:
-      | ((
-          events: readonly NormalizedTriggerEvent[],
-          opts?: { immediateFlush?: boolean }
-        ) => Promise<number>)
-      | undefined;
-    let pushDisposed = false;
-
-    const registry = createDefaultConnectorRegistry();
-    // Prove custom live push plugin extensibility by wrapping webhook with a startPush hook.
-    const baseWebhook = registry.get('webhook')!;
-    registry.register({
-      ...baseWebhook,
-      startPush: ({ emit }) => {
-        pushEmit = emit;
-        return {
-          dispose() {
-            pushDisposed = true;
-          },
-        };
-      },
+  it('deduplicates polled trigger events and escalates Needs You decision cards to the primary Bot chat', async () => {
+    const feed = createQueuedGitHubPollPlugin();
+    const h = createTriggerHarness({
+      registry: createDefaultConnectorRegistry([feed.plugin]),
     });
-
-    const h = createTriggerHarness({ registry });
-    h.service.start();
 
     const upsertRes = await h.service.handleAction(h.coordinatorId, {
       kind: 'upsert',
       payload: {
-        triggerId: 'trg_sentry_wh',
-        title: 'Sentry Alerts',
+        triggerId: 'trg_alerts',
+        title: 'Production Alerts',
         enabled: true,
-        config: {
-          pluginId: 'webhook',
-          sourceLabel: 'Sentry',
-          eventFilter: ['alert.*'],
-        },
+        config: SAMPLE_GITHUB_TRIGGER_CONFIG,
         instruction: 'Escalate P0 production alerts with a decision card.',
         policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
       },
     });
     expect(upsertRes.ok).toBe(true);
-    expect(pushEmit).toBeDefined();
 
-    // Push 3 events: 1 ignored by filter, 1 accepted, 1 duplicate of accepted.
-    const accepted = await pushEmit!(
-      [
-        {
-          dedupKey: 'sentry:ignored-1',
-          eventKind: 'deploy.started',
-          occurredAt: h.now(),
-          title: 'Deploy started',
-        },
-        {
-          dedupKey: 'sentry:p0-1',
-          eventKind: 'alert.p0',
-          occurredAt: h.now() + 100,
-          actor: 'sentry',
-          title: 'Payment API 500 spike (12%)',
-          url: 'https://sentry.io/issues/901',
-        },
-        {
-          dedupKey: 'sentry:p0-1',
-          eventKind: 'alert.p0',
-          occurredAt: h.now() + 200,
-          title: 'Duplicate delivery',
-        },
-      ],
-      { immediateFlush: true }
+    // Deliver 1 unique event + 1 duplicate with the same dedupKey.
+    feed.enqueue(
+      {
+        dedupKey: 'alert:p0-1',
+        eventKind: 'issue.opened',
+        occurredAt: h.now() + 100,
+        actor: 'oncall',
+        title: 'Payment API 500 spike (12%)',
+        url: 'https://github.com/acme/app/issues/901',
+      },
+      {
+        dedupKey: 'alert:p0-1',
+        eventKind: 'issue.opened',
+        occurredAt: h.now() + 200,
+        title: 'Duplicate delivery',
+      }
     );
-    expect(accepted).toBe(1);
+    const runNowRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'run_now',
+      triggerId: 'trg_alerts',
+    });
+    expect(runNowRes.ok).toBe(true);
 
-    const contextMeta = h.findTriggerContextSession('trg_sentry_wh');
+    const contextMeta = h.findTriggerContextSession('trg_alerts');
     expect(contextMeta).toBeDefined();
     const contextDoc = await h.manager.getOrCreateSessionDoc(contextMeta!.id);
     const wakeItem = (await contextDoc.getDocState()).mq[0]!;
+    expect(parseBotTriggerWakePrompt(wakeItem.acpSessionConfig.prompt)?.events).toHaveLength(1);
     const assistantTurnId = `assistant:${wakeItem.userTurnId}`;
 
     // Background context emits a decision card requiring human confirmation.
@@ -497,7 +531,7 @@ describe('BotTriggerService & pluggable connectors', () => {
           card: {
             kind: 'decision',
             title: '是否派发回滚任务？',
-            summary: 'Sentry P0: Payment API 500 spike (12%)',
+            summary: 'P0: Payment API 500 spike (12%)',
             actions: [
               {
                 id: 'rollback_now',
@@ -531,7 +565,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     const items = Object.values(normalizeBotWorkItemsMap((await coordDoc.getDocState()).workItems));
     expect(items[0]).toMatchObject({
       origin: 'trigger',
-      pluginId: 'webhook',
+      pluginId: 'github',
       stage: 'blocked',
       pendingAction: '是否派发回滚任务？',
     });
@@ -541,12 +575,11 @@ describe('BotTriggerService & pluggable connectors', () => {
       ?.meta;
     expect(receiptMeta).toMatchObject({
       outcome: 'needs_decision',
-      pluginId: 'webhook',
+      pluginId: 'github',
       card: { title: '是否派发回滚任务？' },
     });
 
     h.service.dispose();
-    expect(pushDisposed).toBe(true);
   });
 
   it('enforces auto_delegate role allowlist & maxChildrenPerRun budget and defaults Bot schedules to Notify Only', async () => {
@@ -1142,6 +1175,7 @@ describe('BotTriggerService & pluggable connectors', () => {
   it('rotates the trigger background context session when turn count or age cap is reached and archives the old context', async () => {
     let now = Date.parse('2026-12-11T04:00:00.000Z');
     const h = createTriggerHarness();
+    const feed = createQueuedGitHubPollPlugin();
     // Create a second service sharing the same manager with tight rotation bounds (2 turns / 10 min).
     const service = new BotTriggerService({
       workspaceId: h.workspaceId,
@@ -1164,6 +1198,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
       location: { kind: 'memory' },
       nowMs: () => now,
+      registry: createDefaultConnectorRegistry([feed.plugin]),
       triggerContextMaxTurns: 2,
       triggerContextMaxAgeMs: 10 * 60_000,
     });
@@ -1172,27 +1207,22 @@ describe('BotTriggerService & pluggable connectors', () => {
       kind: 'upsert',
       payload: {
         triggerId: 'trg_rotate',
-        title: 'Webhook Rotation Test',
+        title: 'Trigger Rotation Test',
         enabled: true,
-        config: { pluginId: 'webhook', sourceLabel: 'CI' },
-        instruction: 'Summarize CI webhook.',
+        config: SAMPLE_GITHUB_TRIGGER_CONFIG,
+        instruction: 'Summarize incoming event.',
         policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
       },
     });
 
     const pushOne = async (idx: number) => {
-      await service.ingestEvents(
-        'trg_rotate',
-        [
-          {
-            dedupKey: `ci:${idx}`,
-            eventKind: 'build.failed',
-            occurredAt: now,
-            title: `Build #${idx} failed`,
-          },
-        ],
-        { immediateFlush: true }
-      );
+      feed.enqueue({
+        dedupKey: `ci:${idx}`,
+        eventKind: 'issue.opened',
+        occurredAt: now,
+        title: `Build #${idx} failed`,
+      });
+      await service.handleAction(h.coordinatorId, { kind: 'run_now', triggerId: 'trg_rotate' });
     };
 
     const activeContexts = () =>
@@ -1283,7 +1313,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       stage: 'blocked',
       origin: 'trigger',
       triggerId: 'trg_prune',
-      pluginId: 'webhook',
+      pluginId: 'github',
       createdAt: now - 9_000,
       updatedAt: now - 9_000,
     });
@@ -1293,7 +1323,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       stage: 'done',
       origin: 'trigger',
       triggerId: 'trg_prune',
-      pluginId: 'webhook',
+      pluginId: 'github',
       createdAt: now - 8_000,
       updatedAt: now - 8_000,
     });
@@ -1303,7 +1333,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       stage: 'done',
       origin: 'trigger',
       triggerId: 'trg_prune',
-      pluginId: 'webhook',
+      pluginId: 'github',
       createdAt: now - 7_000,
       updatedAt: now - 7_000,
     });
@@ -1356,6 +1386,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     } as unknown as LoroDocumentManager;
 
+    const feed = createQueuedGitHubPollPlugin();
     const service = new BotTriggerService({
       workspaceId,
       machineId,
@@ -1364,6 +1395,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       logger,
       location: { kind: 'memory' },
       nowMs: () => now,
+      registry: createDefaultConnectorRegistry([feed.plugin]),
       triggerWorkItemRetentionLimit: 2,
     });
 
@@ -1371,27 +1403,22 @@ describe('BotTriggerService & pluggable connectors', () => {
       kind: 'upsert',
       payload: {
         triggerId: 'trg_prune',
-        title: 'Webhook Prune Test',
+        title: 'Trigger Prune Test',
         enabled: true,
-        config: { pluginId: 'webhook', sourceLabel: 'CI' },
-        instruction: 'Summarize CI webhook.',
+        config: SAMPLE_GITHUB_TRIGGER_CONFIG,
+        instruction: 'Summarize incoming event.',
         policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
       },
     });
 
     // Trigger and settle one new run -> 3 settled trigger items total, cap=2 -> `trg-done-old-1` pruned!
-    await service.ingestEvents(
-      'trg_prune',
-      [
-        {
-          dedupKey: 'ci:newest',
-          eventKind: 'deploy.ok',
-          occurredAt: now,
-          title: 'Deploy #99 succeeded',
-        },
-      ],
-      { immediateFlush: true }
-    );
+    feed.enqueue({
+      dedupKey: 'ci:newest',
+      eventKind: 'issue.opened',
+      occurredAt: now,
+      title: 'Deploy #99 succeeded',
+    });
+    await service.handleAction(primarySessionId, { kind: 'run_now', triggerId: 'trg_prune' });
     const contextMeta = [...metaMap.values()].find(
       (m) => isBotBackgroundContextSession(m) && m.bot?.contextKey === 'trigger:trg_prune'
     )!;
@@ -2022,11 +2049,11 @@ describe('BotTriggerService & pluggable connectors', () => {
     let emitFromFeishu: ((input: ConnectorInput) => Promise<void>) | null = null;
     let disposedCount = 0;
 
-    const fakeFeishuPlugin: ConnectorPluginRuntime<never, never, any> = {
+    const fakeFeishuPlugin: AnyConnectorPluginRuntime = {
       pluginId: 'feishu',
       displayName: 'Feishu',
       deliveryMode: 'push',
-      capabilities: ['channel', 'trigger'],
+      capabilities: ['channel'],
       requiredSecretKeys: ['appSecret'],
       formatConnectionSummary(config) {
         return typeof config.settings?.appId === 'string' ? config.settings.appId : undefined;
@@ -2085,7 +2112,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     };
 
-    const registry = new ConnectorPluginRegistry().register(fakeFeishuPlugin);
+    const registry = createDefaultConnectorRegistry([fakeFeishuPlugin]);
     const secretStore = new InMemoryConnectorSecretStore();
     const enqueuedSessions: SessionId[] = [];
 
@@ -2285,7 +2312,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     const channelDoc = ensureDoc(channelSessionId);
     const mq1 = (await channelDoc.getDocState()).mq;
     expect(mq1).toHaveLength(1);
-    const parsedPrompt1 = parseBotChannelMessagePrompt(mq1[0]!.acpSessionConfig.prompt);
+    const parsedPrompt1 = parseChannelPrompt(mq1[0]!.acpSessionConfig.prompt);
     expect(parsedPrompt1?.header.verifiedOwner).toBe(true);
     expect(parsedPrompt1?.body).toBe('帮我看看 PR #42 的 CI 为什么红了');
 
@@ -2541,15 +2568,11 @@ describe('BotTriggerService & pluggable connectors', () => {
     let startCallCount = 0;
     const seenKnownRemoteBots: Array<{ name?: string; id?: string } | undefined> = [];
 
-    const fakePlugin: ConnectorPluginRuntime<
-      ConnectorTriggerConfig,
-      Record<string, unknown>,
-      BotConnectionConfig
-    > = {
+    const fakePlugin: AnyConnectorPluginRuntime = {
       pluginId: 'feishu',
       displayName: 'Feishu',
       deliveryMode: 'push',
-      capabilities: ['channel', 'trigger'],
+      capabilities: ['channel'],
       requiredSecretKeys: ['appSecret'],
       formatConnectionSummary: (config) =>
         typeof config.settings?.appId === 'string' ? config.settings.appId : undefined,
@@ -2596,7 +2619,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       logger,
       location: { kind: 'memory' },
       nowMs: () => now,
-      registry: new ConnectorPluginRegistry().register(fakePlugin),
+      registry: createDefaultConnectorRegistry([fakePlugin]),
       secretStore: new InMemoryConnectorSecretStore(),
     });
     service.start();
@@ -2785,15 +2808,11 @@ describe('BotTriggerService & pluggable connectors', () => {
     let testConnectionCount = 0;
     let startConnectionCount = 0;
 
-    const fakePlugin: ConnectorPluginRuntime<
-      ConnectorTriggerConfig,
-      Record<string, unknown>,
-      BotConnectionConfig
-    > = {
+    const fakePlugin: AnyConnectorPluginRuntime = {
       pluginId: 'feishu',
       displayName: 'Feishu',
       deliveryMode: 'push',
-      capabilities: ['channel', 'trigger'],
+      capabilities: ['channel'],
       requiredSecretKeys: ['appSecret'],
       ackReactionEmoji: 'OnIt',
       getConnectionAccountKey: (c) => `feishu:${String(c.settings?.appId ?? '')}`,
@@ -2865,7 +2884,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       logger,
       location: { kind: 'memory' },
       nowMs: () => now,
-      registry: new ConnectorPluginRegistry().register(fakePlugin),
+      registry: createDefaultConnectorRegistry([fakePlugin]),
       secretStore: new InMemoryConnectorSecretStore(),
       enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
     });
@@ -3192,7 +3211,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(enqueuedSessions).toHaveLength(4);
     expect(enqueuedSessions[3]).toBe(groupSessionId);
     const mqAfterCoworker = (await groupDoc.getDocState()).mq;
-    const coworkerParsed = parseBotChannelMessagePrompt(
+    const coworkerParsed = parseChannelPrompt(
       mqAfterCoworker[mqAfterCoworker.length - 1]!.acpSessionConfig.prompt
     );
     expect(coworkerParsed?.header.verifiedOwner).toBe(false);
@@ -3231,7 +3250,7 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(enqueuedSessions).toHaveLength(5);
     const bareQuoteMq = (await groupDoc.getDocState()).mq;
-    const bareQuoteParsed = parseBotChannelMessagePrompt(
+    const bareQuoteParsed = parseChannelPrompt(
       bareQuoteMq[bareQuoteMq.length - 1]!.acpSessionConfig.prompt
     );
     expect(bareQuoteParsed?.quotedMessage?.messageId).toBe('om_unmentioned_err');
@@ -3488,11 +3507,11 @@ describe('BotTriggerService & pluggable connectors', () => {
     const sentReplies: Array<{ messageId: string; text: string }> = [];
     const enqueuedSessions: SessionId[] = [];
 
-    const fakeFeishuPlugin: ConnectorPluginRuntime = {
+    const fakeFeishuPlugin: AnyConnectorPluginRuntime = {
       pluginId: 'feishu',
       displayName: 'Feishu',
       deliveryMode: 'push',
-      capabilities: ['channel', 'trigger'],
+      capabilities: ['channel'],
       requiredSecretKeys: ['appSecret'],
       checkAuth: async () => ({ status: 'needs_auth' }),
       seedCursor: () => ({}),
@@ -3532,7 +3551,8 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     };
 
-    const registry = createDefaultConnectorRegistry().register(fakeFeishuPlugin);
+    const githubFeed = createQueuedGitHubPollPlugin();
+    const registry = createDefaultConnectorRegistry([fakeFeishuPlugin, githubFeed.plugin]);
     const service = new BotTriggerService({
       workspaceId,
       machineId,
@@ -3672,23 +3692,18 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(triggerRes.ok).toBe(true);
 
-    // 4. Ingest a new GitHub Issue -> runs in isolated `contextKind: 'trigger'` session, NOT primary chat!
-    await service.ingestEvents(
-      'trg_gh_issues',
-      [
-        {
-          dedupKey: 'gh:issue:42',
-          subjectKey: 'issue:acme/app#42',
-          eventKind: 'issue.opened',
-          title: 'Login crashes on Safari 18',
-          body: 'Users hit TypeError on login redirect.',
-          url: 'https://github.com/acme/app/issues/42',
-          externalRefLabel: 'acme/app#42',
-          occurredAt: now + 5_000,
-        },
-      ],
-      { immediateFlush: true }
-    );
+    // 4. Poll a new GitHub Issue -> runs in isolated `contextKind: 'trigger'` session, NOT primary chat!
+    githubFeed.enqueue({
+      dedupKey: 'gh:issue:42',
+      subjectKey: 'issue:acme/app#42',
+      eventKind: 'issue.opened',
+      title: 'Login crashes on Safari 18',
+      body: 'Users hit TypeError on login redirect.',
+      url: 'https://github.com/acme/app/issues/42',
+      externalRefLabel: 'acme/app#42',
+      occurredAt: now + 5_000,
+    });
+    await service.handleAction(primarySessionId, { kind: 'run_now', triggerId: 'trg_gh_issues' });
     expect(enqueuedSessions).toHaveLength(1);
     const triggerContextSessionId = enqueuedSessions[0]!;
     expect(triggerContextSessionId).not.toBe(primarySessionId);
@@ -3884,7 +3899,6 @@ describe('BotTriggerService & pluggable connectors', () => {
     const t1 = t0 + 60_000;
     const prevCursor: GitHubConnectorCursor = {
       seededAt: t0,
-      streamSince: { 'issue.opened': t0 },
       repoStreamSince: { 'acme/healthy:issue.opened': t0 },
       etags: {},
       seenKeys: [],
@@ -4035,11 +4049,11 @@ describe('BotTriggerService & pluggable connectors', () => {
     }> = [];
     const enqueuedSessions: SessionId[] = [];
 
-    const fakeFeishuPlugin: ConnectorPluginRuntime = {
+    const fakeFeishuPlugin: AnyConnectorPluginRuntime = {
       pluginId: 'feishu',
       displayName: 'Feishu',
       deliveryMode: 'push',
-      capabilities: ['channel', 'trigger'],
+      capabilities: ['channel'],
       requiredSecretKeys: ['appSecret'],
       checkAuth: async () => ({ status: 'needs_auth' }),
       seedCursor: () => ({}),
@@ -4089,7 +4103,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       logger,
       location: { kind: 'memory' },
       nowMs: () => now,
-      registry: createDefaultConnectorRegistry().register(fakeFeishuPlugin),
+      registry: createDefaultConnectorRegistry([fakeFeishuPlugin]),
       secretStore: new InMemoryConnectorSecretStore(),
       enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
     });

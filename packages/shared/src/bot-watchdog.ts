@@ -16,7 +16,7 @@ export type BotWatchdogWakePayload = {
   readonly lastActivitySummary?: string;
 };
 
-export type ParsedBotWatchdogWake = {
+type ParsedBotWatchdogWake = {
   readonly childSessionId: SessionId;
   readonly childTitle?: string;
   readonly userTurnId: string;

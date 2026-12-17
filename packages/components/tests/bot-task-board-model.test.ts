@@ -6,7 +6,6 @@ import {
   derivePrimaryBotId,
   findPrimaryWorkspaceBot,
   listSpecialistWorkspaceBots,
-  type BotCollabRequestDoc,
   type BotId,
   type MachineId,
   type SessionBotDiagnosticsResponse,
@@ -38,10 +37,7 @@ import {
   summarizeBotTaskBoardPullRequests,
   type BotUnreadTrackerMap,
 } from '../src/components/bot/bot-task-board-model';
-import {
-  collectGlobalNeedsYouItems,
-  extractActiveSessionIdFromPathname,
-} from '../src/components/bot/global-needs-you-toast';
+import { extractActiveSessionIdFromPathname } from '../src/inbox/sources/shared';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
 
 const machineId = 'machine-1' as MachineId;
@@ -1008,125 +1004,6 @@ describe('project board', () => {
     expect(trackers['spec-b']?.unreadCount).toBe(0);
   });
 
-  it('collects off-screen Bot decision cards and waiting tasks while suppressing the active session or owning Bot view', () => {
-    expect(extractActiveSessionIdFromPathname('/acme/sessions/sess-123')).toBe('sess-123');
-    expect(extractActiveSessionIdFromPathname('/acme/today')).toBeNull();
-
-    const primaryBotId = 'bot:primary:ws-1:user-1' as BotId;
-    const specialistBotId = 'bot:spec:user-1:release' as BotId;
-    const bots: WorkspaceBot[] = [
-      {
-        v: WORKSPACE_BOT_VERSION,
-        id: primaryBotId,
-        ownerUserId: 'user-1',
-        kind: 'primary',
-        visibility: 'workspace',
-        name: '塞尔达',
-        machineId,
-        activeSessionId: 'bot-primary' as SessionId,
-        createdAt: 100,
-        updatedAt: 100,
-        revision: 1,
-      },
-      {
-        v: WORKSPACE_BOT_VERSION,
-        id: specialistBotId,
-        ownerUserId: 'user-1',
-        kind: 'specialist',
-        visibility: 'private',
-        name: '发布助手',
-        machineId,
-        activeSessionId: 'bot-release' as SessionId,
-        createdAt: 200,
-        updatedAt: 200,
-        revision: 1,
-      },
-    ];
-    const primaryBot = session('bot-primary', {
-      bot: {
-        version: 1,
-        botId: primaryBotId,
-        pendingDecisionAt: 500,
-        pendingDecisionTitle: '发布分支已切好，是否推送 TestFlight？',
-      },
-      project: undefined,
-      lastMessageAt: 500,
-      lastReadAt: 200,
-    });
-    const specialistBot = session('bot-release', {
-      bot: { version: 1, botId: specialistBotId },
-      project: undefined,
-      lastMessageAt: 300,
-      lastReadAt: 300,
-    });
-    const waitingChild = session('child-1', {
-      title: '构建 iOS Release 包',
-      openedBySessionId: specialistBot.id as never,
-      awaitingUserSince: 600,
-    });
-    const standaloneFailed = session('solo-1', {
-      title: '修复登录回调',
-      lastMessageAt: 400,
-    });
-
-    const all = [primaryBot, specialistBot, waitingChild, standaloneFailed];
-    const childMap = buildChildSessionsByParent(all);
-    const liveStatuses = new Map<string, SessionStatus>([
-      [waitingChild.id, { type: 'requestPermission' }],
-    ]);
-
-    // On Today (no active session): all 3 items are visible (unsuppressed), newest first.
-    const onToday = collectGlobalNeedsYouItems({
-      sessions: all,
-      bots,
-      childSessionsByParent: childMap,
-      currentUserId: 'user-1',
-      liveSessionStatuses: liveStatuses,
-      sendStates: { [standaloneFailed.id]: 'failed' },
-      currentSessionId: null,
-    });
-    expect(
-      onToday.map((item) => [item.targetSessionId, item.kind, item.suppressedOnCurrentView])
-    ).toEqual([
-      [waitingChild.id, 'permission', false],
-      [primaryBot.id, 'decision', false],
-      [standaloneFailed.id, 'failed', false],
-    ]);
-    expect(onToday[0]?.botName).toBe('发布助手');
-    expect(onToday[1]?.botName).toBe('塞尔达');
-    expect(onToday[1]?.botId).toBe(primaryBotId);
-
-    // Inside specialistBot (by botId or activeSessionId): waitingChild is suppressed while primaryBot surfaces.
-    const inSpecialist = collectGlobalNeedsYouItems({
-      sessions: all,
-      bots,
-      childSessionsByParent: childMap,
-      currentUserId: 'user-1',
-      liveSessionStatuses: liveStatuses,
-      sendStates: { [standaloneFailed.id]: 'failed' },
-      currentSessionId: specialistBot.id,
-    });
-    expect(
-      inSpecialist.find((i) => i.targetSessionId === waitingChild.id)?.suppressedOnCurrentView
-    ).toBe(true);
-    expect(
-      inSpecialist.find((i) => i.targetSessionId === primaryBot.id)?.suppressedOnCurrentView
-    ).toBe(false);
-
-    // Once primaryBot is read past pendingDecisionAt, its decision card disappears cleanly.
-    const readPrimary = session('bot-primary', { ...primaryBot, lastReadAt: 500 });
-    const afterRead = collectGlobalNeedsYouItems({
-      sessions: [readPrimary, specialistBot, waitingChild, standaloneFailed],
-      bots,
-      childSessionsByParent: childMap,
-      currentUserId: 'user-1',
-      liveSessionStatuses: liveStatuses,
-      sendStates: {},
-      currentSessionId: null,
-    });
-    expect(afterRead.some((i) => i.targetSessionId === primaryBot.id)).toBe(false);
-  });
-
   it('extracts active session or Bot IDs from both /sessions and /bots routes (excluding /bots/new)', () => {
     expect(extractActiveSessionIdFromPathname('/my-ws/sessions/sess-123')).toBe('sess-123');
     expect(extractActiveSessionIdFromPathname('/my-ws/bots/bot-456')).toBe('bot-456');
@@ -1138,20 +1015,6 @@ describe('project board', () => {
     const botId = 'bot:primary:ws-1:user-1' as BotId;
     const oldSessionId = 'bot-sess-old' as SessionId;
     const newSessionId = 'bot-sess-new' as SessionId;
-
-    const botEntity: WorkspaceBot = {
-      v: WORKSPACE_BOT_VERSION,
-      id: botId,
-      ownerUserId: 'user-1',
-      kind: 'primary',
-      visibility: 'workspace',
-      name: 'Chief',
-      machineId,
-      activeSessionId: newSessionId,
-      createdAt: 100,
-      updatedAt: 500,
-      revision: 2,
-    };
 
     const newBotSession = session(newSessionId, {
       bot: { version: 1, botId },
@@ -1205,24 +1068,6 @@ describe('project board', () => {
         sendStates: {},
       })
     ).toBe(1);
-
-    const toastItems = collectGlobalNeedsYouItems({
-      sessions: allSessions,
-      bots: [botEntity],
-      botWorkItemsByBotId: { [botId]: botWorkItems },
-      childSessionsByParent: childMap,
-      currentUserId: 'user-1',
-      liveSessionStatuses: liveStatuses,
-      sendStates: {},
-      currentSessionId: null,
-    });
-    expect(toastItems).toHaveLength(1);
-    expect(toastItems[0]).toMatchObject({
-      targetSessionId: 'worker-survives-reset',
-      botId,
-      botSessionId: newSessionId,
-      botName: 'Chief',
-    });
   });
 
   it('surfaces trigger-originated standalone WorkItems with contextSessionId while keeping hidden trigger context sessions off the child list', () => {
@@ -1420,89 +1265,5 @@ describe('project board', () => {
         workspaceId: wsId,
       })
     ).toBeNull();
-
-    // Incoming pending & draft_ready requests surface in Global Needs You toast for owner only.
-    const aliceHomeSession = session('sess-alice-home', {
-      userId: 'alice',
-      bot: { version: 1, botId: alicePrimary.id },
-    });
-    const pendingReq: BotCollabRequestDoc = {
-      v: 1,
-      id: 'req-toast-1',
-      toBotId: alicePrimary.id,
-      toOwnerUserId: 'alice',
-      toBotName: alicePrimary.name,
-      fromUserId: 'bob',
-      fromUserName: 'Bob',
-      fromSessionId: 'sess-bob-home' as SessionId,
-      prompt: 'When is Android shipping?',
-      status: 'pending',
-      createdAt: 5000,
-      updatedAt: 5000,
-    };
-    const toastItemsForAlice = collectGlobalNeedsYouItems({
-      sessions: [aliceHomeSession],
-      bots: allBots,
-      botRequestsByBotId: { [alicePrimary.id]: { [pendingReq.id]: pendingReq } },
-      childSessionsByParent: new Map(),
-      currentUserId: 'alice',
-      liveSessionStatuses: new Map(),
-      sendStates: {},
-      currentSessionId: 'some-other-session',
-    });
-    expect(toastItemsForAlice).toHaveLength(1);
-    expect(toastItemsForAlice[0]).toMatchObject({
-      kind: 'collab_request',
-      botId: alicePrimary.id,
-      title: 'Bob: When is Android shipping?',
-      suppressedOnCurrentView: false,
-    });
-
-    const toastItemsForBob = collectGlobalNeedsYouItems({
-      sessions: [aliceHomeSession],
-      bots: allBots,
-      botRequestsByBotId: { [alicePrimary.id]: { [pendingReq.id]: pendingReq } },
-      childSessionsByParent: new Map(),
-      currentUserId: 'bob',
-      liveSessionStatuses: new Map(),
-      sendStates: {},
-      currentSessionId: 'some-other-session',
-    });
-    expect(toastItemsForBob).toHaveLength(0);
-
-    // When a stored request only carries a raw userId (no fromUserName), the toast resolves the
-    // human display name from workspace members instead of showing the raw userId.
-    const rawIdReq: BotCollabRequestDoc = {
-      v: 1,
-      id: 'req-toast-raw-id',
-      toBotId: alicePrimary.id,
-      toOwnerUserId: 'alice',
-      toBotName: alicePrimary.name,
-      fromUserId: 'js7eh193x69csvrcdrsd1qrh5984xqpv',
-      fromSessionId: 'sess-leon-home' as SessionId,
-      prompt: '你好',
-      status: 'pending',
-      createdAt: 6000,
-      updatedAt: 6000,
-    };
-    const toastWithResolvedMember = collectGlobalNeedsYouItems({
-      sessions: [aliceHomeSession],
-      bots: allBots,
-      botRequestsByBotId: { [alicePrimary.id]: { [rawIdReq.id]: rawIdReq } },
-      members: [
-        {
-          userId: 'js7eh193x69csvrcdrsd1qrh5984xqpv',
-          displayName: 'Leon',
-          email: 'leon@example.com',
-        },
-      ],
-      childSessionsByParent: new Map(),
-      currentUserId: 'alice',
-      liveSessionStatuses: new Map(),
-      sendStates: {},
-      currentSessionId: 'some-other-session',
-    });
-    expect(toastWithResolvedMember).toHaveLength(1);
-    expect(toastWithResolvedMember[0]?.title).toBe('Leon: 你好');
   });
 });

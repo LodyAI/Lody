@@ -168,7 +168,7 @@ const styles = stylex.create({
   },
 });
 
-export interface BotSettingViewProps {
+interface BotSettingViewProps {
   readonly hasBot: boolean;
   readonly initialName: string;
   readonly initialTone: string;

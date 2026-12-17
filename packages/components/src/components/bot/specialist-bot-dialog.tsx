@@ -856,7 +856,7 @@ const SPECIALIST_PRESETS: readonly SpecialistBotPreset[] = [
   },
 ];
 
-export interface SpecialistBotDialogProps {
+interface SpecialistBotDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (next: boolean) => void;
   readonly mode: 'create' | 'edit';

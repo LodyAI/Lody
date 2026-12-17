@@ -15,7 +15,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
 
-export type WorkspaceMemberDisplayLike = {
+type WorkspaceMemberDisplayLike = {
   readonly userId?: string | null;
   readonly displayName?: string | null;
   readonly name?: string | null;
@@ -41,7 +41,7 @@ export function resolveWorkspaceMemberDisplayName(
   return emailLocal || undefined;
 }
 
-export type DirectColleagueBotRequestMatch = {
+type DirectColleagueBotRequestMatch = {
   readonly targetBot: WorkspaceBot;
   readonly prompt: string;
   readonly originalText: string;

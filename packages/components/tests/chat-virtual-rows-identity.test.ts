@@ -7,11 +7,9 @@ import {
 } from '../src/lib/session-chat-search';
 import { buildChatVirtualRows, type ChatStreamItem } from '../src/components/ai-gui/view';
 import {
-  areBotAssistantVirtualRowsEqual,
   buildBotVirtualRows,
   buildBotUserReactionsByTurnId,
   resolveActiveBotStatus,
-  type BotAssistantVirtualRow,
 } from '../src/components/bot/bot-message-stream';
 import {
   collectStickyWorkGroups,
@@ -26,12 +24,10 @@ import {
 import {
   BOT_CARD_DISMISSED_ACTION_ID,
   BOT_CUSTOM_FEEDBACK_ACTION_ID,
-  buildLatestBotBubbleByTaskId,
   buildSupersededBotCardKeys,
   collectPendingBotDecisions,
   createBotActionCommandRegistry,
   formatBotBubbleKey,
-  resolveBotBubbleActions,
   resolveBotProactiveCard,
   streamItemsFromBotHistory,
 } from '../src/components/bot/bot-action-engine';
@@ -1141,87 +1137,6 @@ describe('coordinator conversation bubbles and search', () => {
       ['task-nopr', taskNoPrDirty],
     ]);
 
-    const earlierBubbleEntry: Extract<MessageContent, { type: 'bot_message' }> = {
-      type: 'bot_message',
-      id: 'b-earlier',
-      body: 'Started [T1](lody://session/task-pr)',
-      linkedSessionIds: ['task-pr' as SessionId],
-    };
-    const latestBubbleEntry: Extract<MessageContent, { type: 'bot_message' }> = {
-      type: 'bot_message',
-      id: 'b-latest',
-      body: 'Both tasks finished!',
-      linkedSessionIds: ['task-pr' as SessionId, 'task-nopr' as SessionId],
-      actions: [
-        {
-          id: 'agent-rebase-merge',
-          label: 'Rebase & merge #42',
-          tone: 'primary',
-          source: 'agent',
-          intent: {
-            kind: 'client_command',
-            command: 'github.pr_merge',
-            params: { sessionId: 'task-pr', method: 'rebase' },
-          },
-        },
-        {
-          id: 'agent-future-cmd',
-          label: 'Future deploy',
-          source: 'agent',
-          intent: {
-            kind: 'client_command',
-            command: 'deploy.rocket_ship',
-            params: {},
-          },
-        },
-        {
-          id: 'agent-e2e',
-          label: 'Run E2E suite',
-          source: 'agent',
-          intent: {
-            kind: 'bot_prompt',
-            prompt: 'Dispatch E2E role now',
-            mode: 'send',
-          },
-        },
-      ],
-    };
-
-    const items: ChatStreamItem[] = [
-      wrap(makeMessage('assistant:u1', 'assistant', [earlierBubbleEntry], true)),
-      wrap(makeMessage('assistant:u2', 'assistant', [latestBubbleEntry], true)),
-    ];
-    const latestByTask = buildLatestBotBubbleByTaskId(items);
-
-    expect(
-      resolveBotBubbleActions({
-        turnId: 'assistant:u1',
-        entry: earlierBubbleEntry,
-        tasksById: tasksMap,
-        latestBubbleByTaskId: latestByTask,
-        translate,
-      })
-    ).toEqual([]);
-
-    const resolvedInitial = resolveBotBubbleActions({
-      turnId: 'assistant:u2',
-      entry: latestBubbleEntry,
-      tasksById: tasksMap,
-      latestBubbleByTaskId: latestByTask,
-      translate,
-      maxActions: 6,
-    });
-    expect(
-      resolvedInitial.map((a) => ({ id: a.spec.id, label: a.displayLabel, state: a.liveState }))
-    ).toEqual([
-      { id: 'agent-rebase-merge', label: 'Rebase & merge #42', state: 'ready' },
-      { id: 'agent-e2e', label: 'Run E2E suite', state: 'ready' },
-      { id: 'rule:pr-open:task-pr', label: 'View #42', state: 'ready' },
-      { id: 'rule:pr-create:task-nopr', label: 'Create PR (T2)', state: 'ready' },
-      { id: 'rule:task-accept:task-pr', label: 'Accept T1', state: 'ready' },
-      { id: 'rule:task-accept:task-nopr', label: 'Accept T2', state: 'ready' },
-    ]);
-
     const tasksAfterLiveWorldChanges = new Map<string, BotTaskBoardRow>([
       [
         'task-pr',
@@ -1249,32 +1164,6 @@ describe('coordinator conversation bubbles and search', () => {
       ],
     ]);
 
-    const resolvedAfterWorldUpdate = resolveBotBubbleActions({
-      turnId: 'assistant:u2',
-      entry: {
-        ...latestBubbleEntry,
-        actionResolutions: {
-          'agent-e2e': { status: 'executed', resolvedAt: 2000 },
-        },
-      },
-      tasksById: tasksAfterLiveWorldChanges,
-      latestBubbleByTaskId: latestByTask,
-      translate,
-      maxActions: 6,
-    });
-    expect(resolvedAfterWorldUpdate.slice(0, 2)).toEqual([
-      expect.objectContaining({
-        spec: expect.objectContaining({ id: 'agent-rebase-merge' }),
-        liveState: 'completed',
-        displayLabel: '#42 merged',
-      }),
-      expect.objectContaining({
-        spec: expect.objectContaining({ id: 'agent-e2e' }),
-        liveState: 'completed',
-        displayLabel: 'Run E2E suite',
-      }),
-    ]);
-
     const registry = createBotActionCommandRegistry();
     const calls: string[] = [];
     registry.register('preview.open_sim', async (params) => {
@@ -1290,7 +1179,17 @@ describe('coordinator conversation bubbles and search', () => {
         turnId: 'assistant:u2',
         bubbleId: 'b-latest',
         bubbleBody: 'Done',
-        action: latestBubbleEntry.actions![0]!,
+        action: {
+          id: 'agent-rebase-merge',
+          label: 'Rebase & merge #42',
+          tone: 'primary',
+          source: 'agent',
+          intent: {
+            kind: 'client_command',
+            command: 'github.pr_merge',
+            params: { sessionId: 'task-pr', method: 'rebase' },
+          },
+        },
         tasks: tasksMap,
       }
     );
@@ -1445,23 +1344,6 @@ describe('coordinator conversation bubbles and search', () => {
       ],
     });
 
-    const turnB = wrap(
-      makeMessage(
-        'assistant:card-turn',
-        'assistant',
-        [plainBubbleEntry, updatedCardEntry, cardOnlyEntry],
-        true
-      )
-    );
-    const rowsB = buildBotVirtualRows({
-      items: [turnB],
-    });
-    const cardRowA = rowsA[2] as BotAssistantVirtualRow;
-    const cardRowB = rowsB[2] as BotAssistantVirtualRow;
-    expect(areBotAssistantVirtualRowsEqual({ ...cardRowB, item: cardRowA.item }, cardRowA)).toBe(
-      false
-    );
-
     const streamWithFollowupUser: ChatStreamItem[] = [
       turnA,
       wrap(
@@ -1612,66 +1494,6 @@ describe('coordinator conversation bubbles and search', () => {
     });
     expect(groupedResolvedCard?.linkedTasks).toHaveLength(1);
     expect(groupedResolvedCard?.linkedTasks[0]?.workItemId).toBe('wi-impl');
-
-    const multiPrBubble: Extract<MessageContent, { type: 'bot_message' }> = {
-      type: 'bot_message',
-      id: 'b-multi-pr-rules',
-      body: '请查看跨仓进展 [T4](lody://session/wi-impl)',
-      linkedSessionIds: ['wi-impl' as SessionId],
-    };
-    const multiPrStream = [
-      wrap(makeMessage('assistant:multi-pr', 'assistant', [multiPrBubble], true)),
-    ];
-    const multiPrActions = resolveBotBubbleActions({
-      turnId: 'assistant:multi-pr',
-      entry: multiPrBubble,
-      tasksById: groupedTasks,
-      latestBubbleByTaskId: buildLatestBotBubbleByTaskId(multiPrStream),
-      translate,
-      maxActions: 6,
-    });
-    expect(multiPrActions.map((a) => ({ label: a.displayLabel, intent: a.spec.intent }))).toEqual([
-      {
-        label: 'Merge acp-pi #18',
-        intent: {
-          kind: 'client_command',
-          command: 'github.pr_merge',
-          params: { sessionId: 'wi-impl', prUrl: prSubmodule.url, method: 'squash' },
-        },
-      },
-      {
-        label: 'View acp-pi #18',
-        intent: {
-          kind: 'client_command',
-          command: 'panel.open',
-          params: { target: 'pr', sessionId: 'wi-impl', url: prSubmodule.url },
-        },
-      },
-      {
-        label: 'Mark lody #99 ready',
-        intent: {
-          kind: 'client_command',
-          command: 'github.pr_ready',
-          params: { sessionId: 'wi-review', prUrl: prMainRepo.url },
-        },
-      },
-      {
-        label: 'View lody #99',
-        intent: {
-          kind: 'client_command',
-          command: 'panel.open',
-          params: { target: 'pr', sessionId: 'wi-review', url: prMainRepo.url },
-        },
-      },
-      {
-        label: 'Accept T4',
-        intent: {
-          kind: 'client_command',
-          command: 'task.accept',
-          params: { sessionId: 'wi-impl', sessionIds: ['wi-impl', 'wi-review'] },
-        },
-      },
-    ]);
 
     const groupedCardStream = [
       wrap(makeMessage('assistant:grouped-card-turn', 'assistant', [multiMemberCardEntry], true)),
@@ -2218,10 +2040,6 @@ describe('Sticky work-group summary resolution', () => {
         openedBySearch[0].content.kind === 'bot_read_group_header' &&
         openedBySearch[0].content.expanded
     ).toBe(true);
-
-    const collapsedHeader = collapsed[0] as BotAssistantVirtualRow;
-    const expandedHeader = expanded[0] as BotAssistantVirtualRow;
-    expect(areBotAssistantVirtualRowsEqual(collapsedHeader, expandedHeader)).toBe(false);
 
     resetBotReadBubblesCacheForTest();
     expect(readBotReadBubbleKeys('bot-session-1').size).toBe(0);

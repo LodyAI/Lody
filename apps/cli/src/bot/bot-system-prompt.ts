@@ -14,13 +14,13 @@ import botChannelSystemPrompt from './bot-channel-system-prompt.md?raw';
 export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
 
 /** Lean headless protocol for background trigger contexts (`contextKind: 'trigger'`). */
-export const BOT_TRIGGER_SYSTEM_PROMPT = botTriggerSystemPrompt.trimEnd();
+const BOT_TRIGGER_SYSTEM_PROMPT = botTriggerSystemPrompt.trimEnd();
 
 /** Isolated one-shot protocol for owner-approved cross-member collaboration requests (`contextKind: 'collab_request'`). */
-export const BOT_COLLAB_REQUEST_SYSTEM_PROMPT = botCollabRequestSystemPrompt.trimEnd();
+const BOT_COLLAB_REQUEST_SYSTEM_PROMPT = botCollabRequestSystemPrompt.trimEnd();
 
 /** Persistent bidirectional protocol for external IM channel conversations (`contextKind: 'channel'`). */
-export const BOT_CHANNEL_SYSTEM_PROMPT = botChannelSystemPrompt.trimEnd();
+const BOT_CHANNEL_SYSTEM_PROMPT = botChannelSystemPrompt.trimEnd();
 
 /**
  * Builds the ACP client system prompt for a Bot conversation, or returns

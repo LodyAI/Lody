@@ -10,11 +10,9 @@ import {
   type BotCollabRequestNoticeMeta,
   type BotTriggerReceiptMeta,
   type BotTriggerWakeHeader,
-  type ClientToServer,
   type MessageContent,
   type ScheduleEditProposalMeta,
   type ScheduleProposalMeta,
-  type SessionFilePayload,
   type SessionHistoryParsed,
   type SessionId,
 } from '@lody/shared';
@@ -87,7 +85,6 @@ import {
   ImageGroupBubble,
   ImagePreviewDialog,
   MarkdownBlock,
-  SessionChatActionContext,
   SessionFileGroup,
   SessionImagePreviewContext,
   SystemNoticeView,
@@ -130,7 +127,6 @@ import { themeColors } from '../../style/theme-colors.stylex';
 import { themeDuration, themeEasing } from '../../style/theme-scale.stylex';
 import { BotProactiveCard } from './bot-action-bar';
 import {
-  buildLatestBotBubbleByTaskId,
   buildSupersededBotCardKeys,
   formatBotBubbleKey,
   resolveBotProactiveCard,
@@ -270,7 +266,7 @@ export type BotAssistantRowContent =
       itemIndex: number;
     };
 
-export type BotAssistantVirtualRow = {
+type BotAssistantVirtualRow = {
   type: 'assistant';
   key: string;
   messageIndex: number;
@@ -448,43 +444,6 @@ function foldReadCoordinatorRows(
  * trigger banners, dispatched task lists, explicit `bot_message`
  * bubbles/cards, and `system_notice` rows are emitted.
  */
-export function areBotAssistantVirtualRowsEqual(
-  left: BotAssistantVirtualRow,
-  right: BotAssistantVirtualRow
-): boolean {
-  if (
-    left.key !== right.key ||
-    left.item !== right.item ||
-    left.messageIndex !== right.messageIndex ||
-    left.content.kind !== right.content.kind
-  ) {
-    return false;
-  }
-  if (left.content.kind === 'bot_bubble' && right.content.kind === 'bot_bubble') {
-    return (
-      left.content.itemIndex === right.content.itemIndex &&
-      left.content.entry === right.content.entry
-    );
-  }
-  if (left.content.kind === 'bot_card' && right.content.kind === 'bot_card') {
-    return (
-      left.content.itemIndex === right.content.itemIndex &&
-      left.content.entry === right.content.entry
-    );
-  }
-  if (
-    left.content.kind === 'bot_read_group_header' &&
-    right.content.kind === 'bot_read_group_header'
-  ) {
-    return (
-      left.content.expanded === right.content.expanded &&
-      left.content.count === right.content.count &&
-      left.content.groupKey === right.content.groupKey
-    );
-  }
-  return false;
-}
-
 export function buildBotVirtualRows({
   items,
   activeSearchBlockId,
@@ -759,9 +718,6 @@ export function resolveActiveBotStatus({
   return null;
 }
 
-const CoordinatorStreamLatestBubbleContext = createContext<ReadonlyMap<string, string> | undefined>(
-  undefined
-);
 const CoordinatorSupersededCardsContext = createContext<ReadonlySet<string> | undefined>(undefined);
 export const BotUserReactionsContext = createContext<
   ReadonlyMap<string, BotUserReaction> | undefined
@@ -1617,8 +1573,6 @@ function BotProactiveCardRow({
         card={resolvedCard}
         hasBubbleBody={hasBubbleBody}
         superseded={isSuperseded}
-        onOpenTask={coordinator?.openTask}
-        onOpenPr={coordinator?.openPr}
         onCustomReply={
           coordinator?.onReplyToBubble
             ? () =>
@@ -2202,7 +2156,7 @@ export interface BotMessageStreamHandle {
   isAtBottom: () => boolean;
 }
 
-export interface BotMessageStreamProps {
+interface BotMessageStreamProps {
   sessionId: SessionId;
   /** Optional scroller key (e.g. thread sub-stream ID) distinct from the Bot's sessionId. */
   streamKey?: SessionId;
@@ -2213,7 +2167,6 @@ export interface BotMessageStreamProps {
   localUserMessages?: readonly { id: string; content: ReactNode }[];
   trailingContent?: ReactNode;
   emptyState?: ReactNode;
-  user?: SessionChatUser;
   showSenderIdentity?: boolean;
   agentActivityLabel?: string | null;
   agentActivityTone?: AgentActivityTone;
@@ -2221,14 +2174,8 @@ export interface BotMessageStreamProps {
   className?: string;
   xstyle?: stylex.StyleXStyles;
   showScrollToLatest?: boolean;
-  sendMessage?: (message: ClientToServer) => void;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
-  onFilePathClick?: (filePath: string, options?: { pathKind: 'canonical' }) => void;
-  onOpenHtmlFile?: (file: SessionFilePayload) => boolean;
-  onOpenFileAttachment?: (file: SessionFilePayload, sessionId: SessionId) => boolean;
-  onAtBottomChange?: (atBottom: boolean) => void;
   onVisibleTurnRangeChange?: (range: VisibleTurnRange) => void;
-  suppressStickyAutoScrollRef?: React.RefObject<boolean>;
 }
 
 /**
@@ -2249,7 +2196,6 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       localUserMessages,
       trailingContent,
       emptyState,
-      user,
       showSenderIdentity = false,
       agentActivityLabel = null,
       agentActivityTone = 'primary',
@@ -2257,14 +2203,8 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       className,
       xstyle,
       showScrollToLatest = true,
-      sendMessage,
       onNavigateSession,
-      onFilePathClick,
-      onOpenHtmlFile,
-      onOpenFileAttachment,
-      onAtBottomChange,
       onVisibleTurnRangeChange,
-      suppressStickyAutoScrollRef,
     },
     ref
   ) {
@@ -2304,10 +2244,6 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       [hasChildAttentionCards, trailingContent]
     );
 
-    const latestCoordinatorBubbleByTaskId = useMemo(
-      () => buildLatestBotBubbleByTaskId(items),
-      [items]
-    );
     const supersededCoordinatorCardKeys = useMemo(
       () =>
         buildSupersededBotCardKeys({
@@ -2457,15 +2393,6 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       }),
       []
     );
-    const chatActionContextValue = useMemo(
-      () => ({
-        openLocalFile: onFilePathClick,
-        ...(sendMessage ? { sendMessage } : {}),
-        ...(onOpenHtmlFile ? { openHtmlFile: onOpenHtmlFile } : {}),
-        ...(onOpenFileAttachment ? { openFileAttachment: onOpenFileAttachment } : {}),
-      }),
-      [onFilePathClick, onOpenFileAttachment, onOpenHtmlFile, sendMessage]
-    );
 
     const scrollToBottom = useCallback(() => {
       listRef.current?.scrollToBottom();
@@ -2518,14 +2445,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       [scrollToBlock, scrollToBottom, scrollToMessage]
     );
 
-    const handleAtBottomChange = useCallback(
-      (atBottom: boolean) => {
-        isAtBottomRef.current = atBottom;
-        setHasContentBelow(!atBottom);
-        onAtBottomChange?.(atBottom);
-      },
-      [onAtBottomChange]
-    );
+    const handleAtBottomChange = useCallback((atBottom: boolean) => {
+      isAtBottomRef.current = atBottom;
+      setHasContentBelow(!atBottom);
+    }, []);
 
     const handleScroll = useCallback(
       (offset: number) => {
@@ -2556,31 +2479,29 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     const hasOnlyEmptyItem = items.length === 1 && items[0]?.type === 'empty';
     if ((!items.length || hasOnlyEmptyItem) && !localUserMessages?.length) {
       return (
-        <SessionChatActionContext.Provider value={chatActionContextValue}>
-          <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
-            <ContainerQueryProvider
-              ref={scrollRootRef}
-              {...withClassName(stylex.props(styles.streamRoot, xstyle), className)}
+        <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+          <ContainerQueryProvider
+            ref={scrollRootRef}
+            {...withClassName(stylex.props(styles.streamRoot, xstyle), className)}
+          >
+            <div
+              {...stylex.props(styles.emptyStreamScroll)}
+              data-window-session-stream-ready={initialWindowReady ? sessionId : undefined}
             >
-              <div
-                {...stylex.props(styles.emptyStreamScroll)}
-                data-window-session-stream-ready={initialWindowReady ? sessionId : undefined}
-              >
-                {emptyState ?? null}
-                {activeCoordinatorStatus ? (
-                  <CoordinatorWorkingRow
-                    label={activeCoordinatorStatus.label}
-                    tone={activeCoordinatorStatus.tone}
-                    conversationFontSize={conversationFontSize}
-                  />
-                ) : null}
-                {effectiveTrailingContent ? (
-                  <ConversationColumn>{effectiveTrailingContent}</ConversationColumn>
-                ) : null}
-              </div>
-            </ContainerQueryProvider>
-          </SessionImagePreviewContext.Provider>
-        </SessionChatActionContext.Provider>
+              {emptyState ?? null}
+              {activeCoordinatorStatus ? (
+                <CoordinatorWorkingRow
+                  label={activeCoordinatorStatus.label}
+                  tone={activeCoordinatorStatus.tone}
+                  conversationFontSize={conversationFontSize}
+                />
+              ) : null}
+              {effectiveTrailingContent ? (
+                <ConversationColumn>{effectiveTrailingContent}</ConversationColumn>
+              ) : null}
+            </div>
+          </ContainerQueryProvider>
+        </SessionImagePreviewContext.Provider>
       );
     }
 
@@ -2615,7 +2536,6 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                 <BotUserMessageRow
                   message={msg}
                   sessionId={sessionId}
-                  user={user}
                   showSenderIdentity={showSenderIdentity}
                   conversationFontSize={conversationFontSize}
                   onNavigateSession={onNavigateSession}
@@ -2659,7 +2579,6 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
               onToggleRead={handleBubbleToggleRead}
               fallbackTimestamp={row.item.message.timestamp}
               sessionId={sessionId}
-              onFilePathClick={onFilePathClick}
               conversationFontSize={conversationFontSize}
             />
           ) : content.kind === 'bot_read_group_header' ? (
@@ -2722,85 +2641,76 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     );
 
     return (
-      <CoordinatorStreamLatestBubbleContext.Provider value={latestCoordinatorBubbleByTaskId}>
-        <CoordinatorSupersededCardsContext.Provider value={supersededCoordinatorCardKeys}>
-          <BotUserReactionsContext.Provider value={coordinatorUserReactions}>
-            <SessionChatActionContext.Provider value={chatActionContextValue}>
-              <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
-                <ContainerQueryProvider
-                  ref={scrollRootRef}
-                  {...withClassName(stylex.props(styles.streamRoot, xstyle), className)}
-                >
-                  <EngineConversationScroller
-                    sessionId={scrollerSessionId}
-                    rows={rowElements}
-                    rowMeta={engineRowMeta}
-                    item={BotVirtualRowShell}
-                    initialWindowReady={initialWindowReady}
-                    hidden={!isVisible}
-                    entryAnchor={entryAnchor}
-                    suppressAutoScrollRef={suppressStickyAutoScrollRef}
-                    onAtBottomChange={handleAtBottomChange}
-                    onScroll={handleScroll}
-                    onStateChange={handleStateChange}
-                    layoutKey={String(conversationFontSize)}
-                    viewportClassName={cn(
-                      'chat-scrollbar',
-                      stylex.props(styles.conversationViewport).className
-                    )}
-                    viewportStyle={CONVERSATION_VIEWPORT_STYLE}
-                    bufferSize={CONVERSATION_OVERSCAN}
-                    handleRef={listRef}
-                  />
-                  {!isMobile && isScrolledFromTop ? (
-                    <div {...stylex.props(styles.topFade)} />
-                  ) : null}
-                  {!isMobile && hasContentBelow ? (
-                    <div {...stylex.props(styles.bottomFade)} />
-                  ) : null}
-                  {showScrollToLatest && hasContentBelow ? (
-                    <div {...stylex.props(styles.scrollToLatestWrap)}>
-                      <ConversationColumn
-                        className={stylex.props(styles.scrollToLatestInner).className}
-                      >
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="small"
-                          xstyle={[
-                            styles.scrollToLatestBtn,
-                            resolvedTheme === 'dark' && styles.scrollToLatestDark,
-                          ]}
-                          onClick={scrollToBottom}
-                          aria-label={t('sessions.scrollToLatest')}
-                        >
-                          {isWorking ? (
-                            <Spinner size="small" aria-hidden="true" />
-                          ) : (
-                            <ArrowDown {...stylex.props(styles.scrollIcon)} aria-hidden="true" />
-                          )}
-                        </Button>
-                      </ConversationColumn>
-                    </div>
-                  ) : null}
-                  <ImagePreviewDialog
-                    open={
-                      findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
-                    }
-                    onOpenChange={(open) => {
-                      if (!open) setActiveImageKey(null);
-                    }}
-                    activeImageKey={activeImageKey}
-                    onActiveImageKeyChange={setActiveImageKey}
-                    entries={activeGalleryEntries}
-                    portalAnchorRef={scrollRootRef}
-                  />
-                </ContainerQueryProvider>
-              </SessionImagePreviewContext.Provider>
-            </SessionChatActionContext.Provider>
-          </BotUserReactionsContext.Provider>
-        </CoordinatorSupersededCardsContext.Provider>
-      </CoordinatorStreamLatestBubbleContext.Provider>
+      <CoordinatorSupersededCardsContext.Provider value={supersededCoordinatorCardKeys}>
+        <BotUserReactionsContext.Provider value={coordinatorUserReactions}>
+          <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+            <ContainerQueryProvider
+              ref={scrollRootRef}
+              {...withClassName(stylex.props(styles.streamRoot, xstyle), className)}
+            >
+              <EngineConversationScroller
+                sessionId={scrollerSessionId}
+                rows={rowElements}
+                rowMeta={engineRowMeta}
+                item={BotVirtualRowShell}
+                initialWindowReady={initialWindowReady}
+                hidden={!isVisible}
+                entryAnchor={entryAnchor}
+                onAtBottomChange={handleAtBottomChange}
+                onScroll={handleScroll}
+                onStateChange={handleStateChange}
+                layoutKey={String(conversationFontSize)}
+                viewportClassName={cn(
+                  'chat-scrollbar',
+                  stylex.props(styles.conversationViewport).className
+                )}
+                viewportStyle={CONVERSATION_VIEWPORT_STYLE}
+                bufferSize={CONVERSATION_OVERSCAN}
+                handleRef={listRef}
+              />
+              {!isMobile && isScrolledFromTop ? <div {...stylex.props(styles.topFade)} /> : null}
+              {!isMobile && hasContentBelow ? <div {...stylex.props(styles.bottomFade)} /> : null}
+              {showScrollToLatest && hasContentBelow ? (
+                <div {...stylex.props(styles.scrollToLatestWrap)}>
+                  <ConversationColumn
+                    className={stylex.props(styles.scrollToLatestInner).className}
+                  >
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="small"
+                      xstyle={[
+                        styles.scrollToLatestBtn,
+                        resolvedTheme === 'dark' && styles.scrollToLatestDark,
+                      ]}
+                      onClick={scrollToBottom}
+                      aria-label={t('sessions.scrollToLatest')}
+                    >
+                      {isWorking ? (
+                        <Spinner size="small" aria-hidden="true" />
+                      ) : (
+                        <ArrowDown {...stylex.props(styles.scrollIcon)} aria-hidden="true" />
+                      )}
+                    </Button>
+                  </ConversationColumn>
+                </div>
+              ) : null}
+              <ImagePreviewDialog
+                open={
+                  findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
+                }
+                onOpenChange={(open) => {
+                  if (!open) setActiveImageKey(null);
+                }}
+                activeImageKey={activeImageKey}
+                onActiveImageKeyChange={setActiveImageKey}
+                entries={activeGalleryEntries}
+                portalAnchorRef={scrollRootRef}
+              />
+            </ContainerQueryProvider>
+          </SessionImagePreviewContext.Provider>
+        </BotUserReactionsContext.Provider>
+      </CoordinatorSupersededCardsContext.Provider>
     );
   }
 );

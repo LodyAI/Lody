@@ -161,7 +161,7 @@ function collectTurnLinkedSessionIds(
   return out;
 }
 
-export async function readAnchorSnapshotFromHistory(
+async function readAnchorSnapshotFromHistory(
   history: SessionHistoryReader,
   anchor: BotAnchorRef
 ): Promise<{ author: 'user' | 'bot'; text: string; linkedSessionIds: SessionId[] } | null> {

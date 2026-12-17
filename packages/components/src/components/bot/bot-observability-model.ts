@@ -12,7 +12,6 @@ import {
   type BotCardKind,
   type BotCollaborationMode,
   type BotDiagnosticsCursorEntry,
-  type BotDiagnosticsOperationEntry,
   type BotDiagnosticsWaitEntry,
   type BotExternalRef,
   type LodyPresenceStateMap,
@@ -25,7 +24,7 @@ import {
 import { BOT_CUSTOM_FEEDBACK_ACTION_ID, formatBotBubbleKey } from './bot-action-engine';
 import type { BotTaskBoardBucket, BotTaskBoardRow } from './bot-task-board-model';
 
-export const OBSERVABILITY_DEBOUNCE_WINDOW_MS = 4_000;
+const OBSERVABILITY_DEBOUNCE_WINDOW_MS = 4_000;
 
 export type ObservabilityTopologyNodeId =
   | 'human'
@@ -46,9 +45,9 @@ export type ObservabilityTopologyEdgeId =
 
 export type ObservabilityEventLayer = 'coordinator' | 'squads' | 'cards' | 'cursor' | 'wake_gate';
 
-export type ObservabilityEventSeverity = 'normal' | 'highlight' | 'warning' | 'error';
+type ObservabilityEventSeverity = 'normal' | 'highlight' | 'warning' | 'error';
 
-export type BotTraceEventKind =
+type BotTraceEventKind =
   | 'user_turn'
   | 'bot_bubble'
   | 'dispatch_tool'
@@ -80,7 +79,7 @@ export type BotTraceEvent = {
   readonly activeEdges: readonly ObservabilityTopologyEdgeId[];
 };
 
-export type BotObservabilityCardSnapshotCheck = {
+type BotObservabilityCardSnapshotCheck = {
   readonly sessionId: string;
   readonly sessionTitle: string;
   readonly frozenTurnId: string;
@@ -88,14 +87,14 @@ export type BotObservabilityCardSnapshotCheck = {
   readonly diverged: boolean;
 };
 
-export type BotObservabilityCardVerdict =
+type BotObservabilityCardVerdict =
   | 'open'
   | 'chosen'
   | 'dismissed'
   | 'superseded_by_child'
   | 'superseded_by_stream';
 
-export type BotObservabilityCardAudit = {
+type BotObservabilityCardAudit = {
   readonly key: string;
   readonly turnId: string;
   readonly bubbleId: string;
@@ -111,14 +110,14 @@ export type BotObservabilityCardAudit = {
   readonly snapshotChecks: readonly BotObservabilityCardSnapshotCheck[];
 };
 
-export type BotObservabilityCursorStatus =
+type BotObservabilityCursorStatus =
   | 'synced'
   | 'pending_turn_delta'
   | 'pending_pr_delta'
   | 'unseeded'
   | 'unknown';
 
-export type BotObservabilityCursorAudit = {
+type BotObservabilityCursorAudit = {
   readonly sessionId: string;
   readonly sessionTitle: string;
   readonly workItemId: string;
@@ -133,7 +132,7 @@ export type BotObservabilityCursorAudit = {
   readonly status: BotObservabilityCursorStatus;
 };
 
-export type BotObservabilityGateVerdict =
+type BotObservabilityGateVerdict =
   | 'pass_ready'
   | 'suppressed_focus'
   | 'suppressed_debounce'
@@ -142,7 +141,7 @@ export type BotObservabilityGateVerdict =
   | 'failed'
   | 'inactive';
 
-export type BotObservabilityWatchAudit = {
+type BotObservabilityWatchAudit = {
   readonly id: string;
   readonly reason: string;
   readonly program?: string;
@@ -160,7 +159,7 @@ export type BotObservabilityWatchAudit = {
   readonly continuationReason?: string;
 };
 
-export type BotObservabilityWorkItemAudit = {
+type BotObservabilityWorkItemAudit = {
   readonly workItemId: string;
   readonly taskNumber: number | null;
   readonly title: string;
@@ -207,7 +206,6 @@ export type BotObservabilitySnapshot = {
     readonly deltaText: string;
     readonly updatedAt: number;
   };
-  readonly operations: readonly BotDiagnosticsOperationEntry[];
   readonly watches: readonly BotObservabilityWatchAudit[];
   readonly events: readonly BotTraceEvent[];
 };
@@ -291,14 +289,6 @@ export function buildBotObservabilitySnapshot(args: {
   presenceStates?: LodyPresenceStateMap | null;
   supersededCardKeys?: ReadonlySet<string>;
   diagnostics?: SessionBotDiagnosticsResponse | null;
-  fallbackWaits?: ReadonlyArray<{
-    id: string;
-    reason?: string;
-    state: string;
-    nextCheckAt: number;
-    expiresAt?: number;
-    continuation?: { state: string; reason?: string };
-  }>;
   nowMs?: number;
 }): BotObservabilitySnapshot {
   const nowMs = args.nowMs ?? Date.now();
@@ -927,18 +917,7 @@ export function buildBotObservabilitySnapshot(args: {
     }
   }
 
-  const rawWaits: readonly BotDiagnosticsWaitEntry[] =
-    args.diagnostics?.waits ??
-    (args.fallbackWaits ?? []).map((w) => ({
-      id: w.id,
-      reason: w.reason,
-      state: w.state,
-      checks: 0,
-      consecutiveErrors: 0,
-      nextCheckAt: w.nextCheckAt,
-      expiresAt: w.expiresAt,
-      continuation: w.continuation,
-    }));
+  const rawWaits: readonly BotDiagnosticsWaitEntry[] = args.diagnostics?.waits ?? [];
 
   const remainingDebounceMs =
     shortestChildQuietMs !== null && shortestChildQuietMs < OBSERVABILITY_DEBOUNCE_WINDOW_MS
@@ -1086,7 +1065,6 @@ export function buildBotObservabilitySnapshot(args: {
     cards: [...cards].reverse(),
     cursorAudits,
     lastTurnDelta: args.diagnostics?.lastTurnDelta,
-    operations: args.diagnostics?.operations ?? [],
     watches,
     events,
   };

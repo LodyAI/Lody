@@ -27,12 +27,9 @@ import {
   BotConnectionGroupSummarySchema,
   BotConnectionPendingPairingSchema,
   BotConnectionRuntimeStatusSchema,
-} from './bot-connectors';
-import {
-  BotConnectorStatusSummarySchema,
-  BotTriggerActionSchema,
   ConnectorPluginIdSchema,
-} from './bot-triggers';
+} from './bot-connectors';
+import { BotConnectorStatusSummarySchema, BotTriggerActionSchema } from './bot-triggers';
 import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
@@ -84,7 +81,7 @@ const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
 );
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
-export const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
+const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
 export const MachineIdSchema = z.string();
 export const WorkspaceIdSchema = z.string();
 export const AgentConfigIdSchema = z.string();

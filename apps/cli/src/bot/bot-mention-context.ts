@@ -18,7 +18,7 @@ import { readWorkspaceBotByIdFromRepo, resolveSessionBotIdFromRepo } from './bot
 const MAX_MENTIONED_BOTS = 8;
 const BOT_MENTION_TOKEN_RE = /\[Bot:\s*([^\]]+?)\s*\(botId:\s*([^\s)]+)\)\]/g;
 
-export interface ExtractedBotMentionRef {
+interface ExtractedBotMentionRef {
   readonly botId: BotId;
   readonly label?: string;
 }
@@ -33,7 +33,7 @@ const sanitizeInline = (raw: string, maxChars = 160): string => {
  * `kind: 'bot'` spans first, with a fallback scan for `[Bot: <label> (botId: <id>)]`
  * tokens so edited or replayed turns without spans still resolve cleanly.
  */
-export function extractBotMentionRefsFromInputBlocks(
+function extractBotMentionRefsFromInputBlocks(
   inputBlocks: readonly SessionInputBlock[],
   authoredInputBlocks?: readonly SessionInputBlock[]
 ): ExtractedBotMentionRef[] {

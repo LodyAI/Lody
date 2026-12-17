@@ -7,7 +7,7 @@ export type BotBubbleMoodSource = Pick<
   'body' | 'card' | 'actions'
 >;
 
-export type BotAvatarSeedMessage = Pick<
+type BotAvatarSeedMessage = Pick<
   SessionHistoryParsed,
   'id' | 'role' | 'items' | 'finished' | 'endedAt'
 >;
@@ -23,9 +23,6 @@ const CONFUSED_PATTERN =
 
 const HAPPY_PATTERN =
   /已完成|完成了|搞定|已合并|合并完成|已修复|修复完成|全部通过|测试通过|验证通过|检查通过|已就绪|可预览|可以预览|可离线试玩|已创建\s*PR|PR\s*已开|顺利|没问题|🎉|✅|all\s+tests\s+pass|merged\s+successfully|verified|ready\s+for\s+preview|ready\s+for\s+review|fixed\s+and|shipped/i;
-
-const THINKING_PATTERN =
-  /正在|排查|分析|检查|审阅|审查|派发|交给|接手|跟进|初始化|计划|方案|先看|定位|追查|梳理|汇总|investigat|analyz|dispatch|checking|reviewing|looking\s+into/i;
 
 const POSITIVE_COMPLETION_COMMANDS = new Set([
   'github.pr_merge',
@@ -71,10 +68,6 @@ export function inferBotBubbleMood(entry: BotBubbleMoodSource): BotAvatarMood {
   );
   if (HAPPY_PATTERN.test(combined) || hasCompletionAction) {
     return 'happy';
-  }
-
-  if (THINKING_PATTERN.test(combined)) {
-    return 'thinking';
   }
 
   return 'thinking';

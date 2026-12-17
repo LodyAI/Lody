@@ -3,17 +3,13 @@ import {
   BotConnectionConfigSchema,
   BotConnectionSecretInputSchema,
   BotConnectionUpsertPayloadSchema,
-  CONNECTOR_PLUGIN_IDS,
   ConnectorPluginIdSchema,
   type ConnectorCapability,
   type ConnectorPluginId,
 } from './bot-connectors';
 import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 
-export { CONNECTOR_PLUGIN_IDS, ConnectorPluginIdSchema, type ConnectorPluginId };
-
-export type ConnectorPluginCategory = 'builtin' | 'code' | 'project' | 'communication' | 'mail';
-export type ConnectorAuthStatus = 'builtin' | 'connected' | 'local_cli' | 'needs_auth';
+type ConnectorPluginCategory = 'builtin' | 'code' | 'project' | 'communication' | 'mail';
 export type ConnectorDeliveryMode = 'poll' | 'push' | 'hybrid';
 
 export interface ConnectorPluginManifest {
@@ -72,7 +68,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     category: 'builtin',
     deliveryMode: 'push',
     capabilities: ['trigger'],
-    status: 'available',
+    status: 'coming_soon',
     authKind: 'none',
     titleKey: 'bot.triggers.plugins.webhook.title',
     defaultTitle: 'Webhook',
@@ -130,7 +126,7 @@ export const GITHUB_TRIGGER_EVENT_KINDS = [
 export const GitHubTriggerEventKindSchema = z.enum(GITHUB_TRIGGER_EVENT_KINDS);
 export type GitHubTriggerEventKind = z.infer<typeof GitHubTriggerEventKindSchema>;
 
-export const GitHubRepoFullNameSchema = z
+const GitHubRepoFullNameSchema = z
   .string()
   .trim()
   .min(3)
@@ -139,7 +135,7 @@ export const GitHubRepoFullNameSchema = z
 
 const GITHUB_TRIGGER_MAX_REPOS = 16;
 
-export const GitHubTriggerConfigSchema = z
+const GitHubTriggerConfigSchema = z
   .object({
     pluginId: z.literal('github'),
     repoFullName: GitHubRepoFullNameSchema,
@@ -178,22 +174,12 @@ export function resolveGitHubTriggerRepos(
   return out.slice(0, GITHUB_TRIGGER_MAX_REPOS);
 }
 
-export const WebhookTriggerConfigSchema = z
-  .object({
-    pluginId: z.literal('webhook'),
-    sourceLabel: z.string().trim().min(1).max(80).optional(),
-    eventFilter: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
-  })
-  .strict();
-
-export type WebhookTriggerConfig = z.infer<typeof WebhookTriggerConfigSchema>;
-
 /**
  * Bot-native schedule trigger configuration reusing `ScheduleTrigger`
  * (standard 5-field cron, interval, once, manual + IANA timeZone) while running
  * inside `BotTriggerService`'s botId-bound isolated background context pipeline.
  */
-export const ScheduleTriggerConfigSchema = z
+const ScheduleTriggerConfigSchema = z
   .object({
     pluginId: z.literal('schedule'),
     trigger: ScheduleTriggerSchema,
@@ -205,14 +191,13 @@ export type ScheduleTriggerConfig = z.infer<typeof ScheduleTriggerConfigSchema>;
 export const ConnectorTriggerConfigSchema = z.discriminatedUnion('pluginId', [
   ScheduleTriggerConfigSchema,
   GitHubTriggerConfigSchema,
-  WebhookTriggerConfigSchema,
 ]);
 export type ConnectorTriggerConfig = z.infer<typeof ConnectorTriggerConfigSchema>;
 
 export const BotTriggerPolicyModeSchema = z.enum(['summarize_and_notify', 'auto_delegate']);
 export type BotTriggerPolicyMode = z.infer<typeof BotTriggerPolicyModeSchema>;
 
-export const BotTriggerDeliveryTargetSchema = z.discriminatedUnion('kind', [
+const BotTriggerDeliveryTargetSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('connection_owner_dm'),
@@ -293,14 +278,6 @@ export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): s
       const labelsSuffix =
         config.labels && config.labels.length > 0 ? ` [${config.labels.join(', ')}]` : '';
       return `${repoSummary} · ${config.events.join(', ')}${labelsSuffix}`;
-    }
-    case 'webhook': {
-      const source = config.sourceLabel?.trim() || 'Webhook';
-      const filterSuffix =
-        config.eventFilter && config.eventFilter.length > 0
-          ? ` · ${config.eventFilter.join(', ')}`
-          : '';
-      return `${source}${filterSuffix}`;
     }
   }
 }
@@ -391,7 +368,7 @@ export function normalizeBotTriggersMap(raw: unknown): Record<string, BotTrigger
   return out;
 }
 
-export const NormalizedTriggerEventSchema = z
+const NormalizedTriggerEventSchema = z
   .object({
     dedupKey: z.string().trim().min(1).max(256),
     eventKind: z.string().trim().min(1).max(80),
@@ -610,14 +587,6 @@ export const BotTriggerActionSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
-      kind: z.literal('ingest_events'),
-      triggerId: z.string().trim().min(1).max(128),
-      events: z.array(NormalizedTriggerEventSchema).min(1).max(25),
-      immediateFlush: z.boolean().optional(),
-    })
-    .strict(),
-  z
-    .object({
       kind: z.literal('connection_test'),
       connectionId: z.string().trim().min(1).max(128).optional(),
       config: BotConnectionConfigSchema,
@@ -672,7 +641,7 @@ export const BotTriggerActionSchema = z.discriminatedUnion('kind', [
 
 export type BotTriggerAction = z.infer<typeof BotTriggerActionSchema>;
 
-export const ConnectorPluginStatusSchema = z
+const ConnectorPluginStatusSchema = z
   .object({
     status: z.enum(['builtin', 'connected', 'local_cli', 'needs_auth']),
     source: z.string().trim().min(1).max(64).optional(),

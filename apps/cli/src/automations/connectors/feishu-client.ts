@@ -19,7 +19,7 @@ import type { ConnectorOutboundCardTone, ConnectorOutboundRichCard } from './typ
 
 export type FeishuDomain = 'feishu' | 'lark';
 
-export function resolveFeishuApiBaseUrl(domain: FeishuDomain): string {
+function resolveFeishuApiBaseUrl(domain: FeishuDomain): string {
   return domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 }
 
@@ -57,7 +57,7 @@ const FEISHU_CARD_TEMPLATE_BY_TONE: Record<ConnectorOutboundCardTone, string> = 
   danger: 'red',
 };
 
-export class FeishuApiError extends Error {
+class FeishuApiError extends Error {
   readonly httpStatus: number;
   readonly apiCode?: number;
 

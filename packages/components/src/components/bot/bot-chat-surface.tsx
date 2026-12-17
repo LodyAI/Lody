@@ -27,7 +27,9 @@ import { space } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
   forwardRef,
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -50,6 +52,7 @@ import { localMachineIdAtom } from '@/atoms/local-probe';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getSessionRunConfigDraftTargetKey } from '@/atoms/session-run-config-drafts';
+import { developerModeEnabledAtom } from '@/atoms/settings';
 import { ConversationSkeleton } from '@/components/ai-gui/conversation-sync-placeholders';
 import { MessageSendStatusContext } from '@/components/ai-gui/message-send-status-context';
 import { SessionLinkProvider } from '@/components/ai-gui/session-link-context';
@@ -147,7 +150,6 @@ import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
 import { BotNeedsYouIslandBanner, useBotNeedsYouController } from './bot-needs-you-island';
 import { useRegisterActiveBotInboxDecisions } from '../../inbox';
-import { BotObservabilityHeaderButton } from './bot-observability-panel';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
 import {
@@ -156,6 +158,10 @@ import {
   submitDirectColleagueBotRequest,
 } from './bot-collab-request-send';
 import { buildBotThreadDirectoryIndex, type BotThreadDirectoryIndex } from './bot-thread-model';
+
+const LazyBotObservabilityHeaderButton = lazy(() =>
+  import('./bot-observability-panel').then((m) => ({ default: m.BotObservabilityHeaderButton }))
+);
 
 const DISPATCHING_TIMEOUT_MS = 3000;
 const TITLE_SYNCING_INDICATOR_DELAY_MS = 400;
@@ -174,7 +180,7 @@ export interface BotChatSurfaceHandle {
   scrollToMessage: (turnId: string) => void;
 }
 
-export interface BotChatSurfaceProps {
+interface BotChatSurfaceProps {
   session: SessionMeta;
   bot?: WorkspaceBot | null;
   isVisible?: boolean;
@@ -296,6 +302,7 @@ export const BotChatSurface = memo(
     const conversationFontSize = useAtomValue(conversationFontSizeAtom);
     const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
     const steerForceInterrupt = useAtomValue(steerForceInterruptAtom);
+    const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
 
     const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
@@ -1349,14 +1356,16 @@ export const BotChatSurface = memo(
 
     const composerAgent = useMemo(() => agentSwitch.resolveComposerAgent(), [agentSwitch]);
 
-    const observabilityNode = (
-      <BotObservabilityHeaderButton
-        coordinatorSessionId={session.id}
-        machineId={session.machineId}
-        history={sessionHistory}
-        conversationView={conversationView ?? null}
-      />
-    );
+    const observabilityNode = developerModeEnabled ? (
+      <Suspense fallback={null}>
+        <LazyBotObservabilityHeaderButton
+          coordinatorSessionId={session.id}
+          machineId={session.machineId}
+          history={sessionHistory}
+          conversationView={conversationView ?? null}
+        />
+      </Suspense>
+    ) : null;
 
     const replyBannerNode =
       replyDraft && onClearReplyDraft ? (

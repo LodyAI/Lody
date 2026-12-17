@@ -1,26 +1,17 @@
 import {
   getSessionRoomId,
   parseBrowserAddress,
-  resolveProjectGitHubRepo,
   type ElectronPublicBrowserState,
   type SessionId,
   type SessionMeta,
-  type WorkspaceId,
 } from '@lody/shared';
 import { atom, useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { userAtom } from '@/atoms';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { PublicBrowserSurface } from '@/components/sessions/public-browser-surface';
 import { SessionBrowserPanelView } from '@/components/sessions/session-browser-panel-view';
-import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
-import { useCodeCollabRequestedRole } from '@/hooks/use-code-collab-requested-role';
-import { useCodeCollabSessionFileProvider } from '@/hooks/use-code-collab-session-file-provider';
-import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 
 /**
@@ -54,70 +45,6 @@ export function usePanelSessionMetas(sessionIds: readonly SessionId[]): SessionM
     });
   }, [key]);
   return useAtomValue(metasAtom);
-}
-
-/**
- * A file tab opened from a conversation hosted in the panel. It reads that
- * conversation's own workspace, so a child running in another worktree or on
- * another machine never shows the coordinator's copy of the path.
- */
-export function OwnedSessionFileViewer({
-  ownerSessionId,
-  filePath,
-  startLine,
-  endLine,
-  focusRequestSeq,
-  htmlPreviewRequestSeq,
-  active,
-  className,
-}: {
-  ownerSessionId: SessionId;
-  filePath: string;
-  startLine?: number;
-  endLine?: number;
-  focusRequestSeq?: number;
-  htmlPreviewRequestSeq?: number;
-  active: boolean;
-  className?: string;
-}) {
-  const session = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(ownerSessionId)));
-  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const user = useAtomValue(userAtom);
-  const requestedRole = useCodeCollabRequestedRole();
-  const workspaceId = resolveEffectiveCodeCollabWorkspaceId({
-    currentWorkspaceId,
-    runtimeWorkspaceId: runtime?.workspaceId,
-  });
-  const files = useCodeCollabSessionFileProvider({
-    workspaceId,
-    sessionId: ownerSessionId,
-    enabled: Boolean(session && workspaceId),
-    requestedRole,
-    machineId: session?.machineId,
-    requestedByUserId: user?.id ?? session?.userId,
-    githubRepoFullName:
-      (resolveProjectGitHubRepo(session?.project) ?? session?.repoFullName)?.trim() ?? null,
-    debugLabel: 'bot:owned-file',
-  });
-  if (!session) return null;
-  return (
-    <SessionFileContentView
-      key={`${ownerSessionId}:${filePath}`}
-      sessionId={ownerSessionId}
-      session={session}
-      filePath={filePath}
-      startLine={startLine}
-      endLine={endLine}
-      focusRequestSeq={focusRequestSeq}
-      htmlPreviewRequestSeq={htmlPreviewRequestSeq}
-      className={className}
-      active={active}
-      fileProvider={files.provider}
-      fileProviderPending={!files.provider && files.status === 'checking'}
-      {...(files.role === undefined ? {} : { fileProviderRole: files.role })}
-    />
-  );
 }
 
 const noop = () => {};

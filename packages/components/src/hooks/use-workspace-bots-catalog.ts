@@ -21,14 +21,9 @@ import { useCallback, useMemo } from 'react';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import {
-  deleteWorkspaceBot,
-  deleteWorkspaceBotWorkItem,
-  writeWorkspaceBot,
-  writeWorkspaceBotWorkItem,
-} from '@/lib/workspace-catalog-write';
+import { writeWorkspaceBot, writeWorkspaceBotWorkItem } from '@/lib/workspace-catalog-write';
 
-export type WorkspaceBotsCatalogSnapshot = {
+type WorkspaceBotsCatalogSnapshot = {
   /** All active Bots visible to the current user (own Bots + workspace-visible Bots). */
   bots: WorkspaceBot[];
   /** Every Bot row stored in the workspace catalog (including archived). */
@@ -60,7 +55,7 @@ export function useWorkspaceBotsCatalog(): WorkspaceBotsCatalogSnapshot {
 }
 
 /** Resolves the `WorkspaceBot` owning `session` (by `botId` pointer or `activeSessionId`). */
-export function resolveWorkspaceBotForSession(
+function resolveWorkspaceBotForSession(
   bots: readonly WorkspaceBot[],
   session: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
   sessionId?: SessionId | string | null
@@ -101,7 +96,6 @@ export function useWorkspaceBotById(
 
 export function useWorkspaceBotActions(): {
   upsert: (bot: WorkspaceBot) => Promise<void>;
-  remove: (id: BotId) => Promise<void>;
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const upsert = useCallback(
@@ -111,14 +105,7 @@ export function useWorkspaceBotActions(): {
     },
     [runtime]
   );
-  const remove = useCallback(
-    async (id: BotId) => {
-      if (!runtime) throw new Error('Workspace runtime is unavailable');
-      await deleteWorkspaceBot(runtime, id);
-    },
-    [runtime]
-  );
-  return { upsert, remove };
+  return { upsert };
 }
 
 const EMPTY_BOT_WORK_ITEMS: Readonly<Record<string, BotWorkItemDoc>> = Object.freeze({});
@@ -167,31 +154,8 @@ export function useWorkspaceBotCollabRequest(
   return (requestId ? requests[requestId] : undefined) ?? null;
 }
 
-/**
- * All incoming active collaboration requests awaiting the current user's action
- * (`pending` approval or `draft_ready` send confirmation), newest first.
- */
-export function usePendingIncomingBotCollabRequests(): BotCollabRequestDoc[] {
-  const { botRequestsByBotId } = useWorkspaceCatalog();
-  const currentUserId = useWorkspaceLocalAccountId();
-  return useMemo(() => {
-    if (!currentUserId) return [];
-    const out: BotCollabRequestDoc[] = [];
-    for (const requests of Object.values(botRequestsByBotId)) {
-      for (const req of Object.values(requests)) {
-        if (req.toOwnerUserId !== currentUserId) continue;
-        if (req.status === 'pending' || req.status === 'draft_ready') {
-          out.push(req);
-        }
-      }
-    }
-    return out.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
-  }, [botRequestsByBotId, currentUserId]);
-}
-
 export function useWorkspaceBotWorkItemActions(): {
   upsert: (botId: BotId, workItem: BotWorkItemDoc) => Promise<void>;
-  remove: (botId: BotId, workItemId: string) => Promise<void>;
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const upsert = useCallback(
@@ -201,12 +165,5 @@ export function useWorkspaceBotWorkItemActions(): {
     },
     [runtime]
   );
-  const remove = useCallback(
-    async (botId: BotId, workItemId: string) => {
-      if (!runtime) throw new Error('Workspace runtime is unavailable');
-      await deleteWorkspaceBotWorkItem(runtime, botId, workItemId);
-    },
-    [runtime]
-  );
-  return { upsert, remove };
+  return { upsert };
 }

@@ -12,9 +12,9 @@ export const BOT_ACTION_ID_MAX_CHARS = 128;
 export const BOT_ACTION_LABEL_MAX_CHARS = 80;
 export const BOT_ACTION_DESCRIPTION_MAX_CHARS = 240;
 export const BOT_ACTION_DEDUP_KEY_MAX_CHARS = 200;
-export const BOT_ACTION_COMMAND_MAX_CHARS = 128;
-export const BOT_ACTION_PROMPT_MAX_CHARS = 8192;
-export const BOT_ACTION_SUMMARY_MAX_CHARS = 160;
+const BOT_ACTION_COMMAND_MAX_CHARS = 128;
+const BOT_ACTION_PROMPT_MAX_CHARS = 8192;
+const BOT_ACTION_SUMMARY_MAX_CHARS = 160;
 export const BOT_CARD_TITLE_MAX_CHARS = 140;
 export const BOT_CARD_SUMMARY_MAX_CHARS = 600;
 export const BOT_CARD_DISMISSED_ACTION_ID = '__card_dismissed__';
@@ -32,9 +32,6 @@ export const BOT_CLIENT_COMMANDS = {
   triggerGrantDelegate: 'trigger.grant_delegate',
 } as const;
 
-export type BuiltinBotClientCommand =
-  (typeof BOT_CLIENT_COMMANDS)[keyof typeof BOT_CLIENT_COMMANDS];
-
 const botActionSessionIdSchema = z
   .string()
   .trim()
@@ -46,13 +43,10 @@ const botActionSessionIdSchema = z
   });
 
 export const BotActionToneSchema = z.enum(['primary', 'default', 'danger']);
-export type BotActionTone = z.infer<typeof BotActionToneSchema>;
 
-export const BotActionSourceSchema = z.enum(['agent', 'rule']);
-export type BotActionSource = z.infer<typeof BotActionSourceSchema>;
+const BotActionSourceSchema = z.enum(['agent', 'rule']);
 
-export const BotActionPromptModeSchema = z.enum(['send', 'prefill']);
-export type BotActionPromptMode = z.infer<typeof BotActionPromptModeSchema>;
+const BotActionPromptModeSchema = z.enum(['send', 'prefill']);
 
 export const BotActionIntentSchema = z.discriminatedUnion('kind', [
   z
@@ -79,9 +73,7 @@ export const BotActionIntentSchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
-export type BotActionIntent = z.infer<typeof BotActionIntentSchema>;
-
-export const BotActionSpecSchema = z
+const BotActionSpecSchema = z
   .object({
     id: z.string().trim().min(1).max(BOT_ACTION_ID_MAX_CHARS),
     label: z.string().trim().min(1).max(BOT_ACTION_LABEL_MAX_CHARS),
@@ -109,10 +101,9 @@ export const BotProactiveCardSpecSchema = z
 
 export type BotProactiveCardSpec = z.infer<typeof BotProactiveCardSpecSchema>;
 
-export const BotActionResolutionStatusSchema = z.enum(['executed', 'dismissed']);
-export type BotActionResolutionStatus = z.infer<typeof BotActionResolutionStatusSchema>;
+const BotActionResolutionStatusSchema = z.enum(['executed', 'dismissed']);
 
-export const BotActionResolutionSchema = z
+const BotActionResolutionSchema = z
   .object({
     status: BotActionResolutionStatusSchema,
     resolvedAt: z.number().finite(),
@@ -121,11 +112,6 @@ export const BotActionResolutionSchema = z
   .strict();
 
 export type BotActionResolution = z.infer<typeof BotActionResolutionSchema>;
-
-export const BotActionResolutionsMapSchema = z.record(
-  z.string().trim().min(1).max(BOT_ACTION_ID_MAX_CHARS),
-  BotActionResolutionSchema
-);
 
 /**
  * Normalizes a persisted or incoming `actions` array while tolerating unknown
@@ -288,7 +274,7 @@ export type OpenBotCardCandidate = {
   readonly prNumbers?: readonly number[];
 };
 
-export type BotUserCardMatchInput = {
+type BotUserCardMatchInput = {
   readonly text: string;
   readonly replyToTargetTurnId?: string;
   readonly replyToTargetBubbleId?: string;

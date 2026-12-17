@@ -49,12 +49,8 @@ export interface ConnectorHostContext {
 }
 
 /**
- * Discriminated input contract separating untrusted event triggers from
- * sender-identified interactive channel conversations.
- *
- * - `'event'`: routed through the Trigger pipeline (`<untrusted_external_events>`).
- * - `'conversation'`: routed through the Channel pipeline (identity verification /
- *   pairing gate -> persistent `contextKind: 'channel'` Bot context -> outbound reply).
+ * Discriminated input contract for inbound messages and interactive card callbacks
+ * arriving over a persistent channel connection.
  */
 export interface ExternalCardActionEvent {
   readonly pluginId: ConnectorPluginId;
@@ -79,11 +75,6 @@ export interface ExternalCardActionResponse {
 }
 
 export type ConnectorInput =
-  | {
-      readonly kind: 'event';
-      readonly events: readonly NormalizedTriggerEvent[];
-      readonly immediateFlush?: boolean;
-    }
   | {
       readonly kind: 'conversation';
       readonly message: ExternalConversationMessage;
@@ -190,20 +181,6 @@ export interface ConnectorPollResult<TCursor = Record<string, unknown>> {
   readonly partialError?: string;
 }
 
-export interface ConnectorPushHandle {
-  dispose(): void | Promise<void>;
-}
-
-export interface ConnectorPushStartArgs<TConfig extends ConnectorTriggerConfig> {
-  readonly triggerId: string;
-  readonly ctx: ConnectorHostContext;
-  readonly config: TConfig;
-  readonly emit: (
-    events: readonly NormalizedTriggerEvent[],
-    options?: { immediateFlush?: boolean }
-  ) => Promise<number>;
-}
-
 export interface ConnectorPluginRuntime<
   TConfig extends ConnectorTriggerConfig = ConnectorTriggerConfig,
   TCursor = Record<string, unknown>,
@@ -255,17 +232,6 @@ export interface ConnectorPluginRuntime<
     now: number,
     options?: { forceManual?: boolean }
   ): Promise<ConnectorPollResult<TCursor>>;
-  /** Push-based event filter & deduplication when external events arrive via `ingestEvents`. */
-  filterPushEvents?(
-    config: TConfig,
-    events: readonly NormalizedTriggerEvent[],
-    cursor: TCursor | null,
-    now: number
-  ): ConnectorPollResult<TCursor>;
-  /** Optional per-trigger push subscription hook for connectionless push triggers. */
-  startPush?(
-    args: ConnectorPushStartArgs<TConfig>
-  ): Promise<ConnectorPushHandle> | ConnectorPushHandle;
   /** Validates credentials and resolves remote app/bot identity for persistent Connections. */
   testConnection?(
     ctx: ConnectorHostContext,

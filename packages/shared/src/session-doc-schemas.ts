@@ -25,7 +25,8 @@ import type {
 } from '.';
 import type { SessionHistorySendStatus, SessionHistoryStatus, SessionPlanEntry } from './schema';
 import type { BotCollaborationMode, BotWorkItemStage } from './bot-work-items';
-import type { ConnectorPluginId, BotTriggerPolicyMode } from './bot-triggers';
+import type { ConnectorPluginId } from './bot-connectors';
+import type { BotTriggerPolicyMode } from './bot-triggers';
 
 const historyItemAnySchema = schema.Any({ defaultLoroText: false });
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -509,7 +510,7 @@ const botWorkItemExternalRefDocSchema = schema.LoroMap({
   label: schema.String({ required: false }),
 });
 
-export const botWorkItemDocSchema = schema.LoroMap({
+const botWorkItemDocSchema = schema.LoroMap({
   id: schema.String(),
   taskNumber: schema.Number({ required: false }),
   title: schema.String({ required: false }),
@@ -527,11 +528,11 @@ export const botWorkItemDocSchema = schema.LoroMap({
   updatedAt: schema.Number(),
 });
 
-export const botWorkItemsDocSchema = schema
+const botWorkItemsDocSchema = schema
   .LoroMap({}, { required: false })
   .catchall(botWorkItemDocSchema);
 
-export const botTriggerDocSchema = schema.LoroMap({
+const botTriggerDocSchema = schema.LoroMap({
   id: schema.String(),
   pluginId: schema.String<ConnectorPluginId>(),
   scheduleId: schema.String({ required: false }),
@@ -550,9 +551,7 @@ export const botTriggerDocSchema = schema.LoroMap({
   updatedAt: schema.Number(),
 });
 
-export const botTriggersDocSchema = schema
-  .LoroMap({}, { required: false })
-  .catchall(botTriggerDocSchema);
+const botTriggersDocSchema = schema.LoroMap({}, { required: false }).catchall(botTriggerDocSchema);
 
 /**
  * Root schema for a session doc.

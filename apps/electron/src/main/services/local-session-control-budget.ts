@@ -40,7 +40,6 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
         case 'toggle':
         case 'delete':
         case 'set_policy':
-        case 'ingest_events':
         case 'connection_toggle':
         case 'connection_delete':
         case 'connection_unbind_identity':

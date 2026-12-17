@@ -1,13 +1,13 @@
 import { z } from 'zod';
 import type { BotId, SessionId } from './ids';
 
-export const BOT_COLLAB_REQUEST_VERSION = 1 as const;
-export const BOT_COLLAB_REQUEST_ID_MAX_CHARS = 128;
-export const BOT_COLLAB_REQUEST_NAME_MAX_CHARS = 160;
+const BOT_COLLAB_REQUEST_VERSION = 1 as const;
+const BOT_COLLAB_REQUEST_ID_MAX_CHARS = 128;
+const BOT_COLLAB_REQUEST_NAME_MAX_CHARS = 160;
 export const BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS = 8_000;
 export const BOT_COLLAB_REQUEST_REPLY_MAX_CHARS = 16_000;
 export const BOT_COLLAB_REQUEST_REASON_MAX_CHARS = 500;
-export const BOT_COLLAB_REQUEST_ERROR_MAX_CHARS = 500;
+const BOT_COLLAB_REQUEST_ERROR_MAX_CHARS = 500;
 
 /** Max settled requests kept per target Bot in Workspace Flock so the catalog stays bounded. */
 export const BOT_COLLAB_REQUEST_RETENTION_LIMIT = 50;
@@ -162,7 +162,7 @@ const normalizeTimestamp = (raw: unknown, fallback?: number): number | undefined
   return fallback;
 };
 
-export const isTerminalBotCollabRequestStatus = (status: BotCollabRequestStatus): boolean =>
+const isTerminalBotCollabRequestStatus = (status: BotCollabRequestStatus): boolean =>
   status === 'completed' || status === 'rejected' || status === 'failed' || status === 'cancelled';
 
 export const normalizeBotCollabRequestId = (raw: unknown): string | undefined => {
@@ -243,14 +243,6 @@ export const normalizeBotCollabRequestDoc = (
   };
 };
 
-export const serializeBotCollabRequestRow = (doc: BotCollabRequestDoc): BotCollabRequestDoc => {
-  const normalized = normalizeBotCollabRequestDoc(doc, doc.id);
-  if (!normalized) {
-    throw new Error(`Invalid BotCollabRequestDoc: ${String((doc as { id?: unknown })?.id ?? '')}`);
-  }
-  return normalized;
-};
-
 /**
  * Selects the oldest settled collaboration requests exceeding `maxRetained`
  * for pruning from Workspace Flock. Active (`pending`, `running`, `draft_ready`)
@@ -270,7 +262,7 @@ export const selectPrunableCollabRequestIds = (
 
 export type BotCollabResultWakeStatus = 'completed' | 'rejected' | 'failed';
 
-export type BotCollabResultWakePayload = {
+type BotCollabResultWakePayload = {
   readonly requestId: string;
   readonly toBotId: BotId;
   readonly toBotName: string;
@@ -283,7 +275,7 @@ export type BotCollabResultWakePayload = {
   readonly error?: string;
 };
 
-export type ParsedBotCollabResultWake = {
+type ParsedBotCollabResultWake = {
   readonly requestId: string;
   readonly toBotId: BotId;
   readonly toBotName?: string;

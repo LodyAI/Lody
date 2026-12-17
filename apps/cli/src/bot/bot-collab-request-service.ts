@@ -68,7 +68,7 @@ const isSettledWakeStatus = (
 ): status is BotCollabResultWakeStatus =>
   status === 'completed' || status === 'rejected' || status === 'failed';
 
-export interface BotCollabRequestServiceDeps {
+interface BotCollabRequestServiceDeps {
   readonly workspaceId: WorkspaceId;
   readonly machineId: MachineId;
   readonly userId: string;
