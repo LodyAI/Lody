@@ -221,12 +221,13 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
     const previousKey = this.viewing
       ? getLodySessionViewingPresenceKey(this.viewing.userId, this.viewingInstanceId)
       : null;
+    const nextKey = getLodySessionViewingPresenceKey(args.userId, this.viewingInstanceId);
     this.viewing = {
       sessionId: args.sessionId,
       userId: args.userId,
       since: getServerNow(),
     };
-    if (previousKey) this.store?.delete(previousKey);
+    if (previousKey && previousKey !== nextKey) this.store?.delete(previousKey);
     this.writeViewingEntry();
     this.startHeartbeat();
   }
@@ -289,6 +290,12 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
   }
 
   protected onStoreChange(store: PresenceStoreLike, event?: EphemeralRoomStoreEvent): void {
+    // Local writes publish this window's own `session-viewing` / `desktop-foreground`
+    // hints for remote Hosts; no renderer consumer reads them from `onSnapshot`, so
+    // skip the WASM `getAllStates()` serialization and atom cascade on local mutations.
+    if (event?.by === 'local') {
+      return;
+    }
     if (isRemoteStoreMutation(event)) {
       this.lastRemoteActivityAtMs = Date.now();
     }

@@ -487,8 +487,7 @@ import {
 import { SidebarFilterMenu, type SidebarFilterMember } from '@/components/sidebar-filter-menu';
 import { SidebarOwnerFilterBar } from '@/components/sidebar-owner-filter';
 import { Button } from '@lody/ui/button';
-import { ContextMenu } from '@lody/ui/context-menu';
-import { Tooltip } from '@lody/ui/tooltip';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {

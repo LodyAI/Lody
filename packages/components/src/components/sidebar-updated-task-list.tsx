@@ -275,8 +275,7 @@ const updatedStyles = stylex.create({
   anchorMetrics: { zIndex: 20 },
 });
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
   SessionPrIcon,
