@@ -705,11 +705,40 @@ fn chat_turns_journey() {
     eprintln!("[chat-turns] controlTurn(steer) -> {steered:?}");
     // Plaintext Web/mobile steer carries no session-control token, as with the TS CLI.
     let applied = steered.as_ref().is_ok_and(|r| r["state"] == "applied")
-        && mq_item(&session_raw(&client, &ws, sid_a), steer_id).is_none();
+        && mq_item(&raw, steer_id).is_none();
     checks.check(
         "plaintext controlTurn(steer) without requestToken steers the running turn",
         applied,
         format!("{steered:?}"),
+    );
+    let steered_entry = raw["doc"]["history"].as_array().and_then(|h| {
+        h.iter()
+            .rfind(|e| e["role"] == "user" && e["id"].as_str() == Some(steer_id))
+    });
+    let steer_persisted = steered_entry.is_some_and(|e| {
+        matches!(e["status"].as_str(), Some("processing" | "handled"))
+            && e["read"] == true
+            && e["finished"] == true
+            && e["userId"].as_str() == Some(user.as_str())
+            && e["fileDiff"].is_array()
+            && e["author"]["kind"] == "human"
+            && e["author"]["userId"].as_str() == Some(user.as_str())
+            && e["items"][0]["type"] == "text"
+            && e["items"][0]["text"] == "Steer into the running turn"
+            && e["inputConfig"]["_lodyDeliveryKind"] == "steer"
+    }) && raw["doc"]["humanInputReceipts"][steer_id]["userId"].as_str()
+        == Some(user.as_str())
+        && raw["doc"]["lodySteerLinks"][steer_id]["targetId"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+        && raw["doc"]["lodySteerLinks"][steer_id]["mode"] == "native";
+    checks.check(
+        "controlTurn(steer) persists steered user entry in Loro history, receipt, and steer link",
+        steer_persisted,
+        format!(
+            "entry={steered_entry:?} receipt={} link={}",
+            raw["doc"]["humanInputReceipts"][steer_id], raw["doc"]["lodySteerLinks"][steer_id]
+        ),
     );
     let spoof_id = "0f1e2d3c-4b5a-4968-8776-655443322106";
     must(
@@ -717,6 +746,32 @@ fn chat_turns_journey() {
         "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": spoof_id,
                 "text": "Spoofed steer" }),
+    );
+    let stale_steer = call(
+        &client,
+        "controlTurn",
+        json!({ "action": "steer", "sessionId": sid_a, "machineId": machine,
+                "turnId": "00000000-0000-0000-0000-000000000000", "messageId": spoof_id }),
+    );
+    let raw_after_stale = session_raw(&client, &ws, sid_a);
+    checks.check(
+        "rejected controlTurn(steer) keeps queued item and leaves no orphan steer history",
+        stale_steer
+            .as_ref()
+            .is_ok_and(|r| r["state"] == "not_applied")
+            && mq_item(&raw_after_stale, spoof_id).is_some()
+            && !history_has_user(&raw_after_stale, spoof_id)
+            && raw_after_stale["doc"]["humanInputReceipts"]
+                .get(spoof_id)
+                .is_none_or(Value::is_null)
+            && raw_after_stale["doc"]["lodySteerLinks"]
+                .get(spoof_id)
+                .is_none_or(Value::is_null),
+        format!(
+            "stale={stale_steer:?} history_has={} mq_present={}",
+            history_has_user(&raw_after_stale, spoof_id),
+            mq_item(&raw_after_stale, spoof_id).is_some()
+        ),
     );
     let active = active_turn_id(&session_raw(&client, &ws, sid_a)).unwrap_or_default();
     let spoofed = streams.call(
@@ -781,6 +836,11 @@ fn chat_turns_journey() {
         "conversationShareMessages extracts turn text from items",
         share_msgs.iter().any(|m| {
             m["role"] == "user" && m["text"].as_str().is_some_and(|t| t.contains("Loro hold"))
+        }) && share_msgs.iter().any(|m| {
+            m["role"] == "user"
+                && m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Steer into the running turn"))
         }) && share_msgs
             .iter()
             .any(|m| m["role"] == "assistant" && m["text"].as_str().is_some_and(|t| !t.is_empty())),

@@ -688,7 +688,9 @@ impl CloudCoordinator {
                     None
                 }
                 "session/cancel" | "session/steer" | "session/withdraw-input" => {
-                    if let Ok(slot) = preview_slots.clone().try_acquire_owned() {
+                    if self.ctx.session_control.is_some()
+                        && let Ok(slot) = preview_slots.clone().try_acquire_owned()
+                    {
                         let owner = self.clone();
                         let scope = link.clone();
                         let target = reply.to_owned();
@@ -712,8 +714,16 @@ impl CloudCoordinator {
                         continue;
                     }
                     response["error"] = json!({
-                        "code": "request_failed",
-                        "message": "Session control worker busy; retry."
+                        "code": if self.ctx.session_control.is_none() {
+                            "method_unavailable"
+                        } else {
+                            "request_failed"
+                        },
+                        "message": if self.ctx.session_control.is_none() {
+                            "Session control is unavailable on this machine."
+                        } else {
+                            "Session control worker busy; retry."
+                        }
                     });
                     None
                 }
