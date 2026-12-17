@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { IpcMainEvent } from 'electron'
+import { app, safeStorage, type IpcMainEvent } from 'electron'
 import { nodeProcessLive, startProcessLegacy } from '@lody/shared/node/process'
 import type { AppServerWindowScope, InitializeResult } from '../../shared/app-server-wire'
 import {
@@ -34,6 +34,7 @@ import {
   type ServerShutdownParams,
   type ServerShutdownResult
 } from './app-server-host-control'
+import { createHostRequestHandlers } from './app-server-host-handlers'
 import { onNativeBridgeEpochEvent } from './native-encrypted-workspaces'
 
 export type AppServerOwnership = 'none' | 'spawned' | 'attached'
@@ -113,6 +114,7 @@ export interface AppServerRuntimeOptions {
   readonly waitForServerReady?: (timeoutMs: number) => Promise<AppServerDesktopDiscoveryResult>
   readonly shutdownHandoffTimeoutMs?: number
   readonly spawnReadyTimeoutMs?: number
+  readonly selfhostOrigin?: string
   readonly authService?: AuthIdentitySource
   readonly isLocalPlatform?: () => boolean
   readonly readLocalAccountScope?: () => Promise<{ accountId: string; workspaceIds: string[] }>
@@ -223,6 +225,7 @@ export class AppServerRuntime {
   ) => Promise<AppServerDesktopDiscoveryResult>
   private readonly shutdownHandoffTimeoutMs: number
   private readonly spawnReadyTimeoutMs: number
+  private readonly selfhostOrigin?: string
   private readonly authService?: AuthIdentitySource
   private readonly checkLocalPlatform: () => boolean
   private readonly readLocalAccountScope: () => Promise<{
@@ -311,6 +314,7 @@ export class AppServerRuntime {
     this.waitForServerReadyFn = options.waitForServerReady
     this.shutdownHandoffTimeoutMs = options.shutdownHandoffTimeoutMs ?? 5_000
     this.spawnReadyTimeoutMs = options.spawnReadyTimeoutMs ?? 10_000
+    this.selfhostOrigin = options.selfhostOrigin
     this.authService = options.authService
     this.checkLocalPlatform = options.isLocalPlatform ?? isLocalPlatform
     this.readLocalAccountScope =
@@ -396,28 +400,36 @@ export class AppServerRuntime {
     return await this.startPromise
   }
 
-  private buildHostRequestHandlers(): Record<string, HostControlRequestHandler> | undefined {
-    const handlers: Record<string, HostControlRequestHandler> = {
-      ...(this.hostRequestHandlers ?? {})
+  /** Join pending discovery. An active host fetches the current bearer on demand. */
+  async onAuthenticated(cli: { restartAutoStart(): Promise<unknown> }): Promise<void> {
+    if (this.getCutoverSwitch().enabled) {
+      const generation = this.startGeneration
+      if (this.startPromise) await this.startPromise.catch(() => false)
+      if (generation !== this.startGeneration) return
+      if (this.isHostControlActive) return
     }
-    if (!handlers['auth/token'] && this.authService?.getSessionToken) {
-      handlers['auth/token'] = async () => ({
-        token: await this.authService!.getSessionToken!()
-      })
-    }
-    return Object.keys(handlers).length > 0 ? handlers : undefined
+    await cli.restartAutoStart()
   }
 
   private buildHostControlInstance(
     discovery: Extract<AppServerDesktopDiscoveryResult, { status: 'ready' }>
   ): HostControlLike | null {
     if (!discovery.hostSecret) return null
-    const requestHandlers = this.buildHostRequestHandlers()
     return this.createHostControl({
       endpoint: discovery.ipcPath,
       hostSecret: discovery.hostSecret,
       ...(this.onHostRequest ? { onRequest: this.onHostRequest } : {}),
-      ...(requestHandlers ? { requestHandlers } : {}),
+      requestHandlers: {
+        ...createHostRequestHandlers({
+          dataDir: discovery.dataDir,
+          packaged: app.isPackaged,
+          devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
+          safeStorage,
+          authService: this.checkLocalPlatform() ? undefined : this.authService,
+          selfhostOrigin: this.selfhostOrigin
+        }),
+        ...this.hostRequestHandlers
+      },
       onPreempted: (notice) => {
         this.hostPreempted = true
         this.upgradeState = 'preempted'
