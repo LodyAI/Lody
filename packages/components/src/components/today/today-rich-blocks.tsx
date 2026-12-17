@@ -101,18 +101,6 @@ const styles = stylex.create({
   },
   /** One scroller and one grid cell for the highlighted lines and the editor over them. */
   scroll: {
-    // GitHub's (Primer) token colours, light and dark: keywords, strings,
-    // types and comments stay distinct whatever the VS Code theme maps them to
-    // (the default dark theme greys keywords out). Other tokens keep the
-    // shared shiki palette the frame declares.
-    '--lody-shiki-token-keyword': { default: '#cf222e', [DARK]: '#ff7b72' },
-    '--lody-shiki-token-string': { default: '#0a3069', [DARK]: '#a5d6ff' },
-    '--lody-shiki-token-string-expression': { default: '#0a3069', [DARK]: '#a5d6ff' },
-    '--lody-shiki-token-constant': { default: '#0550ae', [DARK]: '#79c0ff' },
-    '--lody-shiki-token-function': { default: '#8250df', [DARK]: '#d2a8ff' },
-    '--lody-shiki-token-parameter': { default: '#953800', [DARK]: '#ffa657' },
-    '--lody-shiki-token-comment': { default: '#6e7781', [DARK]: '#8b949e' },
-    '--lody-shiki-token-link': { default: '#0a3069', [DARK]: '#a5d6ff' },
     display: 'grid',
     gridTemplateColumns: 'minmax(100%, max-content)',
     overflowX: 'auto',

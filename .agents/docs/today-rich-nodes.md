@@ -196,7 +196,8 @@ UniFFI.
 
 - Code: monospace, language label, copy button, horizontal scroll, no wrap; more than 20
   lines folds to 20 with "Show all". Syntax colouring where the platform already has a
-  highlighter (Web: the chat highlighter, also while the block is edited); none required on
+  highlighter (Web: the chat highlighter with the chat's theme colours, also while the block
+  is edited); none required on
   native. Editing a code block changes no size, only its edge colour.
 - Table: header row emphasized, horizontal scroll inside the row, never widening the page;
   cells wrap up to 320 px wide. On Web it shares the code block's materials: hairline grid,

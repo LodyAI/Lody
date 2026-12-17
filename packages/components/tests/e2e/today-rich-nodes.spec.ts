@@ -326,36 +326,45 @@ test('an IME preedit in a code block stays visible until it commits', async ({ p
   await expect(row.locator('[data-today-code-tokens]')).toBeVisible();
 });
 
-test('in the dark theme keywords, strings and comments each take their own colour', async ({
-  page,
-}) => {
-  await page.goto(`${STORY}&globals=theme:dark`);
-  const pre = page
-    .locator('[data-today-date] [data-today-node]')
-    .filter({ hasText: 'retryJoin' })
-    .locator('[data-today-code-tokens]');
-  const colorOf = (word: string) =>
-    pre.evaluate(
-      (element, text) =>
-        getComputedStyle(
-          [...element.querySelectorAll('span span')].find(
-            (span) => span.textContent?.trim() === text
-          ) ?? element
-        ).color,
-      word
-    );
-  /** How far a colour is from grey: the spread of its RGB channels. */
-  const chroma = (color: string) => {
-    const [r, g, b] = color.match(/\d+/g)!.map(Number);
-    return Math.max(r!, g!, b!) - Math.min(r!, g!, b!);
-  };
-  // A keyword is a colour, not a lighter or darker grey.
-  await expect.poll(async () => chroma(await colorOf('export'))).toBeGreaterThan(60);
-  const keyword = await colorOf('export');
-  expect(await colorOf('retryJoin')).not.toBe(keyword);
-  expect(await colorOf('300_000')).not.toBe(keyword);
-  expect(await colorOf('// A failed join is never cached.')).not.toBe(keyword);
-});
+/** A published chat answer whose `ts` block reads `const selected = [...]`. */
+const CHAT = '/iframe.html?id=pages-sessionsharepage--published&viewMode=story';
+
+/** The colour of each token whose text is one of `words`, inside `container`. */
+const tokenColours = (container: ReturnType<Page['locator']>, words: string[]) =>
+  container.evaluate(
+    (element, wanted) =>
+      Object.fromEntries(
+        wanted.map((word) => {
+          const span = [...element.querySelectorAll('span')].find(
+            (candidate) => candidate.children.length === 0 && candidate.textContent?.trim() === word
+          );
+          return [word, span ? getComputedStyle(span).color : null];
+        })
+      ),
+    words
+  );
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`code tokens in Today take the chat code block's ${theme} colours`, async ({ page }) => {
+    const words = ['const', '='];
+    await page.goto(`${CHAT}&globals=theme:${theme}`);
+    const chat = page.locator('.markdown-renderer [data-streamdown="code-block"]').first();
+    await expect
+      .poll(async () => (await tokenColours(chat, words)).const, { timeout: 20_000 })
+      .not.toBeNull();
+    const expected = await tokenColours(chat, words);
+
+    await page.goto(`${STORY}&globals=theme:${theme}`);
+    const today = page
+      .locator('[data-today-date] [data-today-node]')
+      .filter({ hasText: 'retryJoin' })
+      .locator('[data-today-code-tokens]');
+    await expect
+      .poll(async () => (await tokenColours(today, words)).const, { timeout: 20_000 })
+      .not.toBeNull();
+    expect(await tokenColours(today, words)).toEqual(expected);
+  });
+}
 
 test('the language menu is a compact list that scrolls to the current language', async ({
   page,
