@@ -37,6 +37,9 @@ const HEADER_HEIGHT = 28;
 const styles = stylex.create({
   /** The chat's code surface: a step off the page, a hairline edge, the chat block's radius. */
   frame: {
+    // Code shows what was typed (`<=`, not ≤) and the caret never drifts off a
+    // glyph; the global `pre` rule reads this variable, so it is set here.
+    '--lody-font-ligatures': 'none',
     position: 'relative',
     minWidth: 0,
     overflow: 'hidden',
@@ -130,7 +133,7 @@ const styles = stylex.create({
     paddingInline: space[3],
     borderWidth: 0,
     fontFamily: 'var(--font-mono)',
-    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
+    fontVariantLigatures: 'none',
     fontSize: text.subheadlineSize,
     fontWeight: 400,
     lineHeight: CODE_LEADING,
@@ -172,8 +175,8 @@ const styles = stylex.create({
   },
   foldChevron: { transitionProperty: 'transform', transitionDuration: '120ms' },
   foldChevronUp: { transform: 'rotate(180deg)' },
-  /** Room at the end for the last column's action pill. */
-  tableScroll: { overflowX: 'auto', minWidth: 0, marginBlock: 2, paddingInlineEnd: 12 },
+  /** The gutter at the end holds the active row's action pill. */
+  tableScroll: { overflowX: 'auto', minWidth: 0, marginBlock: 2, paddingInlineEnd: 28 },
   /** The code block's materials: a hairline grid, an 8px outer radius, a faint header. */
   table: {
     borderCollapse: 'separate',
@@ -219,10 +222,14 @@ const styles = stylex.create({
     outlineOffset: -2,
   },
   /** A small raised pill on the cell's right edge, clear of right-aligned text. */
+  /**
+   * The active cell's actions sit in a gutter past the end of its row, so they
+   * never cover a cell's text (a right-aligned value or a narrow neighbour).
+   */
   cellMenuButton: {
     position: 'absolute',
     top: '50%',
-    right: -10,
+    right: -26,
     zIndex: 1,
     transform: 'translateY(-50%)',
   },
@@ -634,9 +641,9 @@ export function TodayTableView(props: {
         ) : (
           value
         )}
-        {selected ? (
+        {cell && at.row === cell.row && at.col === cols - 1 ? (
           <TodayTableCellMenu
-            at={at}
+            at={cell}
             rows={rows.length}
             cols={cols}
             open={menuOpen}

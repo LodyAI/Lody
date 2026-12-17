@@ -196,15 +196,13 @@ test('typing a GFM header row and Enter makes a table, editing its first body ce
   await page.keyboard.press('Enter');
   await expect(row.locator('[data-today-table-cell="1:1"]')).toHaveText('Fri');
 
-  // The row/column actions sit on the clicked cell, with no hover needed.
+  // The row/column actions show beside the clicked cell's row, with no hover needed.
+  const actions = row.getByRole('button', { name: 'Row and column actions' });
   await row.locator('[data-today-table-cell="1:0"]').click();
   await page.keyboard.press('Escape');
-  await expect(row.locator('[data-today-table-cell="1:0"] button')).toHaveCount(0);
+  await expect(actions).toHaveCount(0);
   await row.locator('[data-today-table-cell="1:0"]').click();
-  await row
-    .locator('[data-today-table-cell="1:0"]')
-    .getByRole('button', { name: 'Row and column actions' })
-    .click();
+  await actions.click();
   await page.getByRole('menuitem', { name: 'Insert row below' }).click();
   await expect(row.locator('[data-today-table-cell]')).toHaveCount(6);
 });
@@ -377,4 +375,32 @@ test('the language menu is a compact list that scrolls to the current language',
   expect(popup.width).toBeLessThanOrEqual(220);
   expect(popup.height).toBeLessThanOrEqual(280);
   await expect(page.getByRole('option', { name: 'ts', exact: true })).toBeInViewport();
+});
+
+test("the active cell's actions sit in a gutter past the table, over no cell", async ({ page }) => {
+  const table = await open(page);
+  const grid = table.locator('table');
+  for (const at of ['1:1', '0:0', '2:2']) {
+    await page.locator(`[data-today-table-cell="${at}"]`).click();
+    const actions = table.getByRole('button', { name: 'Row and column actions' });
+    await expect(actions).toBeVisible();
+    const button = (await actions.boundingBox())!;
+    const box = (await grid.boundingBox())!;
+    expect(button.x).toBeGreaterThanOrEqual(box.x + box.width);
+    await page.keyboard.press('Escape');
+  }
+});
+
+test('code shows no ligatures, in the highlighted lines and in the editor', async ({ page }) => {
+  await open(page);
+  const row = page
+    .locator('[data-today-date] [data-today-node]')
+    .filter({ hasText: 'retryJoin' })
+    .first();
+  const ligatures = (selector: string) =>
+    row.locator(selector).evaluate((element) => getComputedStyle(element).fontVariantLigatures);
+  expect(await ligatures('[data-today-code-tokens]')).toBe('none');
+  await row.locator('pre').first().click();
+  expect(await ligatures('[data-today-code-editor]')).toBe('none');
+  expect(await ligatures('[data-today-code-tokens]')).toBe('none');
 });
