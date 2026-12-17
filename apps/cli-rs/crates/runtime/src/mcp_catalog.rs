@@ -1597,9 +1597,10 @@ mod github_tests {
         );
         let port: Arc<dyn WorktreePort> = Arc::new(GitWorktreeManager::new(&root));
         let sid = SessionId("child".into());
-        let lease = prepare_github_worktree(port.clone(), sid.clone(), "Org/Repo", None, None)
-            .await
-            .unwrap();
+        let lease =
+            prepare_github_worktree(port.clone(), sid.clone(), "Org/Repo", None, None, None)
+                .await
+                .unwrap();
         assert_eq!(lease.base_branch.as_deref(), Some("trunk"));
         assert_eq!(
             lease.worktree_path,
@@ -1611,6 +1612,7 @@ mod github_tests {
             SessionId("next".into()),
             "Org/Repo",
             Some("main"),
+            None,
             None,
         )
         .await

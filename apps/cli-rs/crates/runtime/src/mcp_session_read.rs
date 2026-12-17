@@ -2287,7 +2287,7 @@ impl DaemonRuntime {
                 forward_next_pos = idx;
             }
 
-            let mut failed_turns: BTreeMap<String, &'static str> = BTreeMap::new();
+            let mut failed_turns = BTreeMap::new();
             for (idx, _) in &selected_indices {
                 let entry = &raw_entries[*idx];
                 if entry.get("role").and_then(Value::as_str) == Some("user")
@@ -2305,10 +2305,16 @@ impl DaemonRuntime {
                             notices.push(next);
                         }
                     }
-                    let reason = extract_chat_failure_notice(&notices)
+                    let notice = extract_chat_failure_notice(&notices);
+                    let reason = notice
+                        .as_ref()
                         .map(|n| classify_failure_reason(n.reason.as_deref(), n.message.as_deref()))
                         .unwrap_or("unknown");
-                    failed_turns.insert(uid.to_string(), reason);
+                    let detail = notice
+                        .filter(|n| n.reason.as_deref() == Some("workdir_resolution_failed"))
+                        .and_then(|n| n.message)
+                        .and_then(|message| github_checkout_failure_detail(&message));
+                    failed_turns.insert(uid.to_string(), (reason, detail));
                 }
             }
 
@@ -2368,10 +2374,13 @@ impl DaemonRuntime {
                         Some(id.as_str())
                     };
                     if let Some(key) = failure_key
-                        && let Some(reason) = failed_turns.get(key)
+                        && let Some((reason, detail)) = failed_turns.get(key)
                     {
                         obj.insert("isError".to_string(), json!(true));
                         obj.insert("errorReason".to_string(), json!(reason));
+                        if let Some(detail) = detail {
+                            obj.insert("errorDetail".into(), json!(detail));
+                        }
                     }
                     Value::Object(obj)
                 })

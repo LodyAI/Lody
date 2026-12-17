@@ -1,5 +1,5 @@
 use crate::convex_client::ConvexAsyncClient;
-use lody_ports::backend::GithubRepository;
+use lody_ports::backend::{GithubReadCredential, GithubRepository};
 use lody_ports::{PortError, PortErrorKind, PortResult, UserId, WorkspaceId};
 use serde::Deserialize;
 use serde_json::json;
@@ -19,20 +19,17 @@ struct Repository {
     _id: f64,
     #[serde(rename = "name")]
     _name: String,
-    #[serde(rename = "private")]
-    _private: bool,
+    private: bool,
     full_name: String,
     default_branch: Option<String>,
 }
 
-pub(crate) async fn list_github_repositories(
+async fn enabled_repositories(
     client: &ConvexAsyncClient,
     token: &str,
     workspace: &WorkspaceId,
     requester: &UserId,
-    query: Option<&str>,
-    limit: Option<usize>,
-) -> PortResult<Vec<GithubRepository>> {
+) -> PortResult<Vec<Repository>> {
     if workspace.0.trim().is_empty() || requester.0.trim().is_empty() {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -63,9 +60,86 @@ pub(crate) async fn list_github_repositories(
             "GitHub repository discovery requires a valid login",
         ));
     }
+    Ok(reply.repositories)
+}
+
+pub(crate) async fn authorize_checkout(
+    client: &ConvexAsyncClient,
+    token: &str,
+    workspace: &WorkspaceId,
+    requester: &UserId,
+    repo: &str,
+) -> PortResult<Option<GithubReadCredential>> {
+    if !GithubRepository::valid_full_name(repo) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Invalid GitHub repository",
+        ));
+    }
+    let selected = enabled_repositories(client, token, workspace, requester)
+        .await?
+        .into_iter()
+        .find(|row| row.full_name.eq_ignore_ascii_case(repo))
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "GitHub access denied. Enable this repository in the workspace.",
+            )
+        })?;
+    if !selected.private {
+        return Ok(None);
+    }
+    let unavailable = "GitHub repository credential unavailable. Check the workspace GitHub connection and retry.";
+    let reply = client
+        .call_convex(
+            "action",
+            "github:getAccessTokenByRepoNameForCli",
+            json!({"workspaceId":workspace.0, "repoFullName":selected.full_name,"cliToken":token}),
+        )
+        .await
+        .map_err(|err| {
+            PortError::with_code(err.code(), unavailable).with_disposition(err.disposition())
+        })?;
+    if reply["success"] == false {
+        return Err(match reply["errorCode"].as_str() {
+            Some(
+                "unauthorized"
+                | "not_a_member"
+                | "repo_not_linked"
+                | "installation_not_found"
+                | "repo_not_authorized",
+            ) => PortError::new(
+                PortErrorKind::Forbidden,
+                "GitHub access denied. Grant the workspace GitHub App access to this repository.",
+            ),
+            _ => PortError::new(PortErrorKind::Unavailable, unavailable),
+        });
+    }
+    let secret = reply["token"]
+        .as_str()
+        .filter(|s| {
+            reply["success"] == true && !s.is_empty() && s.bytes().all(|c| c.is_ascii_graphic())
+        })
+        .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, unavailable))?;
+    Ok(Some(GithubReadCredential {
+        repository: selected.full_name,
+        token: secret.to_owned(),
+    }))
+}
+
+pub(crate) async fn list_github_repositories(
+    client: &ConvexAsyncClient,
+    token: &str,
+    workspace: &WorkspaceId,
+    requester: &UserId,
+    query: Option<&str>,
+    limit: Option<usize>,
+) -> PortResult<Vec<GithubRepository>> {
+    let repositories = enabled_repositories(client, token, workspace, requester).await?;
+    let invalid_reply =
+        || PortError::new(PortErrorKind::Internal, "Invalid GitHub repository catalog");
     let needle = query.unwrap_or_default().trim().to_ascii_lowercase();
-    reply
-        .repositories
+    repositories
         .into_iter()
         .filter(|repo| repo.full_name.to_ascii_lowercase().contains(&needle))
         .take(limit.unwrap_or(usize::MAX))

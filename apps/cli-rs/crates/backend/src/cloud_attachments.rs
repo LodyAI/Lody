@@ -1306,6 +1306,16 @@ struct CloudAttachmentBackendWrapper {
 }
 
 impl lody_ports::BackendPort for CloudAttachmentBackendWrapper {
+    fn authorize_github_checkout(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &lody_ports::UserId,
+        repo: &str,
+    ) -> PortResult<Option<lody_ports::backend::GithubReadCredential>> {
+        self.inner
+            .authorize_github_checkout(workspace, requester, repo)
+    }
+
     fn profile(&self) -> &lody_ports::BackendProfile {
         self.inner.profile()
     }

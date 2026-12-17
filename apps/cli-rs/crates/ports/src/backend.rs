@@ -400,7 +400,35 @@ impl GithubRepository {
     }
 }
 
+/// Ephemeral checkout credential. Never serialize it or include it in diagnostics.
+pub struct GithubReadCredential {
+    pub repository: String,
+    pub token: String,
+}
+
 pub trait BackendPort: Send + Sync {
+    /// Check membership and the exact enabled repository before preparing a new checkout.
+    /// Catalog-only backends retain their existing host Git transport.
+    fn authorize_github_checkout(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        repo: &str,
+    ) -> PortResult<Option<GithubReadCredential>> {
+        if self
+            .list_github_repositories(workspace, requester, Some(repo), None)?
+            .iter()
+            .any(|row| row.full_name.eq_ignore_ascii_case(repo))
+        {
+            Ok(None)
+        } else {
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "GitHub access denied. Enable this repository in the workspace.",
+            ))
+        }
+    }
+
     /// List enabled repositories in server order. Apply case-insensitive substring
     /// matching before the optional limit. Mixed-project cursors belong to the caller.
     fn list_github_repositories(

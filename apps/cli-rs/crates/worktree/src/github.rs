@@ -13,7 +13,26 @@ fn unavailable(_: std::io::Error) -> PortError {
 }
 
 fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
-    let out = Command::new("git")
+    run_git(dir, args, None)
+}
+
+fn run_git(
+    dir: &Path,
+    args: &[&str],
+    environment: Option<&std::collections::BTreeMap<String, String>>,
+) -> PortResult<String> {
+    let mut command = Command::new("git");
+    if let Some(env) = environment {
+        command.env_clear().envs(env).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.sslVerify=true",
+        ]);
+    }
+    let out = command
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
@@ -29,7 +48,26 @@ fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
         .output()
         .map_err(unavailable)?;
     if !out.status.success() {
-        // Remote errors can contain URLs with credentials.
+        // Never propagate raw stderr, which may include credential-bearing URLs.
+        if matches!(args[0], "clone" | "fetch" | "ls-remote") {
+            let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            if [
+                "authentication failed",
+                "could not read username",
+                "terminal prompts disabled",
+                "repository not found",
+                "returned error: 403",
+                "returned error: 401",
+            ]
+            .iter()
+            .any(|m| err.contains(m))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "GitHub access denied. Check repository access for the workspace GitHub App.",
+                ));
+            }
+        }
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             format!("GitHub git {} failed", args[0]),
@@ -111,6 +149,25 @@ impl GitWorktreeManager {
             branch,
             &format!("https://github.com/{repo}.git"),
             restore,
+            None,
+        )
+    }
+
+    pub(super) fn prepare_private_github_worktree(
+        &self,
+        checkout: lody_ports::execution::GithubCheckout,
+        session: &SessionId,
+        branch: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        let repo = checkout.repository;
+        self.prepare_from_origin(
+            &repo,
+            session,
+            branch,
+            &format!("https://github.com/{repo}.git"),
+            restore,
+            Some(&checkout.environment),
         )
     }
 
@@ -121,7 +178,9 @@ impl GitWorktreeManager {
         branch: Option<&str>,
         origin: &str,
         restore: Option<&str>,
+        environment: Option<&std::collections::BTreeMap<String, String>>,
     ) -> PortResult<WorktreeLease> {
+        let remote_git = |dir: &Path, args: &[&str]| run_git(dir, args, environment);
         let sid = &session.0;
         if !GithubRepository::valid_full_name(repo)
             || sid.len() > 128
@@ -209,7 +268,7 @@ impl GitWorktreeManager {
         }
         managed_dir(&dir, "cache")?;
         if !bare.exists() {
-            git(
+            remote_git(
                 &dir,
                 &["clone", "--bare", "--no-local", "--", origin, "bare.git"],
             )?;
@@ -239,7 +298,7 @@ impl GitWorktreeManager {
         }
         // Only refresh remote-tracking refs. An old cached branch cannot prove
         // that a requested base still exists on origin.
-        git(
+        remote_git(
             &bare,
             &[
                 "fetch",
@@ -254,7 +313,7 @@ impl GitWorktreeManager {
         )?;
         let base = match branch {
             Some(branch) => branch.to_owned(),
-            None => git(&bare, &["ls-remote", "--symref", "origin", "HEAD"])?
+            None => remote_git(&bare, &["ls-remote", "--symref", "origin", "HEAD"])?
                 .lines()
                 .find_map(|line| {
                     line.strip_prefix("ref: refs/heads/")?
@@ -342,6 +401,7 @@ mod tests {
                 branch,
                 origin.to_str().unwrap(),
                 None,
+                None,
             )
         };
         let first = prepare("12345678-a", None).unwrap();
@@ -377,6 +437,7 @@ mod tests {
                 Some("feature/test"),
                 origin.to_str().unwrap(),
                 Some(&second.branch_name),
+                None,
             )
             .unwrap();
         assert_eq!(restored, second);
@@ -408,7 +469,7 @@ mod tests {
             ("org/repo", "sid", Some("topic~1")),
         ] {
             let err = manager
-                .prepare_from_origin(repo, &SessionId(sid.into()), branch, "unused", None)
+                .prepare_from_origin(repo, &SessionId(sid.into()), branch, "unused", None, None)
                 .unwrap_err();
             assert_eq!(err.kind(), PortErrorKind::InvalidInput);
         }

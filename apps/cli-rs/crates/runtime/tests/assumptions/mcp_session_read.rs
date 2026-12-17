@@ -804,6 +804,16 @@ async fn mcp_read_roost_and_loro_filters_pagination_truncation_and_failures() {
             }]
         }),
         json!({
+            "id":"checkout-failure","role":"user","userId":uid,"status":"failed",
+            "timestamp":"2026-12-12T11:58:00.000Z","items":[{"type":"text","text":"first checkout"}]
+        }),
+        json!({
+            "id":"checkout-notice","role":"system","timestamp":"2026-12-12T11:58:01.000Z",
+            "items":[{"type":"system_notice","name":"chat_failed","meta":{
+                "reason":"workdir_resolution_failed","message":"GitHub access denied. private-test-sentinel"
+            }}]
+        }),
+        json!({
             "id": "u_r_2",
             "role": "user",
             "userId": uid,
@@ -1055,6 +1065,21 @@ async fn mcp_read_roost_and_loro_filters_pagination_truncation_and_failures() {
             .as_str()
             .is_some_and(|t| t.contains("operation_completion op_sub_1"))
     );
+
+    let denied = roost_hist["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "checkout-failure")
+        .unwrap();
+    assert_eq!(denied["errorReason"], "permission_denied");
+    assert!(
+        denied["errorDetail"]
+            .as_str()
+            .unwrap()
+            .contains("GitHub access denied")
+    );
+    assert!(!denied.to_string().contains("private-test-sentinel"));
 
     // Backward & forward pagination on Session B
     let h_page1 = unwrap_mcp_json(

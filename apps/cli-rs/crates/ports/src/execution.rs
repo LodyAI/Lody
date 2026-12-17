@@ -1004,6 +1004,12 @@ pub struct ProjectSkillsListing {
     pub unchanged: Option<bool>,
 }
 
+/// Isolated environment for Git network commands only. Contains a transient auth header.
+pub struct GithubCheckout {
+    pub repository: String,
+    pub environment: std::collections::BTreeMap<String, String>,
+}
+
 pub trait WorktreePort: Send + Sync {
     fn supports_git_worktree(&self) -> bool;
     fn acquire_worktree(
@@ -1022,6 +1028,16 @@ pub trait WorktreePort: Send + Sync {
         _restore_branch_name: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         self.acquire_worktree(project_id, project_root, session_id, base_branch)
+    }
+    /// Never fall back to a different identity for an authorized private checkout.
+    fn checkout_private_github(
+        &self,
+        _checkout: GithubCheckout,
+        _session: &SessionId,
+        _base: Option<&str>,
+        _restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        Err(PortError::capability_unavailable("githubPrivateCheckout"))
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.

@@ -1477,6 +1477,23 @@ impl EntitlementPort for ControlBackendPortAdapter {
 }
 
 impl BackendPort for ControlBackendPortAdapter {
+    fn authorize_github_checkout(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        repo: &str,
+    ) -> PortResult<Option<lody_ports::backend::GithubReadCredential>> {
+        let control = self
+            .github
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("githubRepositoryCatalog"))?;
+        let convex = control.current_convex();
+        let token = control.require_token()?;
+        Self::run_sync(crate::github_catalog::authorize_checkout(
+            &convex, &token, workspace, requester, repo,
+        ))
+    }
+
     fn list_github_repositories(
         &self,
         workspace_id: &WorkspaceId,

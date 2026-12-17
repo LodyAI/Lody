@@ -895,9 +895,74 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
+/// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
+pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            env.insert(key.to_string(), value);
+        }
+    }
+    env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+    env.insert(
+        "GIT_CONFIG_GLOBAL".into(),
+        if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
+    );
+    env.insert("GIT_ALLOW_PROTOCOL".into(), "https".into());
+    env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+    env.insert(
+        "GIT_CONFIG_KEY_0".into(),
+        format!("http.https://github.com/{repository}.git.extraHeader"),
+    );
+    env.insert("GIT_CONFIG_VALUE_0".into(), header);
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_git_auth_is_transient_and_exactly_repo_scoped() {
+        let env = github_checkout_env("example/project", "Authorization: Basic synthetic".into());
+        let probe = |target: &str| {
+            std::process::Command::new("git")
+                .env_clear()
+                .envs(&env)
+                .args(["config", "--get-urlmatch", "http.extraHeader", target])
+                .output()
+                .unwrap()
+        };
+        let result = probe("https://github.com/example/project.git");
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            "Authorization: Basic synthetic"
+        );
+        assert!(
+            !probe("https://github.com/example/other.git")
+                .status
+                .success()
+        );
+        assert!(
+            !probe("https://example.invalid/example/project.git")
+                .status
+                .success()
+        );
+    }
 
     #[test]
     fn mcp_stdio_env_clears_cloud_endpoints_in_local_mode_and_omits_credentials() {
