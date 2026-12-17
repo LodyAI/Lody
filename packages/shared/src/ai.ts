@@ -1082,6 +1082,7 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'agent-full-access':
     case 'danger-full-access':
+    case 'full-access':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
     // Claude (CLAUDE_STATIC_MODES), including Antigravity's kebab-case spellings
     case 'auto':
@@ -1452,7 +1453,7 @@ export function computeTitleGenerationDefaults(
       continue;
     }
 
-    if (opt.category === 'mode') {
+    if (opt.category === 'mode' || opt.category === '_permission') {
       defaults[opt.id] =
         selectByLowestRank(opt.options, leastPermissionModeRank) ?? opt.currentValue;
     } else if (opt.id === 'reasoning_effort' || opt.category === 'thought_level') {
