@@ -1791,6 +1791,16 @@ impl MobileLodyClient {
     /// Mints or returns a cached scoped encrypted attachment token for `workspace_id`
     /// via verified `content_grant` (`e2eeContent:contentStreamsToken`).
     pub fn e2ee_attachment_token(&self, workspace_id: String) -> Result<String, MobileClientError> {
+        self.refresh_e2ee_attachment_token(workspace_id, false)
+    }
+
+    /// Mints (or returns cached unless `force_refresh` is true) a scoped encrypted attachment
+    /// token for `workspace_id`, failing closed when the workspace is locked or revoked.
+    pub fn refresh_e2ee_attachment_token(
+        &self,
+        workspace_id: String,
+        force_refresh: bool,
+    ) -> Result<String, MobileClientError> {
         if workspace_id.trim().is_empty() {
             return Err(MobileClientError::invalid_input(
                 "workspace_id must not be empty",
@@ -1814,12 +1824,14 @@ impl MobileLodyClient {
         let genesis_hash = match engine.workspace_security_mode(&ws_id) {
             WorkspaceSecurityMode::Encrypted { genesis_hash } => genesis_hash,
             WorkspaceSecurityMode::Plaintext => {
+                drop(backend.evict_attachment_token(&ws_id));
                 return Err(MobileClientError::invalid_input(format!(
                     "workspace '{}' is plaintext; e2ee attachment token not applicable",
                     ws_id.0
                 )));
             }
             WorkspaceSecurityMode::Unknown => {
+                drop(backend.evict_attachment_token(&ws_id));
                 return Err(MobileClientError::new(
                     lody_ports::ErrorCode::Forbidden.as_str(),
                     format!(
@@ -1830,14 +1842,31 @@ impl MobileLodyClient {
             }
         };
 
-        if let Some(cached) = backend.cached_attachment_token(&ws_id)? {
+        let state = self.tokio_runtime.block_on(engine.state_v2(&ws_id))?;
+        if !matches!(state, Some(E2eeStateV2::Unlocked { .. })) {
+            drop(backend.evict_attachment_token(&ws_id));
+            return Err(MobileClientError::new(
+                lody_ports::ErrorCode::Forbidden.as_str(),
+                format!(
+                    "workspace '{}' is locked or revoked; attachment token blocked",
+                    ws_id.0
+                ),
+            ));
+        }
+
+        if force_refresh {
+            backend.evict_attachment_token(&ws_id)?;
+        } else if let Some(cached) = backend.cached_attachment_token(&ws_id)? {
             return Ok(cached.token);
         }
 
-        drop(
-            self.tokio_runtime
-                .block_on(engine.content_grant(&ws_id, &genesis_hash))?,
-        );
+        if let Err(err) = self
+            .tokio_runtime
+            .block_on(engine.content_grant(&ws_id, &genesis_hash))
+        {
+            drop(backend.evict_attachment_token(&ws_id));
+            return Err(err.into());
+        }
         let minted = backend.cached_attachment_token(&ws_id)?.ok_or_else(|| {
             MobileClientError::unavailable(
                 "e2ee attachmentToken missing from contentStreamsToken reply",

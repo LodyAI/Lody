@@ -218,6 +218,17 @@ impl MobileConvexControlBackend {
             .filter(|entry| entry.refresh_after_ms > now_ms)
             .cloned())
     }
+
+    pub(crate) fn evict_attachment_token(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let mut guard = self.inner.attachment_tokens.write().map_err(|_| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "attachment token cache lock poisoned",
+            )
+        })?;
+        guard.remove(&workspace_id.0);
+        Ok(())
+    }
 }
 
 impl LodyControlBackend for MobileConvexControlBackend {

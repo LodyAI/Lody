@@ -30,7 +30,7 @@ use lody_mobile_projection::{
     E2eeCreateWorkspaceParams, E2eeCreateWorkspaceResult, E2eeDeviceSummary, E2eeDeviceSummaryKind,
     E2eeInviteCreateParams, E2eeInviteCreateResult, E2eeInviteDecideParams, E2eeInviteDecideResult,
     E2eeInviteJoinParams, E2eeInviteJoinResult, E2eeInviteListPendingParams,
-    E2eeInviteListPendingResult, E2eeInviteRevokeParams, E2eeInviteRevokeResult,
+    E2eeInviteListPendingResult, E2eeInviteRevokeParams, E2eeInviteRevokeResult, E2eeInviteRole,
     E2eeMachineSharingListParams, E2eeMachineSharingListResult, E2eeMachineSharingPolicySummary,
     E2eeMachineSharingUpdateParams, E2eeMachineSharingUpdateResult, E2eeMailboxDeliverySummary,
     E2eeManageActionKind, E2eeManageActionParams, E2eeManageActionResult, E2eeManageListParams,
@@ -65,14 +65,52 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Mutex as AsyncMutex;
 use url::form_urlencoded;
 use zeroize::Zeroizing;
 
 const MEMBER_LINK_MAC_DOMAIN: &str = "lody-e2ee/member-join-request-mac/v1\0";
+const INVITE_SAFETY_NUMBER_DOMAIN: &str = "lody-e2ee/safety-number/v1\0";
 const INVITE_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
 const MAX_KEY_PACKAGE_CHARS: usize = 40_960;
 const MAX_EVIDENCE_BYTES: usize = 16_384;
+
+static INVITE_ROLES: OnceLock<AsyncMutex<BTreeMap<String, E2eeInviteRole>>> = OnceLock::new();
+
+fn invite_roles_map() -> &'static AsyncMutex<BTreeMap<String, E2eeInviteRole>> {
+    INVITE_ROLES.get_or_init(|| AsyncMutex::new(BTreeMap::new()))
+}
+
+fn invite_role_key(workspace_id: &str, token: &str) -> String {
+    format!("{workspace_id}\0{token}")
+}
+
+fn derive_invite_safety_number(key_package_json: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(INVITE_SAFETY_NUMBER_DOMAIN.as_bytes());
+    hasher.update(key_package_json.as_bytes());
+    let digest = hasher.finalize();
+    let mut groups = Vec::with_capacity(6);
+    for i in 0..6 {
+        let off = i * 4;
+        let n = u32::from_be_bytes([
+            digest[off],
+            digest[off + 1],
+            digest[off + 2],
+            digest[off + 3],
+        ]);
+        groups.push(format!("{:05}", n % 100_000));
+    }
+    groups.join(" ")
+}
+
+fn normalize_safety_number(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(char::to_uppercase)
+        .collect()
+}
 
 #[derive(Clone)]
 pub(crate) struct StoredLinkSecret {
@@ -469,6 +507,7 @@ fn user_id_from_account(account_id: &str) -> PortResult<UserId> {
 struct DecodedMemberKeyPackage {
     fields: MemberEvidenceFields,
     evidence_bytes: Vec<u8>,
+    credential_hash_hex: String,
     device_id: [u8; 32],
     safety_number: String,
 }
@@ -592,10 +631,11 @@ fn decode_v2_member_key_package(raw: &str) -> PortResult<DecodedMemberKeyPackage
             "invalid member keyPackage device credential binding signature",
         )
     })?;
-    let safety_number = format_safety_number_from_bytes(&device_id);
+    let safety_number = derive_invite_safety_number(raw);
     Ok(DecodedMemberKeyPackage {
         fields,
         evidence_bytes,
+        credential_hash_hex: cred_hash_hex.to_string(),
         device_id,
         safety_number,
     })
@@ -915,6 +955,23 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             .await?,
     );
 
+    invite_roles_map()
+        .lock()
+        .await
+        .insert(invite_role_key(&p.workspace_id, &token_hex), p.role);
+
+    let web_origin = {
+        let profile = engine.control_backend.profile();
+        match profile.typed_site_origin().ok().flatten() {
+            Some(site) => site.as_str().trim_end_matches('/').to_string(),
+            None => profile
+                .server_origin_typed()?
+                .as_str()
+                .trim_end_matches('/')
+                .to_string(),
+        }
+    };
+
     let encoded_public_offer =
         percent_encode_component(&serde_json::to_string(&public_offer).unwrap_or_default());
     if is_email {
@@ -922,7 +979,7 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             "e2eeInviteCreate",
             E2eeInviteCreateResult {
                 invitation_id: token_hex.clone(),
-                invite_url: format!("https://lody.ai/join/{token_hex}#e2ee={encoded_public_offer}"),
+                invite_url: format!("{web_origin}/join/{token_hex}#e2ee={encoded_public_offer}"),
                 share_secret: "email".to_string(),
                 expires_at: expires_at as i64,
             },
@@ -945,7 +1002,7 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         E2eeInviteCreateResult {
             invitation_id: token_hex.clone(),
             invite_url: format!(
-                "https://lody.ai/join/{token_hex}#e2ee={encoded_public_offer}&s={encoded_secret}"
+                "{web_origin}/join/{token_hex}#e2ee={encoded_public_offer}&s={encoded_secret}"
             ),
             share_secret: link_secret.to_string(),
             expires_at: expires_at as i64,
@@ -1277,7 +1334,6 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
     .map_err(|e| PortError::new(PortErrorKind::Internal, format!("build key bundle: {e}")))?;
     let device_id_bytes = ident.device_id;
     let device_id_hex = hex::encode(device_id_bytes);
-    let safety_number = format_safety_number_from_bytes(&device_id_bytes);
 
     let credential_bytes = Zeroizing::new(random_bytes::<32>()?);
     let credential_hash_bytes: [u8; 32] = Sha256::digest(credential_bytes.as_slice()).into();
@@ -1333,6 +1389,7 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         "bindingSignature": hex::encode(binding_sig),
     }))
     .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode keyPackage: {e}")))?;
+    let safety_number = derive_invite_safety_number(&key_package_json);
 
     let request_mac = match share_secret_opt.as_deref() {
         Some(secret) => Some(compute_join_request_mac(
@@ -1413,9 +1470,7 @@ async fn s5_invite_list_pending(
             .to_string();
         let account_id = item["accountId"].as_str().unwrap_or("").to_string();
         let pkg_raw = item["keyPackageHex"].as_str().unwrap_or("");
-        let safety_number = decode_v2_member_key_package(pkg_raw)
-            .map(|decoded| decoded.safety_number)
-            .unwrap_or_else(|_| format_safety_number_from_bytes(request_id.as_bytes()));
+        let safety_number = decode_v2_member_key_package(pkg_raw)?.safety_number;
         let token = item["offer"]["token"].as_str().unwrap_or("");
         let mac_status = match (secrets.get(token), item["requestMac"].as_str()) {
             (Some(saved), Some(mac)) => match compute_join_request_mac(
@@ -1511,7 +1566,7 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
 
     let secrets = load_merged_link_secrets(engine).await?;
     let token = req_doc["offer"]["token"].as_str().unwrap_or("");
-    if let Some(saved) = secrets.get(token) {
+    let mac_verified = if let Some(saved) = secrets.get(token) {
         let actual_mac = req_doc["requestMac"].as_str().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Forbidden,
@@ -1531,15 +1586,28 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
                 "tampered member join request MAC",
             ));
         }
-    }
+        true
+    } else {
+        false
+    };
 
-    if let Some(ref confirmed) = p.confirmed_safety_number
-        && confirmed.trim() != decoded_pkg.safety_number.trim()
-    {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "confirmedSafetyNumber mismatch",
-        ));
+    match p.confirmed_safety_number.as_deref() {
+        Some(confirmed)
+            if normalize_safety_number(confirmed)
+                != normalize_safety_number(&decoded_pkg.safety_number) =>
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "confirmedSafetyNumber mismatch",
+            ));
+        }
+        None if !mac_verified => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "confirmedSafetyNumber is required when invite link secret is unavailable",
+            ));
+        }
+        _ => {}
     }
 
     let account_id = req_doc["accountId"].as_str().unwrap_or("").trim();
@@ -1554,18 +1622,30 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         ));
     }
 
+    let invite_role = invite_roles_map()
+        .lock()
+        .await
+        .get(&invite_role_key(&p.workspace_id, token))
+        .copied()
+        .unwrap_or(E2eeInviteRole::Member);
+    let target_role = match invite_role {
+        E2eeInviteRole::Member => Role::Member,
+        E2eeInviteRole::Admin => Role::Admin,
+    };
+
     let kb = &decoded_pkg.fields.key_bundle;
-    let _rec_hash = engine
-        .admit_member_typed(
-            &ws,
-            decoded_pkg.fields.request_id,
-            decoded_pkg.fields.user_id,
-            decoded_pkg.fields.request_id,
-            kb.clone(),
-            &decoded_pkg.evidence_bytes,
-            Some(exp),
-        )
-        .await?;
+    let _rec_hash = Box::pin(engine.admit_member_typed(
+        &ws,
+        decoded_pkg.fields.request_id,
+        decoded_pkg.fields.user_id,
+        decoded_pkg.fields.request_id,
+        kb.clone(),
+        &decoded_pkg.evidence_bytes,
+        Some(exp),
+        target_role,
+        Some(decoded_pkg.credential_hash_hex.clone()),
+    ))
+    .await?;
 
     let rt = engine
         .resolve_runtime_for_command(&ws, Some(custody.scope.group_id))
@@ -1651,6 +1731,10 @@ async fn s5_invite_revoke(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         })
         .await?;
     remove_persisted_link_secret(engine, &p.token).await?;
+    invite_roles_map()
+        .lock()
+        .await
+        .remove(&invite_role_key(&p.workspace_id, &p.token));
     let revoked = reply["revoked"].as_bool().unwrap_or(true);
     encode_s5(
         "e2eeInviteRevoke",
@@ -2009,20 +2093,83 @@ async fn s5_machine_sharing_update(
     )
 }
 
+async fn fetch_member_profiles(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &str,
+) -> BTreeMap<String, (Option<String>, Option<String>)> {
+    let mut out = BTreeMap::new();
+    let Some(cloud) = engine.cloud_rpc.as_ref() else {
+        return out;
+    };
+    let Ok(list_val) = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersWorkspaces)
+        .await
+    else {
+        return out;
+    };
+    let items = list_val
+        .as_array()
+        .or_else(|| list_val.get("workspaces").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    for item in items {
+        let ws_match = item["id"].as_str() == Some(workspace_id)
+            || item["workspaceId"].as_str() == Some(workspace_id);
+        if !ws_match {
+            continue;
+        }
+        if let Some(arr) = item["members"].as_array() {
+            for entry in arr {
+                let user = &entry["user"];
+                let uid = entry["userId"]
+                    .as_str()
+                    .or_else(|| user["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(uid) = uid else {
+                    continue;
+                };
+                let name = user["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let email = user["email"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                out.insert(uid.to_string(), (name, email));
+            }
+        }
+        break;
+    }
+    out
+}
+
 async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
     let p: E2eeManageListParams = decode_s5("e2eeManageList", params)?;
     let ws = WorkspaceId(p.workspace_id.clone());
-    let listed = engine.handle_list_devices(&ws).await?;
+    let (listed_devices, state_val) = engine.list_devices_typed(&ws).await?;
     let rt = engine.resolve_runtime_for_command(&ws, None).await?;
     let snap = rt
         .inspect_verified_ledger()
         .await
         .map_err(|e| map_runtime_err(&e))?;
 
-    let own_device_id = listed["deviceId"].as_str().unwrap_or("").to_string();
+    let own_device_id = rt
+        .device_id()
+        .await
+        .map(hex::encode)
+        .unwrap_or_else(|| state_val["deviceId"].as_str().unwrap_or("").to_string());
     let genesis_hash = hex::encode(snap.genesis);
     let epoch = i64::from(snap.epoch);
     let safety_number = safety_number_from_hex(&own_device_id).unwrap_or_default();
+
+    let listed_by_id: BTreeMap<String, _> = listed_devices
+        .into_iter()
+        .map(|d| (d.device_id.clone(), d))
+        .collect();
 
     let mut device_counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut devices = Vec::with_capacity(snap.devices.len());
@@ -2041,15 +2188,29 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         } else {
             E2eeDeviceSummaryKind::Unknown
         };
-        let label = match dev
-            .machine_id
-            .as_deref()
+        let listed_entry = listed_by_id.get(&did_hex);
+        let decrypted_note = listed_entry
+            .and_then(|entry| entry.note.as_deref())
             .map(str::trim)
-            .filter(|m| !m.is_empty())
-        {
-            Some(mid) => mid.to_string(),
-            None => format!("Device {}", &did_hex[..8.min(did_hex.len())]),
+            .filter(|s| !s.is_empty());
+        let (label, label_from_note) = match decrypted_note {
+            Some(note) => (note.to_string(), Some(true)),
+            None => (
+                match dev
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    Some(mid) => mid.to_string(),
+                    None => format!("Device {}", &did_hex[..8.min(did_hex.len())]),
+                },
+                None,
+            ),
         };
+        let approved_at = listed_entry
+            .and_then(|entry| entry.approved_at)
+            .and_then(|ms| i64::try_from(ms).ok());
         devices.push(E2eeDeviceSummary {
             device_id: did_hex.clone(),
             account_id,
@@ -2058,11 +2219,12 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
             is_current: did_hex == own_device_id,
             revoked: false,
             safety_number: format_safety_number_from_bytes(did),
-            label_from_note: None,
-            approved_at: None,
+            label_from_note,
+            approved_at,
         });
     }
 
+    let member_profiles = fetch_member_profiles(engine, &p.workspace_id).await;
     let mut members = Vec::with_capacity(snap.members.len());
     for (mid, m) in &snap.members {
         let mid_hex = hex::encode(mid);
@@ -2072,11 +2234,14 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
             Role::Member => E2eeMemberRole::Member,
             Role::Guest => E2eeMemberRole::Guest,
         };
+        let (name, email) = super::account_id_from_ledger_user_id(&m.user_id)
+            .and_then(|uid| member_profiles.get(&uid))
+            .cloned()
+            .unwrap_or((None, None));
         members.push(E2eeMemberSummary {
-            account_id: super::account_id_from_ledger_user_id(&m.user_id)
-                .unwrap_or_else(|| hex::encode(m.user_id)),
-            name: None,
-            email: None,
+            account_id: mid_hex.clone(),
+            name,
+            email,
             role,
             device_count: device_counts.get(&mid_hex).copied().unwrap_or(0),
             revoked: false,
