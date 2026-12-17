@@ -2501,9 +2501,12 @@ dependencies = [
 name = "lody-backend"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "ed25519-dalek 2.2.0",
+ "getrandom 0.3.4",
  "hex",
  "http",
  "hyper-util",
@@ -2737,6 +2740,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "fd-lock",
+ "flate2",
  "flock-rs",
  "futures-util",
  "hex",
@@ -2882,10 +2886,12 @@ dependencies = [
  "lody-telemetry",
  "parking_lot",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tokio",
  "zstd 0.14.5",
 ]
 

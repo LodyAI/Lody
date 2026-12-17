@@ -29,11 +29,9 @@ File-by-file responsibilities: [README.md](README.md).
   attempt-start head proof and advances a path only when its `newText` matches
   current disk.
 - Shared file tree/All Changes uses owner-session Flock stream
-  `<workspace-id>:fi:<master-session-id>` (one file row plus an optional opaque generation row per changed path); successful changes or
-  targeted repairs advance signal stream `<workspace-id>:fis:<master-session-id>`,
-  and the named Flock bridge in `apps/cli/src/lib/loro/doc.ts` lets Electron
-  invalidate and refresh its Machine RPC snapshot. Both streams have 180-day TTL and
-  must not enter repo meta. Root activation and terminal turn refresh may mirror only
+  `<workspace-id>:fi:<master-session-id>` (one file row plus an optional opaque generation row per changed path).
+  Readers observe FI directly. Do not publish a separate FIS revision. Preserve
+  legacy FIS routing and the 180-day TTL for existing rooms. Neither room enters repo meta. Root activation and terminal turn refresh may mirror only
   compact aggregate file counts and text add/del `diffStats` from the complete All Changes set before index
   trimming, including uncommitted work even with an associated PR. Statistics reconciliation
   must run when requested even if the index is unchanged. Unknown line counts preserve prior line totals while complete path counts still update; confirmed binary files contribute no text lines.
@@ -95,14 +93,13 @@ File-by-file responsibilities: [README.md](README.md).
   exits on IPC disconnect. Do not restore direct or per-directory watches in the service.
 - Child sessions resolve file operations against the parent session host/worktree when
   the session metadata has a parent.
-- Shared file-index publishing is content-deduped. Do not publish full rows or advance the
-  `<workspace-id>:fis:<master-session-id>` signal only to bump `updatedAtMs`; unchanged
+- Shared file-index publishing is content-deduped. Do not publish full rows
+  solely to bump `updatedAtMs`. Unchanged
   rows must not wake file surfaces. Transport/Meta reconnects are not dirty signals and
   must not rescan known owners. Initial activation reconciles only that owner. A failed
-  write/flush/post-sync/signal transaction schedules bounded exponential-backoff repair
-  only for the affected owner, serialized with its local refresh publication and using
-  the latest in-memory state. Keep a failed signal pending even when the FI repair already
-  landed so the targeted repair cannot mistake the transaction for complete.
+  FI write, flush or sync schedules bounded exponential-backoff repair only for the
+  affected owner, serialized with local publication using the latest in-memory state.
+  A repair reconciles with remote even when the previous local commit left no new rows.
 - Machine RPC handlers run concurrently ([contract](../../../../../packages/loro-streams-rpc/AGENTS.md)).
   `save-text` uses `serializeByAbsolutePath` for an atomic read-check-write per file;
   different files stay parallel. Pure reads (open/refresh/diff) stay lock-free.
@@ -112,8 +109,10 @@ File-by-file responsibilities: [README.md](README.md).
 - Diff blob handlers and on-demand workspace queries (`code-collab/search-files`,
   `code-collab/list-dir`, `code-collab/check-paths`, gated on `codeCollabOnDemandQueries`)
   are capability-gated pure reads. They do not start watches, publish Flock, initialize
-  a snapshot database or migrate it. Encrypted manifest/blob/query calls are session reads: a Guest needs a
-  current read grant for the Session, and saves stay refused; no execution claims or write-operation logs. Reauthorize each page and serve only session-issued handles;
+  a snapshot database or migrate it. Encrypted manifest/blob reads require sessionRead,
+  including a current Session grant for Guests. Workspace queries require machineRead.
+  Neither read uses execution claims or write logs. Guests cannot save.
+  Reauthorize each page and serve only session-issued handles;
   never resolve a caller's hash as global authority.
   Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
   Generation rows contain no content hashes. Disk identity and non-Git base metadata

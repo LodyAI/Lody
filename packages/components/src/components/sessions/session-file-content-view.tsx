@@ -707,6 +707,7 @@ function SessionFileContentViewImpl({
 
   const normalizedPath = useMemo(() => filePath.trim(), [filePath]);
   const [retryRevision, setRetryRevision] = useState(0);
+  const [fullEditRequestedPath, setFullEditRequestedPath] = useState<string | null>(null);
   const [lastOpenRequest, setLastOpenRequest] = useState({ path: normalizedPath, focusRequestSeq });
   // Reopening an already-active failed tab is a new read, not just cursor focus.
   // Successful previews (especially unsaved drafts) retain their current snapshot.
@@ -949,7 +950,10 @@ function SessionFileContentViewImpl({
             providerSourceState: providerState.sourceState,
           });
           const result = normalizePinnedProviderOpenResult(
-            await fileProvider.openFile(fileId ?? normalizedPath, { previewSignal: signal }),
+            await fileProvider.openFile(fileId ?? normalizedPath, {
+              previewSignal: signal,
+              ...(fullEditRequestedPath === normalizedPath ? { fullEdit: true } : {}),
+            }),
             {
               ...(fileId === undefined ? {} : { fileId }),
               path: normalizedPath,
@@ -1002,6 +1006,7 @@ function SessionFileContentViewImpl({
     localWorktreeRepoKey,
     localWorktreeSessionId,
     normalizedPath,
+    fullEditRequestedPath,
     fileProvider,
     fileId,
     isActiveSurface,
@@ -1761,6 +1766,17 @@ function SessionFileContentViewImpl({
         key={normalizedPath}
         source={data.snapshot.source}
         active={isActiveSurface}
+        targetLine={startLine}
+        focusRequestSeq={focusRequestSeq}
+        onLoadFullForEdit={
+          shouldUseProviderFileContent && fileProvider
+            ? () => {
+                setFullEditRequestedPath(normalizedPath);
+                setData({ status: 'loading' });
+                setRetryRevision((revision) => revision + 1);
+              }
+            : undefined
+        }
         onOpenExternal={fileErrorActions?.localHost?.onOpen}
       />
     );

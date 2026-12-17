@@ -3328,4 +3328,661 @@ describe('Agent configuration control', () => {
     });
     expect(sent).toEqual([]);
   });
+
+  it('routes Code Collab v3 local methods only to trusted local machines with strict byte limits', async () => {
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+    const sent: LocalMachineRpcRequest[] = [];
+    let nextReply: unknown = {
+      ok: true,
+      result: {
+        status: 'ok',
+        hostInstance,
+        capabilityGeneration: 1,
+        capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+      },
+    };
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (channel: string, request: LocalMachineRpcRequest) => {
+          expect(channel).toBe('machineRpc.send');
+          sent.push(request);
+          return nextReply;
+        },
+      },
+    });
+
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: (id) => (id === localMachineId ? 'local' : 'cloud'),
+        resolvePlaneForMachine: async (id) => (id === localMachineId ? 'local' : 'cloud'),
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Remote Streams RPC must never be called for v3');
+      },
+      requestEncryptedFeature: async () => {
+        throw new Error('E2EE remote RPC must never be called for v3');
+      },
+    });
+
+    // Cloud target returns null without calling IPC or cloud.
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        remoteMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+    expect(sent).toHaveLength(0);
+
+    // Local target succeeds and carries ownerSessionId only on outer envelope.
+    const ctx = await facade.requestLocalCodeCollabV3Context(
+      localMachineId,
+      { sessionId },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(ctx).toEqual({
+      status: 'ok',
+      hostInstance,
+      capabilityGeneration: 1,
+      capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+    });
+    expect(sent[0]).toMatchObject({
+      machineId: localMachineId,
+      workspaceId,
+      ownerSessionId: 'owner-1',
+      method: 'code-collab/v3-context',
+      params: { sessionId },
+    });
+
+    // v3-query dir and v3-diff succeed on local target.
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-1',
+        entries: [{ name: 'index.ts', kind: 'file' }],
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'live',
+      },
+    };
+    const queryRes = await facade.requestLocalCodeCollabV3Query(
+      localMachineId,
+      {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        kind: 'dir',
+        path: 'src',
+      },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(queryRes).toMatchObject({ status: 'ok', entries: [{ name: 'index.ts', kind: 'file' }] });
+
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'diff-rev-1',
+        comparisonId: 'cmp-1',
+        base: 'main',
+        entries: [{ path: 'src/index.ts', status: 'ok', add: 3, del: 1 }],
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'snapshot',
+      },
+    };
+    const diffRes = await facade.requestLocalCodeCollabV3Diff(
+      localMachineId,
+      {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        source: { kind: 'current', scope: 'branch' },
+      },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(diffRes).toMatchObject({ status: 'ok', comparisonId: 'cmp-1' });
+
+    nextReply = { ok: false, error: 'method_unavailable' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = { ok: false, code: 'method_unavailable', error: 'invalid_request' };
+    expect(
+      await facade.requestLocalCodeCollabV3Query(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: 'src',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = {
+      ok: false,
+      code: 'invalid_input',
+      error: "unsupported machine-rpc method 'code-collab/v3-context'",
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = { ok: false, code: 'unsupported_before_dispatch', error: 'old_host' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = { ok: false, code: 'method_unavailable', error: 'x'.repeat(262144) };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    nextReply = { ok: false, code: 'permission_denied', error: 'method_unavailable' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'permission_denied' });
+
+    nextReply = { ok: false, error: 'request_timeout' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable', retryable: true });
+
+    nextReply = { ok: false, error: 'invalid_response:http_400' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    const futureHost = {
+      ok: true,
+      result: {
+        status: 'ok',
+        hostInstance,
+        capabilityGeneration: 1,
+        capabilities: {
+          codeCollabV3LocalBrowse: 2,
+          codeCollabV3LocalDiffList: 1,
+          codeCollabV3LocalFiles: 1,
+        },
+      },
+    };
+    nextReply = futureHost;
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual(futureHost.result);
+
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-diff-live',
+        comparisonId: 'cmp-live',
+        entries: [{ path: 'src/index.ts', status: 'ok' }],
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'live',
+      },
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Diff(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    nextReply = {
+      ok: true,
+      result: { status: 'unchanged', revision: 'rev-1' },
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Query(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: 'src',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+    expect(
+      await facade.requestLocalCodeCollabV3Diff(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+          ifRevision: 'rev-expected',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+    expect(
+      await facade.requestLocalCodeCollabV3Diff(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+          ifRevision: 'rev-1',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'unchanged', revision: 'rev-1' });
+
+    nextReply = { ok: true, result: { invalid: true } };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    // Oversized request (> 262,144 UTF-8 bytes) is rejected locally without invoking IPC.
+    const countBeforeOversize = sent.length;
+    const hugePaths = Array.from({ length: 128 }, (_, i) => `p${i}-${'中'.repeat(700)}`);
+    const oversizedReqRes = await facade.requestLocalCodeCollabV3Query(
+      localMachineId,
+      {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        kind: 'check',
+        paths: hugePaths,
+      },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(oversizedReqRes).toEqual({ status: 'error', code: 'invalid_request' });
+    expect(sent).toHaveLength(countBeforeOversize);
+
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-huge',
+        entries: Array.from({ length: 128 }, (_, i) => ({
+          name: `f${i}-${'a'.repeat(2100)}`,
+          kind: 'file',
+        })),
+        nextCursor: null,
+        coverage: 'partial',
+        consistency: 'live',
+      },
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Query(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    // Unresolved machine route (null plane) returns null without calling IPC or cloud.
+    const pendingFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => undefined,
+      targetRouter: {
+        getPlaneForMachine: () => null,
+        resolvePlaneForMachine: async () => {
+          throw new Error('workspace_target_pending');
+        },
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('cloud fallback forbidden');
+      },
+    });
+    const sentBeforePending = sent.length;
+    expect(
+      await pendingFacade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+    expect(sent).toHaveLength(sentBeforePending);
+
+    // Encrypted same-machine control checks isLocalControlMachine and never falls back to E2EE.
+    const e2eeLocalFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      isLocalControlMachine: (id) => id === localMachineId,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('cloud fallback forbidden');
+      },
+      requestEncryptedFeature: async () => {
+        throw new Error('E2EE fallback forbidden');
+      },
+    });
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        hostInstance,
+        capabilityGeneration: 1,
+        capabilities: { codeCollabV3LocalBrowse: 1 },
+      },
+    };
+    expect(
+      await e2eeLocalFacade.requestLocalCodeCollabV3Context(
+        remoteMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+    expect(
+      await e2eeLocalFacade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toMatchObject({ status: 'ok', hostInstance });
+
+    // Non-Electron environment returns null without throwing.
+    vi.stubGlobal('window', undefined);
+    expect(
+      await e2eeLocalFacade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+  });
+
+  it('supports Local v3 read/diff-read/save and plane-scoped remote injection without relaxing unverified planes', async () => {
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+    const digestA = `sha256:${'a'.repeat(64)}`;
+    const digestB = `sha256:${'b'.repeat(64)}`;
+    const saveId = 'fedcba9876543210fedcba9876543210';
+    const dataB64 = Buffer.from('hello').toString('base64');
+    const localSent: LocalMachineRpcRequest[] = [];
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (channel: string, request: LocalMachineRpcRequest) => {
+          expect(channel).toBe('machineRpc.send');
+          localSent.push(request);
+          if (request.method === 'code-collab/v3-read') {
+            return {
+              ok: true,
+              result: {
+                status: 'ok',
+                blocks: [
+                  {
+                    version: 'v1',
+                    offset: 0,
+                    rawLength: 5,
+                    totalBytes: 5,
+                    encoding: 'raw',
+                    encodedLength: 5,
+                    blockDigest: digestA,
+                    data: dataB64,
+                  },
+                ],
+                nextOffset: null,
+              },
+            };
+          }
+          if (request.method === 'code-collab/v3-diff-read') {
+            return {
+              ok: true,
+              result: {
+                status: 'ok',
+                results: [
+                  {
+                    index: 0,
+                    blocks: [
+                      {
+                        version: 'v1',
+                        offset: 0,
+                        rawLength: 5,
+                        totalBytes: 5,
+                        encoding: 'raw',
+                        encodedLength: 5,
+                        blockDigest: digestA,
+                        data: dataB64,
+                      },
+                    ],
+                    nextOffset: null,
+                  },
+                ],
+                nextIndex: null,
+              },
+            };
+          }
+          if (request.method === 'code-collab/v3-save') {
+            return {
+              ok: true,
+              result: {
+                status: 'ok',
+                version: 'v2',
+                digest: digestB,
+                rawBytes: 5,
+              },
+            };
+          }
+          return { ok: false, error: 'unexpected_method' };
+        },
+      },
+    });
+
+    const remoteCalls: string[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: (id) => (id === localMachineId ? 'local' : 'cloud'),
+        resolvePlaneForMachine: async (id) => (id === localMachineId ? 'local' : 'cloud'),
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('legacy cloud fallback forbidden');
+      },
+      codeCollabV3Remote: {
+        streams: {
+          getVerifiedContext: async ({ plane }) => {
+            remoteCalls.push(`ctx:${plane}`);
+            return {
+              status: 'ok',
+              hostInstance,
+              capabilityGeneration: 1,
+              capabilities: { codeCollabV3StreamsFiles: 1 },
+            };
+          },
+          sendRequest: async ({ plane, method }) => {
+            remoteCalls.push(`${plane}:${method}`);
+            return {
+              status: 'ok',
+              blocks: [
+                {
+                  version: 'v1',
+                  offset: 0,
+                  rawLength: 5,
+                  totalBytes: 5,
+                  encoding: 'raw',
+                  encodedLength: 5,
+                  blockDigest: digestA,
+                  data: dataB64,
+                },
+              ],
+              nextOffset: null,
+            };
+          },
+        },
+      },
+    });
+
+    // Local read, diff-read, save
+    expect(
+      await facade.requestLocalCodeCollabV3Read(localMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        handle: 'h-1',
+        offset: 0,
+        length: 5,
+      })
+    ).toMatchObject({ status: 'ok', nextOffset: null });
+    expect(
+      await facade.requestLocalCodeCollabV3DiffRead(localMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        comparisonId: 'cmp-1',
+        reads: [{ handle: 'h-1', offset: 0, length: 5 }],
+      })
+    ).toMatchObject({ status: 'ok', nextIndex: null });
+    expect(
+      await facade.requestLocalCodeCollabV3Save(localMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        op: 'single',
+        saveId,
+        path: 'a.txt',
+        baseVersion: 'v1',
+        baseDigest: digestA,
+        newDigest: digestB,
+        rawBytes: 5,
+        format: { encoding: 'utf8', eol: 'lf', bom: false },
+        data: dataB64,
+      })
+    ).toMatchObject({ status: 'ok', version: 'v2', digest: digestB, rawBytes: 5 });
+    expect(localSent.map((r) => r.method)).toEqual([
+      'code-collab/v3-read',
+      'code-collab/v3-diff-read',
+      'code-collab/v3-save',
+    ]);
+
+    // Injected Streams plane works; uninjected E2EE plane returns null (no relaxation).
+    expect(
+      await facade.requestCodeCollabV3Context('streams', remoteMachineId, { sessionId })
+    ).toMatchObject({ status: 'ok', capabilities: { codeCollabV3StreamsFiles: 1 } });
+    expect(
+      await facade.requestCodeCollabV3Read('streams', remoteMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        handle: 'h-1',
+        offset: 0,
+        length: 5,
+      })
+    ).toMatchObject({ status: 'ok', nextOffset: null });
+    expect(
+      await facade.requestCodeCollabV3Context('e2ee', remoteMachineId, { sessionId })
+    ).toBeNull();
+    expect(remoteCalls).toEqual(['ctx:streams', 'streams:code-collab/v3-read']);
+
+    // Protected workspace strictly refuses ordinary Streams plane (no E2EE -> Streams downgrade).
+    const protectedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: cloudTargetRouter,
+      getMachineRpcClient: async () => {
+        throw new Error('plaintext forbidden');
+      },
+      codeCollabV3Remote: {
+        streams: {
+          getVerifiedContext: async () => {
+            throw new Error('must not call streams on protected workspace');
+          },
+          sendRequest: async () => {
+            throw new Error('must not call streams on protected workspace');
+          },
+        },
+      },
+    });
+    expect(
+      await protectedFacade.requestCodeCollabV3Context('streams', remoteMachineId, { sessionId })
+    ).toEqual({ status: 'error', code: 'permission_denied' });
+    expect(
+      await protectedFacade.requestCodeCollabV3Read('streams', remoteMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        handle: 'h-1',
+        offset: 0,
+        length: 5,
+      })
+    ).toEqual({ status: 'error', code: 'permission_denied' });
+  });
 });

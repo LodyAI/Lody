@@ -49,7 +49,6 @@ it('reads encrypted file content without starting watchers or publishing an inde
       ).toMatchObject({ status: 'up_to_date' });
       expect(activeWorkspaceWatchCount(service)).toBe(0);
       expect(publish.published).toEqual([]);
-      expect(publish.signals).toEqual([]);
       expect(await readFile(path.join(workspaceRoot, 'readonly.txt'), 'utf8')).toBe(
         'synthetic original'
       );

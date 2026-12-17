@@ -21,6 +21,7 @@ use loro_repo_types::{FlockOp, FlockScanQuery, TxId, WritePrecondition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const ACP_CAPABILITY: &str = "acpCapability";
 const ACP_OPTION_POINTER: &str = "acpModelConfigOptions";
@@ -70,6 +71,91 @@ fn acp_flock_put(key: &[&str], value: &Value) -> PortResult<FlockOp> {
 }
 
 impl LoroEngineHub {
+    /// Hold the returned context for the RPC worker's lifetime. Replicated Meta
+    /// cannot establish whether this process has an active worker.
+    pub fn publish_e2ee_code_collab_v3_context(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot,
+    ) -> PortResult<Arc<lody_ports::E2eeCodeCollabV3ContextSnapshot>> {
+        if (snapshot.capabilities != lody_ports::CodeCollabV3Capabilities::e2ee_list_plane()
+            && snapshot.capabilities
+                != lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane())
+            || !matches!(
+                self.workspace_security_mode(workspace_id),
+                WorkspaceSecurityMode::Encrypted { .. }
+            )
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "E2EE Code Collab v3 context snapshot requires an encrypted workspace",
+            ));
+        }
+        let meta_room = RoomKey::meta();
+        self.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+        let machine_room_id = format!("machine-{machine_id}");
+        let snapshot_value = serde_json::to_value(snapshot)
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+
+        let mut active = self.active_v3_contexts.lock();
+        active.retain(|_, value| value.strong_count() > 0);
+        let protocol_caps = e2ee_read_capabilities(snapshot);
+        let ops = vec![
+            FlockOp::Put {
+                key: flock_key(&["m", &machine_room_id, "codeCollabV3E2eeContext"]),
+                value: value_to_wire(&snapshot_value)?,
+            },
+            FlockOp::Put {
+                key: flock_key(&["m", &machine_room_id, "protocolCapabilities"]),
+                value: value_to_wire(&protocol_caps)?,
+            },
+        ];
+
+        drop(self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: meta_room,
+            ops,
+            precondition: None,
+            writer: None,
+        })?);
+        let lease = Arc::new(snapshot.clone());
+        active.insert(
+            (workspace_id.clone(), machine_id.to_owned()),
+            Arc::downgrade(&lease),
+        );
+        Ok(lease)
+    }
+
+    /// Reads the published E2EE Code Collab v3 target context snapshot and
+    /// `protocolCapabilities` for `machine_id` from Workspace Meta.
+    pub fn read_e2ee_code_collab_v3_context(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<(
+        Option<lody_ports::E2eeCodeCollabV3ContextSnapshot>,
+        Option<Value>,
+    )> {
+        let meta_room = RoomKey::meta();
+        let machine_room_id = format!("machine-{machine_id}");
+        let snapshot = self
+            .flock_get_optional(
+                workspace_id,
+                &meta_room,
+                &["m", &machine_room_id, "codeCollabV3E2eeContext"],
+            )?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+        let protocol_caps = self.flock_get_optional(
+            workspace_id,
+            &meta_room,
+            &["m", &machine_room_id, "protocolCapabilities"],
+        )?;
+        Ok((snapshot, protocol_caps))
+    }
+
     fn read_acp_capability_row(
         &self,
         workspace_id: &WorkspaceId,
@@ -249,6 +335,17 @@ fn plan_acp_option_writes(
 }
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
+
+fn e2ee_read_capabilities(snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot) -> Value {
+    let mut caps = default_machine_protocol_capabilities();
+    caps["codeCollabV3E2eeBrowse"] = json!(1);
+    caps["codeCollabV3E2eeDiffList"] = json!(1);
+    if snapshot.capabilities == lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane() {
+        caps["codeCollabV3E2eeFiles"] = json!(1);
+        caps["codeCollabV3E2eeDiff"] = json!(1);
+    }
+    caps
+}
 
 fn default_machine_protocol_capabilities() -> Value {
     json!({
@@ -1040,6 +1137,21 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .filter(Value::is_array)
             .unwrap_or_else(|| json!([]));
 
+        let encrypted = matches!(
+            self.workspace_security_mode(workspace_id),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
+        let active = self.active_v3_contexts.lock();
+        let snapshot = active
+            .get(&(workspace_id.clone(), registration.machine_id.clone()))
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|_| encrypted);
+        let protocol_capabilities = if let Some(ctx) = snapshot.as_ref() {
+            e2ee_read_capabilities(ctx)
+        } else {
+            default_machine_protocol_capabilities()
+        };
+
         let mut fields: Vec<(&str, Value)> = vec![
             ("id", json!(registration.machine_id)),
             ("ownerUserId", json!(registration.owner_user_id)),
@@ -1047,11 +1159,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
             ("cliVersion", json!(registration.cli_version)),
             ("os", json!(registration.os)),
             ("sessions", existing_sessions),
-            (
-                "protocolCapabilities",
-                default_machine_protocol_capabilities(),
-            ),
+            ("protocolCapabilities", protocol_capabilities),
         ];
+        if let Some(context) = snapshot {
+            fields.push(("codeCollabV3E2eeContext", json!(&*context)));
+        }
         if existing_name.is_none() {
             fields.push(("name", json!(registration.machine_name)));
         }
@@ -1076,6 +1188,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             writer: None,
         })?);
 
+        drop(active);
         self.ensure_room(
             workspace_id,
             &RoomKey::doc(machine_room_id),
@@ -1428,6 +1541,66 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
     ) -> PortResult<lody_ports::LoroSessionControlSnapshot> {
         crate::session_loro::read_loro_session_control(self, workspace_id, session_id)
+    }
+
+    fn compare_and_update_diff_stats(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected: &serde_json::Map<String, Value>,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<bool> {
+        if fields.is_empty()
+            || fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "projectRun" | "diffStats"))
+        {
+            return Ok(false);
+        }
+        let room = RoomKey::meta();
+        let room_id = format!("session-{session_id}");
+        // Capture a version before re-reading existence and all owner fields. Any
+        // interleaving mutation invalidates the whole batch, including member diffs.
+        let RpcResult::FlockValue { room_tx_id, .. } = self.execute(ClientRequest::FlockGet {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            key: flock_key(&["e", &room_id]),
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected Meta Flock read result",
+            ));
+        };
+        if self
+            .read_session_meta_fields_map(workspace_id, session_id)?
+            .as_ref()
+            != Some(expected)
+        {
+            return Ok(false);
+        }
+        let ops = fields
+            .iter()
+            .map(|(key, value)| {
+                Ok(FlockOp::Put {
+                    key: flock_key(&["m", &room_id, key]),
+                    value: value_to_wire(value)?,
+                })
+            })
+            .collect::<PortResult<Vec<_>>>()?;
+        match self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room,
+            ops,
+            precondition: Some(WritePrecondition::Cas {
+                expected_room_tx_id: room_tx_id,
+            }),
+            writer: None,
+        }) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind == PortErrorKind::Conflict => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     fn update_loro_session_meta_fields(

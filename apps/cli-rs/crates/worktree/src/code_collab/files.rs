@@ -20,7 +20,9 @@ use lody_ports::{
     CodeCollabEncodedTextPayload, CodeCollabErrorCode, CodeCollabFileRead, CodeCollabFilesPort,
     CodeCollabInitDirectoryOk, CodeCollabRefreshTextResponse, CodeCollabRpcError,
     CodeCollabRpcResult, CodeCollabSaveConflictReason, CodeCollabSaveTextResponse,
-    CodeCollabTextFormat,
+    CodeCollabTextFormat, CodeCollabV3DiffEntry, CodeCollabV3GitBase,
+    CodeCollabV3GitChangeCandidate, CodeCollabV3GitChangeList, CodeCollabV3GitDiffError,
+    NonGitCurrentDiffDescriptor,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -33,8 +35,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Serializes save read-check-write sequences so two saves against the same base digest
-/// cannot both pass the conflict check.
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// cannot both pass the conflict check. Shared by v2 `save-text` and v3 `save`.
+pub(super) static SAVE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Stateless [`CodeCollabFilesPort`] over the local filesystem and `git` CLI.
@@ -651,6 +653,248 @@ impl CodeCollabFilesPort for LocalCodeCollabFiles {
                 )
                 .with_retryable(true)
             })
+    }
+
+    fn v3_open_dir_scanner(
+        &self,
+        root: &Path,
+        relative_path: &str,
+    ) -> Result<Box<dyn lody_ports::CodeCollabV3DirScanner>, lody_ports::CodeCollabV3ScanError>
+    {
+        Ok(Box::new(super::v3_browse::LocalV3DirScanner::open(
+            root,
+            relative_path,
+        )?))
+    }
+
+    fn v3_open_search_scanner(
+        &self,
+        root: &Path,
+        query: &str,
+    ) -> Result<Box<dyn lody_ports::CodeCollabV3SearchScanner>, lody_ports::CodeCollabV3ScanError>
+    {
+        Ok(Box::new(super::v3_browse::LocalV3SearchScanner::open(
+            root, query,
+        )?))
+    }
+
+    fn v3_check_paths(
+        &self,
+        root: &Path,
+        paths: &[String],
+    ) -> Result<Vec<lody_ports::CodeCollabV3CheckEntryKind>, lody_ports::CodeCollabV3ScanError>
+    {
+        super::v3_browse::v3_check_paths(root, paths)
+    }
+
+    fn resolve_v3_diff_base(
+        &self,
+        root: &Path,
+        scope: CodeCollabAllChangesScope,
+        base_branch: Option<&str>,
+    ) -> Result<CodeCollabV3GitBase, CodeCollabDiffUnavailableReason> {
+        super::diff_list_v3::resolve_v3_diff_base(root, scope, base_branch)
+    }
+
+    fn list_v3_git_changes(
+        &self,
+        root: &Path,
+        base: &str,
+        head: &str,
+        max_entries: usize,
+    ) -> Result<CodeCollabV3GitChangeList, CodeCollabV3GitDiffError> {
+        super::diff_list_v3::list_v3_git_changes(root, base, head, max_entries)
+    }
+
+    fn hydrate_v3_git_diff_entries(
+        &self,
+        root: &Path,
+        base: &str,
+        items: &[CodeCollabV3GitChangeCandidate],
+        max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<Vec<CodeCollabV3DiffEntry>> {
+        super::diff_list_v3::hydrate_v3_git_diff_entries(root, base, items, max_raw_bytes)
+    }
+
+    fn probe_v3_non_git_diff_entries(
+        &self,
+        root: &Path,
+        items: &[NonGitCurrentDiffDescriptor],
+        max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<Vec<CodeCollabV3DiffEntry>> {
+        super::diff_list_v3::probe_v3_non_git_diff_entries(root, items, max_raw_bytes)
+    }
+
+    fn v3_inspect_file(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        require_digest: bool,
+    ) -> Result<lody_ports::CodeCollabV3FileInspection, lody_ports::CodeCollabV3ErrorCode> {
+        super::v3_files::v3_inspect_file(root, rel_path, require_digest)
+    }
+
+    fn v3_read_file_range(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        expected_identity: &lody_ports::CodeCollabV3FileIdentity,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>, lody_ports::CodeCollabV3ErrorCode> {
+        super::v3_files::v3_read_file_range(root, rel_path, expected_identity, offset, length)
+    }
+
+    fn v3_encode_block(
+        &self,
+        raw: &[u8],
+        allow_gzip: bool,
+    ) -> Result<lody_ports::CodeCollabV3EncodedBlock, lody_ports::CodeCollabV3ErrorCode> {
+        super::v3_files::v3_encode_block(raw, allow_gzip)
+    }
+
+    fn v3_locate_line_step(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        expected_identity: &lody_ports::CodeCollabV3FileIdentity,
+        target_line: u64,
+        start_offset: u64,
+        start_line: u64,
+        prev_was_cr: bool,
+        max_scan_bytes: usize,
+    ) -> Result<lody_ports::CodeCollabV3LocateStepResult, lody_ports::CodeCollabV3ErrorCode> {
+        super::v3_files::v3_locate_line_step(
+            root,
+            rel_path,
+            expected_identity,
+            target_line,
+            start_offset,
+            start_line,
+            prev_was_cr,
+            max_scan_bytes,
+        )
+    }
+
+    fn v3_save_ledger_init(&self, ledger_path: &Path) -> bool {
+        super::v3_files::v3_save_ledger_init(ledger_path)
+    }
+
+    fn v3_save_ledger_probe(&self, ledger_path: &Path) -> bool {
+        super::v3_files::v3_save_ledger_probe(ledger_path)
+    }
+
+    fn v3_save_ledger_get(
+        &self,
+        ledger_path: &Path,
+        save_id: &str,
+    ) -> Result<Option<lody_ports::CodeCollabV3SaveLedgerRecord>, lody_ports::CodeCollabV3ErrorCode>
+    {
+        super::v3_files::v3_save_ledger_get(ledger_path, save_id)
+    }
+
+    fn v3_save_ledger_claim(
+        &self,
+        ledger_path: &Path,
+        record: &lody_ports::CodeCollabV3SaveLedgerRecord,
+        now_ms: i64,
+    ) -> Result<lody_ports::CodeCollabV3SaveClaimOutcome, lody_ports::CodeCollabV3ErrorCode> {
+        super::v3_files::v3_save_ledger_claim(ledger_path, record, now_ms)
+    }
+
+    fn v3_save_ledger_finalize(
+        &self,
+        ledger_path: &Path,
+        save_id: &str,
+        expected_host_instance: &str,
+        expected_intent_hash: &str,
+        new_state: lody_ports::CodeCollabV3SaveLedgerState,
+        receipt_json: Option<&str>,
+        updated_at_ms: i64,
+    ) -> Result<bool, lody_ports::CodeCollabV3ErrorCode> {
+        super::v3_files::v3_save_ledger_finalize(
+            ledger_path,
+            save_id,
+            expected_host_instance,
+            expected_intent_hash,
+            new_state,
+            receipt_json,
+            updated_at_ms,
+        )
+    }
+
+    fn v3_save_replace_file(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        base_version: &str,
+        base_digest: &str,
+        new_digest: &str,
+        format: Option<&CodeCollabTextFormat>,
+        bytes: &[u8],
+        temp_nonce: &str,
+        ledger_path: &Path,
+        committing_record: &lody_ports::CodeCollabV3SaveLedgerRecord,
+        now_ms: i64,
+        fault_mode: lody_ports::CodeCollabV3SaveFaultMode,
+        reverify_write_access: &(dyn Fn() -> Result<(), lody_ports::CodeCollabV3ErrorCode> + Sync),
+    ) -> lody_ports::CodeCollabV3SaveWriteOutcome {
+        super::v3_files::v3_save_replace_file(
+            root,
+            rel_path,
+            base_version,
+            base_digest,
+            new_digest,
+            format,
+            bytes,
+            temp_nonce,
+            ledger_path,
+            committing_record,
+            now_ms,
+            fault_mode,
+            reverify_write_access,
+        )
+    }
+
+    fn read_v3_git_blob_verified(
+        &self,
+        root: &Path,
+        oid: &str,
+        max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<lody_ports::CodeCollabV3VerifiedFileRead> {
+        super::v3_diff_read::read_v3_git_blob_verified(root, oid, max_raw_bytes)
+    }
+
+    fn read_v3_disk_file_verified(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        expected_disk_version: Option<&str>,
+        max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<lody_ports::CodeCollabV3VerifiedFileRead> {
+        super::v3_diff_read::read_v3_disk_file_verified(
+            root,
+            rel_path,
+            expected_disk_version,
+            max_raw_bytes,
+        )
+    }
+
+    fn read_v3_disk_range_verified(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        expected_disk_version: &str,
+        offset: u64,
+        length: usize,
+    ) -> CodeCollabRpcResult<lody_ports::CodeCollabV3VerifiedFileRead> {
+        super::v3_diff_read::read_v3_disk_range_verified(
+            root,
+            rel_path,
+            expected_disk_version,
+            offset,
+            length,
+        )
     }
 }
 

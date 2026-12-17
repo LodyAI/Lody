@@ -121,8 +121,12 @@ turning a diff read into a write through lazy worker initialization, workdir cre
 
 Older readers reject unknown fields in strict file rows, so generations use additive
 `[path, 'v'] -> { g: <random epoch>.<counter> }` siblings. Legacy scans skip these keys.
-Writes compare siblings separately, commit generation-only changes, delete orphan
-siblings with their file row and advance the existing signal after publication.
+Writes compare siblings separately, commit generation-only changes and delete orphan
+siblings with their file row. FI already delivers both kinds of changes to the legacy
+and native readers. Publishing an extra FIS counter required a separate reconciliation,
+flush and sync without improving freshness. Keep old rooms routable until expiry.
+Silence from RPC callers cannot establish that FI has no readers. A read-only client
+can subscribe without ever invoking a writer method.
 Generation siblings count toward the [whole-index and publication budgets](../bug-fix/2026-11-05-code-collab-file-index-budget.md).
 Each changed path reserves a second row and up to 64 encoded token bytes. File rows,
 generation-only changes and orphan sibling cleanup use the same byte-bounded commit
@@ -164,9 +168,9 @@ reader; historical turn summaries still follow retained history. Keeping a separ
 stale sidebar after accepting a complete manifest was rejected because it presents
 two incompatible answers to the same comparison.
 
-Writer diff activity separately renews the existing `init-directory` publication
+Only live writer comparisons renew the existing `init-directory` publication
 workflow, at most once per five minutes (five seconds after failure), to preserve
-its ten-minute watch lifetime. Read-only file and same-member manifest/blob reads skip this action. Activation is observed
+its ten-minute watch lifetime. Historical Turn manifests and read-only clients skip this action. Activation is observed
 background work and cannot gate content on a failed publisher; the two blob RPCs
 remain pure reads. In-flight activation is shared within the provider runtime;
 owner/root changes retire that runtime. Body RPC permits remain held through raw

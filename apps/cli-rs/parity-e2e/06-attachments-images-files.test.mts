@@ -5,6 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   Flock,
+  getParityTarget,
+  cliReq,
+  localIpc,
   LoroDoc,
   REPO_ROOT,
   appendSessionUserTurn,
@@ -676,5 +679,396 @@ test('06.3 Cross-machine Rust MCP image attachments (lody_session_create, lody_s
     if (daemonA) await daemonA.stop().catch(() => {});
     if (daemonB) await daemonB.stop().catch(() => {});
     await fakeCloud.close().catch(() => {});
+  }
+});
+
+test('06.4 Rust Code Collab v3 serves TS clients before any FI request and keeps legacy RPC usable', async (t) => {
+  if (getParityTarget() !== 'rust') return t.skip('Only the Rust daemon serves v3');
+  const shared = path.join(REPO_ROOT, 'packages/shared/src');
+  const { LocalMachineRpcRequestSchema, LocalMachineRpcResponseSchema } = await import(
+    path.join(shared, 'local-machine-rpc.ts')
+  );
+  const v3 = await import(path.join(shared, 'code-collab-v3.ts'));
+  const daemon = await startDaemon();
+  try {
+    const { machineId, workspaceId, runInfo } = daemon;
+    const sessionId = crypto.randomUUID();
+    const root = createGitFixtureRepo(daemon.tmpRoot);
+    const project = await daemon.projectControl({
+      type: 'local-project/add',
+      machineId,
+      workspaceId,
+      rootPath: root,
+    });
+    assert.equal(project.status, 200);
+    const created = await daemon.sessionControl({
+      type: 'session/create',
+      workspaceId,
+      sessionId,
+      userTurnId: crypto.randomUUID(),
+      project: {
+        kind: 'local',
+        localProjectId: project.json.result.localProjectId,
+        useWorktree: false,
+      },
+      acpSessionConfig: {
+        cliType: 'custom',
+        customAcp: { command: process.execPath, args: [createMockAcpV2Script(daemon.tmpRoot)] },
+        prompt: 'Read fixture',
+      },
+    });
+    assert.equal(created.final.success, true);
+    const names = ['hello.ts', 'two.ts', 'three.ts'];
+    for (const name of names)
+      fs.writeFileSync(path.join(root, 'src', name), 'export const value = 7;\n');
+
+    const endpoint = { machineId, workspaceId, ownerSessionId: sessionId };
+    const client = localIpc.makeLocalControlClientSocket({
+      socketPath: runInfo.controlSocketPath,
+      token: runInfo.token,
+    });
+    const { Effect } = cliReq('effect');
+    const rpc = async (method: string, params: Record<string, unknown>) => {
+      const request = LocalMachineRpcRequestSchema.parse({ ...endpoint, method, params });
+      assert.ok(Buffer.byteLength(JSON.stringify(request)) <= 262144);
+      const response = await Effect.runPromise(client.machineRpc(request));
+      assert.ok(Buffer.byteLength(JSON.stringify(response)) <= 262144);
+      const parsed = LocalMachineRpcResponseSchema.parse(response);
+      assert.equal(parsed.ok, true);
+      return parsed.result;
+    };
+    const ctx = v3.CodeCollabV3ContextResponseSchema.parse(
+      await rpc('code-collab/v3-context', { sessionId })
+    );
+    assert.equal(ctx.status, 'ok');
+    assert.equal(ctx.capabilities.codeCollabV3LocalBrowse, 1);
+
+    assert.equal(ctx.capabilities.codeCollabV3LocalDiffList, 1);
+    assert.equal(ctx.capabilities.codeCollabV3LocalFiles, 1);
+    assert.equal(ctx.capabilities.codeCollabV3LocalDiff, 1);
+    assert.equal(ctx.capabilities.codeCollabV3LocalSave, 1);
+    const common = {
+      sessionId,
+      rootId: 'main',
+      hostInstance: ctx.hostInstance,
+      capabilityGeneration: ctx.capabilityGeneration,
+    };
+    const dir = { ...common, kind: 'dir', path: 'src', limit: 1 };
+    const query = async (params: Record<string, unknown>) =>
+      v3.CodeCollabV3QueryResponseSchema.parse(await rpc('code-collab/v3-query', params));
+    const first = await query(dir);
+    assert.equal(first.status, 'ok');
+    assert.equal(first.entries.length, 1);
+    assert.ok(first.nextCursor);
+    const second = await query({ ...dir, cursor: first.nextCursor });
+    assert.equal(second.status, 'ok');
+    assert.deepEqual(await query({ ...dir, cursor: first.nextCursor }), second);
+    const third = await query({ ...dir, cursor: second.nextCursor });
+    assert.equal(third.nextCursor, null);
+    assert.equal(third.coverage, 'complete');
+    assert.deepEqual(
+      [first, second, third].flatMap((page) => page.entries.map((row) => row.name)).sort(),
+      names.sort()
+    );
+    const stale = await query({
+      ...dir,
+      hostInstance: ctx.hostInstance.replace(/^./, (s: string) => (s === '0' ? '1' : '0')),
+    });
+    assert.equal(stale.code, 'context_mismatch');
+    const check = { ...common, kind: 'check', paths: ['src/hello.ts', 'src/missing.ts'], limit: 1 };
+    const checked = await query(check);
+    assert.deepEqual(checked.entries, [{ index: 0, kind: 'file' }]);
+    assert.ok(checked.nextCursor);
+    assert.deepEqual((await query({ ...check, cursor: checked.nextCursor })).entries, [
+      { index: 1, kind: 'missing' },
+    ]);
+    assert.equal((await query({ ...check, ifRevision: checked.revision })).status, 'unchanged');
+    const search = await query({ ...common, kind: 'search', q: 'hello.ts', limit: 1 });
+    assert.equal(search.entries[0].path, 'src/hello.ts');
+    const wrongQuery = await query({ ...dir, path: '', cursor: first.nextCursor });
+    assert.equal(wrongQuery.code, 'stale');
+    const diff = { ...common, source: { kind: 'current', scope: 'uncommitted' }, limit: 1 };
+    const changes = async (cursor?: string) =>
+      v3.CodeCollabV3DiffResponseSchema.parse(
+        await rpc('code-collab/v3-diff', { ...diff, ...(cursor ? { cursor } : {}) })
+      );
+    const head = await changes();
+    assert.equal(head.consistency, 'snapshot');
+    assert.equal(head.entries.length, 1);
+    assert.ok(head.nextCursor);
+    const next = await changes(head.nextCursor);
+    assert.equal(next.comparisonId, head.comparisonId);
+    assert.notEqual(next.entries[0].path, head.entries[0].path);
+    const refresh = async () =>
+      v3.CodeCollabV3DiffResponseSchema.parse(
+        await rpc('code-collab/v3-diff', { ...diff, ifRevision: head.revision })
+      );
+    assert.deepEqual(await refresh(), { status: 'unchanged', revision: head.revision });
+    fs.appendFileSync(path.join(root, next.entries[0].path), '// changed on page two\n');
+    const reread = await refresh();
+    assert.equal(reread.status, 'ok');
+    assert.notEqual(reread.revision, head.revision);
+    assert.notEqual(reread.comparisonId, head.comparisonId);
+    const expiredTurn = v3.CodeCollabV3DiffResponseSchema.parse(
+      await rpc('code-collab/v3-diff', {
+        ...common,
+        source: { kind: 'turn', turnId: crypto.randomUUID() },
+      })
+    );
+    assert.equal(expiredTurn.code, 'turn_unavailable');
+    const decodeRaw = (blocks: { data: string }[]) =>
+      Buffer.concat(blocks.map(({ data }) => Buffer.from(data, 'base64')));
+    const sha = (data: Buffer) =>
+      'sha256:' + crypto.createHash('sha256').update(data).digest('hex');
+    const relative = 'src/hello.ts';
+    const absolute = path.join(root, relative);
+    const checkedRpc = async (
+      method: string,
+      params: Record<string, unknown>,
+      validate: (request: unknown, response: unknown) => any
+    ) => {
+      const raw = await rpc(method, params);
+      const result = validate(params, raw);
+      if (!result.success) {
+        assert.fail(
+          method +
+            ' ' +
+            (params.op ?? params.kind ?? '') +
+            ' invalid response ' +
+            JSON.stringify(result.error.issues).slice(-1100)
+        );
+      }
+      return result.data;
+    };
+    {
+      const details = await checkedRpc(
+        'code-collab/v3-diff',
+        { ...common, source: diff.source, path: relative, comparisonId: reread.comparisonId },
+        v3.safeParseCodeCollabV3DiffResponseForRequest
+      );
+      assert.equal(details.status, 'ok');
+      const inlined = await checkedRpc(
+        'code-collab/v3-diff',
+        {
+          ...common,
+          source: diff.source,
+          path: relative,
+          inlineBudgetBytes: 65536,
+          acceptEncodings: ['raw', 'gzip'],
+        },
+        v3.safeParseCodeCollabV3DiffResponseForRequest
+      );
+      assert.ok(inlined.details[0].inlinePatch);
+      const { base, head: target } = details.details[0];
+      const sides = await checkedRpc(
+        'code-collab/v3-diff-read',
+        {
+          ...common,
+          comparisonId: details.comparisonId,
+          reads: [base, target].map((side) => ({
+            handle: side.handle,
+            offset: 0,
+            length: side.rawBytes,
+          })),
+        },
+        v3.safeParseCodeCollabV3DiffReadResponseForRequest
+      );
+      assert.equal(sides.nextIndex, null);
+      const decoded = sides.results.map(({ blocks }: { blocks: { data: string }[] }) =>
+        decodeRaw(blocks)
+      );
+      assert.equal(decoded[0].toString(), 'export const greeting = "hello-parity";\n');
+      assert.deepEqual(decoded[1], fs.readFileSync(absolute));
+      assert.deepEqual(decoded.map(sha), [base.digest, target.digest]);
+    }
+    {
+      const inspect = async (params = {}) =>
+        checkedRpc(
+          'code-collab/v3-query',
+          { ...common, kind: 'file', path: relative, requireDigest: true, ...params },
+          v3.safeParseCodeCollabV3QueryResponseForRequest
+        );
+      const base = (await inspect()).file;
+      assert.equal(base.digest, sha(fs.readFileSync(absolute)));
+      assert.equal((await inspect({ knownDigest: base.digest })).status, 'unchanged');
+      const saveId = crypto.randomBytes(16).toString('hex');
+      const save = (params: Record<string, unknown>) =>
+        checkedRpc(
+          'code-collab/v3-save',
+          { ...common, saveId, ...params },
+          v3.safeParseCodeCollabV3SaveResponseForRequest
+        );
+      const bytes = Buffer.from('\ufeff' + '行🌏\r\n'.repeat(32000));
+      const intent = {
+        path: relative,
+        baseVersion: base.version,
+        baseDigest: base.digest,
+        format: { encoding: 'utf8', bom: true, eol: 'crlf' },
+        rawBytes: bytes.length,
+        newDigest: sha(bytes),
+      };
+      const begin = await save({ op: 'begin', ...intent, maxBlockBytes: 65536 });
+      assert.equal(begin.status, 'ok');
+      const { uploadId, blockBytes } = begin;
+      for (let start = 0; start < bytes.length; start += blockBytes) {
+        const part = bytes.subarray(start, start + blockBytes);
+        const put = await save({
+          op: 'put',
+          uploadId,
+          index: start / blockBytes,
+          blockDigest: sha(part),
+          data: part.toString('base64'),
+        });
+        assert.equal(put.accepted, true);
+      }
+      const progress = await save({ op: 'status' });
+      assert.equal(progress.status, 'uploading');
+      assert.equal(progress.uploadId, uploadId);
+      const bits = Buffer.from(progress.receivedBitmap, 'base64');
+      for (let i = 0; i < Math.ceil(bytes.length / blockBytes); i++)
+        assert.ok(bits[i >> 3] & (1 << (i & 7)));
+      assert.equal(sha(fs.readFileSync(absolute)), base.digest);
+      const receipt = await save({ op: 'commit', uploadId });
+      assert.equal(receipt.status, 'ok');
+      assert.equal(receipt.digest, sha(bytes));
+      assert.deepEqual(await save({ op: 'status' }), receipt);
+      assert.deepEqual(fs.readFileSync(absolute), bytes);
+      const refreshed = await inspect({
+        inlineBudgetBytes: 98304,
+        inlineRange: { offset: 0, length: 8192 },
+      });
+      assert.equal(refreshed.file.digest, receipt.digest);
+      assert.equal(refreshed.file.version, receipt.version);
+      assert.deepEqual(decodeRaw(refreshed.inlineBlocks), bytes.subarray(0, 8192));
+      assert.equal(refreshed.nextOffset ?? null, null);
+      const initialBlock = await inspect({ inlineBudgetBytes: 98304 });
+      assert.deepEqual(decodeRaw(initialBlock.inlineBlocks), bytes.subarray(0, 65536));
+      assert.equal(initialBlock.nextOffset ?? null, null);
+      const incomplete = await inspect({
+        inlineBudgetBytes: 98304,
+        inlineRange: { offset: 8192, length: 262144 },
+      });
+      assert.equal(incomplete.nextOffset, 8192 + 65536);
+      assert.deepEqual(
+        decodeRaw(incomplete.inlineBlocks),
+        bytes.subarray(8192, incomplete.nextOffset)
+      );
+      const read = (handle: string, offset: number, length: number) =>
+        checkedRpc(
+          'code-collab/v3-read',
+          { ...common, handle, offset, length },
+          v3.safeParseCodeCollabV3ReadResponseForRequest
+        );
+      const range = await read(refreshed.file.handle, 8192, 262144);
+      assert.equal(range.status, 'ok');
+      assert.ok(range.nextOffset > 8192 && range.nextOffset < 8192 + 262144);
+      const part = decodeRaw(range.blocks);
+      assert.deepEqual(part, bytes.subarray(8192, range.nextOffset));
+      const compressed = await checkedRpc(
+        'code-collab/v3-read',
+        {
+          ...common,
+          handle: refreshed.file.handle,
+          offset: 8192,
+          length: 262144,
+          acceptEncodings: ['raw', 'gzip'],
+        },
+        v3.safeParseCodeCollabV3ReadResponseForRequest
+      );
+      assert.equal(compressed.status, 'ok');
+      assert.equal(compressed.nextOffset, null);
+      const { gunzipSync } = await import('node:zlib');
+      let cursor = 8192;
+      for (const block of compressed.blocks) {
+        assert.equal(block.encoding, 'gzip');
+        assert.equal(block.offset, cursor);
+        assert.equal(block.version, receipt.version);
+        const decoded = gunzipSync(Buffer.from(block.data, 'base64'), { maxOutputLength: 65536 });
+        assert.equal(decoded.length, block.rawLength);
+        assert.equal(sha(decoded), block.blockDigest);
+        assert.deepEqual(decoded, bytes.subarray(cursor, cursor + decoded.length));
+        cursor += decoded.length;
+      }
+      assert.equal(cursor, 8192 + 262144);
+      const replacement = Buffer.from('new draft\n');
+      const conflict = await save({
+        ...intent,
+        op: 'single',
+        saveId: crypto.randomBytes(16).toString('hex'),
+        format: { encoding: 'utf8' },
+        newDigest: sha(replacement),
+        rawBytes: replacement.length,
+        data: replacement.toString('base64'),
+      });
+      assert.equal(conflict.status, 'conflict');
+      assert.equal(conflict.diskDigest, receipt.digest);
+      assert.equal('diskText' in conflict, false);
+      assert.deepEqual(fs.readFileSync(absolute), bytes);
+      fs.writeFileSync(absolute, 'external edit\n');
+      assert.deepEqual(await save({ op: 'commit', uploadId }), receipt);
+      const after = await read(conflict.diskRef.handle, 0, 8);
+      assert.equal(after.status, 'error');
+      assert.equal(after.code, 'stale');
+      assert.equal(fs.readFileSync(absolute, 'utf8'), 'external edit\n');
+    }
+
+    {
+      const emptyFile = 'src/empty.ts';
+      fs.writeFileSync(path.join(root, emptyFile), '');
+      const empty = await checkedRpc(
+        'code-collab/v3-diff',
+        { ...common, source: diff.source, path: emptyFile, inlineBudgetBytes: 65536 },
+        v3.safeParseCodeCollabV3DiffResponseForRequest
+      );
+      assert.equal(empty.status, 'ok');
+      assert.equal(empty.details[0].base, null);
+      assert.equal(empty.details[0].head.rawBytes, 0);
+    }
+    {
+      const lines = Array.from({ length: 240 }, (_, i) => i + '-' + 'x'.repeat(512));
+      fs.writeFileSync(absolute, lines.join('\n') + '\n');
+      const request = { ...common, source: diff.source, path: relative, limit: 1 };
+      const page = (params: Record<string, unknown>) =>
+        checkedRpc('code-collab/v3-diff', params, v3.safeParseCodeCollabV3DiffResponseForRequest);
+      let current = await page(request);
+      const { comparisonId } = current;
+      const additions: string[] = [];
+      for (let index = 0; ; index++) {
+        assert.ok(index < 10);
+        assert.equal(current.status, 'ok');
+        assert.equal(current.comparisonId, comparisonId);
+        const { segments, nextCursor } = current.details[0].patch;
+        assert.equal(segments.length, 1);
+        const [segment] = segments;
+        assert.equal(segment.segmentIndex, index);
+        const body = await checkedRpc(
+          'code-collab/v3-diff-read',
+          {
+            ...common,
+            comparisonId,
+            reads: [{ handle: segment.handle, offset: 0, length: segment.rawBytes }],
+            acceptEncodings: ['raw'],
+          },
+          v3.safeParseCodeCollabV3DiffReadResponseForRequest
+        );
+        const bytes = decodeRaw(body.results[0].blocks);
+        assert.equal(sha(bytes), segment.digest);
+        for (const line of bytes.toString().split('\n')) {
+          if (/^\+\d+-/.test(line)) additions.push(line.slice(1));
+        }
+        if (!nextCursor) {
+          assert.ok(index > 0);
+          break;
+        }
+        const continuation = { ...request, comparisonId, cursor: nextCursor };
+        current = await page(continuation);
+        assert.deepEqual(await page(continuation), current);
+      }
+      assert.deepEqual(additions, lines);
+    }
+    const legacy = await rpc('code-collab/list-dir', { sessionId, path: 'src' });
+    assert.deepEqual(legacy.entries.map((row) => row.name).sort(), [...names, 'empty.ts'].sort());
+  } finally {
+    await daemon.stop();
   }
 });

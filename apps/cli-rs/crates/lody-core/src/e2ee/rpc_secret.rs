@@ -656,6 +656,8 @@ pub enum E2eeLocalOnlyMethod {
     SessionDispatchTurn,
     SessionPreviewEndpointAcquire,
     SessionPreviewEndpointRelease,
+    CodeCollabV3Context,
+    CodeCollabV3Save,
 }
 
 impl E2eeLocalOnlyMethod {
@@ -672,12 +674,14 @@ impl E2eeLocalOnlyMethod {
             Self::SessionDispatchTurn => "session/dispatch-turn",
             Self::SessionPreviewEndpointAcquire => "session/preview-endpoint-acquire",
             Self::SessionPreviewEndpointRelease => "session/preview-endpoint-release",
+            Self::CodeCollabV3Context => "code-collab/v3-context",
+            Self::CodeCollabV3Save => "code-collab/v3-save",
         }
     }
 }
 
-/// Exhaustive 10-entry remote denial table (`E2eeLocalOnlyMethod` in `e2ee-rpc.ts`).
-pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 10] = [
+/// Exhaustive 12-entry remote denial table (`E2eeLocalOnlyMethod` in `e2ee-rpc.ts`).
+pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 12] = [
     E2eeLocalOnlyMethod::IosSimulatorAgentControl,
     E2eeLocalOnlyMethod::AndroidEmulatorAgentControl,
     E2eeLocalOnlyMethod::McpListTools,
@@ -688,6 +692,8 @@ pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 10] = [
     E2eeLocalOnlyMethod::SessionDispatchTurn,
     E2eeLocalOnlyMethod::SessionPreviewEndpointAcquire,
     E2eeLocalOnlyMethod::SessionPreviewEndpointRelease,
+    E2eeLocalOnlyMethod::CodeCollabV3Context,
+    E2eeLocalOnlyMethod::CodeCollabV3Save,
 ];
 
 /// Returns `true` iff `method` is in the 10-method local-only remote-denial table.
@@ -753,8 +759,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (65 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 65] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (69 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 69] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -765,6 +771,8 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 65] = [
     ("session/live-status", SESSION_READ),
     ("code-collab/open-diff-manifest", SESSION_READ),
     ("code-collab/read-blob", SESSION_READ),
+    ("code-collab/v3-diff", SESSION_READ),
+    ("code-collab/v3-diff-read", SESSION_READ),
     ("machine/status", MACHINE_READ),
     ("machine/ping", MACHINE_READ),
     ("machine/resolve-fork-claim", MACHINE_READ),
@@ -781,6 +789,8 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 65] = [
     ("code-collab/search-files", MACHINE_READ),
     ("code-collab/list-dir", MACHINE_READ),
     ("code-collab/check-paths", MACHINE_READ),
+    ("code-collab/v3-query", MACHINE_READ),
+    ("code-collab/v3-read", MACHINE_READ),
     ("code-collab/lsp-definition", MACHINE_READ),
     ("code-collab/lsp-references", MACHINE_READ),
     ("local-project/list-branches", PROJECT_READ),
@@ -871,6 +881,94 @@ pub fn is_e2ee_project_scoped_method(method: &str) -> bool {
 
 pub fn is_e2ee_read_query(method: &str) -> bool {
     e2ee_rpc_policy(method).is_some_and(|p| p.lane == E2eeRpcLane::Read)
+}
+
+/// Closed set of Code Collab v3 methods carried on the E2EE Feature RPC plane (spec §2, §3, §6).
+/// Includes reserved body/content and save methods so single-chunk/single-frame and 256 KiB
+/// envelope metering apply uniformly. `code-collab/v3-context` is local-only and never appears here.
+pub const CODE_COLLAB_V3_E2EE_METHODS: [&str; 5] = [
+    "code-collab/v3-query",
+    "code-collab/v3-read",
+    "code-collab/v3-diff",
+    "code-collab/v3-diff-read",
+    "code-collab/v3-save",
+];
+
+/// Returns `true` iff `method` is one of the 5 remote E2EE Code Collab v3 methods.
+pub fn is_code_collab_v3_e2ee_method(method: &str) -> bool {
+    CODE_COLLAB_V3_E2EE_METHODS.contains(&method)
+}
+
+/// Maximum full application envelope bytes per direction for Code Collab v3 (256 KiB).
+pub const E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+/// Compact `{id,frame}` JSON with 32-hex `id` and empty `frame`: `{"id":"<32hex>","frame":""}` = 52 bytes.
+pub const E2EE_CODE_COLLAB_V3_STREAMS_ENVELOPE_OVERHEAD_BYTES: usize = 52;
+/// Maximum sealed content-v1 frame bytes fitting in a 262,144-byte `{id,frame}` hex envelope.
+pub const E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES: usize = 131_046;
+/// Content-v1 frame overhead: 39 prefix + 24 nonce + 16 AEAD tag + 96 P-384 signature = 175 bytes.
+pub const E2EE_CODE_COLLAB_V3_CONTENT_FRAME_OVERHEAD_BYTES: usize = 175;
+/// Purpose-8 RPC request header without method string: 1 + 16 + 8 + 2 + 4 = 31 bytes.
+pub const E2EE_CODE_COLLAB_V3_REQUEST_HEADER_BASE_BYTES: usize = 31;
+/// Purpose-9 RPC response header: 1 + 16 + 32 + 1 + 4 + 4 = 58 bytes.
+pub const E2EE_CODE_COLLAB_V3_RESPONSE_HEADER_BYTES: usize = 58;
+/// Feature part/page header: 4-byte index/totalPages + 4-byte count/totalBytes = 8 bytes.
+pub const E2EE_CODE_COLLAB_V3_PART_HEADER_BYTES: usize = 8;
+/// Maximum UTF-8 JSON bytes of `LocalMachineRpcResponse` fitting in one E2EE v3 response envelope.
+pub const E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES: usize =
+    E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES
+        - E2EE_CODE_COLLAB_V3_CONTENT_FRAME_OVERHEAD_BYTES
+        - E2EE_CODE_COLLAB_V3_RESPONSE_HEADER_BYTES
+        - E2EE_CODE_COLLAB_V3_PART_HEADER_BYTES;
+
+/// Exact UTF-8 bytes of compact `{"id":"<32hex>","frame":"<hex>"}` for `sealed_frame_bytes`.
+#[must_use]
+pub const fn e2ee_code_collab_v3_sealed_envelope_bytes(sealed_frame_bytes: usize) -> Option<usize> {
+    match sealed_frame_bytes.checked_mul(2) {
+        Some(hex_len) => hex_len.checked_add(E2EE_CODE_COLLAB_V3_STREAMS_ENVELOPE_OVERHEAD_BYTES),
+        None => None,
+    }
+}
+
+/// Exact final `{id,frame}` envelope UTF-8 bytes for a single-chunk E2EE v3 request.
+#[must_use]
+pub const fn e2ee_code_collab_v3_request_envelope_bytes(
+    method_bytes: usize,
+    input_json_utf8_bytes: usize,
+) -> Option<usize> {
+    let Some(n) = E2EE_CODE_COLLAB_V3_REQUEST_HEADER_BASE_BYTES.checked_add(method_bytes) else {
+        return None;
+    };
+    let Some(n) = n.checked_add(E2EE_CODE_COLLAB_V3_PART_HEADER_BYTES) else {
+        return None;
+    };
+    let Some(body_bytes) = n.checked_add(input_json_utf8_bytes) else {
+        return None;
+    };
+    let Some(sealed_bytes) =
+        body_bytes.checked_add(E2EE_CODE_COLLAB_V3_CONTENT_FRAME_OVERHEAD_BYTES)
+    else {
+        return None;
+    };
+    e2ee_code_collab_v3_sealed_envelope_bytes(sealed_bytes)
+}
+
+/// Exact final `{id,frame}` envelope UTF-8 bytes for a single-terminal-frame E2EE v3 response.
+#[must_use]
+pub const fn e2ee_code_collab_v3_response_envelope_bytes(
+    outcome_json_utf8_bytes: usize,
+) -> Option<usize> {
+    let Some(n) = E2EE_CODE_COLLAB_V3_CONTENT_FRAME_OVERHEAD_BYTES
+        .checked_add(E2EE_CODE_COLLAB_V3_RESPONSE_HEADER_BYTES)
+    else {
+        return None;
+    };
+    let Some(n) = n.checked_add(E2EE_CODE_COLLAB_V3_PART_HEADER_BYTES) else {
+        return None;
+    };
+    let Some(sealed_bytes) = n.checked_add(outcome_json_utf8_bytes) else {
+        return None;
+    };
+    e2ee_code_collab_v3_sealed_envelope_bytes(sealed_bytes)
 }
 
 /// Fail-closed authorization gate for any remote E2EE RPC invocation.
@@ -1074,13 +1172,45 @@ mod tests {
     }
 
     #[test]
-    fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_10_local_only_methods() {
-        assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 10);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 65);
+    fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
+        assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 12);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 69);
         assert_eq!(e2ee_rpc_policy("machine/agent-config"), Some(MACHINE_WRITE));
         assert_eq!(
             e2ee_rpc_policy("machine/git-host-control"),
             Some(MACHINE_WRITE.with_remote_control())
+        );
+        assert_eq!(e2ee_rpc_policy("code-collab/v3-query"), Some(MACHINE_READ));
+        assert_eq!(e2ee_rpc_policy("code-collab/v3-read"), Some(MACHINE_READ));
+        assert_eq!(e2ee_rpc_policy("code-collab/v3-diff"), Some(SESSION_READ));
+        assert_eq!(
+            e2ee_rpc_policy("code-collab/v3-diff-read"),
+            Some(SESSION_READ)
+        );
+        assert_eq!(e2ee_rpc_policy("code-collab/v3-save"), None);
+        assert!(is_e2ee_local_only_method("code-collab/v3-context"));
+        assert!(is_e2ee_local_only_method("code-collab/v3-save"));
+        assert!(!is_code_collab_v3_e2ee_method("code-collab/v3-context"));
+        assert!(is_code_collab_v3_e2ee_method("code-collab/v3-query"));
+        assert!(is_code_collab_v3_e2ee_method("code-collab/v3-diff"));
+        assert!(is_code_collab_v3_e2ee_method("code-collab/v3-read"));
+        assert!(is_code_collab_v3_e2ee_method("code-collab/v3-diff-read"));
+        assert!(is_code_collab_v3_e2ee_method("code-collab/v3-save"));
+        assert_eq!(
+            e2ee_code_collab_v3_sealed_envelope_bytes(E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES),
+            Some(E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        );
+        assert_eq!(
+            e2ee_code_collab_v3_response_envelope_bytes(
+                E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES
+            ),
+            Some(E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        );
+        assert_eq!(
+            e2ee_code_collab_v3_response_envelope_bytes(
+                E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES + 1
+            ),
+            Some(E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES + 2)
         );
 
         // Verify all 10 local-only methods are unique and fail-closed on remote RPC.

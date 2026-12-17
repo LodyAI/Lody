@@ -178,6 +178,10 @@
       "import": "./src/plugins/instabox.ts"
     },
     "./code-collab": "./src/code-collab.ts",
+    "./code-collab-v3": {
+      "types": "./src/code-collab-v3.ts",
+      "import": "./src/code-collab-v3.ts"
+    },
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"

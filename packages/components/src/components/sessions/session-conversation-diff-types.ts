@@ -1,4 +1,7 @@
-import type { SessionFileDiffContentsLoader } from '@/lib/session-file-provider';
+import type {
+  SessionFileDiffContentsLoader,
+  SessionFileDiffPatchContinuation,
+} from '@/lib/session-file-provider';
 import type { CommentReferencePayload } from '@lody/shared';
 import type { FileDiffMetadata } from '@pierre/diffs';
 import type { DiffTextChunkSource } from '@/lib/diff-text-chunk-source';
@@ -16,6 +19,7 @@ export type FileDiffData =
       status: 'ready-parsed';
       contentKey?: string;
       loadDiffFiles?: SessionFileDiffContentsLoader;
+      patchContinuation?: SessionFileDiffPatchContinuation;
       fileDiff: FileDiffMetadata;
       oldTextLength: number;
       newTextLength: number;

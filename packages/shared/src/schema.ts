@@ -1112,6 +1112,12 @@ export type MachineMeta = {
   /** Versioned daemon protocols available to remote and local clients. */
   protocolCapabilities?: MachineProtocolCapabilities;
   /**
+   * Encrypted Workspace Meta hint for E2EE Code Collab v3 (`hostInstance`,
+   * `capabilityGeneration`, `capabilities`). Never an authorization credential:
+   * every E2EE v3 RPC is authenticated via the signed E2EE Feature RPC chain.
+   */
+  codeCollabV3E2eeContext?: import('./e2ee-rpc').E2eeCodeCollabV3ContextSnapshot;
+  /**
    * IANA zone of the machine's clock, e.g. `Asia/Shanghai` (under 50 bytes,
    * rewritten only at registration). Schedules owned by this machine are
    * authored on this clock; absent on older CLIs.

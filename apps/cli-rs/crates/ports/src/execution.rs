@@ -4,15 +4,19 @@ use crate::code_collab::{
     CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
     CodeCollabOpenTextOk, CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
 };
+use crate::effects::ClockPort;
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
 use crate::session_title_goal::{AcpGoalCapability, AcpGoalControlResult, AcpGoalUpdate};
-use crate::storage::{AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation};
+use crate::storage::{
+    AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation, DiffStorePort,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub const TERMINAL_MAX_PER_SESSION: usize = 8;
 
@@ -1212,6 +1216,63 @@ pub trait WorktreePort: Send + Sync {
     fn code_collab_files(&self) -> Option<&dyn CodeCollabFilesPort> {
         None
     }
+    /// Computes aggregate workspace diff counts against HEAD or merge-base without paths or content.
+    fn compute_git_diff_summary(
+        &self,
+        _workdir: &Path,
+        _scope: WorkspaceDiffSummaryScope,
+        _base_branch: Option<&str>,
+        _clock: Option<&dyn ClockPort>,
+        _cancel: Option<&AtomicBool>,
+    ) -> WorkspaceDiffGitResult {
+        WorkspaceDiffGitResult::Unavailable("Git diff summary is unavailable.".to_string())
+    }
+    /// Computes fallback workspace diff counts from the local turn diff store and live files.
+    fn compute_diff_store_summary(
+        &self,
+        _diff_store: &dyn DiffStorePort,
+        _workspace_id: &WorkspaceId,
+        _session_ids: &[SessionId],
+        _workdir: &Path,
+        _now_ms: i64,
+        _cancel: Option<&AtomicBool>,
+    ) -> Option<WorkspaceDiffSummary> {
+        None
+    }
+}
+
+/// Comparison scope for computing aggregate workspace diff statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceDiffSummaryScope {
+    Branch,
+    Uncommitted,
+}
+
+/// Exact added and deleted line totals when every changed file had computable line stats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDiffLineCounts {
+    pub add: u64,
+    pub del: u64,
+}
+
+/// Aggregate file and optional line-count summary persisted into `SessionMeta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDiffSummary {
+    pub all_change: Option<WorkspaceDiffLineCounts>,
+    pub files: u64,
+}
+
+/// Outcome of computing Git-backed workspace diff statistics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceDiffGitResult {
+    Ready(WorkspaceDiffSummary),
+    NotAGitWorktree,
+    NoCommits,
+    Canceled,
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

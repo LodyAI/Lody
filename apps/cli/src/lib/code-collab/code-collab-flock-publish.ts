@@ -9,8 +9,6 @@ const diffGenerationEpoch = randomUUID();
 let diffGenerationCounter = 0;
 import { waitForCodeCollabTask } from './code-collab-task';
 import {
-  readCodeCollabFileIndexSignalFromFlock,
-  writeCodeCollabFileIndexSignalToFlock,
   applyCodeCollabFileIndexFlockWriteBatch,
   planCodeCollabFileIndexFlockWrite,
   type CodeCollabFileIndexWritableFlock,
@@ -23,7 +21,7 @@ import {
 // attached) `syncOnce()` resolves vacuously and publication is treated as
 // succeeded — deliberate parity with the pre-multi-transport placeholder.
 // Treating that as failure would put every offline publish into the bounded
-// repair loop, which force-republishes and bumps the signal revision every
+// repair loop, which would force another reconciliation every
 // ~30s for as long as the daemon stays deliberately offline; cloud catch-up
 // after re-attach is owned by loro-repo's room rebind/resync instead.
 type CodeCollabFlockHandle = {
@@ -40,15 +38,6 @@ export type CodeCollabFlockRepo = {
     readonly signal: AbortSignal;
   }) => Promise<unknown>;
 };
-
-export class CodeCollabFileIndexChangedPublishError extends Error {
-  constructor(cause: unknown) {
-    super('Code Collab file-index publication failed after changing local Flock state.', {
-      cause,
-    });
-    this.name = 'CodeCollabFileIndexChangedPublishError';
-  }
-}
 
 export async function publishCodeCollabFileIndexFlock(args: {
   readonly signal?: AbortSignal;
@@ -94,39 +83,14 @@ export async function publishCodeCollabFileIndexFlock(args: {
   if (batches.length === 0) {
     return { changed: false, generations };
   }
-  try {
-    for (const batch of batches) {
-      args.signal?.throwIfAborted();
-      applyCodeCollabFileIndexFlockWriteBatch(handle.flock, batch, args.updatedAtMs);
-      await waitForCodeCollabTask(args.repo.flush(), args.signal);
-      args.signal?.throwIfAborted();
-      await syncFlock(args.repo, handle, args.flockDocId, args.signal);
-    }
-  } catch (error) {
-    throw new CodeCollabFileIndexChangedPublishError(error);
-  }
-  return { changed: true, generations };
-}
-
-export async function publishCodeCollabFileIndexSignalFlock(args: {
-  readonly signal?: AbortSignal;
-  readonly repo: CodeCollabFlockRepo;
-  readonly flockDocId: string;
-  readonly updatedAtMs: number;
-}): Promise<{ readonly changed: boolean; readonly revision: number }> {
-  args.signal?.throwIfAborted();
-  const handle = await waitForCodeCollabTask(args.repo.openFlockDoc(args.flockDocId), args.signal);
-  await syncFlock(args.repo, handle, args.flockDocId, args.signal);
-  args.signal?.throwIfAborted();
-  const previous = readCodeCollabFileIndexSignalFromFlock(handle.flock);
-  const revision = (previous?.r ?? 0) + 1;
-  const changed = writeCodeCollabFileIndexSignalToFlock(handle.flock, revision, args.updatedAtMs);
-  if (changed) {
+  for (const batch of batches) {
+    args.signal?.throwIfAborted();
+    applyCodeCollabFileIndexFlockWriteBatch(handle.flock, batch, args.updatedAtMs);
     await waitForCodeCollabTask(args.repo.flush(), args.signal);
     args.signal?.throwIfAborted();
     await syncFlock(args.repo, handle, args.flockDocId, args.signal);
   }
-  return { changed, revision };
+  return { changed: true, generations };
 }
 
 async function syncFlock(

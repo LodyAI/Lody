@@ -237,6 +237,7 @@ import { META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX } from '@/lib/clear-local-
 import { runStartupAcpCapabilitiesRefresh } from './startup-acp-capabilities-refresh';
 import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-connection';
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
+import { createE2eeCodeCollabV3ReadAdapter } from './e2ee-code-collab-v3-adapter';
 import {
   applyRefreshedCapability,
   hasActiveJoinedMachineFlockRoom,
@@ -1568,6 +1569,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     Promise<MachineProtocolCapabilities | undefined>
   >();
   const machineProtocolCapabilitiesEpoch = new Map<MachineId, number>();
+  let e2eeCodeCollabV3ReadAdapter: ReturnType<typeof createE2eeCodeCollabV3ReadAdapter> | undefined;
 
   const invalidateMachineProtocolCapabilities = (machineId: MachineId): void => {
     machineProtocolCapabilitiesCache.delete(machineId);
@@ -1576,6 +1578,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       machineId,
       (machineProtocolCapabilitiesEpoch.get(machineId) ?? 0) + 1
     );
+    e2eeCodeCollabV3ReadAdapter?.invalidateMachine(machineId);
   };
 
   const invalidateMachineProtocolCapabilitiesForDoc = (docId: string): void => {
@@ -2655,6 +2658,34 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
   };
 
+  const requestEncryptedFeatureViaRuntime = protectedRpcAvailable
+    ? async (
+        request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
+        options?: import('./workspace-machine-rpc-facade').EncryptedFeatureRequestOptions
+      ) => (await ensureEncryptedRpc()).requestFeature(request, options)
+    : undefined;
+
+  e2eeCodeCollabV3ReadAdapter =
+    protectedRpcAvailable && requestEncryptedFeatureViaRuntime
+      ? createE2eeCodeCollabV3ReadAdapter({
+          workspaceId,
+          getMemberRole: () => deps.e2ee?.memberRole?.get() ?? null,
+          requestEncryptedFeature: requestEncryptedFeatureViaRuntime,
+          readMachineMeta: async (machineId) => {
+            const entry = await repo.getDocMeta(getMachineRoomId(machineId));
+            return entry?.meta as Partial<MachineMeta> | undefined;
+          },
+        })
+      : undefined;
+
+  if (e2eeCodeCollabV3ReadAdapter && deps.e2ee?.memberRole) {
+    watchHandles.push({
+      unsubscribe: deps.e2ee.memberRole.subscribe(() => {
+        e2eeCodeCollabV3ReadAdapter.clear();
+      }),
+    });
+  }
+
   const {
     requestSessionAutomationControl,
     requestSessionLiveStatus,
@@ -2669,6 +2700,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
+    requestLocalCodeCollabV3Context,
+    requestLocalCodeCollabV3Query,
+    requestLocalCodeCollabV3Read,
+    requestLocalCodeCollabV3Diff,
+    requestLocalCodeCollabV3DiffRead,
+    requestLocalCodeCollabV3Save,
+    requestCodeCollabV3Context,
+    requestCodeCollabV3Query,
+    requestCodeCollabV3Read,
+    requestCodeCollabV3Diff,
+    requestCodeCollabV3DiffRead,
+    requestCodeCollabV3Save,
     requestCodeCollabOpenText,
     requestCodeCollabRefreshText,
     requestCodeCollabSaveText,
@@ -2724,12 +2767,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           protectedCodeCollabRole: () => deps.e2ee?.codeCollabRole?.get() ?? 'read',
         }
       : {}),
-    ...(protectedRpcAvailable
+    ...(protectedRpcAvailable && requestEncryptedFeatureViaRuntime
       ? {
-          requestEncryptedFeature: async (
-            request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
-            options?: import('./workspace-machine-rpc-facade').EncryptedFeatureRequestOptions
-          ) => (await ensureEncryptedRpc()).requestFeature(request, options),
+          requestEncryptedFeature: requestEncryptedFeatureViaRuntime,
+          ...(e2eeCodeCollabV3ReadAdapter
+            ? { codeCollabV3Remote: { e2ee: e2eeCodeCollabV3ReadAdapter } }
+            : {}),
         }
       : {}),
   });
@@ -7270,6 +7313,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
         machineProtocolCapabilitiesCache.clear();
         machineProtocolCapabilitiesReads.clear();
+        e2eeCodeCollabV3ReadAdapter?.clear();
 
         for (const handle of watchHandles) {
           try {
@@ -7727,6 +7771,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
+    requestLocalCodeCollabV3Context,
+    requestLocalCodeCollabV3Query,
+    requestLocalCodeCollabV3Read,
+    requestLocalCodeCollabV3Diff,
+    requestLocalCodeCollabV3DiffRead,
+    requestLocalCodeCollabV3Save,
+    requestCodeCollabV3Context,
+    requestCodeCollabV3Query,
+    requestCodeCollabV3Read,
+    requestCodeCollabV3Diff,
+    requestCodeCollabV3DiffRead,
+    requestCodeCollabV3Save,
     requestCodeCollabOpenText,
     requestCodeCollabRefreshText,
     requestCodeCollabSaveText,

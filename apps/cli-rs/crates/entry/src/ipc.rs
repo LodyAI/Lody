@@ -2374,6 +2374,8 @@ async fn serve_local_daemon_inner(
                         None
                     },
                     data_dir: data_dir.to_path_buf(),
+                    code_collab_rpc: service.code_collab_rpc(),
+                    code_collab_streams_auth: None,
                     provider_check: Some(Arc::new(move |ws, method, params, emit| {
                         provider_service.cloud_provider_check(
                             ws,

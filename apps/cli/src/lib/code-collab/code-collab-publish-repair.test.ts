@@ -1,3 +1,6 @@
+import { Flock } from '@loro-dev/flock-wasm';
+import { readCodeCollabFileIndexFromFlock } from '@lody/shared';
+import { publishCodeCollabFileIndexFlock } from './code-collab-flock-publish';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -69,10 +72,6 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
     readonly publishFileIndex: (
       publication: CodeCollabV2FileIndexPublication
     ) => Promise<{ changed: boolean }>;
-    readonly publishFileIndexSignal?: (publication: {
-      readonly ownerSessionId: SessionId;
-      readonly updatedAtMs: number;
-    }) => Promise<void>;
   }): CodeCollabV2Service => {
     const service = new CodeCollabV2Service({
       resolveWorkspace: async () => ({
@@ -82,7 +81,6 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
       }),
       publishFileIndex: options.publishFileIndex,
       taskTimeoutMs: options.taskTimeoutMs,
-      publishFileIndexSignal: options.publishFileIndexSignal,
       fileIndexRepairBaseDelayMs: 1_000,
       fileIndexRepairMaxDelayMs: 30_000,
       fileIndexRepairRandom: () => 0.5,
@@ -108,6 +106,36 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
   ): Promise<void> => {
     await getTestApi(service).publishOwnerState(ownerSessionId, state);
   };
+
+  it('repairs a lost FI push after local commit even if the next diff has no new rows', async () => {
+    const local = new Flock();
+    const remote = new Flock();
+    let failNextPush = true;
+    const syncOnce = async () => {
+      if (failNextPush && local.get(['a.ts'])) {
+        failNextPush = false;
+        throw new Error('FI push failed');
+      }
+      remote.importJson(local.exportJson());
+    };
+    const service = createService({
+      publishFileIndex: (state) =>
+        publishCodeCollabFileIndexFlock({
+          ...state,
+          repo: {
+            openFlockDoc: async () => ({ flock: local, syncOnce }),
+            flush: async () => undefined,
+          },
+          flockDocId: 'workspace:fi:owner-a',
+        }),
+    });
+    const state = seedOwner(service, OWNER_A, 'a.ts');
+    await expect(publishOwner(service, OWNER_A, state)).rejects.toThrow('FI push failed');
+    expect(readCodeCollabFileIndexFromFlock(local)).toEqual({ 'a.ts': true });
+    expect(readCodeCollabFileIndexFromFlock(remote)).toEqual({});
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(readCodeCollabFileIndexFromFlock(remote)).toEqual({ 'a.ts': true });
+  });
 
   it('aborts a timed-out publication, admits a newer snapshot and preserves late failure observation', async () => {
     const started = deferred();

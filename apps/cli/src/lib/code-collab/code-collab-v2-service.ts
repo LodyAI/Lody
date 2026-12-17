@@ -92,7 +92,6 @@ import {
   runCodeCollabTask,
   waitForCodeCollabTask,
 } from './code-collab-task';
-import { CodeCollabFileIndexChangedPublishError } from './code-collab-flock-publish';
 import type { CodeCollabV2DiffStore } from './code-collab-v2-diff-store';
 import { computeLineCountsAsync } from './diff-line-count-pool';
 import { countTextLines } from './diff-line-counts';
@@ -194,16 +193,6 @@ export type CodeCollabV2FileIndexPublishResult = {
 export type CodeCollabV2FileIndexPublisher = (
   state: CodeCollabV2FileIndexPublication
 ) => Promise<CodeCollabV2FileIndexPublishResult | void>;
-
-export type CodeCollabV2FileIndexSignalPublication = {
-  readonly signal?: AbortSignal;
-  readonly ownerSessionId: SessionId;
-  readonly updatedAtMs: number;
-};
-
-export type CodeCollabV2FileIndexSignalPublisher = (
-  state: CodeCollabV2FileIndexSignalPublication
-) => Promise<void>;
 
 export class CodeCollabV2ServiceError extends Error {
   readonly status = 'error' as const;
@@ -403,7 +392,6 @@ export class CodeCollabV2Service {
     OwnerSharedStateRefreshQueue
   >();
   private readonly publishChainByOwnerSessionId = new Map<SessionId, Promise<void>>();
-  private readonly pendingFileIndexSignalByOwnerSessionId = new Set<SessionId>();
   private readonly fileIndexRepairByOwnerSessionId = new Map<
     SessionId,
     OwnerFileIndexRepairState
@@ -444,7 +432,6 @@ export class CodeCollabV2Service {
       }) => Promise<void>;
       readonly readOnly?: boolean;
       readonly publishFileIndex?: CodeCollabV2FileIndexPublisher;
-      readonly publishFileIndexSignal?: CodeCollabV2FileIndexSignalPublisher;
       readonly maxRawTextBytes?: number;
       readonly maxCompressedBytes?: number;
       readonly plainTextBytes?: number;
@@ -3717,7 +3704,6 @@ export class CodeCollabV2Service {
   ): Promise<void> {
     const startedAtMs = metrics.startedAtMs ?? Date.now();
     const publishFileIndex = this.deps.publishFileIndex;
-    const publishFileIndexSignal = this.deps.publishFileIndexSignal;
     if (!publishFileIndex) {
       return;
     }
@@ -3764,49 +3750,24 @@ export class CodeCollabV2Service {
     this.publishedStateByOwnerSessionId.set(ownerSessionId, nextPublishedState);
     const publishStartedAtMs = Date.now();
     try {
-      let publishResult: CodeCollabV2FileIndexPublishResult | void;
-      try {
-        options.signal?.throwIfAborted();
-        publishResult = await waitForCodeCollabTask(
-          publishFileIndex({
-            signal: options.signal,
-            ownerSessionId,
-            fileIndex,
-            resetDiffGenerations,
-            bumpDiffPaths,
-            ...stats,
-            persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
-            updatedAtMs,
-            reconcileRemote: options.forcePublish === true || previous === undefined,
-          }),
-          options.signal
-        );
-        if (publishResult?.generations)
-          this.publishedDiffGenerations.set(ownerSessionId, publishResult.generations);
-      } catch (error) {
-        if (error instanceof CodeCollabFileIndexChangedPublishError || options.signal?.aborted) {
-          this.pendingFileIndexSignalByOwnerSessionId.add(ownerSessionId);
-        }
-        throw error;
-      }
       options.signal?.throwIfAborted();
-      const shouldPublishSignal =
-        publishResult?.changed !== false ||
-        sameFileIndex !== true ||
-        this.pendingFileIndexSignalByOwnerSessionId.has(ownerSessionId);
-      if (publishFileIndexSignal && shouldPublishSignal) {
-        this.pendingFileIndexSignalByOwnerSessionId.add(ownerSessionId);
-        await waitForCodeCollabTask(
-          publishFileIndexSignal({
-            ownerSessionId,
-            updatedAtMs,
-            signal: options.signal,
-          }),
-          options.signal
-        );
-        options.signal?.throwIfAborted();
-        this.pendingFileIndexSignalByOwnerSessionId.delete(ownerSessionId);
-      }
+      const publishResult = await waitForCodeCollabTask(
+        publishFileIndex({
+          signal: options.signal,
+          ownerSessionId,
+          fileIndex,
+          resetDiffGenerations,
+          bumpDiffPaths,
+          ...stats,
+          persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
+          updatedAtMs,
+          reconcileRemote: options.forcePublish === true || previous === undefined,
+        }),
+        options.signal
+      );
+      options.signal?.throwIfAborted();
+      if (publishResult?.generations)
+        this.publishedDiffGenerations.set(ownerSessionId, publishResult.generations);
       const publishMs = Date.now() - publishStartedAtMs;
       this.logger.info(
         `[code-collab] file-index publish completed ownerSessionId=${ownerSessionId} paths=${pathCount} durationMs=${

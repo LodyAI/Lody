@@ -1991,4 +1991,79 @@ describe('failed file preview recovery', () => {
     await rerender(viewNode(2));
     expect(view.textContent).toContain('File is outside the workspace');
   });
+
+  it('preserves dirty editor buffer across v3 context updates and foreground focus refreshes', async () => {
+    const { CodeCollabV3ContextClient } = await import('../src/lib/code-collab-v3');
+    const { EMPTY_SESSION_FILE_ROOT_MOUNTS } = await import('../src/lib/session-file-root-mounts');
+
+    let diskText = 'initial-on-disk';
+    let diskDigest = DIGEST_1;
+    const makeClient = (hostInstance: string) =>
+      new CodeCollabV3ContextClient({
+        sessionId: session.id,
+        initialContext: {
+          status: 'ok',
+          hostInstance,
+          capabilityGeneration: 1,
+          capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+        },
+        transport: {
+          requestContext: async () => ({
+            status: 'ok',
+            hostInstance,
+            capabilityGeneration: 1,
+            capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+          }),
+          requestQuery: async () => null,
+          requestDiff: async () => null,
+        },
+      });
+
+    const v3Client = makeClient('a'.repeat(32));
+    const provider = createCodeCollabProvider({
+      ...createRuntime({
+        previewFile: async () => previewOk(diskText, diskDigest, 'src/draft.ts'),
+      }),
+      saveText: async () => ({ status: 'ok', baseDigest: DIGEST_2 }),
+    });
+    provider.updateV3Runtime({ client: v3Client, mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS });
+
+    const viewNode = (focusRequestSeq: number) =>
+      createElement(SessionFileContentView, {
+        sessionId: session.id,
+        session,
+        filePath: 'src/draft.ts',
+        fileId: 'src/draft.ts',
+        fileProvider: provider,
+        fileProviderPending: false,
+        fileProviderRole: 'write',
+        active: true,
+        focusRequestSeq,
+      });
+
+    const view = await render(viewNode(1));
+    expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
+      'initial-on-disk'
+    );
+
+    // Edit text to make the buffer dirty.
+    act(() => {
+      monacoMockState.onContentChange?.('unsaved local draft edit');
+    });
+    expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
+      'unsaved local draft edit'
+    );
+
+    // Even if disk content changes and v3 context updates + focus refresh runs, dirty draft stays intact.
+    diskText = 'changed-on-disk';
+    diskDigest = DIGEST_2;
+    provider.updateV3Runtime({
+      client: makeClient('b'.repeat(32)),
+      mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS,
+    });
+    await rerender(viewNode(2));
+    expect(view.querySelector('[data-testid="monaco-viewer"]')?.getAttribute('data-text')).toBe(
+      'unsaved local draft edit'
+    );
+  });
 });

@@ -96,7 +96,7 @@ See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-21-c
   behavior, compression limits, shared state publishing, current diff opening, and
   unsupported LSP responses.
 - `code-collab-publish-repair.test.ts` — file-index initial reconcile and
-  owner-scoped publication repair/backoff.
+  owner-scoped publication repair/backoff. Readers observe FI rows and generation changes directly. The daemon no longer opens a second FIS room for revision bumps.
 - `code-collab-v2-diff-store.test.ts` — adapter tests for exact snapshots, path
   scoping, chaining, and retention GC. Package-level dedup/refcount/size-GC tests
   live in `packages/turn-diff-store/tests`.

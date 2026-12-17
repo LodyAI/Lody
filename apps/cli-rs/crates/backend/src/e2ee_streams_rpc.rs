@@ -216,6 +216,9 @@ pub struct E2eeInboundRpcFrame {
     pub workspace_id: String,
     pub machine_id: String,
     pub envelope: E2eeRpcEnvelope,
+    /// Exact raw UTF-8 byte length of this single JSON envelope as received on the wire
+    /// (measured before JSON parsing/re-serialization for spec §2 budget enforcement).
+    pub raw_envelope_bytes: usize,
     /// Authenticated HTTP response server timestamp (epoch ms) for `RealtimeJournal`'s
     /// 10-minute clock skew fence (`Date` / `Stream-Server-Time-Ms`).
     pub authenticated_now_ms: Option<u64>,
@@ -228,6 +231,7 @@ impl fmt::Debug for E2eeInboundRpcFrame {
             .field("workspace_id", &self.workspace_id)
             .field("machine_id", &self.machine_id)
             .field("envelope", &self.envelope)
+            .field("raw_envelope_bytes", &self.raw_envelope_bytes)
             .field("authenticated_now_ms", &self.authenticated_now_ms)
             .field("stream_offset", &self.stream_offset)
             .finish()
@@ -654,16 +658,17 @@ impl E2eeStreamsRpcTransport {
     async fn dispatch_envelopes(
         &self,
         ctx: &EnvelopeDispatchContext<'_>,
-        envelopes: Vec<E2eeRpcEnvelope>,
+        envelopes: Vec<(E2eeRpcEnvelope, usize)>,
         handler: &Arc<dyn E2eeRpcRequestHandler>,
     ) -> PortResult<usize> {
         let mut processed = 0usize;
-        for envelope in envelopes {
+        for (envelope, raw_envelope_bytes) in envelopes {
             envelope.validate()?;
             let inbound = E2eeInboundRpcFrame {
                 workspace_id: ctx.workspace_id.to_string(),
                 machine_id: ctx.machine_id.to_string(),
                 envelope,
+                raw_envelope_bytes,
                 authenticated_now_ms: ctx.authenticated_now_ms,
                 stream_offset: ctx.stream_offset.to_string(),
             };
@@ -970,7 +975,7 @@ struct EnvelopeDispatchContext<'a> {
     authenticated_now_ms: Option<u64>,
 }
 
-fn parse_sse_json_envelopes(raw: &str) -> PortResult<Vec<E2eeRpcEnvelope>> {
+fn parse_sse_json_envelopes(raw: &str) -> PortResult<Vec<(E2eeRpcEnvelope, usize)>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -989,7 +994,67 @@ fn parse_sse_json_envelopes(raw: &str) -> PortResult<Vec<E2eeRpcEnvelope>> {
     ))
 }
 
-fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<E2eeRpcEnvelope>> {
+fn parse_json_array_envelopes(raw_array: &str) -> PortResult<Vec<(E2eeRpcEnvelope, usize)>> {
+    let trimmed = raw_array.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid e2ee-rpc JSON array",
+        ));
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    let mut expect_comma = false;
+    loop {
+        let rest = &inner[pos..];
+        let ws = rest.len() - rest.trim_start().len();
+        pos += ws;
+        if pos >= inner.len() {
+            break;
+        }
+        if expect_comma {
+            if inner.as_bytes()[pos] != b',' {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid e2ee-rpc JSON array separator",
+                ));
+            }
+            pos += 1;
+            let after_comma = &inner[pos..];
+            pos += after_comma.len() - after_comma.trim_start().len();
+        }
+        let elem_slice = &inner[pos..];
+        let mut iter = serde_json::Deserializer::from_str(elem_slice).into_iter::<Value>();
+        let Some(item) = iter.next() else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "truncated e2ee-rpc JSON array element",
+            ));
+        };
+        let val = item.map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid e2ee-rpc envelope element: {err}"),
+            )
+        })?;
+        let consumed = iter.byte_offset();
+        let raw_len = elem_slice[..consumed].trim().len();
+        let env: E2eeRpcEnvelope = serde_json::from_value(val).map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid e2ee-rpc envelope element: {err}"),
+            )
+        })?;
+        env.validate()?;
+        out.push((env, raw_len));
+        pos += consumed;
+        expect_comma = true;
+    }
+    Ok(out)
+}
+
+fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<(E2eeRpcEnvelope, usize)>> {
     let trimmed_str = std::str::from_utf8(bytes)
         .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee-rpc payload not utf8"))?
         .trim();
@@ -997,28 +1062,24 @@ fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<E2eeRpcEnvelope>> 
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let stream = serde_json::Deserializer::from_str(trimmed_str).into_iter::<Value>();
-    for item in stream {
+    let mut stream = serde_json::Deserializer::from_str(trimmed_str).into_iter::<Value>();
+    let mut prev_offset = 0usize;
+    while let Some(item) = stream.next() {
         let val = item.map_err(|err| {
             PortError::new(
                 PortErrorKind::InvalidInput,
                 format!("invalid e2ee-rpc JSON value: {err}"),
             )
         })?;
+        let next_offset = stream.byte_offset();
+        let raw_item = trimmed_str[prev_offset..next_offset].trim();
+        prev_offset = next_offset;
         match val {
-            Value::Array(arr) => {
-                for elem in arr {
-                    let env: E2eeRpcEnvelope = serde_json::from_value(elem).map_err(|err| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            format!("invalid e2ee-rpc envelope element: {err}"),
-                        )
-                    })?;
-                    env.validate()?;
-                    out.push(env);
-                }
+            Value::Array(_) => {
+                out.extend(parse_json_array_envelopes(raw_item)?);
             }
             obj @ Value::Object(_) => {
+                let raw_len = raw_item.len();
                 let env: E2eeRpcEnvelope = serde_json::from_value(obj).map_err(|err| {
                     PortError::new(
                         PortErrorKind::InvalidInput,
@@ -1026,7 +1087,7 @@ fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<E2eeRpcEnvelope>> 
                     )
                 })?;
                 env.validate()?;
-                out.push(env);
+                out.push((env, raw_len));
             }
             _ => {
                 return Err(PortError::new(
@@ -1109,5 +1170,25 @@ mod tests {
             bad_short.validate().unwrap_err().kind,
             PortErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn parse_json_envelopes_measures_raw_wire_bytes_not_reserialized() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let frame = "ab".repeat(143);
+        let padding = " ".repeat(262_200);
+        let padded_single = format!(r#"{{"id":"{id}",{padding}"frame":"{frame}"}}"#);
+        let single_parsed = parse_json_envelopes_slice(padded_single.as_bytes()).unwrap();
+        assert_eq!(single_parsed.len(), 1);
+        assert_eq!(single_parsed[0].1, padded_single.len());
+        assert!(single_parsed[0].1 > 262_144);
+        assert!(serde_json::to_vec(&single_parsed[0].0).unwrap().len() < 1024);
+
+        let compact = format!(r#"{{"id":"{id}","frame":"{frame}"}}"#);
+        let arr_wire = format!("[{compact}, {padded_single}]");
+        let arr_parsed = parse_json_envelopes_slice(arr_wire.as_bytes()).unwrap();
+        assert_eq!(arr_parsed.len(), 2);
+        assert_eq!(arr_parsed[0].1, compact.len());
+        assert_eq!(arr_parsed[1].1, padded_single.len());
     }
 }
