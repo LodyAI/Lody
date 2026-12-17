@@ -17,7 +17,7 @@ use lody_mobile_projection::{
     DirectoryListing, DirectoryListingEntry, DirectoryListingEntryType, FileChunk, FileContent,
     FileContentKind, FileDiffParams, ListDirParams, MentionCatalog, MentionCatalogCategory,
     MentionCatalogItem, MentionCatalogItemKind, MentionCatalogParams,
-    ParentConversationCandidatesParams, ParentConversationCandidatesResult,
+    ParentConversationCandidatesParams, ParentConversationCandidatesResult, PromptShortcut,
     PromptShortcutIndexEntry, PromptShortcutsParams, PromptShortcutsResult, ReadFileChunkParams,
     ReadFileParams, SessionAutomationParams, SessionPreviewAction, SessionPreviewParams,
     SessionSharingAction, SessionSharingCandidateItem, SessionSharingParams, SessionSharingResult,
@@ -33,16 +33,20 @@ use serde_json::{Value, json};
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc,
     load_session_meta_fields_cas, read_machine_acp_capability, read_mode, read_session_doc_root,
-    resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history, validate_non_empty_session_id,
+    require_writable, resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history,
+    validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
 use crate::rooms::{
-    flock_key, flock_put, json_from_wire_value, machine_flock_id, session_doc, session_doc_id,
-    wire_value_from_json,
+    flock_entry_key_strings, flock_key, flock_put, json_from_wire_value, machine_flock_id,
+    session_doc, session_doc_id, wire_value_from_json,
 };
 use crate::runtime::LodyClientRuntime;
+use loro_repo_client::loro_repo_types::{
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockScanQuery,
+};
 
 fn shortcut_index_flock_id(ws: &WorkspaceId) -> String {
     format!("{}:shortcut-index", ws.0)
@@ -183,8 +187,46 @@ pub(super) async fn handle_mention_catalog(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let p: MentionCatalogParams = decode_params("mentionCatalog", params)?;
+    let mut p: MentionCatalogParams = decode_params("mentionCatalog", params)?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    // A composer inside a conversation names only the session; its Meta row owns
+    // the machine, project and agent the catalog is scoped to.
+    if let Some(sid) = p
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+        let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+        let doc_id = session_doc_id(&SessionId(sid.to_string()));
+        if !lody_mobile_projection::session_present(&snap.meta_rows, &doc_id) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "session_unavailable",
+            ));
+        }
+        let fields = lody_mobile_projection::doc_fields_from_meta(&snap.meta_rows, &doc_id);
+        let field = |k: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == k)
+                .and_then(|(_, v)| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        if let Some(mid) = field("machineId") {
+            p.machine_id = Some(mid);
+        }
+        if let Some(pid) = field("projectId").filter(|p| p != "default") {
+            p.project_id = Some(pid);
+        }
+        p.cli_type = p.cli_type.or_else(|| field("cliType"));
+        p.agent_type = p.agent_type.or_else(|| field("agentType"));
+        p.agent_config_id = p.agent_config_id.or_else(|| field("agentConfigId"));
+    }
+    let local_project_id = local_project_of(p.machine_id.as_deref(), p.project_id.as_deref());
 
     match p.category {
         MentionCatalogCategory::Session => {
@@ -323,28 +365,26 @@ pub(super) async fn handle_mention_catalog(
                 }),
             )
             .await?;
+            let mut scope = json!({ "machineId": p.machine_id });
+            if let Some(local) = &local_project_id {
+                scope["project"] =
+                    json!({ "kind": "local", "id": local, "machineId": p.machine_id });
+            } else if let Some(repo) = p
+                .project_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("github:"))
+            {
+                scope["project"] = json!({ "kind": "github", "repository": repo });
+            }
+            if let (Some(cli), Some(agent)) = (&p.cli_type, &p.agent_type) {
+                scope["providerKey"] = json!(format!("{cli}:{agent}"));
+            }
             let mut seen_insert_texts = BTreeSet::new();
             let mut items: Vec<Value> = list["entries"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|entry| {
-                    let scope = &entry["scope"];
-                    scope["project"]["machineId"]
-                        .as_str()
-                        .is_none_or(|id| Some(id) == p.machine_id.as_deref())
-                        && scope["machineId"]
-                            .as_str()
-                            .is_none_or(|id| Some(id) == p.machine_id.as_deref())
-                        && scope["providerKey"]
-                            .as_str()
-                            .is_none_or(|id| Some(id) == p.agent_config_id.as_deref())
-                        && (scope["project"].is_null()
-                            || scope["project"]["id"]
-                                .as_str()
-                                .or_else(|| scope["project"]["repository"].as_str())
-                                .is_some_and(|id| Some(id) == p.project_id.as_deref()))
-                })
+                .filter(|entry| shortcut_in_scope(&entry["scope"], &scope))
                 .filter_map(|entry| {
                     let slug = entry["slug"].as_str().map(str::trim).unwrap_or_default();
                     if slug.is_empty() {
@@ -355,10 +395,9 @@ pub(super) async fn handle_mention_catalog(
                     Some(json!({
                         "kind": "cmd",
                         "path": entry["id"],
-                        "name": entry["name"],
-                        "subtitle": entry["description"].as_str().unwrap_or_default(),
+                        "name": insert_text,
+                        "subtitle": entry["name"].as_str().unwrap_or_default(),
                         "insertText": insert_text,
-                        "emoji": entry["emoji"],
                         "revision": entry["revision"],
                     }))
                 })
@@ -391,60 +430,124 @@ pub(super) async fn handle_mention_catalog(
             Ok(json!({"items":items,"incomplete":false,"truncated":false}))
         }
         MentionCatalogCategory::File | MentionCatalogCategory::Skill => {
-            let (Some(mid), Some(pid)) = (p.machine_id, p.project_id) else {
+            let Some(mid) = p.machine_id.clone() else {
                 return Ok(json!({"items":[],"incomplete":true,"truncated":false}));
             };
-            let skills = matches!(p.category, MentionCatalogCategory::Skill);
-            let mut req = json!({"machineId":mid,"workspaceId":ws.0,"localProjectId":pid,"requestedByUserId":p.user_id});
-            if skills {
-                req["type"] = json!("local-project/list-skills");
-                req["skillDirs"] = json!([]);
-            } else {
-                req["type"] = json!("local-project/list-files");
+            let request = |mut req: Value| {
+                req["requestedByUserId"] = json!(p.user_id);
+                super::project_control(runtime, &ws, &mid, req)
+            };
+            if matches!(p.category, MentionCatalogCategory::File) {
+                let Some(pid) = &local_project_id else {
+                    return Ok(json!({"items":[],"incomplete":false,"truncated":false}));
+                };
+                let reply =
+                    request(json!({ "type": "local-project/list-files", "localProjectId": pid }))
+                        .await?;
+                let items: Vec<Value> = reply["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|path| json!({"path":path,"name":path.rsplit('/').next(),"kind":"file","subtitle":path}))
+                    .collect();
+                let truncated = reply["truncated"].as_bool().unwrap_or(false);
+                return Ok(json!({"items":items,"incomplete":false,"truncated":truncated}));
             }
-            let reply = best_effort_feature_rpc(
-                runtime,
-                &ws,
-                &mid,
-                "local-project/control",
-                json!({"request":req}),
-            )
-            .await?;
+            let global = request(json!({ "type": "local-project/list-global-skills" })).await;
+            let project = match &local_project_id {
+                Some(pid) => Some(
+                    request(json!({ "type": "local-project/list-skills", "localProjectId": pid, "skillDirs": [] }))
+                        .await,
+                ),
+                None => None,
+            };
+            let asked = 1 + usize::from(project.is_some());
+            let good: Vec<Value> = std::iter::once(global)
+                .chain(project)
+                .filter_map(Result::ok)
+                .collect();
+            if good.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "skills_unavailable",
+                ));
+            }
             let mut items = Vec::new();
-            let mut truncated = reply["truncated"].as_bool().unwrap_or(false);
-            if skills {
+            let mut truncated = false;
+            for reply in &good {
+                truncated |= reply["truncated"].as_bool().unwrap_or(false);
                 for group in reply["groups"].as_array().into_iter().flatten() {
                     truncated |= group["truncated"].as_bool().unwrap_or(false);
                     for skill in group["skills"].as_array().into_iter().flatten() {
                         items.push(json!({"path":skill["relativePath"],"name":skill["name"],"kind":"skill","subtitle":skill["description"].as_str().unwrap_or_default()}));
                     }
                 }
-            } else {
-                for path in reply["paths"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    items.push(json!({"path":path,"name":path.rsplit('/').next(),"kind":"file","subtitle":path}));
-                }
             }
-            Ok(json!({"items":items,"incomplete":false,"truncated":truncated}))
+            Ok(json!({"items":items,"incomplete":good.len() != asked,"truncated":truncated}))
         }
     }
 }
 
+/// The machine-local project id behind a catalog project id (`{machineId}:local:{id}`).
+/// A bare id without a namespace is taken as already local.
+fn local_project_of(machine_id: Option<&str>, project_id: Option<&str>) -> Option<String> {
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
+    if pid.starts_with("github:") || pid.starts_with("group:") {
+        return None;
+    }
+    if let Some((owner, local)) = pid.split_once(":local:") {
+        return (Some(owner) == machine_id && !local.is_empty()).then(|| local.to_string());
+    }
+    (!pid.contains(':')).then(|| pid.to_string())
+}
+
+/// Web `resolveShortcutAvailability`: a saved project, machine or provider scope
+/// lists the shortcut only where the composer matches it.
+fn shortcut_in_scope(saved: &Value, scope: &Value) -> bool {
+    let saved_project = &saved["project"];
+    if saved_project.is_object() {
+        let want = &scope["project"];
+        let same = match saved_project["kind"].as_str() {
+            Some("local") => {
+                want["kind"] == "local"
+                    && want["id"] == saved_project["id"]
+                    && want["machineId"] == saved_project["machineId"]
+            }
+            Some("github") => {
+                want["kind"] == "github"
+                    && want["repository"].as_str().map(str::to_ascii_lowercase)
+                        == saved_project["repository"]
+                            .as_str()
+                            .map(str::to_ascii_lowercase)
+            }
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    if !saved["machineId"].is_null() && saved["machineId"] != scope["machineId"] {
+        return false;
+    }
+    saved["providerKey"].is_null() || saved["providerKey"] == scope["providerKey"]
+}
+
 async fn shortcut_entries(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<Vec<Value>> {
-    let scan = scan_flock_room_all(
-        runtime.repo_client(),
-        ws,
-        loro_repo_client::loro_repo_types::RoomKey::flock(shortcut_index_flock_id(ws)),
-    )
-    .await?;
+    let ns = runtime.open_namespace(ws).await?;
+    let rows = ns
+        .flock(shortcut_index_flock_id(ws))
+        .scan(FlockScanQuery::default(), read_mode(runtime))
+        .await
+        .map_err(map_client_err)?;
     let mut deleted = BTreeSet::new();
     let mut entries = std::collections::BTreeMap::new();
-    for (_, (key, mut row)) in scan.rows {
-        let [Value::String(kind), Value::String(id)] = key.as_slice() else {
+    for row in rows {
+        let key = flock_entry_key_strings(&row);
+        let [kind, id] = key.as_slice() else {
+            continue;
+        };
+        let Ok(mut row) = json_from_wire_value(row.value) else {
             continue;
         };
         match kind.as_str() {
@@ -542,7 +645,6 @@ pub(super) async fn handle_prompt_shortcuts(
         }
     };
     let ns = runtime.open_namespace(&ws).await?;
-    let idx_flock = ns.flock(shortcut_index_flock_id(&ws));
 
     match p {
         PromptShortcutsParams::List { .. } => {
@@ -577,85 +679,156 @@ pub(super) async fn handle_prompt_shortcuts(
             .await
         }
         PromptShortcutsParams::Save {
-            workspace_id,
-            entry,
+            user_id,
+            entry: base,
             value,
             body_doc_id,
             ..
         } => {
-            let mut next_value = *value;
-            if next_value.workspace_id.is_empty() {
-                next_value.workspace_id = workspace_id.clone();
-            }
-            let resolved_body = if body_doc_id.trim().is_empty() {
-                format!("{}:shortcut:{}", ws.0, next_value.id)
-            } else {
-                shortcut_body_doc_id(&ws, &body_doc_id)
-            };
-            let doc = ns.doc(resolved_body.clone(), None);
-            let val_json = serde_json::to_value(&next_value).map_err(|e| {
-                PortError::new(PortErrorKind::Internal, format!("serialize shortcut: {e}"))
-            })?;
-            let patch = wire_value_from_json(&val_json)?;
-            let mut ops = Vec::new();
-            if let Some(obj) = val_json.as_object() {
-                for (k, v) in obj {
-                    ops.push(json!({ "op": "replace", "path": [k], "value": v }));
-                }
-            }
-            drop(patch);
-            // Set doc fields cleanly via patch add/replace at root keys.
-            let add_ops: Vec<Value> = val_json
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| json!({ "op": "add", "path": [k], "value": v }))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Ok(wp) = crate::rooms::wire_patch_from_ops(Value::Array(add_ops)) {
-                doc.apply_patch(wp.0, None).await.map_err(map_client_err)?;
-            }
-
-            let saved_entry = entry.unwrap_or(PromptShortcutIndexEntry {
-                v: next_value.v,
-                id: next_value.id.clone(),
-                workspace_id,
-                owner_user_id: next_value.owner_user_id.clone(),
-                name: next_value.name.clone(),
-                emoji: next_value.emoji.clone(),
-                slug: next_value.slug.clone(),
-                description: next_value.description.clone(),
-                scope: next_value.scope.clone(),
-                revision: next_value.revision.clone(),
-                created_at: next_value.created_at,
-                updated_at: next_value.updated_at,
-                body_doc_id: resolved_body,
-                dependency_summary: next_value
-                    .mentions
-                    .iter()
-                    .map(|m| m.target.clone())
-                    .collect(),
-            });
-            let entry_json = serde_json::to_value(&saved_entry).map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("serialize shortcut entry: {e}"),
-                )
-            })?;
-            idx_flock
-                .batch(
-                    vec![flock_put(&["entry", &saved_entry.id], &entry_json)?],
-                    None,
-                )
-                .await
-                .map_err(map_client_err)?;
-            encode_result(
-                "promptShortcuts",
-                PromptShortcutsResult::Save { entry: saved_entry },
-            )
+            require_writable(runtime)?;
+            let user_id = super::require_user_id(runtime, Some(&user_id)).await?;
+            save_prompt_shortcut(runtime, &ns, &ws, &user_id, base, *value, &body_doc_id).await
         }
     }
+}
+
+/// Body documents hold immutable revisions as plain values, as the WebView
+/// `PromptShortcutDocument` reads them with `getMap(..).get(..)`.
+fn shortcut_body_schema() -> DocSchema {
+    DocSchema {
+        roots: std::collections::BTreeMap::from([
+            ("revisions".to_string(), DocRootContainerKind::Map),
+            ("contents".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Value),
+        default_array: Some(DocNodeKind::Value),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: Vec::new(),
+    }
+}
+
+/// Port of `saveShortcut` in `runtime/prompt-shortcuts.ts`: the body revision is
+/// written first, then the `["promptShortcut", id]` index row that publishes it.
+async fn save_prompt_shortcut(
+    runtime: &LodyClientRuntime,
+    ns: &loro_repo_client::Namespace,
+    ws: &WorkspaceId,
+    user_id: &str,
+    base: Option<PromptShortcutIndexEntry>,
+    mut value: PromptShortcut,
+    body_doc_id: &str,
+) -> PortResult<Value> {
+    let invalid = || PortError::new(PortErrorKind::InvalidInput, "invalid_shortcut");
+    let changed = || PortError::new(PortErrorKind::Conflict, "shortcut_changed");
+    if value.workspace_id.is_empty() {
+        value.workspace_id.clone_from(&ws.0);
+    }
+    let body_doc_id = body_doc_id.trim();
+    if value.workspace_id != ws.0
+        || value.owner_user_id != user_id
+        || value.prompt.trim().is_empty()
+        || value.slug.trim().is_empty()
+        || value.revision.trim().is_empty()
+        || body_doc_id.is_empty()
+    {
+        return Err(invalid());
+    }
+    if let Some(base) = &base
+        && (base.id != value.id
+            || base.workspace_id != ws.0
+            || base.owner_user_id != user_id
+            || base.body_doc_id != body_doc_id
+            || base.created_at != value.created_at
+            || base.revision == value.revision)
+    {
+        return Err(invalid());
+    }
+    let entry = PromptShortcutIndexEntry {
+        v: value.v,
+        id: value.id.clone(),
+        workspace_id: ws.0.clone(),
+        owner_user_id: value.owner_user_id.clone(),
+        name: value.name.clone(),
+        emoji: value.emoji.clone(),
+        slug: value.slug.clone(),
+        description: value.description.clone(),
+        scope: value.scope.clone(),
+        revision: value.revision.clone(),
+        created_at: value.created_at,
+        updated_at: value.updated_at,
+        body_doc_id: body_doc_id.to_string(),
+        dependency_summary: value.mentions.iter().map(|m| m.target.clone()).collect(),
+    };
+    let entries = shortcut_entries(runtime, ws).await?;
+    if entries
+        .iter()
+        .any(|e| e["id"] != value.id.as_str() && e["slug"] == value.slug.as_str())
+    {
+        return Err(invalid());
+    }
+    let existing = entries.iter().find(|e| e["id"] == value.id.as_str());
+    let value_json = serde_json::to_value(&value)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode shortcut: {e}")))?;
+
+    let doc = ns.doc(
+        shortcut_body_doc_id(ws, body_doc_id),
+        Some(shortcut_body_schema()),
+    );
+    let root = match read_session_doc_root(&doc, ReadMode::PullOnce).await {
+        Ok((_, root)) => root,
+        Err(err) if err.kind == PortErrorKind::NotFound => json!({}),
+        Err(err) => return Err(err),
+    };
+    let revisions = root["revisions"].as_object().cloned().unwrap_or_default();
+    let parents: BTreeSet<&str> = revisions
+        .values()
+        .flat_map(|r| r["parents"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    let heads: Vec<&str> = revisions
+        .keys()
+        .map(String::as_str)
+        .filter(|r| !parents.contains(r))
+        .collect();
+    if heads == [value.revision.as_str()] {
+        if root["contents"][&value.revision] != value_json {
+            return Err(changed());
+        }
+    } else {
+        let expected: Vec<&str> = match &base {
+            Some(base) if heads == [base.revision.as_str()] => vec![base.revision.as_str()],
+            Some(_) if heads.is_empty() => Vec::new(),
+            None if heads.is_empty() && existing.is_none() => Vec::new(),
+            _ => return Err(changed()),
+        };
+        let ops = json!([
+            { "op": "set", "path": ["revisions", value.revision], "value": { "parents": expected } },
+            { "op": "set", "path": ["contents", value.revision], "value": value_json },
+        ]);
+        let patch = crate::rooms::wire_patch_from_ops(ops)?;
+        doc.apply_patch(patch.0, None)
+            .await
+            .map_err(map_client_err)?;
+    }
+
+    let entry_json = serde_json::to_value(&entry).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("encode shortcut entry: {e}"),
+        )
+    })?;
+    ns.flock(shortcut_index_flock_id(ws))
+        .batch(
+            vec![flock_put(
+                &["promptShortcut", &entry.id],
+                &json!({ "kind": "active", "entry": entry_json }),
+            )?],
+            None,
+        )
+        .await
+        .map_err(map_client_err)?;
+    encode_result("promptShortcuts", PromptShortcutsResult::Save { entry })
 }
 
 pub(super) async fn handle_conversation_markdown(
@@ -1935,4 +2108,159 @@ pub(super) async fn handle_workspace_changes(
         .unwrap_or_default();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     encode_result("workspaceChanges", WorkspaceChanges::Ok { base, files })
+}
+
+/// Expands composer references before a user turn is written, as the WebView
+/// runtime does (`expandShortcuts` then `expandMentions`): `/shortcut:<slug>`
+/// becomes the saved prompt, `@session:<id>` a session link and
+/// `@role:<id>[@machine]` an Agent Role reference. Code spans keep their text.
+/// `$skill` tokens are left for the agent; their catalog needs a skill scan.
+pub(super) async fn expand_turn_references(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &loro_repo_client::Namespace,
+    text: &str,
+) -> PortResult<String> {
+    let tokens = reference_tokens(text);
+    if tokens.is_empty() {
+        return Ok(text.to_string());
+    }
+    let unavailable = |code: &str| PortError::new(PortErrorKind::InvalidInput, code.to_string());
+    let needs_shortcuts = tokens.iter().any(|t| t.2.starts_with("/shortcut:"));
+    let shortcuts = if needs_shortcuts {
+        shortcut_entries(runtime, ws)
+            .await
+            .map_err(|_| unavailable("shortcut_unavailable"))?
+    } else {
+        Vec::new()
+    };
+    let snap = if tokens.iter().any(|t| t.2.starts_with('@')) {
+        let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+        Some(coord.ensure_snapshot(!runtime.read_only_offline()).await?)
+    } else {
+        None
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, token) in tokens {
+        let replacement = if let Some(slug) = token.strip_prefix("/shortcut:") {
+            let mut found = shortcuts.iter().filter(|e| e["slug"] == slug);
+            let (Some(entry), None) = (found.next(), found.next()) else {
+                return Err(unavailable("shortcut_unavailable"));
+            };
+            let field = |k: &str| entry[k].as_str().unwrap_or_default();
+            let read = read_shortcut(
+                ns,
+                ws,
+                field("id"),
+                field("revision"),
+                field("bodyDocId"),
+                read_mode(runtime),
+            )
+            .await
+            .map_err(|_| unavailable("shortcut_unavailable"))?;
+            read["shortcut"]["prompt"]
+                .as_str()
+                .filter(|p| !p.trim().is_empty())
+                .ok_or_else(|| unavailable("shortcut_unavailable"))?
+                .to_string()
+        } else if let Some(id) = token.strip_prefix("@session:") {
+            let Some(snap) = &snap else { continue };
+            let fields = lody_mobile_projection::doc_fields_from_meta(
+                &snap.meta_rows,
+                &format!("session-{id}"),
+            );
+            let Some(title) = fields
+                .iter()
+                .find(|(k, _)| *k == "title")
+                .and_then(|(_, v)| v.as_str())
+            else {
+                continue;
+            };
+            let label: String = title
+                .chars()
+                .flat_map(|c| match c {
+                    '\\' | ']' => vec!['\\', c],
+                    c => vec![c],
+                })
+                .collect();
+            format!("[@{label}](lody://session/{id})")
+        } else if let Some(target) = token.strip_prefix("@role:") {
+            let (id, machine) = match target.split_once('@') {
+                Some((id, m)) => (id, Some(m)),
+                None => (target, None),
+            };
+            let name = snap
+                .as_ref()
+                .and_then(|snap| {
+                    snap.workspace_rows.iter().find_map(|row| {
+                        (row.key.len() == 2
+                            && row.key[0].as_str() == Some("agentRole")
+                            && row.key[1].as_str() == Some(id))
+                        .then(|| {
+                            row.value
+                                .as_ref()?
+                                .get("name")?
+                                .as_str()
+                                .map(ToOwned::to_owned)
+                        })
+                        .flatten()
+                    })
+                })
+                .ok_or_else(|| unavailable("role_unavailable"))?;
+            match machine {
+                Some(m) => {
+                    format!("[Agent Role: {name} (agentRoleId: {id}, agentRoleMachineId: {m})]")
+                }
+                None => format!("[Agent Role: {name} (agentRoleId: {id})]"),
+            }
+        } else {
+            continue;
+        };
+        out.push_str(&text[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
+/// `(start, end)` byte ranges of whitespace-delimited references outside code spans.
+fn reference_tokens(text: &str) -> Vec<(usize, usize, &str)> {
+    let is_reference = |token: &str| {
+        let shortcut = token.strip_prefix("/shortcut:").is_some_and(|slug| {
+            (1..=40).contains(&slug.len())
+                && slug.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && slug
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        shortcut
+            || ["@session:", "@role:"]
+                .iter()
+                .any(|p| token.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+    };
+    let mut ranges = Vec::new();
+    let mut in_code = false;
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c == '`' {
+            in_code = !in_code;
+            start = None;
+        } else if c.is_whitespace() {
+            if let Some(s) = start.take() {
+                ranges.push((s, i));
+            }
+        } else if start.is_none() && !in_code {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        ranges.push((s, text.len()));
+    }
+    ranges
+        .into_iter()
+        .map(|(s, e)| (s, e, &text[s..e]))
+        .filter(|(_, _, token)| is_reference(token))
+        .collect()
 }

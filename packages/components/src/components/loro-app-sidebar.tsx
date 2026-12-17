@@ -56,7 +56,7 @@ import {
   type LocalProjectId,
   type LocalProjectMeta,
   type MachineId,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionId,
   type SessionMeta,
   type SessionStatus,
@@ -487,8 +487,7 @@ import {
 import { SidebarFilterMenu, type SidebarFilterMember } from '@/components/sidebar-filter-menu';
 import { SidebarOwnerFilterBar } from '@/components/sidebar-owner-filter';
 import { Button } from '@lody/ui/button';
-import { ContextMenu } from '@lody/ui/context-menu';
-import { Tooltip } from '@lody/ui/tooltip';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
@@ -858,7 +857,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   // identity lives on `session.project`, resolved the same way as the info
   // bar's `getSessionGitHubState`. Surface it like the GitHub rows do.
   const prInfo = getLatestPullRequestInfo(session);
-  const prStatus: PrStatus = prInfo.status ?? 'open';
+  const prStatus: PrDisplayStatus = prInfo.status ?? 'open';
   const showPr = Boolean(prInfo.url);
   const prRepoFullName = resolveProjectGitHubRepo(session.project) ?? null;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -1012,6 +1011,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             hasFailedTurn={hasFailedTurn}
             hasUnreadMessages={hasUnreadMessages}
             foldedChildrenActivity={foldedChildrenActivity}
+            prStatus={showPr ? prStatus : null}
             restIcon={
               showPr || showWorktreeIcon ? (
                 <span {...stylex.props(appStyles.restMarks)}>

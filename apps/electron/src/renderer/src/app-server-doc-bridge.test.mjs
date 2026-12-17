@@ -346,3 +346,68 @@ void test('createAppServerIpcRouter emits openDoc snapshot + live updates and ve
   offDoc()
   client.close('test_done')
 })
+
+void test('a UI-only attachment keeps inactive workspace documents with their native owner', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    const { command } = data.params
+    assert.equal(data.method, METHOD_CLIENT_EXECUTE)
+    assert.equal(command.domain, 'workspace')
+    assert.equal(command.action, 'status')
+    const workspaceId = command.workspace_id === 'mismatch' ? 'other' : command.workspace_id
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { data: { workspaceId, activeWorkspace: null } } }
+    })
+  })
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
+    }),
+    fallbackIpc: {
+      nativeWorkspaceMeta: true,
+      async invoke(channel, input) {
+        if (channel === 'app.getAppServerBridgeStatus')
+          return { ownership: 'attached', hostControlActive: false }
+        if (channel === 'nativeWorkspaceMeta.available') return input.workspaceId === 'native'
+        return { owner: 'main', channel, workspaceId: input.workspaceId }
+      },
+      on: () => () => {},
+      send: () => {}
+    }
+  })
+  try {
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'native' }),
+      true
+    )
+    for (const channel of [
+      'nativeWorkspaceMeta.open',
+      'nativeWorkspaceMeta.roostReadPage',
+      'nativeWorkspaceMeta.openDoc',
+      'nativeWorkspaceMeta.commitDoc'
+    ]) {
+      assert.deepEqual(await router.invoke(channel, { workspaceId: 'native' }), {
+        owner: 'main',
+        channel,
+        workspaceId: 'native'
+      })
+    }
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'missing' }),
+      false
+    )
+    await assert.rejects(
+      router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'mismatch' }),
+      /app_server_workspace_mismatch/
+    )
+  } finally {
+    client.close('test_done')
+  }
+})

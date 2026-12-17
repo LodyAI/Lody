@@ -146,7 +146,7 @@ export const connectV2WireDriver = (
   target: V2ConnectTarget,
   callbacks: V2ClientHostCallbacks
 ): V2WireConnection => {
-  const enqueueUpdate = createSerialQueue();
+  const updates = createSerialQueue();
   let mcpOverAcpProvider: v2.McpOverAcpProvider | null = null;
   const getMcpProvider = (): v2.McpOverAcpProvider => {
     mcpOverAcpProvider ??= new v2.McpOverAcpProvider();
@@ -161,7 +161,7 @@ export const connectV2WireDriver = (
         params.update.sessionUpdate,
         params.sessionId
       );
-      return enqueueUpdate(() => callbacks.sessionUpdate(params, receivedSeq));
+      return updates.enqueue(() => callbacks.sessionUpdate(params, receivedSeq));
     })
     .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };

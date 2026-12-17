@@ -449,6 +449,15 @@ and CLI `tests/operation-progress-history.test.ts`. The latter uses real Loro Mi
 validation and snapshot reloads, because schema-free document fakes cannot detect
 a missing persisted-history message variant.
 
+`settled-session-list.tsx` renders `system_notice` (`name: "session_settled"`) records
+written by MCP `lody_session_manage(action="settle")`. In the calling conversation,
+settled child targets render in a Subagent Task-style panel with a green `CheckCircle2`
+header, clean title + agent/role rows (no per-row checkmarks, optional deferred label),
+and a centered bottom "Show more" / "Show less" disclosure row when more than five
+targets are present; consecutive pure settled rows coalesce in `buildChatVirtualRows`.
+In a settled child conversation (`sourceSession` present) or self-settle, it renders an
+inline dashed divider notice with clickable parent navigation and ellipsis truncation.
+
 ## Native text selection
 
 [`use-conversation-text-selection.ts`](../../hooks/use-conversation-text-selection.ts)

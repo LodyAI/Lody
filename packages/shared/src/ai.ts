@@ -1533,7 +1533,8 @@ export type SystemNoticeName =
   | 'plugin_proposal'
   | 'agent_role_proposal'
   | 'session_fork_origin'
-  | 'agent_switched';
+  | 'agent_switched'
+  | 'session_settled';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1651,6 +1652,24 @@ export type SessionForkOriginMeta = {
   sourceTitle: string;
 };
 
+export type SessionSettledTarget = {
+  sessionId: SessionId;
+  title?: string;
+  settledAt: number;
+  deferred?: boolean;
+};
+
+export type SessionSettledSourceSession = {
+  sessionId: SessionId;
+  title?: string;
+};
+
+export type SessionSettledMeta = {
+  targets: SessionSettledTarget[];
+  sourceSession?: SessionSettledSourceSession;
+  sourceTurnId?: string;
+};
+
 /**
  * Who authored a history item.
  *
@@ -1766,6 +1785,7 @@ export type SystemNoticeMeta = {
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
+  session_settled: SessionSettledMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;

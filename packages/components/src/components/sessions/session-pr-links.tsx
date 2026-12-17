@@ -173,7 +173,7 @@ export function SessionPullRequestLinksPanel({
               >
                 {item.kind === 'associated' ? (
                   <SessionPrIcon
-                    prStatus={item.view.status}
+                    prStatus={item.view.displayStatus}
                     prCiState={item.view.ci}
                     provider={provider ?? undefined}
                     prUrl={item.url}

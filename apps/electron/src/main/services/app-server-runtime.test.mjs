@@ -3,11 +3,15 @@ import { EventEmitter } from 'node:events'
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { runInNewContext } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
+import { AppServerHostControl } from './app-server-host-control.ts'
+import { createHostRequestHandlers } from './app-server-host-handlers.ts'
+import { listenForDesktopHost } from './app-server-host-peer.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -36,10 +40,9 @@ function transpileIntoRealm(source, deps, extraGlobals = {}) {
 }
 
 async function loadRuntimeModules() {
-  const [discoverySource, runtimeSource, bridgeSource, mgrSource, hostSource] = await Promise.all([
+  const [discoverySource, runtimeSource, mgrSource, hostSource] = await Promise.all([
     readFile(new URL('./app-server-discovery.ts', import.meta.url), 'utf8'),
     readFile(new URL('./app-server-runtime.ts', import.meta.url), 'utf8'),
-    readFile(new URL('../app-server-bridge.ts', import.meta.url), 'utf8'),
     readFile(new URL('./app-server-bridge-manager.ts', import.meta.url), 'utf8'),
     readFile(new URL('./app-server-host-control.ts', import.meta.url), 'utf8')
   ])
@@ -54,10 +57,6 @@ async function loadRuntimeModules() {
     MessageChannelMain: class {},
     utilityProcess: { fork() {} }
   }
-  const bridgeExports = transpileIntoRealm(bridgeSource, {
-    '@lody/shared/node/process': { nodeProcessLive: { kill() {} } },
-    '../shared/app-server-wire': wire
-  })
   const mgrExports = transpileIntoRealm(
     mgrSource.replaceAll(
       'import.meta.url',
@@ -86,6 +85,8 @@ async function loadRuntimeModules() {
     '../platform': { mainPlatformKind: 'cloud' }
   })
   const runtimeExports = transpileIntoRealm(runtimeSource, {
+    electron: electronMock,
+    './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
     '@lody/shared/node/process': {
       nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
       startProcessLegacy: () => {
@@ -269,6 +270,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   let bridgeShutdowns = 0
   let hostClosed = 0
   let brokerUnregistered = false
+  let requestToken
   let capturedResolveConfig = null
   let capturedResolveScope = null
 
@@ -297,6 +299,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     }),
     authService: {
       getCachedSessionIdentity: () => authIdentity,
+      getSessionToken: async () => (authIdentity.userId ? 'session-' + authIdentity.userId : null),
       subscribeCachedSessionIdentity: (fn) => {
         authListeners.add(fn)
         return () => authListeners.delete(fn)
@@ -304,6 +307,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     },
     isLocalPlatform: () => false,
     createHostControl: (opts) => {
+      requestToken = () => opts.requestHandlers['host/auth-token']({ serverId: 'lody-cloud' })
       hostCalls.push({ kind: 'create', endpoint: opts.endpoint })
       return {
         agentSubsystem: {
@@ -360,6 +364,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   assert.equal(rt.isBridgeReady, true)
   assert.equal(rt.isHostControlActive, true)
 
+  assert.deepEqual(await requestToken(), { token: 'session-user-1' })
   const cfg = await capturedResolveConfig()
   assert.equal(cfg.uiToken, 'minted-ui-tok')
   assert.equal(cfg.endpoint, '/tmp/lody-app.sock')
@@ -388,6 +393,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     reason: 'account_signed_out'
   })
 
+  assert.deepEqual(await requestToken(), {})
   authIdentity = { userId: 'user-2', generation: 3 }
   for (const fn of authListeners) fn()
   assert.deepEqual(fenceUpdates.at(-1), {
@@ -396,6 +402,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     reason: 'account_switched'
   })
 
+  assert.deepEqual(await requestToken(), { token: 'session-user-2' })
   for (const fn of nativeEpochListeners) {
     fn({ kind: 'workspace', workspaceId: 'ws-1', reason: 'member_removed' })
   }
@@ -422,10 +429,65 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   assert.equal(hostClosed, 1)
 })
 
+void test('login joins pending host startup and only restarts the standalone daemon without an active cutover owner', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const handshake = Promise.withResolvers()
+  let enabled = true
+  let daemon = 'stopped'
+  const cli = {
+    async restartAutoStart() {
+      daemon = 'standalone'
+    }
+  }
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({ enabled }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      dataDir: '/tmp/profile',
+      ipcPath: '/tmp/profile.sock',
+      hostSecret: 'test'
+    }),
+    resolveAppServerBinary: () => null,
+    createHostControl: () => ({
+      connect: () => handshake.promise,
+      close() {}
+    }),
+    createBridgeManager: () => ({
+      async start() {
+        daemon = 'app-server'
+      },
+      async shutdown() {
+        daemon = 'stopped'
+      }
+    }),
+    registerPortBroker: () => () => {}
+  })
+  const startup = runtime.start()
+  const login = runtime.onAuthenticated(cli)
+  assert.equal(daemon, 'stopped')
+  handshake.resolve({ assignedConnectionId: 'desktop', connectionEpoch: 1 })
+  await Promise.all([startup, login])
+  assert.equal(runtime.isHostControlActive, true)
+  assert.equal(daemon, 'app-server')
+  await runtime.onAuthenticated(cli)
+  assert.equal(daemon, 'app-server')
+  enabled = false
+  await runtime.onAuthenticated(cli)
+  assert.equal(daemon, 'standalone')
+  await runtime.shutdown()
+  enabled = true
+  assert.equal(runtime.isHostControlActive, false)
+  await runtime.onAuthenticated(cli)
+  assert.equal(daemon, 'standalone')
+})
+
 void test('R4 coalesces concurrent start() calls and preserves Stable zero-exposure when cutover is disabled', async () => {
   const {
     runtime: { AppServerRuntime }
   } = await loadRuntimeModules()
+  const connected = Promise.withResolvers()
   let discoverCount = 0
   let hostCreateCount = 0
 
@@ -452,7 +514,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
       hostCreateCount += 1
       return {
         connect: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 15))
+          await connected.promise
           return {
             serverInstanceId: 'srv-coal-1',
             connectionEpoch: 9,
@@ -486,7 +548,9 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
     registerPortBroker: () => () => {}
   })
 
-  const [r1, r2] = await Promise.all([rt.start(), rt.start()])
+  const starts = [rt.start(), rt.start()]
+  connected.resolve()
+  const [r1, r2] = await Promise.all(starts)
   assert.equal(r1, true)
   assert.equal(r2, true)
   assert.equal(discoverCount, 1)
@@ -523,7 +587,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const {
     runtime: { AppServerRuntime }
   } = await loadRuntimeModules()
-  let shutdownCalled = 0
+  const shutdownReasons = []
   let spawnCalled = 0
   let discoveryPhase = 'old'
   let bridgeReissued = 0
@@ -573,20 +637,19 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
     spawnAppServer: async () => {
       spawnCalled += 1
       discoveryPhase = 'new'
-      return { pid: 5555, stop: async () => {} }
+      return { pid: 5555, hostSecret: 'sec-new', stop: async () => {} }
     },
     waitForServerReady: async () => ({
       status: 'ready',
       endpoint: '/tmp/lody-new.sock',
       ipcPath: '/tmp/lody-new.sock',
-      hostSecret: 'sec-new',
-      uiToken: 'ui-new',
       dataDir: '/tmp/lody-data',
       metadata: { version: '0.3.0', pid: 5555 }
     }),
     createHostControl: (opts) => ({
-      connect: async () =>
-        opts.endpoint.includes('old')
+      connect: async () => {
+        if (!opts.endpoint.includes('old')) assert.equal(opts.hostSecret, 'sec-new')
+        return opts.endpoint.includes('old')
           ? {
               serverInstanceId: 'srv-old',
               connectionEpoch: 1,
@@ -598,7 +661,8 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
               connectionEpoch: 10,
               assignedConnectionId: 'c10',
               serverVersion: '0.3.0'
-            },
+            }
+      },
       agentSubsystem: {
         status: async () => ({
           running: true,
@@ -611,9 +675,9 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
         }),
         setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
       },
-      shutdownServer: async () => {
-        shutdownCalled += 1
-        return { stopping: true }
+      shutdownServer: async ({ reason }) => {
+        shutdownReasons.push(reason)
+        return { accepted: true, shuttingDown: true }
       },
       mintUiToken: async () => ({ uiToken: 'mint-new' }),
       close: () => {}
@@ -626,7 +690,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   })
 
   assert.equal(await idleRt.start(), true)
-  assert.equal(shutdownCalled, 1)
+  assert.deepEqual(shutdownReasons, ['upgrade_handoff'])
   assert.equal(spawnCalled, 1)
   const idleStatus = idleRt.getStatus()
   assert.equal(idleStatus.ownership, 'spawned')
@@ -636,6 +700,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   capturedMgrIdle.triggerRestartedForTest()
   assert.equal(bridgeReissued, 1)
   await idleRt.createShutdownResource().close()
+  assert.deepEqual(shutdownReasons, ['upgrade_handoff', 'user_exit'])
 
   let busyShutdowns = 0
   let busySpawns = 0
@@ -699,4 +764,172 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   assert.equal(busyStatus.activeAgentTurns, 2)
   assert.match(busyStatus.upgradeMessage, /2 active agent turn/i)
   await busyRt.createShutdownResource().close()
+})
+
+void test('a competing profile owner cannot receive the spawned host secret', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let stopped = false
+  let exposed = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    resolveAppServerBinary: () => '/bin/lody-app-server',
+    queryBinaryVersion: () => '0.1.0',
+    discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/d' }),
+    spawnAppServer: async () => ({
+      pid: 111,
+      hostSecret: 'private',
+      stop: async () => {
+        stopped = true
+      }
+    }),
+    waitForServerReady: async () => ({
+      status: 'ready',
+      ipcPath: '/tmp/d/run/app-server.sock',
+      metadata: { pid: 222 }
+    }),
+    createHostControl: () => {
+      exposed = true
+      throw new Error('unexpected host connection')
+    }
+  })
+  assert.equal(await rt.start(), false)
+  assert.equal(exposed, false)
+  assert.equal(stopped, true)
+  assert.equal(rt.getStatus().ownership, 'none')
+  assert.equal(rt.getStatus().bridgeReady, false)
+})
+
+const scope = { namespace: 'workspace-a', keyId: 'host-kek' }
+const plaintextKekB64 = randomBytes(32).toString('base64')
+
+async function profile(t) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'host-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  return { dataDir, packaged: false, devCustody: true }
+}
+
+function keychain() {
+  const key = randomBytes(32)
+  return {
+    isEncryptionAvailable: () => true,
+    isAsyncEncryptionAvailable: async () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    async encryptStringAsync(value) {
+      const nonce = randomBytes(12)
+      const cipher = createCipheriv('aes-256-gcm', key, nonce)
+      return Buffer.concat([nonce, cipher.update(value), cipher.final(), cipher.getAuthTag()])
+    },
+    async decryptStringAsync(blob) {
+      const decipher = createDecipheriv('aes-256-gcm', key, blob.subarray(0, 12))
+      decipher.setAuthTag(blob.subarray(-16))
+      const result =
+        decipher.update(blob.subarray(12, -16), undefined, 'utf8') + decipher.final('utf8')
+      return { result, shouldReEncrypt: false }
+    }
+  }
+}
+
+void test('packaged custody survives simultaneous first wraps and reopen without replacing a damaged master', async (t) => {
+  const options = { ...(await profile(t)), packaged: true, safeStorage: keychain() }
+  const seal = createHostRequestHandlers(options)['host/kek-wrap']
+  const requests = [scope, { ...scope, namespace: 'workspace-b' }]
+  const results = await Promise.all(requests.map((p) => seal({ ...p, plaintextKekB64 })))
+  const open = createHostRequestHandlers(options)['host/kek-unwrap']
+  for (const [i, request] of requests.entries()) {
+    assert.deepEqual(await open(request), { plaintextKekB64 })
+    assert.deepEqual(await open({ ...request, ...results[i] }), { plaintextKekB64 })
+  }
+  const path = join(options.dataDir, 'desktop-host-v1', 'master.safe-storage')
+  await writeFile(path, 'corrupt')
+  await assert.rejects(open(scope), /unavailable/)
+  await assert.rejects(seal({ ...scope, plaintextKekB64 }), /unavailable/)
+  assert.equal(await readFile(path, 'utf8'), 'corrupt')
+})
+
+void test('packaged custody refuses dev mode even when the keychain becomes unavailable', async (t) => {
+  const options = { ...(await profile(t)), packaged: true, safeStorage: keychain() }
+  const handlers = createHostRequestHandlers(options)
+  const request = { ...scope, plaintextKekB64 }
+  const sealed = await handlers['host/kek-wrap'](request)
+  options.safeStorage.isEncryptionAvailable = () => false
+  await assert.rejects(handlers['host/kek-wrap'](request), /unavailable/)
+  await assert.rejects(handlers['host/kek-unwrap']({ ...scope, ...sealed }), /unavailable/)
+})
+
+void test(
+  'reverse RPC uses Rust DTOs, authenticates scope and rejects malformed or tampered input over UDS',
+  { timeout: 10000 },
+  async (t) => {
+    const options = await profile(t)
+    const peer = await listenForDesktopHost(options.dataDir)
+    t.after(() => peer.close())
+    let identity = { userId: 'account', generation: 1 }
+    let token = randomBytes(32).toString('hex')
+    const host = new AppServerHostControl({
+      endpoint: peer.endpoint,
+      hostSecret: 'test-secret',
+      requestHandlers: createHostRequestHandlers({
+        ...options,
+        authService: {
+          getCachedSessionIdentity: () => identity,
+          getSessionToken: async () => token
+        }
+      })
+    })
+    t.after(() => host.close())
+    await host.connect()
+    const call = peer.request
+    const missing = await call('host/kek-unwrap', scope)
+    assert.equal(missing.error.data.code, 'not_found')
+    const { result } = await call('host/kek-wrap', { ...scope, plaintextKekB64 })
+    assert.deepEqual(Object.keys(result).sort(), ['keyId', 'wrappedKekB64'])
+    assert.equal(result.keyId, scope.keyId)
+    const { wrappedKekB64 } = result
+    const blob = Buffer.from(wrappedKekB64, 'base64')
+    assert.equal(blob.toString('base64'), wrappedKekB64)
+    const request = { ...scope, wrappedKekB64 }
+    assert.deepEqual((await call('host/kek-unwrap', request)).result, { plaintextKekB64 })
+    const reopen = createHostRequestHandlers(options)['host/kek-unwrap']
+    assert.deepEqual(await reopen(scope), { plaintextKekB64 })
+    await assert.rejects(createHostRequestHandlers(await profile(t))['host/kek-unwrap'](request))
+    blob[15] ^= 1
+    for (const mutation of [
+      { namespace: 'workspace-b' },
+      { keyId: 'other' },
+      { wrappedKekB64: blob.toString('base64') },
+      { wrappedKekB64: '!' + wrappedKekB64.slice(1) },
+      { aadB64: 'AAAA' }
+    ]) {
+      const response = await call('host/kek-unwrap', { ...request, ...mutation })
+      assert.ok(response.error)
+      assert.equal(response.result, undefined)
+      assert.equal(response.error.data?.code, undefined)
+    }
+    const query = { serverId: 'lody-cloud', forceRefresh: false }
+    assert.deepEqual((await call('host/auth-token', query)).result, { token })
+    assert.deepEqual((await call('host/auth-token', { serverId: 'foreign' })).result, {})
+    identity = { userId: null, generation: 2 }
+    token = null
+    assert.deepEqual((await call('host/auth-token', query)).result, {})
+    assert.equal((await call('host/passkey-assert', {})).error.code, -32601)
+  }
+)
+
+void test('a session change during bearer resolution cannot release the prior token', async (t) => {
+  let generation = 1
+  const resolve = createHostRequestHandlers({
+    ...(await profile(t)),
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'account', generation }),
+      getSessionToken: async () => {
+        generation++
+        return 'stale'
+      }
+    }
+  })['host/auth-token']
+  assert.deepEqual(await resolve({ serverId: 'lody-cloud', forceRefresh: true }), {})
 })

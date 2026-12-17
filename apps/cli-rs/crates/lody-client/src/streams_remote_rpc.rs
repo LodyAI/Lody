@@ -51,6 +51,24 @@ pub const FEATURE_METHODS: &[&str] = &[
     "session/edit-and-resend",
     "session/preview-status",
     "session/preview-revoke",
+    "session/preview-create",
+    "session/live-status",
+    "session/automation-control",
+    "machine/agent-config",
+    "machine/acp-capabilities-refresh",
+    "machine/acp-capabilities-refresh-cancel",
+    "machine/acp-authenticate",
+    "machine/acp-binary-status",
+    "machine/acp-binary-install",
+    "machine/provider-rate-limits-refresh",
+    "machine/pi-extensions",
+    "machine/git-host-control",
+    "machine/preview-control",
+    "machine/automation-control",
+    "ios-simulator/control",
+    "android-emulator/control",
+    "local-project/list-branches",
+    "project/probe-local-member",
 ];
 
 /// Host-owned HTTP adapter. No request replay, including after an ambiguous POST.
@@ -135,6 +153,7 @@ impl StreamsRemoteMachineRpc {
                 Duration::from_secs(120)
             }
             "session/generate-title" => Duration::from_secs(70),
+            "session/dispatch-turn" => Duration::from_secs(3).min(self.timeout),
             _ => self.timeout,
         }
     }

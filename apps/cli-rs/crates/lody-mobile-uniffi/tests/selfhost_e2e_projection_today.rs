@@ -1104,7 +1104,7 @@ fn check_bug1_status_view(
                 }
                 let pos_b = moved_secs.iter().position(|x| x["id"] == "sec-b");
                 let pos_a = moved_secs.iter().position(|x| x["id"] == "sec-a");
-                if !(pos_b < pos_a) {
+                if pos_b >= pos_a {
                     sub_errors.push(format!(
                         "moveSection did not honor beforeId: {moved_secs:?}"
                     ));

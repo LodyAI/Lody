@@ -290,6 +290,13 @@ import {
   getOperationProgressGroupKind,
   summarizeOperationOutput,
 } from './created-session-list';
+import {
+  SessionSettledInlineNotice,
+  SettledSessionList,
+  getSettledSessionGroup,
+  isSettledSessionCardItem,
+  parseSessionSettledMeta,
+} from './settled-session-list';
 import { OperationReplyCard } from './operation-reply-card';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
@@ -2464,7 +2471,11 @@ const ChatItem = memo(function ChatItem({
           conversationSurface.message,
           msg.role === 'user' && conversationSurface.userMessage,
           msg.role === 'system' &&
-            msg.items.some(isOperationSurfaceItem) &&
+            msg.items.some(
+              (entryItem) =>
+                isOperationSurfaceItem(entryItem) ||
+                isSettledSessionCardItem(entryItem, item.sessionId)
+            ) &&
             conversationSurface.operationSurface
         )}
       >
@@ -2647,6 +2658,10 @@ export const buildChatVirtualRows = ({
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
       const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
+      const settledGroup =
+        !progressGroup && groupCreatedSessions
+          ? getSettledSessionGroup(item.message, item.sessionId)
+          : null;
       if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
@@ -2654,6 +2669,18 @@ export const buildChatVirtualRows = ({
             next?.type !== 'message' ||
             next.sessionId !== item.sessionId ||
             getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
+          )
+            break;
+          groupedItems.push(next);
+          position += 1;
+        }
+      } else if (settledGroup) {
+        while (position + 1 < items.length) {
+          const next = items[position + 1];
+          if (
+            next?.type !== 'message' ||
+            next.sessionId !== item.sessionId ||
+            !getSettledSessionGroup(next.message, next.sessionId)
           )
             break;
           groupedItems.push(next);
@@ -4954,6 +4981,10 @@ const SystemMessageRowView = ({
       />
     );
   }
+  const settledGroup = getSettledSessionGroup(message, sessionId);
+  if (settledGroup) {
+    return <SettledSessionList targets={settledGroup} onNavigateSession={onNavigateSession} />;
+  }
   const systemItems = message.items.flatMap((item, itemIndex) =>
     shouldRenderSystemRowItem(item) && hasVisibleOperationContent(item) ? [{ item, itemIndex }] : []
   );
@@ -5509,6 +5540,35 @@ const SystemNoticeView = ({
           <DashedNoticeRule />
         </div>
       );
+    }
+    case 'session_settled': {
+      const meta = parseSessionSettledMeta(notice.meta);
+      if (!meta) return null;
+      if (meta.sourceSession) {
+        return (
+          <SessionSettledInlineNotice
+            sourceSession={meta.sourceSession}
+            onNavigateSession={onNavigateSession}
+          />
+        );
+      }
+      const otherTargets = meta.targets.filter((target) => target.sessionId !== sessionId);
+      const hasSelfTarget = meta.targets.some((target) => target.sessionId === sessionId);
+      if (otherTargets.length > 0 && hasSelfTarget) {
+        return (
+          <div {...stylex.props(viewStyles.columnGap2)}>
+            <SettledSessionList targets={otherTargets} onNavigateSession={onNavigateSession} />
+            <SessionSettledInlineNotice />
+          </div>
+        );
+      }
+      if (otherTargets.length > 0) {
+        return <SettledSessionList targets={otherTargets} onNavigateSession={onNavigateSession} />;
+      }
+      if (hasSelfTarget) {
+        return <SessionSettledInlineNotice />;
+      }
+      return null;
     }
     default:
       return null;

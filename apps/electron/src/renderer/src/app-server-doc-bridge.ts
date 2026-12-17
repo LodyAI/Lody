@@ -344,6 +344,7 @@ export function createAppServerIpcRouter(options: {
   readonly fallbackIpc: RendererIpcFallback
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
+  const mainWorkspaces = new Set<string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
 
@@ -367,6 +368,36 @@ export function createAppServerIpcRouter(options: {
       const mod = resolveCutoverModuleForIpcChannel(channel)
       if (!cutover.enabled || !mod || !cutover.modules[mod] || !options.docBridge.isBridgeActive) {
         return await options.fallbackIpc.invoke(channel, ...args)
+      }
+
+      // A UI-only attachment can coexist with Main's native reader. The Rust
+      // client has no document lease for an inactive workspace. Choose the owner
+      // at admission and keep its Flock, Roost and Today operations together.
+      if (channel.startsWith('nativeWorkspaceMeta.') && options.fallbackIpc.nativeWorkspaceMeta) {
+        const input = args[0] as { workspaceId?: string } | undefined
+        const workspaceId = input?.workspaceId
+        if (workspaceId && channel === 'nativeWorkspaceMeta.available') {
+          const status = (await options.fallbackIpc.invoke('app.getAppServerBridgeStatus')) as {
+            ownership: string
+            hostControlActive: boolean
+          }
+          mainWorkspaces.delete(workspaceId)
+          if (status.ownership === 'attached' && !status.hostControlActive) {
+            const { reply } = await options.docBridge.executeCommand<{
+              reply: { data: { workspaceId: string; activeWorkspace: string | null } }
+            }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
+            if (reply.data.workspaceId !== workspaceId)
+              throw new Error('app_server_workspace_mismatch')
+            if (reply.data.activeWorkspace !== workspaceId) {
+              const available = await options.fallbackIpc.invoke(channel, ...args)
+              if (available === true) mainWorkspaces.add(workspaceId)
+              return available
+            }
+          }
+        }
+        if (workspaceId && mainWorkspaces.has(workspaceId)) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
       }
 
       if (channel === 'nativeWorkspaceMeta.openDoc') {
@@ -435,6 +466,7 @@ export function createAppServerIpcRouter(options: {
           await closer()
           return
         }
+        return await options.fallbackIpc.invoke(channel, ...args)
       }
 
       const [domainRaw, action] = channel.split('.')

@@ -287,6 +287,8 @@ fn default_machine_protocol_capabilities() -> Value {
         "machineAgentConfig": 1,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
+        "mcpToolDiscovery": 1,
+        "mcpLocalAuthentication": 1,
     })
 }
 
