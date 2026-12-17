@@ -1,6 +1,6 @@
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import net, { type AddressInfo } from 'node:net';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   downloadTodayImageUrl,
   isPublicTodayFetchAddress,
@@ -43,7 +43,7 @@ describe('Today image headers', () => {
       0
     );
     webp[20] = 0x02;
-    webp.set([0x1f, 0x03, 0x00, 0xc7, 0x00, 0x00], 24); // 800 × 200
+    webp.set([0x1f, 0x03, 0x00, 0xc7, 0x00, 0x00], 24);
     expect(sniffTodayImage(webp)).toEqual({
       mime: 'image/webp',
       width: 800,
@@ -186,6 +186,119 @@ describe('Today image URL fetches', () => {
     await expect(downloadTodayImageUrl(`http://img.test:${port}/huge`, options)).rejects.toThrow(
       /exceeds 50 MB/
     );
+  });
+});
+
+describe('Today image URL fetches through a proxy', () => {
+  let origin: http.Server;
+  let proxy: http.Server;
+  let originPort = 0;
+  let proxyPort = 0;
+  const tunnels: string[] = [];
+  const savedEnv = { ...process.env };
+  const PROXY_KEYS = [
+    'HTTP_PROXY',
+    'http_proxy',
+    'HTTPS_PROXY',
+    'https_proxy',
+    'ALL_PROXY',
+    'all_proxy',
+    'NO_PROXY',
+    'no_proxy',
+    'npm_config_proxy',
+    'npm_config_http_proxy',
+    'npm_config_https_proxy',
+  ];
+
+  beforeAll(async () => {
+    origin = http.createServer((request, response) => {
+      if (request.url === '/to-private') {
+        response.writeHead(302, { location: 'http://10.9.9.9/image.png' });
+        response.end();
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'image/png' });
+      response.end(Buffer.from(pngHeader(8, 8)));
+    });
+    proxy = http.createServer((_request, response) => {
+      response.writeHead(405);
+      response.end();
+    });
+    proxy.on('connect', (request: http.IncomingMessage, client: net.Socket, head: Buffer) => {
+      tunnels.push(request.url ?? '');
+      const upstream = net.connect(originPort, '127.0.0.1', () => {
+        client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        upstream.write(head);
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+      upstream.on('error', () => client.destroy());
+      client.on('error', () => upstream.destroy());
+    });
+    await new Promise<void>((resolve) => origin.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    originPort = (origin.address() as AddressInfo).port;
+    proxyPort = (proxy.address() as AddressInfo).port;
+  });
+
+  afterEach(() => {
+    tunnels.length = 0;
+    for (const key of PROXY_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+  });
+
+  afterAll(async () => {
+    for (const server of [origin, proxy]) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  const useProxy = (noProxy = '') => {
+    for (const key of PROXY_KEYS) delete process.env[key];
+    process.env.HTTP_PROXY = `http://127.0.0.1:${proxyPort}`;
+    process.env.http_proxy = process.env.HTTP_PROXY;
+    if (noProxy) process.env.NO_PROXY = process.env.no_proxy = noProxy;
+  };
+  const options = {
+    resolve: async (host: string) =>
+      host === 'img.test'
+        ? [{ address: '198.51.100.7', family: 4 }]
+        : host === 'inside.test'
+          ? [{ address: '10.0.0.7', family: 4 }]
+          : [],
+  };
+
+  it('sends the request through the configured proxy after vetting the host locally', async () => {
+    useProxy();
+    const fetched = await downloadTodayImageUrl(`http://img.test:${originPort}/image.png`, options);
+    expect(Buffer.from(fetched.bytes)).toEqual(Buffer.from(pngHeader(8, 8)));
+    expect(tunnels).toEqual([`img.test:${originPort}`]);
+  });
+
+  it('refuses a host or redirect resolving to a private address before the proxy sees it', async () => {
+    useProxy();
+    await expect(
+      downloadTodayImageUrl(`http://inside.test:${originPort}/image.png`, options)
+    ).rejects.toThrow(/non-public address \(10\.0\.0\.7\)/);
+    expect(tunnels).toEqual([]);
+    await expect(
+      downloadTodayImageUrl(`http://img.test:${originPort}/to-private`, options)
+    ).rejects.toThrow(/non-public address \(10\.9\.9\.9\)/);
+    expect(tunnels).toEqual([`img.test:${originPort}`]);
+  });
+
+  it('connects directly to the vetted address for a NO_PROXY host', async () => {
+    useProxy('img.test');
+    const direct = {
+      resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+      isAllowedAddress: (address: string) => address === '127.0.0.1',
+    };
+    const fetched = await downloadTodayImageUrl(`http://img.test:${originPort}/image.png`, direct);
+    expect(fetched.bytes.byteLength).toBeGreaterThan(0);
+    expect(tunnels).toEqual([]);
   });
 });
 

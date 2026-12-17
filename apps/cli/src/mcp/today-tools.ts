@@ -32,8 +32,8 @@ const dateField = () => z.string().trim().min(1).max(32).optional();
 const memberField = () => z.string().trim().min(1).max(256).optional();
 const timeZoneField = () => z.string().trim().min(1).max(128).optional();
 const REF_DESCRIPTION =
-  'TreeID, lody://today/...&focus=<treeId> link, or https Today URL (lody.ai or the configured app origin) with &focus=.';
-const refField = () => z.string().trim().min(1).max(2048);
+  'TreeID, lody://today/...&focus=<treeId> link, or https Today URL (lody.ai or the configured app origin) with &focus=. A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.';
+const refField = () => z.string().trim().min(1).max(2048).describe(REF_DESCRIPTION);
 const kindField = () =>
   z
     .enum(['text', 'code'])
@@ -186,7 +186,7 @@ export function createTodayReadActions(run: RunTodayMcpContext, errorResult: Tod
     getImage: defineToolAction({
       summary: "Download a node's original image to a file and return it.",
       description:
-        'Writes the original image to out (relative to the session working directory) or a cache file and returns its path. An original of at most 1 MB with a long side of at most 1568 px is also returned as an image content block. A target moved to another day is followed; the reply then has moved: true.',
+        'Writes the original image to out (relative to the session working directory) or a cache file and returns its path. An original of at most 1 MB with a long side of at most 1568 px is also returned as an image content block.',
       inputSchema: z
         .object({
           target: refField().describe(REF_DESCRIPTION),
@@ -267,7 +267,7 @@ export function createTodayEditActions(run: RunTodayMcpContext, errorResult: Tod
     edit: defineToolAction({
       summary: 'Replace one node text or form (preserves children, todo and protects mentions).',
       description:
-        "Fails if an existing mention would be dropped unless allowDropMentions is true. Pass expectText to guard against concurrent edits. A target moved to another day is followed; the reply then has moved: true and the node's current link.",
+        'Fails if an existing mention would be dropped unless allowDropMentions is true. Pass expectText to guard against concurrent edits.',
       inputSchema: z
         .object({
           ref: refField().describe(REF_DESCRIPTION),

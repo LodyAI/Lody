@@ -615,22 +615,28 @@ function mergeSyncStates(left: TodaySyncState, right: TodaySyncState): TodaySync
   return 'synced';
 }
 
-function groupTodayTargetsByPage(
+async function groupTodayTargetsByPage(
+  ctx: TodayServiceContext,
   refs: readonly string[],
   defaults: Parameters<typeof resolveTodayTargetRef>[1]
-): Map<TodayDocId, { userId: string; date: TodayDate; nodeIds: TodayNodeId[] }> {
+): Promise<{
+  grouped: Map<TodayDocId, { userId: string; date: TodayDate; nodeIds: TodayNodeId[] }>;
+  targets: Array<TodayFollowedTarget & { ref: string }>;
+}> {
   const grouped = new Map<
     TodayDocId,
     { userId: string; date: TodayDate; nodeIds: TodayNodeId[] }
   >();
+  const targets: Array<TodayFollowedTarget & { ref: string }> = [];
   for (const rawRef of refs) {
-    const target = resolveTodayTargetRef(rawRef, defaults);
+    const target = await resolveFollowedRef(ctx, rawRef, defaults);
+    targets.push(target);
     const docId = getTodayDocId(target.userId, target.date);
     const existing = grouped.get(docId);
     if (existing) existing.nodeIds.push(target.nodeId);
     else grouped.set(docId, { userId: target.userId, date: target.date, nodeIds: [target.nodeId] });
   }
-  return grouped;
+  return { grouped, targets };
 }
 
 export async function collectWorkspaceMembersFromManager(args: {
@@ -788,6 +794,7 @@ export async function readTodayPage(
   truncated: boolean;
   nodes: TodayOutputNode[];
   markdown: string;
+  moved?: true;
 }> {
   await syncMetaIfOnline(ctx, `today.read:${ctx.workspace.id}`);
   const { date: defaultDate, timeZone } = resolveTodayDateInput(options.date, {
@@ -797,13 +804,18 @@ export async function readTodayPage(
   let date = defaultDate;
   let underNodeId: TodayNodeId | undefined;
 
+  let underMoved = false;
   if (options.under) {
-    const target = resolveTodayTargetRef(options.under, {
-      workspaceId: ctx.workspace.id,
-      trustedWebOrigins: todayTrustedWebOrigins(ctx),
-      userId,
-      date,
-    });
+    const target = await followTodayTarget(
+      ctx,
+      resolveTodayTargetRef(options.under, {
+        workspaceId: ctx.workspace.id,
+        trustedWebOrigins: todayTrustedWebOrigins(ctx),
+        userId,
+        date,
+      })
+    );
+    underMoved = target.moved;
     userId = target.userId;
     date = target.date;
     underNodeId = target.nodeId;
@@ -857,6 +869,7 @@ export async function readTodayPage(
       truncated: false,
       nodes: [],
       markdown: '',
+      ...(underMoved ? { moved: true as const } : {}),
     };
   }
 
@@ -869,6 +882,7 @@ export async function readTodayPage(
     link,
     exists: true,
     ...result,
+    ...(underMoved ? { moved: true as const } : {}),
   };
 }
 
@@ -975,6 +989,7 @@ export async function addToTodayPage(
   createdIds: TodayNodeId[];
   createdLinks: string[];
   sync: TodaySyncState;
+  movedRefs?: TodayMovedRef[];
 }> {
   const writeCtx = authorizeTodayWrite(ctx);
   await syncMetaIfOnline(writeCtx, `today.add:${writeCtx.workspace.id}:prewrite`);
@@ -985,14 +1000,16 @@ export async function addToTodayPage(
   let date = defaultDate;
   let pageLockedByAnchor = false;
 
-  const resolveOptionalRef = (raw?: string): TodayNodeId | undefined => {
+  const anchors: Array<TodayFollowedTarget & { ref: string }> = [];
+  const resolveOptionalRef = async (raw?: string): Promise<TodayNodeId | undefined> => {
     if (!raw) return undefined;
-    const target = resolveTodayTargetRef(raw, {
+    const target = await resolveFollowedRef(writeCtx, raw, {
       workspaceId: writeCtx.workspace.id,
       trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
       userId,
       date,
     });
+    anchors.push(target);
     if (pageLockedByAnchor && (target.userId !== userId || target.date !== date)) {
       throw new Error(
         `Conflicting Today pages across anchor references (${userId}/${date} vs ${target.userId}/${target.date}).`
@@ -1004,9 +1021,9 @@ export async function addToTodayPage(
     return target.nodeId;
   };
 
-  const under = resolveOptionalRef(input.under);
-  const before = resolveOptionalRef(input.before);
-  const after = resolveOptionalRef(input.after);
+  const under = await resolveOptionalRef(input.under);
+  const before = await resolveOptionalRef(input.before);
+  const after = await resolveOptionalRef(input.after);
 
   const tx = await withWritableTodayPage(
     writeCtx,
@@ -1040,6 +1057,7 @@ export async function addToTodayPage(
     createdIds: tx.value,
     createdLinks: tx.value.map((id) => buildTodayLink(writeCtx.workspace.id, userId, date, id)),
     sync: tx.sync,
+    ...movedRefsOf(writeCtx.workspace.id, anchors),
   };
 }
 
@@ -1163,6 +1181,29 @@ async function followTodayTarget(
     nodeId: focus as TodayNodeId,
     moved: true,
   };
+}
+
+export type TodayMovedRef = { ref: string; link: string };
+
+async function resolveFollowedRef(
+  ctx: TodayServiceContext,
+  raw: string,
+  defaults: Parameters<typeof resolveTodayTargetRef>[1]
+): Promise<TodayFollowedTarget & { ref: string }> {
+  return { ...(await followTodayTarget(ctx, resolveTodayTargetRef(raw, defaults))), ref: raw };
+}
+
+function movedRefsOf(
+  workspaceId: string,
+  targets: ReadonlyArray<TodayFollowedTarget & { ref: string }>
+): { movedRefs?: TodayMovedRef[] } {
+  const moved = targets
+    .filter((target) => target.moved)
+    .map((target) => ({
+      ref: target.ref,
+      link: buildTodayLink(workspaceId, target.userId, target.date, target.nodeId),
+    }));
+  return moved.length > 0 ? { movedRefs: moved } : {};
 }
 
 async function resolveSingleTarget(
@@ -1384,12 +1425,13 @@ export async function updateTodayTodos(
 ): Promise<{
   updated: TodayOutputNode[];
   sync: TodaySyncState;
+  movedRefs?: TodayMovedRef[];
 }> {
   const writeCtx = authorizeTodayWrite(ctx);
   if (input.refs.length === 0) throw new Error('At least one node reference is required.');
   await syncMetaIfOnline(writeCtx, `today.todo:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  const grouped = groupTodayTargetsByPage(input.refs, {
+  const { grouped, targets } = await groupTodayTargetsByPage(writeCtx, input.refs, {
     workspaceId: writeCtx.workspace.id,
     trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
     userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
@@ -1449,7 +1491,7 @@ export async function updateTodayTodos(
     updated.push(...tx.value);
   }
 
-  return { updated, sync: aggregateSync };
+  return { updated, sync: aggregateSync, ...movedRefsOf(writeCtx.workspace.id, targets) };
 }
 
 /**
@@ -1470,6 +1512,7 @@ export async function moveTodayNodes(
 ): Promise<{
   movedLinks: string[];
   sync: TodaySyncState;
+  movedRefs?: TodayMovedRef[];
 }> {
   const writeCtx = authorizeTodayWrite(ctx);
   if (input.refs.length === 0) throw new Error('At least one node reference is required.');
@@ -1487,7 +1530,8 @@ export async function moveTodayNodes(
     date: defaultDate,
   };
 
-  const targets = input.refs.map((raw) => resolveTodayTargetRef(raw, defaults));
+  const targets: Array<TodayFollowedTarget & { ref: string }> = [];
+  for (const raw of input.refs) targets.push(await resolveFollowedRef(writeCtx, raw, defaults));
   const pageUser = targets[0]!.userId;
   const pageDate = targets[0]!.date;
   for (const target of targets) {
@@ -1504,10 +1548,12 @@ export async function moveTodayNodes(
     userId: pageUser,
     date: pageDate,
   };
-  const resolveSamePageAnchor = (raw?: string): TodayNodeId | 'root' | undefined => {
+  const anchors: Array<TodayFollowedTarget & { ref: string }> = [];
+  const resolveSamePageAnchor = async (raw?: string): Promise<TodayNodeId | 'root' | undefined> => {
     if (!raw) return undefined;
     if (raw.trim() === 'root') return 'root';
-    const anchor = resolveTodayTargetRef(raw, pageDefaults);
+    const anchor = await resolveFollowedRef(writeCtx, raw, pageDefaults);
+    anchors.push(anchor);
     if (anchor.userId !== pageUser || anchor.date !== pageDate) {
       throw new Error(
         'Cross-day or cross-member Today move is not supported in v1. Move nodes within the same Today page.'
@@ -1516,9 +1562,9 @@ export async function moveTodayNodes(
     return anchor.nodeId;
   };
 
-  const under = resolveSamePageAnchor(input.under);
-  const before = resolveSamePageAnchor(input.before);
-  const after = resolveSamePageAnchor(input.after);
+  const under = await resolveSamePageAnchor(input.under);
+  const before = await resolveSamePageAnchor(input.before);
+  const after = await resolveSamePageAnchor(input.after);
   if (before === 'root' || after === 'root') {
     throw new Error('--before and --after require a concrete node reference, not "root".');
   }
@@ -1543,6 +1589,7 @@ export async function moveTodayNodes(
   return {
     movedLinks: tx.value.map((id) => buildTodayLink(writeCtx.workspace.id, pageUser, pageDate, id)),
     sync: tx.sync,
+    ...movedRefsOf(writeCtx.workspace.id, [...targets, ...anchors]),
   };
 }
 
@@ -1559,12 +1606,13 @@ export async function removeTodayNodes(
   removedLinks: string[];
   alreadyMissing: string[];
   sync: TodaySyncState;
+  movedRefs?: TodayMovedRef[];
 }> {
   const writeCtx = authorizeTodayWrite(ctx);
   if (input.refs.length === 0) throw new Error('At least one node reference is required.');
   await syncMetaIfOnline(writeCtx, `today.rm:${writeCtx.workspace.id}:prewrite`);
   const { date: defaultDate } = resolveTodayDateInput(input.date, { timeZone: input.timeZone });
-  const grouped = groupTodayTargetsByPage(input.refs, {
+  const { grouped, targets } = await groupTodayTargetsByPage(writeCtx, input.refs, {
     workspaceId: writeCtx.workspace.id,
     trustedWebOrigins: todayTrustedWebOrigins(writeCtx),
     userId: resolveTodayMemberId(input.member, writeCtx.requesterUserId),
@@ -1602,7 +1650,12 @@ export async function removeTodayNodes(
     }
   }
 
-  return { removedLinks, alreadyMissing, sync: aggregateSync };
+  return {
+    removedLinks,
+    alreadyMissing,
+    sync: aggregateSync,
+    ...movedRefsOf(writeCtx.workspace.id, targets),
+  };
 }
 
 export type ExportedTodayPage = {

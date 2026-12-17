@@ -418,6 +418,35 @@ describe('today-service real-boundary invariants', () => {
     });
     const direct = await editTodayNode(ctx, { ref: moved.createdLinks[0]!, text: 'again' });
     expect(direct).not.toHaveProperty('moved');
+
+    const oldRef = old.createdLinks[0]!;
+    const current = moved.createdLinks[0]!;
+    const under = await readTodayPage(ctx, { under: oldRef });
+    expect(under).toMatchObject({ moved: true, link: current, date: to });
+
+    const child = await addToTodayPage(ctx, { under: oldRef, text: 'child' });
+    expect(child).toMatchObject({ date: to, movedRefs: [{ ref: oldRef, link: current }] });
+
+    const other = await addToTodayPage(ctx, { date: to, text: 'other' });
+    const stays = (await readTodayPage(ctx, { date: from })).nodes[0]!.link;
+    const todo = await updateTodayTodos(ctx, { refs: [oldRef, stays], mode: 'done' });
+    expect(todo.updated.map((node) => node.link)).toEqual([current, stays]);
+    expect(todo.movedRefs).toEqual([{ ref: oldRef, link: current }]);
+
+    const reordered = await moveTodayNodes(ctx, { refs: [oldRef], after: other.createdLinks[0]! });
+    expect(reordered).toMatchObject({
+      movedLinks: [current],
+      movedRefs: [{ ref: oldRef, link: current }],
+    });
+    await expect(moveTodayNodes(ctx, { refs: [oldRef], after: stays })).rejects.toThrow(
+      /Cross-day or cross-member Today move is not supported/
+    );
+
+    const removed = await removeTodayNodes(ctx, { refs: [oldRef], recursive: true });
+    expect(removed).toMatchObject({
+      removedLinks: [current],
+      movedRefs: [{ ref: oldRef, link: current }],
+    });
     await expect(
       editTodayNode(ctx, {
         ref: `lody://today/alice/${from}?workspace=${workspaceId}&focus=77%4077`,

@@ -18,6 +18,7 @@ import {
   type TodayImageMime,
   type TodayImageRef,
 } from '@lody/shared';
+import { resolveProxyAgent } from '@/utils/proxy';
 import { resolveTodayAsset, storeTodayAsset } from './today-asset-store';
 
 /**
@@ -154,6 +155,7 @@ export type TodayImageFetchOptions = {
   /** Address policy; tests substitute it to reach a loopback server. */
   isAllowedAddress?: (address: string) => boolean;
   timeoutMs?: number;
+  proxyFor?: (url: URL) => http.Agent | undefined;
 };
 
 const defaultResolve = async (host: string) => await dnsLookup(host, { all: true, verbatim: true });
@@ -179,7 +181,8 @@ async function vettedAddress(
 function requestOnce(
   url: URL,
   target: { address: string; family: number },
-  signal: AbortSignal
+  signal: AbortSignal,
+  proxy: http.Agent | undefined
 ): Promise<http.IncomingMessage> {
   const client = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
@@ -188,17 +191,8 @@ function requestOnce(
       {
         method: 'GET',
         signal,
-        // Connect to the vetted address; no second lookup can swap it.
-        lookup: (_host, options, callback) => {
-          if ((options as { all?: boolean }).all) {
-            (
-              callback as (
-                error: null,
-                addresses: Array<{ address: string; family: number }>
-              ) => void
-            )(null, [target]);
-          } else callback(null, target.address, target.family);
-        },
+        // Direct requests are pinned to the vetted address; a proxy resolves the host itself.
+        ...(proxy ? { agent: proxy } : { lookup: pinnedLookup(target) }),
         headers: { Accept: 'image/*' },
       },
       resolve
@@ -206,6 +200,17 @@ function requestOnce(
     request.on('error', reject);
     request.end();
   });
+}
+
+function pinnedLookup(target: { address: string; family: number }): http.RequestOptions['lookup'] {
+  return (_host, options, callback) => {
+    if ((options as { all?: boolean }).all) {
+      (callback as (error: null, addresses: Array<{ address: string; family: number }>) => void)(
+        null,
+        [target]
+      );
+    } else callback(null, target.address, target.family);
+  };
 }
 
 /** http(s) download under the contract §6 SSRF guards. */
@@ -218,6 +223,8 @@ export async function downloadTodayImageUrl(
     isAllowedAddress: options.isAllowedAddress ?? isPublicTodayFetchAddress,
   };
   const signal = AbortSignal.timeout(options.timeoutMs ?? URL_FETCH_TIMEOUT_MS);
+  const proxyFor =
+    options.proxyFor ?? ((target: URL) => resolveProxyAgent(target.toString()).agent);
   let url: URL;
   try {
     url = new URL(rawUrl.trim());
@@ -230,7 +237,7 @@ export async function downloadTodayImageUrl(
     }
     if (url.username || url.password) throw new Error('Image URL must not carry credentials.');
     const target = await vettedAddress(url, policy);
-    const response = await requestOnce(url, target, signal);
+    const response = await requestOnce(url, target, signal, proxyFor(url));
     const status = response.statusCode ?? 0;
     if (status >= 300 && status < 400 && response.headers.location) {
       response.resume();
