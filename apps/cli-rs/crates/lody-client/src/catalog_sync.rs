@@ -971,6 +971,24 @@ impl WorkspaceCatalogCoordinator {
             }
         }));
 
+        // 4c. Prompt suggestions the machines publish (`RoomKey::meta()` / `"prompt-suggestions"`)
+        let sug_coord = Arc::clone(self);
+        let mut sug_obs = ns
+            .ephemeral(RoomKey::meta(), PROMPT_SUGGESTION_CHANNEL)
+            .observe();
+        spawned.push(tokio::spawn(async move {
+            let mut rows = crate::rooms::PresenceRows::default();
+            let mut last = prompt_suggestions_payload(&[]);
+            while let Some(ev) = sug_obs.next().await {
+                let entries = rows.apply(ev).unwrap_or_default();
+                let next = prompt_suggestions_payload(&entries);
+                if next != last {
+                    sug_coord.emit_workspace_event("promptSuggestions", next.clone());
+                    last = next;
+                }
+            }
+        }));
+
         // 4b. Periodic presence TTL expiry, remote connectivity probe, + StatusView sweep
         let sweep_coord = Arc::clone(self);
         spawned.push(tokio::spawn(async move {
@@ -1197,33 +1215,49 @@ impl WorkspaceCatalogCoordinator {
                 ))
                 .observe_state(vec![]);
             let task = tokio::spawn(async move {
+                let mut providers: Option<String> = None;
                 while let Some(ev) = obs.next().await {
-                    match ev {
+                    let applied = match ev {
                         Observed::Snapshot(snap) => {
                             let mut rows = BTreeMap::new();
-                            if apply_flock_snapshot_entries_into_map(&mut rows, snap.entries)
-                                .is_ok()
-                            {
+                            let ok = apply_flock_snapshot_entries_into_map(&mut rows, snap.entries)
+                                .is_ok();
+                            if ok {
                                 let mut data = coord.data.lock();
                                 data.machine_rows.insert(machine_id.clone(), rows);
                                 data.machine_synced.insert(machine_id.clone());
-                                drop(data);
-                                coord.mark_dirty();
                             }
+                            ok
                         }
                         Observed::Delta(delta) => {
                             let mut data = coord.data.lock();
                             let entry = data.machine_rows.entry(machine_id.clone()).or_default();
-                            if apply_flock_state_entries_into_map(entry, delta.entries).is_ok() {
+                            let ok =
+                                apply_flock_state_entries_into_map(entry, delta.entries).is_ok();
+                            if ok {
                                 data.machine_synced.insert(machine_id.clone());
-                                drop(data);
-                                coord.mark_dirty();
                             }
+                            ok
                         }
-                        Observed::Invalidated => {
-                            coord.mark_dirty();
+                        Observed::Invalidated => false,
+                    };
+                    if applied {
+                        let signature = coord
+                            .data
+                            .lock()
+                            .machine_rows
+                            .get(&machine_id)
+                            .map(provider_rows_signature)
+                            .unwrap_or_default();
+                        if providers.as_ref().is_some_and(|prev| *prev != signature) {
+                            coord.emit_workspace_event(
+                                "agentProvidersChanged",
+                                serde_json::json!({ "machineId": machine_id }),
+                            );
                         }
+                        providers = Some(signature);
                     }
+                    coord.mark_dirty();
                 }
             });
             handles.insert(mid, task);
@@ -1332,6 +1366,82 @@ impl CatalogSyncHub {
             coord.abort_all();
         }
     }
+}
+
+const PROMPT_SUGGESTION_CHANNEL: &str = "prompt-suggestions";
+const PROMPT_SUGGESTION_MAX_ID: usize = 256;
+const PROMPT_SUGGESTION_MAX_TEXT: usize = 16_384;
+const PROMPT_SUGGESTION_MAX_ENTRIES: usize = 512;
+
+/// The rows the Agents page shows for one machine; a change emits `agentProvidersChanged`.
+fn provider_rows_signature(rows: &FlockRowMap) -> String {
+    rows.iter()
+        .filter(|(_, (key, _))| {
+            matches!(
+                key.first().and_then(Value::as_str),
+                Some("agentConfig" | "providerSetup" | "providerSetupCancellation")
+            )
+        })
+        .map(|(k, (_, v))| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `encodeURIComponent`: everything but unreserved marks is percent-encoded.
+fn uri_component(value: &str) -> String {
+    const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    percent_encoding::utf8_percent_encode(value, COMPONENT).to_string()
+}
+
+/// `activePromptSuggestions`: completed, non-empty suggestions keyed by machine and session.
+fn prompt_suggestions_payload(entries: &[(String, Value)]) -> Value {
+    let id_ok = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= PROMPT_SUGGESTION_MAX_ID)
+    };
+    let mut out: Vec<(String, String, String)> = entries
+        .iter()
+        .filter_map(|(key, value)| {
+            let machine = value.get("machineId")?;
+            let session = value.get("sessionId")?;
+            if !id_ok(machine) || !id_ok(session) {
+                return None;
+            }
+            for optional in ["sourceTurnId", "suggestionId"] {
+                if value.get(optional).is_some_and(|v| !id_ok(v)) {
+                    return None;
+                }
+            }
+            let (machine, session) = (machine.as_str()?, session.as_str()?);
+            if *key != format!("{}:{}", uri_component(machine), uri_component(session)) {
+                return None;
+            }
+            let result = value.get("result")?;
+            let text = result.get("text").and_then(Value::as_str)?;
+            (result.get("type").and_then(Value::as_str) == Some("completed")
+                && !text.trim().is_empty()
+                && text.encode_utf16().count() <= PROMPT_SUGGESTION_MAX_TEXT)
+                .then(|| (machine.to_string(), session.to_string(), text.to_string()))
+        })
+        .collect();
+    out.sort();
+    out.truncate(PROMPT_SUGGESTION_MAX_ENTRIES);
+    let suggestions: Vec<Value> = out
+        .into_iter()
+        .map(|(machine_id, session_id, text)| {
+            serde_json::json!({ "machineId": machine_id, "sessionId": session_id, "text": text })
+        })
+        .collect();
+    serde_json::json!({ "suggestions": suggestions })
 }
 
 #[cfg(test)]
