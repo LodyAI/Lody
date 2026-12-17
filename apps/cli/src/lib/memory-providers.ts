@@ -160,12 +160,27 @@ const providers: readonly MemoryProvider[] = [
   createEverMeMemoryProvider(),
   createPowerContextMemoryProvider(),
 ];
+/** Environment variables owned by memory provider bindings and stripped before applying a session's binding. */
+export const MEMORY_ENV_KEYS = ['NMEM_AGENT_ID'] as const;
+
 export function memoryEnvironment(binding: MemoryBinding | undefined): Record<string, string> {
   if (!binding) return {};
   const validated = MemoryBindingSchema.parse(binding);
   const provider = providers.find((entry) => entry.id === validated.providerId);
   if (!provider) throw new Error(`Unsupported memory provider: ${validated.providerId}`);
   return provider.environment(validated.memoryId);
+}
+
+/** Returns a shallow clone of `baseEnv` with inherited provider memory keys removed and `binding` applied. */
+export function applyMemoryEnvironment(
+  baseEnv: NodeJS.ProcessEnv,
+  binding: MemoryBinding | undefined
+): NodeJS.ProcessEnv {
+  const nextEnv: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of MEMORY_ENV_KEYS) {
+    delete nextEnv[key];
+  }
+  return Object.assign(nextEnv, memoryEnvironment(binding));
 }
 
 /**

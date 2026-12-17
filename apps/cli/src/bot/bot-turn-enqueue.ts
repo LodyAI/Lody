@@ -104,6 +104,20 @@ export async function enqueueBotSessionTurn(
     cliType,
     agentType,
   };
+  if (options.overrides) {
+    const record = acpSessionConfig as Record<string, unknown>;
+    for (const [key, value] of Object.entries(options.overrides)) {
+      if (
+        value === undefined &&
+        key !== 'prompt' &&
+        key !== 'inputBlocks' &&
+        key !== 'cliType' &&
+        key !== 'agentType'
+      ) {
+        delete record[key];
+      }
+    }
+  }
 
   let e2eeIntent: string | undefined;
   if (manager.isEncryptedWorkspace()) {

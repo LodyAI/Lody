@@ -323,6 +323,26 @@ describe('BotCollabRequestService', () => {
   it('runs an approved request in a fresh isolated collab_request session (never touching owner home chat), publishes reply, and archives execution session', async () => {
     const fixture = await createTestHarness();
     await seedAlicePrimary(fixture);
+    const primaryDoc = await fixture.manager.getOrCreateSessionDoc(alicePrimarySessionId);
+    const primaryBackend = await createSessionBackend(
+      primaryDoc,
+      await fixture.getMeta(alicePrimarySessionId)
+    );
+    await primaryBackend.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: {
+        id: 'user:prior-memory-turn',
+        role: 'user',
+        timestamp: '2026-12-10T00:01:00.000Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Private owner turn' }],
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          memory: { providerId: 'nowledge-mem', memoryId: 'alice-private' },
+        },
+      },
+    });
     seedRequest(fixture, 'req-approve');
 
     let clock = 5000;
@@ -359,6 +379,8 @@ describe('BotCollabRequestService', () => {
     expect(queuedTurn.task).toContain('When is Android v2.1 shipping?');
     expect(queuedTurn.acpSessionConfig?.mcpServerIds).toEqual([]);
     expect(queuedTurn.acpSessionConfig?.resume).toBeUndefined();
+    expect(Object.hasOwn(queuedTurn.acpSessionConfig ?? {}, 'memory')).toBe(false);
+    expect(Object.hasOwn(queuedTurn.acpSessionConfig ?? {}, 'resume')).toBe(false);
 
     const doubleApprove = await service.handleAction(alicePrimarySessionId, {
       kind: 'approve',

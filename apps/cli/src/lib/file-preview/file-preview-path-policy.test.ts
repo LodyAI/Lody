@@ -250,6 +250,7 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.lody', 'codex-profiles', 'default', 'auth.json'),
       path.join(homeDir, '.lody', 'agent-profiles', 'claude', 'default', '.credentials.json'),
       path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
+      path.join(homeDir, '.lody', 'memories', 'primary', 'SOUL.md'),
       path.join(homeDir, '.lody', 'logs', 'daemon.log'),
       path.join(homeDir, '.lody-oss', 'local-identity.json'),
       customAwsCreds,

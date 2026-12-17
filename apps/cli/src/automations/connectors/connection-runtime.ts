@@ -1276,6 +1276,7 @@ export class BotConnectionRuntime {
         userTurnId,
         now: turnNow,
         historySource: { sessionId: primarySessionId, meta: primary.meta },
+        overrides: { memory: undefined },
         onEnqueued: () => {
           enqueued = true;
         },

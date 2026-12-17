@@ -408,6 +408,7 @@ async function dispatchClaimedCardAction(args: {
       userTurnId,
       now,
       historySource: { sessionId: primarySessionId, meta: primary.meta },
+      overrides: { memory: undefined },
       onEnqueued: () => {
         enqueued = true;
       },

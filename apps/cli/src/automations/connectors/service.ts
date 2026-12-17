@@ -1663,6 +1663,7 @@ export class BotTriggerService {
             doc: primaryDoc,
             backend: primaryBackend,
           },
+          overrides: { memory: undefined },
           isAborted: () => this.lifecycle.isDisposingOrDisposed,
           onEnqueued: () => {
             enqueued = true;

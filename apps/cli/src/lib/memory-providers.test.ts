@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { MemoryProviderRequest } from '@lody/shared';
 import {
+  applyMemoryEnvironment,
   createNowledgeMemoryProvider,
   handleMemoryProviderRequest,
   handleRelayedMemoryProviderRequest,
@@ -101,6 +102,12 @@ describe('Nowledge memory provider', () => {
     expect(() => memoryEnvironment({ providerId: 'missing', memoryId: 'reviewer' })).toThrow(
       'Unsupported memory provider'
     );
+    const inherited = { PATH: '/usr/bin', NMEM_AGENT_ID: 'stale-agent' };
+    expect(applyMemoryEnvironment(inherited, undefined)).toEqual({ PATH: '/usr/bin' });
+    expect(inherited.NMEM_AGENT_ID).toBe('stale-agent');
+    expect(
+      applyMemoryEnvironment(inherited, { providerId: provider.id, memoryId: 'fresh' })
+    ).toEqual({ PATH: '/usr/bin', NMEM_AGENT_ID: 'fresh' });
   });
 });
 

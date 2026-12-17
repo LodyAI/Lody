@@ -2,7 +2,7 @@ import { providerBindingFingerprint, type ProviderBinding } from './automation-o
 import { CommandTimedOut } from '@lody/shared/node/process';
 import { TURN_BUDGETS } from './turn-budgets';
 import { nativeSessionCredentials, type SessionCredentials } from './session-credentials';
-import { memoryEnvironment } from '@/lib/memory-providers';
+import { applyMemoryEnvironment } from '@/lib/memory-providers';
 import EventEmitter from 'eventemitter3';
 import { clearGitHubTokenEnv } from '@/lib/gh-token-env';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
@@ -693,17 +693,18 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       try {
         callbacks.abortSignal?.throwIfAborted();
         const managedProfile = this.config.managedProfile;
-        let spawnEnv = env;
         let spawnArgs = callbacks.args ?? [];
         if (managedProfile) {
           preparedLaunch = await prepareProfileSpawn(toProfileExecution(managedProfile), env, {
             mode: 'acp',
             logger: this.logger,
           });
-          spawnEnv = preparedLaunch.env;
           spawnArgs = [...preparedLaunch.prependArgs, ...spawnArgs];
         }
-        Object.assign(spawnEnv, memoryEnvironment(this.config.memory));
+        const spawnEnv = applyMemoryEnvironment(
+          preparedLaunch ? preparedLaunch.env : env,
+          this.config.memory
+        );
         const startupEnv = await prepareAcpProcessEnvironmentLegacy(
           { command: callbacks.command, args: spawnArgs, env: callbacks.env },
           spawnEnv,

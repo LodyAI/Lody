@@ -596,6 +596,7 @@ export class BotCollabRequestService {
           overrides: {
             mcpServerIds: [],
             resume: undefined,
+            memory: undefined,
           },
           enqueueSessionCheck: this.deps.enqueueSessionCheck,
         });
