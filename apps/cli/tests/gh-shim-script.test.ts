@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -541,13 +542,44 @@ describe('generated gh command boundary', () => {
     expect(h.actual).toEqual([]);
     expect(h.calls.map((call) => call.path)).toEqual(['/github-token']);
   });
-  it('generates syntactically valid standalone gh and Git transports', () => {
-    for (const command of ['gh', 'git', 'git-remote-https'])
-      expect(
-        () =>
-          new vm.Script(fs.readFileSync(path.join(getGhShimHostBinDir(statePath), command), 'utf8'))
-      ).not.toThrow();
-  });
+  it.skipIf(process.platform === 'win32')(
+    'runs managed Git, HTTP adapters and gh without node on PATH',
+    () => {
+      const runtime = path.join(directory, "Lody's $Desktop");
+      fs.writeFileSync(
+        runtime,
+        `#!/bin/sh
+[ "$ELECTRON_RUN_AS_NODE" = 1 ] || exit 42
+exec "${process.execPath}" "$@"
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        path.join(directory, 'gh'),
+        `#!/bin/sh
+[ -z "$ELECTRON_RUN_AS_NODE" ] || exit 43
+echo "native gh $1"
+`,
+        { mode: 0o755 }
+      );
+      vi.spyOn(process, 'execPath', 'get').mockReturnValue(runtime);
+      vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+      vi.stubEnv('PATH', directory + path.delimiter + process.env.PATH);
+      ensureGhShimScript(statePath);
+      const bin = getGhShimHostBinDir(statePath);
+      const options = {
+        cwd: directory,
+        env: { PATH: bin, HOME: directory, GIT_CONFIG_NOSYSTEM: '1' },
+        encoding: 'utf8',
+      } as const;
+      expect(execFileSync('gh', ['--version'], options)).toBe('native gh --version\n');
+      expect(execFileSync('git', ['--version'], options)).toMatch(/^git version /);
+      // Native Git must redispatch through the adapter and reject missing context offline.
+      const result = spawnSync('git', ['ls-remote', 'https://github.com/org/repo.git'], options);
+      expect(result.stderr).toContain('context_missing');
+      expect(result.status).not.toBe(0);
+    }
+  );
   it.each([
     { args: ['pr', 'view', '1', '-R', 'other/repo'], repo: 'other/repo' },
     { args: ['pr', 'view', 'https://github.com/url/repo/pull/1'], repo: 'url/repo' },

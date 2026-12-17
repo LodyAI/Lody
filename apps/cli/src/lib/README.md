@@ -110,6 +110,11 @@ protect these values from other members. The owner bounds interaction lifetime a
 progress, cancels work on revocation or shutdown, and retains unfinished work until it
 settles. A lost response does not authorize repeating an uncertain execution.
 
+- `github-script-launcher.ts` — managed Git, HTTP adapters, gh and checkout
+  helpers use the CLI interpreter even when PATH contains no Node. A short
+  `/bin/sh` header runs the same script that Windows cmd launchers load directly.
+  The wrappers remove Electron's Node mode before starting native tools.
+
 - `github-git-transport.ts` — generated Git wrapper and HTTP credential adapters.
   HTTP helper redispatch preserves the parent operation's read/write context;
   independent commands classify themselves, and missing/invalid helper context

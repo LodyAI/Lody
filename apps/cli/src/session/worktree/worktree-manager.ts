@@ -19,7 +19,7 @@ import {
   LockTimeout,
 } from '@lody/shared/node/file-lock';
 import { redactUrlAuth } from '@/utils/github';
-import { getCredentialHelperHostPath } from '@/lib/git-credential-helper-script';
+import { getCredentialHelperPath } from '@/lib/git-credential-helper-script';
 import { formatErrorMessage } from '@/utils/format-error';
 
 import { CommandTimedOut } from '@lody/shared/node/process';
@@ -474,7 +474,9 @@ export class WorktreeManager {
     }
 
     const remote = parseGitHubHttpsRemote(this.repoUrl);
-    const helperPath = getCredentialHelperHostPath(this.repoId);
+    const helperPath = options.brokerAuth?.stateFilePath
+      ? getCredentialHelperPath(options.brokerAuth.stateFilePath)
+      : undefined;
     // Probe the SAME broker the failing git command used. Reading process.env here
     // would probe whichever workspace wrote the global pointer last, which is exactly
     // the misrouting this argument exists to prevent — the resulting `repo_not_linked`
@@ -499,7 +501,7 @@ export class WorktreeManager {
       hasBrokerUrl: !!brokerUrl,
       hasBrokerToken: !!brokerToken,
       helperPath,
-      helperExists: fs.existsSync(helperPath),
+      helperExists: !!helperPath && fs.existsSync(helperPath),
       helperDebugFile: debugFile,
     };
 
@@ -559,6 +561,12 @@ export class WorktreeManager {
         `[${this.repoId}] Git auth failed with terminal prompts disabled, but repo URL is not a GitHub HTTPS remote`,
         diagnostics
       );
+      return;
+    }
+
+    if (!helperPath) {
+      diagnostics.helperProbe = { skipped: true };
+      this.logger.debug(`[${this.repoId}] GitHub HTTPS auth diagnostics`, diagnostics);
       return;
     }
 

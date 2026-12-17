@@ -18,6 +18,7 @@ import { createHash } from 'crypto';
 import { GITHUB_CREDENTIAL_ENV_KEYS, LODY_MANAGED_GH_TOKEN_SHA256_ENV } from '@/lib/gh-token-env';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { githubCredentialRuntime } from './github-credential-runtime';
+import { githubScriptHeader } from './github-script-launcher';
 import { ghPrCreateScript } from './gh-pr-create-script';
 import { ensureGitHubGitTransport, type GitTransportLogger } from './github-git-transport';
 
@@ -99,16 +100,7 @@ const resolveExecutableFromPath = (name: string, excludedPath: string): string |
   return null;
 };
 
-const wrapperSourceTemplate = `#!/usr/bin/env node
-'use strict';
-
-// Strip ELECTRON_RUN_AS_NODE once the wrapper itself is running so native gh,
-// mise, hooks, and spawned editors never inherit it.
-for (const key of Object.keys(process.env)) {
-  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
-}
-
-const { spawn } = require('child_process');
+const wrapperSourceTemplate = `const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -971,11 +963,15 @@ const escapeForSingleQuotedString = (value: string): string =>
 
 const buildGhShimSource = (realGhPath: string | null, brokerStateFilePath?: string): string => {
   const escapedRealPath = realGhPath ? escapeForSingleQuotedString(realGhPath) : '';
-  return wrapperSourceTemplate
-    .split(REAL_GH_PATH_PLACEHOLDER)
-    .join(escapedRealPath)
-    .split(BROKER_STATE_PATH_PLACEHOLDER)
-    .join(escapeForSingleQuotedString(resolveBrokerStatePath(brokerStateFilePath)));
+  return (
+    githubScriptHeader() +
+    '\n' +
+    wrapperSourceTemplate
+      .split(REAL_GH_PATH_PLACEHOLDER)
+      .join(escapedRealPath)
+      .split(BROKER_STATE_PATH_PLACEHOLDER)
+      .join(escapeForSingleQuotedString(resolveBrokerStatePath(brokerStateFilePath)))
+  );
 };
 
 const buildWindowsLauncherSource = (): string =>

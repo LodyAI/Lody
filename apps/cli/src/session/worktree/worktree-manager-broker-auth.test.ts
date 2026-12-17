@@ -223,6 +223,8 @@ const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 if (process.env.GH_TOKEN || process.env.GITHUB_TOKEN) throw new Error('host credential leaked');
 const input = fs.readFileSync(0);
+// Checkout filters may have only the managed Git directory on PATH.
+if (process.platform !== 'win32') process.env.PATH = ${JSON.stringify(bin)};
 const result = spawnSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(wrapper)}, 'credential', 'fill'], {
   input: 'protocol=https\\nhost=github.com\\npath=owner/repo.git/info/lfs\\n\\n', encoding: 'utf8', env: process.env,
 });
