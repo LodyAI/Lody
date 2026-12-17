@@ -1532,7 +1532,8 @@ export type SystemNoticeName =
   | 'plugin_proposal'
   | 'agent_role_proposal'
   | 'session_fork_origin'
-  | 'agent_switched';
+  | 'agent_switched'
+  | 'session_settled';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1650,6 +1651,30 @@ export type SessionForkOriginMeta = {
   sourceTitle: string;
 };
 
+export type SessionSettledTarget = {
+  sessionId: SessionId;
+  /** Snapshot title at settle time, used when live metadata is unavailable or in static shares. */
+  title?: string;
+  /** Settled watermark epoch ms stamped on the target session. */
+  settledAt: number;
+  /** True when the target had a locally running turn and settleOnCompletion was armed. */
+  deferred?: boolean;
+};
+
+export type SessionSettledSourceSession = {
+  sessionId: SessionId;
+  /** Snapshot title of the calling session that settled this conversation. */
+  title?: string;
+};
+
+export type SessionSettledMeta = {
+  targets: SessionSettledTarget[];
+  /** Present on a target session's own notice to identify the calling session that settled it. */
+  sourceSession?: SessionSettledSourceSession;
+  /** Invoking turn id in the calling session for attribution and same-turn coalescing. */
+  sourceTurnId?: string;
+};
+
 /**
  * Who authored a history item.
  *
@@ -1765,6 +1790,7 @@ export type SystemNoticeMeta = {
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
+  session_settled: SessionSettledMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
