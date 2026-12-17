@@ -1,3 +1,5 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { streamsClientHeader } from '@lody/shared/streams-attribution';
 import type { PluginRuntime } from '../../plugins/plugin-runtime';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -425,6 +427,11 @@ class ProxiedWebSocket extends WebSocketOriginal {
 
     super(urlString, protocols as ConstructorParameters<typeof WebSocketOriginal>[1], {
       agent,
+      ...(Array.isArray(protocols) &&
+      protocols.includes('loro-ds-v1') &&
+      new URL(urlString).pathname === '/ds/ws'
+        ? { headers: { 'X-Loro-Client': streamsClientHeader(cliStreamsHost) } }
+        : {}),
       handshakeTimeout: 15000,
       perMessageDeflate: false,
     });

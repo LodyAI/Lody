@@ -1,3 +1,4 @@
+import { createStreamsAttribution, type StreamsHost } from '@lody/shared/streams-attribution';
 import {
   ManagedDaemonUpgradeOptionsSchema,
   type LoroStreamsWebSocketOptions,
@@ -1421,6 +1422,7 @@ const isCompatibleExistingJsonStream = (
 };
 
 export function createLoroStreamsJsonStreamClient(options: {
+  host?: StreamsHost;
   bucketId: string;
   getToken: () => Promise<string>;
   auth?: (context?: StreamsAuthContext) => Promise<string | undefined>;
@@ -1521,7 +1523,14 @@ export function createLoroStreamsJsonStreamClient(options: {
               return token;
             }
           : async () => await options.getToken(),
-        fetch: fetchImpl as typeof fetch,
+        fetch: (options.host
+          ? createStreamsAttribution(options.host, {
+              target: baseUrl,
+              shardUrls: options.shardUrls,
+              fetch: fetchImpl,
+              action: 'machine_rpc',
+            }).fetch
+          : fetchImpl) as typeof fetch,
         ...(resolvedWebSocket ? { webSocket: resolvedWebSocket } : {}),
         // RPC appends retain their request deadline; SDK bulk uploads default to 60s.
         timeout:

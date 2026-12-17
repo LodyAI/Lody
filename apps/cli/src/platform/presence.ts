@@ -1,3 +1,5 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { Cause, Effect, Layer } from 'effect';
 import { v4 as uuid } from 'uuid';
 import { EphemeralStoreAdaptor } from '@loro-dev/streams-crdt/loro';
@@ -87,16 +89,17 @@ export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetc
         ) {
           return Effect.fail(new PresenceUnavailable({ stage: 'configuration' }));
         }
+        const presenceUrl = getLoroStreamsPresenceBaseUrl(
+          options.streamsBaseUrl,
+          undefined,
+          options.shardHostSuffix
+        );
         return makeEphemeralStream({
           streamUrl: toLodyPresenceStreamUrl(
             createLoroStreamUrl({
               bucketId: options.bucketId ?? LORO_STREAMS_BUCKET_ID,
               streamId: getLoroMetaStreamId(workspaceId),
-              baseUrl: getLoroStreamsPresenceBaseUrl(
-                options.streamsBaseUrl,
-                undefined,
-                options.shardHostSuffix
-              ),
+              baseUrl: presenceUrl,
             })
           ),
           ...loroStreamsWebSocketOptions(
@@ -109,7 +112,11 @@ export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetc
             options.webSocketAuth ?? createPresenceWebSocketAuthLegacy(options.auth)
           ),
           adaptor: EphemeralStoreAdaptor(store),
-          fetch: fetchImpl,
+          fetch: createStreamsAttribution(cliStreamsHost, {
+            target: presenceUrl,
+            wsTarget: options.streamsBaseUrl,
+            fetch: fetchImpl,
+          }).fetch,
         }).pipe(
           Effect.provideService(EphemeralAuth, { getToken: (context) => options.auth(context) }),
           Effect.provideService(EphemeralDiagnostics, {

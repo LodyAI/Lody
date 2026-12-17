@@ -1,3 +1,4 @@
+import type { CursorReason } from '@lody/shared/streams-attribution';
 import { VersionVector, type LoroDoc } from 'loro-crdt';
 import type { RemoteCursor } from '@loro-dev/streams-crdt';
 import type { ResilientRemoteCursorStore } from './resilient-remote-cursor-store';
@@ -29,11 +30,18 @@ export function coveredEagerSyncCursor(
   scope: string,
   roomId: string,
   streamUrl: string,
-  doc: LoroDoc
+  doc: LoroDoc,
+  onMiss?: (reason: CursorReason) => void
 ): RemoteCursor | undefined {
-  if (entry?.scope !== scope || entry.roomId !== roomId || entry.plane !== 'cloud') return;
+  const miss = (reason: CursorReason) => {
+    onMiss?.(reason);
+    return undefined;
+  };
+  if (entry?.scope !== scope || entry.roomId !== roomId || entry.plane !== 'cloud')
+    return miss('empty_store');
   const checkpoint = entry.cloudCheckpoint;
-  if (checkpoint?.format !== 1) return;
+  if (!checkpoint) return miss('empty_store');
+  if (checkpoint.format !== 1) return miss('decode_failed');
   const cursor = checkpoint.cursor;
   if (
     cursor?.streamUrl !== streamUrl ||
@@ -41,14 +49,16 @@ export function coveredEagerSyncCursor(
     !cursor.nextOffset ||
     !Number.isFinite(cursor.updatedAtMs)
   )
-    return;
+    return miss('decode_failed');
   const lower = decodeVersion(cursor.serverLowerBoundVersion);
   const snapshotVersion = decodeVersion(checkpoint.snapshotVersion);
-  if (!lower || !snapshotVersion || doc.exportPendingUpdates() !== undefined) return;
+  if (!lower || !snapshotVersion) return miss('decode_failed');
+  if (doc.exportPendingUpdates() !== undefined) return miss('pending');
   const snapshotOrder = snapshotVersion.compare(lower);
   const docOrder = doc.oplogVersion().compare(snapshotVersion);
   if ((snapshotOrder === 0 || snapshotOrder === 1) && (docOrder === 0 || docOrder === 1))
     return cursor;
+  return miss('coverage_failed');
 }
 
 /** Called only for a cold, storage-loaded document after its merge is durable. */
