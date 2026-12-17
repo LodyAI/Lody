@@ -7803,7 +7803,7 @@
   "schedules.mcp.missingConnection": "Подключение не настроено",
   "schedules.mcp.removedServer": "Удалено из рабочего пространства",
   "schedules.mcp.removedHint": "Некоторые выбранные MCP-серверы удалены из рабочего пространства. Снимите флажки, чтобы очистить список.",
-  "schedules.mcp.upgrade": "Обновите CLI на целевой машине, чтобы выбирать MCP-серверы для расписаний.",
+  "schedules.mcp.upgrade": "Эта машина не может задавать MCP-серверы для отдельного расписания. Выбор серверов или «{{disableAll}}» считается выбором для этого расписания. Чтобы сохранить, выберите «{{followDefault}}» в меню MCP или запускайте расписание на машине, которая поддерживает выбор MCP для каждого расписания.",
   "schedules.mcp.menuDefault": "MCP: По умолчанию",
   "schedules.mcp.menuDefaultCount": "MCP: По умолчанию ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: По умолчанию (нет)",

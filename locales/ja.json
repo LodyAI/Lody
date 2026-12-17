@@ -7664,7 +7664,7 @@
   "schedules.mcp.missingConnection": "接続が未設定です",
   "schedules.mcp.removedServer": "ワークスペースから削除済み",
   "schedules.mcp.removedHint": "選択された一部の MCP サーバーがワークスペースから削除されました。チェックを外して整理してください。",
-  "schedules.mcp.upgrade": "スケジュールに MCP サーバーを指定するには対象マシンの CLI を更新してください。",
+  "schedules.mcp.upgrade": "このマシンはスケジュールごとに MCP サーバーを指定できません。サーバーを選ぶことも「{{disableAll}}」も、スケジュール単位の指定になります。保存するには MCP メニューで「{{followDefault}}」を選ぶか、スケジュールごとの MCP 指定に対応したマシンで実行してください。",
   "schedules.mcp.menuDefault": "MCP：デフォルト",
   "schedules.mcp.menuDefaultCount": "MCP：デフォルト（{{count}} 件）",
   "schedules.mcp.menuDefaultNone": "MCP：デフォルト（なし）",

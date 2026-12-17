@@ -7896,7 +7896,7 @@
   "schedules.mcp.missingConnection": "未設定連線",
   "schedules.mcp.removedServer": "已從工作區移除",
   "schedules.mcp.removedHint": "部分已選 MCP 服務已從工作區移除，取消勾選即可清理。",
-  "schedules.mcp.upgrade": "請更新目標機器的 CLI，以為排程任務指定 MCP 服務。",
+  "schedules.mcp.upgrade": "這台執行機器不能為單個排程任務指定 MCP。選擇具體服務或「{{disableAll}}」都屬於為該任務單獨指定。要儲存，請在 MCP 選單中選「{{followDefault}}」，或換一台支援為排程任務單獨指定 MCP 的執行機器。",
   "schedules.mcp.menuDefault": "MCP：預設",
   "schedules.mcp.menuDefaultCount": "MCP：預設（{{count}} 個）",
   "schedules.mcp.menuDefaultNone": "MCP：預設（無）",

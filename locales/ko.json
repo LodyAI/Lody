@@ -7664,7 +7664,7 @@
   "schedules.mcp.missingConnection": "연결이 구성되지 않음",
   "schedules.mcp.removedServer": "워크스페이스에서 제거됨",
   "schedules.mcp.removedHint": "선택한 일부 MCP 서버가 워크스페이스에서 제거되었습니다. 체크를 해제하여 정리하세요.",
-  "schedules.mcp.upgrade": "예약 작업에 MCP 서버를 선택하려면 대상 머신의 CLI를 업데이트하세요.",
+  "schedules.mcp.upgrade": "이 기기는 예약 작업별로 MCP 서버를 지정할 수 없습니다. 서버를 고르거나 “{{disableAll}}”을 고르는 것 모두 작업별 지정에 해당합니다. 저장하려면 MCP 메뉴에서 “{{followDefault}}”를 선택하거나, 작업별 MCP 지정을 지원하는 기기에서 실행하세요.",
   "schedules.mcp.menuDefault": "MCP: 기본값",
   "schedules.mcp.menuDefaultCount": "MCP: 기본값({{count}}개)",
   "schedules.mcp.menuDefaultNone": "MCP: 기본값(없음)",

@@ -7665,7 +7665,7 @@
   "schedules.mcp.missingConnection": "Sin conexión configurada",
   "schedules.mcp.removedServer": "Eliminado del espacio de trabajo",
   "schedules.mcp.removedHint": "Algunos servidores MCP seleccionados se eliminaron de este espacio de trabajo. Desmárcalos para limpiarlos.",
-  "schedules.mcp.upgrade": "Actualiza la CLI de la máquina de destino para elegir servidores MCP en las tareas programadas.",
+  "schedules.mcp.upgrade": "Esta máquina no puede fijar servidores MCP para una sola tarea programada. Elegir servidores o «{{disableAll}}» cuenta como una elección propia de la tarea. Para guardar, elige «{{followDefault}}» en el menú MCP o ejecuta la tarea en una máquina que admita elegir MCP por tarea.",
   "schedules.mcp.menuDefault": "MCP: Predeterminado",
   "schedules.mcp.menuDefaultCount": "MCP: Predeterminado ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: Predeterminado (ninguno)",

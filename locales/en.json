@@ -7893,7 +7893,7 @@
   "schedules.mcp.missingConnection": "No connection configured",
   "schedules.mcp.removedServer": "Removed from workspace",
   "schedules.mcp.removedHint": "Some selected MCP servers were removed from this workspace. Uncheck them to clean up.",
-  "schedules.mcp.upgrade": "Update the target machine’s CLI to choose MCP servers for schedules.",
+  "schedules.mcp.upgrade": "This machine cannot set MCP servers for a single schedule. Choosing servers or “{{disableAll}}” both count as a per-schedule choice. To save, pick “{{followDefault}}” in the MCP menu, or run the schedule on a machine that supports per-schedule MCP selection.",
   "schedules.mcp.menuDefault": "MCP: Default",
   "schedules.mcp.menuDefaultCount": "MCP: Default ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: Default (none)",
