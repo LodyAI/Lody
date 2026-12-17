@@ -36,8 +36,11 @@ record: [process tree layer](../../../../.agents/notes/implemented/architecture/
   does not stop siblings; application shutdown interrupts and joins the producer.
   `makeApplicationRuntime` joins concurrent disposal and retains recovery owners
   after failed Scope close. Only named Legacy application boundaries execute.
-  Retry completed probe failures on the next read after five seconds; retain
-  unconfirmed process-release owners and never cache failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
+  Retry completed probe failures on the next read after five seconds (backing
+  off consecutive clean timeouts); `-ilc` falls back to `-lc` on clean timeout
+  or output overflow, and legacy launcher boundaries degrade clean
+  `CommandTimedOut` to empty/null while retaining unconfirmed process-release
+  owners and never caching failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
   before changing the probe or either cache consumer.
 - `process.ts` stays one module with no relative imports (Electron's
   `node --test` resolves them only via `node-test-ts-resolve.mjs`).

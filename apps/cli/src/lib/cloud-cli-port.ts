@@ -59,6 +59,7 @@ import type { Logger } from '@/utils/logger';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import {
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
   getWorkspaceBillingEntitlementForCliToken,
   parseMachineWorkspaceEntitlement,
   registerMachineAccessForCliToken,
@@ -1117,6 +1118,19 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     runtimeArtifacts: {
       baseUrl: resolveRuntimeArtifactsBaseUrl(options.runtimeArtifactsBaseUrl),
     },
+    ensureCloudMachineAwake: async (request) =>
+      await ensureCloudMachineAwakeForCliToken({
+        cliToken: options.token,
+        workspaceId: request.workspaceId,
+        lodyMachineId: request.machineId,
+        ...(request.requesterUserId !== undefined
+          ? { requesterUserId: request.requesterUserId }
+          : {}),
+        ...(request.localProjectId !== undefined ? { localProjectId: request.localProjectId } : {}),
+        ...(request.callerObservedOffline !== undefined
+          ? { callerObservedOffline: request.callerObservedOffline }
+          : {}),
+      }),
     dispose: async () => {
       stopUsageSharingSync();
       await githubTokenManagers.shutdownAll();

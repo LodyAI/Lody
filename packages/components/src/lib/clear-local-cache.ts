@@ -169,6 +169,8 @@ let localStorageCacheKeyPrefixes: readonly string[] | undefined;
 const getLocalStorageCacheKeyPrefixes = (): readonly string[] => {
   localStorageCacheKeyPrefixes ??= [
     'lody:scheduledMessageDraft:',
+    // Per-session `genui` render-failure fingerprints (`genui-diagnostics.ts`).
+    'lody:genui-diagnostics:v1:',
     // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
     `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
     `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,

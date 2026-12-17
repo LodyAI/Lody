@@ -11,8 +11,21 @@ import { isElectronRenderer } from '@/lib/electron';
  * upload, which is what produced the failed attachment chip this replaces.
  */
 
+/**
+ * Preserved on-disk paths for synthetic `File` instances reconstructed from
+ * `SessionAttachmentDraft` when returning a failed send to edit.
+ */
+const rememberedLocalPaths = new WeakMap<File, string>();
+
+export function rememberDroppedFileLocalPath(file: File, path: string): void {
+  const trimmed = path.trim();
+  if (trimmed) rememberedLocalPaths.set(file, trimmed);
+}
+
 /** Absolute on-disk path of a dropped `File`; null on web/mobile or an older preload. */
 export function getDroppedFileLocalPath(file: File): string | null {
+  const remembered = rememberedLocalPaths.get(file);
+  if (remembered) return remembered;
   if (!isElectronRenderer()) return null;
   const getPathForFile = window.__LODY_WEB_UTILS__?.getPathForFile;
   if (typeof getPathForFile !== 'function') return null;

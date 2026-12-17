@@ -39,7 +39,7 @@ import {
   assertMachineFlockCacheSufficient,
   type MachineFlockFreshness,
 } from '@/commands/session-catalog-read';
-import { getMachineRoomId } from '@lody/shared';
+import { getMachineHostType, getMachineRoomId, type MachineHostType } from '@lody/shared';
 import { getLogger } from '@/utils/logger';
 import {
   machineSupportsProtocolCapability,
@@ -114,10 +114,13 @@ import {
   type SessionActiveInvocationContextResult,
   type WorkspaceId,
   LODY_MAX_CHAIN_DEPTH,
+  MAX_SESSION_SETTLED_TARGETS,
   LODY_OPERATION_DEFAULT_DEADLINE_SECONDS,
   LODY_OPERATION_MAX_DEADLINE_SECONDS,
   LODY_OPERATION_MIN_DEADLINE_SECONDS,
   LodyOperationIdSchema,
+  SessionSettledMetaSchema,
+  type SessionSettledTarget,
   makeLodyError,
   normalizeSessionPullRequestMeta,
   resolveActiveAssistantTurnId,
@@ -164,6 +167,8 @@ import { listWorkspaceGitHubRepositoriesForCliToken } from '@/lib/workspace';
 import {
   cancelSessionTurn,
   createSessionResult,
+  ensureTargetMachineNotOffline,
+  type CloudMachineWakeMemo,
   MachineFlockReadUnavailableError,
   MachineOfflineError,
   readLocalProjectGitStateOnMachine,
@@ -2960,14 +2965,27 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
       (id) => readCurrentSessionMeta(manager, id),
       (id) => sessionResolver.resolve(id)
     );
+    const sessions = targets
+      .map(({ session }) => session)
+      .filter((session): session is SessionMeta => session !== undefined);
     const liveStatuses = await readSessionLiveStatusesMany({
       auth,
       workspaceId: workspace.id as WorkspaceId,
       manager,
-      sessions: targets
-        .map(({ session }) => session)
-        .filter((session): session is SessionMeta => session !== undefined),
+      sessions,
     });
+    const machineHostTypes = new Map<MachineId, MachineHostType>();
+    for (const machineId of new Set(sessions.map((session) => session.machineId))) {
+      const record = await manager.repo
+        ?.getDocMeta?.(getMachineRoomId(machineId))
+        .catch(() => undefined);
+      machineHostTypes.set(
+        machineId,
+        record?.meta && !isLoroRepoDocDeleted(record)
+          ? getMachineHostType(record.meta as MachineMeta)
+          : 'user'
+      );
+    }
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
@@ -3051,7 +3069,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
                   chat: 'forbidden' as const,
                   reason: makeLodyError('SESSION_ARCHIVED', 'Session is archived.', false),
                 }
-              : machineState !== 'offline'
+              : machineState !== 'offline' || machineHostTypes.get(session.machineId) === 'cloud'
                 ? { chat: 'allowed' as const }
                 : {
                     chat: 'temporarily_blocked' as const,
@@ -3678,6 +3696,177 @@ const recordChainDepthRejection = async (
   }
 };
 
+const snapshotSettledSessionTitle = (title?: string): string | undefined => {
+  const trimmed = title?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > 200 ? trimmed.slice(0, 200) : trimmed;
+};
+
+const mergeSettledNoticeTargets = (
+  existing: readonly SessionSettledTarget[],
+  incoming: readonly SessionSettledTarget[]
+): SessionSettledTarget[] => {
+  const merged = existing.map((item) => ({ ...item }));
+  const indexById = new Map<SessionId, number>();
+  for (let i = 0; i < merged.length; i += 1) {
+    indexById.set(merged[i]!.sessionId, i);
+  }
+  for (const next of incoming) {
+    const existingIndex = indexById.get(next.sessionId);
+    if (existingIndex !== undefined) {
+      merged[existingIndex] = { ...merged[existingIndex], ...next };
+    } else if (merged.length < MAX_SESSION_SETTLED_TARGETS) {
+      indexById.set(next.sessionId, merged.length);
+      merged.push({ ...next });
+    }
+  }
+  return merged;
+};
+
+const recordSessionSettledHistory = async (params: {
+  manager: LoroDocumentManager;
+  callingSessionId: SessionId;
+  sourceTurnId: string;
+  targets: readonly {
+    sessionId: SessionId;
+    settledAt: number;
+    deferred: boolean;
+    meta: SessionMeta;
+  }[];
+}): Promise<void> => {
+  const { manager, callingSessionId, sourceTurnId, targets } = params;
+  if (targets.length === 0) return;
+
+  const timestamp = new Date(getServerNow()).toISOString();
+  const callingDocMeta = (await manager.repo.getDocMeta(getSessionRoomId(callingSessionId)))
+    ?.meta as SessionMeta | undefined;
+  const callingTitle = snapshotSettledSessionTitle(callingDocMeta?.title);
+  const incomingTargets: SessionSettledTarget[] = targets.map((target) => {
+    const title = snapshotSettledSessionTitle(target.meta.title);
+    return {
+      sessionId: target.sessionId,
+      ...(title ? { title } : {}),
+      settledAt: target.settledAt,
+      ...(target.deferred ? { deferred: true } : {}),
+    };
+  });
+
+  try {
+    const callingDoc = await manager.getOrCreateSessionDoc(callingSessionId);
+    const callingBackend = await createSessionBackend(callingDoc, callingDocMeta);
+    const baseId = `session-settled:${callingSessionId}:${sourceTurnId}`;
+    let turnId = baseId;
+    let mergedTargets = incomingTargets.slice(0, MAX_SESSION_SETTLED_TARGETS);
+    let existingTimestamp: string | undefined;
+
+    const count = await callingBackend.readHistoryCount();
+    let coalescedWithTail = false;
+    if (count > 0) {
+      const [tailRow] = await callingBackend.readHistoryDirectory(count - 1, count);
+      if (
+        tailRow?.state === 'ready' &&
+        tailRow.scalars?.role === 'system' &&
+        typeof tailRow.turnId === 'string' &&
+        (tailRow.turnId === baseId || tailRow.turnId.startsWith(`${baseId}:`))
+      ) {
+        const tailRead = await callingBackend.history.readTurn(tailRow.turnId);
+        if (tailRead.state === 'ready' && tailRead.turn.items?.length === 1) {
+          const item = tailRead.turn.items[0] as {
+            type?: unknown;
+            name?: unknown;
+            meta?: unknown;
+          } | null;
+          if (item?.type === 'system_notice' && item.name === 'session_settled') {
+            const parsedMeta = SessionSettledMetaSchema.safeParse(item.meta);
+            if (
+              parsedMeta.success &&
+              !parsedMeta.data.sourceSession &&
+              parsedMeta.data.sourceTurnId === sourceTurnId
+            ) {
+              turnId = tailRow.turnId;
+              existingTimestamp = tailRead.turn.timestamp;
+              mergedTargets = mergeSettledNoticeTargets(parsedMeta.data.targets, incomingTargets);
+              coalescedWithTail = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (!coalescedWithTail) {
+      const existingBase = await callingBackend.history.readTurn(baseId);
+      if (existingBase.state !== 'missing') {
+        turnId = `${baseId}:${randomUUID().slice(0, 8)}`;
+      }
+    }
+
+    await callingBackend.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: {
+        id: turnId,
+        role: 'system',
+        timestamp: existingTimestamp ?? timestamp,
+        read: true,
+        fileDiff: [],
+        finished: true,
+        items: [
+          {
+            type: 'system_notice',
+            name: 'session_settled',
+            meta: {
+              targets: mergedTargets,
+              sourceTurnId,
+            },
+          },
+        ],
+      },
+    });
+  } catch (error) {
+    getLogger('mcp').debug(
+      `[mcp] Settled notice for calling session ${callingSessionId} not written: ${formatMcpErrorMessage(error)}`
+    );
+  }
+
+  for (let index = 0; index < targets.length; index += 1) {
+    const target = targets[index]!;
+    if (target.sessionId === callingSessionId) continue;
+    const targetEntry = incomingTargets[index]!;
+    try {
+      const targetDoc = await manager.getOrCreateSessionDoc(target.sessionId);
+      const targetBackend = await createSessionBackend(targetDoc, target.meta);
+      await targetBackend.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: `session-settled-by:${callingSessionId}:${sourceTurnId}`,
+          role: 'system',
+          timestamp,
+          read: true,
+          fileDiff: [],
+          finished: true,
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [targetEntry],
+                sourceSession: {
+                  sessionId: callingSessionId,
+                  ...(callingTitle ? { title: callingTitle } : {}),
+                },
+                sourceTurnId,
+              },
+            },
+          ],
+        },
+      });
+    } catch (error) {
+      getLogger('mcp').debug(
+        `[mcp] Settled notice for target session ${target.sessionId} not written: ${formatMcpErrorMessage(error)}`
+      );
+    }
+  }
+};
+
 const resolveInvokingTurnContext = async (
   session: SessionMeta,
   manager: LoroDocumentManager,
@@ -3768,14 +3957,30 @@ const makeMachineLivenessLookupForMcp = (
  * later against its own deadline if it really is down, which is a truthful slow
  * failure instead of a fast wrong one.
  */
-const assertMachineNotOfflineForSingleCommand = async (
-  manager: LoroDocumentManager,
-  machineId: MachineId,
-  ctx: ReturnType<typeof getSessionContext>
-): Promise<void> => {
-  if ((await makeMachineLivenessLookupForMcp(manager, ctx)(machineId)) === 'offline') {
-    throw new MachineOfflineError({ machineId });
+const assertMachineNotOfflineForSingleCommand = async (args: {
+  auth: AuthContext;
+  workspaceId: WorkspaceId;
+  manager: LoroDocumentManager;
+  machineId: MachineId;
+  ctx: ReturnType<typeof getSessionContext>;
+  requesterUserId: string;
+  localProjectId?: string;
+  memo?: CloudMachineWakeMemo;
+}): Promise<void> => {
+  if (args.machineId === (args.ctx.machineId as MachineId)) {
+    return;
   }
+  await ensureTargetMachineNotOffline({
+    auth: args.auth,
+    workspaceId: args.workspaceId,
+    machineId: args.machineId,
+    manager: args.manager,
+    wakeCloudMachine: {
+      requesterUserId: args.requesterUserId,
+      ...(args.localProjectId ? { localProjectId: args.localProjectId } : {}),
+      ...(args.memo ? { memo: args.memo } : {}),
+    },
+  });
 };
 
 const operationDeadline = (deadlineSeconds: number | undefined) => {
@@ -4066,7 +4271,10 @@ const buildSessionCreateOptions = async (
       workspaceId,
       input.machineId !== undefined
         ? allMachines
-        : allMachines.filter((machine) => machineLivenessOf(machine.id) !== 'offline'),
+        : allMachines.filter(
+            (machine) =>
+              machineLivenessOf(machine.id) !== 'offline' || getMachineHostType(machine) === 'cloud'
+          ),
       delegatedRequester
     );
     const machines = selectMachineMetasForOptions(authorizedMachines, input.machineId);
@@ -4408,6 +4616,11 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       }
     }
     let targetMachineId = (resolved.input.machineId ?? currentSession.machineId) as MachineId;
+    const initialTargetMachineId = targetMachineId;
+    let resolvedLocalProjectId =
+      resolved.input.workContext?.kind === 'local'
+        ? resolved.input.workContext.projectId
+        : undefined;
     await ensureWorkspaceMetaSyncedForTargets({
       metaSynced,
       auth,
@@ -4417,11 +4630,46 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       targetMachineIds: [targetMachineId],
       reason: `mcp.session_create:${ctx.sessionId}:operation`,
     });
-    await assertMachineNotOfflineForSingleCommand(manager, targetMachineId, ctx);
+    const assertSingleCreateMachineAvailable = async (
+      targetMachine: MachineId,
+      localProjectId?: string
+    ): Promise<void> => {
+      try {
+        await assertMachineNotOfflineForSingleCommand({
+          auth,
+          workspaceId: workspace.id as WorkspaceId,
+          manager,
+          machineId: targetMachine,
+          ctx,
+          requesterUserId: invoking.identity.userId,
+          ...(localProjectId ? { localProjectId } : {}),
+        });
+      } catch (error) {
+        if (
+          error instanceof MachineOfflineError ||
+          error instanceof LocalDaemonAvailabilityError ||
+          error instanceof WorkspaceSyncUnavailableError ||
+          error instanceof MachineFlockReadUnavailableError
+        ) {
+          throw error;
+        }
+        const machineAccessError = toMachineAccessMcpError(error);
+        if (machineAccessError) {
+          throw new LodyOperationStoreError(
+            machineAccessError.code,
+            machineAccessError.message,
+            machineAccessError.retryable
+          );
+        }
+        throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
+      }
+    };
+    await assertSingleCreateMachineAvailable(targetMachineId, resolvedLocalProjectId);
     const createOptions = buildMcpCreateOptions(resolved.input, ctx);
     bindMcpCreateContext(createOptions, invoking.identity, currentSession);
     bindAgentRoleCreateOptions(createOptions, resolved.role);
     createOptions.workspaceMetaPrewriteSatisfied = true;
+    createOptions.cloudMachineWakeSatisfied = true;
     let effectiveDispatchConfig: ResolvedTurnDispatchConfig;
     let targetsChanged = false;
     try {
@@ -4435,6 +4683,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         onResolvedTargets: (targets) => {
           targetsChanged = applyValidatedCreateTargets(resolved, targets, createOptions);
           targetMachineId = targets.machineId;
+          resolvedLocalProjectId = targets.localProjectId ?? resolvedLocalProjectId;
         },
       });
     } catch (error) {
@@ -4464,6 +4713,11 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     }
     if (targetsChanged) {
       canonicalCommand = buildResolvedMcpCreateCanonicalCommand(resolved, args.deadlineSeconds);
+    }
+    if (targetMachineId !== initialTargetMachineId) {
+      createOptions.cloudMachineWakeSatisfied = false;
+      await assertSingleCreateMachineAvailable(targetMachineId, resolvedLocalProjectId);
+      createOptions.cloudMachineWakeSatisfied = true;
     }
     const preallocatedSessionId = randomUUID() as SessionId;
     const preallocatedUserTurnId = randomUUID();
@@ -5187,7 +5441,12 @@ const withdrawQueuedSessionInputForMcp = async (
   )
     return unsupported('Update the target machine daemon to withdraw queued inputs');
   const response = await withMachineRpcClient(
-    { auth, workspaceId: getMcpWorkspaceId(getSessionContext()), machineId: session.machineId },
+    {
+      auth,
+      workspaceId: getMcpWorkspaceId(getSessionContext()),
+      control: { session, manager },
+      machineId: session.machineId,
+    },
     async (client) =>
       await client.requestSessionWithdrawInput({
         sessionId: session.id,
@@ -5423,7 +5682,7 @@ const startSessionCreateManyOperation = async (
       ),
       reason: `mcp.session_create_many:${ctx.sessionId}`,
     });
-    const machineLiveness = makeMachineLivenessLookupForMcp(manager, ctx);
+    const wakeMemo: CloudMachineWakeMemo = new Map();
     const validatedItems = await mapWithConcurrency(
       expanded,
       5,
@@ -5480,18 +5739,27 @@ const startSessionCreateManyOperation = async (
             dispatchConfig: null,
           };
         }
-        const targetMachineId = (resolved.input.machineId ?? requester.machineId) as MachineId;
-        if ((await machineLiveness(targetMachineId)) === 'offline') {
-          const offline = new MachineOfflineError({ machineId: targetMachineId }).toLodyError();
-          return {
-            operationItem: batchFailure(offline.code, offline.message, offline.retryable, label),
-            dispatchConfig: null,
-          };
-        }
+        const initialTargetMachineId = (resolved.input.machineId ??
+          requester.machineId) as MachineId;
+        let targetMachineId = initialTargetMachineId;
+        let resolvedLocalProjectId =
+          resolved.input.workContext?.kind === 'local'
+            ? resolved.input.workContext.projectId
+            : undefined;
         const options = buildMcpCreateOptions(resolved.input, ctx);
         bindMcpCreateContext(options, invoking.identity, requester);
         bindAgentRoleCreateOptions(options, resolved.role);
         try {
+          await assertMachineNotOfflineForSingleCommand({
+            auth,
+            workspaceId: workspace.id as WorkspaceId,
+            manager,
+            machineId: targetMachineId,
+            ctx,
+            requesterUserId: invoking.identity.userId,
+            ...(resolvedLocalProjectId ? { localProjectId: resolvedLocalProjectId } : {}),
+            memo: wakeMemo,
+          });
           const effectiveDispatchConfig = await validateSessionCreateOptions({
             auth,
             workspace,
@@ -5501,13 +5769,34 @@ const startSessionCreateManyOperation = async (
             skipMachineAvailabilityCheck: true,
             onResolvedTargets: (targets) => {
               applyValidatedCreateTargets(resolved, targets, options);
+              targetMachineId = targets.machineId;
+              resolvedLocalProjectId = targets.localProjectId ?? resolvedLocalProjectId;
             },
           });
+          if (targetMachineId !== initialTargetMachineId) {
+            await assertMachineNotOfflineForSingleCommand({
+              auth,
+              workspaceId: workspace.id as WorkspaceId,
+              manager,
+              machineId: targetMachineId,
+              ctx,
+              requesterUserId: invoking.identity.userId,
+              ...(resolvedLocalProjectId ? { localProjectId: resolvedLocalProjectId } : {}),
+              memo: wakeMemo,
+            });
+          }
           return {
             operationItem: activeOperationItem(randomUUID() as SessionId, randomUUID(), label),
             dispatchConfig: effectiveDispatchConfig,
           };
         } catch (error) {
+          if (error instanceof MachineOfflineError) {
+            const offline = error.toLodyError();
+            return {
+              operationItem: batchFailure(offline.code, offline.message, offline.retryable, label),
+              dispatchConfig: null,
+            };
+          }
           if (
             error instanceof WorkspaceSyncUnavailableError ||
             error instanceof MachineFlockReadUnavailableError
@@ -5622,6 +5911,7 @@ const startSessionCreateManyOperation = async (
           options.chainDepth = invoking.chainDepth + 1;
           options.bypassSessionQuota = shouldBypassSessionQuota('session_create_many');
           options.workspaceMetaPrewriteSatisfied = true;
+          options.cloudMachineWakeSatisfied = true;
           const result = await createSessionResult(
             auth,
             workspace,
@@ -5800,6 +6090,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
       throw reverseChatError();
     }
     const validatedTargets: Array<SessionMeta | undefined> = new Array(expanded.length);
+    const wakeMemo: CloudMachineWakeMemo = new Map();
     const initialItems = await mapWithConcurrency(
       expanded,
       5,
@@ -5842,6 +6133,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               sessionId: target.id,
               delegatedRequester: toDelegatedSessionRequester(invoking.identity),
               workspaceMetaPrewriteSatisfied: metaSynced,
+              wakeMemo,
             })) ?? target;
         } catch (error) {
           if (error instanceof WorkspaceSyncUnavailableError) {
@@ -7479,7 +7771,17 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       try {
         return await withMcpSessionManagementContext(
           'mcp.session_settle',
-          async ({ auth, workspace, manager, delegatedRequester, sessionResolver, reason }) => {
+          async ({
+            ctx,
+            auth,
+            workspace,
+            manager,
+            identity,
+            delegatedRequester,
+            sessionResolver,
+            reason,
+          }) => {
+            const callingSessionId = ctx.sessionId as SessionId;
             const seenResolvedIds = new Set<SessionId>();
             const settleOne = async (rawSessionId: string, deduplicate: boolean) => {
               const sessionId = (await sessionResolver.resolve(rawSessionId)) as SessionId;
@@ -7523,19 +7825,31 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
               );
               // Arm completion re-stamping before writing doc meta so a turn
               // finishing concurrently cannot race past settle and bounce to Focus.
-              (
-                getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host
-              )?.markTurnSettleOnCompletion?.(sessionId);
+              const host = getSessionCommandEnvironment()?.host ?? getDaemonWorkspace()?.host;
+              const deferred =
+                sessionId !== callingSessionId &&
+                typeof host?.readActiveTurnId?.(sessionId) === 'string';
+              host?.markTurnSettleOnCompletion?.(sessionId);
               await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
                 settledAt,
                 snoozedUntil: undefined,
               } satisfies Partial<SessionMeta>);
-              return { ok: true as const, sessionId, settledAt };
+              return { ok: true as const, sessionId, settledAt, meta, deferred };
             };
             if (args.sessionIds === undefined) {
               const result = await settleOne(args.sessionId ?? 'current', false);
               await ensureWorkspaceMetaSynced(manager, reason);
-              return jsonTextResult(result);
+              await recordSessionSettledHistory({
+                manager,
+                callingSessionId,
+                sourceTurnId: identity.sourceTurnId,
+                targets: [result],
+              });
+              return jsonTextResult({
+                ok: result.ok,
+                sessionId: result.sessionId,
+                settledAt: result.settledAt,
+              });
             }
             const items = await mapWithConcurrency(args.sessionIds, 1, async (rawId) => {
               try {
@@ -7544,10 +7858,25 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
                 return { ok: false as const, sessionId: rawId, error: normalizeMcpError(error) };
               }
             });
-            if (items.some((item) => item.ok)) {
+            const succeededTargets = items.filter(
+              (item): item is Extract<(typeof items)[number], { ok: true }> => item.ok
+            );
+            if (succeededTargets.length > 0) {
               await ensureWorkspaceMetaSynced(manager, reason);
+              await recordSessionSettledHistory({
+                manager,
+                callingSessionId,
+                sourceTurnId: identity.sourceTurnId,
+                targets: succeededTargets,
+              });
             }
-            return jsonTextResult({ items });
+            return jsonTextResult({
+              items: items.map((item) =>
+                item.ok
+                  ? { ok: true as const, sessionId: item.sessionId, settledAt: item.settledAt }
+                  : item
+              ),
+            });
           },
           { syncBeforeRead: true }
         );

@@ -224,11 +224,14 @@ export function buildVSCodePathLauncherFallbackUrl(
  * its folder and a folder that is already open comes forward instead of opening
  * a second window. Like Zed it gets no new-window flag.
  *
- * LaunchServices delivers a document to an app as an Apple Event, which a MyGo
- * app never reads, so `open -a See <path>` would open nothing. The shell
- * command See installs (**Settings → General → Shell Command**) is the entry
- * point; the bundle executable carries the same command line and covers a Mac
- * where only the app is installed.
+ * The shell command See installs (**Settings → General → Shell Command**) is a
+ * symlink to the app's main executable in the user's `~/.local/bin` (a
+ * `see.cmd` batch file on Windows). The executable picks CLI mode from its
+ * argv0 basename, so the shim must keep the name `see`; an alias, shell
+ * function or wrapper script invoking the binary directly bypasses CLI mode.
+ * That home-relative shim leaves no fixed bundle path to fall back to, so macOS
+ * falls back to LaunchServices: `open -a See <path>` hands the path to the
+ * installed app as a document open event.
  */
 function buildSeePathLauncherInput(
   targetPath: string,
@@ -243,7 +246,7 @@ function buildSeePathLauncherInput(
   return {
     ...base,
     command: open('see'),
-    fallbackCommands: [open('/Applications/See.app/Contents/MacOS/See')],
+    fallbackCommands: [{ command: '/usr/bin/open', args: ['-a', 'See', targetPath] }],
   };
 }
 

@@ -67,7 +67,7 @@ import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
 import type { PrCommitSelection } from '@/lib/github-pr-diff';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { usePrLinkInterceptor } from '@/components/ai-gui/pr-link-context';
 
 /** The tab's own width, not the window's: the PR tab lives in a resizable side panel. */
@@ -745,14 +745,15 @@ function GitHubLink({
 
 /** A branch name that copies itself; `role` names which end of the PR it is. */
 function BranchChip({ role, value }: { role: 'base' | 'head'; value: string }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
-  const handleCopy = useCallback(() => {
+  const handleCopy = useCallback(async () => {
     if (!value) return;
-    void copyTextToClipboard(value);
+    if (!(await writeTextToClipboard(value))) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
-  }, [value]);
+  }, [writeTextToClipboard, value]);
   const roleLabel =
     role === 'base' ? t('sessions.prTab.base', 'Base') : t('sessions.prTab.head', 'Head');
   const copyLabel = `${roleLabel} · ${t('sessions.prTab.copyBranch', 'Copy branch name')}`;
@@ -1213,10 +1214,10 @@ function isPrBusy(
 ): boolean {
   return Boolean(
     p.isMerging ||
-      p.isUpdatingMergeQueue ||
-      p.isUpdatingState ||
-      p.isMarkingReady ||
-      p.isDeletingBranch
+    p.isUpdatingMergeQueue ||
+    p.isUpdatingState ||
+    p.isMarkingReady ||
+    p.isDeletingBranch
   );
 }
 
@@ -1765,10 +1766,7 @@ function mergeVerdict(
       const position = pr.mergeQueue?.entry?.position;
       const stateDetail = mergeQueueEntryStateDetail(pr.mergeQueue?.entry?.state ?? null, t);
       return {
-        mark: markOf(
-          GitMerge,
-          pr.mergeQueue?.entry?.state === 'UNMERGEABLE' ? 'danger' : 'merged'
-        ),
+        mark: markOf(GitMerge, pr.mergeQueue?.entry?.state === 'UNMERGEABLE' ? 'danger' : 'merged'),
         title:
           position != null
             ? t('sessions.prTab.verdictQueuedPosition', 'Queued to merge (#{{position}})', {

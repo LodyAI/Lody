@@ -2,10 +2,7 @@ import { LocalMachineRpcRequestSchema } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod } from '../src/e2ee-rpc';
 import { pluginInspectionSchema, pluginRpcResultSchema } from '../src/plugins/machine-rpc';
 import { describe, it, expect } from 'vitest';
-import {
-  normalizePluginAuthor,
-  pluginManifestSchema,
-} from '../src/plugins/manifest-schema';
+import { normalizePluginAuthor, pluginManifestSchema } from '../src/plugins/manifest-schema';
 const manifest = {
   id: 'sample',
   sdk: '^1.0.0' as const,
@@ -130,5 +127,53 @@ describe('plugin wire boundaries', () => {
       }).success
     ).toBe(false);
     expect(pluginManifestSchema.safeParse({ ...manifest, stage: 'alpha' }).success).toBe(false);
+  });
+
+  it('accepts theme paint tokens and refuses theme stylesheets or unknown token names', () => {
+    const theme = {
+      id: 'classic',
+      label: 'Classic',
+      appearance: 'light' as const,
+      seed: { bg: '#fff', fg: '#111', accent: '#2f7de0' },
+      tokens: {
+        fontSans: 'sans-serif',
+        geometry: { buttonRadiusSmall: '999px' },
+        paint: {
+          buttonPrimaryBackground: '#2f7de0',
+          buttonPrimarySheen: 'linear-gradient(#fff, #2f7de0)',
+          popupShadow: '0 0 0 1px #999',
+        },
+      },
+    };
+    expect(pluginManifestSchema.safeParse({ ...manifest, themes: [theme] }).success).toBe(true);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        themes: [{ ...theme, styles: ['aqua.css'] }],
+      }).success
+    ).toBe(false);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        themes: [{ ...theme, tokens: { ...theme.tokens, radius: '12px' } }],
+      }).success
+    ).toBe(false);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        themes: [
+          {
+            ...theme,
+            tokens: { ...theme.tokens, paint: { buttonPrimaryBackground: '#fff', unknown: 'x' } },
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        themes: [{ ...theme, tokens: { ...theme.tokens, geometry: { buttonRadiusSmall: 12 } } }],
+      }).success
+    ).toBe(false);
   });
 });

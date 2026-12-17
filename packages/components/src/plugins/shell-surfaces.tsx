@@ -25,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import {
   ClientHostProvider,
   type ClientHostBindings,
+  type FileEditorProps,
   type SidebarItemProps,
   type SessionSummary,
   type WorkspaceRef,
@@ -492,6 +493,20 @@ export function PluginInstallationSettings({
       </div>
     </section>
   ));
+}
+
+export function usePluginFileEditor(session: FileEditorProps['session'] | undefined, path: string) {
+  const name = path.toLowerCase();
+  const slot = useSyncExternalStore(subscribe, snapshot, snapshot).find(
+    (s) =>
+      s.kind === 'fileEditor' &&
+      s.workspaceId === session?.workspaceId &&
+      (!s.machineId || s.machineId === session?.machineId) &&
+      name.endsWith(s.id)
+  );
+  if (!slot || !session) return undefined;
+  return (props: Omit<FileEditorProps, 'session' | 'path'>, onCrash?: () => void) =>
+    slot.render({ session, path, ...props }, onCrash);
 }
 
 export function usePluginSlot(

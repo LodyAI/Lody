@@ -1,13 +1,4 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { isDomElement } from '@lody/ui/dom-realm';
 import { installFocusModality, reapplyFocusModality } from '@lody/ui/focus-modality';
 import { ModalContainerProvider, PopupContainerProvider } from '@lody/ui/popup-container';
@@ -16,27 +7,22 @@ import { ElectronFullscreenContext } from '@/lib/electron';
 import { onIpcEvent } from '@/lib/electron-ipc-client';
 import { installResizeObserverLoopErrorHandler } from '@/lib/resize-observer';
 
-type PopupWindowHost =
-  | { readonly host: 'electron'; readonly windowName: string }
-  | { readonly host: 'browser' };
-
-export type PopupWindowTarget = PopupWindowHost & { readonly popup: Window };
-
-export type PopupWindowContextValue = PopupWindowHost & {
-  readonly ownerWindow: Window;
-  readonly ownerDocument: Document;
-};
+import {
+  createWindowClipboard,
+  PopupWindowContext,
+  type PopupWindowContextValue,
+  type PopupWindowTarget,
+} from './popup-window-context';
+export {
+  useOwnerDocument,
+  usePopupWindow,
+  type PopupWindowTarget,
+  type PopupWindowContextValue,
+} from './popup-window-context';
 
 type RealmWindow = Window & {
   readonly CSSStyleSheet?: typeof CSSStyleSheet;
 };
-
-const PopupWindowContext = createContext<PopupWindowContextValue | null>(null);
-
-export const usePopupWindow = (): PopupWindowContextValue | null => useContext(PopupWindowContext);
-
-export const useOwnerDocument = (): Document | null =>
-  usePopupWindow()?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
 
 const MIRRORED_STYLE_ATTR = 'data-lody-mirrored-style';
 const SCOPED_STYLE_ID_ATTR = 'data-lody-style-id';
@@ -176,7 +162,12 @@ function subscribeSourceDocumentMirror(
         observer.observe(
           node,
           node.tagName === 'STYLE'
-            ? { childList: true, characterData: true, attributes: true, attributeFilter: ['media', 'disabled'] }
+            ? {
+                childList: true,
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['media', 'disabled'],
+              }
             : { attributes: true, attributeFilter: ['href', 'rel', 'media', 'disabled'] }
         );
         observedBodyNodes.set(node, observer);
@@ -518,13 +509,12 @@ export function PopupWindowShell({
     [popup]
   );
 
-  const contextValue = useMemo<PopupWindowContextValue>(
-    () =>
-      electronWindowName
-        ? { host: 'electron', windowName: electronWindowName, ownerWindow: popup, ownerDocument }
-        : { host: 'browser', ownerWindow: popup, ownerDocument },
-    [electronWindowName, ownerDocument, popup]
-  );
+  const contextValue = useMemo<PopupWindowContextValue>(() => {
+    const owner = { ownerWindow: popup, ownerDocument, clipboard: createWindowClipboard(popup) };
+    return electronWindowName
+      ? { host: 'electron', windowName: electronWindowName, ...owner }
+      : { host: 'browser', ...owner };
+  }, [electronWindowName, ownerDocument, popup]);
 
   return (
     <ElectronFullscreenContext.Provider value={fullscreen}>

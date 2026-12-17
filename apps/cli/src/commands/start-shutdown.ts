@@ -40,16 +40,19 @@ export function getExitCodeForSignal(signal?: NodeJS.Signals): number {
   return signal ? (SIGNAL_EXIT_CODES[signal] ?? 1) : 0;
 }
 
+const getGracefulExitCodeForSignal = (signal?: NodeJS.Signals): number =>
+  signal === 'SIGTERM' ? 0 : getExitCodeForSignal(signal);
+
 const normalizeShutdownRequest = (
   request?: StartShutdownRequest
 ): { signal?: NodeJS.Signals; exitCode: number; reason?: string } => {
   if (typeof request === 'string') {
-    return { signal: request, exitCode: getExitCodeForSignal(request) };
+    return { signal: request, exitCode: getGracefulExitCodeForSignal(request) };
   }
   const signal = request?.signal;
   return {
     signal,
-    exitCode: request?.exitCode ?? getExitCodeForSignal(signal),
+    exitCode: request?.exitCode ?? getGracefulExitCodeForSignal(signal),
     reason: request?.reason,
   };
 };

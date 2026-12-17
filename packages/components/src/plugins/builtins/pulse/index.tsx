@@ -304,7 +304,7 @@ export default defineClientPlugin((lody) => {
     Component: PulseScreen,
   });
 
-  lody.sidebar.footerItems.add({
+  lody.sidebar.headerItems.add({
     id: 'pulse-sidebar-entry',
     Component: PulseSidebarEntry,
   });

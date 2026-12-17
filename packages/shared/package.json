@@ -177,6 +177,7 @@
       "types": "./src/plugins/instabox.ts",
       "import": "./src/plugins/instabox.ts"
     },
+    "./code-collab": "./src/code-collab.ts",
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"
@@ -248,10 +249,6 @@
     "./native-legacy-backlog": {
       "types": "./src/native-legacy-backlog.ts",
       "import": "./src/native-legacy-backlog.ts"
-    },
-    "./session-visibility": {
-      "types": "./src/session-visibility.ts",
-      "import": "./src/session-visibility.ts"
     },
     "./native-workspace-meta-ipc": {
       "types": "./src/native-workspace-meta-ipc.ts",

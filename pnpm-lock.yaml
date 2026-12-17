@@ -287,9 +287,6 @@ importers:
       '@effect/platform-node-shared':
         specifier: 'catalog:'
         version: 4.0.2(effect@4.0.2)
-      '@lody/plugin-sdk':
-        specifier: workspace:^
-        version: link:../../packages/plugin-sdk
       '@loro-dev/loro-repo-engine':
         specifier: 'catalog:'
         version: 0.2.0-next.11
@@ -369,6 +366,9 @@ importers:
       '@lody/platform':
         specifier: workspace:*
         version: link:../../packages/platform
+      '@lody/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
       '@lody/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -693,6 +693,9 @@ importers:
       react-dom:
         specifier: 'catalog:'
         version: 19.2.0(react@19.2.0)
+      tldts:
+        specifier: 6.1.86
+        version: 6.1.86
       zod:
         specifier: 4.6.7
         version: 4.6.7

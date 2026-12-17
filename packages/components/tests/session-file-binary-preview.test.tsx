@@ -5,13 +5,28 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionFileBinaryPreview } from '../src/components/sessions/session-file-binary-preview';
-import { XlsxSheetBar } from '../src/components/sessions/session-file-xlsx-renderer';
+import { PopupWindowShell } from '../src/lib/popup-window-portal';
+import {
+  SessionFileXlsxRenderer,
+  XlsxSheetBar,
+} from '../src/components/sessions/session-file-xlsx-renderer';
 import Papa from 'papaparse';
 import { readXlsxSelectionClipboard } from '../src/components/sessions/session-file-xlsx-clipboard';
 import { createSpreadsheetClipboard } from '../src/components/sessions/session-file-spreadsheet-clipboard';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
+
+const worksheet = vi.hoisted(() => vi.fn());
+vi.mock('@extend-ai/react-xlsx', () => ({
+  setWasmSource: () => {},
+  useXlsxViewerController: worksheet,
+  XlsxViewer: () => (
+    <div role="grid">
+      <div role="gridcell" tabIndex={0} />
+    </div>
+  ),
+}));
 
 describe('spreadsheet clipboard', () => {
   it('preserves rectangular values in text and HTML without interpreting cell markup', () => {
@@ -75,6 +90,67 @@ describe('worker-backed XLSX clipboard', () => {
         ],
       },
     ],
+  });
+
+  it('copies a detached grid selection as text and HTML on Ctrl+C', async ({ onTestFinished }) => {
+    const frame = document.createElement('iframe');
+    document.body.appendChild(frame);
+    onTestFinished(() => frame.remove());
+    const popup = frame.contentDocument!.defaultView!;
+    const formats = new Map<string, string>();
+    const written = Promise.withResolvers<void>();
+    class SheetItem {
+      constructor(readonly data: Record<string, Promise<Blob>>) {}
+    }
+    Object.defineProperty(popup, 'ClipboardItem', { value: SheetItem });
+    Object.defineProperty(popup.navigator, 'clipboard', {
+      value: {
+        write: async ([item]: SheetItem[]) => {
+          for (const [type, value] of Object.entries(item.data)) {
+            const reader = new popup.FileReader();
+            const text = new Promise<string>((resolve, reject) => {
+              reader.onload = () => resolve(String(reader.result));
+              reader.onerror = () => reject(reader.error);
+            });
+            reader.readAsText(await value);
+            formats.set(type, await text);
+          }
+          written.resolve();
+        },
+      },
+    });
+    worksheet.mockReturnValue({ ...controller(), tabs: [] });
+    const root = createRoot(popup.document.body);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    onTestFinished(() => {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+      worksheet.mockReset();
+    });
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <PopupWindowShell title="Workbook" target={{ host: 'browser', popup }}>
+            <SessionFileXlsxRenderer buffer={new ArrayBuffer(0)} path="report.xlsx" />
+          </PopupWindowShell>,
+          testI18n
+        )
+      )
+    );
+    const cell = popup.document.querySelector('[role="gridcell"]')!;
+    await act(async () => {
+      const key = new popup.KeyboardEvent('keydown', {
+        key: 'c',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      cell.dispatchEvent(key);
+      expect(key.defaultPrevented).toBe(true);
+      await written.promise;
+    });
+    expect(formats.get('text/plain')).toContain('R&D\t\t125,000.00');
+    expect(formats.get('text/html')).toContain('R&amp;D</td>');
   });
 
   it('copies formatted and cached formula values with rectangular blanks from a worker', async () => {

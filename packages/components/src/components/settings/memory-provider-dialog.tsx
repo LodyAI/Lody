@@ -378,7 +378,6 @@ export function MemoryProviderDialog({
   onClose,
   onRefresh,
   save,
-  centerOn,
 }: {
   machineId: MachineId;
   controllers: readonly MemoryProviderController[];
@@ -389,7 +388,6 @@ export function MemoryProviderDialog({
   onClose: () => void;
   onRefresh: () => void;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
-  centerOn?: HTMLElement | null;
 }) {
   const { t } = useTranslation();
   const isNarrow = useNarrowDialogLayout();
@@ -425,7 +423,6 @@ export function MemoryProviderDialog({
       <Dialog.Content
         data-testid="memory-provider-dialog"
         data-machine-id={machineId}
-        centerOn={centerOn}
         closeButton={false}
         style={isNarrow ? PANEL_STYLE_NARROW : PANEL_STYLE}
       >

@@ -39,6 +39,14 @@ import {
   useSessionPendingMessages,
 } from '../src/components/chat/session-pending-messages';
 import type { SessionAttachmentDraft } from '../src/lib/session-attachment-draft';
+import { preparedDraftInput, snapshotAttachmentDrafts } from '../src/lib/session-attachment-draft';
+import {
+  extractPendingSendComposerDraft,
+  mergeRestoredTextAndMentions,
+  revokeRestoredDraftPreviews,
+} from '../src/lib/pending-send-draft-restore';
+import { getDroppedFileLocalPath } from '../src/lib/dropped-local-path';
+import { formatAttachmentMentionToken } from '../src/components/mentions/mention-attachment-source';
 import {
   createPendingSessionSends,
   type PendingSessionSend,
@@ -551,5 +559,262 @@ describe('SessionPendingMessages', () => {
     await act(async () => root.unmount());
     container.remove();
     pendingSends.dispose();
+  });
+
+  it('offers Edit on failed pending messages and omits it while uploading', async () => {
+    await initI18n('en');
+    URL.createObjectURL = () => 'blob:pending-edit';
+    URL.revokeObjectURL = () => {};
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const edits: string[] = [];
+    const uploadingRecord = record({
+      attachments: [{ ...readyImage, ready: undefined, progress: 40 }],
+    });
+    const failedRecord = record({
+      error: REASON,
+      attachments: [
+        readyImage,
+        {
+          id: 'failed-image',
+          kind: 'image',
+          source: new Blob(['broken']),
+          name: 'broken.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+          error: REASON,
+          progress: 0,
+        },
+      ],
+    });
+    try {
+      await act(async () => {
+        root.render(
+          createElement(PendingMessageRow, {
+            record: uploadingRecord,
+            onRetry: () => {},
+            onEdit: () => edits.push(uploadingRecord.id),
+            onCancel: () => {},
+          })
+        );
+      });
+      expect(
+        Array.from(container.querySelectorAll('button')).map((btn) => btn.textContent)
+      ).toEqual(['Cancel send']);
+
+      await act(async () => {
+        root.render(
+          createElement(PendingMessageRow, {
+            record: failedRecord,
+            onRetry: () => {},
+            onEdit: () => edits.push(failedRecord.id),
+            onCancel: () => {},
+          })
+        );
+      });
+      const buttons = Array.from(container.querySelectorAll('button'));
+      expect(buttons.map((btn) => btn.textContent)).toEqual([
+        'Cancel send',
+        'Edit',
+        'Continue sending',
+      ]);
+      await act(async () => {
+        buttons[1]!.click();
+      });
+      expect(edits).toEqual(['pending-turn']);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('restores failed mixed image-text sends with inline chips, partial uploads, and exact attachment order', () => {
+    let nextUrl = 0;
+    const revoked: string[] = [];
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL() {
+          return `blob:restore-${++nextUrl}`;
+        }
+        static revokeObjectURL(url: string) {
+          revoked.push(url);
+        }
+      }
+    );
+    try {
+      const prompt =
+        'Compare [Image #1: first.png] with [Image #2: broken.png] and [File #3: notes.md]';
+      const firstStart = prompt.indexOf('[Image #1: first.png]');
+      const brokenStart = prompt.indexOf('[Image #2: broken.png]');
+      const fileStart = prompt.indexOf('[File #3: notes.md]');
+      const failedSend = record({
+        error: REASON,
+        entry: {
+          ...record().entry,
+          inputConfig: {
+            prompt,
+            inputBlocks: [
+              {
+                type: 'text',
+                text: prompt,
+                spans: [
+                  {
+                    kind: 'attachment',
+                    label: 'first.png',
+                    target: '0',
+                    start: firstStart,
+                    end: firstStart + '[Image #1: first.png]'.length,
+                  },
+                  {
+                    kind: 'attachment',
+                    label: 'broken.png',
+                    target: '1',
+                    start: brokenStart,
+                    end: brokenStart + '[Image #2: broken.png]'.length,
+                  },
+                  {
+                    kind: 'attachment',
+                    label: 'notes.md',
+                    target: '2',
+                    start: fileStart,
+                    end: fileStart + '[File #3: notes.md]'.length,
+                  },
+                ],
+              },
+            ],
+          },
+        } as unknown as SessionHistory,
+        attachments: [
+          {
+            ...readyImage,
+            id: 'att-first',
+            name: 'first.png',
+          },
+          {
+            id: 'att-broken',
+            kind: 'image',
+            source: new Blob(['broken-bytes']),
+            localSourcePath: '/tmp/broken.png',
+            name: 'broken.png',
+            mimeType: 'image/png',
+            lastModified: 123,
+            error: REASON,
+            progress: 0,
+          },
+          {
+            ...readyFile,
+            id: 'att-notes',
+            name: 'notes.md',
+            ready: {
+              type: 'file',
+              fileId: 'uploaded-file',
+              fileName: 'notes.md',
+              mimeType: 'text/markdown',
+              sizeBytes: 5,
+              sha256: 'a'.repeat(64),
+              textPreview: true,
+              transport: 'r2',
+              uploadedAt: 1700000000000,
+            },
+          },
+        ],
+      });
+
+      const restored = extractPendingSendComposerDraft(failedSend, {
+        restoreInlineAttachments: true,
+      });
+
+      expect(restored.images).toHaveLength(2);
+      expect(restored.files).toHaveLength(1);
+      expect(restored.images[0]).toMatchObject({
+        localId: 'att-first',
+        source: 'restored',
+        status: 'uploaded',
+        uploaded: { imageId: 'uploaded', mimeType: 'image/png', sizeBytes: 16 },
+      });
+      expect(restored.images[1]).toMatchObject({
+        localId: 'att-broken',
+        source: 'restored',
+        status: 'failed',
+        error: REASON,
+      });
+      expect(getDroppedFileLocalPath(restored.images[1]!.file)).toBe('/tmp/broken.png');
+      expect(restored.files[0]).toMatchObject({
+        localId: 'att-notes',
+        source: 'restored',
+        status: 'uploaded',
+        uploaded: { fileId: 'uploaded-file', fileName: 'notes.md', sizeBytes: 5 },
+      });
+
+      expect(restored.text).toBe(
+        `Compare ${formatAttachmentMentionToken('first.png')} with ${formatAttachmentMentionToken('broken.png')} and ${formatAttachmentMentionToken('notes.md')}`
+      );
+      expect(restored.mentions).toEqual([
+        expect.objectContaining({ value: 'att-first', kind: 'attachment' }),
+        expect.objectContaining({ value: 'att-broken', kind: 'attachment' }),
+        expect.objectContaining({ value: 'att-notes', kind: 'attachment' }),
+      ]);
+
+      // Re-snapshotting keeps already-uploaded attachments in their exact order so
+      // inline span targets (0, 1, 2) still point to [first.png, broken.png, notes.md].
+      const reSnapshot = snapshotAttachmentDrafts(restored.images, restored.files);
+      expect(reSnapshot.map((item) => ({ id: item.id, hasReady: Boolean(item.ready) }))).toEqual([
+        { id: 'att-first', hasReady: true },
+        { id: 'att-broken', hasReady: false },
+        { id: 'att-notes', hasReady: true },
+      ]);
+      const finalizedBlocks = preparedDraftInput(
+        {
+          inputBlocks: [
+            { type: 'image', ...restored.images[0]!.uploaded! },
+            { type: 'file', ...restored.files[0]!.uploaded! },
+            { type: 'text', text: prompt },
+          ],
+        },
+        reSnapshot.map((item) =>
+          item.ready
+            ? item
+            : {
+                ...item,
+                ready: {
+                  type: 'image',
+                  imageId: 're-uploaded-broken',
+                  mimeType: 'image/png',
+                  sizeBytes: 12,
+                },
+              }
+        )
+      );
+      expect(
+        finalizedBlocks.map((block) =>
+          block.type === 'image' ? block.imageId : block.type === 'file' ? block.fileId : block.type
+        )
+      ).toEqual(['uploaded', 're-uploaded-broken', 'uploaded-file', 'text']);
+
+      // Removing the failed image leaves only uploaded attachments: fast path (no pending queue).
+      expect(snapshotAttachmentDrafts([restored.images[0]!], restored.files)).toEqual([]);
+
+      // Merging into a non-empty composer draft shifts existing mentions safely.
+      const merged = mergeRestoredTextAndMentions({
+        restoredText: restored.text,
+        restoredMentions: restored.mentions,
+        existingText: 'also check @app.ts',
+        existingMentions: [{ start: 11, end: 18, value: 'app.ts', kind: 'file' }],
+      });
+      expect(merged.text).toBe(`${restored.text}\n\nalso check @app.ts`);
+      expect(merged.mentions.at(-1)).toEqual({
+        start: restored.text.length + 2 + 11,
+        end: restored.text.length + 2 + 18,
+        value: 'app.ts',
+        kind: 'file',
+      });
+
+      revokeRestoredDraftPreviews(restored);
+      expect(revoked).toEqual(['blob:restore-1', 'blob:restore-2']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -269,6 +269,7 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // for this long. Firing here means the connection stalled; we reconnect. See
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
+export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -1505,6 +1506,12 @@ export function createLoroStreamsJsonStreamClient(options: {
       streamClientCache.delete(cacheKey);
       streamClientCache.set(cacheKey, client);
     } else {
+      const connectTimeoutMs =
+        options.timeout?.connectTimeoutMs ?? DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS;
+      const baseTimeout: Partial<TimeoutConfig> = {
+        ...options.timeout,
+        connectTimeoutMs,
+      };
       client = new StreamsClient({
         url,
         auth: options.auth
@@ -1520,11 +1527,10 @@ export function createLoroStreamsJsonStreamClient(options: {
         timeout:
           operation === 'append'
             ? {
-                ...options.timeout,
-                uploadTimeoutMs:
-                  options.timeout?.uploadTimeoutMs ?? options.timeout?.connectTimeoutMs ?? 10_000,
+                ...baseTimeout,
+                uploadTimeoutMs: options.timeout?.uploadTimeoutMs ?? connectTimeoutMs,
               }
-            : options.timeout,
+            : baseTimeout,
       });
       if (streamClientCache.size >= STREAM_CLIENT_CACHE_LIMIT) {
         const oldestKey = streamClientCache.keys().next().value;
@@ -3217,7 +3223,6 @@ export class LoroStreamsRpcResponseDispatcher {
     )
       return;
 
-    // The live stream is delivering responses; clear the starvation counter.
     this.liveModePolicy?.noteResponseReceived();
 
     const receivedAtMs = Date.now();
@@ -3413,6 +3418,8 @@ export class LoroStreamsMachineRpcClient {
       workspaceId: string;
       machineId: string;
       streamClient?: LoroStreamsJsonStreamClient;
+      /** Sign the final ordinary envelope. Proxying would replace the signed request id. */
+      signSessionControl?: (intent: string, requestId: string) => Promise<string>;
       /** Native-authorized encrypted read transport; ordinary Streams are never opened. */
       encryptedQuery?: (
         method: string,
@@ -4079,6 +4086,11 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionWithdrawInputResponse | null;
   }
 
+  get sessionSteerTimeoutMs(): number {
+    // Signed requests include cloud verification and a 15s adapter verdict.
+    return this.options.signSessionControl ? 30_000 : 5_000;
+  }
+
   async requestSessionSteer(options: {
     sessionId: string;
     expectedTurnId: string;
@@ -4090,7 +4102,7 @@ export class LoroStreamsMachineRpcClient {
   }): Promise<SessionSteerResponse | null> {
     return (await this.sendRequest({
       method: 'session/steer',
-      timeoutMs: options.timeoutMs ?? 5_000,
+      timeoutMs: options.timeoutMs ?? this.sessionSteerTimeoutMs,
       params: {
         sessionId: options.sessionId,
         expectedTurnId: options.expectedTurnId,
@@ -5623,7 +5635,13 @@ export class LoroStreamsMachineRpcClient {
             });
           return;
         }
-        if (this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
+        const sign = this.options.signSessionControl;
+        const signedControl =
+          sign &&
+          (request.method === 'session/cancel' ||
+            request.method === 'session/steer' ||
+            request.method === 'session/withdraw-input');
+        if (!signedControl && this.options.proxyCall && !cancellable && !hasProgressCallbacks) {
           const outcome = await this.options.proxyCall(request.method, request.params, timeoutMs);
           if (outcome !== 'fallback') {
             if (outcome && !this.stopped) {
@@ -5654,6 +5672,23 @@ export class LoroStreamsMachineRpcClient {
         }
         const streamClient = this.options.streamClient;
         if (!streamClient) throw new Error('RPC transport unavailable');
+        if (signedControl) {
+          const intent = JSON.stringify(request);
+          const requestToken = await sign(intent, requestId);
+          if (
+            this.stopped ||
+            Date.now() - startedAtMs >= timeoutMs ||
+            (this.options.now?.() ?? Date.now()) >= request.expiresAt
+          )
+            return;
+          await streamClient.appendJson(this.requestStreamId, {
+            ...envelope,
+            method: request.method,
+            params: { intent, requestToken },
+          });
+          this.responseDispatcher.markAppendFinished(requestId);
+          return;
+        }
         const retryDelays = TRANSIENT_APPEND_RETRY_METHODS.has(request.method)
           ? TRANSIENT_GATEWAY_RETRY_DELAYS_MS
           : [];

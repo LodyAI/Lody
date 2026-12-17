@@ -1,4 +1,7 @@
-import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import {
+  cliNodeExecutableRequiresElectronRunAsNode,
+  getCliNodeExecutable,
+} from '@/lib/managed-daemon-release';
 import {
   accessSync,
   constants,
@@ -8,7 +11,7 @@ import {
   statSync,
   unlinkSync,
 } from 'fs';
-import { writeIfChanged } from './shell-file-utils';
+import { buildWindowsNodeCmdLauncher, writeIfChanged } from './shell-file-utils';
 import path from 'path';
 import { createHash } from 'crypto';
 
@@ -21,7 +24,6 @@ import { ensureGitHubGitTransport, type GitTransportLogger } from './github-git-
 const GH_SHIM_POSIX_BASENAME = 'gh';
 const GH_SHIM_WINDOWS_BASENAME = 'gh.cmd';
 const REAL_GH_PATH_PLACEHOLDER = '__LODY_REAL_GH_PATH__';
-const NODE_EXEC_PATH_PLACEHOLDER = '__LODY_NODE_EXEC_PATH__';
 const BROKER_STATE_PATH_PLACEHOLDER = '__LODY_BROKER_STATE_PATH__';
 const MANAGED_TOKEN_MARKER_ENV = LODY_MANAGED_GH_TOKEN_SHA256_ENV;
 
@@ -99,6 +101,12 @@ const resolveExecutableFromPath = (name: string, excludedPath: string): string |
 
 const wrapperSourceTemplate = `#!/usr/bin/env node
 'use strict';
+
+// Strip ELECTRON_RUN_AS_NODE once the wrapper itself is running so native gh,
+// mise, hooks, and spawned editors never inherit it.
+for (const key of Object.keys(process.env)) {
+  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
+}
 
 const { spawn } = require('child_process');
 const crypto = require('crypto');
@@ -930,10 +938,6 @@ const main = async () => {
 main().catch((error) => { diagnostic('gh', 'failed', error); process.exitCode = 1; });
 `;
 
-const windowsLauncherSourceTemplate = `@echo off
-"${NODE_EXEC_PATH_PLACEHOLDER}" "%~dp0gh" %*
-`;
-
 // Only managed session PATHs include this directory. Ordinary local shells use
 // native gh, so missing session context never needs an authorization exception.
 const resolveBrokerStatePath = (statePath?: string): string =>
@@ -965,8 +969,6 @@ export const getGhShimHostPath = (brokerStateFilePath?: string): string =>
 const escapeForSingleQuotedString = (value: string): string =>
   value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
-const escapeForDoubleQuotedCmdString = (value: string): string => value.replace(/"/g, '""');
-
 const buildGhShimSource = (realGhPath: string | null, brokerStateFilePath?: string): string => {
   const escapedRealPath = realGhPath ? escapeForSingleQuotedString(realGhPath) : '';
   return wrapperSourceTemplate
@@ -977,9 +979,9 @@ const buildGhShimSource = (realGhPath: string | null, brokerStateFilePath?: stri
 };
 
 const buildWindowsLauncherSource = (): string =>
-  windowsLauncherSourceTemplate
-    .split(NODE_EXEC_PATH_PLACEHOLDER)
-    .join(escapeForDoubleQuotedCmdString(getCliNodeExecutable()));
+  buildWindowsNodeCmdLauncher(getCliNodeExecutable(), GH_SHIM_POSIX_BASENAME, {
+    electronRunAsNode: cliNodeExecutableRequiresElectronRunAsNode(),
+  });
 
 const resolveRealGhPath = (brokerStateFilePath?: string): string | null =>
   resolveExecutableFromPath('gh', getGhShimHostPath(brokerStateFilePath));

@@ -6,7 +6,7 @@
  */
 
 import http from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
@@ -67,9 +67,19 @@ import {
 import { assembleV2SessionPorts } from './v2-driver';
 import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
+  V2_LEGACY_DIFFS_META_KEY,
   projectEntityTransitionsToLegacyNotifications,
   toLegacyRequestPermission,
 } from './v2-legacy-compat';
+import { composeTestSessionDoc } from '../../../../tests/session-doc-fixture';
+import { handleACPUpdateMessage, type AcpAgentEditEvidence } from '../../../lib/acp/history';
+import {
+  mergePendingDiffStoreEvents,
+  pendingEventsFromAgentEditEvidenceBatch,
+} from '../../../lib/code-collab/code-collab-v2-diff-evidence';
+import { CodeCollabV2DiffStore } from '../../../lib/code-collab/code-collab-v2-diff-store';
+import { SessionDocument } from '../../../lib/loro/doc';
+import { createSessionBackend } from '../../../session/session-backend';
 
 const createSilentLogger = (): Logger => ({
   info: () => {},
@@ -1495,7 +1505,21 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     // the empty change placeholders) into a whole-file diff. The completed tool
     // result's exact details.oldText/newText is the only safe source.
     expect(legacyProjected).toHaveLength(1);
-    expect(legacyProjected[0]?.update).toMatchObject({ sessionUpdate: 'tool_call' });
+    expect(legacyProjected[0]?.update).toMatchObject({
+      sessionUpdate: 'tool_call',
+      _meta: {
+        [V2_LEGACY_DIFFS_META_KEY]: [
+          {
+            kind: 'git_patch',
+            patch: 'diff --git a/src/a.ts b/src/a.ts',
+            changes: [
+              { type: 'create', path: 'src/a.ts', newText: '' },
+              { type: 'modify', path: 'src/b.ts', oldText: '', newText: '' },
+            ],
+          },
+        ],
+      },
+    });
     expect(legacyProjected[0]?.update).not.toHaveProperty('content');
   });
 
@@ -1549,6 +1573,11 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         }),
       }),
     ]);
+    expect(
+      (projected[0]?.update as { _meta?: Record<string, unknown> })?._meta?.[
+        V2_LEGACY_DIFFS_META_KEY
+      ]
+    ).toBeUndefined();
   });
 
   it('projects exact write details with a null pre-image as a create diff', () => {
@@ -2383,5 +2412,410 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         expect(nativeWorkLog).toEqual(['running', 'background', 'running', 'background', null]);
       }
     );
+  });
+
+  it('E2E: persists accurate per-turn diffs from ACP v2 git_patch (Codex, Claude Write, subagent) over duplex streams into LoroDoc + CodeCollabV2DiffStore with zero history leakage', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'lody-v2-git-patch-e2e-'));
+    const workspaceRoot = path.join(tmpDir, 'workspace');
+    const dbPath = path.join(tmpDir, 'diff-store.sqlite3');
+    const diffStore = new CodeCollabV2DiffStore('ws-v2-git-patch-e2e', { dbPath });
+    try {
+      await mkdir(workspaceRoot, { recursive: true });
+      const notesFile = path.join(workspaceRoot, 'notes.md');
+      const createdFile = path.join(workspaceRoot, 'created.ts');
+      const deletedFile = path.join(workspaceRoot, 'obsolete.ts');
+      const oldRenamedFile = path.join(workspaceRoot, 'old-name.ts');
+      const newRenamedFile = path.join(workspaceRoot, 'new-name.ts');
+      const claudeFile = path.join(workspaceRoot, 'claude-write.ts');
+      const subFile = path.join(workspaceRoot, 'sub.ts');
+
+      const finalNotesText = [
+        '# Title',
+        'line 2 updated',
+        'line 3',
+        'line 4',
+        'line 5',
+        'line 6',
+        'line 7 updated',
+        'line 8',
+        '',
+      ].join('\n');
+      await writeFile(notesFile, finalNotesText, 'utf8');
+      await writeFile(createdFile, 'export const created = true;\n', 'utf8');
+      await writeFile(newRenamedFile, 'export const renamed = 1;\n', 'utf8');
+      await writeFile(claudeFile, 'export const claude = 2;\n', 'utf8');
+      await writeFile(subFile, 'export const fromSub = 2;\n', 'utf8');
+
+      const multiHunkPatch = [
+        `diff --git ${notesFile} ${notesFile}`,
+        `--- ${notesFile}`,
+        `+++ ${notesFile}`,
+        '@@ -1,3 +1,3 @@',
+        ' # Title',
+        '-line 2 original',
+        '+line 2 updated',
+        ' line 3',
+        '@@ -6,3 +6,3 @@',
+        ' line 6',
+        '-line 7 original',
+        '+line 7 updated',
+        ' line 8',
+        '',
+      ].join('\n');
+      const addPatch = [
+        `diff --git ${createdFile} ${createdFile}`,
+        'new file mode 100644',
+        '--- /dev/null',
+        `+++ ${createdFile}`,
+        '@@ -0,0 +1 @@',
+        '+export const created = true;',
+        '',
+      ].join('\n');
+      const deletePatch = [
+        `diff --git ${deletedFile} ${deletedFile}`,
+        'deleted file mode 100644',
+        `--- ${deletedFile}`,
+        '+++ /dev/null',
+        '@@ -1,2 +0,0 @@',
+        '-const oldOne = 1;',
+        '-const oldTwo = 2;',
+        '',
+      ].join('\n');
+      const renamePatch = [
+        `diff --git ${oldRenamedFile} ${newRenamedFile}`,
+        'similarity index 100%',
+        `rename from ${oldRenamedFile}`,
+        `rename to ${newRenamedFile}`,
+        '',
+      ].join('\n');
+      const claudeWritePatch = [
+        `diff --git ${claudeFile} ${claudeFile}`,
+        `--- ${claudeFile}`,
+        `+++ ${claudeFile}`,
+        '@@ -1 +1 @@',
+        '-export const claude = 1;',
+        '+export const claude = 2;',
+        '',
+      ].join('\n');
+      const subPatch = [
+        `diff --git ${subFile} ${subFile}`,
+        `--- ${subFile}`,
+        `+++ ${subFile}`,
+        '@@ -1 +1 @@',
+        '-export const fromSub = 1;',
+        '+export const fromSub = 2;',
+        '',
+      ].join('\n');
+
+      const sessionDoc = new SessionDocument({} as never, 'sess-v2-e2e' as SessionId);
+      const loroDoc = composeTestSessionDoc(sessionDoc);
+      const backend = await createSessionBackend(sessionDoc, { historyBackend: 'loro' });
+
+      const collectedEdits: AcpAgentEditEvidence[] = [];
+      const subagentOwners: Array<string | undefined> = [];
+      let historyQueue = Promise.resolve();
+
+      const agent = v2
+        .agent({ name: 'v2-diff-agent', version: '1.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'v2-diff-agent', version: '1.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-diff-sess' }))
+        .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+          queueMicrotask(() => {
+            void (async () => {
+              // 1. Codex-style multi-file git_patch (in_progress -> bare completed)
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'codex-fc-1',
+                  title: 'Editing files',
+                  kind: 'edit',
+                  status: 'in_progress',
+                  content: [
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'modify', path: notesFile }],
+                      patch: { format: 'git_patch', text: multiHunkPatch },
+                    },
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'add', path: createdFile }],
+                      patch: { format: 'git_patch', text: addPatch },
+                    },
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'delete', path: deletedFile }],
+                      patch: { format: 'git_patch', text: deletePatch },
+                    },
+                    {
+                      type: 'diff',
+                      changes: [
+                        { operation: 'move', oldPath: oldRenamedFile, path: newRenamedFile },
+                      ],
+                      patch: { format: 'git_patch', text: renamePatch },
+                    },
+                  ],
+                  locations: [
+                    { path: notesFile },
+                    { path: createdFile },
+                    { path: deletedFile },
+                    { path: oldRenamedFile },
+                    { path: newRenamedFile },
+                  ],
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'codex-fc-1',
+                  status: 'completed',
+                },
+              });
+
+              // 2. Claude-style Write with string rawOutput
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'claude-write-1',
+                  title: 'Write claude-write.ts',
+                  kind: 'edit',
+                  status: 'pending',
+                  locations: [{ path: claudeFile }],
+                  rawInput: { file_path: claudeFile, content: 'export const claude = 2;\n' },
+                  content: [
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'modify', path: claudeFile }],
+                      patch: { format: 'git_patch', text: claudeWritePatch },
+                    },
+                  ],
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'claude-write-1',
+                  status: 'completed',
+                  rawOutput: `The file ${claudeFile} has been updated successfully.`,
+                },
+              });
+
+              // 3. Subagent child session edit
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: 'subagent_update',
+                  sessionId: 'v2-child-1',
+                  title: 'Worker',
+                  state: { state: 'running' },
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: 'v2-child-1',
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'child-edit-1',
+                  title: 'Editing files',
+                  kind: 'edit',
+                  status: 'in_progress',
+                  content: [
+                    {
+                      type: 'diff',
+                      changes: [{ operation: 'modify', path: subFile }],
+                      patch: { format: 'git_patch', text: subPatch },
+                    },
+                  ],
+                  locations: [{ path: subFile }],
+                },
+              });
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: 'v2-child-1',
+                update: {
+                  sessionUpdate: 'tool_call_update',
+                  toolCallId: 'child-edit-1',
+                  status: 'completed',
+                },
+              });
+
+              await client.notify(v2.methods.client.session.update, {
+                sessionId: params.sessionId,
+                update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+              });
+            })();
+          });
+          return { messageId: 'msg-1' };
+        })
+        .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+      await withTestClient(
+        agent,
+        {
+          sessionId: 'sess-v2-e2e' as SessionId,
+          onUpdateMessage: (notification) => {
+            historyQueue = historyQueue.then(() =>
+              handleACPUpdateMessage(sessionDoc, notification, {
+                targetAssistantEntryId: 'turn-1',
+                backend,
+                editCallback: (edits, entryId) => {
+                  collectedEdits.push(...edits);
+                  if (edits.some((e) => e.path === subFile)) {
+                    subagentOwners.push(entryId);
+                  }
+                },
+              })
+            );
+          },
+        },
+        async ({ client, clientStream }) => {
+          const started = await client.startSession(clientStream, workspaceRoot);
+          await client.prompt(started.sessionId, [{ type: 'text', text: 'apply changes' }]);
+          await historyQueue;
+        }
+      );
+
+      expect(subagentOwners).toEqual(['turn-1']);
+
+      const batchResult = await pendingEventsFromAgentEditEvidenceBatch({
+        workspaceRoot,
+        edits: collectedEdits,
+        getLatestText: (relativePath) =>
+          diffStore.getLatestText({
+            ownerSessionId: 'sess-v2-e2e' as SessionId,
+            path: relativePath,
+          }),
+      });
+      expect(batchResult.ok).toBe(true);
+      if (!batchResult.ok) return;
+
+      const fileDiffs = await diffStore.recordTurnDiffs({
+        workspaceRoot,
+        ownerSessionId: 'sess-v2-e2e' as SessionId,
+        turnId: 'turn-1',
+        events: mergePendingDiffStoreEvents(batchResult.events),
+      });
+
+      expect(fileDiffs).toEqual(
+        expect.arrayContaining([
+          { filePath: 'notes.md', add: 2, del: 2 },
+          { filePath: 'created.ts', add: 1, del: 0 },
+          { filePath: 'obsolete.ts', add: 0, del: 2 },
+          { filePath: 'old-name.ts', add: 0, del: 1 },
+          { filePath: 'new-name.ts', add: 1, del: 0 },
+          { filePath: 'claude-write.ts', add: 1, del: 1 },
+          { filePath: 'sub.ts', add: 1, del: 1 },
+        ])
+      );
+
+      const notesSnapshot = await diffStore.getTurnDiffSnapshot({
+        ownerSessionId: 'sess-v2-e2e' as SessionId,
+        turnId: 'turn-1',
+        path: 'notes.md',
+      });
+      expect(notesSnapshot).toEqual({
+        status: 'ready',
+        oldText: [
+          '# Title',
+          'line 2 original',
+          'line 3',
+          'line 4',
+          'line 5',
+          'line 6',
+          'line 7 original',
+          'line 8',
+          '',
+        ].join('\n'),
+        newText: finalNotesText,
+      });
+
+      const persistedLoroJson = JSON.stringify(loroDoc.toJSON());
+      expect(persistedLoroJson).not.toContain('diff --git');
+      expect(persistedLoroJson).not.toContain(V2_LEGACY_DIFFS_META_KEY);
+    } finally {
+      await diffStore.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves structured _meta.lody.notice source and message on V2 notice updates and falls back to agentNotice', async () => {
+    const warnings: Array<{ message: string; source?: string }> = [];
+    const agent = v2
+      .agent({ name: 'v2-notice-agent', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-notice-agent', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-notice-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        queueMicrotask(() => {
+          void (async () => {
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'notice',
+                severity: 'warning',
+                title: 'Sandbox unavailable',
+                description: 'Missing bwrap',
+                _meta: {
+                  lody: {
+                    notice: {
+                      level: 'warning',
+                      source: 'sandboxUnavailable',
+                      message: 'OS sandboxing is unavailable (missing bwrap)',
+                    },
+                  },
+                },
+              },
+            });
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'notice',
+                severity: 'warning',
+                title: 'Heads up',
+                description: 'Plain warning',
+              },
+            });
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            });
+          })();
+        });
+        return { messageId: 'msg-notice-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'sess-v2-notice' as SessionId,
+        onAgentWarning: (warning) => {
+          warnings.push({ message: warning.message, source: warning.source });
+        },
+      },
+      async ({ client, clientStream }) => {
+        const started = await client.startSession(clientStream, '/workspace');
+        await client.prompt(started.sessionId, [{ type: 'text', text: 'check notices' }]);
+      }
+    );
+
+    expect(warnings).toEqual([
+      {
+        source: 'sandboxUnavailable',
+        message: 'OS sandboxing is unavailable (missing bwrap)',
+      },
+      {
+        source: 'agentNotice',
+        message: 'Heads up: Plain warning',
+      },
+    ]);
   });
 });

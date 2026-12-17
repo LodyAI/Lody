@@ -7,6 +7,7 @@ import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
+  normalizePermissionModeId,
   readMessageAuthor,
   type AgentSwitchedMeta,
   type SessionLocalAttachment,
@@ -37,7 +38,7 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import {
   type ComponentPropsWithoutRef,
   type ComponentType,
@@ -289,6 +290,13 @@ import {
   getOperationProgressGroupKind,
   summarizeOperationOutput,
 } from './created-session-list';
+import {
+  SessionSettledInlineNotice,
+  SettledSessionList,
+  getSettledSessionGroup,
+  isSettledSessionCardItem,
+  parseSessionSettledMeta,
+} from './settled-session-list';
 import { OperationReplyCard } from './operation-reply-card';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
@@ -1158,7 +1166,15 @@ const viewStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
   },
-  turnConfigValueText: { minWidth: 0, overflowWrap: 'break-word' },
+  /** One line, clipped: measured middle ellipsis (below) shortens long values
+      before paint; the CSS ellipsis is only the no-measure fallback. */
+  turnConfigValueText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  turnConfigValueTooltip: { [tooltip.maxWidth]: '20rem', overflowWrap: 'anywhere' },
   /** The turn-config trigger's own box: the size the footer gives it. */
   turnConfigButtonSize: {
     height: themeSpace[7],
@@ -2295,9 +2311,10 @@ const formatConfigValue = (value: AcpConfigOptionValue, configId?: string): stri
 };
 
 const humanizeModeId = (modeId: string): string => {
-  if (modeId === 'default') return 'Default';
-  if (modeId === 'plan') return 'Plan';
-  if (modeId === 'acceptEdits') return 'Accept edits';
+  const normalized = normalizePermissionModeId(modeId);
+  if (normalized === 'default') return 'Default';
+  if (normalized === 'plan') return 'Plan';
+  if (normalized === 'accept-edits') return 'Accept edits';
   return humanizeConfigKey(modeId);
 };
 
@@ -2454,7 +2471,11 @@ const ChatItem = memo(function ChatItem({
           conversationSurface.message,
           msg.role === 'user' && conversationSurface.userMessage,
           msg.role === 'system' &&
-            msg.items.some(isOperationSurfaceItem) &&
+            msg.items.some(
+              (entryItem) =>
+                isOperationSurfaceItem(entryItem) ||
+                isSettledSessionCardItem(entryItem, item.sessionId)
+            ) &&
             conversationSurface.operationSurface
         )}
       >
@@ -2637,6 +2658,10 @@ export const buildChatVirtualRows = ({
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
       const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
+      const settledGroup =
+        !progressGroup && groupCreatedSessions
+          ? getSettledSessionGroup(item.message, item.sessionId)
+          : null;
       if (progressGroup) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
@@ -2644,6 +2669,18 @@ export const buildChatVirtualRows = ({
             next?.type !== 'message' ||
             next.sessionId !== item.sessionId ||
             getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
+          )
+            break;
+          groupedItems.push(next);
+          position += 1;
+        }
+      } else if (settledGroup) {
+        while (position + 1 < items.length) {
+          const next = items[position + 1];
+          if (
+            next?.type !== 'message' ||
+            next.sessionId !== item.sessionId ||
+            !getSettledSessionGroup(next.message, next.sessionId)
           )
             break;
           groupedItems.push(next);
@@ -4944,6 +4981,10 @@ const SystemMessageRowView = ({
       />
     );
   }
+  const settledGroup = getSettledSessionGroup(message, sessionId);
+  if (settledGroup) {
+    return <SettledSessionList targets={settledGroup} onNavigateSession={onNavigateSession} />;
+  }
   const systemItems = message.items.flatMap((item, itemIndex) =>
     shouldRenderSystemRowItem(item) && hasVisibleOperationContent(item) ? [{ item, itemIndex }] : []
   );
@@ -5500,6 +5541,35 @@ const SystemNoticeView = ({
         </div>
       );
     }
+    case 'session_settled': {
+      const meta = parseSessionSettledMeta(notice.meta);
+      if (!meta) return null;
+      if (meta.sourceSession) {
+        return (
+          <SessionSettledInlineNotice
+            sourceSession={meta.sourceSession}
+            onNavigateSession={onNavigateSession}
+          />
+        );
+      }
+      const otherTargets = meta.targets.filter((target) => target.sessionId !== sessionId);
+      const hasSelfTarget = meta.targets.some((target) => target.sessionId === sessionId);
+      if (otherTargets.length > 0 && hasSelfTarget) {
+        return (
+          <div {...stylex.props(viewStyles.columnGap2)}>
+            <SettledSessionList targets={otherTargets} onNavigateSession={onNavigateSession} />
+            <SessionSettledInlineNotice />
+          </div>
+        );
+      }
+      if (otherTargets.length > 0) {
+        return <SettledSessionList targets={otherTargets} onNavigateSession={onNavigateSession} />;
+      }
+      if (hasSelfTarget) {
+        return <SessionSettledInlineNotice />;
+      }
+      return null;
+    }
     default:
       return null;
   }
@@ -5523,6 +5593,42 @@ const SystemNoticeView = ({
   return <InlineNoticeDividerRow message={mainMessage} />;
 };
 
+/** Format a duration as a compact human countdown: "in 2 h 14 min" / "in 45 min" / "in 30 s". */
+const formatCountdownUntil = (targetMs: number, nowMs: number): string => {
+  const remainingSeconds = Math.max(0, Math.round((targetMs - nowMs) / 1_000));
+  if (remainingSeconds < 60) return `${remainingSeconds} s`;
+  const minutes = Math.floor(remainingSeconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes > 0 ? `${hours} h ${restMinutes} min` : `${hours} h`;
+};
+
+/** Absolute quota-reset time with a live countdown underneath, refreshing every 30 seconds. */
+const QuotaResetCountdown = ({ resetAtMs }: { resetAtMs: number }) => {
+  const { t } = useTranslation();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const clock = new Date(resetAtMs).toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const countdown = formatCountdownUntil(resetAtMs, nowMs);
+  return (
+    <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
+      {resetAtMs <= nowMs
+        ? t('sessions.systemNotices.chatFailed.quotaResetElapsed', 'Quota reset time has passed — you can retry now.')
+        : t('sessions.systemNotices.chatFailed.quotaResetsAt', 'Resets at {{time}} (in {{countdown}})', {
+            time: clock,
+            countdown,
+          })}
+    </span>
+  );
+};
+
 /**
  * Renders a chat_failed system notice as an error message
  */
@@ -5539,6 +5645,7 @@ const ChatFailedNoticeView = ({
   capacityRetry?: CapacityRetryControl;
   inTurn?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(sessionMeta?.agentConfigId));
@@ -5562,6 +5669,8 @@ const ChatFailedNoticeView = ({
         reason?: string;
         code?: ChatFailedCode;
         message?: string;
+        resetAt?: string;
+        resetAtEpochSeconds?: number;
       }
     | undefined;
 
@@ -5638,6 +5747,16 @@ const ChatFailedNoticeView = ({
           'sessions.systemNotices.chatFailed.acpProviderOverloaded',
           'Selected model is at capacity. Please try a different model.'
         );
+      case 'acp_quota_exhausted':
+        return t(
+          'sessions.systemNotices.chatFailed.acpQuotaExhausted',
+          'Provider usage quota exhausted'
+        );
+      case 'acp_billing_exhausted':
+        return t(
+          'sessions.systemNotices.chatFailed.acpBillingExhausted',
+          'Provider balance or quota exhausted'
+        );
       case 'acp_session_storage_incompatible':
         return t(
           'sessions.systemNotices.chatFailed.acpSessionStorageIncompatible',
@@ -5673,11 +5792,25 @@ const ChatFailedNoticeView = ({
 
   const reasonMessage = getReasonMessage(meta?.reason);
   const installUrl = diagnosticCopy?.installUrl;
+  const reasonActionMessage =
+    meta?.reason === 'acp_billing_exhausted'
+      ? t(
+          'sessions.systemNotices.chatFailed.acpBillingExhaustedAction',
+          'Top up your balance, switch API key, or choose a different model, then retry.'
+        )
+      : meta?.reason === 'acp_quota_exhausted'
+        ? t(
+            'sessions.systemNotices.chatFailed.acpQuotaExhaustedAction',
+            'Wait for the quota window to reset or choose a different model, then retry.'
+          )
+        : undefined;
   const actionMessage = diagnosticCopy
     ? t(diagnosticCopy.actionKey, diagnosticCopy.action)
-    : undefined;
+    : reasonActionMessage;
   const rawMessage = meta?.message?.trim() ? meta.message : undefined;
   const isProviderOverloaded = meta?.reason === 'acp_provider_overloaded';
+  const isQuotaExhausted = meta?.reason === 'acp_quota_exhausted';
+  const isCapacityFailure = isProviderOverloaded || isQuotaExhausted;
   // Mount the quota leaf only for a message that can carry the shortcut. The
   // leaf still proves the terminal failure and exhausted 5h reset from history
   // and provider quota before rendering; this gate only avoids a subscription
@@ -5686,6 +5819,24 @@ const ChatFailedNoticeView = ({
     sessionMeta && isClaudeSessionLimitMessage(rawMessage) ? (
       <SessionLimitContinueAction session={sessionMeta} entryId={entryId} />
     ) : null;
+  const quotaResetAtMs = isQuotaExhausted
+    ? typeof meta?.resetAt === 'string' && Number.isFinite(Date.parse(meta.resetAt))
+      ? Date.parse(meta.resetAt)
+      : typeof meta?.resetAtEpochSeconds === 'number' && meta.resetAtEpochSeconds > 0
+        ? meta.resetAtEpochSeconds * 1000
+        : null
+    : null;
+  const quotaResetRow =
+    isQuotaExhausted && quotaResetAtMs !== null ? (
+      <QuotaResetCountdown resetAtMs={quotaResetAtMs} />
+    ) : null;
+  const bannerAfterDetail = (
+    <>
+      {quotaResetRow}
+      {quotaContinue}
+    </>
+  );
+  const hasBannerAfterDetail = quotaResetRow !== null || quotaContinue !== null;
 
   const retryInSeconds = capacityRetry?.retryInSeconds ?? null;
   const isRetryCountdown = retryInSeconds !== null;
@@ -5694,7 +5845,7 @@ const ChatFailedNoticeView = ({
     'Stop auto-retry'
   );
   const retryAction =
-    isProviderOverloaded && capacityRetry ? (
+    isCapacityFailure && capacityRetry ? (
       <button
         type="button"
         aria-label={isRetryCountdown ? stopAutoRetryLabel : undefined}
@@ -5767,7 +5918,7 @@ const ChatFailedNoticeView = ({
         message: rawMessage,
       })}
       action={retryAction}
-      afterDetail={quotaContinue}
+      afterDetail={hasBannerAfterDetail ? bannerAfterDetail : undefined}
       footer={
         <>
           {installUrl ? (
@@ -5996,6 +6147,14 @@ function agentWarningCopy(
         guidance: t(
           'sessions.systemNotices.agentWarning.delegationChainDispatchRejectedGuidance',
           'The agent could not delegate further from this turn. Send a new message to start a fresh chain.'
+        ),
+      };
+    case 'sandboxUnavailable':
+      return {
+        label: t('sessions.systemNotices.agentWarning.sandboxUnavailable', 'Sandbox unavailable'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.sandboxUnavailableGuidance',
+          'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
         ),
       };
     default:
@@ -6342,6 +6501,7 @@ const UserMessageRowView = ({
    *  surfaces that cannot resolve mentions (share page, tour). */
   editMentionContext?: UserMessageEditMentionContext;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const { copyContext, forkForEdit } = useContext(SessionChatActionContext);
   const draftSource = useContext(ForkDraftSourceContext);
@@ -6461,7 +6621,7 @@ const UserMessageRowView = ({
 
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [hasTextContent, message.items, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasTextContent, message.items, copyWorkspaceId]);
 
   const handlePin = useCallback(() => {
     if (!pinCtx) return;
@@ -7235,6 +7395,151 @@ const AssistantTurnTimingRows = ({
   );
 };
 
+const TURN_CONFIG_VALUE_SEPARATORS = new Set(['/', '\\', ':', '-', '_', '.', ' ']);
+
+/**
+ * Middle-ellipsis `text` to at most `keepChars` characters, preferring to end
+ * the head / start the tail at a separator so hierarchical ids read as
+ * `magpie/…deepseek-flash` instead of cutting through a segment.
+ */
+export const truncateMiddleToChars = (text: string, keepChars: number): string => {
+  if (keepChars >= text.length) return text;
+  if (keepChars < 2) return '…';
+  const budget = keepChars - 1;
+  const headBudget = Math.ceil(budget / 2);
+  let head = text.slice(0, headBudget);
+  let lastSeparator = -1;
+  for (let index = 0; index < head.length; index += 1) {
+    if (TURN_CONFIG_VALUE_SEPARATORS.has(head[index]!)) lastSeparator = index;
+  }
+  if (lastSeparator >= Math.floor(headBudget / 2)) {
+    head = text.slice(0, lastSeparator + 1);
+  }
+  let tailBudget = budget - head.length;
+  if (tailBudget < 1) {
+    head = text.slice(0, Math.max(1, budget - 1));
+    tailBudget = budget - head.length;
+  }
+  let tail = text.slice(text.length - tailBudget);
+  let firstSeparator = -1;
+  for (let index = 0; index < tail.length; index += 1) {
+    if (TURN_CONFIG_VALUE_SEPARATORS.has(tail[index]!)) {
+      firstSeparator = index;
+      break;
+    }
+  }
+  if (firstSeparator >= 0 && firstSeparator < tailBudget / 2 && firstSeparator < tail.length - 1) {
+    tail = tail.slice(firstSeparator + 1);
+  }
+  return `${head}…${tail}`;
+};
+
+let turnConfigMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+const measureTurnConfigTextWidth = (element: HTMLElement, text: string): number | null => {
+  if (turnConfigMeasureContext === undefined) {
+    turnConfigMeasureContext =
+      typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+  }
+  const context = turnConfigMeasureContext;
+  if (!context) return null;
+  const style = window.getComputedStyle(element);
+  context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  if ('letterSpacing' in context) {
+    (context as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing =
+      style.letterSpacing;
+  }
+  return context.measureText(text).width;
+};
+
+/**
+ * A run-config value on one line. When the value is wider than the row leaves
+ * for it (row width minus label, avatar and gaps — all measured, so font or
+ * label changes re-fit), it is shortened in the middle and the full value is
+ * offered in a tooltip; a value that fits gets no tooltip. Where measurement
+ * is unavailable (no layout) the full value stays, clipped by CSS ellipsis.
+ */
+const AssistantTurnConfigValueText = ({ value }: { value: string }) => {
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [displayText, setDisplayText] = useState(value);
+
+  useLayoutEffect(() => {
+    const element = textRef.current;
+    if (!element) return undefined;
+    const availableWidth = (): number => {
+      const valueCell = element.parentElement;
+      const row = valueCell?.parentElement;
+      if (!valueCell || !row) return element.clientWidth;
+      const labelWidth = row.querySelector('dt')?.clientWidth ?? 0;
+      const rowGap = Number.parseFloat(window.getComputedStyle(row).columnGap) || 0;
+      const cellGap = Number.parseFloat(window.getComputedStyle(valueCell).columnGap) || 0;
+      const siblingsWidth = [...valueCell.children]
+        .filter((child) => child !== element)
+        .reduce((sum, child) => sum + child.clientWidth, 0);
+      const innerGaps = Math.max(0, valueCell.children.length - 1) * cellGap;
+      const available = row.clientWidth - labelWidth - rowGap - siblingsWidth - innerGaps;
+      return available > 0 ? available : element.clientWidth;
+    };
+    const fit = () => {
+      const available = availableWidth();
+      if (available <= 0) return;
+      const fullWidth = measureTurnConfigTextWidth(element, value);
+      if (fullWidth === null) return;
+      if (fullWidth <= available) {
+        setDisplayText((previous) => (previous === value ? previous : value));
+        return;
+      }
+      let low = 2;
+      let high = value.length - 1;
+      let bestKeep = 2;
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2);
+        const candidateWidth = measureTurnConfigTextWidth(
+          element,
+          truncateMiddleToChars(value, mid)
+        );
+        if (candidateWidth !== null && candidateWidth <= available) {
+          bestKeep = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
+      }
+      const next = truncateMiddleToChars(value, bestKeep);
+      setDisplayText((previous) => (previous === next ? previous : next));
+    };
+    fit();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const row = element.parentElement?.parentElement;
+    const label = row?.querySelector('dt');
+    const observer = new ResizeObserver(fit);
+    if (row) observer.observe(row);
+    if (label) observer.observe(label);
+    return () => observer.disconnect();
+  }, [value]);
+
+  const isTruncated = displayText !== value;
+  return (
+    <span ref={textRef} {...stylex.props(viewStyles.turnConfigValueText)}>
+      {isTruncated ? (
+        <Tooltip.Provider>
+          <Tooltip.Root>
+            <Tooltip.Trigger render={<span>{displayText}</span>} />
+            <Tooltip.Content
+              side="top"
+              align="end"
+              className={stylex.props(viewStyles.turnConfigValueTooltip).className}
+            >
+              {value}
+            </Tooltip.Content>
+          </Tooltip.Root>
+        </Tooltip.Provider>
+      ) : (
+        displayText
+      )}
+    </span>
+  );
+};
 /** Hover tooltip + click popover for turn model / run-config. */
 const AssistantTurnConfigInfoButton = ({
   message,
@@ -7360,7 +7665,7 @@ const AssistantTurnConfigInfoButton = ({
                     env={avatarAgentConfig?.env ?? sessionAvatarMeta.env}
                   />
                 ) : null}
-                <span {...stylex.props(viewStyles.turnConfigValueText)}>{row.value}</span>
+                <AssistantTurnConfigValueText value={row.value} />
               </dd>
             </div>
           ))}
@@ -8069,6 +8374,7 @@ export const AssistantTurnFooter = ({
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t, i18n } = useTranslation();
   const { copyContext } = useContext(SessionChatActionContext);
   const isMobile = useIsMobile();
@@ -8128,7 +8434,7 @@ export const AssistantTurnFooter = ({
     if (!ok) return;
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [hasCopyableText, textContent, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasCopyableText, textContent, copyWorkspaceId]);
 
   return (
     <div {...stylex.props(viewStyles.columnGap1)}>
@@ -10737,6 +11043,7 @@ const PlanPanel = ({
   /** The plan is still being written. */
   isStreaming?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const plan = { markdown, status: isStreaming ? ('delta' as const) : ('completed' as const) };
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const handleAgentFileLinkClick = useCallback(
@@ -10753,7 +11060,7 @@ const PlanPanel = ({
     if (!ok) return;
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [plan.markdown, copyWorkspaceId]);
+  }, [writeTextToClipboard, plan.markdown, copyWorkspaceId]);
 
   /* A plan is long by nature and it now sits near the TOP of its turn, above the
      work it produced — unclamped it would push everything that happened after it

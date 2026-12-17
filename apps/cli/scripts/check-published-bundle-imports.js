@@ -27,7 +27,6 @@ const requiredPublishedRuntimeDependencies = [
   '@loro-dev/roost-node',
   '@loro-dev/loro-repo-engine',
   '@napi-rs/keyring',
-  '@lody/plugin-sdk',
   'esbuild',
   'zod',
   'better-sqlite3',
@@ -59,8 +58,7 @@ for (const block of dependencyBlocks) {
 
   for (const [name, version] of Object.entries(dependencies)) {
     if (typeof version === 'string' && version.startsWith('workspace:')) {
-      // prepare-publish ships this public dependency inside the npm package.
-      if (name !== '@lody/plugin-sdk') workspacePackageNames.add(name);
+      workspacePackageNames.add(name);
     }
   }
 }

@@ -1,0 +1,201 @@
+//! Data-plane routing and turn admission for the human CLI `session chat` path.
+//!
+//! Sessions created via MCP carry an explicit `historyBackend` of `roost` or `loro` and are
+//! executed by the Loro session runner over the shared data plane. The legacy SQLite-inbox
+//! actor must not handle those turns, and a session owned by another machine, deleted, or of
+//! unknown ownership must never be executed locally.
+
+use crate::{DaemonRuntime, ignore_unwired};
+use lody_app::{
+    AppResponse, ErrorCode, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    VerifiedPrincipal, WorkspaceId,
+};
+use lody_ports::{DataPlaneRoom, LoroSessionDocMutation};
+use lody_telemetry::ResultObserveExt as _;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Where a human CLI `session chat` / `session stop` turn must be routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionStorageKind {
+    /// Legacy session (no explicit `historyBackend`): route through the SQLite-inbox actor.
+    Legacy,
+    /// Data-plane session owned by this machine: route through the Loro session runner.
+    LocalDataPlane,
+    /// Data-plane session owned elsewhere, deleted, of unknown ownership, or whose meta read
+    /// failed: never execute locally.
+    NonLocal,
+}
+
+impl DaemonRuntime {
+    /// Classifies a session for the human CLI `session chat` / `session stop` paths.
+    ///
+    /// An empty `machine_id` is NOT treated as local: ownership must be explicit. A deleted
+    /// session and a read failure are also refused (with the read failure logged), so a known
+    /// remote/deleted session can never fall back to local execution.
+    pub(crate) fn session_storage_kind(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> SessionStorageKind {
+        if self.loro_runner.is_none() {
+            return SessionStorageKind::Legacy;
+        }
+        let Some(dp) = self.data_plane.clone() else {
+            return SessionStorageKind::Legacy;
+        };
+        let meta = match dp.read_session_meta_entry(workspace_id, &session_id.0) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => return SessionStorageKind::Legacy,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    session_id = %session_id.0,
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "session_storage_kind: session meta read failed; refusing local execution"
+                );
+                return SessionStorageKind::NonLocal;
+            }
+        };
+        if meta.is_deleted
+            || meta.machine_id.is_empty()
+            || meta.machine_id.as_str() != self.deps.machine_id.0.as_str()
+        {
+            return SessionStorageKind::NonLocal;
+        }
+        if !matches!(
+            meta.history_backend.as_deref(),
+            Some("roost") | Some("loro")
+        ) {
+            return SessionStorageKind::Legacy;
+        }
+        SessionStorageKind::LocalDataPlane
+    }
+
+    /// Admits a human CLI `session chat` turn into the shared data plane (Roost/Loro) so the
+    /// Loro session runner consumes it, mirroring the local path of `mcp_session_chat`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn admit_chat_turn_via_data_plane(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        prompt: &str,
+        mode_id: Option<String>,
+        model_id: Option<String>,
+        mcp_server_ids: Vec<String>,
+    ) -> PortResult<AppResponse> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "human CLI data-plane chat requires local host authority",
+            ));
+        }
+        let requester = self.resolve_session_dispatch_requester(caller).await?;
+        let Some(dp) = self.data_plane.clone() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "session data plane is not available",
+            ));
+        };
+        let Some(meta) = dp.read_session_meta_entry(workspace_id, &session_id.0)? else {
+            return Err(PortError::with_code(
+                ErrorCode::SessionNotFound,
+                "session not found",
+            ));
+        };
+        if meta.is_deleted
+            || meta.machine_id.is_empty()
+            || meta.machine_id != self.deps.machine_id.0
+            || !matches!(meta.history_backend.as_deref(), Some("roost" | "loro"))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "session no longer belongs to this runner",
+            ));
+        }
+        if meta.is_archived {
+            return Err(PortError::session_archived(&session_id.0));
+        }
+        self.tonbo_hold.mark_activity("user-turn");
+        let is_roost = meta.history_backend.as_deref() == Some("roost");
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        let timestamp = self.deps.clock.now_iso_utc();
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("prompt".to_string(), json!(prompt));
+        cfg.insert("cliType".to_string(), json!(meta.cli_type.as_str()));
+        cfg.insert("agentType".to_string(), json!(meta.agent_type.as_str()));
+        if let Some(agent_config_id) = meta.agent_config_id.as_deref()
+            && !agent_config_id.trim().is_empty()
+        {
+            cfg.insert("agentConfigId".to_string(), json!(agent_config_id));
+        }
+        if let Some(mode) = mode_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.insert("modeId".to_string(), json!(mode));
+        }
+        if let Some(model) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.insert("modelId".to_string(), json!(model));
+        }
+        if !mcp_server_ids.is_empty() {
+            cfg.insert(
+                "mcpServerIds".to_string(),
+                Value::Array(mcp_server_ids.into_iter().map(Value::String).collect()),
+            );
+        }
+        let input_config = Value::Object(cfg);
+
+        let dp_write = Arc::clone(&dp);
+        let ws = workspace_id.clone();
+        let sid = session_id.clone();
+        let tid = turn_id.clone();
+        let prompt_owned = prompt.to_string();
+        let user_id = requester.0.clone();
+        tokio::task::spawn_blocking(move || {
+            dp_write.mutate_loro_session_doc(
+                &ws,
+                &sid.0,
+                is_roost,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: tid.0.clone(),
+                    user_id,
+                    author: None,
+                    status: "pending".to_string(),
+                    text: prompt_owned,
+                    items: None,
+                    input_config,
+                    timestamp,
+                },
+            )
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        let mut meta_patch = BTreeMap::new();
+        meta_patch.insert("latestUserMsgId".to_string(), json!(turn_id.0.as_str()));
+        meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+        meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+        ignore_unwired(dp.update_loro_session_meta_fields(
+            workspace_id,
+            &session_id.0,
+            &meta_patch,
+        ))
+        .log_warn_if_err("runtime.admit_chat_turn_meta");
+
+        if is_roost {
+            self.roost_history
+                .notify_external_change(workspace_id, session_id);
+        }
+        if let Some(runner) = &self.loro_runner {
+            runner.notify_room_changed(workspace_id, &DataPlaneRoom::Meta);
+            runner.schedule_session_drain(workspace_id.clone(), session_id.0.clone());
+        }
+
+        Ok(AppResponse::SessionAccepted {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+        })
+    }
+}

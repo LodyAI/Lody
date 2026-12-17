@@ -738,13 +738,26 @@ pre {
       'SF Pro Display', 'Inter Variable', 'PingFang SC', -apple-system, BlinkMacSystemFont,
       'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Helvetica Neue', Arial,
       'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
-    --font-sans: var(--lody-interface-font-family, var(--font-sans-default));
+    --font-sans: var(
+      --lody-interface-font-family,
+      var(--lody-theme-font-sans, var(--font-sans-default))
+    );
     --font-serif: serif;
     --font-wordmark:
       'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
-    --font-mono:
-      'JetBrains Mono', ui-monospace, 'SF Mono', 'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas',
-      'Liberation Mono', 'Courier New', monospace;
+    --font-mono: var(
+      --lody-theme-font-mono,
+      'JetBrains Mono',
+      ui-monospace,
+      'SF Mono',
+      'SFMono-Regular',
+      'Monaco',
+      'Menlo',
+      'Consolas',
+      'Liberation Mono',
+      'Courier New',
+      monospace
+    );
     --font-terminal:
       'SF Mono', 'JetBrains Mono', 'Fira Code', 'Inconsolata', 'Source Code Pro', ui-monospace,
       'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas', 'Liberation Mono', 'Courier New', monospace;

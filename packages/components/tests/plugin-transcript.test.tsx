@@ -770,7 +770,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   const { createWorkspacePluginRegistry } =
     await import('../src/plugins/workspace-plugin-registry');
   const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
-  const { RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const { PluginSidebar, RoutedSurface } = await import('../src/plugins/shell-surfaces');
   const { SettingsStoryProviders, RoutedStory } =
     await import('../src/stories/settings-story-shell');
   const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
@@ -778,7 +778,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
 
   clearPulseTurnSampleCache();
   const workspaceId = 'ws-pulse-test';
-  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+  const nowMs = Date.now();
   const rootRef = {
     workspaceId,
     machineId: 'm-local',
@@ -1002,6 +1002,9 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   };
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
+  // PulseScreen initializes and refreshes its 7d window via Date.now(); pin
+  // it to the fixture clock so the turns never age out as calendar days pass.
+  const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(nowMs);
   try {
     await act(async () =>
       root.render(
@@ -1018,6 +1021,11 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
                     params={{ range: '7d' }}
                   />
                 </RoutedStory>
+                <div data-testid="plugin-sidebar-probe">
+                  <PluginSidebar workspaceId={workspaceId}>
+                    <span data-testid="plugin-sidebar-body" />
+                  </PluginSidebar>
+                </div>
               </WorkspaceClientPluginsContext.Provider>
             </Provider>
           </AuthenticatedConvexContext.Provider>
@@ -1035,15 +1043,25 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await act(async () => {
       await owner.setClientPluginEnabled('pulse', true);
     });
-    for (let i = 0; i < 6; i += 1) {
-      await act(async () => {
-        await Promise.resolve();
-      });
-    }
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
+      expect(container.textContent).toContain('cargo test --workspace');
+      expect(container.textContent).toContain('92%');
+    });
 
-    expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
-    expect(container.textContent).toContain('cargo test --workspace');
-    expect(container.textContent).toContain('92%');
+    const sidebarProbe = container.querySelector<HTMLElement>(
+      '[data-testid="plugin-sidebar-probe"]'
+    );
+    const pulseSidebarButton = Array.from(sidebarProbe?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === 'Pulse'
+    );
+    expect(pulseSidebarButton).not.toBeUndefined();
+    // The entry belongs to the sidebar header slot, before the native sidebar body.
+    expect(
+      pulseSidebarButton!.compareDocumentPosition(
+        sidebarProbe!.querySelector('[data-testid="plugin-sidebar-body"]')!
+      ) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
 
     const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
     const activeTabBtn = tabs.find((el) => el.textContent?.includes('Active Runs'));
@@ -1070,9 +1088,10 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     });
     expect(container.querySelector('[data-testid="pulse-screen"]')).toBeNull();
   } finally {
+    dateNowSpy.mockRestore();
     setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
     await act(async () => root.unmount());
     container.remove();
     await owner.close();
   }
-});
+}, 15_000);

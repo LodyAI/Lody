@@ -37,14 +37,17 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/window-theme.test.mjs',
       'src/main/desktop-channel.test.mjs',
       'src/main/desktop-startup.test.mjs',
+      'src/main/services/cli-service.test.mjs',
       'src/main/services/desktop-exclusion.test.mjs',
       'src/main/ipc/ipc-channel-list.test.mjs',
       'src/main/ipc/local-project-dispatch.test.mjs',
       'src/main/services/local-file-resource.test.mjs',
       'src/main/services/local-html-preview.test.mjs',
       'src/main/services/local-path-launcher-core.test.mjs',
+      'src/main/services/shell-env.test.mjs',
       'src/main/services/native-session-read.test.mjs',
       'src/main/services/notification-delivery.test.mjs',
+      'src/main/services/browser-cookie-import.test.mjs',
       'src/main/services/public-browser-state.test.mjs',
       'src/main/services/app-updater-linux-install.test.mjs',
       'src/main/services/app-updater-sparkle-policy.test.mjs',
@@ -61,6 +64,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/app-server-doc-bridge.test.mjs',
       'src/renderer/renderer-csp.test.mjs',
       'src/renderer/src/auth-callback-transaction.test.mjs',
+      'src/renderer/src/local-e2ee-repair-wizard.test.mjs',
       'src/renderer/src/renderer-error-reporting.test.mjs'
     ]
   },
@@ -72,7 +76,7 @@ export const ELECTRON_TEST_GROUPS = [
       '--import',
       './scripts/node-test-ts-resolve.mjs'
     ],
-    files: ['scripts/cli-native-deps.test.mjs']
+    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
   },
   ...['e2ee-runtime', 'e2ee-account-runtime'].flatMap((name) =>
     ['', '-part-2', '-part-3'].map((suffix) => ({

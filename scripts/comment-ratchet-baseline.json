@@ -2,6 +2,7 @@
   "version": 1,
   "scopes": {
     "apps/cli": 7376,
+    "apps/cli-rs": 0,
     "apps/electron": 1547,
     "apps/mobile": 7,
     "apps/mobile-capacitor": 295,

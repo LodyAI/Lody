@@ -130,6 +130,7 @@ import { v4 as uuidV4 } from 'uuid';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   getLoroWorkspaceRpcResponseStreamId,
   LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
@@ -505,12 +506,10 @@ import {
 } from '@/lib/code-collab/code-collab-v2-diff-store';
 import {
   mergePendingDiffStoreEvents,
-  pendingEventFromAgentEditEvidence,
+  pendingEventsFromAgentEditEvidenceBatch,
   pendingEventFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
-  readUtf8TextIfExists,
   resolveCodeCollabV2EvidencePath,
-  type AgentEditLatestText,
   type CodeCollabV2PendingDiffStoreEvent,
   type CodeCollabV2WriteTextFileEvidence,
 } from '@/lib/code-collab/code-collab-v2-diff-evidence';
@@ -1107,7 +1106,6 @@ export class MessageHandler {
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_BASE_DELAY_MS = 100;
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_MAX_DELAY_MS = 1_600;
   private static readonly CONTEXT_WINDOW_USAGE_THROTTLE_MS = 10_000;
-  // Track permission wait time: requestId -> timestamp when permission was requested
   private readonly permissionRequestStartTimes = new Map<string, number>();
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
   private readonly authenticToolCallsBySession = new Map<
@@ -1119,8 +1117,13 @@ export class MessageHandler {
     Map<string, Set<(toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void>>
   >;
   private static readonly MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS = 20 * 60_000;
+  private static readonly MACHINE_ACCESS_REGISTRATION_RETRY_INITIAL_DELAY_MS = 2_000;
+  private static readonly MACHINE_ACCESS_REGISTRATION_RETRY_MAX_DELAY_MS = 60_000;
   private machineAccessRegistrationInFlight: Promise<void> | null = null;
   private machineAccessRegistrationExpiresAtMs = 0;
+  private machineAccessRegistrationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private machineAccessRegistrationRetryAttempt = 0;
+  private machineAccessRegistrationEnabled = false;
   /** Late-bound memory pressure eviction, set by MachineRuntime after GC init */
   private evictForMemoryPressureFn: (
     excludeSessionId?: SessionId
@@ -1197,6 +1200,7 @@ export class MessageHandler {
   private machineRpcServerStartPromise: Promise<void> | null = null;
   private machineRpcServerRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private machineRpcServerStartAttempt = 0;
+  private machineRpcServerStarted = false;
   private cleanedUp = false;
   private readonly codeCollabV2DiffStore: CodeCollabV2DiffStore;
   private readonly codeCollabV2TurnDiffs = new Map<string, CodeCollabV2PendingDiffStoreEvent[]>();
@@ -2050,7 +2054,8 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ): Promise<void> {
     // Failure notices append to the history list; order them after the user
     // turn entry for RPC fast-path turns (no-op when no gate is pending).
@@ -2064,6 +2069,10 @@ export class MessageHandler {
         reason,
         ...(code ? { code } : {}),
         message,
+        ...(meta?.resetAt ? { resetAt: meta.resetAt } : {}),
+        ...(meta?.resetAtEpochSeconds !== undefined
+          ? { resetAtEpochSeconds: meta.resetAtEpochSeconds }
+          : {}),
       },
     };
     const systemNotice: SessionHistoryInput = {
@@ -3083,7 +3092,6 @@ export class MessageHandler {
       attachmentSlots.push({ kind: 'image', orderIndex });
     }
 
-    // Download prompt images in parallel so multi-image turns do not pay per-image RTT serially.
     const imagePromptAttachments = await Promise.all(
       imageInputBlocks.map(async (block) => {
         if (block.localImageId && block.machineId === this.machineId) {
@@ -3164,7 +3172,6 @@ export class MessageHandler {
       fileBlocks: fileInputBlocks,
     });
 
-    // Build the full text prompt: comment references first, then user text
     const senderHeader = await this.readSenderHeader(args.sessionId, args.userTurnId);
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
@@ -4028,7 +4035,6 @@ export class MessageHandler {
     this.sorbetCredentials = config.sorbetCredentials;
     this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
-    // Create a child logger with workspace context for file logging
     this.logger = logger.child({
       workspaceName: config.workspaceSlug || config.workspaceId,
     });
@@ -4216,6 +4222,9 @@ export class MessageHandler {
     this.executionService = new SessionExecutionService({
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
+      ...(this.cloudPort.ensureCloudMachineAwake
+        ? { ensureCloudMachineAwake: this.cloudPort.ensureCloudMachineAwake }
+        : {}),
       logger: this.logger,
       sessionManager: this.sessionManager,
       workspaceDocument: this.workspaceDocument,
@@ -4332,8 +4341,8 @@ export class MessageHandler {
         },
       },
       awaitTurnHistoryGate: (sessionId) => this.awaitTurnHistoryGate(sessionId),
-      recordChatFailure: async (sessionDoc, reason, message, code) =>
-        await this.recordChatFailure(sessionDoc, reason, message, code),
+      recordChatFailure: async (sessionDoc, reason, message, code, meta) =>
+        await this.recordChatFailure(sessionDoc, reason, message, code, meta),
       recordSessionStopFailure: async (sessionId, turnId, failure) =>
         await this.recordAgentWarning(
           sessionId,
@@ -4574,7 +4583,10 @@ export class MessageHandler {
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
     if (streamsTokens || config.encryptedWorkspace) {
       const cliHttpFetch = getCliHttpFetch({ logger: this.logger });
-      const rpcConnectTimeoutMs = readTimeoutEnv('LODY_LORO_RPC_CONNECT_TIMEOUT_MS', 30_000);
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       this.logger.debug(
         `[rpc-server:${this.machineId}] using Loro Streams RPC connect timeout ${rpcConnectTimeoutMs}ms`
       );
@@ -5261,6 +5273,12 @@ export class MessageHandler {
 
       if (hasMeta) {
         await this.publishMachineDotlodyPath();
+        if (
+          this.machineAccessRegistrationEnabled &&
+          this.machineAccessRegistrationExpiresAtMs <= Date.now()
+        ) {
+          void this.attemptMachineAccessRegistration();
+        }
         this.logger.debug('Machine already registered in machine meta after reconnect');
         return;
       }
@@ -5344,9 +5362,7 @@ export class MessageHandler {
         const meta = await sessionDoc.getMetaState();
         if (!meta) continue;
         if (meta.machineId !== this.machineId) continue;
-        // Skip sessions that are already idle
         if (meta.status?.type === 'idle') continue;
-        // Skip sessions that are still actively running locally.
         if (this.hasSessionActivePresence(sessionId)) continue;
 
         await sessionDoc.setStatus(SessionStatusFactory.idle());
@@ -7417,10 +7433,9 @@ export class MessageHandler {
   }
 
   // Gap-fill edit-tool changes (apply_patch et al) that produced no fs/write_text_file or
-  // standard ACP diff evidence: new text is the file's current on-disk content, old text is
-  // chained from the prior recorded state for the path (see pendingEventFromAgentEditEvidence).
-  // `getLatestText` is read before recordTurnDiffs, so it reflects the pre-turn state. Paths
-  // already covered by strong ACP evidence this turn are skipped (that evidence is exact).
+  // standard ACP diff evidence by reverse-applying unified git patches / verified replacements
+  // against the final on-disk files, falling back to `getLatestText` chaining only when needed.
+  // Paths already covered by strong ACP evidence this turn are skipped (that evidence is exact).
   private async buildCodeCollabEditGapEvents(
     workspaceRoot: string,
     ownerSessionId: SessionId,
@@ -7439,80 +7454,28 @@ export class MessageHandler {
         coveredRelativePaths.add(resolved.relativePath);
       }
     }
-    // Dedup edits per canonical workspace path; the converter reads the file's final
-    // on-disk state, so the last edit to a path in the turn subsumes earlier ones.
-    const latestEditByRelativePath = new Map<
-      string,
-      {
-        readonly edit: AcpAgentEditEvidence;
-        readonly resolved: { readonly absolutePath: string; readonly relativePath: string };
-      }
-    >();
-    for (const edit of editEvidence) {
-      const resolved = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.path, fileRoots);
-      if (!resolved || coveredRelativePaths.has(resolved.relativePath)) {
-        continue;
-      }
-      latestEditByRelativePath.set(resolved.relativePath, { edit, resolved });
-    }
-    const gapEvents: CodeCollabV2PendingDiffStoreEvent[] = [];
-    for (const { edit, resolved } of latestEditByRelativePath.values()) {
-      signal?.throwIfAborted();
-      const normalizedEdit = {
-        path: edit.path,
-        changeType: edit.changeType,
-        contentOldText: edit.contentOldText,
-        oldString: edit.oldString,
-        newString: edit.newString,
-      };
-      let cachedDiskRead: Promise<string | null> | undefined;
-      const readCurrentTextOnce = (absolutePath: string): Promise<string | null> =>
-        (cachedDiskRead ??= readUtf8TextIfExists(absolutePath));
-      const hasDirectOldEvidence =
-        typeof edit.contentOldText === 'string' ||
-        (edit.oldString !== undefined && edit.newString !== undefined);
-      let latestText: AgentEditLatestText = { status: 'untracked' };
-      let event = hasDirectOldEvidence
-        ? await pendingEventFromAgentEditEvidence({
-            workspaceRoot,
-            fileRoots,
-            edit: normalizedEdit,
-            latestText,
-            readCurrentText: readCurrentTextOnce,
-          })
-        : null;
-      if (!event) {
-        latestText = await this.codeCollabV2DiffStore.getLatestText({
+    const result = await pendingEventsFromAgentEditEvidenceBatch({
+      workspaceRoot,
+      fileRoots,
+      coveredRelativePaths,
+      edits: editEvidence,
+      getLatestText: (relativePath) =>
+        this.codeCollabV2DiffStore.getLatestText({
           ownerSessionId,
-          path: resolved.relativePath,
+          path: relativePath,
           maxRawBytes: CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes,
-        });
-        signal?.throwIfAborted();
-        event = await pendingEventFromAgentEditEvidence({
-          workspaceRoot,
-          fileRoots,
-          edit: normalizedEdit,
-          latestText,
-          readCurrentText: readCurrentTextOnce,
-        });
-      }
-      signal?.throwIfAborted();
-      if (!event) {
-        const message = `Code Collab v2 edit evidence for ${edit.path} (${edit.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
-        this.logger.error(
-          `[${ownerSessionId}] ${message} latestText=${latestText.status} workspaceRoot=${workspaceRoot}`
-        );
-        throw new Error(message);
-      }
-      gapEvents.push(event);
+        }),
+      signal,
+    });
+    if (!result.ok) {
+      const { failure } = result;
+      const message = `Code Collab v2 edit evidence for ${failure.path} (${failure.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
+      this.logger.error(
+        `[${ownerSessionId}] ${message} latestText=${failure.latestTextStatus} workspaceRoot=${workspaceRoot}`
+      );
+      throw new Error(message);
     }
-    return gapEvents;
-  }
-
-  private mergeCodeCollabTurnDiffEvents(
-    events: readonly CodeCollabV2PendingDiffStoreEvent[]
-  ): CodeCollabV2DiffStoreEvent[] {
-    return mergePendingDiffStoreEvents(events);
+    return [...result.events];
   }
 
   private async persistCodeCollabTurnDiffsOnce(
@@ -7552,7 +7515,7 @@ export class MessageHandler {
         signal
       );
       signal?.throwIfAborted();
-      const mergedEvents = this.mergeCodeCollabTurnDiffEvents([...acpEvents, ...gapEvents]);
+      const mergedEvents = mergePendingDiffStoreEvents([...acpEvents, ...gapEvents]);
       if (mergedEvents.length === 0) {
         return false;
       }
@@ -8096,19 +8059,69 @@ export class MessageHandler {
     );
   }
 
+  private clearMachineAccessRegistrationRetryTimer(): void {
+    if (this.machineAccessRegistrationRetryTimer) {
+      clearTimeout(this.machineAccessRegistrationRetryTimer);
+      this.machineAccessRegistrationRetryTimer = null;
+    }
+  }
+
+  pauseMachineAccessRegistration(): void {
+    this.machineAccessRegistrationEnabled = false;
+    this.machineAccessRegistrationRetryAttempt = 0;
+    this.clearMachineAccessRegistrationRetryTimer();
+  }
+
+  private scheduleMachineAccessRegistrationRetry(): void {
+    if (
+      this.cleanedUp ||
+      !this.machineAccessRegistrationEnabled ||
+      this.machineAccessRegistrationRetryTimer ||
+      this.machineAccessRegistrationInFlight
+    ) {
+      return;
+    }
+    const attempt = this.machineAccessRegistrationRetryAttempt + 1;
+    this.machineAccessRegistrationRetryAttempt = attempt;
+    const delayMs = Math.min(
+      MessageHandler.MACHINE_ACCESS_REGISTRATION_RETRY_INITIAL_DELAY_MS *
+        2 ** Math.min(attempt - 1, 5),
+      MessageHandler.MACHINE_ACCESS_REGISTRATION_RETRY_MAX_DELAY_MS
+    );
+    this.logger.debug(
+      `[machine:${this.machineId}] Scheduling backend machine access registration retry attempt=${attempt} delayMs=${delayMs}`
+    );
+    const timer = setTimeout(() => {
+      if (this.machineAccessRegistrationRetryTimer === timer) {
+        this.machineAccessRegistrationRetryTimer = null;
+      }
+      void this.attemptMachineAccessRegistration();
+    }, delayMs);
+    timer.unref?.();
+    this.machineAccessRegistrationRetryTimer = timer;
+  }
+
   private async registerMachineAccess(): Promise<void> {
     await this.ensureMachineAccessRegistered();
   }
 
   private async attemptMachineAccessRegistration(): Promise<void> {
+    if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+      return;
+    }
+    this.clearMachineAccessRegistrationRetryTimer();
     try {
       await this.registerMachineAccess();
     } catch (error) {
+      if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+        return;
+      }
       this.logger.warn(
         `Failed to register backend machine access: ${formatErrorMessage(error, {
           includeStack: true,
         })}`
       );
+      this.scheduleMachineAccessRegistrationRetry();
     }
   }
 
@@ -8127,8 +8140,13 @@ export class MessageHandler {
         machineId: this.machineId,
       })
       .then(() => {
+        if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+          return;
+        }
         this.machineAccessRegistrationExpiresAtMs =
           Date.now() + MessageHandler.MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS;
+        this.machineAccessRegistrationRetryAttempt = 0;
+        this.clearMachineAccessRegistrationRetryTimer();
         // Note: registration success is NOT a canUseMachine verdict; access
         // snapshots are written only from real canUseMachine results.
         this.logCodeCollabDebug(
@@ -13439,10 +13457,8 @@ export class MessageHandler {
       void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
-    // Track when permission was requested for duration calculation
     this.permissionRequestStartTimes.set(requestId, Date.now());
 
-    // Subscribe to LoroDoc and wait for outcome
     return new Promise<RequestPermissionResponse>((resolve) => {
       let timedOutResolution = false;
       let unsubscribe: (() => void) | null = null;
@@ -13539,7 +13555,6 @@ export class MessageHandler {
         cleanup();
         this.getTonboHold().markActivity('permission-resolved');
 
-        // Accumulate permission wait time for this session
         const requestStartTime = this.permissionRequestStartTimes.get(requestId);
         if (requestStartTime) {
           const waitMs = Date.now() - requestStartTime;
@@ -13753,7 +13768,6 @@ export class MessageHandler {
         }
       };
 
-      // Subscribe to control and history changes alike.
       unsubscribe = subscribeSessionChanges(doc, () => {
         void checkForOutcome();
       });
@@ -13782,7 +13796,6 @@ export class MessageHandler {
       // or the config changed while history/status/notifications were being prepared.
       void checkAutomaticOutcome(false);
 
-      // Setup timeout
       timeoutId = setTimeout(() => {
         void (async () => {
           if (resolved) return;
@@ -14091,6 +14104,7 @@ export class MessageHandler {
   }
 
   async activateRemoteServices(): Promise<void> {
+    this.machineAccessRegistrationEnabled = true;
     this.startMachineRpcServer();
     await this.attemptMachineAccessRegistration();
   }
@@ -14099,6 +14113,7 @@ export class MessageHandler {
     if (
       this.cleanedUp ||
       !this.machineRpcServer ||
+      this.machineRpcServerStarted ||
       this.machineRpcServerStartPromise ||
       this.machineRpcServerRetryTimer
     ) {
@@ -14125,6 +14140,7 @@ export class MessageHandler {
         if (this.cleanedUp) {
           return;
         }
+        this.machineRpcServerStarted = true;
         this.machineRpcServerStartAttempt = 0;
         this.logger.debug(
           `[startup] Machine RPC listener ready durationMs=${Date.now() - startedAt} attempt=${attempt}`
@@ -14807,10 +14823,12 @@ export class MessageHandler {
     this.liveActivitySyncCoordinator.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
+    this.pauseMachineAccessRegistration();
     if (this.machineRpcServerRetryTimer) {
       clearTimeout(this.machineRpcServerRetryTimer);
       this.machineRpcServerRetryTimer = null;
     }
+    this.machineRpcServerStarted = false;
     // Stop scheduling/retrying local-file backfill; in-flight uploads finish but
     // no new attempts start. Pending blobs are recovered on next startup scan.
     this.sessionFileBackfillStopped = true;
@@ -14844,7 +14862,6 @@ export class MessageHandler {
     await this.sessionActivePresence.close();
     await inboxShutdown;
     await this.flushAllACPUpdates();
-    // Wait for any in-flight flushes to complete
     const inFlightPromises = this.store
       .sessionIds()
       .map((id) => this.store.get(id).acpFlushInFlight)

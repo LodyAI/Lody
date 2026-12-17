@@ -49,19 +49,20 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
 ## Encrypted feature RPC
 
 - `e2ee-rpc.ts` `E2EE_RPC_POLICIES` is the one exhaustive table of admitted methods: its
-  lane (read, or write with an execution claim) and its scope decide who may sign and
-  which authority the receiving machine applies. Signer preparation, reply verification
-  and the receiver all derive from it; a new Machine RPC method must be classified there
-  or named local-only. `machine` work stays the machine owner's own membership.
+  lane (read, or write with an execution claim) and scope decide who may sign and which
+  authority the receiving machine applies. Signer preparation, reply verification and
+  the receiver derive from it; a new Machine RPC method must be classified there
+  or named local-only. `machine` work stays the machine owner's membership;
+  `ownerOnly` entries refuse shared members with `e2ee_machine_not_owned`.
   `session` and `project` work may come from a shared member, is authorized against what
-  it names and runs as the verified signer, passed beside the signed request, never a
+  it names and runs as the verified signer passed beside the request, never a
   requested user. `session-read` methods also accept a current, revocable Session read
-  grant ([session access](../../../specs/session-access.md)), rechecked per reply frame;
+  grant ([session access](../../../specs/session-access.md)), rechecked per frame;
   an unknown Session is a denial. Guests never sign writes or project reads.
 - `remoteControl` methods need the target's `e2eeRemoteControl` capability: the shared
   adapter refuses before signing, because an older machine drops the frame unread. A
   steer refused that way returns `unsupported`, a proven non-delivery that becomes a
-  follow-up. CLI senders of an encrypted workspace use only its signed channel and never
+  follow-up message. CLI senders of an encrypted workspace use only its signed channel and never
   the plaintext Machine RPC token.
 
 Encrypted Roost syncs directly over `lody-ec` (`LSCE v2` `roost-update`, updates only),

@@ -18,6 +18,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { Worker } from 'node:worker_threads'
+import { parse } from 'yaml'
+import { selectMainSqlitePrebuild } from './eb-before-pack.mjs'
 import {
   fetchNativeBinaryPackage,
   roostPrebuildFileName,
@@ -33,6 +35,67 @@ const publishedSource = path.resolve(
   import.meta.dirname,
   '../../cli/node_modules/@loro-dev/roost-node'
 )
+
+test('desktop packages keep only the target SQLite binding and runtime client files', async () => {
+  const appDir = path.resolve(import.meta.dirname, '..')
+  const require = createRequire(import.meta.url)
+  const builder = createRequire(require.resolve('electron-builder'))
+  const lib = path.dirname(builder.resolve('app-builder-lib'))
+  const { getMainFileMatchers, getNodeModuleFileMatcher } = builder(
+    path.join(lib, 'fileMatcher.js')
+  )
+  const { doMergeConfigs } = builder(path.join(lib, 'util/config/config.js'))
+  const { expandMacro } = builder(path.join(lib, 'util/macroExpander.js'))
+  const sqlite = 'node_modules/better-sqlite3'
+  const prebuilds = await readdir(path.join(appDir, sqlite, 'prebuilds'))
+  for (const file of ['electron-builder.yml', 'electron-builder.cloud.yml']) {
+    const config = doMergeConfigs([parse(await readFile(path.join(appDir, file), 'utf8'))])
+    const info = {
+      config,
+      projectDir: appDir,
+      buildResourcesDir: config.directories.buildResources,
+      debugLogger: { isEnabled: false }
+    }
+    const out = path.join(appDir, config.directories.output)
+    for (const [os, platform] of Object.entries({ mac: 'darwin', win: 'win32', linux: 'linux' })) {
+      for (const arch of ['arm64', 'x64']) {
+        selectMainSqlitePrebuild(config, { platform, arch })
+        const expand = (pattern) => expandMacro(pattern, arch, {}, { os })
+        const matchers = getMainFileMatchers(appDir, out, expand, config[os], { info }, out, false)
+        for (const matcher of matchers) {
+          const include = matcher.createFilter()
+          const fileStat = { isDirectory: () => false }
+          assert.ok(!include(path.join(out, 'previous.zip'), fileStat))
+          assert.ok(!include(path.join(appDir, 'resources/icon-nightly-win.png'), fileStat))
+        }
+        const filter = getNodeModuleFileMatcher(
+          appDir,
+          out,
+          expand,
+          config[os],
+          info
+        ).createFilter()
+        const ships = (relative) =>
+          filter(path.join(appDir, relative), {
+            moduleFullFilePath: path.normalize(relative),
+            isDirectory: () => false
+          })
+        assert.deepEqual(
+          prebuilds.filter((name) => ships(`${sqlite}/prebuilds/${name}`)),
+          [`${platform}-${arch}.node`],
+          `${file} ${platform}-${arch}`
+        )
+        assert.ok(ships(`${sqlite}/lib/binding.js`))
+        assert.ok(!ships(`${sqlite}/deps/sqlite3/sqlite3.c`))
+        assert.ok(!ships(`${sqlite}/src/better_sqlite3.cpp`))
+        assert.ok(ships('node_modules/convex/dist/cjs/browser/index-node.js'))
+        assert.ok(ships('node_modules/convex/dist/esm/browser/index.js'))
+        assert.ok(!ships('node_modules/convex/dist/cli.bundle.cjs'))
+        assert.ok(!ships('node_modules/convex/dist/cjs-types/index.d.ts'))
+      }
+    }
+  }
+})
 
 async function postinstallFixture(directory, { installerExit = 0, sparkleExit = 0 } = {}) {
   const scripts = path.join(directory, 'scripts')

@@ -440,6 +440,59 @@ for (const backend of ['loro'] as const)
         data.dispose();
       }
     );
+    it('attaches a permission request to the active assistant turn even when a finished turn reused the same toolCallId', async () => {
+      const data = create();
+      await data.commands.appendTurn({
+        ...row('old-assistant'),
+        finished: true,
+        endedAt: 100,
+        items: [{ type: 'tool_call', toolCallId: 'reused-call', status: 'completed' }],
+      });
+      await data.commands.appendTurn(row('u2', 'user'));
+      await data.commands.appendTurn({ ...row('active-assistant'), items: [] });
+
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'reused-call', kind: 'execute' as const },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+      };
+      const outcome = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-turn-2',
+        request,
+      });
+      expect(outcome.matched).toBe(true);
+      const turns = await data.history.readAll();
+      expect(turns[0]?.items?.[0]).toEqual({
+        type: 'tool_call',
+        toolCallId: 'reused-call',
+        status: 'completed',
+      });
+      expect(turns[2]?.items).toMatchObject([
+        {
+          type: 'tool_call',
+          toolCallId: 'reused-call',
+          permissionRequest: { requestId: 'req-turn-2', options: request.options },
+        },
+      ]);
+
+      // In-turn updates on the active turn still enrich the existing active tool call.
+      const followUp = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-turn-2',
+        request: {
+          ...request,
+          toolCall: { toolCallId: 'reused-call', title: 'Updated active tool title' },
+        },
+      });
+      expect(followUp.matched).toBe(true);
+      expect((await data.history.readAll())[2]?.items?.[0]).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'reused-call',
+        title: 'Updated active tool title',
+      });
+      data.dispose();
+    });
     it('finishes only the requested assistant and preserves its original end time', async () => {
       const data = create();
       await seed(data);

@@ -1900,9 +1900,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // has a login of its own to run — this dialog is where re-authentication
   // lives, but preset / env-credential providers (DeepSeek, MiniMax, MiMo, GLM,
   // or a hand-rolled endpoint override) authenticate purely through env vars,
-  // so a sign-in would do nothing for them. Creating one only surfaces the
-  // panel when a live probe reported missing credentials, because that panel is
-  // the single way to unblock the creation-time verification gate.
+  // so a sign-in would do nothing for them. Creating a managed builtin also
+  // offers its sign-in action as soon as the managed runtime is installed
+  // (e.g. right after downloading `agy`), without waiting for a separate
+  // manual Test click; any other creation path still surfaces the panel when a
+  // live probe reports missing credentials.
   // Registry and custom providers authenticate through the standard ACP
   // exchange. Their agent publishes the available sign-in methods in its
   // `initialize` response, so the panel offers them directly: `initialize`
@@ -1915,20 +1917,15 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const usesProtocolAuthentication =
     usesAcpProtocolAuthentication(formData.cliType, formData.agentType) &&
     machineSupportsAcpProtocolAuthentication(machine);
-  const showAuthenticationPanel =
-    mode.kind === 'edit'
-      ? supportsBuiltinAuthentication({
-          cliType: formData.cliType,
-          agentType: formData.agentType,
-          brandId: resolvedBrandId,
-          env: {
-            ...Object.fromEntries(keepEnv.map((name) => [name, 'stored'])),
-            ...formData.env,
-          },
-        }) || usesProtocolAuthentication
-      : authRequired &&
-        ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
-          usesProtocolAuthentication);
+  const builtinAuthenticationSupported = supportsBuiltinAuthentication({
+    cliType: formData.cliType,
+    agentType: formData.agentType,
+    brandId: resolvedBrandId,
+    env: {
+      ...Object.fromEntries(keepEnv.map((name) => [name, 'stored'])),
+      ...formData.env,
+    },
+  });
   const builtinRuntimeOverrideKey = managedRuntime?.pathKey;
   const builtinRuntimeOverrideValue = builtinRuntimeOverrideKey
     ? (effectiveRuntimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
@@ -2112,6 +2109,13 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     }
   }, [managedRuntime, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
   const binaryReady = binaryStatus === 'installed' || binaryStatus === 'not-applicable';
+  const showAuthenticationPanel =
+    mode.kind === 'edit'
+      ? builtinAuthenticationSupported || usesProtocolAuthentication
+      : (builtinAuthenticationSupported && usesDefaultManagedRuntime && binaryReady) ||
+        (authRequired &&
+          ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
+            usesProtocolAuthentication));
   const missingRequiredBinary = binaryRequired && !binaryReady;
   const binaryStatusBlocksReady =
     missingRequiredBinary ||
@@ -3487,15 +3491,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                       'settings.agent.dialog.authRequiredHint',
                       'This provider has no credentials on this machine yet.'
                     )
-                  : hasIsolatedAccount && codexAuth?.mode !== 'api-key'
-                    ? t(
-                        'settings.agent.accountMode.isolatedEditNote',
-                        'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
-                      )
-                    : t(
-                        'settings.agent.dialog.reauthenticateHint',
-                        'Sign in again if this provider stopped accepting your account.'
-                      )
+                  : mode.kind === 'edit'
+                    ? hasIsolatedAccount && codexAuth?.mode !== 'api-key'
+                      ? t(
+                          'settings.agent.accountMode.isolatedEditNote',
+                          'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
+                        )
+                      : t(
+                          'settings.agent.dialog.reauthenticateHint',
+                          'Sign in again if this provider stopped accepting your account.'
+                        )
+                    : undefined
               }
               icon={<KeyRound aria-hidden="true" {...stylex.props(catalog.icon)} />}
             >
@@ -3512,7 +3518,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 runtimeOverrides={effectiveRuntimeOverrides}
                 env={formData.env}
                 compact
-                reauthentication={!authRequired}
+                reauthentication={mode.kind === 'edit' && !authRequired}
                 onBeforeStart={persistConfigBeforeMachineLaunch}
                 onAuthenticated={() => {
                   setAuthRequired(false);

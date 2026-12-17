@@ -133,6 +133,8 @@ import {
   type ChatFailedReason,
   type CustomAcpLaunchSpec,
   decideAcpCapabilityRefreshCache,
+  getMachineHostType,
+  getMachineRoomId,
   getManagedBuiltinRuntimeByAgentType,
   getManagedBuiltinRuntimeByRuntimeName,
   getServerNow,
@@ -158,6 +160,7 @@ import {
   type MachineAcpCapabilitiesRefreshRequestValidated,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineId,
+  type MachineMeta,
   type MachineLifecycleCapability,
   type MachinePiExtensionsResponse,
   type MachinePingRequestValidated,
@@ -176,6 +179,7 @@ import {
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
   normalizeSessionInputBlocks,
+  readMessageAuthor,
   resolveSessionExecutionInputBlocks,
   serializeCustomAcpLaunchSpec,
   SessionCancelRequestValidated,
@@ -214,6 +218,7 @@ import {
 } from '../agent/managed-profile';
 import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
+  extractCapacityResetAt,
   getACPErrorUserMessage,
   isAcpForkError,
   isAcpResumeError,
@@ -797,6 +802,13 @@ export type SessionExecutionServiceDeps = {
   /** Only encrypted workspace composition installs this shared execution gate. */
   encryptedExecution?: EncryptedAgentExecution;
   encryptedWorkspace?: boolean;
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   logger: Logger;
   sessionManager: SessionManager;
   workspaceDocument: LoroDocumentManager;
@@ -875,7 +887,8 @@ export type SessionExecutionServiceDeps = {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ) => Promise<void>;
   recordSessionStopFailure: (
     sessionId: SessionId,
@@ -1565,18 +1578,14 @@ export class SessionExecutionService {
   private readonly pendingGoalTurnBySession = new Map<SessionId, SessionGoalTurnRequest>();
   private readonly goalTurnWaiterSessions = new Set<SessionId>();
   private readonly handoverFence = makeHandoverWriteFence();
-  // Serializes ownership mutations per session so prompt completion and steer
-  // application never race the boundary. No global concurrency cap (Infinity):
-  // this is pure per-session serialization, matching the old hand-rolled lock.
+  // Serializes ownership mutations per session so prompt completion and steer application
+  // never race the boundary. Infinity cap: pure per-session serialization, matching the old hand-rolled lock.
   private readonly steerMutationQueue = new ConcurrentQueue<SessionId>(Number.POSITIVE_INFINITY);
   private readonly steerStatusQueue = new ConcurrentQueue<SessionId>(Number.POSITIVE_INFINITY);
-  // Analytics-only per-turn timing (spec §5b). Never read by product logic;
-  // kept here so capture stays side-effect-only.
+  // Analytics-only per-turn timing (spec §5b); never read by product logic.
   private readonly turnAnalyticsBySession = new Map<SessionId, TurnAnalyticsState>();
-  // Dedupes concurrent ACP capability refreshes for the same config and launch
-  // inputs. Refreshes spawn
-  // a fresh CLI subprocess and wait a few seconds; running it twice in parallel
-  // doubles process cost and races the final `updateAcpCapabilities` write.
+  // Dedupes concurrent ACP capability refreshes: each spawns a CLI subprocess,
+  // so a duplicate run doubles process cost and races the final `updateAcpCapabilities` write.
   private readonly providerQuotaRefresh = new ProviderQuotaRefreshCache(
     Date.now,
     (error) => !(error instanceof AcpQuotaCleanupError)
@@ -5000,9 +5009,17 @@ export class SessionExecutionService {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
-    const tryRecordChatFailure = async (reason: ChatFailedReason, message: string) => {
+    const tryRecordChatFailure = async (
+      reason: ChatFailedReason,
+      message: string,
+      meta?: { resetAt?: string; resetAtEpochSeconds?: number }
+    ) => {
       try {
-        await this.deps.recordChatFailure(sessionDoc, reason, message);
+        if (meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message);
+        } else {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, undefined, meta);
+        }
       } catch (noticeError) {
         this.deps.logger.warn(
           `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`
@@ -5025,7 +5042,16 @@ export class SessionExecutionService {
         );
 
         this.captureTurnFailed(sessionId, turnId, failureReason, true);
-        await tryRecordChatFailure(failureReason, recordedMessage);
+        // Quota failures may name the window's reset instant; persisting it in
+        // the notice lets the UI count down and align the automatic retry with
+        // the reset instead of hammering a still-exhausted quota.
+        const resetAt =
+          failureReason === 'acp_quota_exhausted' ? extractCapacityResetAt(error) : undefined;
+        await tryRecordChatFailure(
+          failureReason,
+          recordedMessage,
+          resetAt ? { resetAt } : undefined
+        );
 
         if (shouldTerminateOnACPError(acpError, failureReason)) {
           // Expired credentials leave a healthy agent process behind, so close
@@ -6548,8 +6574,9 @@ export class SessionExecutionService {
         this.deps.logger.warn('Automation turn observation could not be staged', cause);
       }
     }
+    let inputWithdrawn = false;
     try {
-      const withdrawn =
+      const withdrawn = Boolean(
         inboxInput &&
         runtime.withdrawInboxExecution &&
         !runtime.promptStarted &&
@@ -6560,7 +6587,9 @@ export class SessionExecutionService {
             `[${sessionId}] Inbox withdraw failed; releasing instead: ${formatErrorMessage(cause)}`
           );
           return false;
-        }));
+        }))
+      );
+      inputWithdrawn = withdrawn;
       if (inboxInput && !withdrawn) {
         await runtime.inboxOwner!.finish(
           runtime.cancelRequested || outcome === 'cancelled'
@@ -6708,8 +6737,9 @@ export class SessionExecutionService {
         // Failure attention is independent of successful delivery. Never delay it on sync.
         const effectiveAudience = this.effectiveTurnAudience(runtime);
         const alertUser = effectiveAudience.kind !== 'agent';
-        const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) =>
-          publishTurnCompletionLegacy({
+        const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) => {
+          void this.wakeDelegatedRequesterCloudMachine(sessionId, sessionDoc, runtime);
+          return publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
             alertUser,
@@ -6734,6 +6764,7 @@ export class SessionExecutionService {
               );
             })
             .finally(clearPendingSettle);
+        };
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.
         const nativeWork = completion ? this.watchNativeWork(sessionId, runtime.turnId) : undefined;
@@ -6779,10 +6810,94 @@ export class SessionExecutionService {
               clearPendingSettle();
             });
         } else if (completion) own(publishCompletion('settled', completedAt));
+        if (
+          !completion &&
+          outcome !== 'execution-deferred' &&
+          !inputWithdrawn &&
+          !this.completionPublicationAbort.signal.aborted
+        ) {
+          void this.wakeDelegatedRequesterCloudMachine(sessionId, sessionDoc, runtime);
+        }
         if ((fact && fact.outcome.kind !== 'succeeded') || (!fact && !completion)) {
           own(notify());
         }
       }
+    }
+  }
+
+  private async wakeDelegatedRequesterCloudMachine(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    runtime: TurnRuntimeState
+  ): Promise<void> {
+    try {
+      const ensureAwake = this.deps.ensureCloudMachineAwake;
+      if (!ensureAwake) return;
+      const invocation = runtime.invocation;
+      if (
+        invocation?.standaloneCreate === true ||
+        isStandaloneCreateInputConfig(invocation?.inputConfig)
+      ) {
+        return;
+      }
+      let requesterSessionId: SessionId | undefined;
+      if (invocation?.notificationAudience?.kind === 'agent') {
+        requesterSessionId = invocation.notificationAudience.sessionId;
+      } else if (invocation?.notificationAudience?.kind === 'user') {
+        return;
+      } else if (invocation?.sourceTurnId) {
+        const backend = await createSessionBackend(sessionDoc);
+        const input = await backend.history.readTurn(invocation.sourceTurnId);
+        if (
+          input.state !== 'ready' ||
+          input.turn.role !== 'user' ||
+          isStandaloneCreateInputConfig(input.turn.inputConfig)
+        ) {
+          return;
+        }
+        const author = readMessageAuthor(input.turn.author);
+        if (author?.kind !== 'agent' || !author.sessionId) return;
+        requesterSessionId = author.sessionId as SessionId;
+      } else {
+        return;
+      }
+      const getDocMeta = this.deps.workspaceDocument?.repo?.getDocMeta?.bind(
+        this.deps.workspaceDocument.repo
+      );
+      if (!getDocMeta) return;
+      const requesterSessionRecord = await getDocMeta(getSessionRoomId(requesterSessionId));
+      if (!requesterSessionRecord?.meta || isLoroRepoDocDeleted(requesterSessionRecord)) return;
+      const requesterSessionMeta = requesterSessionRecord.meta as SessionMeta;
+      if (
+        !requesterSessionMeta.machineId ||
+        requesterSessionMeta.machineId === this.deps.machineId
+      ) {
+        return;
+      }
+      const targetMachineRecord = await getDocMeta(
+        getMachineRoomId(requesterSessionMeta.machineId)
+      );
+      if (!targetMachineRecord?.meta || isLoroRepoDocDeleted(targetMachineRecord)) return;
+      if (getMachineHostType(targetMachineRecord.meta as MachineMeta) !== 'cloud') return;
+      const presenceView =
+        typeof this.deps.workspaceDocument.getMachinePresenceView === 'function'
+          ? await this.deps.workspaceDocument.getMachinePresenceView().catch(() => undefined)
+          : undefined;
+      const callerObservedOffline = Boolean(
+        presenceView &&
+        !presenceView.online.has(requesterSessionMeta.machineId) &&
+        presenceView.synced
+      );
+      await ensureAwake({
+        workspaceId: this.deps.workspaceId,
+        machineId: requesterSessionMeta.machineId,
+        ...(invocation?.requesterUserId ? { requesterUserId: invocation.requesterUserId } : {}),
+        callerObservedOffline,
+      });
+    } catch (error) {
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to wake delegated requester Cloud Machine: ${formatErrorMessage(error)}`
+      );
     }
   }
 

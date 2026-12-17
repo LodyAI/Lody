@@ -79,7 +79,6 @@ export const loginCommand = new Command('login')
         return;
       }
 
-      // 检查是否已经登录
       const existingAuth = authClient.getAuthInfo();
       if (existingAuth) {
         logger.debug('Found existing authentication, checking validity...');
@@ -117,7 +116,6 @@ export const loginCommand = new Command('login')
         }
       }
 
-      // 执行登录流程（包括机器名称提示）
       logger.info('Initializing device authorization...');
       const result = await performLogin(authClient, logger, { machineName: options.machineName });
 

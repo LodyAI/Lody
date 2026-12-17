@@ -118,6 +118,30 @@ export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserI
   { visible: z.boolean(), trackInteraction: z.boolean().optional() }
 ).strict();
 
+export const ElectronPublicBrowserExternalSourceKindSchema = z.enum([
+  'chrome',
+  'arc',
+  'edge',
+  'brave',
+  'firefox',
+]);
+
+export const ElectronPublicBrowserImportCookiesInputSchema = z
+  .object({
+    browserId: z.string().trim().min(1).max(200),
+    source: ElectronPublicBrowserExternalSourceKindSchema,
+    profileId: z.string().trim().min(1).max(240),
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
+export const ElectronPublicBrowserClearSiteDataInputSchema = z
+  .object({
+    browserId: z.string().trim().min(1).max(200),
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
 export type ElectronPublicBrowserCreateInput = z.infer<
   typeof ElectronPublicBrowserCreateInputSchema
 >;
@@ -131,6 +155,45 @@ export type ElectronPublicBrowserBoundsInput = z.infer<
 export type ElectronPublicBrowserVisibilityInput = z.infer<
   typeof ElectronPublicBrowserVisibilityInputSchema
 >;
+export type ElectronPublicBrowserExternalSourceKind = z.infer<
+  typeof ElectronPublicBrowserExternalSourceKindSchema
+>;
+export type ElectronPublicBrowserImportCookiesInput = z.infer<
+  typeof ElectronPublicBrowserImportCookiesInputSchema
+>;
+export type ElectronPublicBrowserClearSiteDataInput = z.infer<
+  typeof ElectronPublicBrowserClearSiteDataInputSchema
+>;
+
+export type ElectronPublicBrowserExternalProfile = {
+  source: ElectronPublicBrowserExternalSourceKind;
+  browserName: string;
+  profileId: string;
+  profileName: string;
+};
+
+export type ElectronPublicBrowserListProfilesResult =
+  | { ok: true; profiles: ElectronPublicBrowserExternalProfile[] }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserImportCookiesResult =
+  | {
+      ok: true;
+      domain: string;
+      importedCount: number;
+      skippedCount: number;
+      browserName: string;
+      profileName: string;
+    }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserClearSiteDataResult =
+  | { ok: true; domain: string; clearedCount: number }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserSnapshotResult =
+  | { ok: true; dataUrl: string | null }
+  | { ok: false; error: string };
 
 export type ElectronPublicBrowserPhase = 'idle' | 'loading' | 'ready' | 'error' | 'crashed';
 

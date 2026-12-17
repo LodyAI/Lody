@@ -314,6 +314,11 @@ describe('MobileRunConfigSheet', () => {
     pi: [
       selectOption('model', 'model', ['model-a', 'model-b']),
       selectOption('thinking', 'thought_level', ['off', 'high']),
+      selectOption('permission_mode', '_permission', ['ask', 'full-access']),
+    ],
+    'pi-legacy': [
+      selectOption('model', 'model', ['model-a', 'model-b']),
+      selectOption('thinking', 'thought_level', ['off', 'high']),
     ],
   };
 
@@ -389,7 +394,7 @@ describe('MobileRunConfigSheet', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
   };
 
-  it.each(['claude', 'codex', 'kimi', 'grok', 'deepseek', 'dimcode', 'devin'])(
+  it.each(['claude', 'codex', 'kimi', 'grok', 'deepseek', 'dimcode', 'devin', 'pi'])(
     'retains %s permission choices across pointer-down and reopening the new-chat picker',
     async (agentType) => {
       await act(async () =>
@@ -403,10 +408,13 @@ describe('MobileRunConfigSheet', () => {
         document.querySelector<HTMLButtonElement>('button[aria-label="Run configuration"]')!.click()
       );
       // The row is named after what it resolves to: a real _permission
-      // selector keeps "Permission" (kimi/grok), builtin modes land on "Mode",
+      // selector keeps "Permission" (kimi/grok/pi), builtin modes land on "Mode",
       // and dimcode's own provider option carries the "Permission" label.
       const rowLabel =
-        agentType === 'kimi' || agentType === 'grok' || agentType === 'dimcode'
+        agentType === 'kimi' ||
+        agentType === 'grok' ||
+        agentType === 'dimcode' ||
+        agentType === 'pi'
           ? 'Permission'
           : 'Mode';
       const trigger = document.querySelector<HTMLButtonElement>(
@@ -436,11 +444,11 @@ describe('MobileRunConfigSheet', () => {
     }
   );
 
-  it('does not invent a permission picker for Pi', async () => {
+  it('does not invent a permission picker for older Pi runtimes without permission_mode', async () => {
     await act(async () =>
       root?.render(
         <Provider>
-          <NewChatHarness agentType="pi" />
+          <NewChatHarness agentType="pi-legacy" />
         </Provider>
       )
     );

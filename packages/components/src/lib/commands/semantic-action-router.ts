@@ -1,5 +1,5 @@
 import { matchesKeyboardEvent } from './key-matcher';
-import { BLOCKING_LAYER_SELECTOR, isElementVisible } from '../blocking-overlay';
+import { hasBlockingOverlay, isElementVisible } from '../blocking-overlay';
 
 export type SemanticActionResult = 'handled' | 'unhandled';
 export type SemanticActionInteraction =
@@ -46,8 +46,7 @@ export function createSemanticActionRouter(
 
   const visibleScopes = () =>
     getScopes().filter((scope) => scope.element && isVisible(scope.element));
-  const blocked = () =>
-    Array.from(doc.querySelectorAll<HTMLElement>(BLOCKING_LAYER_SELECTOR)).some(isVisible);
+  const blocked = () => hasBlockingOverlay(doc, { includeMenus: true });
   const scopeAt = (target: EventTarget | null, scopes = visibleScopes()) => {
     if (!(target instanceof win.Node)) return undefined;
     return scopes
@@ -259,6 +258,7 @@ export function createSemanticActionRouter(
       'aria-modal',
       'data-state',
       'data-open',
+      'data-closed',
       'data-lody-action-scope',
       'class',
       'style',

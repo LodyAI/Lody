@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useEffect, useState } from 'react';
-import { CircleAlert, File as FileIcon, X } from 'lucide-react';
+import { CircleAlert, File as FileIcon, Pencil, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
@@ -110,6 +110,7 @@ export function PendingQueueRow({
   touch,
   busy,
   onRetry,
+  onEdit,
   onCancel,
 }: {
   record: PendingSessionSend;
@@ -117,6 +118,7 @@ export function PendingQueueRow({
   touch?: boolean;
   busy: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
@@ -199,6 +201,15 @@ export function PendingQueueRow({
                 onRetry();
               }}
             />
+            {onEdit ? (
+              <IconAction
+                roomy={touch}
+                icon={Pencil}
+                label={t('sessions.editPendingSend')}
+                disabled={busy}
+                onClick={onEdit}
+              />
+            ) : null}
           </>
         ) : instant ? null : (
           <span role="status" {...stylex.props(styles.status)}>

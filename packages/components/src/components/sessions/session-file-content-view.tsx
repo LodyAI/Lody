@@ -3,7 +3,18 @@ import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { ReadOnlyHtmlPreview } from './read-only-html-preview';
 import { PagedFileViewer } from './paged-file-viewer';
 import * as stylex from '@stylexjs/stylex';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { eventRefs } from '../../plugins/session-events';
+import { usePluginFileEditor } from '../../plugins/shell-surfaces';
 import {
   Copy,
   Download,
@@ -31,7 +42,7 @@ import {
 } from '@lody/shared';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { useActiveVSCodeTheme, useResolvedTheme } from '../../theme-provider';
 import {
   conversationFontSizeAtom,
@@ -594,6 +605,7 @@ function SessionFileContentViewImpl({
   onAddSelectionToChat,
   onToggleVisualAnnotationInChat,
 }: SessionFileContentViewProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const postHog = usePostHog();
   const tRef = useLatestRef(t);
@@ -1248,6 +1260,29 @@ function SessionFileContentViewImpl({
   );
 
   const isTextFileReady = data.status === 'ready' && data.snapshot.kind === 'text';
+  const fileEditor = usePluginFileEditor(
+    workspaceId &&
+      data.status === 'ready' &&
+      data.snapshot.kind === 'text' &&
+      !data.snapshot.truncated
+      ? eventRefs(workspaceId, session).session
+      : undefined,
+    normalizedPath
+  );
+  const [sourcePath, setSourcePath] = useState<string>();
+  const showFileEditor = !!fileEditor && sourcePath !== normalizedPath;
+  const [, refreshEditor] = useReducer((n: number) => n + 1, 0);
+  const handlePluginChange = useCallback(
+    (text: string) => {
+      if (text === latestEditorTextRef.current) return;
+      handleProviderEditorContentChange(text);
+      refreshEditor();
+    },
+    [handleProviderEditorContentChange]
+  );
+  useEffect(() => {
+    if (showFileEditor && externalTextUpdate) handleExternalTextUpdateApplied('applied');
+  }, [showFileEditor, externalTextUpdate, handleExternalTextUpdateApplied]);
   const htmlScriptSupport = getExecutableHtmlPreviewSupport();
   const isHtmlFile = isHtmlPath(normalizedPath);
   const htmlPreviewSource =
@@ -1280,7 +1315,8 @@ function SessionFileContentViewImpl({
       localHtmlHostPath !== null &&
       data.status === 'ready' &&
       data.snapshot.kind === 'paged-text');
-  const showHtmlRendered = isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
+  const showHtmlRendered =
+    !fileEditor && isActiveSurface && canPreviewHtml && htmlRenderMode === 'rendered';
   const handleLocalHtmlCancel = useCallback(() => setHtmlRenderMode('code'), []);
   const handleLocalHtmlUnavailable = useCallback(
     () => setLocalHtmlUnavailablePath(normalizedPath),
@@ -1404,7 +1440,7 @@ function SessionFileContentViewImpl({
         tRef.current('sessions.fileViewer.markdownCopyFailed', 'Failed to copy Markdown')
       );
     }
-  }, [data, normalizedPath, tRef]);
+  }, [writeTextToClipboard, data, normalizedPath, tRef]);
   const lastCopyMarkdownRequestSeqRef = useRef(copyMarkdownRequestSeq ?? 0);
   useEffect(() => {
     if (
@@ -1568,7 +1604,7 @@ function SessionFileContentViewImpl({
   const showProviderConnecting = shouldWaitForFileProvider;
   const isSvgTextFile =
     data.status === 'ready' && data.snapshot.kind === 'text' && isSvgPath(normalizedPath);
-  const showSvgRendered = isSvgTextFile && svgRenderMode === 'rendered';
+  const showSvgRendered = !fileEditor && isSvgTextFile && svgRenderMode === 'rendered';
   const isMarkdownTextFile =
     data.status === 'ready' &&
     data.snapshot.kind === 'text' &&
@@ -1590,13 +1626,14 @@ function SessionFileContentViewImpl({
     data.snapshot.kind === 'text' &&
     isSessionMarkdownPath(normalizedPath) &&
     data.snapshot.truncated !== true;
-  const showMarkdownRendered = isMarkdownTextFile && markdownRenderMode === 'rendered';
+  const showMarkdownRendered =
+    !fileEditor && isMarkdownTextFile && markdownRenderMode === 'rendered';
   const isCsvTextFile =
     data.status === 'ready' &&
     data.snapshot.kind === 'text' &&
     data.snapshot.truncated !== true &&
     /\.(csv|tsv)$/i.test(normalizedPath);
-  const showCsvRendered = isCsvTextFile && csvRenderMode === 'rendered';
+  const showCsvRendered = !fileEditor && isCsvTextFile && csvRenderMode === 'rendered';
   // Source text for the rendered Markdown preview. Prefer the latest text the
   // editor has committed (local edits + applied live syncs) over the opened
   // snapshot, so toggling to `rendered` after editing shows the current
@@ -1762,6 +1799,15 @@ function SessionFileContentViewImpl({
         active={isActiveSurface}
         onOpenExternal={fileErrorActions?.localHost?.onOpen}
       />
+    );
+  } else if (showFileEditor) {
+    body = fileEditor(
+      {
+        active: isActiveSurface,
+        text: externalTextUpdate?.text ?? resolveProviderEditorMountText(data.snapshot),
+        onChange: isProviderFileEditable ? handlePluginChange : undefined,
+      },
+      () => setSourcePath(normalizedPath)
     );
   } else if (showHtmlRendered && !supportsHtmlPreview && htmlPreviewSource !== null) {
     body = <ReadOnlyHtmlPreview text={htmlPreviewSource} />;
@@ -1949,28 +1995,19 @@ function SessionFileContentViewImpl({
   // status bar (which now only carries save/live/offline state). The search
   // button only appears when a Monaco editor is mounted — a rendered SVG/Markdown
   // preview has no editor to search.
-  const showPreviewToggle = isSvgTextFile || isMarkdownTextFile || canPreviewHtml || isCsvTextFile;
-  const filePreviewActive = isSvgTextFile
-    ? svgRenderMode === 'rendered'
-    : isMarkdownTextFile
-      ? markdownRenderMode === 'rendered'
-      : isCsvTextFile
-        ? csvRenderMode === 'rendered'
-        : htmlRenderMode === 'rendered';
+  const showPreviewToggle =
+    !!fileEditor || isSvgTextFile || isMarkdownTextFile || canPreviewHtml || isCsvTextFile;
+  const filePreviewActive =
+    showFileEditor ||
+    showSvgRendered ||
+    showMarkdownRendered ||
+    showCsvRendered ||
+    showHtmlRendered;
+  const showWordWrapButton = isTextFileReady && !filePreviewActive;
   const showSearchButton =
-    isTextFileReady &&
-    !showSvgRendered &&
-    !showMarkdownRendered &&
-    !showCsvRendered &&
-    !showHtmlRendered &&
+    showWordWrapButton &&
     !useProviderShikiViewer &&
     !(isMarkdownTextFile && preferNativeMarkdownSelection);
-  const showWordWrapButton =
-    isTextFileReady &&
-    !showSvgRendered &&
-    !showMarkdownRendered &&
-    !showCsvRendered &&
-    !showHtmlRendered;
   const showEditModeButton = defaultReadOnly && isProviderFileWritable && isTextFileReady;
   const showSaveButton =
     isActiveSurface &&
@@ -1997,6 +2034,10 @@ function SessionFileContentViewImpl({
               <FilePreviewToggle
                 active={filePreviewActive}
                 onToggle={() => {
+                  if (fileEditor) {
+                    setSourcePath(showFileEditor ? normalizedPath : undefined);
+                    return;
+                  }
                   if (!filePreviewActive) {
                     capturePostHogEvent(postHog, 'file_preview/opened', {
                       file_kind: getAnalyticsFileKind(normalizedPath),
@@ -2015,7 +2056,10 @@ function SessionFileContentViewImpl({
                   }
                 }}
                 showLabel={
-                  canPreviewHtml && !localHtmlHostPath && htmlScriptSupport === 'automatic'
+                  !fileEditor &&
+                  canPreviewHtml &&
+                  !localHtmlHostPath &&
+                  htmlScriptSupport === 'automatic'
                     ? t('sessions.fileViewer.htmlPreview.show', 'Preview HTML (runs scripts)')
                     : t('sessions.fileViewer.preview.show', 'Preview')
                 }
