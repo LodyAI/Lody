@@ -524,6 +524,9 @@ pub struct SessionPreviewParams {
     pub restart: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_process: Option<bool>,
+    /// Loopback target the user chose; defaults to the session doc's preview target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

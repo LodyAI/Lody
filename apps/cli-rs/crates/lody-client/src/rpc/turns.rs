@@ -2138,21 +2138,15 @@ pub(super) async fn handle_control_turn(
 
     if let Some(machine_id) = trimmed_str(meta_fields.get("machineId")) {
         // The durable `cancelRequest` above is authoritative; the RPC only wakes the daemon.
-        drop(
-            best_effort_feature_rpc(
-                runtime,
-                &ws,
-                &machine_id,
-                "session/cancel",
-                json!({
-                    "sessionId": sid.0,
-                    "requestId": request_id,
-                    "turnId": cancel_turn_id,
-                    "pauseInbox": pause_inbox,
-                }),
-            )
-            .await,
-        );
+        let mut wake = json!({
+            "sessionId": sid.0,
+            "turnId": cancel_turn_id,
+            "pauseInbox": pause_inbox,
+        });
+        if super::catalog::is_uuid(&request_id) {
+            wake["cancelId"] = json!(request_id);
+        }
+        drop(best_effort_feature_rpc(runtime, &ws, &machine_id, "session/cancel", wake).await);
     }
 
     catalog_coord.flush_after_mutation().await?;

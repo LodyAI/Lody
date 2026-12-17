@@ -174,6 +174,13 @@ The host records the claim through proof expiry before dispatch, and checks
 the deadline and session again. An unconfirmed result requires observing
 session state. E2EE continues through its separate authenticated transport.
 
+Web and mobile clients send the plain parameters without `requestToken`, as the
+TS CLI accepts them after its session and machine access check. On a plaintext
+workspace the Rust receiver then admits only the machine owner's own live session
+on that machine (not deleted or archived, with a root owned by the same user),
+before the deadline. A `userId` naming anyone else is refused. Cancel drops
+`userId`; steer and withdrawal carry the owner's.
+
 ## Remote lifecycle acknowledgements
 
 For accepted restart/upgrade responses, `settleMachineLifecycleResponse` attempts

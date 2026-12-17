@@ -153,6 +153,8 @@ impl StreamsRemoteMachineRpc {
                 Duration::from_secs(120)
             }
             "session/generate-title" => Duration::from_secs(70),
+            // The sender's own budget for starting a preview tunnel (WebView `createPreview`).
+            "session/preview-create" => Duration::from_secs(290),
             "session/dispatch-turn" => Duration::from_secs(3).min(self.timeout),
             _ => self.timeout,
         }

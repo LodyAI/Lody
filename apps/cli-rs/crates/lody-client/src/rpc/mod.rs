@@ -3,6 +3,7 @@
 mod catalog;
 mod collab;
 mod session;
+mod session_preview;
 mod settings;
 mod turns;
 
@@ -170,7 +171,7 @@ pub(crate) async fn handle_runtime_call(
             collab::handle_session_automation(runtime, effective_workspace, params).await
         }
         "sessionPreview" => {
-            collab::handle_session_preview(runtime, effective_workspace, params).await
+            session_preview::handle_session_preview(runtime, effective_workspace, params).await
         }
         "sessionWorkspacePath" => {
             collab::handle_session_workspace_path(runtime, effective_workspace, params).await
