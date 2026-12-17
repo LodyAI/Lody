@@ -22,6 +22,51 @@ const RUST_TARGET_TRIPLES = new Map([
   ['win32:arm64', 'aarch64-pc-windows-msvc']
 ])
 
+export const LINUX_GLIBC_FLOOR = '2.28'
+export const LINUX_GLIBCXX_FLOOR = '3.4.25'
+
+function compareVersions(a, b) {
+  const left = a.split('.').map(Number)
+  const right = b.split('.').map(Number)
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
+/**
+ * Fails when an ELF binary requires a glibc or libstdc++ symbol version above the Linux
+ * floor. Reads the dynamic version-needs table with `readelf`, which handles every ELF
+ * architecture regardless of the host.
+ */
+export function assertLinuxGlibcFloor(
+  binaryPath,
+  { spawn = spawnSync, glibcFloor = LINUX_GLIBC_FLOOR, glibcxxFloor = LINUX_GLIBCXX_FLOOR } = {}
+) {
+  const res = spawn('readelf', ['--version-info', '--wide', binaryPath], { encoding: 'utf8' })
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `[rust-cli] readelf failed for ${binaryPath}: ${res.error?.message ?? res.stderr ?? `exit ${String(res.status)}`}`
+    )
+  }
+  const required = { GLIBC: '0', GLIBCXX: '0' }
+  for (const [, name, version] of (res.stdout ?? '').matchAll(/Name: (GLIBCXX|GLIBC)_([0-9.]+)/g)) {
+    if (compareVersions(version, required[name]) > 0) required[name] = version
+  }
+  for (const [name, floor] of [
+    ['GLIBC', glibcFloor],
+    ['GLIBCXX', glibcxxFloor]
+  ]) {
+    if (compareVersions(required[name], floor) > 0) {
+      throw new Error(
+        `[rust-cli] ${binaryPath} requires ${name}_${required[name]}, above the Linux floor ${name}_${floor}`
+      )
+    }
+  }
+  return { glibc: required.GLIBC, glibcxx: required.GLIBCXX }
+}
+
 export function isTruthyFlag(value) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return normalized === '1' || normalized === 'true' || normalized === 'yes'
@@ -428,6 +473,15 @@ export function buildAndStageRustCliForMatrix({
       .filter(Boolean)
   )
 
+  if (targets.some((entry) => entry.platform === 'linux')) {
+    const zigbuildCheck = spawn('cargo-zigbuild', ['--version'], { encoding: 'utf8', env })
+    if (zigbuildCheck.error || zigbuildCheck.status !== 0) {
+      throw new Error(
+        `[rust-cli] cargo-zigbuild is required to build Linux binaries for glibc ${LINUX_GLIBC_FLOOR}: ${zigbuildCheck.error?.message ?? zigbuildCheck.stderr ?? 'missing cargo-zigbuild'}`
+      )
+    }
+  }
+
   const manifestPath = path.join(repoRoot, 'apps', 'cli-rs', 'Cargo.toml')
   const stagedResults = []
 
@@ -452,10 +506,11 @@ export function buildAndStageRustCliForMatrix({
     console.log(
       `[rust-cli] building lody (--features connected) for ${entry.platform}-${entry.arch} (${entry.triple})`
     )
+    const linux = entry.platform === 'linux'
     const buildRes = spawn(
       'cargo',
       [
-        'build',
+        linux ? 'zigbuild' : 'build',
         '--manifest-path',
         manifestPath,
         '--locked',
@@ -465,7 +520,7 @@ export function buildAndStageRustCliForMatrix({
         '--features',
         'connected',
         '--target',
-        entry.triple
+        linux ? `${entry.triple}.${LINUX_GLIBC_FLOOR}` : entry.triple
       ],
       {
         cwd: repoRoot,
@@ -495,6 +550,12 @@ export function buildAndStageRustCliForMatrix({
     )
     if (!isNonEmptyRegularFile(builtBinary, fsImpl)) {
       throw new Error(`[rust-cli] expected built binary missing or empty: ${builtBinary}`)
+    }
+    if (linux) {
+      const required = assertLinuxGlibcFloor(builtBinary, { spawn })
+      console.log(
+        `[rust-cli] ${entry.triple} requires GLIBC_${required.glibc} (floor ${LINUX_GLIBC_FLOOR})`
+      )
     }
 
     const stagedBinary = resolveRustCliStagePath({
