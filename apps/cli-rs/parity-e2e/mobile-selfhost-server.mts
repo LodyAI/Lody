@@ -524,6 +524,7 @@ export interface MobileSelfhostServerOptions {
   buildIfMissing?: boolean;
   startDaemon?: boolean;
   enableDaemonStreamsWs?: boolean;
+  enableCodeCollabWrites?: boolean;
   seedE2ee?: boolean;
   email?: string;
   password?: string;
@@ -735,8 +736,10 @@ export async function startMobileSelfhostServer(
     const machineId = randomUUID();
     const cliToken = `lody_cli_${randomBytes(24).toString('hex')}`;
     const jwtSecret = randomBytes(32);
-    const enableNativeReads = process.env.LODY_SELFHOST_NATIVE_READS === '1';
+    const enableWrites = options.enableCodeCollabWrites === true;
+    const enableNativeReads = enableWrites || process.env.LODY_SELFHOST_NATIVE_READS === '1';
     const readStats = { directory: 0, issued: 0, verified: 0 };
+    let verifiedWrites = 0;
     let readContext: unknown;
     let readGrant:
       | {
@@ -3036,7 +3039,11 @@ export async function startMobileSelfhostServer(
 
         if (enableNativeReads && callerOrigin === siteOrigin) {
           if (pathname === '/__audit/native-reads' && method === 'GET') {
-            sendJson(res, 200, { ...readStats, registered: !!readContext });
+            sendJson(res, 200, {
+              ...readStats,
+              ...(enableWrites ? { verifiedWrites } : {}),
+              registered: !!readContext,
+            });
             return;
           }
           if (pathname === '/api/rpc/identity' && method === 'POST') {
@@ -3079,7 +3086,8 @@ export async function startMobileSelfhostServer(
             });
             return;
           }
-          if (pathname === '/api/rpc/authorize-session-read' && method === 'POST') {
+          const write = enableWrites && pathname === '/api/rpc/authorize-session-write';
+          if ((write || pathname === '/api/rpc/authorize-session-read') && method === 'POST') {
             const body = JSON.parse((await readScannedBody()).toString());
             const g = readGrant;
             if (
@@ -3092,17 +3100,21 @@ export async function startMobileSelfhostServer(
               body.callerDeviceId !== g.callerDeviceId ||
               body.authGeneration !== g.authGeneration ||
               !body.sessionId ||
+              (write &&
+                (body.sessionOwnerUserId !== userId || body.localProjectId !== localProjectId)) ||
               body.sessionId !== body.ownerSessionId
             ) {
               sendJson(res, 403, {});
               return;
             }
-            readStats.verified++;
+            if (write) verifiedWrites++;
+            else readStats.verified++;
             const replyKey = createHmac('sha256', g.root)
               .update('lody.rpc.machine.v1\0' + machineId)
               .digest('base64url');
             sendJson(res, 200, {
               allowed: true,
+              ...(write ? { grantedAccess: 'machine-write-pop-v1' } : {}),
               subjectUserId: userId,
               callerDeviceId: g.callerDeviceId,
               authGeneration: g.authGeneration,
@@ -4224,7 +4236,7 @@ export async function startMobileSelfhostServer(
         extraEnv: {
           LODY_AUTH_URL: internalHttpOrigin,
           LODY_AUTH_SITE_URL: enableNativeReads ? siteOrigin : internalHttpOrigin,
-          ...(enableNativeReads ? { LODY_CODE_COLLAB_V3_STREAMS_READ: '1' } : {}),
+          ...(enableWrites ? { LODY_CODE_COLLAB_V3_STREAMS_SAVE: '1' } : {}),
           LODY_SERVER_URL: internalHttpOrigin,
           LODY_LORO_STREAMS_BASE_URL: internalHttpOrigin,
           LODY_LORO_STREAMS_WS_ENABLED: options.enableDaemonStreamsWs ? 'true' : 'false',

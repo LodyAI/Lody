@@ -39,6 +39,8 @@ pub(super) struct WorkspacePresenceState {
 
 #[derive(Default)]
 pub(super) struct CloudRegistrationTracker {
+    /// Signed write IDs remain claimed across receiver replacement and link reconnects.
+    pub(super) streams_write_claims: super::code_collab_v3_streams::StreamsReplayWindow,
     /// A successful legacy registration or canUse probe does not attest a v3 snapshot.
     pub(super) streams_read_contexts:
         Mutex<BTreeMap<String, lody_ports::CodeCollabV3StreamsContextSnapshot>>,

@@ -20,6 +20,7 @@ import {
   type CodeCollabV3ReadRequest,
   type CodeCollabV3ReadResponse,
   type CodeCollabV3RemoteMethod,
+  type CodeCollabV3SaveRequest,
   type CodeCollabV3StreamsAuthKind,
   type CodeCollabV3StreamsCapabilities,
   type CodeCollabV3StreamsRequestProof,
@@ -184,6 +185,8 @@ export async function computeCodeCollabV3IntentDigest(params: unknown): Promise<
 export type CodeCollabV3StreamsProofSignContext = {
   /** Local callback only. The key never becomes a field of the wire proof. */
   readonly bindReplyKey?: (key: CryptoKey) => void;
+  /** Seal all save fields before signing. Only the per-request encryption key leaves the signer. */
+  readonly sealSave?: (key: CryptoKey) => Promise<string>;
   readonly method: CodeCollabV3RemoteMethod;
   readonly requiredKind: CodeCollabV3StreamsAuthKind;
   readonly workspaceId: string;
@@ -219,15 +222,7 @@ export type CodeCollabV3ReadIdentity = {
   readonly popPublicKey: string;
 };
 
-/** One instance per admitted workspace and login. Only public device material goes to
- * the issuer. Neither a session nor a machine belongs in this identity cache. */
-export function createEd25519CodeCollabV3ReadProofSigner({
-  workspaceId,
-  signal,
-  issueIdentity,
-  onGeneration,
-  now = Date.now,
-}: {
+type CodeCollabV3IdentityOptions = {
   readonly workspaceId: string;
   readonly signal: AbortSignal;
   readonly issueIdentity: (
@@ -236,7 +231,22 @@ export function createEd25519CodeCollabV3ReadProofSigner({
   ) => Promise<unknown>;
   readonly onGeneration: (generation: string) => void;
   readonly now?: () => number;
-}): CodeCollabV3StreamsProofSigner {
+};
+
+/** One instance per admitted workspace and login. Only public device material goes to
+ * the issuer. Neither a session nor a machine belongs in this identity cache. */
+export function createEd25519CodeCollabV3ReadProofSigner(options: CodeCollabV3IdentityOptions) {
+  return createEd25519CodeCollabV3IdentityProofSigner({ ...options, allowSave: false });
+}
+
+export function createEd25519CodeCollabV3IdentityProofSigner({
+  allowSave,
+  workspaceId,
+  signal,
+  issueIdentity,
+  onGeneration,
+  now = Date.now,
+}: CodeCollabV3IdentityOptions & { readonly allowSave: boolean }): CodeCollabV3StreamsProofSigner {
   const callerDeviceId = crypto.randomUUID();
   let lease: CodeCollabV3StreamsGrantLease | undefined;
   let pending: Promise<CodeCollabV3StreamsGrantLease | null> | undefined;
@@ -323,25 +333,31 @@ export function createEd25519CodeCollabV3ReadProofSigner({
       privateKey: key.privateKey,
       getGrant: async (ctx) => {
         if (signal.aborted || ctx.expiresAt <= now()) return null;
-        if (lease && lease.expiresAt > now() + 5_000) return lease;
-        pending ??= issue(popPublicKey).finally(() => {
-          pending = undefined;
-        });
-        return pending;
+        if (!lease || lease.expiresAt <= now() + 5_000) {
+          pending ??= issue(popPublicKey).finally(() => {
+            pending = undefined;
+          });
+          if (!(await pending)) return null;
+        }
+        // The cached identity proves device ownership only. Host checks access separately.
+        return lease ? { ...lease, kind: ctx.requiredKind } : null;
       },
       isCurrent: (ctx, grant) =>
-        !signal.aborted && lease === grant && now() < Math.min(ctx.expiresAt, grant.expiresAt),
+        !signal.aborted &&
+        lease?.replyRootKey === grant.replyRootKey &&
+        now() < Math.min(ctx.expiresAt, grant.expiresAt),
     });
   }
   return async (ctx) => {
     if (
       signal.aborted ||
       ctx.workspaceId !== workspaceId ||
-      ctx.requiredKind !== 'session-read-pop-v1' ||
+      (ctx.method === 'code-collab/v3-save'
+        ? !allowSave || ctx.requiredKind !== 'machine-write-pop-v1' || !ctx.sealSave
+        : ctx.requiredKind !== 'session-read-pop-v1') ||
       !Number.isSafeInteger(ctx.expiresAt) ||
       ctx.expiresAt <= now() ||
       !isCodeCollabV3RemoteMethod(ctx.method) ||
-      ctx.method === 'code-collab/v3-save' ||
       [workspaceId, ctx.machineId, ctx.sessionId, ctx.ownerSessionId].some((id) => {
         const parsed = CodeCollabV3SessionIdSchema.safeParse(id);
         return !parsed.success || parsed.data !== id;
@@ -374,6 +390,31 @@ export function createEd25519CodeCollabV3ProofSigner(options: {
     if (ctx.requiredKind === 'machine-write-pop-v1' && grant.kind !== 'machine-write-pop-v1') {
       return null;
     }
+    const keyBytes = await crypto.subtle.sign(
+      'HMAC',
+      grant.replyRootKey,
+      utf8Encoder.encode(`lody.rpc.machine.v1\0${ctx.machineId}`)
+    );
+    let intentDigest = ctx.intentDigest;
+    if (ctx.method === 'code-collab/v3-save') {
+      if (!ctx.sealSave || grant.kind !== 'machine-write-pop-v1' || ctx.requiredKind !== grant.kind)
+        return null;
+      const kdf = await crypto.subtle.importKey(
+        'raw',
+        keyBytes,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const saveKey = await crypto.subtle.sign(
+        'HMAC',
+        kdf,
+        utf8Encoder.encode(`lody.rpc.machine.save.v1\0${ctx.requestId}`)
+      );
+      intentDigest = await ctx.sealSave(
+        await crypto.subtle.importKey('raw', saveKey, 'AES-GCM', false, ['encrypt'])
+      );
+    }
     const signingInput = buildCodeCollabV3PopSigningInput({
       kind: grant.kind,
       callerDeviceId: options.callerDeviceId,
@@ -386,7 +427,7 @@ export function createEd25519CodeCollabV3ProofSigner(options: {
       method: ctx.method,
       replyTo: ctx.replyTo,
       expiresAt: ctx.expiresAt,
-      intentDigest: ctx.intentDigest,
+      intentDigest,
     });
     const sigBuf = await crypto.subtle.sign(
       'Ed25519',
@@ -405,18 +446,13 @@ export function createEd25519CodeCollabV3ProofSigner(options: {
       requestId: ctx.requestId,
       replyTo: ctx.replyTo,
       expiresAt: ctx.expiresAt,
-      intentDigest: ctx.intentDigest,
+      intentDigest,
       grantToken: grant.grantToken,
       popSignature: bytesToBase64Url(new Uint8Array(sigBuf)),
     };
     const parsed = CodeCollabV3StreamsRequestProofSchema.safeParse(proof);
     if (!parsed.success) return null;
     if (ctx.bindReplyKey) {
-      const keyBytes = await crypto.subtle.sign(
-        'HMAC',
-        grant.replyRootKey,
-        utf8Encoder.encode(`lody.rpc.machine.v1\0${ctx.machineId}`)
-      );
       const replyKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, [
         'decrypt',
       ]);
@@ -526,6 +562,7 @@ export type PlainStreamsCodeCollabV3RpcClientLike = {
   requestCodeCollabV3Remote: (options: {
     readonly method: CodeCollabV3RemoteMethod;
     readonly params: Record<string, unknown>;
+    readonly isRevoked?: () => boolean;
     readonly ownerSessionId?: string;
     readonly signProof: CodeCollabV3StreamsProofSigner;
     readonly timeoutMs?: number;
@@ -545,6 +582,7 @@ export type PlainStreamsCodeCollabV3TransportOptions = {
     | null
     | Promise<CodeCollabV3TrustedRemoteContext | null>;
   readonly signProof: CodeCollabV3StreamsProofSigner;
+  readonly allowSave?: boolean;
   readonly isRevoked?: () => boolean;
   readonly onContextMismatch?: () => void | Promise<void>;
   readonly defaultTimeoutMs?: number;
@@ -571,14 +609,16 @@ export type PlainStreamsCodeCollabV3Transport = {
     options?: { readonly timeoutMs?: number }
   ) => Promise<CodeCollabV3DiffReadResponse | null>;
   readonly save: (
-    params: Record<string, unknown> & { readonly sessionId: string; readonly rootId: string },
+    params: OmitContext<CodeCollabV3SaveRequest>,
     options?: { readonly timeoutMs?: number }
   ) => Promise<unknown>;
 };
 
-function sanitizeReadOnlyStreamsCapabilities(
+function admittedStreamsCapabilities(
+  allowSave: boolean | undefined,
   caps: CodeCollabV3StreamsCapabilities
 ): CodeCollabV3StreamsCapabilities {
+  if (allowSave === true) return caps;
   const { codeCollabV3StreamsSave: _omitSave, ...readOnly } = caps;
   return readOnly;
 }
@@ -606,7 +646,7 @@ function capabilitySatisfiesRequest(
     case 'code-collab/v3-diff-read':
       return caps.codeCollabV3StreamsDiff === 1;
     case 'code-collab/v3-save':
-      return false;
+      return caps.codeCollabV3StreamsSave === 1 && caps.codeCollabV3StreamsFiles === 1;
   }
 }
 
@@ -642,7 +682,8 @@ export function createPlainStreamsCodeCollabV3Transport(
     }
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const caps = sanitizeReadOnlyStreamsCapabilities(
+      const caps = admittedStreamsCapabilities(
+        options.allowSave,
         resolveSupportedCodeCollabV3StreamsCapabilities(currentCtx.capabilities)
       );
       if (!capabilitySatisfiesRequest(caps, method, rawParams)) {
@@ -692,7 +733,8 @@ export function createPlainStreamsCodeCollabV3Transport(
     getSupportedCapabilities: async () => {
       const ctx = await resolveVerifiedContext();
       if (!ctx) return null;
-      return sanitizeReadOnlyStreamsCapabilities(
+      return admittedStreamsCapabilities(
+        options.allowSave,
         resolveSupportedCodeCollabV3StreamsCapabilities(ctx.capabilities)
       );
     },
@@ -802,6 +844,7 @@ export function createPlainStreamsCodeCollabV3Transport(
         async (ctx) =>
           await options.client.requestCodeCollabV3Remote({
             method: 'code-collab/v3-save',
+            isRevoked: options.isRevoked,
             params: {
               ...params,
               hostInstance: ctx.hostInstance,

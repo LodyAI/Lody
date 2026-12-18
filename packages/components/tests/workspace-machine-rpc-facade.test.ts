@@ -8,7 +8,12 @@ import {
   encryptCodeCollabV2RpcPayload,
   type LoroJsonStreamBatch,
 } from '@lody/loro-streams-rpc';
-import { createHash, createHmac, createCipheriv, randomBytes } from 'node:crypto';
+import {
+  buildCodeCollabV3PopSigningInput,
+  type CodeCollabV3StreamsRequestProof,
+} from '@lody/shared/code-collab-v3';
+import { computeCodeCollabV3IntentDigest } from '@lody/loro-streams-rpc';
+import { createHash, createHmac, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
 import {
@@ -3339,7 +3344,7 @@ describe('Agent configuration control', () => {
     expect(sent).toEqual([]);
   });
 
-  it('authenticates ordinary v3 reads on the Streams token origin and drops late replies after withdrawal', async () => {
+  it('authenticates reads and private save blocks on one device identity and drops late replies after withdrawal', async () => {
     const lifetime = new AbortController();
     const session = createStore<PlatformSessionState>({
       status: 'authenticated',
@@ -3405,20 +3410,75 @@ describe('Agent configuration control', () => {
     };
     let receive!: (batch: LoroJsonStreamBatch) => void | Promise<void>;
     let withdraw = false;
+    const decryptedSaves: unknown[] = [];
     const append = async (_: string, value: unknown) => {
       const request = JSON.parse(typeof value === 'string' ? value : JSON.stringify(value));
       const inner = (await decryptCodeCollabV2RpcPayload(request.params, 'owner')) as {
-        v3Proof: { popSignature: string };
+        v3Proof: CodeCollabV3StreamsRequestProof;
+        params: { sessionId: string; nonce: string; ciphertext: string };
       };
       sent.push(inner);
       const iv = randomBytes(12);
       const key = createHmac('sha256', replyRoot)
         .update('lody.rpc.machine.v1\0' + request.machineId)
         .digest();
+      if (request.method === 'code-collab/v3-save') {
+        expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(262144);
+        expect(Object.keys(inner.params).sort()).toEqual(['ciphertext', 'nonce', 'sessionId']);
+        expect(inner.v3Proof.kind).toBe('machine-write-pop-v1');
+        expect(inner.v3Proof.intentDigest).toBe(
+          await computeCodeCollabV3IntentDigest(inner.params)
+        );
+        const pub = await crypto.subtle.importKey(
+          'raw',
+          Buffer.from(issued.at(-1)!.popPublicKey, 'base64url'),
+          'Ed25519',
+          false,
+          ['verify']
+        );
+        const input = buildCodeCollabV3PopSigningInput({
+          ...inner.v3Proof,
+          workspaceId,
+          machineId: remoteMachineId,
+          sessionId,
+          ownerSessionId: 'owner',
+          method: request.method,
+        });
+        expect(
+          await crypto.subtle.verify(
+            'Ed25519',
+            pub,
+            Buffer.from(inner.v3Proof.popSignature, 'base64url'),
+            new Uint8Array(input)
+          )
+        ).toBe(true);
+        const saveKey = createHmac('sha256', key)
+          .update('lody.rpc.machine.save.v1\0' + request.id)
+          .digest();
+        const decipher = createDecipheriv(
+          'aes-256-gcm',
+          saveKey,
+          Buffer.from(inner.params.nonce, 'base64url')
+        );
+        decipher.setAAD(Buffer.from(request.method));
+        const sealed = Buffer.from(inner.params.ciphertext, 'base64url');
+        decipher.setAuthTag(sealed.subarray(-16));
+        decryptedSaves.push(
+          JSON.parse(
+            Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).toString()
+          )
+        );
+      }
       const cipher = createCipheriv('aes-256-gcm', key, iv);
       cipher.setAAD(Buffer.from('lody.rpc.reply.v1\0' + inner.v3Proof.popSignature));
       const ciphertext = Buffer.concat([
-        cipher.update(JSON.stringify(page)),
+        cipher.update(
+          JSON.stringify(
+            request.method === 'code-collab/v3-save'
+              ? { status: 'ok', index: 1, accepted: true }
+              : page
+          )
+        ),
         cipher.final(),
         cipher.getAuthTag(),
       ]);
@@ -3521,7 +3581,11 @@ describe('Agent configuration control', () => {
       expect(await readContext()).toEqual({
         ...context,
         status: 'ok',
-        capabilities: { codeCollabV3StreamsFiles: 1, codeCollabV3StreamsBrowse: 1 },
+        capabilities: {
+          codeCollabV3StreamsFiles: 1,
+          codeCollabV3StreamsBrowse: 1,
+          codeCollabV3StreamsSave: 1,
+        },
       });
       expect(issued).toHaveLength(0);
       expect(await query()).toEqual(page);
@@ -3538,12 +3602,37 @@ describe('Agent configuration control', () => {
           grantToken: 'identity-1',
         },
       });
+      const draft = randomBytes(65536);
+      const put = {
+        op: 'put' as const,
+        sessionId,
+        rootId: 'main' as const,
+        hostInstance: context.hostInstance,
+        capabilityGeneration: 3,
+        saveId: 'a'.repeat(32),
+        uploadId: 'private-upload',
+        index: 1,
+        data: draft.toString('base64'),
+        blockDigest: ('sha256:' +
+          createHash('sha256').update(draft).digest('hex')) as `sha256:${string}`,
+      };
+      const save = () =>
+        facade.requestCodeCollabV3Save('streams', remoteMachineId, put, {
+          ownerSessionId: 'owner',
+        });
+      expect(await save()).toEqual({ status: 'ok', index: 1, accepted: true });
+      expect(issued).toHaveLength(1);
+      expect(decryptedSaves).toEqual([put]);
+      expect(JSON.stringify(sent)).not.toContain('private-upload');
       const first = streams.access.getEpoch(remoteMachineId);
       now += 775000;
+      // Renewal invalidates the upload. Never send an old block using a new identity.
+      expect(await save()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(decryptedSaves).toEqual([put]);
       expect(await query()).toEqual(page);
       expect(issued).toHaveLength(2);
       expect(issued[0]).toEqual(issued[1]);
-      expect(sent[2]).toMatchObject({
+      expect(sent[3]).toMatchObject({
         v3Proof: { grantToken: 'identity-2', authGeneration: 'generation-2' },
       });
       const before = streams.access.getEpoch(remoteMachineId);
@@ -3552,7 +3641,8 @@ describe('Agent configuration control', () => {
       expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });
       expect(streams.access.getEpoch(remoteMachineId)).not.toBe(before);
       expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });
-      expect(sent).toHaveLength(4);
+      expect(await save()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(sent).toHaveLength(5);
       expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
       rows = [view];
       withdraw = false;

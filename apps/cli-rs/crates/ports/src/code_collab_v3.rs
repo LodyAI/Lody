@@ -508,6 +508,11 @@ pub type StreamsGrantFuture<'a> = std::pin::Pin<
 /// ownerSessionId, authGeneration, requestId, method, replyTo, expiresAt, intentDigest)` plus
 /// replay protection and live revocation.
 pub trait CodeCollabV3StreamsAuthPort: Send + Sync {
+    /// Read-only verifiers must never announce or admit saves.
+    fn supports_machine_write(&self) -> bool {
+        false
+    }
+
     /// Untrusted key hint used only to reject bogus signatures before network I/O.
     /// The verified grant must independently attest the same key.
     fn proof_key_hint(&self, token: &str) -> Option<[u8; 32]>;

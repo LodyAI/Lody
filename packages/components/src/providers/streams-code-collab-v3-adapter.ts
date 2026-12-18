@@ -1,5 +1,5 @@
 import {
-  createEd25519CodeCollabV3ReadProofSigner,
+  createEd25519CodeCollabV3IdentityProofSigner,
   createPlainStreamsCodeCollabV3Transport,
   type PlainStreamsCodeCollabV3RpcClientLike,
 } from '@lody/loro-streams-rpc';
@@ -12,6 +12,7 @@ import {
   type CodeCollabV3DiffRequest,
   type CodeCollabV3QueryRequest,
   type CodeCollabV3ReadRequest,
+  type CodeCollabV3SaveRequest,
 } from '@lody/shared/code-collab-v3';
 import { acquireSessionAccessStore } from '@/lib/session-access-store';
 import { jsonValueEqual } from '@/lib/json-value-equal';
@@ -104,7 +105,8 @@ export function createStreamsCodeCollabV3ReadAdapter(
     const unsubscribe = lease.store.subscribe(changed);
     if (status === 'failed') void lease.store.refresh();
     let generation: string | undefined;
-    const signProof = createEd25519CodeCollabV3ReadProofSigner({
+    const signProof = createEd25519CodeCollabV3IdentityProofSigner({
+      allowSave: true,
       workspaceId: deps.workspaceId,
       now: deps.now,
       signal: life.signal,
@@ -200,8 +202,7 @@ export function createStreamsCodeCollabV3ReadAdapter(
       view.codeCollabV3StreamsContext
     );
     if (!parsed.success) return null;
-    const { codeCollabV3StreamsSave: _save, ...capabilities } =
-      resolveSupportedCodeCollabV3StreamsCapabilities(parsed.data.capabilities);
+    const capabilities = resolveSupportedCodeCollabV3StreamsCapabilities(parsed.data.capabilities);
     if (!Object.keys(capabilities).length) return null;
     return { ...parsed.data, capabilities };
   };
@@ -225,7 +226,11 @@ export function createStreamsCodeCollabV3ReadAdapter(
       let signedGeneration: string | undefined;
       const ctx = resolve(machineId);
       const denied = { status: 'error', code: 'permission_denied' } as const;
-      if (plane !== 'streams' || method === 'code-collab/v3-save' || !login || !ctx) return denied;
+      if (plane !== 'streams' || !login || !ctx || !target) return denied;
+      const canSave = ctx.capabilities.codeCollabV3StreamsSave === 1;
+      const write = method === 'code-collab/v3-save';
+      if (write && !canSave) return denied;
+      const targetEpoch = target.epoch;
       if (
         params.hostInstance !== ctx.hostInstance ||
         params.capabilityGeneration !== ctx.capabilityGeneration
@@ -237,6 +242,7 @@ export function createStreamsCodeCollabV3ReadAdapter(
         deps.signal.aborted ||
         !authenticated() ||
         targets.get(machineId) !== target ||
+        (write && target.epoch !== targetEpoch) ||
         (signedGeneration !== undefined && signedGeneration !== login.generation());
       const client = await deps.getClient(machineId);
       if (isRevoked()) return denied;
@@ -245,8 +251,16 @@ export function createStreamsCodeCollabV3ReadAdapter(
         ownerSessionId: options?.ownerSessionId ?? params.sessionId,
         getTrustedRemoteContext: () => (isRevoked() ? null : ctx),
         isRevoked,
+        allowSave: canSave,
         signProof: async (request) => {
-          if (isRevoked()) return null;
+          if (
+            isRevoked() ||
+            request.method !== method ||
+            request.machineId !== machineId ||
+            request.sessionId !== params.sessionId ||
+            request.ownerSessionId !== (options?.ownerSessionId ?? params.sessionId)
+          )
+            return null;
           const proof = await login.signProof(request);
           signedGeneration = proof?.authGeneration;
           return isRevoked() ? null : proof;
@@ -262,6 +276,8 @@ export function createStreamsCodeCollabV3ReadAdapter(
           return transport.read(params as CodeCollabV3ReadRequest);
         case 'code-collab/v3-diff-read':
           return transport.diffRead(params as CodeCollabV3DiffReadRequest);
+        case 'code-collab/v3-save':
+          return transport.save(params as CodeCollabV3SaveRequest);
       }
     },
   };

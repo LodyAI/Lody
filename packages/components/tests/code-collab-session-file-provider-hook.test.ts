@@ -12,6 +12,8 @@ import { Flock } from '@loro-dev/flock-wasm';
 import {
   encodeCodeCollabV3Base64,
   type CodeCollabV3Sha256Digest,
+  type CodeCollabV3SaveRequest,
+  type CodeCollabV3SaveResponse,
 } from '@lody/shared/code-collab-v3';
 import { SaveTextConflictError } from '../src/lib/code-collab-save-errors';
 import {
@@ -1505,8 +1507,14 @@ describe('useCodeCollabSessionFileProvider', () => {
     expect(memberV3Diff).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['e2ee', 'streams'] as const)('%s v3 reads and save gates', async (expectedPlane) => {
+  const remoteModes = ['e2ee', 'streams', 'streams-save', 'streams-read-role'] as const;
+  it.each(remoteModes)('%s v3 reads and save gates', async (mode) => {
+    const canSave = mode === 'streams-save';
+    const expectedPlane = mode === 'e2ee' ? 'e2ee' : 'streams';
     const ordinary = expectedPlane === 'streams';
+    const saves: CodeCollabV3SaveRequest[] = [];
+    const draft = 'x'.repeat(65536) + '世界';
+    const draftBytes = new TextEncoder().encode(draft);
     let epoch = 1;
     const listeners = new Set<() => void>();
     const sha256 = (bytes: Uint8Array): CodeCollabV3Sha256Digest =>
@@ -1576,6 +1584,39 @@ describe('useCodeCollabSessionFileProvider', () => {
         requestFilePreview: legacyPreview,
         requestCodeCollabOpenCurrentDiff: legacyDiff,
         requestCodeCollabSaveText: legacySave,
+        requestCodeCollabV3Save: async (
+          plane: string,
+          machine: MachineId,
+          req: CodeCollabV3SaveRequest
+        ): Promise<CodeCollabV3SaveResponse | null> => {
+          expect(plane).toBe('streams');
+          expect(machine).toBe(machineId);
+          saves.push(req);
+          switch (req.op) {
+            case 'begin':
+              return {
+                status: 'ok',
+                uploadId: 'upload-1',
+                blockBytes: 65536,
+                expiresAt: 9999999999999,
+              };
+            case 'put':
+              return { status: 'ok', accepted: true, index: req.index };
+            case 'single':
+            case 'commit':
+              return null;
+            case 'status':
+              if (saves.at(-2)?.op === 'single') return { status: 'error', code: 'unavailable' };
+              return {
+                status: 'ok',
+                version: 'saved',
+                rawBytes: draftBytes.byteLength,
+                digest: sha256(draftBytes),
+              };
+            default:
+              throw Error('unexpected save operation');
+          }
+        },
         requestCodeCollabV3Context: async (plane: string) => {
           expect(plane).toBe(expectedPlane);
           return {
@@ -1586,6 +1627,9 @@ describe('useCodeCollabSessionFileProvider', () => {
               ? {
                   codeCollabV3StreamsFiles: 1,
                   codeCollabV3StreamsDiff: 1,
+                  ...(canSave || mode === 'streams-read-role'
+                    ? { codeCollabV3StreamsSave: 1 }
+                    : {}),
                 }
               : {
                   codeCollabV3E2eeBrowse: 1,
@@ -1778,6 +1822,7 @@ describe('useCodeCollabSessionFileProvider', () => {
         Provider,
         { store },
         createElement(ProviderHarness, {
+          requestedRole: mode === 'streams-read-role' ? 'read' : 'write',
           sessionId,
           machineId,
           onUpdate: (result) => updates.push(result),
@@ -1804,8 +1849,25 @@ describe('useCodeCollabSessionFileProvider', () => {
     expect(full.status).toBe('ready');
     expect(v3ReadCalls).toHaveLength(1);
     expect(legacyPreview).not.toHaveBeenCalled();
-    const saved = await provider!.saveText('README.md', 'updated full\n');
-    if (ordinary) {
+    const saved = await provider!.saveText('README.md', canSave ? draft : 'updated full\n');
+    if (canSave) {
+      expect(saved.status).toBe('ready');
+      if (full.status === 'ready') expect(full.entry.readonly).toBe(false);
+      expect(saves.map((r) => r.op)).toEqual(['begin', 'put', 'put', 'commit', 'status']);
+      expect(new Set(saves.map((r) => r.saveId)).size).toBe(1);
+      expect(saves[0]).toMatchObject({
+        baseDigest: fullDigest,
+        baseVersion: 'v-readme-1',
+        newDigest: sha256(draftBytes),
+      });
+      const blocks = saves.filter((r) => r.op === 'put').sort((a, b) => a.index - b.index);
+      expect(blocks.map((b) => Buffer.from(b.data, 'base64').toString()).join('')).toBe(draft);
+      await expect(provider!.saveText('README.md', 'unconfirmed')).rejects.toThrow(/unknown/i);
+      await expect(provider!.saveText('README.md', 'newer draft')).rejects.toThrow(/unknown/i);
+      expect(saves.slice(5).map((r) => r.op)).toEqual(['single', 'status']);
+      expect(saves[5]?.saveId).toEqual(saves[6]?.saveId);
+      expect(legacySave).not.toHaveBeenCalled();
+    } else if (ordinary) {
       expect(saved.status).toBe('unavailable');
       if (full.status === 'ready') expect(full.entry.readonly).toBe(true);
       expect(legacySave).not.toHaveBeenCalled();
@@ -1821,6 +1883,7 @@ describe('useCodeCollabSessionFileProvider', () => {
       expect(legacySave).toHaveBeenCalledTimes(2);
       expect(legacySave.mock.calls[1]?.[1]?.baseDigest).toBe(smallDigest);
     }
+    if (!canSave) expect(saves).toEqual([]);
     const diffRes = await provider!.getDiff('README.md');
     expect(diffRes.status).toBe('ready-parsed');
     expect(v3DiffReadCalls).toHaveLength(1);
@@ -2090,6 +2153,7 @@ describe('useCodeCollabSessionFileProvider', () => {
 });
 
 function ProviderHarness({
+  requestedRole,
   sessionId,
   machineId,
   acquireFileIndex,
@@ -2098,6 +2162,7 @@ function ProviderHarness({
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
   readonly acquireFileIndex?: boolean;
+  readonly requestedRole?: 'read' | 'write';
   readonly onUpdate: (result: UseCodeCollabSessionFileProviderResult) => void;
 }) {
   const result = useCodeCollabSessionFileProvider({
@@ -2105,6 +2170,7 @@ function ProviderHarness({
     sessionId,
     enabled: true,
     ...(acquireFileIndex === undefined ? {} : { acquireFileIndex }),
+    requestedRole,
     machineId,
     requestedByUserId: 'user-1',
   });

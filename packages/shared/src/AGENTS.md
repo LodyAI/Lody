@@ -73,7 +73,7 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 ## Code Collab
 
 - [Code Collab v3](../../../specs/code-collab-v3.md) requires per-plane negotiation.
-  Keep context local. Gate E2EE reads by capability. Reject remote v3 Save.
+  Keep context local. Gate E2EE reads by capability. Reject E2EE v3 Save.
   Cap envelopes at 256 KiB. Only confirmed pre-dispatch incompatibility permits
   fallback. Reconcile writes by save ID.
 - `codeCollabDiffBlobs` v1 gates manifest/blob RPCs and opaque `[path, 'v']` siblings.

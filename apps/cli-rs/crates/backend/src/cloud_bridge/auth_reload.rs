@@ -246,23 +246,46 @@ impl CloudCoordinator {
             .lock()
             .remove(workspace_id);
         if let Some(snapshot) = self.code_collab_v3_streams_context(workspace_id) {
-            match convex
-                .register_machine(workspace_id, &self.ctx.machine_id, Some(&snapshot))
-                .await
-            {
-                Ok(()) => {
-                    if self.code_collab_v3_streams_context(workspace_id).as_ref() == Some(&snapshot)
-                    {
-                        self.registration
-                            .streams_read_contexts
-                            .lock()
-                            .insert(workspace_id.to_owned(), snapshot);
+            let mut candidate = snapshot.clone();
+            loop {
+                match convex
+                    .register_machine(workspace_id, &self.ctx.machine_id, Some(&candidate))
+                    .await
+                {
+                    Ok(()) => {
+                        if self.code_collab_v3_streams_context(workspace_id).as_ref()
+                            == Some(&snapshot)
+                        {
+                            self.registration
+                                .streams_read_contexts
+                                .lock()
+                                .insert(workspace_id.to_owned(), candidate);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    // Legacy workspaces have no descriptor and cannot register
+                    // either snapshot. Only an old validator may still accept reads.
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::UnclassifiedWorkspace) =>
+                    {
+                        break;
+                    }
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::OlderValidator) =>
+                    {
+                        if candidate
+                            .capabilities
+                            .code_collab_v3_streams_save
+                            .take()
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
-                // A successful legacy registration never enables v3 reads.
-                Err(err) if RegistrationCompatibility::from_error(&err).is_some() => {}
-                Err(err) => return Err(err),
             }
         }
         convex

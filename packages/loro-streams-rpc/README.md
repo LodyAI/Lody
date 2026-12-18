@@ -22,7 +22,7 @@ to the Browse and DiffList capabilities. E2EE uses one signed frame. Ordinary
 Streams requires a verified target, a session grant and a device signature that
 also binds the reply stream. The owner-session content key alone cannot
 authenticate a caller. The public daemon leaves the ordinary adapter off
-without a trusted grant verifier. Both adapters reject remote v3 Save.
+without a trusted grant verifier. E2EE v3 Save stays disabled.
 
 The ordinary renderer borrows the authenticated Session access subscription.
 Only the registered machine owner (`canManage: true`) with a matching, valid
@@ -42,6 +42,24 @@ off Streams. Replies use a machine-specific AES-256-GCM key derived by HMAC-SHA2
 and authenticate the exact request signature as additional data. Only authenticated
 `result` frames complete a read, including business errors. Bare errors and old
 owner-derived encryption cannot supply content or refresh capabilities.
+
+## Ordinary Streams v3 saves
+
+Only a writable owner session with both Streams Files and Save at version 1 may
+start or resume an upload. Use the same device identity as reads. Each operation,
+including status, requires a machine-write-pop-v1 proof and a separate Host
+write grant. A read grant cannot authorize a save.
+
+Session participants can open the outer envelope. Encrypt the complete save
+parameters with AES-256-GCM before signing. Derive the request key via
+HMAC-SHA256 keyed by the machine reply key over UTF-8
+`lody.rpc.machine.save.v1\\0<requestId>` (a NUL separator). Use a random
+12-byte nonce and UTF-8 `code-collab/v3-save` as associated data. Sign the
+intent digest of `{sessionId, nonce, ciphertext}` with unpadded base64url
+bytes and a trailing 16-byte tag. Authenticate replies as for reads.
+
+Reconcile uncertain outcomes with a fresh status request for the original save ID.
+Keep the draft when a receipt cannot be verified. Never retry through legacy writes.
 
 ## Encrypted dispatch
 
