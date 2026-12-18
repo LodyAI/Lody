@@ -548,7 +548,7 @@ pub(crate) fn classify_blocked_sync_decision(
     }
 }
 
-async fn fetch_roost_turns_batch(
+pub(crate) async fn fetch_roost_turns_batch(
     roost: &loro_repo_client::RoostHandle,
     turn_ids: Vec<String>,
     read_mode: ReadMode,
