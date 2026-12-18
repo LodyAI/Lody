@@ -1,4 +1,8 @@
-import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
+import {
+  isSessionInMyScope,
+  isSessionInTaskMachineFilter,
+  isSessionInTaskOwnerFilter,
+} from '@/lib/session-visibility';
 import {
   getEffectiveSessionLastMessageAt,
   sessionHasUnreadMessages,
@@ -60,6 +64,8 @@ export type BuildSessionListRowsOptions = {
   scope: SessionListScope;
   /** Team scope only: the owners whose tasks to list; omitted or `null` lists every owner. */
   ownerIds?: ReadonlySet<string> | null;
+  /** Machines whose tasks to list; omitted or `null` lists every machine. */
+  machineIds?: ReadonlySet<string> | null;
   currentUserId: string | null | undefined;
   defaultTitle: string;
   /** Set of online machine IDs - sessions with machines not in this set are considered offline */
@@ -514,6 +520,7 @@ export function buildSessionListRows(
   const {
     scope,
     ownerIds,
+    machineIds,
     currentUserId,
     defaultTitle,
     onlineMachineIds,
@@ -575,13 +582,21 @@ export function buildSessionListRows(
       return [];
     }
     return sessions
-      .filter((session) => isSessionInMyScope(session, currentUserId))
+      .filter(
+        (session) =>
+          isSessionInMyScope(session, currentUserId) &&
+          isSessionInTaskMachineFilter(session, machineIds ?? null)
+      )
       .map((session) => mapAndAggregate(session));
   }
 
   // For team scope, include owner info
   return sessions
-    .filter((session) => isSessionInTaskOwnerFilter(session, ownerIds ?? null))
+    .filter(
+      (session) =>
+        isSessionInTaskOwnerFilter(session, ownerIds ?? null) &&
+        isSessionInTaskMachineFilter(session, machineIds ?? null)
+    )
     .map((session) => mapAndAggregate(session, getOwner(session.userId)));
 }
 
