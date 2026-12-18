@@ -2300,8 +2300,15 @@ describe('Auto delivery', () => {
         const outstanding = () => receipts().filter((receipt) => !terminal.includes(receipt.state));
         const pass = () => {
           for (const receipt of outstanding())
-            if (settings && deliveryStepCurrent(ledger, 'session', receipt.event.id).value === 'no')
+            if (
+              settings &&
+              deliveryStepCurrent(ledger, 'session', receipt.event.id).value === 'no'
+            ) {
               ledger.update(receipt.id, receipt.state, { state: 'superseded' }, now);
+              if (receipt.event.data.step === 'merge') {
+                epoch.merges.delete(String(receipt.event.data.headSha));
+              }
+            }
           if (!settings) return;
           const current = meta();
           const before = readDeliveryProgress(ledger, 'session');
@@ -2412,6 +2419,9 @@ describe('Auto delivery', () => {
                     ? { state: 'queued' as const, reason: undefined }
                     : { state: outcome };
               ledger.update(receipt.id, receipt.state, patch, now);
+              if (outcome === 'superseded' && receipt.event.data.step === 'merge') {
+                epoch.merges.delete(String(receipt.event.data.headSha));
+              }
               break;
             }
             case 'turn': {

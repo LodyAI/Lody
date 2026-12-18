@@ -373,6 +373,13 @@ export function decideDelivery(input: {
   }
   if (input.lastStep?.state === 'failed')
     return emit(lastUrl, { state: 'stalled', reason: 'request_failed' });
+  if (last && last.step === 'merge' && input.lastStep?.state === 'superseded') {
+    const attempts = readPrAttempts(progress, last.prUrl);
+    attempts.mergeHeads = attempts.mergeHeads.filter((sha) => sha !== last.headSha);
+    writePrAttempts(progress, last.prUrl, attempts);
+    delete progress.lastStep;
+    progress.retuneSeq = (progress.retuneSeq ?? 0) + 1;
+  }
   const settledAt = input.lastStep?.state === 'settled' ? input.lastStep.at : undefined;
 
   if (!progress.prUrls?.length) {
