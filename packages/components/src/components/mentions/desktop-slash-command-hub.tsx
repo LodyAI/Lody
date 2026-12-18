@@ -485,6 +485,8 @@ export type DesktopSlashCommandHubProps = {
   onPromptChange: (nextValue: string) => void;
   promptElement: ComposerInputElement | null;
   availableCommands?: readonly AcpCommandSummary[];
+  /** Reactive committed mention ranges from the composer (including pre-hydration persisted ranges). */
+  committedMentionRanges?: ReadonlyArray<{ start: number; end: number }>;
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
   onInsertAgentRoleMention?: (item: SlashHubRoleItem, replaceStart: number, replaceEnd: number) => boolean;
   onInsertCommandMention?: (commandToken: string, replaceStart: number, replaceEnd: number) => boolean;
@@ -557,6 +559,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onPromptChange,
     promptElement,
     availableCommands,
+    committedMentionRanges,
     promptShortcutSource,
     onInsertAgentRoleMention,
     onInsertCommandMention,
@@ -644,12 +647,20 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const triggerMatch: SlashTriggerMatch | null = React.useMemo(() => {
     if (disabled) return null;
-    const blockedRanges = readCommittedMentionRanges(promptElement);
+    const blockedRanges = committedMentionRanges ?? readCommittedMentionRanges(promptElement);
     return detectSlashHubTrigger(promptValue, caret, activeScope, {
       blockedRanges,
       blockedInlineTokens,
     });
-  }, [activeScope, blockedInlineTokens, caret, disabled, promptElement, promptValue]);
+  }, [
+    activeScope,
+    blockedInlineTokens,
+    caret,
+    committedMentionRanges,
+    disabled,
+    promptElement,
+    promptValue,
+  ]);
 
   const scopeStackRef = React.useRef<SlashHubScope[]>([]);
 

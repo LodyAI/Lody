@@ -436,6 +436,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     initialValue,
     controller,
     availableCommands,
+    committedMentionRanges,
     testId = 'hub-input',
     onInputElement,
     onInsertAgentRoleMention,
@@ -443,6 +444,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     initialValue: string;
     controller: SlashHubController;
     availableCommands?: Array<{ name: string; description?: string }>;
+    committedMentionRanges?: ReadonlyArray<{ start: number; end: number }>;
     testId?: string;
     onInputElement?: (el: HTMLTextAreaElement | null) => void;
     onInsertAgentRoleMention?: (item: SlashHubRoleItem, start: number, end: number) => boolean;
@@ -474,6 +476,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
           onPromptChange={setValue}
           promptElement={el}
           availableCommands={availableCommands}
+          committedMentionRanges={committedMentionRanges}
           onInsertAgentRoleMention={onInsertAgentRoleMention}
         />
       </div>
@@ -599,6 +602,68 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     await dispatchKey('Enter');
     expect(onMoveToFocus).not.toHaveBeenCalled();
     expect(getInput().value).toBe('/status ');
+
+    const onFork = vi.fn();
+    const onSleep = vi.fn();
+    const restoredController: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake: vi.fn(),
+        onSleep,
+      },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        fork: {
+          isForking: false,
+          options: [{ id: 'current', label: 'Current branch' }],
+          onFork,
+        },
+      },
+    };
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'restored-fork',
+            initialValue: '/fork ',
+            controller: restoredController,
+            availableCommands: [],
+            committedMentionRanges: [{ start: 0, end: 5 }],
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(getHub()).toBeNull();
+    await dispatchKey('Enter');
+    expect(onFork).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/fork ');
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'restored-sleep',
+            initialValue: '/sleep',
+            controller: restoredController,
+            availableCommands: [],
+            committedMentionRanges: [{ start: 0, end: 6 }],
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(getHub()).toBeNull();
+    await dispatchKey('Enter');
+    expect(onSleep).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/sleep');
   });
 
   it('supports Tab safe nav, ⇧Enter chaining, ⌘/ + Esc strip vs typed Esc preserve, and ⌘Z undo invalidation on edit', async () => {
