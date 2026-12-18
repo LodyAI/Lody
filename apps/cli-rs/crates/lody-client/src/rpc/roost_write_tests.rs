@@ -1087,4 +1087,115 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
         .expect_err("width: 0 image must be rejected on Save");
     assert_eq!(err_bad_width.kind, PortErrorKind::InvalidInput);
     assert_eq!(err_bad_width.message, "invalid_attachment");
+
+    // Round-5 P1: retained desktop `local_attachment` blocks MUST count toward the 8-image and
+    // 8-file caps in `plan_mq_mutation(Save)` (matching `SessionInputBlocksSchema:417-420`).
+    let retained_5_local_imgs: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/local-img-{i}.png"),
+                "kind": "image",
+                "fileName": format!("local-img-{i}.png"),
+                "mimeType": "image/png",
+                "sizeBytes": 128
+            })
+        })
+        .collect();
+    let local_img_mq = vec![json!({
+        "id": "q-local-img",
+        "task": "local img task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "local img task",
+            "inputBlocks": retained_5_local_imgs
+        }
+    })];
+    let local_img_root = json!({ "mq": local_img_mq });
+    let params_local_9_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-local-img",
+        "userId": "u-1",
+        "text": "5 local imgs + 4 added imgs",
+        "attachmentBlocks": add_4_imgs
+    }))
+    .expect("parse local 9 imgs");
+    let err_local_9 = plan_mq_mutation(
+        &params_local_9_imgs,
+        &save_extras_5,
+        &local_img_mq,
+        1_000,
+        &local_img_root,
+    )
+    .expect_err("5 retained local_attachment(image) + 4 added image = 9 must fail");
+    assert_eq!(err_local_9.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_local_9.message, "attachment_limit");
+
+    let params_local_8_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-local-img",
+        "userId": "u-1",
+        "text": "5 local imgs + 3 added imgs",
+        "attachmentBlocks": add_3_imgs
+    }))
+    .expect("parse local 8 imgs");
+    plan_mq_mutation(
+        &params_local_8_imgs,
+        &save_extras_5,
+        &local_img_mq,
+        1_000,
+        &local_img_root,
+    )
+    .expect("5 retained local_attachment(image) + 3 added image = 8 must succeed");
+
+    let retained_5_local_files: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/local-file-{i}.txt"),
+                "kind": "file",
+                "fileName": format!("local-file-{i}.txt"),
+                "mimeType": "text/plain",
+                "sizeBytes": 64
+            })
+        })
+        .collect();
+    let local_file_mq = vec![json!({
+        "id": "q-local-file",
+        "task": "local file task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "local file task",
+            "inputBlocks": retained_5_local_files
+        }
+    })];
+    let local_file_root = json!({ "mq": local_file_mq });
+    let params_local_9_files: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-local-file",
+        "userId": "u-1",
+        "text": "5 local files + 4 added files",
+        "attachmentBlocks": add_4_files
+    }))
+    .expect("parse local 9 files");
+    let err_local_9_files = plan_mq_mutation(
+        &params_local_9_files,
+        &save_extras_5,
+        &local_file_mq,
+        1_000,
+        &local_file_root,
+    )
+    .expect_err("5 retained local_attachment(file) + 4 added file = 9 must fail");
+    assert_eq!(err_local_9_files.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_local_9_files.message, "attachment_limit");
 }

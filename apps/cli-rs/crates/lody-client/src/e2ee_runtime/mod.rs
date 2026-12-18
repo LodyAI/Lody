@@ -57,7 +57,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
@@ -189,6 +189,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     pub(super) seed_lock: AsyncMutex<()>,
     pub(super) logout_gen: AtomicU64,
+    pub(super) logout_in_progress: AtomicUsize,
     pub(super) last_bound_account_id: RwLock<Option<String>>,
     pub(super) pending_seed_delete_accounts: RwLock<BTreeSet<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
@@ -250,6 +251,7 @@ impl LoroE2eeRuntimeEngine {
             cached_recovery_vault: AsyncMutex::new(None),
             seed_lock: AsyncMutex::new(()),
             logout_gen: AtomicU64::new(0),
+            logout_in_progress: AtomicUsize::new(0),
             last_bound_account_id: RwLock::new(None),
             pending_seed_delete_accounts: RwLock::new(BTreeSet::new()),
             legacy_ts_data_dir: RwLock::new(None),
@@ -2600,6 +2602,127 @@ mod tests {
         assert!(
             engine.last_bound_account_id.read().is_none(),
             "stale ROOST_WRITER_SEED resuming after logout must NEVER re-populate last_bound_account_id"
+        );
+
+        // (c) Mid-Step-1 TOCTOU test: hold `cached_recovery_vault` so `handle_lock(logout)`
+        // pauses inside Step 1 AFTER `LogoutFenceGuard::enter` has bumped `logout_gen` and
+        // BEFORE `pre_logout_hook` / `seed_lock`. A concurrent `ROOST_WRITER_SEED` entering
+        // mid-Step-1 MUST fail closed immediately AND cannot recreate the seed after logout
+        // finishes! Also verifies post-logout fresh login succeeds (not wedged) and cancelling
+        // a logout future cleanly drops `logout_in_progress` back to 0.
+        std::fs::write(&seed_path, [0x88u8; 32]).unwrap();
+        *engine.last_bound_account_id.write() = Some("acct-hang".to_string());
+        let gen_before_mid = engine.logout_gen.load(Ordering::SeqCst);
+
+        // Spawn an in-flight ROOST_WRITER_SEED BEFORE logout starts, pausing it inside
+        // `current_user_id().await` with `captured_gen == gen_before_mid`.
+        let engine_inflight = Arc::clone(&engine);
+        let inflight_seed_task = tokio::spawn(async move {
+            engine_inflight
+                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .await
+        });
+        entered.notified().await;
+        let calls_before_mid = backend.current_user_calls.load(Ordering::SeqCst);
+
+        let vault_hold = engine.cached_recovery_vault.lock().await;
+        let engine_for_logout = Arc::clone(&engine);
+        let ws_for_logout = ws.clone();
+        let logout_task = tokio::spawn(async move {
+            engine_for_logout
+                .execute_e2ee_command(&ws_for_logout, "lock", json!({ "reason": "logout" }))
+                .await
+        });
+        // Deterministically wait until `handle_lock(logout)` has entered `LogoutFenceGuard`
+        // and paused on `cached_recovery_vault.lock().await` inside Step 1.
+        while engine.logout_in_progress.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            engine.logout_gen.load(Ordering::SeqCst),
+            gen_before_mid + 1,
+            "LogoutFenceGuard::enter must bump logout_gen on Step 1 entry"
+        );
+
+        // (c1) Resume the pre-logout in-flight ROOST_WRITER_SEED while logout is paused mid-Step-1
+        // (BEFORE logout even acquires `seed_lock`): under `_guard` it MUST observe
+        // `logout_in_progress > 0 || logout_gen != captured_gen` and fail closed!
+        release.notify_one();
+        let inflight_err = inflight_seed_task
+            .await
+            .expect("join inflight seed task")
+            .expect_err("in-flight ROOST_WRITER_SEED waking mid-Step-1 must fail closed");
+        assert_eq!(inflight_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(inflight_err.message, "e2ee_workspace_locked");
+
+        // (c2) Concurrent ROOST_WRITER_SEED entering mid-Step-1 MUST fail closed immediately
+        // without invoking current_user_id() or recreating the seed after logout completes.
+        let mid_err = engine
+            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .await
+            .expect_err("mid-Step-1 ROOST_WRITER_SEED must fail closed");
+        assert_eq!(mid_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(mid_err.message, "e2ee_workspace_locked");
+        assert_eq!(
+            backend.current_user_calls.load(Ordering::SeqCst),
+            calls_before_mid,
+            "mid-Step-1 ROOST_WRITER_SEED must fail before invoking current_user_id()"
+        );
+
+        // Release Step 1 pause; logout finishes Steps 1-4, deletes seed, bumps logout_gen a
+        // second time under `_seed_guard`, and decrements `logout_in_progress` back to 0.
+        drop(vault_hold);
+        logout_task
+            .await
+            .expect("join mid-Step-1 logout task")
+            .expect("mid-Step-1 logout succeeds");
+        assert_eq!(engine.logout_in_progress.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.logout_gen.load(Ordering::SeqCst), gen_before_mid + 2);
+        assert!(!seed_path.exists());
+        assert!(engine.last_bound_account_id.read().is_none());
+
+        // Verify cancelled logout future drops `LogoutFenceGuard` cleanly (never wedges).
+        {
+            let vault_hold_cancel = engine.cached_recovery_vault.lock().await;
+            let engine_cancel = Arc::clone(&engine);
+            let ws_cancel = ws.clone();
+            let cancel_task = tokio::spawn(async move {
+                engine_cancel
+                    .execute_e2ee_command(&ws_cancel, "lock", json!({ "reason": "logout" }))
+                    .await
+            });
+            while engine.logout_in_progress.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            cancel_task.abort();
+            drop(cancel_task.await);
+            drop(vault_hold_cancel);
+        }
+        assert_eq!(
+            engine.logout_in_progress.load(Ordering::SeqCst),
+            0,
+            "aborted logout future must release logout_in_progress via RAII Drop guard"
+        );
+
+        // Post-logout fresh account login succeeds (proves fence is not wedged).
+        *backend.cached.write() = Some("acct-after".to_string());
+        *backend.release_value.write() = Some("acct-after".to_string());
+        let engine_after = Arc::clone(&engine);
+        let after_task = tokio::spawn(async move {
+            engine_after
+                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .await
+        });
+        entered.notified().await;
+        release.notify_one();
+        let after_res = after_task
+            .await
+            .expect("join post-logout seed task")
+            .expect("post-logout ROOST_WRITER_SEED for new account must succeed");
+        assert!(after_res["seedB64"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            engine.last_bound_account_id.read().as_deref(),
+            Some("acct-after")
         );
 
         drop(std::fs::remove_dir_all(&dir));

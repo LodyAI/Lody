@@ -1051,15 +1051,25 @@ pub fn append_message_quotes(
     (out, spans)
 }
 
-/// Enforces the 8-image / 8-file / 16-total attachment caps across combined attachment blocks.
+/// Enforces the 8-image / 8-file / 16-total attachment caps across combined attachment blocks
+/// (counting both uploaded `image`/`file` blocks and retained desktop `local_attachment` blocks,
+/// matching `SessionInputBlocksSchema` in `packages/shared/src/message-schemas.ts:417-420`).
 pub fn check_attachment_limits(attachments: &[Value]) -> Result<(), &'static str> {
     let image_count = attachments
         .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+        .filter(|b| match b.get("type").and_then(Value::as_str) {
+            Some("image") => true,
+            Some("local_attachment") => b.get("kind").and_then(Value::as_str) == Some("image"),
+            _ => false,
+        })
         .count();
     let file_count = attachments
         .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("file"))
+        .filter(|b| match b.get("type").and_then(Value::as_str) {
+            Some("file") => true,
+            Some("local_attachment") => b.get("kind").and_then(Value::as_str) == Some("file"),
+            _ => false,
+        })
         .count();
     if image_count > MAX_IMAGE_ATTACHMENTS
         || file_count > MAX_FILE_ATTACHMENTS
@@ -2182,5 +2192,68 @@ mod tests {
                 "retained file null {k} must be stripped"
             );
         }
+
+        // Round-5 P1: check_attachment_limits MUST count retained `local_attachment` blocks by
+        // `kind` (`"image"` / `"file"`), matching `SessionInputBlocksSchema:417-420`.
+        let local_img = |i: usize| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/img-{i}.png"),
+                "kind": "image",
+                "fileName": format!("img-{i}.png"),
+                "mimeType": "image/png",
+                "sizeBytes": 128
+            })
+        };
+        let local_file = |i: usize| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/doc-{i}.txt"),
+                "kind": "file",
+                "fileName": format!("doc-{i}.txt"),
+                "mimeType": "text/plain",
+                "sizeBytes": 64
+            })
+        };
+        let mut mixed_9_imgs: Vec<Value> = (0..5).map(local_img).collect();
+        mixed_9_imgs.extend((0..4).map(|i| {
+            json!({
+                "type": "image",
+                "imageId": format!("u-img-{i}"),
+                "mimeType": "image/png",
+                "sizeBytes": 128
+            })
+        }));
+        assert_eq!(
+            check_attachment_limits(&mixed_9_imgs),
+            Err("attachment_limit"),
+            "5 local_attachment(image) + 4 image = 9 images must exceed 8-image cap"
+        );
+        mixed_9_imgs.pop();
+        assert_eq!(check_attachment_limits(&mixed_9_imgs), Ok(()));
+
+        let mut mixed_9_files: Vec<Value> = (0..5).map(local_file).collect();
+        mixed_9_files.extend((0..4).map(|i| {
+            json!({
+                "type": "file",
+                "fileId": format!("u-file-{i}"),
+                "fileName": format!("u-{i}.txt"),
+                "mimeType": "text/plain",
+                "sizeBytes": 64,
+                "sha256": "aa",
+                "textPreview": true,
+                "transport": "r2",
+                "uploadedAt": 1
+            })
+        }));
+        assert_eq!(
+            check_attachment_limits(&mixed_9_files),
+            Err("attachment_limit"),
+            "5 local_attachment(file) + 4 file = 9 files must exceed 8-file cap"
+        );
+        mixed_9_files.pop();
+        assert_eq!(check_attachment_limits(&mixed_9_files), Ok(()));
     }
 }

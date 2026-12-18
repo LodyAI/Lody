@@ -2,6 +2,7 @@
 //! ledger/epoch operations, and legacy TS cutover detection.
 
 use super::custody::has_valid_account_hash;
+use super::intent::LogoutFenceGuard;
 use super::pins::VerifiedPinProof;
 use super::{DEFAULT_KEK_ID, DEFAULT_WRITER_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::{
@@ -35,7 +36,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::symlink_metadata;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub(super) const LEGACY_PHASE: &str = "local-data-incompatible";
 pub(super) const LEGACY_REASON: &str = "local_data_incompatible";
@@ -792,11 +792,12 @@ impl LoroE2eeRuntimeEngine {
             Some("logout" | "sign_out")
         );
         if is_logout {
-            // Step 1: Immediately bump `logout_gen` and execute lock/purge BEFORE waiting on
-            // `seed_lock`: clear recovery vault, lock all mounted encrypted runtimes, mark every
+            // Step 1: Immediately arm the RAII `LogoutFenceGuard` (incrementing
+            // `logout_in_progress` and bumping `logout_gen`) and execute lock/purge BEFORE waiting
+            // on `seed_lock`: clear recovery vault, lock all mounted encrypted runtimes, mark every
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
-            self.logout_gen.fetch_add(1, Ordering::AcqRel);
+            let logout_fence = LogoutFenceGuard::enter(self);
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -868,6 +869,7 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
             if !target_is_encrypted {
+                logout_fence.finish_under_seed_lock();
                 drop(_seed_guard);
                 if let Some(err) = first_lock_err.or(seed_res.err()) {
                     return Err(err);
@@ -887,6 +889,7 @@ impl LoroE2eeRuntimeEngine {
                 self.emit_logout_locked_fallback(workspace_id).await;
                 Ok(Value::Null)
             };
+            logout_fence.finish_under_seed_lock();
             drop(_seed_guard);
             if let Some(err) = first_lock_err.or(target_lock_err).or(seed_res.err()) {
                 return Err(err);

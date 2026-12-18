@@ -114,6 +114,39 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// RAII logout fence preventing any concurrent `ROOST_WRITER_SEED` (whether started before
+/// logout or mid-logout) from recreating a deleted writer seed or restoring `last_bound_account_id`.
+///
+/// Uses `SeqCst` ordering on both atomics so ARM64/weak-memory targets observe a strict total order:
+/// - `enter`: increments `logout_in_progress` BEFORE bumping `logout_gen`.
+/// - `Drop` / `finish_under_seed_lock`: bumps `logout_gen` a second time BEFORE decrementing
+///   `logout_in_progress`, so cancelled futures cannot wedge `logout_in_progress > 0` and normal
+///   completion under `seed_lock` closes the entire Step 1–4 TOCTOU window.
+pub(super) struct LogoutFenceGuard<'a> {
+    engine: &'a LoroE2eeRuntimeEngine,
+}
+
+impl<'a> LogoutFenceGuard<'a> {
+    pub(super) fn enter(engine: &'a LoroE2eeRuntimeEngine) -> Self {
+        engine.logout_in_progress.fetch_add(1, Ordering::SeqCst);
+        engine.logout_gen.fetch_add(1, Ordering::SeqCst);
+        Self { engine }
+    }
+
+    pub(super) fn finish_under_seed_lock(self) {
+        drop(self);
+    }
+}
+
+impl Drop for LogoutFenceGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.logout_gen.fetch_add(1, Ordering::SeqCst);
+        self.engine
+            .logout_in_progress
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What an intent binds besides the workspace, genesis and verified ledger tip.
 pub(crate) struct IntentBinding<'a> {
     pub kind: IntentKind,
@@ -357,8 +390,10 @@ impl LoroE2eeRuntimeEngine {
 
     /// One Ed25519 Roost writer seed per `(serverId, accountId)`, created atomically on first use
     /// inside the client's scoped data directory under the async `seed_lock` fence.
-    /// Account resolution runs strictly OUTSIDE `seed_lock` and is fenced against `logout_gen`
-    /// so a slow/hung network lookup never blocks logout or recreates a deleted seed.
+    /// Account resolution runs strictly OUTSIDE `seed_lock` and is fenced against both
+    /// `logout_in_progress` and `logout_gen` (`SeqCst`) so a slow/hung network lookup or a call
+    /// entering mid-logout never blocks logout, recreates a deleted seed, or re-populates
+    /// `last_bound_account_id`.
     async fn roost_writer_seed_b64(&self) -> PortResult<String> {
         let dir = self.seed_data_dir().ok_or_else(|| {
             PortError::new(
@@ -366,10 +401,18 @@ impl LoroE2eeRuntimeEngine {
                 "roost_writer_seed_unavailable: client data dir is not bound",
             )
         })?;
-        let logout_gen = self.logout_gen.load(Ordering::Acquire);
+        let captured_gen = self.logout_gen.load(Ordering::SeqCst);
+        if self.logout_in_progress.load(Ordering::SeqCst) > 0 {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_workspace_locked",
+            ));
+        }
         let account_id = self.resolve_seed_account_scope().await?;
         let _guard = self.seed_lock.lock().await;
-        if self.logout_gen.load(Ordering::Acquire) != logout_gen {
+        if self.logout_in_progress.load(Ordering::SeqCst) > 0
+            || self.logout_gen.load(Ordering::SeqCst) != captured_gen
+        {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "e2ee_workspace_locked",
@@ -450,9 +493,12 @@ impl LoroE2eeRuntimeEngine {
     /// Removes the bound account's Ed25519 Roost writer seed and any stale temp files
     /// under `self.seed_lock`. Ignores `NotFound`.
     pub async fn delete_roost_writer_seed(&self) -> PortResult<()> {
-        self.logout_gen.fetch_add(1, Ordering::AcqRel);
+        let logout_fence = LogoutFenceGuard::enter(self);
         let _guard = self.seed_lock.lock().await;
-        self.delete_roost_writer_seeds_under_lock(None)
+        let res = self.delete_roost_writer_seeds_under_lock(None);
+        logout_fence.finish_under_seed_lock();
+        drop(_guard);
+        res
     }
 }
 
