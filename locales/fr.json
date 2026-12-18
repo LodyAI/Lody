@@ -5694,6 +5694,7 @@
   "schedules.destination.newSession": "Nouvelle discussion à chaque exécution",
   "schedules.destination.ownSession": "Une discussion dédiée à cette tâche",
   "schedules.destination.existingSession": "Une discussion existante",
+  "schedules.destination.currentChat": "Discussion actuelle",
   "schedules.destination.chooseChat": "Choisir une discussion",
   "schedules.destination.searchChats": "Rechercher des discussions",
   "schedules.destination.noChats": "Aucune discussion trouvée",

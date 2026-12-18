@@ -5693,6 +5693,7 @@
   "schedules.destination.newSession": "실행할 때마다 새 채팅",
   "schedules.destination.ownSession": "이 작업 전용 채팅 하나",
   "schedules.destination.existingSession": "기존 채팅",
+  "schedules.destination.currentChat": "현재 채팅",
   "schedules.destination.chooseChat": "채팅 선택",
   "schedules.destination.searchChats": "채팅 검색",
   "schedules.destination.noChats": "채팅을 찾을 수 없습니다",

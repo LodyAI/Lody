@@ -5694,6 +5694,7 @@
   "schedules.destination.newSession": "Un chat nuevo en cada ejecución",
   "schedules.destination.ownSession": "Un chat para esta tarea",
   "schedules.destination.existingSession": "Un chat existente",
+  "schedules.destination.currentChat": "Chat actual",
   "schedules.destination.chooseChat": "Elige un chat",
   "schedules.destination.searchChats": "Buscar chats",
   "schedules.destination.noChats": "No se encontraron chats",

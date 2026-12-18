@@ -5696,6 +5696,7 @@
   "schedules.destination.newSession": "Новый чат для каждого запуска",
   "schedules.destination.ownSession": "Один чат для этой задачи",
   "schedules.destination.existingSession": "Существующий чат",
+  "schedules.destination.currentChat": "Текущий чат",
   "schedules.destination.chooseChat": "Выберите чат",
   "schedules.destination.searchChats": "Поиск чатов",
   "schedules.destination.noChats": "Чаты не найдены",

@@ -5933,6 +5933,7 @@
   "schedules.destination.newSession": "每次新建对话",
   "schedules.destination.ownSession": "固定一个对话",
   "schedules.destination.existingSession": "已有对话",
+  "schedules.destination.currentChat": "当前对话",
   "schedules.destination.chooseChat": "选择对话",
   "schedules.destination.searchChats": "搜索对话",
   "schedules.destination.noChats": "没有找到对话",

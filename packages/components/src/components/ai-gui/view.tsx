@@ -5011,6 +5011,7 @@ const SystemMessageRowView = ({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+            onNavigateSession={onNavigateSession}
           />
         ) : item.type === 'system_notice' && item.name === 'schedule_edit_proposal' && item.meta ? (
           <ScheduleEditProposalNotice

@@ -20,6 +20,7 @@ import {
   type MachineId,
   type MachineViewMeta,
   type ScheduleDocument,
+  type ScheduleProposalMeta,
   type ScheduleRegistryRow,
   type ScheduleRuntimeRow,
   type SessionId,
@@ -34,6 +35,7 @@ import { composerHandle } from './composer-test-utils';
 
 import { ScheduleForm, ScheduleListView } from '../src/components/schedules/schedule-view';
 import { ScheduleDetailHeader } from '../src/components/schedules/schedule-detail';
+import { ScheduleProposalNotice } from '../src/components/schedules/schedule-proposal-notice';
 import { SchedulesWorkspace } from '../src/components/schedules/schedules-workspace';
 import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
 import {
@@ -2589,5 +2591,227 @@ describe('schedule header Windows caption clearance', () => {
 
     const desktopModalClasses = renderDetailHeader(false, false);
     expect(desktopModalClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+  });
+});
+
+describe('ScheduleProposalNotice Send to destination', () => {
+  const workspaceId = 'ws-proposal' as WorkspaceId;
+  const machineId = 'machine-proposal' as MachineId;
+  const currentSessionId = 'session-current' as SessionId;
+  const otherSessionId = 'session-other' as SessionId;
+  const untitledSessionId = 'session-untitled' as SessionId;
+  const missingSessionId = 'session-missing' as SessionId;
+  let container: HTMLDivElement;
+  let root: Root;
+  let store: ReturnType<typeof createStore>;
+  let i18nInstance: ReturnType<typeof i18next.createInstance>;
+
+  beforeEach(async () => {
+    workspaceHarness.workspaceId = workspaceId;
+    workspaceHarness.navigates = [];
+    workspaceHarness.machines = new Map([
+      [
+        machineId,
+        {
+          id: machineId,
+          name: 'MacBook Pro',
+          ownerUserId: 'owner',
+          protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        } as MachineViewMeta,
+      ],
+    ]);
+    store = createStore();
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws-slug');
+    store.set(userAtom, { id: 'owner', name: 'Owner' } as never);
+    store.set(setWorkspaceCloudMachinesAtom, { workspaceId, machines: [] });
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId('agent-1' as never)]: {
+        id: 'agent-1',
+        machineId,
+        name: 'Code reviewer',
+        cliType: 'builtin',
+        agentType: 'claude',
+      } as AgentConfigMeta,
+    });
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(currentSessionId)]: {
+        id: currentSessionId,
+        title: 'Current workspace chat',
+        machineId,
+        userId: 'owner',
+        agentConfigId: 'agent-1',
+      } as SessionMeta,
+      [getSessionRoomId(otherSessionId)]: {
+        id: otherSessionId,
+        title: 'Release coordination',
+        machineId,
+        userId: 'owner',
+        agentConfigId: 'agent-1',
+      } as SessionMeta,
+      [getSessionRoomId(untitledSessionId)]: {
+        id: untitledSessionId,
+        title: '   ',
+        machineId,
+        userId: 'owner',
+        agentConfigId: 'agent-1',
+      } as SessionMeta,
+    });
+
+    i18nInstance = i18next.createInstance();
+    await i18nInstance.use(initReactI18next).init({
+      lng: 'en',
+      resources: {
+        en: { translation: en },
+        zh_CN: { translation: zh },
+      },
+      interpolation: { escapeValue: false },
+    });
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  const renderNotice = async (
+    meta: ScheduleProposalMeta,
+    options?: { onNavigateSession?: (target: { sessionId: SessionId }) => void }
+  ) => {
+    const testPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQuery: () => undefined as never,
+        useMutation: (() => async () => ({ synced: true })) as never,
+        useAction: (() => async () => ({ status: 'waking' })) as never,
+      },
+    };
+    await act(async () => {
+      root.render(
+        <PlatformContext.Provider value={testPlatform}>
+          <I18nextProvider i18n={i18nInstance}>
+            <Provider store={store}>
+              <ScheduleProposalNotice
+                meta={meta}
+                sessionId={currentSessionId}
+                entryId="entry-1"
+                itemIndex={0}
+                onNavigateSession={options?.onNavigateSession}
+              />
+            </Provider>
+          </I18nextProvider>
+        </PlatformContext.Provider>
+      );
+    });
+  };
+
+  const sendToCell = () => {
+    const terms = [...container.querySelectorAll('dt')];
+    const sendToTerm = terms.find((dt) => dt.textContent === en['schedules.sendTo']);
+    expect(sendToTerm).toBeTruthy();
+    return sendToTerm!.nextElementSibling as HTMLElement;
+  };
+
+  const proposalMeta = (destination: ScheduleProposalMeta['destination']): ScheduleProposalMeta => ({
+    proposalId: 'prop-1',
+    title: 'Daily digest',
+    prompt: 'Summarise progress.',
+    rule: { kind: 'daily', hour: 9, minute: 0 },
+    destination,
+  });
+
+  it('shows non-clickable "Current chat" when existing_session matches the current sessionId', async () => {
+    const onNavigateSession = vi.fn();
+    await renderNotice(proposalMeta({ kind: 'existing_session', sessionId: currentSessionId }), {
+      onNavigateSession,
+    });
+    const cell = sendToCell();
+    expect(cell.textContent).toBe(en['schedules.destination.currentChat']);
+    expect(cell.querySelector('button')).toBeNull();
+    expect(onNavigateSession).not.toHaveBeenCalled();
+  });
+
+  it('shows the target session title as a link and navigates via onNavigateSession or router fallback', async () => {
+    const onNavigateSession = vi.fn();
+    await renderNotice(proposalMeta({ kind: 'existing_session', sessionId: otherSessionId }), {
+      onNavigateSession,
+    });
+    let cell = sendToCell();
+    let button = cell.querySelector<HTMLButtonElement>('button');
+    expect(button).not.toBeNull();
+    expect(button!.textContent).toContain('Release coordination');
+    expect(button!.getAttribute('title')).toBe('Open chat “Release coordination”');
+    await act(async () => {
+      button!.click();
+    });
+    expect(onNavigateSession).toHaveBeenCalledWith({ sessionId: otherSessionId });
+    expect(workspaceHarness.navigates).toEqual([]);
+
+    await renderNotice(proposalMeta({ kind: 'existing_session', sessionId: otherSessionId }));
+    cell = sendToCell();
+    button = cell.querySelector<HTMLButtonElement>('button');
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button!.click();
+    });
+    expect(workspaceHarness.navigates).toEqual([
+      {
+        to: '/$workspaceName/sessions/$sessionId',
+        params: { workspaceName: 'ws-slug', sessionId: otherSessionId },
+      },
+    ]);
+  });
+
+  it('falls back to "Untitled chat" when the target session is untitled or missing', async () => {
+    await renderNotice(proposalMeta({ kind: 'existing_session', sessionId: untitledSessionId }), {
+      onNavigateSession: vi.fn(),
+    });
+    expect(sendToCell().querySelector('button')?.textContent).toContain(
+      en['schedules.destination.untitledChat']
+    );
+
+    await renderNotice(proposalMeta({ kind: 'existing_session', sessionId: missingSessionId }), {
+      onNavigateSession: vi.fn(),
+    });
+    expect(sendToCell().querySelector('button')?.textContent).toContain(
+      en['schedules.destination.untitledChat']
+    );
+  });
+
+  it('renders plain non-clickable text when neither onNavigateSession nor workspace slug is available', async () => {
+    store.set(currentWorkspaceSlugAtom, null);
+    await renderNotice(proposalMeta({ kind: 'existing_session', sessionId: otherSessionId }));
+    const cell = sendToCell();
+    expect(cell.textContent).toBe('Release coordination');
+    expect(cell.querySelector('button')).toBeNull();
+  });
+
+  it('still shows meta.destination even when target resolution fails (target === null)', async () => {
+    store.set(agentConfigMetaCacheAtom, {});
+    await renderNotice(
+      {
+        ...proposalMeta({ kind: 'existing_session', sessionId: otherSessionId }),
+        target: { agentConfigId: 'missing-agent' },
+      },
+      { onNavigateSession: vi.fn() }
+    );
+    const cell = sendToCell();
+    expect(cell.querySelector('button')?.textContent).toContain('Release coordination');
+    expect(container.textContent).toContain(en['schedules.proposal.agentNotFound']);
+
+    await renderNotice(
+      {
+        ...proposalMeta({ kind: 'existing_session', sessionId: currentSessionId }),
+        target: { agentConfigId: 'missing-agent' },
+      },
+      { onNavigateSession: vi.fn() }
+    );
+    expect(sendToCell().textContent).toBe(en['schedules.destination.currentChat']);
+    expect(sendToCell().querySelector('button')).toBeNull();
   });
 });
