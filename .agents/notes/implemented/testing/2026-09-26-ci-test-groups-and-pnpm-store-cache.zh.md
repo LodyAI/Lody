@@ -8,7 +8,7 @@ PR: https://github.com/LodyAI/Lody/pull/992
 
 ## 摘要
 
-`Tests` job 要跑 6–11 分钟。其中大部分时间是在同一台 4 vCPU runner 上先跑 `@lody/components`（约 351 秒），再跑 `apps/cli`（约 158 秒）。在同一个 job 里让两者重叠（`pnpm -r --no-sort`）没有效果：runner 的 CPU 已经跑满，重叠后两套测试分别变成 509 秒和 252 秒。现在 `Tests` 改成了七台 runner 的矩阵：components 分成两个 Vitest 分片，cli 分成两个 Vitest 分片，其余的包一组，e2ee-lab 一组，electron 一组，每组各占一台 runner，再由一个聚合 job 保留必需检查名 `Tests`。另外，`setup-node` 的 pnpm 缓存只匹配精确的 lockfile key，而且每个 PR 都会各自写一份约 800 MB 的缓存。现在改由一个复合 action 恢复 store，精确 key 不命中时按前缀回退，并且只有 `main` 会写入缓存。预热安装在 prune 前使用硬链接导入，让 macOS 保留已安装的包。
+`Tests` job 要跑 6–11 分钟。其中大部分时间是在同一台 4 vCPU runner 上先跑 `@lody/components`（约 351 秒），再跑 `apps/cli`（约 158 秒）。在同一个 job 里让两者重叠（`pnpm -r --no-sort`）没有效果：runner 的 CPU 已经跑满，重叠后两套测试分别变成 509 秒和 252 秒。现在 `Tests` 运行在 `ubuntu-24.04-arm` 上的六台 runner 矩阵：components 分成两个 Vitest 分片，cli 分成两个 Vitest 分片，其余的包一组，以及合并后的 `electron-e2ee` 一组（`@lody/e2ee-lab` 与 `@lody/electron`），每组各占一台 runner，再由一个聚合 job 保留必需检查名 `Tests`。另外，`setup-node` 的 pnpm 缓存只匹配精确的 lockfile key，而且每个 PR 都会各自写一份约 800 MB 的缓存。现在改由一个复合 action 恢复 store，精确 key 不命中时按前缀回退，并且只有 `main` 会写入缓存。预热安装在 prune 前使用硬链接导入，让 macOS 保留已安装的包。
 
 ## 改动前的证据
 
@@ -34,8 +34,7 @@ PR: https://github.com/LodyAI/Lody/pull/992
    - `components`：分成两个分片，执行 `vitest --shard=k/2 --maxWorkers=4`。
    - `cli`：分成两个分片，执行 `vitest --shard=k/2 --maxWorkers=4`。
    - `rest`：先跑 `test:scripts` 与 `@lody/site-docs`，再用单次启动的 `test:rest --maxWorkers=4` 聚合运行除 e2ee-lab 以外的其余 Vitest 工作区包。
-   - `e2ee-lab`：同样单次启动 `test:rest`，只运行 `--project=e2ee-lab:*`。CI 运行 `45172325099` 中，聚合 Vitest 用时 165 秒，各文件耗时合计 534 秒：e2ee-lab 251 秒、e2ee-core 186 秒、其余 97 秒。Vitest 的 `--shard` 按哈希排序后按文件数切分，4 核下两片为 74 秒 / 39 秒；按 project 拆分则为 46 秒（e2ee-lab）和 55 秒（其余）。
-   - `electron`：单独运行 `@lody/electron`。2026-11-23 的 PR 运行中，`rest` 是最长的 job（p50 280 秒）：145 秒的 Vitest 之后，同一个 job 还要再跑约 60 秒的 electron `node:test` 测试和 `test:release`。
+   - `electron-e2ee`：在同一台 runner 上依次运行 `--project=e2ee-lab:*` 与 `@lody/electron`，在全量运行时节省一个并发槽位，同时在受影响 PR 范围内仍各自独立过滤。（在 P-384 OpenSSL 校验、增量账本 fixture、recovery-vault 拆分和 Electron LPT 调度优化前，两者曾各占独立 runner。）
 
    [合并队列与测试规划决策](2026-12-05-merge-queue-ci.zh.md) 用一次经过校验的规划替代每组的范围选择。
    非 PR 运行和不可用的规划都执行全部组。需要执行的 `cli` 组准备全部 CLI ACP adapter，
@@ -44,7 +43,7 @@ PR: https://github.com/LodyAI/Lody/pull/992
    用同一个必需检查名报告通过的测试或有效的空计划。
 
 2. **新增 `.github/actions/setup-workspace`**，替换 `ci.yml` 和各 Desktop E2E workflow 里的 `pnpm/action-setup` 加 `setup-node` `cache: pnpm`。它用 `actions/cache/restore` 恢复缓存，key 为 `pnpm-store-v2-<os>-<arch>-<lockfile hash>`，先按 `pnpm-store-v2-<os>-<arch>-` 前缀回退，再按 v1 前缀回退。即使恢复到的是旧 store，pnpm 也只需下载缺少的包。
-3. **`.github/workflows/pnpm-store-cache.yml` 是唯一的写入者。** 它在 `main` 上 lockfile 或缓存定义有变动的 push 时运行，也可以手动触发。它覆盖 Linux、macOS 和 Windows，通过 `--package-import-method=hardlink` 安装，保存前会先 prune。它不是必需检查，所以它的 `paths` 过滤和 `ci.yml` 不用 `paths` 的规则并不冲突。
+3. **`.github/workflows/pnpm-store-cache.yml` 是唯一的写入者。** 它在 `main` 上 lockfile、Vitest 配置或缓存定义变动时运行，也会在每日低峰定时和手动触发时运行。它覆盖 Linux（x64 与 `ubuntu-24.04-arm`）、macOS 和 Windows，通过 `--package-import-method=hardlink` 安装，保存前先 prune，并预热由 `Tests (components 1/2)` 与 `Tests (components 2/2)` 只读恢复的 Vitest 内容寻址 `fsModuleCache`（`node_modules/.vitest-cache`）。它不是必需检查，所以它的 `paths` 过滤和 `ci.yml` 不用 `paths` 的规则并不冲突。
 
 ## 缓存预热约束
 

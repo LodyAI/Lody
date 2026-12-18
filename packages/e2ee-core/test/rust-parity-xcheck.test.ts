@@ -71,7 +71,10 @@ function hasCargo(): boolean {
   }
 }
 
-const skipXcheck = process.env.LODY_SKIP_RUST_XCHECK === '1' || !hasCargo();
+const prebuiltExampleBin = process.env.LODY_E2EE_XCHECK_BIN?.trim() || '';
+const prebuiltTestBin = process.env.LODY_E2EE_XCHECK_TEST_BIN?.trim() || '';
+const hasPrebuiltBins = Boolean(prebuiltExampleBin && prebuiltTestBin);
+const skipXcheck = process.env.LODY_SKIP_RUST_XCHECK === '1' || (!hasPrebuiltBins && !hasCargo());
 
 function resolveXcheckBinaryPath(): string {
   const ext = process.platform === 'win32' ? '.exe' : '';
@@ -479,23 +482,28 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
   let shared: SharedBundles;
 
   beforeAll(async () => {
-    execFileSync(
-      'cargo',
-      [
-        'build',
-        '--manifest-path',
-        'apps/cli-rs/Cargo.toml',
-        '--locked',
-        '-p',
-        'lody-core',
-        '--features',
-        'loro-e2ee-core/content',
-        '--example',
-        'e2ee_xcheck',
-      ],
-      { cwd: repoRoot, stdio: 'inherit' }
-    );
-    const binPath = resolveXcheckBinaryPath();
+    let binPath: string;
+    if (hasPrebuiltBins) {
+      binPath = prebuiltExampleBin;
+    } else {
+      execFileSync(
+        'cargo',
+        [
+          'build',
+          '--manifest-path',
+          'apps/cli-rs/Cargo.toml',
+          '--locked',
+          '-p',
+          'lody-core',
+          '--features',
+          'loro-e2ee-core/content',
+          '--example',
+          'e2ee_xcheck',
+        ],
+        { cwd: repoRoot, stdio: 'inherit' }
+      );
+      binPath = resolveXcheckBinaryPath();
+    }
     if (!existsSync(binPath)) {
       throw new Error(`e2ee_xcheck binary not found at ${binPath}`);
     }
@@ -538,25 +546,34 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
 
   describe('Group 1: manifest drift guard', () => {
     it('matches local pairing routes, wire errors, claim MAC and confirmation summary', async () => {
-      const output = execFileSync(
-        'cargo',
-        [
-          'test',
-          '--quiet',
-          '--manifest-path',
-          'apps/cli-rs/Cargo.toml',
-          '--locked',
-          '-p',
-          'lody-core',
-          '--test',
-          'e2ee_xcheck',
-          '--',
-          '--exact',
-          'local_pairing_manifest',
-          '--nocapture',
-        ],
-        { cwd: repoRoot, encoding: 'utf8', timeout: 120_000 }
-      );
+      if (hasPrebuiltBins && !existsSync(prebuiltTestBin)) {
+        throw new Error(`e2ee_xcheck test binary not found at ${prebuiltTestBin}`);
+      }
+      const output = hasPrebuiltBins
+        ? execFileSync(prebuiltTestBin, ['--exact', 'local_pairing_manifest', '--nocapture'], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            timeout: 120_000,
+          })
+        : execFileSync(
+            'cargo',
+            [
+              'test',
+              '--quiet',
+              '--manifest-path',
+              'apps/cli-rs/Cargo.toml',
+              '--locked',
+              '-p',
+              'lody-core',
+              '--test',
+              'e2ee_xcheck',
+              '--',
+              '--exact',
+              'local_pairing_manifest',
+              '--nocapture',
+            ],
+            { cwd: repoRoot, encoding: 'utf8', timeout: 120_000 }
+          );
       const marker = 'E2EE_LOCAL_PAIRING_MANIFEST ';
       const manifestLine = output.split(/\r?\n/).find((line) => line.startsWith(marker));
       if (!manifestLine) throw new Error('missing Rust local pairing manifest');

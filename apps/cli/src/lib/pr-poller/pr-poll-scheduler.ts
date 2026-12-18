@@ -1082,7 +1082,7 @@ export class PrPollScheduler {
       // charged to the scope that actually made the call.
       provider.invalidateCredential(batch, runtime.handle, credential);
       const retried = await provider.resolveCredential(batch, runtime.handle);
-      if (retried) {
+      if (retried && retried.token !== credential.token) {
         this.rememberRepoScope(batch, retried.credentialScope, this.nowMs());
         const retryGate = this.preflightScope(retried, repoId, deferredHints);
         if (!retryGate) {
@@ -1710,10 +1710,14 @@ export class PrPollScheduler {
           )
           .map((alive) => alive.meta),
       ];
+      const recordedByUrl = new Map<string, PrObservation>();
+      for (const observation of [...args.observations, ...discovered, ...newlyAssociated]) {
+        recordedByUrl.set(observation.url, observation);
+      }
       await runtime.handle.recordObservations?.(
         freshMeta,
         repoFullName,
-        [...args.observations, ...discovered],
+        [...recordedByUrl.values()],
         this.nowMs(),
         memberMetas
       );

@@ -61,7 +61,9 @@ async function cliFiles(dir) {
 }
 const unloadSites = [];
 for (const file of await cliFiles('apps/cli/src')) {
-  walk(await source(file), (node) => {
+  const text = await readFile(path.join(root, file), 'utf8');
+  if (!text.includes('unloadDoc')) continue;
+  walk(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true), (node) => {
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&

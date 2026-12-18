@@ -62,7 +62,8 @@ export function isTlsError(error: unknown): boolean {
 }
 
 /**
- * Map GitLab MR state (`opened` | `closed` | `merged`) + draft flags to Lody `PrStatus`.
+ * Map GitLab MR state (`opened` | `locked` | `closed` | `merged`) + draft flags to Lody `PrStatus`.
+ * `locked` is GitLab's transient state while a merge transaction is committing (`opened -> locked -> merged`).
  * Older self-hosted GitLab (< 13.12) uses `work_in_progress` instead of `draft`.
  */
 export function mapGitLabMergeRequestStatus(
@@ -75,6 +76,8 @@ export function mapGitLabMergeRequestStatus(
       return 'merged';
     case 'closed':
       return 'closed';
+    case 'locked':
+      return 'open';
     case 'opened':
       return draft === true || workInProgress === true ? 'draft' : 'open';
     default:
@@ -105,18 +108,25 @@ export function classifyGitLabCiStatus(
         : { status: 'completed', conclusion: 'failure', compactState: 'f' };
     case 'canceled':
     case 'cancelled':
-      return { status: 'completed', conclusion: 'cancelled', compactState: 'f' };
+      // Auto-canceled redundant pipelines (on new push) and manually canceled runs
+      // are not code test failures and must not trigger autonomous `fix_ci` edits.
+      return { status: 'completed', conclusion: 'cancelled', compactState: null };
     case 'skipped':
       return { status: 'completed', conclusion: 'skipped', compactState: null };
     case 'running':
+    case 'canceling':
       return { status: 'in_progress', conclusion: null, compactState: 'p' };
     case 'pending':
     case 'created':
     case 'preparing':
     case 'waiting_for_resource':
+    case 'waiting_for_callback':
     case 'scheduled':
-    case 'manual':
       return { status: 'queued', conclusion: null, compactState: 'p' };
+    case 'manual':
+      return allowFailure
+        ? { status: 'completed', conclusion: 'neutral', compactState: null }
+        : { status: 'completed', conclusion: 'action_required', compactState: null };
     default:
       return null;
   }
@@ -141,40 +151,61 @@ export function classifyGitLabMergeability(args: {
   if (args.draft === true) {
     return { mergeable: false, mergeableState: 'draft', compactState: null };
   }
-  if (args.hasConflicts === true) {
-    return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
+
+  // Evaluate `detailedMergeStatus` before `hasConflicts`: GitLab's `has_conflicts`
+  // (`cannot_be_merged?`) is also true for empty or missing source branches (`commits_status`).
+  const detailed = args.detailedMergeStatus?.trim().toLowerCase() ?? '';
+  if (detailed) {
+    switch (detailed) {
+      case 'mergeable':
+        return { mergeable: true, mergeableState: 'clean', compactState: 'c' };
+      case 'conflict':
+      case 'broken_status':
+        return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
+      case 'need_rebase':
+        return { mergeable: false, mergeableState: 'behind', compactState: 'h' };
+      case 'not_approved':
+      case 'discussions_not_resolved':
+      case 'ci_must_pass':
+      case 'requested_changes':
+      case 'blocked_status':
+      case 'external_status_checks':
+      case 'status_checks_must_pass':
+      case 'security_policy_violations':
+      case 'security_policies_violations':
+      case 'security_policy_pipeline_check':
+      case 'jira_association_missing':
+      case 'jira_association':
+      case 'commits_status':
+      case 'merge_time':
+      case 'locked_paths':
+      case 'locked_lfs_files':
+      case 'title_regex':
+      case 'title_not_matching':
+      case 'missing_linked_work_item':
+      case 'merge_request_blocked':
+      case 'merge_request_blocked_by_other_mrs':
+      case 'need_rebase_after_conflict':
+        return { mergeable: false, mergeableState: 'blocked', compactState: 'b' };
+      case 'draft_status':
+        return { mergeable: false, mergeableState: 'draft', compactState: null };
+      case 'approvals_syncing':
+      case 'ci_still_running':
+      case 'checking':
+      case 'unchecked':
+      case 'preparing':
+      case 'cannot_be_merged_recheck':
+      case 'not_open':
+      default:
+        // Never fall through to legacy `merge_status: 'can_be_merged'` when
+        // `detailed_merge_status` is present: GitLab can still report legacy
+        // `can_be_merged` alongside a newer merge-blocking detailed status.
+        return { mergeable: null, mergeableState: 'unknown', compactState: null };
+    }
   }
 
-  switch (args.detailedMergeStatus?.toLowerCase()) {
-    case 'mergeable':
-      return { mergeable: true, mergeableState: 'clean', compactState: 'c' };
-    case 'conflict':
-    case 'broken_status':
-      return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
-    case 'need_rebase':
-      return { mergeable: false, mergeableState: 'behind', compactState: 'h' };
-    case 'ci_still_running':
-      return { mergeable: true, mergeableState: 'unstable', compactState: 'u' };
-    case 'not_approved':
-    case 'discussions_not_resolved':
-    case 'ci_must_pass':
-    case 'requested_changes':
-    case 'blocked_status':
-    case 'approvals_syncing':
-    case 'external_status_checks':
-    case 'jira_association_missing':
-    case 'commits_status':
-      return { mergeable: false, mergeableState: 'blocked', compactState: 'b' };
-    case 'draft_status':
-      return { mergeable: false, mergeableState: 'draft', compactState: null };
-    case 'checking':
-    case 'unchecked':
-    case 'preparing':
-    case 'cannot_be_merged_recheck':
-    case 'not_open':
-      return { mergeable: null, mergeableState: 'unknown', compactState: null };
-    default:
-      break;
+  if (args.hasConflicts === true) {
+    return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
   }
 
   switch (args.mergeStatus?.toLowerCase()) {
@@ -188,11 +219,7 @@ export function classifyGitLabMergeability(args: {
 }
 
 export function parseResetOrRetryAfterMs(headers: Headers, nowMs: number): number | null {
-  const resetRaw = headers.get('ratelimit-reset');
-  if (resetRaw !== null) {
-    const n = Number(resetRaw);
-    if (Number.isFinite(n) && n > 0) return n > 1e12 ? n : n * 1000;
-  }
+  // Prefer relative `Retry-After` first because it is immune to client/server clock skew.
   const retryAfter = headers.get('retry-after');
   if (retryAfter !== null) {
     const n = Number(retryAfter);
@@ -200,65 +227,117 @@ export function parseResetOrRetryAfterMs(headers: Headers, nowMs: number): numbe
     const dateMs = Date.parse(retryAfter);
     if (Number.isFinite(dateMs)) return dateMs;
   }
+  const serverDateRaw = headers.get('date');
+  const serverDateMs = serverDateRaw ? Date.parse(serverDateRaw) : NaN;
+  const clockSkewMs = Number.isFinite(serverDateMs) ? nowMs - serverDateMs : 0;
+  const resetRaw = headers.get('ratelimit-reset');
+  if (resetRaw !== null) {
+    const n = Number(resetRaw);
+    if (Number.isFinite(n) && n > 0) {
+      const resetMs = n > 1e12 ? n : n * 1000;
+      return resetMs + clockSkewMs;
+    }
+  }
+  const resetTimeRaw = headers.get('ratelimit-resettime');
+  if (resetTimeRaw !== null) {
+    const dateMs = Date.parse(resetTimeRaw);
+    if (Number.isFinite(dateMs)) return dateMs + clockSkewMs;
+  }
   return null;
 }
 
 export function parseGitLabRateLimitHeaders(
   headers: Headers,
-  nowMs: number
+  nowMs: number,
+  cost = 1
 ): { cost: number; remaining: number; limit: number; resetAtMs: number | null } | null {
   const remainingRaw = headers.get('ratelimit-remaining');
   const limitRaw = headers.get('ratelimit-limit');
   const remaining = remainingRaw !== null ? Number(remainingRaw) : NaN;
   const limit = limitRaw !== null ? Number(limitRaw) : NaN;
   if (!Number.isFinite(remaining) || !Number.isFinite(limit) || limit <= 0) return null;
-  return { cost: 1, remaining, limit, resetAtMs: parseResetOrRetryAfterMs(headers, nowMs) };
+  return { cost, remaining, limit, resetAtMs: parseResetOrRetryAfterMs(headers, nowMs) };
 }
 
-const MR_GRAPHQL_FIELDS = `
-  iid
-  webUrl
-  state
-  draft
-  sourceBranch
-  updatedAt
-  diffHeadSha
-  conflicts
-  mergeStatus
-  detailedMergeStatus
-  headPipeline { status }
-`;
+/** Optional MergeRequest GraphQL fields that can be stripped per-instance on older self-hosted GitLab. */
+export const OPTIONAL_GITLAB_GRAPHQL_MR_FIELDS: ReadonlySet<string> = new Set([
+  'detailedMergeStatus',
+  'autoMergeEnabled',
+  'autoMergeStrategy',
+  'mergeOngoing',
+  'mergeError',
+  'sourceProject',
+  'mergeRequestEventType',
+]);
+
+function buildMrGraphQlFields(omitFields?: ReadonlySet<string>): string {
+  const omit = (field: string) => omitFields?.has(field) === true;
+  const pipelineFields = [
+    'id',
+    'sha',
+    'ref',
+    'status',
+    ...(!omit('mergeRequestEventType') ? ['mergeRequestEventType'] : []),
+    'createdAt',
+  ].join(' ');
+  const lines = [
+    'iid',
+    'webUrl',
+    'state',
+    'draft',
+    'sourceBranch',
+    'updatedAt',
+    'diffHeadSha',
+    'conflicts',
+    ...(!omit('autoMergeEnabled') ? ['autoMergeEnabled'] : []),
+    ...(!omit('autoMergeStrategy') ? ['autoMergeStrategy'] : []),
+    ...(!omit('mergeOngoing') ? ['mergeOngoing'] : []),
+    ...(!omit('mergeError') ? ['mergeError'] : []),
+    ...(!omit('sourceProject') ? ['sourceProject { fullPath }'] : []),
+    'mergeStatus',
+    ...(!omit('detailedMergeStatus') ? ['detailedMergeStatus'] : []),
+    `headPipeline { ${pipelineFields} }`,
+  ];
+  return lines.join('\n  ');
+}
 
 export function buildGitLabBatchGraphQlQuery(args: {
   statusIids: readonly number[];
   discoveryBranches: readonly string[];
+  omitFields?: ReadonlySet<string>;
 }): { query: string; variables: Record<string, unknown> } {
   const variableDecls: string[] = ['$fullPath: ID!'];
   const variables: Record<string, unknown> = {};
   const selections: string[] = [];
+  const mrFields = buildMrGraphQlFields(args.omitFields);
 
   if (args.statusIids.length > 0) {
     variableDecls.push('$statusIids: [String!]');
     variables.statusIids = args.statusIids.map(String);
+    const statusLimit = Math.min(100, args.statusIids.length);
     selections.push(
-      `statusMrs: mergeRequests(iids: $statusIids, first: 100) { nodes { ${MR_GRAPHQL_FIELDS} } }`
+      `statusMrs: mergeRequests(iids: $statusIids, first: ${statusLimit}) { nodes { ${mrFields} } }`
     );
   }
 
-  args.discoveryBranches.forEach((branch, index) => {
-    const varName = `branch${index}`;
-    variableDecls.push(`$${varName}: [String!]`);
-    variables[varName] = [branch];
+  if (args.discoveryBranches.length > 0) {
+    // Batch all discovery branches into 3 fixed aliases instead of 3*N aliases so
+    // query complexity stays well under GitLab's 250 authenticated complexity ceiling.
+    variableDecls.push('$discoveryBranches: [String!]');
+    variables.discoveryBranches = [...args.discoveryBranches];
+    const openLimit = Math.min(40, args.discoveryBranches.length * 3);
+    const terminalLimit = Math.min(20, args.discoveryBranches.length * 2);
     selections.push(
-      `dOpen${index}: mergeRequests(sourceBranches: $${varName}, state: opened, first: 1, sort: UPDATED_DESC) { nodes { ${MR_GRAPHQL_FIELDS} } }`,
-      `dMerged${index}: mergeRequests(sourceBranches: $${varName}, state: merged, first: 1, sort: UPDATED_DESC) { nodes { ${MR_GRAPHQL_FIELDS} } }`,
-      `dClosed${index}: mergeRequests(sourceBranches: $${varName}, state: closed, first: 1, sort: UPDATED_DESC) { nodes { ${MR_GRAPHQL_FIELDS} } }`
+      `dOpen: mergeRequests(sourceBranches: $discoveryBranches, state: opened, first: ${openLimit}, sort: UPDATED_DESC) { nodes { ${mrFields} } }`,
+      `dMerged: mergeRequests(sourceBranches: $discoveryBranches, state: merged, first: ${terminalLimit}, sort: UPDATED_DESC) { nodes { ${mrFields} } }`,
+      `dClosed: mergeRequests(sourceBranches: $discoveryBranches, state: closed, first: ${terminalLimit}, sort: UPDATED_DESC) { nodes { ${mrFields} } }`
     );
-  });
+  }
 
   return {
     query: `query LodyGitLabPoll(${variableDecls.join(', ')}) {
     project(fullPath: $fullPath) {
+      id
       fullPath
       ${selections.join('\n      ')}
     }
@@ -267,6 +346,8 @@ export function buildGitLabBatchGraphQlQuery(args: {
   };
 }
 
+const MERGED_RESULTS_OR_TRAIN_REF_RE = /^refs\/merge-requests\/\d+\/(merge|train)$/i;
+
 type NormalizedMrFields = {
   iid: unknown;
   url: unknown;
@@ -274,13 +355,28 @@ type NormalizedMrFields = {
   draft: unknown;
   wip?: unknown;
   sourceBranch: unknown;
+  sourceProjectFullPath?: unknown;
   updatedAt: unknown;
   headSha: unknown;
   hasConflicts: unknown;
+  autoMergeEnabled?: unknown;
+  autoMergeStrategy?: unknown;
+  mergeOngoing?: unknown;
   mergeStatus: unknown;
   detailedMergeStatus: unknown;
   pipelineStatus: unknown;
+  pipelineSha?: unknown;
+  pipelineRef?: unknown;
+  pipelineEventType?: unknown;
 };
+
+function isMergedResultsOrTrainPipeline(eventType: unknown, ref: unknown): boolean {
+  if (typeof eventType === 'string') {
+    const normalized = eventType.trim().toLowerCase();
+    if (normalized === 'merged_result' || normalized === 'merge_train') return true;
+  }
+  return typeof ref === 'string' && MERGED_RESULTS_OR_TRAIN_REF_RE.test(ref.trim());
+}
 
 function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
   const iid =
@@ -290,7 +386,8 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
         ? fields.iid
         : NaN;
   const url = typeof fields.url === 'string' ? fields.url.trim() : '';
-  const state = typeof fields.state === 'string' ? fields.state : '';
+  const state = typeof fields.state === 'string' ? fields.state.trim() : '';
+  const isLocked = state.toLowerCase() === 'locked';
   const draft = typeof fields.draft === 'boolean' ? fields.draft : false;
   const wip = typeof fields.wip === 'boolean' ? fields.wip : false;
   const headRefName = typeof fields.sourceBranch === 'string' ? fields.sourceBranch : '';
@@ -300,8 +397,80 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
   const status = mapGitLabMergeRequestStatus(state, draft, wip);
   if (!status) return null;
 
+  const isTerminal = status === 'merged' || status === 'closed';
   const headSha =
     typeof fields.headSha === 'string' && fields.headSha.trim() ? fields.headSha.trim() : undefined;
+  const headRepository =
+    typeof fields.sourceProjectFullPath === 'string' && fields.sourceProjectFullPath.trim()
+      ? fields.sourceProjectFullPath.trim().toLowerCase()
+      : undefined;
+  const detailedRaw =
+    typeof fields.detailedMergeStatus === 'string' ? fields.detailedMergeStatus : null;
+  const detailedNormalized = detailedRaw?.trim().toLowerCase() ?? '';
+
+  const rawPipelineStatus =
+    typeof fields.pipelineStatus === 'string' ? fields.pipelineStatus.trim() : null;
+  const pipelineSha =
+    typeof fields.pipelineSha === 'string' && fields.pipelineSha.trim()
+      ? fields.pipelineSha.trim()
+      : undefined;
+  const mergedResultsPipeline = isMergedResultsOrTrainPipeline(
+    fields.pipelineEventType,
+    fields.pipelineRef
+  );
+  // Only compare `pipelineSha` against `headSha` for branch/detached/external pipelines:
+  // Merged Results and Merge Train pipelines run on a synthetic merge commit SHA.
+  const pipelineStale =
+    !mergedResultsPipeline &&
+    Boolean(headSha && pipelineSha && pipelineSha.toLowerCase() !== headSha.toLowerCase());
+
+  let ciState: SessionPullRequestCiState | null = pipelineStale
+    ? null
+    : (classifyGitLabCiStatus(rawPipelineStatus)?.compactState ?? null);
+  if (!isTerminal && detailedNormalized === 'ci_still_running' && ciState === null) {
+    ciState = 'p';
+  }
+
+  let mergeState: SessionPullRequestMergeState | null = isTerminal
+    ? null
+    : classifyGitLabMergeability({
+        detailedMergeStatus: detailedRaw,
+        mergeStatus: typeof fields.mergeStatus === 'string' ? fields.mergeStatus : null,
+        hasConflicts: typeof fields.hasConflicts === 'boolean' ? fields.hasConflicts : null,
+        draft: draft || wip,
+      }).compactState;
+
+  // A blocking `manual` or `canceled` head pipeline requires human action; do not let
+  // it fall into unreported-CI auto-merge when the repo omits "Pipelines must succeed".
+  const normalizedPipelineStatus = rawPipelineStatus?.toLowerCase();
+  if (
+    !isTerminal &&
+    !pipelineStale &&
+    (normalizedPipelineStatus === 'manual' ||
+      normalizedPipelineStatus === 'canceled' ||
+      normalizedPipelineStatus === 'cancelled') &&
+    (mergeState === 'c' || mergeState === null)
+  ) {
+    mergeState = 'b';
+  }
+
+  const autoMergeStrategy =
+    typeof fields.autoMergeStrategy === 'string'
+      ? fields.autoMergeStrategy.trim().toLowerCase()
+      : '';
+  // GitLab keeps `auto_merge_enabled: true` across CI failures, conflicts, and missing
+  // approvals in MWPS / `merge_when_checks_pass`. Only treat the MR as actively queued
+  // for merge when a merge/train is running or no actionable blocker/failure exists.
+  const queuedForMerge =
+    status === 'open' &&
+    (isLocked ||
+      fields.mergeOngoing === true ||
+      autoMergeStrategy === 'merge_train' ||
+      (fields.autoMergeEnabled === true &&
+        ciState !== 'f' &&
+        mergeState !== 'd' &&
+        mergeState !== 'b' &&
+        mergeState !== 'h'));
 
   return {
     number: iid,
@@ -309,44 +478,51 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
     status,
     headRefName,
     ...(headSha ? { headSha } : {}),
+    ...(headRepository ? { headRepository } : {}),
     updatedAt,
-    ciState:
-      classifyGitLabCiStatus(
-        typeof fields.pipelineStatus === 'string' ? fields.pipelineStatus : null
-      )?.compactState ?? null,
-    mergeState: classifyGitLabMergeability({
-      detailedMergeStatus:
-        typeof fields.detailedMergeStatus === 'string' ? fields.detailedMergeStatus : null,
-      mergeStatus: typeof fields.mergeStatus === 'string' ? fields.mergeStatus : null,
-      hasConflicts: typeof fields.hasConflicts === 'boolean' ? fields.hasConflicts : null,
-      draft: draft || wip,
-    }).compactState,
+    ciState,
+    ...(queuedForMerge ? { queuedForMerge: true as const } : {}),
+    mergeState,
   };
 }
 
 export function parseGraphQlMrNode(raw: unknown): PrObservation | null {
   if (!raw || typeof raw !== 'object') return null;
   const node = raw as Record<string, unknown>;
-  const pipeline = node.headPipeline as { status?: unknown } | null | undefined;
+  const pipeline = node.headPipeline as
+    | { status?: unknown; sha?: unknown; ref?: unknown; mergeRequestEventType?: unknown }
+    | null
+    | undefined;
+  const sourceProject = node.sourceProject as { fullPath?: unknown } | null | undefined;
   return buildMrObservation({
     iid: node.iid,
     url: node.webUrl,
     state: node.state,
     draft: node.draft,
     sourceBranch: node.sourceBranch,
+    sourceProjectFullPath: sourceProject?.fullPath,
     updatedAt: node.updatedAt,
     headSha: node.diffHeadSha,
     hasConflicts: node.conflicts,
+    autoMergeEnabled: node.autoMergeEnabled,
+    autoMergeStrategy: node.autoMergeStrategy,
+    mergeOngoing: node.mergeOngoing,
     mergeStatus: node.mergeStatus,
     detailedMergeStatus: node.detailedMergeStatus,
     pipelineStatus: pipeline?.status,
+    pipelineSha: pipeline?.sha,
+    pipelineRef: pipeline?.ref,
+    pipelineEventType: pipeline?.mergeRequestEventType,
   });
 }
 
 export function parseRestMrItem(raw: unknown): PrObservation | null {
   if (!raw || typeof raw !== 'object') return null;
   const item = raw as Record<string, unknown>;
-  const pipeline = item.head_pipeline as { status?: unknown } | null | undefined;
+  const pipeline = item.head_pipeline as
+    | { status?: unknown; sha?: unknown; ref?: unknown }
+    | null
+    | undefined;
   return buildMrObservation({
     iid: item.iid,
     url: item.web_url,
@@ -357,9 +533,34 @@ export function parseRestMrItem(raw: unknown): PrObservation | null {
     updatedAt: item.updated_at,
     headSha: item.sha,
     hasConflicts: item.has_conflicts,
+    autoMergeEnabled:
+      item.auto_merge_enabled === true || item.merge_when_pipeline_succeeds === true,
     mergeStatus: item.merge_status,
     detailedMergeStatus: item.detailed_merge_status,
     pipelineStatus: pipeline?.status,
+    pipelineSha: pipeline?.sha,
+    pipelineRef: pipeline?.ref,
+  });
+}
+
+export function extractMissingGraphQlOptionalFields(
+  errors: ReadonlyArray<{ message?: unknown }>
+): string[] {
+  const missing = new Set<string>();
+  for (const err of errors) {
+    const msg = typeof err.message === 'string' ? err.message : '';
+    const match = msg.match(/Field '([A-Za-z0-9_]+)' doesn't exist on type/i);
+    if (match?.[1] && OPTIONAL_GITLAB_GRAPHQL_MR_FIELDS.has(match[1])) {
+      missing.add(match[1]);
+    }
+  }
+  return [...missing];
+}
+
+export function isGraphQlComplexityError(errors: ReadonlyArray<{ message?: unknown }>): boolean {
+  return errors.some((err) => {
+    const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
+    return msg.includes('exceeds max complexity') || msg.includes('query has complexity');
   });
 }
 
@@ -375,6 +576,15 @@ export function isGraphQlSchemaIncompatibility(
       msg.includes('introspection')
     );
   });
+}
+
+export function parseGitLabProjectGid(gid: unknown): number | null {
+  if (typeof gid === 'number' && Number.isSafeInteger(gid) && gid > 0) return gid;
+  if (typeof gid !== 'string') return null;
+  const match = gid.trim().match(/^(?:gid:\/\/gitlab\/Project\/)?(\d+)$/);
+  if (!match?.[1]) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 export function classifyGitLabHttpError(

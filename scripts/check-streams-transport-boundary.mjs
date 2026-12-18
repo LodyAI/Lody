@@ -174,9 +174,13 @@ const observedMachineFlockOpen = new Set();
 
 for (const file of files) {
   const content = await readFile(path.join(root, file), 'utf8');
+  const hasStreamsCrdt = content.includes('StreamsCrdt');
+  const hasSyncOnce = content.includes('syncOnce');
+  const hasOpenFlockDoc = content.includes('openFlockDoc');
+  if (!hasStreamsCrdt && !hasSyncOnce && !hasOpenFlockDoc) continue;
   const scriptKind = file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const ast = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, scriptKind);
-  const machineFlockVars = collectMachineFlockVarNames(ast);
+  const machineFlockVars = hasOpenFlockDoc ? collectMachineFlockVarNames(ast) : new Set();
 
   walk(ast, (node) => {
     if (ts.isNewExpression(node)) {

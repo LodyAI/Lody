@@ -139,8 +139,11 @@ export function getDefaultGlabConfigPaths(
   }
   if (platform === 'darwin') {
     paths.push(path.join(homeDir, 'Library', 'Application Support', 'glab-cli', 'config.yml'));
-  } else if (platform === 'win32' && env.APPDATA?.trim()) {
-    paths.push(path.join(env.APPDATA.trim(), 'glab-cli', 'config.yml'));
+  } else if (platform === 'win32') {
+    if (env.APPDATA?.trim()) paths.push(path.join(env.APPDATA.trim(), 'glab-cli', 'config.yml'));
+    if (env.LOCALAPPDATA?.trim()) {
+      paths.push(path.join(env.LOCALAPPDATA.trim(), 'glab-cli', 'config.yml'));
+    }
   }
   paths.push(path.join(homeDir, '.config', 'glab-cli', 'config.yml'));
   return [...new Set(paths)];
@@ -153,12 +156,18 @@ export function resolveEnvGitLabToken(
   if (instance.envVar) {
     return env[instance.envVar]?.trim() || null;
   }
-  const configuredHost = env.GITLAB_HOST?.trim();
+  const configuredHost = env.GITLAB_HOST?.trim() || env.GITLAB_API_HOST?.trim();
   const hostMatches = !configuredHost
     ? instance.baseUrl.toLowerCase() === DEFAULT_GITLAB_BASE_URL
     : normalizeUserGitHostUrl(configuredHost)?.toLowerCase() === instance.baseUrl.toLowerCase();
   if (!hostMatches) return null;
-  return env.GITLAB_TOKEN?.trim() || env.GL_TOKEN?.trim() || null;
+  return (
+    env.GITLAB_TOKEN?.trim() ||
+    env.GITLAB_ACCESS_TOKEN?.trim() ||
+    env.OAUTH_TOKEN?.trim() ||
+    env.GL_TOKEN?.trim() ||
+    null
+  );
 }
 
 function sanitizeSshHosts(raw: readonly string[] | undefined): string[] | undefined {
@@ -629,7 +638,9 @@ export class GitHostStore {
 
   invalidateCredential(instanceId: string, token?: string): void {
     const cached = this.viewerCache.get(instanceId);
-    if (!token || cached?.token === token) this.viewerCache.delete(instanceId);
+    if (!token || (cached?.token === token && cached.userId !== null)) {
+      this.viewerCache.delete(instanceId);
+    }
     this.glabLoadedAtMs = 0;
     this.glabTokenCache.delete(instanceId);
   }

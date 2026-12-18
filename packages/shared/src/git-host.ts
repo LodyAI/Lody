@@ -70,8 +70,8 @@ export const DEFAULT_GITHUB_BASE_URL = 'https://github.com';
 export const DEFAULT_GITLAB_BASE_URL = 'https://gitlab.com';
 
 const MAX_BASE_URL_LEN = 512;
-const MAX_REPO_PATH_LEN = 512;
-const REPO_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const MAX_REPO_PATH_LEN = 1024;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const SCP_REMOTE_RE = /^(?:([^@/\s]+)@)?([^:/\s]+):(.+)$/;
 
 export function normalizeGitHostBaseUrl(raw: string): string | null {
@@ -289,10 +289,8 @@ function matchRemoteAgainstInstance(
       parsed.hostname === base.hostname ||
       (instance.sshHosts?.some((entry) => matchesSshHostEntry(parsed, entry)) ?? false);
     if (!sshMatch) return null;
-    candidatePath =
-      base.basePath && parsed.path.toLowerCase().startsWith(`${base.basePath.toLowerCase()}/`)
-        ? parsed.path.slice(base.basePath.length + 1)
-        : parsed.path;
+    // GitLab SSH remotes never carry the HTTP relative_url_root (`base.basePath`).
+    candidatePath = parsed.path;
   }
 
   if (!candidatePath) return null;
@@ -509,7 +507,7 @@ export const GitLabRepoRefSchema = z
       .string()
       .trim()
       .min(1)
-      .max(512)
+      .max(1024)
       .refine((value) => normalizeRepoPathSegments(value) !== null, {
         message: 'Invalid GitLab repository path',
       }),
@@ -630,6 +628,7 @@ const GitHostMrActionResultSchema = z
   .object({
     ok: z.literal(true),
     merged: z.boolean().optional(),
+    queued: z.boolean().optional(),
     sha: z.string().optional(),
     message: z.string().optional(),
   })
