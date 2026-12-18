@@ -47,6 +47,7 @@ import type { AcpCommandSummary, LodyMachinePresenceResources } from '@lody/shar
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { corner, space } from '@lody/ui/tokens/scales.stylex';
+import { themeColors } from '@/style/theme-colors.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import {
   AgentQuotaHoverCard,
@@ -159,7 +160,7 @@ const styles = stylex.create({
     fontSize: '12.5px',
     lineHeight: '16px',
     fontWeight: 500,
-    color: colors.label,
+    color: themeColors.foregroundStrong,
     display: 'inline-flex',
     alignItems: 'center',
     whiteSpace: 'nowrap',
@@ -240,7 +241,7 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   icoHi: {
-    color: colors.label,
+    color: themeColors.foregroundStrong,
   },
   emoji: {
     fontSize: '13px',
@@ -250,12 +251,12 @@ const styles = stylex.create({
     fontSize: '13px',
     lineHeight: '18px',
     fontWeight: 400,
-    color: `color-mix(in srgb, ${colors.label} 88%, transparent)`,
+    color: `color-mix(in srgb, ${themeColors.foregroundStrong} 82%, transparent)`,
     whiteSpace: 'nowrap',
     flexShrink: 0,
   },
   nameHi: {
-    color: colors.label,
+    color: themeColors.foregroundStrong,
     fontWeight: 400,
   },
   desc: {
@@ -271,22 +272,22 @@ const styles = stylex.create({
     marginBlock: '-1px',
   },
   descHi: {
-    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
+    color: `color-mix(in srgb, ${themeColors.foregroundStrong} 86%, transparent)`,
   },
   matchDim: {
     color: colors.secondaryLabel,
     fontWeight: 400,
   },
   matchDimHi: {
-    color: `color-mix(in srgb, ${colors.label} 74%, transparent)`,
+    color: `color-mix(in srgb, ${themeColors.foregroundStrong} 76%, transparent)`,
     fontWeight: 400,
   },
   matchHit: {
-    color: colors.label,
+    color: themeColors.foregroundStrong,
     fontWeight: 400,
   },
   matchHitHi: {
-    color: colors.label,
+    color: themeColors.foregroundStrong,
     fontWeight: 400,
     textDecorationLine: 'underline',
     textUnderlineOffset: '2px',
@@ -305,7 +306,7 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
   },
   endHi: {
-    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
+    color: `color-mix(in srgb, ${themeColors.foregroundStrong} 86%, transparent)`,
   },
   chev: {
     width: '13px',
@@ -317,7 +318,7 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   chevHi: {
-    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
+    color: `color-mix(in srgb, ${themeColors.foregroundStrong} 86%, transparent)`,
   },
   checkSlot: {
     width: '14px',
@@ -326,7 +327,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
-    color: colors.label,
+    color: themeColors.foregroundStrong,
   },
   dotAccent: {
     width: '6px',
