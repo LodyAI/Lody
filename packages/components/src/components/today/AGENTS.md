@@ -75,8 +75,8 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A row's handlers ignore presses whose target is outside the row's DOM: React bubbles presses
   in portaled popups (a cell's menu, the language list) through the row, and handling them
   remounts the popup before its click lands.
-- An image is written to a node only after its bytes are stored, through `insertImages` (one paste
-  commit), `replaceNodeImage` (same node, one undo step) or `setNodeImageWidth` on release (a drag
+- An image is written to a node only after its bytes are stored, through `insertImages` (pending in
+  `TodayImageUploads` with its progress until then, never in the page; one commit per paste), `replaceNodeImage` (same node, one undo step) or `setNodeImageWidth` on release (a drag
   changes only local state until then); alt text changes through `setNodeImageAlt`, once per save.
   The image toolbar is absolutely placed and never moves the row; a ref never carries bytes, and an image held by
   another machine's daemon store renders a placeholder, never a remote file read.
