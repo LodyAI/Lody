@@ -20,11 +20,14 @@
   cache just to save. Ordinary Session config validation owns runtime support.
   No project is required (none = plain chat). No consent checkbox, directory-scope
   checkbox, full-access warning or resume dialog.
-- List is the page. `routes/…/schedules.tsx` is a layout route that mounts
+- List is the page. `routes/…/schedules.lazy.tsx` is a layout route that mounts
   `SchedulesWorkspace` once (its index and `$scheduleId` children render
-  nothing). On desktop the open schedule is a 720px modal over the list
-  (`ScheduleDetailModal`); Escape, close and the backdrop return to the list.
-  Mobile pushes a page (`ScheduleDetailPage`) with a back button. Both use one
+  nothing). On desktop `ScheduleDetailModal` is a 720px modal driven by local
+  state and `pendingDesktopScheduleModalAtom` rather than browser history:
+  opening or closing never pushes `/schedules/$scheduleId`, and deep links to
+  `/schedules/$scheduleId` hand off to the modal and `replace: true` back to
+  `/schedules`. Mobile keeps `/schedules/$scheduleId` as a pushed page
+  (`ScheduleDetailPage`) with a back button. Both use one
   `ScheduleDetailFrame`: `ScheduleDetailHeader` (kind, name, status in words,
   an enable `Switch` or Run for a manual task, a ⋯ menu with delete, close),
   then Settings / Run history tabs; a scheduled message and a new schedule have

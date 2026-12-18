@@ -24,6 +24,7 @@ import {
   type SessionInfoBarAutoDeliveryState,
 } from '@/components/sessions/session-info-action-state';
 import { SessionInfoBar, type SessionInfoBarProps } from '@/components/sessions/session-info-bar';
+import type { SessionAssociatedSchedule } from '@/components/sessions/session-associated-schedules';
 import type { SessionMachineInfo } from '@/components/sessions/session-machine-info';
 import type { ContextChipAction, PrCiRun } from '@/components/sessions/session-info-chips';
 import type { SessionStatusStripState } from '@/components/sessions/session-status-strip';
@@ -166,6 +167,7 @@ function StoryHarness({
   goal = null,
   goalPending = null,
   scheduledTasks,
+  associatedSchedules,
   prCiRuns,
   prCiState,
   projectName = 'loro-dev/lody',
@@ -191,6 +193,7 @@ function StoryHarness({
   goal?: SessionGoalMessage | null;
   goalPending?: SessionGoalCommand | null;
   scheduledTasks?: PendingScheduledTask[];
+  associatedSchedules?: SessionAssociatedSchedule[];
   prCiRuns?: PrCiRun[];
   prCiState?: SessionPullRequestCiState | null;
   projectName?: string | null;
@@ -253,6 +256,7 @@ function StoryHarness({
         onGoalCommand={fn()}
         onGoalDismiss={() => setCurrentGoal(null)}
         scheduledTasks={scheduledTasks}
+        associatedSchedules={associatedSchedules}
         prCiRuns={prCiRuns}
         prCiState={prCiState}
         onOpenPrCiRun={fn()}
@@ -687,6 +691,98 @@ export const ScheduleMultiple: Story = {
       makeWakeup(4 * 60_000, 'Poll the deploy status and continue the release.'),
       makeCron('0 9 * * *', true),
       makeCron('30 18 * * 5', false, 'One-shot: prepare the weekly retro notes.'),
+    ],
+  },
+};
+
+export const AssociatedScheduleSingle: Story = {
+  args: {
+    projectName: null,
+    branch: null,
+    pr: null,
+    diffStat: null,
+    associatedSchedules: [
+      {
+        scheduleId: 'sched-standup',
+        title: 'Morning standup digest',
+        trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
+        timeZone: 'Asia/Shanghai',
+        nextRunAt: getServerNow() + 45 * 60_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+    ],
+  },
+};
+
+export const AssociatedSchedulesMultiple: Story = {
+  args: {
+    projectName: null,
+    branch: null,
+    pr: null,
+    diffStat: null,
+    associatedSchedules: [
+      {
+        scheduleId: 'sched-deploy-check',
+        title: 'Check staging rollout',
+        trigger: {
+          kind: 'once',
+          at: new Date(getServerNow() + 18 * 60_000).toISOString(),
+        },
+        timeZone: 'UTC',
+        nextRunAt: getServerNow() + 18 * 60_000,
+        recurring: false,
+        onOpen: fn(),
+      },
+      {
+        scheduleId: 'sched-daily-summary',
+        title: 'Daily PR triage',
+        trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Shanghai' },
+        timeZone: 'Asia/Shanghai',
+        nextRunAt: getServerNow() + 6 * 3600_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+      {
+        scheduleId: 'sched-blocked',
+        title: 'Nightly benchmark',
+        trigger: { kind: 'cron', expression: '0 2 * * *', timeZone: 'UTC' },
+        timeZone: 'UTC',
+        nextRunAt: undefined,
+        recurring: true,
+        queueState: 'blocked',
+        blockedCode: 'machine_offline',
+        onOpen: fn(),
+      },
+    ],
+  },
+};
+
+export const AssociatedSchedulesWithContext: Story = {
+  args: {
+    associatedSchedules: [
+      {
+        scheduleId: 'sched-standup',
+        title: 'Morning standup digest',
+        trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
+        timeZone: 'Asia/Shanghai',
+        nextRunAt: getServerNow() + 25 * 60_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+      {
+        scheduleId: 'sched-followup',
+        title: 'Post-release check',
+        trigger: {
+          kind: 'interval',
+          everyMs: 3600_000,
+          anchorAt: new Date(getServerNow()).toISOString(),
+        },
+        timeZone: 'UTC',
+        nextRunAt: getServerNow() + 60 * 60_000,
+        recurring: true,
+        onOpen: fn(),
+      },
     ],
   },
 };

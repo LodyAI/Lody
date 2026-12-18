@@ -19,7 +19,9 @@ const EXCLUDED_FILTERS = [
 // The two suites that dominate CI get their own sharded runners. On a 4-vCPU
 // runner they are CPU-bound, so overlapping them in one job gains nothing;
 // splitting them across jobs does. `rest` runs repository scripts, site-docs
-// and the single-boot aggregated Vitest projects; `electron` gets its own runner.
+// and the single-boot aggregated Vitest projects; `electron-e2ee` shares one
+// runner across `@lody/e2ee-lab` and `@lody/electron` while still filtering each
+// independently on affected PR scopes.
 const DEDICATED_PACKAGES = { components: '@lody/components', cli: 'lody' };
 const DEDICATED_DIRECTORIES = { components: 'packages/components', cli: 'apps/cli' };
 const DEDICATED_WORKERS = 4;
@@ -27,7 +29,7 @@ export const REST_PACKAGE_DIRS = Object.fromEntries(
   REST_PACKAGES.map((dir) => [dir === 'ignore' ? '@loro-dev/ignore' : `@lody/${dir}`, dir])
 );
 const SPLIT_REST_DIR = 'e2ee-lab';
-export const TEST_GROUPS = [...Object.keys(DEDICATED_PACKAGES), 'rest', SPLIT_REST_DIR, 'electron'];
+export const TEST_GROUPS = [...Object.keys(DEDICATED_PACKAGES), 'rest', 'electron-e2ee'];
 
 function loadScope(scopePath) {
   try {
@@ -103,9 +105,6 @@ export function planCiTests({ scope, group, shard = null, full = false, related 
     ];
   }
 
-  if (group === 'electron') {
-    return selected('@lody/electron') ? [['--filter', '@lody/electron', 'run', 'test']] : [];
-  }
   const restVitest = (dirs) => [
     relatedFiles ? 'test:rest:related' : 'test:rest',
     ...(relatedFiles ? ['--passWithNoTests'] : []),
@@ -113,8 +112,11 @@ export function planCiTests({ scope, group, shard = null, full = false, related 
     ...dirs.map((dir) => `--project=${dir}:*`),
     ...(relatedFiles ?? []),
   ];
-  if (group === SPLIT_REST_DIR) {
-    return selected(`@lody/${SPLIT_REST_DIR}`) ? [restVitest([SPLIT_REST_DIR])] : [];
+  if (group === 'electron-e2ee') {
+    const commands = [];
+    if (selected(`@lody/${SPLIT_REST_DIR}`)) commands.push(restVitest([SPLIT_REST_DIR]));
+    if (selected('@lody/electron')) commands.push(['--filter', '@lody/electron', 'run', 'test']);
+    return commands;
   }
 
   const dedicated = Object.values(DEDICATED_PACKAGES);
