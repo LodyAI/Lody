@@ -1348,6 +1348,7 @@ pub(crate) async fn lookup_roost_user_turn(
     let roost_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex: local_owner_hex.clone(),
+        ..Default::default()
     };
 
     let has_superseded_user_match = |turns: &[RawRoostTurn]| -> bool {
@@ -1732,6 +1733,7 @@ mod tests {
             sealed: true,
             sealed_hash: Some("ee".repeat(32)),
             body_verified: true,
+            hash_verified: true,
             parents: Vec::new(),
             content,
         }
@@ -1825,6 +1827,7 @@ mod tests {
         let opts = RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some(client_owner),
+            ..Default::default()
         };
         let entries = reconstruct_roost_entries_with_options(&raw_turns, &opts);
         assert_eq!(entries.len(), 1);
@@ -1914,6 +1917,7 @@ mod tests {
             sealed: true,
             sealed_hash: Some("dd".repeat(32)),
             body_verified: true,
+            hash_verified: true,
             parents: vec![(tid_new.clone(), "ff".repeat(32))],
             content: json!({
                 "lodyHistory": {
@@ -2016,6 +2020,7 @@ mod tests {
         let opts = RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some("22".repeat(32)),
+            ..Default::default()
         };
         let found = find_roost_notice_in_turns(&turns, "sys-dup-1", "item-1", &opts)
             .expect("must locate authoritative primary");
@@ -2069,6 +2074,7 @@ mod tests {
             sealed: true,
             sealed_hash: Some("cc".repeat(32)),
             body_verified: true,
+            hash_verified: true,
             parents: vec![(dup_tid.clone(), "dd".repeat(32))],
             content: json!({
                 "lodyHistory": {
@@ -2085,6 +2091,7 @@ mod tests {
         let opts = RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some(owner.clone()),
+            ..Default::default()
         };
         let (projected, superseded) =
             reconstruct_roost_entries_detailed_with_options(&[live, dup, sup], &opts);

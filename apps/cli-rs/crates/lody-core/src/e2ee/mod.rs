@@ -35,7 +35,9 @@ pub use execution_intent::{
     EXECUTION_INTENT_MAX_FIELD_BYTES, EXECUTION_INTENT_MAX_LEDGER_POSITION,
     EXECUTION_INTENT_V2_BASE64URL_LEN, EXECUTION_INTENT_V2_BYTES, EXECUTION_INTENT_V2_DOMAIN,
     EXECUTION_INTENT_V2_VERSION, ExecutionIntentSubject, ExecutionIntentV2, IntentKind,
-    canonical_intent_digest, canonical_intent_json, format_ecma_number,
+    canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
+    format_ecma_number, has_unsafe_proto_key, is_member_signable_input, permission_prompt_binding,
+    permission_response_content, strip_mirror_metadata, turn_execution_content,
 };
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;

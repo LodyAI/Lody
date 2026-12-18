@@ -554,6 +554,10 @@ impl LodyClientRuntime {
         let session_sync_v1 = Arc::clone(&session_sync);
         let catalog_sync_v1 = Arc::clone(&catalog_sync);
         let e2ee_engine_v1 = Arc::clone(&e2ee_engine);
+        let session_sync_pre_logout = Arc::clone(&session_sync);
+        e2ee_engine.attach_pre_logout_hook(Arc::new(move || {
+            session_sync_pre_logout.halt_all_for_logout();
+        }));
         e2ee_engine.attach_event_sink(Arc::new(move |state| {
             match &state {
                 E2eeState::PinRejected {

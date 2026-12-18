@@ -1051,8 +1051,40 @@ pub fn append_message_quotes(
     (out, spans)
 }
 
-/// Normalizes attachment blocks from `attachmentBlocks` / `attachments` / `images` / `files`
-/// and enforces attachment structural & count limits.
+const IMAGE_ATTACHMENT_ALLOWED_KEYS: [&str; 12] = [
+    "type",
+    "imageId",
+    "transport",
+    "machineId",
+    "localImageId",
+    "encryption",
+    "mimeType",
+    "fileName",
+    "sizeBytes",
+    "width",
+    "height",
+    "storageSessionId",
+];
+
+const FILE_ATTACHMENT_ALLOWED_KEYS: [&str; 13] = [
+    "type",
+    "fileId",
+    "encryption",
+    "fileName",
+    "mimeType",
+    "sizeBytes",
+    "sha256",
+    "textPreview",
+    "sourcePath",
+    "transport",
+    "machineId",
+    "uploadedAt",
+    "storageSessionId",
+];
+
+/// Normalizes attachment blocks from `attachmentBlocks` / `attachments` / `images` / `files`,
+/// stripping `null` optional keys (`fileName`/`width`/`height`/`machineId`), rejecting unknown
+/// keys on strict image/file blocks, and enforcing structural & count limits.
 pub fn normalize_and_validate_attachments(
     attachment_blocks: Option<&[Value]>,
     attachments: Option<&[Value]>,
@@ -1086,20 +1118,40 @@ pub fn normalize_and_validate_attachments(
 
     let mut image_count = 0usize;
     let mut file_count = 0usize;
-    for block in &combined {
-        let Some(obj) = block.as_object() else {
+    for block in &mut combined {
+        let Some(obj) = block.as_object_mut() else {
             return Err("invalid_attachment");
         };
         let kind = obj.get("type").and_then(Value::as_str);
         match kind {
             Some("image") => {
                 image_count += 1;
+                if obj
+                    .keys()
+                    .any(|k| !IMAGE_ATTACHMENT_ALLOWED_KEYS.contains(&k.as_str()))
+                {
+                    return Err("invalid_attachment");
+                }
+                for opt_key in ["fileName", "width", "height", "machineId"] {
+                    if obj.get(opt_key).is_some_and(Value::is_null) {
+                        obj.remove(opt_key);
+                    }
+                }
                 if trimmed_non_empty(obj.get("imageId")).is_none() {
                     return Err("invalid_attachment");
                 }
             }
             Some("file") => {
                 file_count += 1;
+                if obj
+                    .keys()
+                    .any(|k| !FILE_ATTACHMENT_ALLOWED_KEYS.contains(&k.as_str()))
+                {
+                    return Err("invalid_attachment");
+                }
+                if obj.get("machineId").is_some_and(Value::is_null) {
+                    obj.remove("machineId");
+                }
                 if trimmed_non_empty(obj.get("fileId")).is_none() {
                     return Err("invalid_attachment");
                 }
@@ -1947,5 +1999,67 @@ mod tests {
             Some(QuotaReason::WorkspacePaymentRequired)
         );
         assert_eq!(check_turn_quota_reason(None, Some(999)), None);
+    }
+
+    #[test]
+    fn normalize_and_validate_attachments_strips_optional_nulls_and_rejects_unknown_keys() {
+        let blocks = vec![
+            json!({
+                "type": "image",
+                "imageId": "img-1",
+                "mimeType": "image/png",
+                "sizeBytes": 1024,
+                "fileName": null,
+                "width": null,
+                "height": null,
+                "machineId": null,
+            }),
+            json!({
+                "type": "file",
+                "fileId": "file-1",
+                "fileName": "report.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 512,
+                "machineId": null,
+            }),
+        ];
+        let normalized =
+            normalize_and_validate_attachments(Some(&blocks), None, None, None).expect("valid");
+        assert_eq!(normalized.len(), 2);
+        let img = normalized[0].as_object().expect("img obj");
+        for key in ["fileName", "width", "height", "machineId"] {
+            assert!(
+                !img.contains_key(key),
+                "image null key {key} must be stripped"
+            );
+        }
+        let file = normalized[1].as_object().expect("file obj");
+        assert!(!file.contains_key("machineId"));
+        assert_eq!(file.get("fileName"), Some(&json!("report.txt")));
+
+        let bad_image = vec![json!({
+            "type": "image",
+            "imageId": "img-2",
+            "mimeType": "image/png",
+            "sizeBytes": 64,
+            "unknownExtraKey": true,
+        })];
+        assert_eq!(
+            normalize_and_validate_attachments(Some(&bad_image), None, None, None),
+            Err("invalid_attachment")
+        );
+
+        let bad_file = vec![json!({
+            "type": "file",
+            "fileId": "file-2",
+            "fileName": "a.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 64,
+            "unexpected": "x",
+        })];
+        assert_eq!(
+            normalize_and_validate_attachments(Some(&bad_file), None, None, None),
+            Err("invalid_attachment")
+        );
     }
 }

@@ -1309,6 +1309,7 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
             roost_options: RoostProjectionOptions {
                 encrypted: true,
                 local_owner_hex: None,
+                ..Default::default()
             },
             session_meta: Some(&meta_for_proj),
             presence_live_status: None,

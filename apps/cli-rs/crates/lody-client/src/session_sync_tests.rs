@@ -1089,6 +1089,7 @@ fn merge_latest_roost_turns_distinguishes_subsumed_from_discontinuous_reset() {
             sealed: true,
             sealed_hash: None,
             body_verified: true,
+            hash_verified: true,
             content: serde_json::json!({
                 "lodyHistory": { "version": "1", "kind": "turn", "businessId": id, "segmentId": "primary" },
                 "content": { "id": id, "role": "user", "status": "complete", "finished": true, "items": [] }
@@ -1266,6 +1267,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                         "parents": [],
                                         "sealed": true,
                                         "body_verified": true,
+                                        "hash_verified": true,
                                         "content": {
                                             "lodyHistory": {
                                                 "version": "1",
@@ -1623,4 +1625,56 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
 
     hub.stop_all();
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn halt_all_for_logout_clears_local_owner_hex_and_purges_decrypted_session_caches() {
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use tokio::io::duplex;
+
+    let ws = WorkspaceId("ws-logout-purge".to_string());
+    let sid = SessionId("s-logout-purge".to_string());
+    let (client_io, server_io) = duplex(1024);
+    drop(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        Arc::new(crate::e2ee::PlaintextStubE2eeEngine::new()),
+        Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite)),
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+    *coord.local_owner_hex.write() = Some("a".repeat(64));
+    {
+        let mut store = coord.store.lock();
+        let st = store
+            .sessions
+            .entry(sid.clone())
+            .or_insert_with(|| TrackedSession::new(1, None, None, false));
+        st.doc_value = Some(serde_json::json!({ "history": [{ "id": "secret-1" }] }));
+        st.synced = true;
+    }
+
+    hub.halt_all_for_logout();
+
+    assert!(
+        coord.local_owner_hex.read().is_none(),
+        "logout halt must clear cached local_owner_hex"
+    );
+    let (synced, doc_val, roost_turns) = coord
+        .session_doc_and_roost_snapshot(&sid)
+        .expect("tracked session");
+    assert!(!synced);
+    assert!(
+        doc_val.is_none(),
+        "logout halt must purge decrypted doc cache"
+    );
+    assert!(roost_turns.is_empty(), "logout halt must purge roost cache");
 }

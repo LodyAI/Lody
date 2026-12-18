@@ -140,9 +140,12 @@ impl LoroE2eeRuntimeEngine {
             .auth_and_access()
             .current_user_id()
             .await?;
-        user.map(|u| u.0)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "unauthenticated"))
+        let account_id = user
+            .map(|u| u.0.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "unauthenticated"))?;
+        *self.last_bound_account_id.write() = Some(account_id.clone());
+        Ok(account_id)
     }
 
     pub(super) fn account_user_id_bytes(account_id: &str) -> UserId {

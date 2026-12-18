@@ -1,0 +1,623 @@
+{
+  "generatedFrom": "packages/shared/src/e2ee-execution-intent.ts",
+  "turnCases": [
+    {
+      "name": "complete_agent_role_null_explicit_clear",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "Clear the role",
+        "agentRoleId": null,
+        "modeId": null,
+        "modelId": null,
+        "agentConfigId": null
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentRoleId\":null,\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Clear the role\",\"type\":\"text\"}],\"prompt\":\"Clear the role\"},\"v\":1}",
+      "digestHex": "38334ef065a4f5de23050a9dd5ea0caeab64e053c8cc47b6b24e1c0c93bca1f6"
+    },
+    {
+      "name": "complete_stale_agent_role_revision_and_snapshot_stripped_when_role_null",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "Cleared role with stale metadata",
+        "agentRoleId": null,
+        "agentRoleRevision": 4,
+        "agentRoleSnapshot": {
+          "id": "role-old",
+          "revision": 4,
+          "name": "Old",
+          "emoji": "🤖"
+        }
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentRoleId\":null,\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Cleared role with stale metadata\",\"type\":\"text\"}],\"prompt\":\"Cleared role with stale metadata\"},\"v\":1}",
+      "digestHex": "42ce5898b60c164a2226dd5e9981a34e2c71ac573b81ba61b0f12c95970d9742"
+    },
+    {
+      "name": "complete_mismatched_agent_role_snapshot_stripped_but_revision_kept",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "Mismatched snapshot",
+        "agentRoleId": " role-a ",
+        "agentRoleRevision": 2,
+        "agentRoleSnapshot": {
+          "id": "role-b",
+          "revision": 2,
+          "name": "Wrong",
+          "emoji": "❌"
+        }
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentRoleId\":\"role-a\",\"agentRoleRevision\":2,\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Mismatched snapshot\",\"type\":\"text\"}],\"prompt\":\"Mismatched snapshot\"},\"v\":1}",
+      "digestHex": "47e03ce1f08b953acd76deb84323745b11d78695366f9e162572016e3e20d185"
+    },
+    {
+      "name": "complete_matching_agent_role_snapshot_preserved",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "Valid role snapshot",
+        "agentRoleId": " role-a ",
+        "agentRoleRevision": 3,
+        "agentRoleSnapshot": {
+          "id": "role-a",
+          "revision": 3,
+          "name": "Reviewer",
+          "emoji": "🔍"
+        }
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentRoleId\":\"role-a\",\"agentRoleRevision\":3,\"agentRoleSnapshot\":{\"emoji\":\"🔍\",\"id\":\"role-a\",\"name\":\"Reviewer\",\"revision\":3},\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Valid role snapshot\",\"type\":\"text\"}],\"prompt\":\"Valid role snapshot\"},\"v\":1}",
+      "digestHex": "a87057b032111e6f87a6318280b4ee1bcb30b51d59129ee249d5327a6c89d713"
+    },
+    {
+      "name": "complete_config_option_values_cid_stripped_and_remaining_kept",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "With config options",
+        "configOptionValues": {
+          "$cid": "loro:cid:123",
+          "reasoning": "high",
+          "fast": true
+        }
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"configOptionValues\":{\"fast\":true,\"reasoning\":\"high\"},\"inputBlocks\":[{\"text\":\"With config options\",\"type\":\"text\"}],\"prompt\":\"With config options\"},\"v\":1}",
+      "digestHex": "c10e0fda884771db9c8f4f1c7a67ba5b44dca7dae8c0b88d07493d6a2b8833ef"
+    },
+    {
+      "name": "complete_config_option_values_only_cid_omitted",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "Only cid in configOptionValues",
+        "configOptionValues": {
+          "$cid": "loro:cid:only"
+        }
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Only cid in configOptionValues\",\"type\":\"text\"}],\"prompt\":\"Only cid in configOptionValues\"},\"v\":1}",
+      "digestHex": "fc553891927f39ccb92fdad95c4cee45777579108b976d029e633c59aa6d7be5"
+    },
+    {
+      "name": "complete_mcp_server_ids_trim_dedup_order_preserved",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "MCP list",
+        "mcpServerIds": [
+          "  srv-b ",
+          "",
+          "   ",
+          "srv-a",
+          "srv-b",
+          "srv-c "
+        ]
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"MCP list\",\"type\":\"text\"}],\"mcpServerIds\":[\"srv-b\",\"srv-a\",\"srv-c\"],\"prompt\":\"MCP list\"},\"v\":1}",
+      "digestHex": "f69a4bc59aa7d5c84713d7691e4626d3fa52703fc1d53590c9f17db2caffa26d"
+    },
+    {
+      "name": "complete_mcp_server_ids_all_blank_omitted",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "Blank MCP list",
+        "mcpServerIds": [
+          "",
+          "   "
+        ]
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Blank MCP list\",\"type\":\"text\"}],\"prompt\":\"Blank MCP list\"},\"v\":1}",
+      "digestHex": "4aa6ad0506ed8d1df6179a6ee9854504297e99435ecad2d8c4bf3b5f22006667"
+    },
+    {
+      "name": "complete_untrimmed_prompt_and_utf16_emoji_spans_reanchored",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "prompt": "   🚀 @src/a.ts check   ",
+        "inputBlocks": [
+          {
+            "type": "text",
+            "text": "   🚀 @src/a.ts check   ",
+            "spans": [
+              {
+                "start": 6,
+                "end": 15,
+                "kind": "file",
+                "label": "@src/a.ts",
+                "target": "src/a.ts"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "text": "    "
+          }
+        ]
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"spans\":[{\"end\":12,\"kind\":\"file\",\"label\":\"@src/a.ts\",\"start\":3,\"target\":\"src/a.ts\"}],\"text\":\"🚀 @src/a.ts check\",\"type\":\"text\"}],\"prompt\":\"🚀 @src/a.ts check\"},\"v\":1}",
+      "digestHex": "fbfac3ba85db41dc92c6e4e7e4e9544b918dcf383fbd2ee381a5b1456cba0867"
+    },
+    {
+      "name": "complete_attachment_only_turn_synthesizes_empty_prompt_and_strips_optional_nulls",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "inputBlocks": [
+          {
+            "type": "image",
+            "imageId": "img-1",
+            "mimeType": "image/png",
+            "sizeBytes": 1024,
+            "fileName": null,
+            "width": null,
+            "height": null
+          },
+          {
+            "type": "file",
+            "fileId": "file-1",
+            "fileName": "notes.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 256,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "textPreview": true,
+            "transport": "r2",
+            "machineId": null,
+            "uploadedAt": 1760000000000
+          }
+        ]
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"imageId\":\"img-1\",\"mimeType\":\"image/png\",\"sizeBytes\":1024,\"type\":\"image\"},{\"fileId\":\"file-1\",\"fileName\":\"notes.txt\",\"mimeType\":\"text/plain\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sizeBytes\":256,\"textPreview\":true,\"transport\":\"r2\",\"type\":\"file\",\"uploadedAt\":1760000000000}],\"prompt\":\"\"},\"v\":1}",
+      "digestHex": "0195b69d385626dfb320c6f89b323f8fa080bc1528d190d28e45db7da949f2c3"
+    },
+    {
+      "name": "complete_legacy_claude_cli_type_without_agent_type_normalized_to_builtin",
+      "inputConfig": {
+        "cliType": " claude ",
+        "chatMode": "code",
+        "prompt": "Legacy claude config",
+        "resume": true,
+        "chainDepth": 2,
+        "_lodyDeliveryKind": "steer",
+        "_lodyStandaloneCreate": true
+      },
+      "isMemberSignable": false,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Legacy claude config\",\"type\":\"text\"}],\"prompt\":\"Legacy claude config\"},\"v\":1}",
+      "digestHex": "f39db4c428b75d72459521fa744e8ae60d03d154c7967f01ae15c003408cf1ec"
+    },
+    {
+      "name": "complete_legacy_codex_agent_type_without_cli_type_normalized_to_builtin",
+      "inputConfig": {
+        "agentType": " codex ",
+        "chatMode": "agent",
+        "prompt": "Legacy codex config"
+      },
+      "isMemberSignable": false,
+      "canonicalContent": "{\"input\":{\"agentType\":\"codex\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Legacy codex config\",\"type\":\"text\"}],\"prompt\":\"Legacy codex config\"},\"v\":1}",
+      "digestHex": "40552395d7626ddcbb27e7a450f3eb9a470007bdf2a9cdbc8f892b1870275ae7"
+    },
+    {
+      "name": "complete_legacy_claude_and_codex_both_set_normalized_to_builtin",
+      "inputConfig": {
+        "cliType": "claude",
+        "agentType": "codex",
+        "prompt": "Legacy pair config"
+      },
+      "isMemberSignable": false,
+      "canonicalContent": "{\"input\":{\"agentType\":\"codex\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"text\":\"Legacy pair config\",\"type\":\"text\"}],\"prompt\":\"Legacy pair config\"},\"v\":1}",
+      "digestHex": "01d5344186c3ff4f137a5ea9bec60f97dd4e399c70804d3c3d399bf8562c6189"
+    },
+    {
+      "name": "incomplete_legacy_kimi_stays_non_builtin_and_keeps_machine_fields_minus_resume",
+      "inputConfig": {
+        "cliType": "kimi",
+        "agentType": "kimi-cli",
+        "prompt": "Kimi config",
+        "resume": true,
+        "chainDepth": 3,
+        "_lodyDeliveryKind": "steer",
+        "_lodyStandaloneCreate": true
+      },
+      "isMemberSignable": false,
+      "canonicalContent": "{\"input\":{\"_lodyDeliveryKind\":\"steer\",\"_lodyStandaloneCreate\":true,\"agentType\":\"kimi-cli\",\"chainDepth\":3,\"cliType\":\"kimi\",\"prompt\":\"Kimi config\"},\"v\":1}",
+      "digestHex": "e053c6dd5a03b001279044deec2bd53efe10420b8f8d78a6726bbe0b1d0e2910"
+    },
+    {
+      "name": "incomplete_machine_input_preserves_chain_depth_and_top_level_derived_and_schedule",
+      "inputConfig": {
+        "prompt": "Machine scheduled run",
+        "resume": true,
+        "chainDepth": 4,
+        "_lodyDeliveryKind": "steer",
+        "_lodyStandaloneCreate": true
+      },
+      "derivedFrom": {
+        "kind": "automation",
+        "ruleId": "rule-1",
+        "invocationId": "inv-1"
+      },
+      "scheduleRun": {
+        "scheduleId": "sched-1",
+        "runKey": "2026-12-18T00:00:00Z"
+      },
+      "isMemberSignable": false,
+      "canonicalContent": "{\"derivedFrom\":{\"invocationId\":\"inv-1\",\"kind\":\"automation\",\"ruleId\":\"rule-1\"},\"input\":{\"_lodyDeliveryKind\":\"steer\",\"_lodyStandaloneCreate\":true,\"chainDepth\":4,\"prompt\":\"Machine scheduled run\"},\"scheduleRun\":{\"runKey\":\"2026-12-18T00:00:00Z\",\"scheduleId\":\"sched-1\"},\"v\":1}",
+      "digestHex": "624a07e573e2f2a76c29b6a5f45919e47a6d87b927df9facc177d260faa832ee"
+    },
+    {
+      "name": "complete_with_valid_memory_mentions_and_automation",
+      "inputConfig": {
+        "cliType": "registry",
+        "agentType": "gemini-cli",
+        "prompt": "Automated turn",
+        "memory": {
+          "providerId": "mem0",
+          "memoryId": "mem-123"
+        },
+        "issuePRMentions": [],
+        "_lodyAutomation": {
+          "invocationId": "inv-42",
+          "ruleId": "rule-7",
+          "ruleRevision": 2,
+          "eventRef": "evt-9",
+          "authorizationUserId": "user-1"
+        }
+      },
+      "isMemberSignable": true,
+      "canonicalContent": "{\"input\":{\"_lodyAutomation\":{\"authorizationUserId\":\"user-1\",\"eventRef\":\"evt-9\",\"invocationId\":\"inv-42\",\"ruleId\":\"rule-7\",\"ruleRevision\":2},\"agentType\":\"gemini-cli\",\"cliType\":\"registry\",\"inputBlocks\":[{\"text\":\"Automated turn\",\"type\":\"text\"}],\"issuePRMentions\":[],\"memory\":{\"memoryId\":\"mem-123\",\"providerId\":\"mem0\"},\"prompt\":\"Automated turn\"},\"v\":1}",
+      "digestHex": "4d8b7a3faa690c52820d7c4f64e056b7b9408156367939c63d1262a3faa07d10"
+    },
+    {
+      "name": "invalid_attachment_unknown_key_falls_out_of_complete_schema",
+      "inputConfig": {
+        "cliType": "builtin",
+        "agentType": "claude-code",
+        "inputBlocks": [
+          {
+            "type": "image",
+            "imageId": "img-bad",
+            "mimeType": "image/png",
+            "sizeBytes": 100,
+            "unknownExtraKey": "boom"
+          }
+        ]
+      },
+      "isMemberSignable": false,
+      "canonicalContent": "{\"input\":{\"agentType\":\"claude-code\",\"cliType\":\"builtin\",\"inputBlocks\":[{\"imageId\":\"img-bad\",\"mimeType\":\"image/png\",\"sizeBytes\":100,\"type\":\"image\",\"unknownExtraKey\":\"boom\"}]},\"v\":1}",
+      "digestHex": "a4abcc6f8cb24a290285a937fde75190dda3bc6563be7ce8cc9239bb215972b3"
+    }
+  ],
+  "permissionCases": [
+    {
+      "name": "tool_call_with_oldText_null_nested_nulls_and_cid",
+      "item": {
+        "type": "tool_call",
+        "toolCallId": " tc-diff-1 ",
+        "title": "Edit file",
+        "kind": "edit",
+        "content": [
+          {
+            "type": "diff",
+            "path": "src/main.rs",
+            "oldText": null,
+            "newText": "fn main() {}\n",
+            "$cid": "loro:cid:diff-1"
+          }
+        ],
+        "locations": [
+          {
+            "path": "src/main.rs",
+            "line": null,
+            "$cid": "loro:cid:loc-1"
+          }
+        ],
+        "rawInput": {
+          "path": "src/main.rs",
+          "oldText": null,
+          "nested": {
+            "a": null,
+            "b": 1,
+            "$cid": "loro:cid:raw"
+          },
+          "arr": [
+            null,
+            {
+              "keep": true,
+              "$cid": "loro:cid:arr"
+            }
+          ]
+        },
+        "permissionRequest": {
+          "requestId": "req-diff-1",
+          "options": [
+            {
+              "optionId": "allow_once",
+              "name": "Allow once",
+              "kind": "allow_once",
+              "description": null,
+              "_meta": {
+                "traceId": null,
+                "$cid": "loro:cid:opt-meta"
+              }
+            },
+            {
+              "optionId": "reject_once",
+              "name": "Reject",
+              "kind": "reject_once",
+              "_meta": null
+            }
+          ],
+          "_meta": {
+            "source": "acp",
+            "nullField": null,
+            "$cid": "loro:cid:req-meta"
+          }
+        }
+      },
+      "outcome": {
+        "outcome": "selected",
+        "optionId": "allow_once",
+        "e2eeIntent": "should-be-stripped",
+        "_meta": {
+          "note": null,
+          "$cid": "loro:cid:outcome-meta"
+        },
+        "extraNull": null,
+        "$cid": "loro:cid:outcome"
+      },
+      "expectedBinding": {
+        "toolCallId": " tc-diff-1 ",
+        "title": "Edit file",
+        "kind": "edit",
+        "content": [
+          {
+            "type": "diff",
+            "path": "src/main.rs",
+            "oldText": null,
+            "newText": "fn main() {}\n"
+          }
+        ],
+        "locations": [
+          {
+            "path": "src/main.rs",
+            "line": null
+          }
+        ],
+        "rawInput": {
+          "path": "src/main.rs",
+          "oldText": null,
+          "nested": {
+            "a": null,
+            "b": 1
+          },
+          "arr": [
+            null,
+            {
+              "keep": true
+            }
+          ]
+        },
+        "options": [
+          {
+            "optionId": "allow_once",
+            "name": "Allow once",
+            "kind": "allow_once",
+            "_meta": {
+              "traceId": null
+            }
+          },
+          {
+            "optionId": "reject_once",
+            "name": "Reject",
+            "kind": "reject_once"
+          }
+        ],
+        "_meta": {
+          "source": "acp",
+          "nullField": null
+        }
+      },
+      "canonicalContent": "{\"outcome\":{\"_meta\":{\"note\":null},\"extraNull\":null,\"optionId\":\"allow_once\",\"outcome\":\"selected\"},\"prompt\":{\"_meta\":{\"nullField\":null,\"source\":\"acp\"},\"content\":[{\"newText\":\"fn main() {}\\n\",\"oldText\":null,\"path\":\"src/main.rs\",\"type\":\"diff\"}],\"kind\":\"edit\",\"locations\":[{\"line\":null,\"path\":\"src/main.rs\"}],\"options\":[{\"_meta\":{\"traceId\":null},\"kind\":\"allow_once\",\"name\":\"Allow once\",\"optionId\":\"allow_once\"},{\"kind\":\"reject_once\",\"name\":\"Reject\",\"optionId\":\"reject_once\"}],\"rawInput\":{\"arr\":[null,{\"keep\":true}],\"nested\":{\"a\":null,\"b\":1},\"oldText\":null,\"path\":\"src/main.rs\"},\"title\":\"Edit file\",\"toolCallId\":\" tc-diff-1 \"},\"v\":1}",
+      "digestHex": "76eea8de7e03357b288702ff88d87c0c1ccc07c7ba2a0eafc44986d932cd7d52"
+    },
+    {
+      "name": "standalone_permission_request_item_cancelled_null_meta",
+      "item": {
+        "type": "permission_request",
+        "requestId": "req-standalone-1",
+        "toolCallId": "tc-standalone-1",
+        "title": "Run shell command",
+        "kind": "execute",
+        "rawInput": {
+          "command": "ls -la",
+          "cwd": null,
+          "$cid": "loro:cid:cmd"
+        },
+        "options": [
+          {
+            "optionId": "allow_once",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "_meta": {
+          "standalone": true,
+          "extraNull": null
+        }
+      },
+      "outcome": {
+        "outcome": "cancelled",
+        "e2eeIntent": "should-be-stripped-2",
+        "_meta": null
+      },
+      "expectedBinding": {
+        "toolCallId": "tc-standalone-1",
+        "title": "Run shell command",
+        "kind": "execute",
+        "rawInput": {
+          "command": "ls -la",
+          "cwd": null
+        },
+        "options": [
+          {
+            "optionId": "allow_once",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "_meta": {
+          "standalone": true,
+          "extraNull": null
+        }
+      },
+      "canonicalContent": "{\"outcome\":{\"_meta\":null,\"outcome\":\"cancelled\"},\"prompt\":{\"_meta\":{\"extraNull\":null,\"standalone\":true},\"kind\":\"execute\",\"options\":[{\"kind\":\"allow_once\",\"name\":\"Allow\",\"optionId\":\"allow_once\"}],\"rawInput\":{\"command\":\"ls -la\",\"cwd\":null},\"title\":\"Run shell command\",\"toolCallId\":\"tc-standalone-1\"},\"v\":1}",
+      "digestHex": "eed5d4e4735ae7f68fad5e7d969544f296c034162dce82b679f91c77a51eff5a"
+    },
+    {
+      "name": "tool_call_without_permission_request_options_must_reject",
+      "item": {
+        "type": "tool_call",
+        "toolCallId": "tc-no-nested-opts",
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow"
+          }
+        ],
+        "permissionRequest": {
+          "requestId": "req-bad"
+        }
+      },
+      "outcome": {
+        "outcome": "cancelled",
+        "e2eeIntent": "should-be-stripped-2",
+        "_meta": null
+      },
+      "expectedBinding": null,
+      "canonicalContent": null,
+      "digestHex": null
+    }
+  ],
+  "rejectedPermissionCases": [
+    {
+      "name": "outcome_with_dunder_proto_rejected",
+      "prompt": {
+        "toolCallId": "tc-standalone-1",
+        "title": "Run shell command",
+        "kind": "execute",
+        "rawInput": {
+          "command": "ls -la",
+          "cwd": null
+        },
+        "options": [
+          {
+            "optionId": "allow_once",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "_meta": {
+          "standalone": true,
+          "extraNull": null
+        }
+      },
+      "outcomeJson": "{\"outcome\":\"cancelled\",\"nested\":{\"__proto__\":{\"polluted\":true}}}",
+      "tsContentIsUndefined": true
+    },
+    {
+      "name": "prompt_with_dunder_proto_rejected",
+      "promptJson": "{\"toolCallId\":\"tc-p\",\"options\":[{\"optionId\":\"a\",\"name\":\"A\"}],\"rawInput\":{\"__proto__\":{\"polluted\":true}}}",
+      "outcome": {
+        "outcome": "cancelled",
+        "e2eeIntent": "should-be-stripped-2",
+        "_meta": null
+      },
+      "tsContentIsUndefined": true
+    },
+    {
+      "name": "outcome_selected_missing_option_id_rejected",
+      "prompt": {
+        "toolCallId": "tc-standalone-1",
+        "title": "Run shell command",
+        "kind": "execute",
+        "rawInput": {
+          "command": "ls -la",
+          "cwd": null
+        },
+        "options": [
+          {
+            "optionId": "allow_once",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "_meta": {
+          "standalone": true,
+          "extraNull": null
+        }
+      },
+      "outcome": {
+        "outcome": "selected"
+      },
+      "tsContentIsUndefined": true
+    },
+    {
+      "name": "outcome_invalid_meta_string_rejected",
+      "prompt": {
+        "toolCallId": "tc-standalone-1",
+        "title": "Run shell command",
+        "kind": "execute",
+        "rawInput": {
+          "command": "ls -la",
+          "cwd": null
+        },
+        "options": [
+          {
+            "optionId": "allow_once",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "_meta": {
+          "standalone": true,
+          "extraNull": null
+        }
+      },
+      "outcome": {
+        "outcome": "cancelled",
+        "_meta": "not-an-object"
+      },
+      "tsContentIsUndefined": true
+    }
+  ]
+}

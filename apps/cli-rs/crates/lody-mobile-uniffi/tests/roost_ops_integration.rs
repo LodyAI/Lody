@@ -1444,6 +1444,7 @@ fn decide_and_inspect_proposal_roost_writes_valid_encrypted_state_patch_and_enfo
             &RoostProjectionOptions {
                 encrypted: true,
                 local_owner_hex: Some(patch_turn.owner_hex.clone()),
+                ..Default::default()
             },
         );
         assert_eq!(projected_1.len(), 1);
@@ -1475,6 +1476,7 @@ fn decide_and_inspect_proposal_roost_writes_valid_encrypted_state_patch_and_enfo
             &RoostProjectionOptions {
                 encrypted: true,
                 local_owner_hex: Some(patch_turn.owner_hex.clone()),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -2188,6 +2190,7 @@ fn stale_tracked_roost_does_not_clobber_sibling_proposal_or_miss_permission_conf
             &RoostProjectionOptions {
                 encrypted: true,
                 local_owner_hex: None,
+                ..Default::default()
             },
         );
         let sys_proj = projected
@@ -2973,6 +2976,7 @@ fn round2_strict_pull_concurrent_sibling_and_production_e2ee_gates() {
         &RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some(local_owner),
+            ..Default::default()
         },
     );
     assert_eq!(projected.len(), 1);

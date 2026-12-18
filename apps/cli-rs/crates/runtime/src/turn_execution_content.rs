@@ -1,91 +1,21 @@
-use lody_ports::{PortError, PortErrorKind, PortResult};
-use serde_json::{Map, Value, json};
+use lody_ports::PortResult;
+use serde_json::Value;
 
 /// Returns `true` when `input_config` is a complete composer turn that a member signs
 /// directly (`isMemberSignableInput` in `packages/shared/src/e2ee-execution-intent.ts`).
+///
+/// Delegates to `lody_core::is_member_signable_input` as the single source of truth.
 pub(crate) fn is_member_signable_input(input_config: &Value) -> bool {
-    let Some(obj) = input_config.as_object() else {
-        return false;
-    };
-    let has_agent = ["cliType", "agentType"].iter().all(|k| {
-        obj.get(*k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-    });
-    if !has_agent {
-        return false;
-    }
-    let has_blocks = obj
-        .get("inputBlocks")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
-    let has_prompt = obj
-        .get("prompt")
-        .and_then(Value::as_str)
-        .is_some_and(|p| !p.trim().is_empty());
-    has_blocks || has_prompt
+    lody_core::is_member_signable_input(input_config)
 }
 
 /// Canonical JSON string binding what a turn runs (`turnExecutionContent` in
-/// `packages/shared/src/e2ee-execution-intent.ts`). Omits `resume` so promotion does not
-/// perturb the digest, expands prompt-only complete inputs to a single text block, and leaves
-/// empty `configOptionValues`/`mcpServerIds` omitted.
+/// `packages/shared/src/e2ee-execution-intent.ts`).
+///
+/// Delegates to `lody_core::turn_execution_content` as the single source of truth so
+/// client and daemon agree byte-for-byte (including explicit `"agentRoleId": null`).
 pub(crate) fn turn_execution_content(input_config: &Value) -> PortResult<String> {
-    let invalid = |msg: &str| PortError::new(PortErrorKind::InvalidInput, msg);
-    let config = input_config
-        .as_object()
-        .ok_or_else(|| invalid("e2ee_intent_input_invalid"))?;
-    let complete = ["cliType", "agentType"].iter().all(|k| {
-        config
-            .get(*k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    });
-    let input = if complete {
-        let mut chosen = Map::new();
-        for key in [
-            "prompt",
-            "agentConfigId",
-            "cliType",
-            "agentType",
-            "modeId",
-            "modelId",
-            "memory",
-            "agentRoleId",
-            "agentRoleRevision",
-            "agentRoleSnapshot",
-            "issuePRMentions",
-            "_lodyAutomation",
-        ] {
-            if let Some(v) = config.get(key).filter(|v| !v.is_null()) {
-                chosen.insert(key.to_string(), v.clone());
-            }
-        }
-        let blocks = match config.get("inputBlocks").and_then(Value::as_array) {
-            Some(blocks) if !blocks.is_empty() => Value::Array(blocks.clone()),
-            _ => match config.get("prompt").and_then(Value::as_str) {
-                Some(p) if !p.trim().is_empty() => json!([{ "type": "text", "text": p }]),
-                _ => return Err(invalid("e2ee_intent_input_empty")),
-            },
-        };
-        chosen.insert("inputBlocks".to_string(), blocks);
-        for key in ["configOptionValues", "mcpServerIds"] {
-            let non_empty = match config.get(key) {
-                Some(Value::Object(m)) => !m.is_empty(),
-                Some(Value::Array(a)) => !a.is_empty(),
-                _ => false,
-            };
-            if non_empty {
-                chosen.insert(key.to_string(), config[key].clone());
-            }
-        }
-        Value::Object(chosen)
-    } else {
-        let mut chosen = config.clone();
-        chosen.remove("resume");
-        Value::Object(chosen)
-    };
-    lody_core::canonical_intent_json(&json!({ "v": 1, "input": input }))
+    lody_core::turn_execution_content(input_config, None, None)
 }
 
 #[cfg(test)]
@@ -115,5 +45,56 @@ mod tests {
         );
         assert!(is_member_signable_input(&a));
         assert!(!is_member_signable_input(&json!({ "prompt": "no agent" })));
+    }
+
+    #[test]
+    fn turn_execution_content_preserves_explicit_null_agent_role_id() {
+        let base = json!({
+            "cliType": "builtin",
+            "agentType": "claude",
+            "prompt": "Hi",
+        });
+        let cleared = json!({
+            "cliType": "builtin",
+            "agentType": "claude",
+            "prompt": "Hi",
+            "agentRoleId": null,
+            "agentRoleRevision": 3,
+            "agentRoleSnapshot": {
+                "id": "role-1",
+                "revision": 3,
+                "name": "Reviewer",
+                "emoji": "R",
+            },
+        });
+        let base_json = turn_execution_content(&base).unwrap();
+        let cleared_json = turn_execution_content(&cleared).unwrap();
+        assert_ne!(base_json, cleared_json);
+        assert!(cleared_json.contains(r#""agentRoleId":null"#));
+        assert!(!cleared_json.contains("agentRoleRevision"));
+        assert!(!cleared_json.contains("agentRoleSnapshot"));
+    }
+
+    #[test]
+    fn runtime_turn_execution_content_matches_ts_golden_vectors_byte_for_byte() {
+        let raw =
+            include_str!("../../lody-core/tests/fixtures/e2ee-intent-normalization-vectors.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).expect("parse TS golden vectors");
+        for tc in parsed["turnCases"].as_array().expect("turnCases") {
+            let name = tc["name"].as_str().unwrap_or("");
+            assert_eq!(
+                is_member_signable_input(&tc["inputConfig"]),
+                tc["isMemberSignable"].as_bool().unwrap(),
+                "runtime is_member_signable_input mismatch for {name}"
+            );
+            if tc.get("derivedFrom").is_some() || tc.get("scheduleRun").is_some() {
+                continue;
+            }
+            let expected = tc["canonicalContent"].as_str().expect("canonicalContent");
+            let actual = turn_execution_content(&tc["inputConfig"]).unwrap_or_else(|e| {
+                panic!("runtime turn_execution_content failed for {name}: {e}")
+            });
+            assert_eq!(actual, expected, "runtime turn JSON mismatch for {name}");
+        }
     }
 }

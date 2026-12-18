@@ -1307,7 +1307,7 @@ type MqMutationPlan = (
 /// `manageMessageQueue.save` fields the shared params type does not model yet.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SaveExtras {
+pub(super) struct SaveExtras {
     /// `original:{n}` ids of the queued item's existing attachments to keep.
     #[serde(default)]
     retained_ids: Option<Vec<String>>,
@@ -1340,7 +1340,7 @@ fn retain_queued_attachments(original: Vec<Value>, retained: &[String]) -> PortR
         .collect())
 }
 
-fn plan_mq_mutation(
+pub(super) fn plan_mq_mutation(
     parsed: &ManageMessageQueueParams,
     save_extras: &SaveExtras,
     mq: &[Value],
@@ -1517,13 +1517,17 @@ fn plan_mq_mutation(
             let current_task = build_queue_task_preview(&composed, &effective_attachments);
 
             if let Some(role) = agent_role_id {
-                cfg.insert(
-                    "agentRoleId".to_string(),
-                    role.as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map_or(Value::Null, |id| Value::String(id.to_string())),
-                );
+                let next_role = role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or(Value::Null, |id| Value::String(id.to_string()));
+                let role_changed = cfg.get("agentRoleId") != Some(&next_role);
+                cfg.insert("agentRoleId".to_string(), next_role.clone());
+                if role_changed || next_role.is_null() {
+                    cfg.remove("agentRoleRevision");
+                    cfg.remove("agentRoleSnapshot");
+                }
             }
             apply_full_run_config(
                 &mut cfg,

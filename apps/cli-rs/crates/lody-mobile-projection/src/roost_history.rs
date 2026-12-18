@@ -16,13 +16,11 @@ fn default_next_seq() -> u64 {
     1
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Controls plaintext vs encrypted reconstruction guards in [`reconstruct_roost_entries_with_options`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoostProjectionOptions {
+    /// Enables encrypted Roost projection guards (immutable user fields, proposal-only
+    /// foreign system patches, strict signed permission_response overlay, earliest-primary-wins).
     pub encrypted: bool,
     /// Lowercase 64-char hex Ed25519 public key of this client's Roost writer.
     ///
@@ -32,6 +30,12 @@ pub struct RoostProjectionOptions {
     /// daemon's verified same-owner `state:*` record so unverified peer signatures cannot hide
     /// pending permission prompts.
     pub local_owner_hex: Option<String>,
+    /// Physical Roost `turn_id` values (32-char lowercase hex) suppressed from projection
+    /// before collecting primaries, states, supersessions, or permission responses.
+    pub suppressed_turn_ids: HashSet<String>,
+    /// Optional pre-resolved `business_id -> authoritative primary turn_id` map from the
+    /// full-stream client index, preventing cross-page duplicate `businessId` hijacks.
+    pub authoritative_primary_by_business_id: Option<HashMap<String, String>>,
 }
 
 /// Structural classification of one raw Roost turn for multi-page window filtering.
@@ -59,13 +63,18 @@ pub struct RawRoostTurn {
     pub sealed: bool,
     #[serde(default)]
     pub sealed_hash: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub body_verified: bool,
+    #[serde(default)]
+    pub hash_verified: bool,
     pub content: Value,
 }
 
 impl RawRoostTurn {
     /// Decodes one item from `RoostQuery::Turns` (`{ status, turn }`) into a [`RawRoostTurn`].
+    ///
+    /// Fail-closed integrity: missing or non-boolean `body_verified` / `hash_verified`
+    /// default to `false` so a sealed turn without verified body and hash is always rejected.
     pub fn from_roost_turns_item(item: &Value) -> Option<Self> {
         if item.get("status").and_then(Value::as_str) != Some("found") {
             return None;
@@ -97,7 +106,11 @@ impl RawRoostTurn {
         let body_verified = turn
             .get("body_verified")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(false);
+        let hash_verified = turn
+            .get("hash_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut parents = Vec::new();
         if let Some(arr) = turn.get("parents").and_then(Value::as_array) {
             for parent in arr {
@@ -122,9 +135,18 @@ impl RawRoostTurn {
             sealed,
             sealed_hash,
             body_verified,
+            hash_verified,
             content,
         })
     }
+}
+
+fn is_sealed_integrity_valid(turn: &RawRoostTurn) -> bool {
+    !turn.sealed || (turn.body_verified && turn.hash_verified)
+}
+
+fn is_strictly_sealed_and_verified(turn: &RawRoostTurn) -> bool {
+    turn.sealed && turn.body_verified && turn.hash_verified
 }
 
 fn is_hex_bytes(s: &str, expected_bytes: usize) -> bool {
@@ -166,12 +188,14 @@ fn parse_response_segment_id(segment_id: &str) -> Option<&str> {
     is_hex_bytes(owner_hex, 32).then_some(owner_hex)
 }
 
+/// Recursively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
+/// Legitimate data keys `"constructor"` / `"prototype"` are allowed on payloads and only
+/// blocked on state-patch traversal segments (`PatchSegment::Key`).
 fn has_unsafe_proto_keys(value: &Value) -> bool {
     match value {
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            matches!(k.as_str(), "__proto__" | "constructor" | "prototype")
-                || has_unsafe_proto_keys(v)
-        }),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.as_str() == "__proto__" || has_unsafe_proto_keys(v)),
         Value::Array(arr) => arr.iter().any(has_unsafe_proto_keys),
         _ => false,
     }
@@ -316,6 +340,21 @@ enum StatePatch {
     },
 }
 
+fn parse_safe_index(v: &Value) -> Option<usize> {
+    let raw = if let Some(u) = v.as_u64() {
+        (u <= E2EE_INTENT_MAX_LEDGER_POS).then_some(u)?
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 && f <= E2EE_INTENT_MAX_LEDGER_POS as f64 && f.fract() == 0.0 {
+            f as u64
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    usize::try_from(raw).ok()
+}
+
 fn parse_patch_path(val: &Value) -> Option<Vec<PatchSegment>> {
     let arr = val.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
@@ -326,10 +365,11 @@ fn parse_patch_path(val: &Value) -> Option<Vec<PatchSegment>> {
         }
         if let Some(key) = obj.get("key").and_then(Value::as_str) {
             out.push(PatchSegment::Key(key.to_string()));
-        } else {
-            let idx = obj.get("index").and_then(Value::as_u64)?;
-            let idx_usize = usize::try_from(idx).ok()?;
+        } else if let Some(idx_val) = obj.get("index") {
+            let idx_usize = parse_safe_index(idx_val)?;
             out.push(PatchSegment::Index(idx_usize));
+        } else {
+            return None;
         }
     }
     Some(out)
@@ -341,23 +381,31 @@ fn parse_state_patch(val: &Value) -> Option<StatePatch> {
     let path = parse_patch_path(obj.get("path")?)?;
     match kind {
         "set" => {
+            if obj.len() != 3 {
+                return None;
+            }
             let content_json = obj.get("contentJson").and_then(Value::as_str)?.to_string();
             Some(StatePatch::Set { path, content_json })
         }
-        "remove" => Some(StatePatch::Remove { path }),
+        "remove" => {
+            if obj.len() != 2 {
+                return None;
+            }
+            Some(StatePatch::Remove { path })
+        }
         "appendText" => {
+            if obj.len() != 3 {
+                return None;
+            }
             let text = obj.get("text").and_then(Value::as_str)?.to_string();
             Some(StatePatch::AppendText { path, text })
         }
         "spliceText" => {
-            let index = obj
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())?;
-            let delete = obj
-                .get("delete")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())?;
+            if obj.len() != 5 {
+                return None;
+            }
+            let index = parse_safe_index(obj.get("index")?)?;
+            let delete = parse_safe_index(obj.get("delete")?)?;
             let text = obj.get("text").and_then(Value::as_str)?.to_string();
             Some(StatePatch::SpliceText {
                 path,
@@ -367,14 +415,11 @@ fn parse_state_patch(val: &Value) -> Option<StatePatch> {
             })
         }
         "spliceArray" => {
-            let index = obj
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())?;
-            let delete = obj
-                .get("delete")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())?;
+            if obj.len() != 5 {
+                return None;
+            }
+            let index = parse_safe_index(obj.get("index")?)?;
+            let delete = parse_safe_index(obj.get("delete")?)?;
             let values_json = obj.get("valuesJson").and_then(Value::as_str)?.to_string();
             Some(StatePatch::SpliceArray {
                 path,
@@ -500,13 +545,18 @@ fn apply_roost_message_state(
     if obj.get("id").and_then(Value::as_str).is_some() {
         return Some(stored.clone());
     }
+    // Strict `RoostMessageStateDeltaSchema`: exact 4 keys, version == 1, 32-hex primaryTurnId.
+    if obj.len() != 4 {
+        return None;
+    }
     if obj.get("format").and_then(Value::as_str) != Some("lody-message-state") {
         return None;
     }
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
+    if obj.get("version").and_then(parse_safe_index) != Some(1) {
         return None;
     }
-    if obj.get("primaryTurnId").and_then(Value::as_str) != Some(primary_turn_id) {
+    let delta_primary_id = obj.get("primaryTurnId").and_then(Value::as_str)?;
+    if !is_hex_bytes(delta_primary_id, 16) || delta_primary_id != primary_turn_id {
         return None;
     }
     let raw_patches = obj.get("patches").and_then(Value::as_array)?;
@@ -587,15 +637,13 @@ pub fn classify_raw_roost_turn_with_options(
     turn: &RawRoostTurn,
     opts: &RoostProjectionOptions,
 ) -> RoostTurnClassification {
-    // Only sealed turns carry a verified body hash (`body_verified = false` on unsealed
-    // live-streaming turns is normal in `loro-roost`). Reject corrupted/forged sealed turns.
-    if turn.sealed && !turn.body_verified {
+    if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
         return RoostTurnClassification::Invalid;
     }
     if let Some(env) = parse_lody_envelope(turn) {
         return match env {
             ParsedEnvelope::Supersession { supersedes } => {
-                if turn.sealed && turn.body_verified {
+                if is_strictly_sealed_and_verified(turn) {
                     RoostTurnClassification::Supersession { supersedes }
                 } else {
                     RoostTurnClassification::Invalid
@@ -605,7 +653,7 @@ pub fn classify_raw_roost_turn_with_options(
                 request_id,
                 content,
             } => {
-                if turn.sealed && turn.body_verified && !has_unsafe_proto_keys(&content) {
+                if is_strictly_sealed_and_verified(turn) && !has_unsafe_proto_keys(&content) {
                     RoostTurnClassification::PermissionResponse { request_id }
                 } else {
                     RoostTurnClassification::Invalid
@@ -765,10 +813,32 @@ fn is_valid_roost_primary_content(
     }
 }
 
+const ROOST_DISPATCH_SCALAR_KEYS: [&str; 10] = [
+    "status",
+    "read",
+    "userTurnId",
+    "endedAt",
+    "startedAt",
+    "permissionWaitMs",
+    "finished",
+    "acpTurnId",
+    "cancellationReason",
+    "sendStatus",
+];
+
 fn is_valid_permission_outcome(outcome: &Value) -> bool {
     let Some(obj) = outcome.as_object() else {
         return false;
     };
+    if has_unsafe_proto_keys(outcome) {
+        return false;
+    }
+    if let Some(meta) = obj.get("_meta")
+        && !meta.is_null()
+        && !meta.is_object()
+    {
+        return false;
+    }
     match obj.get("outcome").and_then(Value::as_str) {
         Some("cancelled") => true,
         Some("selected") => obj
@@ -779,6 +849,8 @@ fn is_valid_permission_outcome(outcome: &Value) -> bool {
     }
 }
 
+/// Valid Roost turn statuses aligned with `VALID_ROOST_TURN_STATUSES` in
+/// `packages/shared/src/session-data/roost-message-state.ts:667-677` (excludes `"streaming"`).
 fn is_valid_dispatch_scalar(key: &str, value: &Value) -> bool {
     match key {
         "status" => matches!(
@@ -790,7 +862,6 @@ fn is_valid_dispatch_scalar(key: &str, value: &Value) -> bool {
                     | "delivery_unknown"
                     | "seen"
                     | "processing"
-                    | "streaming"
                     | "handled"
                     | "failed"
                     | "canceled"
@@ -802,6 +873,43 @@ fn is_valid_dispatch_scalar(key: &str, value: &Value) -> bool {
         "cancellationReason" => matches!(value.as_str(), Some("user_stop" | "machine_update")),
         "sendStatus" => matches!(value.as_str(), Some("timeout")),
         _ => true,
+    }
+}
+
+/// Mirrors `sanitizeInheritedInvalidRoostFields` (`roost-message-state.ts:398-429`):
+/// drops invalid dispatch scalars and invalid/non-object `items` ONLY when inherited
+/// unchanged from `primary` so legacy primaries do not poison valid `state:*` patches.
+fn sanitize_inherited_invalid_roost_fields(primary: &Value, next: &mut Value) {
+    let (Some(prim_obj), Some(next_obj)) = (primary.as_object(), next.as_object_mut()) else {
+        return;
+    };
+    for key in ROOST_DISPATCH_SCALAR_KEYS {
+        if let Some(val) = next_obj.get(key)
+            && !is_valid_dispatch_scalar(key, val)
+            && prim_obj
+                .get(key)
+                .is_some_and(|pv| roost_values_equal(pv, val))
+        {
+            next_obj.remove(key);
+        }
+    }
+    if let Some(items_val) = next_obj.get("items") {
+        if !items_val.is_array() {
+            if prim_obj
+                .get("items")
+                .is_some_and(|pv| roost_values_equal(pv, items_val))
+            {
+                next_obj.remove("items");
+            }
+        } else if let Some(arr) = items_val.as_array()
+            && !arr.iter().all(Value::is_object)
+            && prim_obj
+                .get("items")
+                .is_some_and(|pv| pv.is_array() && roost_values_equal(pv, items_val))
+        {
+            let filtered: Vec<Value> = arr.iter().filter(|it| it.is_object()).cloned().collect();
+            next_obj.insert("items".to_string(), Value::Array(filtered));
+        }
     }
 }
 
@@ -821,38 +929,20 @@ fn is_valid_state_candidate_fields(primary: &Value, candidate: &Value, encrypted
     {
         return false;
     }
+    // After `sanitize_inherited_invalid_roost_fields`, `items` if present must be an
+    // array of JSON objects (`items: null` is rejected unless inherited unchanged from primary).
     if let Some(items) = cand_obj.get("items")
-        && !items.is_null()
         && !items
             .as_array()
             .is_some_and(|arr| arr.iter().all(Value::is_object))
     {
         return false;
     }
-    for key in [
-        "status",
-        "read",
-        "userTurnId",
-        "endedAt",
-        "startedAt",
-        "permissionWaitMs",
-        "finished",
-        "acpTurnId",
-        "cancellationReason",
-        "sendStatus",
-    ] {
-        if let Some(val) = cand_obj.get(key) {
-            if is_valid_dispatch_scalar(key, val) {
-                continue;
-            }
-            // Mirror `sanitizeInheritedInvalidRoostFields`: an unchanged invalid field
-            // already present on `primary` must not poison an otherwise valid state patch.
-            let inherited_unchanged = prim_obj
-                .and_then(|p| p.get(key))
-                .is_some_and(|pv| roost_values_equal(pv, val));
-            if !inherited_unchanged {
-                return false;
-            }
+    for key in ROOST_DISPATCH_SCALAR_KEYS {
+        if let Some(val) = cand_obj.get(key)
+            && !is_valid_dispatch_scalar(key, val)
+        {
+            return false;
         }
     }
     true
@@ -896,9 +986,232 @@ fn roost_opt_values_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
     }
 }
 
-fn strip_delivery_kind_from_input_config(value: Option<&Value>) -> Option<Value> {
+fn is_valid_memory_binding_l1(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.len() != 2 {
+        return false;
+    }
+    let valid_field = |key: &str, max_utf16: usize| {
+        obj.get(key).and_then(Value::as_str).is_some_and(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && trimmed.encode_utf16().count() <= max_utf16
+        })
+    };
+    valid_field("providerId", 100) && valid_field("memoryId", 200)
+}
+
+fn is_valid_automation_id_l1(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        let len = s.encode_utf16().count();
+        (1..=512).contains(&len)
+    })
+}
+
+fn is_valid_automation_origin_l1(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    const ALLOWED: [&str; 9] = [
+        "invocationId",
+        "ruleId",
+        "ruleRevision",
+        "eventRef",
+        "authorizationUserId",
+        "expectedHeads",
+        "workIntentId",
+        "nativeSessionId",
+        "maintenance",
+    ];
+    if obj.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
+        return false;
+    }
+    for req in ["invocationId", "ruleId", "eventRef", "authorizationUserId"] {
+        if !obj.get(req).is_some_and(is_valid_automation_id_l1) {
+            return false;
+        }
+    }
+    if obj
+        .get("ruleRevision")
+        .and_then(parse_safe_index)
+        .is_none_or(|n| n < 1)
+    {
+        return false;
+    }
+    if let Some(heads) = obj.get("expectedHeads") {
+        let Some(arr) = heads.as_array() else {
+            return false;
+        };
+        for head in arr {
+            let Some(h_obj) = head.as_object() else {
+                return false;
+            };
+            if h_obj.len() != 2
+                || !h_obj
+                    .get("repository")
+                    .is_some_and(is_valid_automation_id_l1)
+                || !h_obj
+                    .get("headSha")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            {
+                return false;
+            }
+        }
+    }
+    for opt_id in ["workIntentId", "nativeSessionId"] {
+        if let Some(v) = obj.get(opt_id)
+            && !is_valid_automation_id_l1(v)
+        {
+            return false;
+        }
+    }
+    if let Some(maint) = obj.get("maintenance") {
+        let Some(m_obj) = maint.as_object() else {
+            return false;
+        };
+        if m_obj.len() != 3
+            || m_obj.get("kind").and_then(Value::as_str) != Some("compact")
+            || !m_obj
+                .get("idleTurnId")
+                .is_some_and(is_valid_automation_id_l1)
+            || m_obj.get("expiresAt").and_then(parse_safe_index).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_invalid_local_attachment_blocks_l1(input_blocks: &Value) -> bool {
+    let Some(arr) = input_blocks.as_array() else {
+        return false;
+    };
+    let has_local_candidate = arr.iter().any(|b| {
+        b.as_object().is_some_and(|obj| {
+            let ty = obj.get("type").and_then(Value::as_str);
+            ty == Some("local_attachment")
+                || (ty == Some("image")
+                    && obj.get("transport").and_then(Value::as_str) == Some("local"))
+        })
+    });
+    if !has_local_candidate {
+        return false;
+    }
+    let mut image_count = 0usize;
+    let mut file_count = 0usize;
+    for block in arr {
+        let Some(obj) = block.as_object() else {
+            return true;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("local_attachment") => {
+                const ALLOWED: [&str; 7] = [
+                    "type",
+                    "machineId",
+                    "path",
+                    "kind",
+                    "fileName",
+                    "mimeType",
+                    "sizeBytes",
+                ];
+                if obj.keys().any(|k| !ALLOWED.contains(&k.as_str()))
+                    || !obj.get("machineId").is_some_and(Value::is_string)
+                    || obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    || obj
+                        .get("fileName")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    || obj
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    || obj.get("sizeBytes").and_then(parse_safe_index).is_none()
+                {
+                    return true;
+                }
+                match obj.get("kind").and_then(Value::as_str) {
+                    Some("image") => image_count += 1,
+                    Some("file") => file_count += 1,
+                    _ => return true,
+                }
+            }
+            Some("image") => {
+                image_count += 1;
+                if obj.get("transport").and_then(Value::as_str) == Some("local") {
+                    let image_id = obj.get("imageId").and_then(Value::as_str);
+                    let local_id = obj.get("localImageId").and_then(Value::as_str);
+                    let machine_id = obj.get("machineId").and_then(Value::as_str);
+                    let mime_ok = matches!(
+                        obj.get("mimeType").and_then(Value::as_str),
+                        Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
+                    );
+                    let size_ok = obj
+                        .get("sizeBytes")
+                        .and_then(parse_safe_index)
+                        .is_some_and(|s| s > 0 && s <= 5 * 1024 * 1024);
+                    if machine_id.is_none_or(str::is_empty)
+                        || local_id.is_none()
+                        || image_id != local_id
+                        || obj.contains_key("encryption")
+                        || !mime_ok
+                        || !size_ok
+                    {
+                        return true;
+                    }
+                }
+            }
+            Some("file") => {
+                file_count += 1;
+            }
+            Some("text" | "comment_reference" | "visual_annotation_reference") => {}
+            _ => return true,
+        }
+    }
+    image_count > 8 || file_count > 8
+}
+
+/// Pure-L1 mirror of `sanitizeRoostInputConfigValue` (`roost-message-state.ts:321-353`).
+/// Strips invalid `memory`, `_lodyAutomation`, and invalid local-attachment `inputBlocks`
+/// so inherited invalid fields on `primary` do not poison legitimate `state:*` updates.
+fn sanitize_roost_input_config_value(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let bad_memory = obj
+        .get("memory")
+        .is_some_and(|m| !is_valid_memory_binding_l1(m));
+    let bad_automation = obj
+        .get("_lodyAutomation")
+        .is_some_and(|a| !is_valid_automation_origin_l1(a));
+    let bad_blocks = obj
+        .get("inputBlocks")
+        .is_some_and(has_invalid_local_attachment_blocks_l1);
+    if !bad_memory && !bad_automation && !bad_blocks {
+        return Some(value.clone());
+    }
+    let mut sanitized = obj.clone();
+    if bad_memory {
+        sanitized.remove("memory");
+    }
+    if bad_automation {
+        sanitized.remove("_lodyAutomation");
+    }
+    if bad_blocks {
+        sanitized.remove("inputBlocks");
+    }
+    Some(Value::Object(sanitized))
+}
+
+/// Strips `_lodyDeliveryKind` ONLY when its value is `"steer"`, preventing arbitrary
+/// non-`"steer"` values from being stripped and bypassing immutability checks.
+fn strip_steer_delivery_kind(value: Option<&Value>) -> Option<Value> {
     let obj = value?.as_object()?;
-    if !obj.contains_key("_lodyDeliveryKind") {
+    if obj.get("_lodyDeliveryKind").and_then(Value::as_str) != Some("steer") {
         return Some(Value::Object(obj.clone()));
     }
     let mut rest = obj.clone();
@@ -931,7 +1244,7 @@ fn object_items_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
 
 /// Verifies that a Roost `state:*` record for an encrypted `role == "user"` primary preserves all
 /// immutable user-authored fields (matching `preservesImmutableEncryptedUserFields` in
-/// `packages/shared/src/session-data/roost-message-state.ts`).
+/// `packages/shared/src/session-data/roost-message-state.ts:431-479`).
 pub fn preserves_immutable_encrypted_user_fields(primary: &Value, candidate: &Value) -> bool {
     let Some(primary_obj) = primary.as_object() else {
         return true;
@@ -949,18 +1262,34 @@ pub fn preserves_immutable_encrypted_user_fields(primary: &Value, candidate: &Va
         "author",
         "derivedFrom",
         "scheduleRun",
-        "steerTargetTurnId",
-        "deliveryMode",
     ] {
         if !roost_opt_values_equal(next_obj.get(key), primary_obj.get(key)) {
+            return false;
+        }
+    }
+    for key in ["steerTargetTurnId", "deliveryMode"] {
+        if primary_obj.contains_key(key)
+            && !roost_opt_values_equal(next_obj.get(key), primary_obj.get(key))
+        {
             return false;
         }
     }
     if !object_items_equal(next_obj.get("items"), primary_obj.get("items")) {
         return false;
     }
-    let next_config = strip_delivery_kind_from_input_config(next_obj.get("inputConfig"));
-    let primary_config = strip_delivery_kind_from_input_config(primary_obj.get("inputConfig"));
+    if let Some(next_ic) = next_obj.get("inputConfig")
+        && !next_ic.is_object()
+    {
+        return roost_opt_values_equal(Some(next_ic), primary_obj.get("inputConfig"));
+    }
+    let next_sanitized = next_obj
+        .get("inputConfig")
+        .and_then(sanitize_roost_input_config_value);
+    let primary_sanitized = primary_obj
+        .get("inputConfig")
+        .and_then(sanitize_roost_input_config_value);
+    let next_config = strip_steer_delivery_kind(next_sanitized.as_ref());
+    let primary_config = strip_steer_delivery_kind(primary_sanitized.as_ref());
     roost_opt_values_equal(next_config.as_ref(), primary_config.as_ref())
 }
 
@@ -976,7 +1305,7 @@ fn is_allowed_encrypted_proposal_outcome(proposal_name: &str, outcome: &str) -> 
 /// Verifies that a non-owner Roost `state:*` record on an encrypted `role == "system"` turn only
 /// updates proposal `system_notice` outcome metadata (matching
 /// `isValidEncryptedProposalOutcomeUpdate` in
-/// `packages/shared/src/session-data/roost-message-state.ts`).
+/// `packages/shared/src/session-data/roost-message-state.ts:487-581`).
 pub fn is_valid_encrypted_proposal_outcome_update(primary: &Value, candidate: &Value) -> bool {
     let (Some(primary_obj), Some(next_obj)) = (primary.as_object(), candidate.as_object()) else {
         return false;
@@ -1000,11 +1329,11 @@ pub fn is_valid_encrypted_proposal_outcome_update(primary: &Value, candidate: &V
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let next_diff = next_obj
-                .get("fileDiff")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let next_diff = match next_obj.get("fileDiff") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(_) => return false,
+            };
             if !roost_values_equal(&Value::Array(next_diff), &Value::Array(primary_diff)) {
                 return false;
             }
@@ -1016,13 +1345,18 @@ pub fn is_valid_encrypted_proposal_outcome_update(primary: &Value, candidate: &V
     }
 
     let primary_items = object_items_slice(primary_obj.get("items")).unwrap_or_default();
-    let next_items = object_items_slice(next_obj.get("items")).unwrap_or_default();
-    if primary_items.is_empty() || next_items.len() != primary_items.len() {
+    let Some(raw_next_items) = next_obj.get("items").and_then(Value::as_array) else {
+        return false;
+    };
+    if !raw_next_items.iter().all(Value::is_object) {
+        return false;
+    }
+    if primary_items.is_empty() || raw_next_items.len() != primary_items.len() {
         return false;
     }
 
     let mut updated_proposal = false;
-    for (primary_item, next_item) in primary_items.iter().zip(next_items.iter()) {
+    for (primary_item, next_item) in primary_items.iter().zip(raw_next_items.iter()) {
         if roost_values_equal(next_item, primary_item) {
             continue;
         }
@@ -1174,6 +1508,7 @@ fn overlay_permission_responses(entry: &mut Value, responses: &HashMap<(String, 
 struct StateTurnCandidate {
     turn_id: String,
     owner_hex: String,
+    sealed: bool,
     content: Value,
 }
 
@@ -1201,13 +1536,13 @@ fn apply_latest_valid_state<'a>(
     let same_owner_only = requires_same_owner_states(primary, expected_role, opts.encrypted);
     for state in states_newest_first {
         let is_primary_owner = state.owner_hex == primary.owner_hex;
-        if same_owner_only && !is_primary_owner {
+        if (same_owner_only || !state.sealed) && !is_primary_owner {
             continue;
         }
         if has_unsafe_proto_keys(&state.content) {
             continue;
         }
-        let Some(candidate) =
+        let Some(mut candidate) =
             apply_roost_message_state(&primary.primary_entry, &primary.turn_id, &state.content)
         else {
             continue;
@@ -1230,6 +1565,7 @@ fn apply_latest_valid_state<'a>(
         {
             continue;
         }
+        sanitize_inherited_invalid_roost_fields(&primary.primary_entry, &mut candidate);
         if !is_valid_state_candidate_fields(&primary.primary_entry, &candidate, opts.encrypted) {
             continue;
         }
@@ -1249,6 +1585,59 @@ fn apply_latest_valid_state<'a>(
         return (candidate, Some(state.turn_id.to_ascii_lowercase()));
     }
     (primary.primary_entry.clone(), None)
+}
+
+/// Final output normalization mirroring `normalizeRoostSessionEntry` (`roost-message-state.ts:824-860`).
+fn normalize_roost_session_entry(
+    primary: &Value,
+    envelope_business_id: Option<&str>,
+    entry: &mut Value,
+) {
+    let Some(role) = entry.get("role").and_then(Value::as_str) else {
+        return;
+    };
+    if !matches!(role, "user" | "assistant" | "system") {
+        return;
+    }
+    sanitize_inherited_invalid_roost_fields(primary, entry);
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    if let Some(biz) = envelope_business_id {
+        obj.insert("id".to_string(), Value::String(biz.to_string()));
+    }
+    obj.remove("__lody_roost_clear_fields_v1");
+    for key in ROOST_DISPATCH_SCALAR_KEYS {
+        if let Some(val) = obj.get(key)
+            && !is_valid_dispatch_scalar(key, val)
+        {
+            obj.remove(key);
+        }
+    }
+    if let Some(items_val) = obj.get("items") {
+        if let Some(arr) = items_val.as_array() {
+            if !arr.iter().all(Value::is_object) {
+                let filtered: Vec<Value> =
+                    arr.iter().filter(|it| it.is_object()).cloned().collect();
+                obj.insert("items".to_string(), Value::Array(filtered));
+            }
+        } else {
+            obj.remove("items");
+        }
+    }
+    if !obj.get("fileDiff").is_some_and(Value::is_array) {
+        obj.insert("fileDiff".to_string(), Value::Array(Vec::new()));
+    }
+    if let Some(ic) = obj.get("inputConfig").cloned() {
+        match sanitize_roost_input_config_value(&ic) {
+            Some(clean) => {
+                obj.insert("inputConfig".to_string(), clean);
+            }
+            None => {
+                obj.remove("inputConfig");
+            }
+        }
+    }
 }
 
 /// Normalizes a `HistoryTurnRecord`-shaped JSON object (written by `engine/src/history.rs`)
@@ -1348,7 +1737,20 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
         && !blocks.is_empty()
     {
         let mut items: Vec<Value> = Vec::new();
-        let mut pending_permissions: Vec<(String, String, Option<String>)> = Vec::new();
+        struct PendingPermissionBlock {
+            request_id: String,
+            tool_call_id: String,
+            resolved_option_id: Option<String>,
+            outcome: Option<Value>,
+            options: Option<Value>,
+            meta: Option<Value>,
+            title: Option<String>,
+            kind: Option<String>,
+            content: Option<Value>,
+            locations: Option<Value>,
+            raw_input: Option<Value>,
+        }
+        let mut pending_permissions: Vec<PendingPermissionBlock> = Vec::new();
         for block in blocks {
             let kind = block
                 .get("kind")
@@ -1439,7 +1841,42 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         .or_else(|| block.get("resolvedOptionId"))
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
-                    pending_permissions.push((req_id, tc_id, resolved));
+                    let outcome = block.get("outcome").filter(|v| v.is_object()).cloned();
+                    let options = block.get("options").filter(|v| v.is_array()).cloned();
+                    let meta = block
+                        .get("_meta")
+                        .or_else(|| block.get("meta"))
+                        .filter(|v| v.is_object() || v.is_null())
+                        .cloned();
+                    let title = block
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let tool_kind = block
+                        .get("tool_kind")
+                        .or_else(|| block.get("toolKind"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let content = block.get("content").filter(|v| !v.is_null()).cloned();
+                    let locations = block.get("locations").filter(|v| !v.is_null()).cloned();
+                    let raw_input = block
+                        .get("raw_input")
+                        .or_else(|| block.get("rawInput"))
+                        .filter(|v| !v.is_null())
+                        .cloned();
+                    pending_permissions.push(PendingPermissionBlock {
+                        request_id: req_id,
+                        tool_call_id: tc_id,
+                        resolved_option_id: resolved,
+                        outcome,
+                        options,
+                        meta,
+                        title,
+                        kind: tool_kind,
+                        content,
+                        locations,
+                        raw_input,
+                    });
                 }
                 // Every other transcript item kind is kept as written, so a reader never
                 // loses plans, sub-agent tasks, notices, errors or media.
@@ -1453,10 +1890,18 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                 _ => {}
             }
         }
-        for (req_id, tc_id, resolved) in pending_permissions {
+        for pending in pending_permissions {
             let mut pr = Map::new();
-            pr.insert("requestId".to_string(), json!(req_id));
-            if let Some(opt_id) = resolved {
+            pr.insert("requestId".to_string(), json!(pending.request_id));
+            if let Some(opts) = pending.options {
+                pr.insert("options".to_string(), opts);
+            }
+            if let Some(meta) = pending.meta {
+                pr.insert("_meta".to_string(), meta);
+            }
+            if let Some(outcome) = pending.outcome {
+                pr.insert("outcome".to_string(), outcome);
+            } else if let Some(opt_id) = pending.resolved_option_id {
                 pr.insert(
                     "outcome".to_string(),
                     json!({ "outcome": "selected", "optionId": opt_id }),
@@ -1464,17 +1909,33 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
             }
             if let Some(target_tc) = items.iter_mut().rev().find(|it| {
                 it.get("type").and_then(Value::as_str) == Some("tool_call")
-                    && it.get("toolCallId").and_then(Value::as_str) == Some(tc_id.as_str())
+                    && it.get("toolCallId").and_then(Value::as_str)
+                        == Some(pending.tool_call_id.as_str())
             }) && let Some(tc_obj) = target_tc.as_object_mut()
             {
                 tc_obj.insert("permissionRequest".to_string(), Value::Object(pr));
             } else {
                 let mut tc = Map::new();
                 tc.insert("type".to_string(), json!("tool_call"));
-                tc.insert("toolCallId".to_string(), json!(tc_id));
-                tc.insert("kind".to_string(), json!("other"));
-                tc.insert("title".to_string(), json!("Permission"));
+                tc.insert("toolCallId".to_string(), json!(pending.tool_call_id));
+                tc.insert(
+                    "kind".to_string(),
+                    json!(pending.kind.as_deref().unwrap_or("other")),
+                );
+                tc.insert(
+                    "title".to_string(),
+                    json!(pending.title.as_deref().unwrap_or("Permission")),
+                );
                 tc.insert("status".to_string(), json!("pending"));
+                if let Some(ct) = pending.content {
+                    tc.insert("content".to_string(), ct);
+                }
+                if let Some(locs) = pending.locations {
+                    tc.insert("locations".to_string(), locs);
+                }
+                if let Some(ri) = pending.raw_input {
+                    tc.insert("rawInput".to_string(), ri);
+                }
                 tc.insert("permissionRequest".to_string(), Value::Object(pr));
                 items.push(Value::Object(tc));
             }
@@ -1537,7 +1998,19 @@ fn select_authoritative_primary_indices(
 
     let local_owner = opts.local_owner_hex.as_deref().map(str::to_ascii_lowercase);
     let mut chosen: Vec<usize> = anonymous_indices;
-    for candidates in by_business.values() {
+    for (biz, candidates) in &by_business {
+        if let Some(auth_map) = &opts.authoritative_primary_by_business_id
+            && let Some(expected_turn_id) = auth_map.get(*biz)
+        {
+            if let Some(matched) = candidates.iter().copied().find(|&idx| {
+                primaries[idx]
+                    .turn_id
+                    .eq_ignore_ascii_case(expected_turn_id)
+            }) {
+                chosen.push(matched);
+            }
+            continue;
+        }
         if candidates.len() == 1 || !opts.encrypted {
             if let Some(&last) = candidates.last() {
                 chosen.push(last);
@@ -1609,15 +2082,22 @@ pub fn reconstruct_roost_entries_detailed_with_options(
     let local_owner = opts.local_owner_hex.as_deref().map(str::to_ascii_lowercase);
 
     for turn in raw_turns {
-        // Unsealed streaming turns legitimately have `sealed: false, body_verified: false`.
-        // Only sealed turns whose body hash failed verification are rejected globally.
-        if turn.sealed && !turn.body_verified {
+        // 1. Suppress locally unconfirmed physical turns before collecting any structure.
+        if !opts.suppressed_turn_ids.is_empty()
+            && opts
+                .suppressed_turn_ids
+                .contains(&turn.turn_id.to_ascii_lowercase())
+        {
+            continue;
+        }
+        // 2. Fail-closed sealed integrity: reject sealed turns missing verified body or hash.
+        if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
             continue;
         }
         if let Some(env) = parse_lody_envelope(turn) {
             match env {
                 ParsedEnvelope::Supersession { supersedes } => {
-                    if turn.sealed && turn.body_verified {
+                    if is_strictly_sealed_and_verified(turn) {
                         superseded_turn_ids.extend(supersedes);
                     }
                 }
@@ -1625,7 +2105,7 @@ pub fn reconstruct_roost_entries_detailed_with_options(
                     request_id,
                     content,
                 } => {
-                    if !turn.sealed || !turn.body_verified || has_unsafe_proto_keys(&content) {
+                    if !is_strictly_sealed_and_verified(turn) || has_unsafe_proto_keys(&content) {
                         continue;
                     }
                     // In encrypted workspaces, never overlay foreign peers' unverified
@@ -1686,6 +2166,7 @@ pub fn reconstruct_roost_entries_detailed_with_options(
                             .push(StateTurnCandidate {
                                 turn_id: turn.turn_id.clone(),
                                 owner_hex: turn.owner_hex.clone(),
+                                sealed: turn.sealed,
                                 content,
                             });
                     }
@@ -1714,12 +2195,14 @@ pub fn reconstruct_roost_entries_detailed_with_options(
         let (mut projected, latest_state_turn_id) =
             apply_latest_valid_state(primary, primary_role, opts, states.iter().rev());
         overlay_permission_responses(&mut projected, &permission_responses);
-        if primary.uses_lody_envelope
-            && let Some(biz_id) = primary.business_id.as_deref()
-            && let Some(obj) = projected.as_object_mut()
-        {
-            obj.insert("id".to_string(), json!(biz_id));
-        }
+        normalize_roost_session_entry(
+            &primary.primary_entry,
+            primary
+                .uses_lody_envelope
+                .then_some(primary.business_id.as_deref())
+                .flatten(),
+            &mut projected,
+        );
         for normalized in normalize_history_entry_records(projected) {
             out.push(ProjectedRoostEntry {
                 primary_turn_id: primary.turn_id.to_ascii_lowercase(),
@@ -1793,820 +2276,5 @@ pub fn merge_loro_and_roost_entries(loro_history: &[Value], roost_entries: &[Val
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // A Roost record carrying content beyond text and tool calls must reach readers
-    // intact: the transcript is the only place a plan, a notice or an image lives.
-    #[test]
-    fn normalized_record_keeps_every_transcript_item_and_user_attachment() {
-        let image = json!({ "type": "image", "mimeType": "image/png", "uri": "r2://a" });
-        let entries = normalize_history_entry_records(json!({
-            "lodyTurnId": "t1",
-            "userPrompt": "look",
-            "userInputBlocks": [
-                { "type": "text", "text": "look", "spans": [{ "start": 0, "end": 4 }] },
-                image,
-            ],
-            "assistantBlocks": [
-                { "kind": "plan", "entries": [{ "content": "step", "status": "pending" }] },
-                { "kind": "system_notice", "name": "agent_switched" },
-                { "kind": "text", "text": "done" },
-            ],
-            "outcome": "finished",
-        }));
-        let user_items = entries[0]["items"].as_array().unwrap();
-        assert_eq!(user_items[0]["spans"][0]["end"], 4);
-        assert_eq!(user_items[1], image);
-        let kinds: Vec<_> = entries[1]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| i["type"].as_str().unwrap())
-            .collect();
-        assert_eq!(kinds, ["plan", "system_notice", "text"]);
-        assert_eq!(entries[1]["items"][0]["entries"][0]["content"], "step");
-    }
-
-    fn make_raw_turn(
-        turn_id: &str,
-        owner_hex: &str,
-        sealed: bool,
-        body_verified: bool,
-        parents: Vec<(String, String)>,
-        content: Value,
-    ) -> RawRoostTurn {
-        RawRoostTurn {
-            turn_id: turn_id.to_string(),
-            owner_hex: owner_hex.to_string(),
-            parents,
-            next_seq: 1,
-            sealed,
-            sealed_hash: None,
-            body_verified,
-            content,
-        }
-    }
-
-    fn synthetic_v2_intent(kind: u8, ledger_pos: u64) -> String {
-        let mut bytes = [0u8; E2EE_INTENT_RECORD_BYTES];
-        bytes[0] = E2EE_INTENT_RECORD_VERSION;
-        bytes[1] = kind;
-        bytes[2..34].fill(0x11);
-        bytes[34..42].copy_from_slice(&ledger_pos.to_be_bytes());
-        bytes[42..74].fill(0x22);
-        bytes[74..170].fill(0x33);
-        encode_base64url_unpadded(&bytes)
-    }
-
-    #[test]
-    fn unsealed_streaming_assistant_and_permission_prompt_project_while_forged_sealed_rejected() {
-        let asst_id = "0123456789abcdef0123456789abcdef";
-        let daemon_owner = "b".repeat(64);
-        let turns = vec![
-            // Real loro-roost unsealed live-streaming assistant turn: sealed=false, body_verified=false!
-            make_raw_turn(
-                asst_id,
-                &daemon_owner,
-                false,
-                false,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "a-live",
-                        "segmentId": "primary"
-                    },
-                    "content": {
-                        "id": "a-live",
-                        "role": "assistant",
-                        "status": "streaming",
-                        "finished": false,
-                        "timestamp": "2026-12-18T00:00:00Z",
-                        "items": [
-                            { "type": "text", "text": "Running..." },
-                            {
-                                "type": "tool_call",
-                                "toolCallId": "tc-live",
-                                "permissionRequest": { "requestId": "req-live" }
-                            }
-                        ]
-                    }
-                }),
-            ),
-            // Same-owner unsealed state update while streaming (also sealed=false, body_verified=false)
-            make_raw_turn(
-                "0123456789abcdef0123456789abcde0",
-                &daemon_owner,
-                false,
-                false,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "a-live",
-                        "segmentId": format!("state:{asst_id}:{daemon_owner}:1")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": asst_id,
-                        "patches": [{
-                            "kind": "appendText",
-                            "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
-                            "text": " waiting approval"
-                        }]
-                    }
-                }),
-            ),
-            // Forged sealed turn (`sealed=true, body_verified=false`) must be dropped completely
-            make_raw_turn(
-                "ffffffffffffffffffffffffffffffff",
-                &daemon_owner,
-                true,
-                false,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "forged-sealed",
-                        "segmentId": "primary"
-                    },
-                    "content": {
-                        "id": "forged-sealed",
-                        "role": "user",
-                        "timestamp": "2026-12-18T00:00:01Z",
-                        "items": [{ "type": "text", "text": "tampered" }]
-                    }
-                }),
-            ),
-        ];
-
-        assert_eq!(
-            classify_raw_roost_turn(&turns[0]),
-            RoostTurnClassification::Primary {
-                business_id: Some("a-live".to_string())
-            }
-        );
-        assert_eq!(
-            classify_raw_roost_turn(&turns[2]),
-            RoostTurnClassification::Invalid
-        );
-
-        let entries = reconstruct_roost_entries_with_options(
-            &turns,
-            &RoostProjectionOptions {
-                encrypted: true,
-                local_owner_hex: None,
-            },
-        );
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["id"], "a-live");
-        assert_eq!(
-            entries[0]["items"][0]["text"],
-            "Running... waiting approval"
-        );
-        assert_eq!(
-            entries[0]["items"][1]["permissionRequest"]["requestId"],
-            "req-live"
-        );
-    }
-
-    #[test]
-    fn encrypted_user_state_guards_immutable_fields_and_falls_back_to_valid_patch() {
-        let primary_id = "11111111111111111111111111111111";
-        let user_owner = "a".repeat(64);
-        let daemon_owner = "b".repeat(64);
-        let valid_user_intent = synthetic_v2_intent(E2EE_INTENT_KIND_MEMBER_INPUT, 1);
-        let user_primary = json!({
-            "id": "u-1",
-            "role": "user",
-            "status": "pending",
-            "read": false,
-            "timestamp": "2026-12-18T00:00:00Z",
-            "userId": "user-1",
-            "e2eeIntent": valid_user_intent,
-            "items": [{ "type": "text", "text": "Original prompt" }],
-            "inputConfig": { "prompt": "Original prompt", "_lodyDeliveryKind": "steer" }
-        });
-
-        let turns = vec![
-            make_raw_turn(
-                primary_id,
-                &user_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "u-1",
-                        "segmentId": "primary"
-                    },
-                    "content": user_primary
-                }),
-            ),
-            // Valid daemon status patch (drops `_lodyDeliveryKind`, updates `status` -> `handled`)
-            make_raw_turn(
-                "22222222222222222222222222222222",
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "u-1",
-                        "segmentId": format!("state:{primary_id}:{daemon_owner}:1")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": primary_id,
-                        "patches": [
-                            { "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"handled\"" },
-                            { "kind": "remove", "path": [{ "key": "inputConfig" }, { "key": "_lodyDeliveryKind" }] }
-                        ]
-                    }
-                }),
-            ),
-            // Malicious later patch that injects non-object element into `items`
-            make_raw_turn(
-                "25555555555555555555555555555555",
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "u-1",
-                        "segmentId": format!("state:{primary_id}:{daemon_owner}:bad-items")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": primary_id,
-                        "patches": [
-                            { "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"failed\"" },
-                            { "kind": "spliceArray", "path": [{ "key": "items" }], "index": 1, "delete": 0, "valuesJson": "[123]" }
-                        ]
-                    }
-                }),
-            ),
-            // Malicious later patch that strips `e2eeIntent`
-            make_raw_turn(
-                "33333333333333333333333333333333",
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "u-1",
-                        "segmentId": format!("state:{primary_id}:{daemon_owner}:2")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": primary_id,
-                        "patches": [
-                            { "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"failed\"" },
-                            { "kind": "remove", "path": [{ "key": "e2eeIntent" }] }
-                        ]
-                    }
-                }),
-            ),
-            // Forged sealed later patch (`sealed=true, body_verified=false`) must be ignored completely
-            make_raw_turn(
-                "44444444444444444444444444444444",
-                &daemon_owner,
-                true,
-                false,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "u-1",
-                        "segmentId": format!("state:{primary_id}:{daemon_owner}:3")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": primary_id,
-                        "patches": [
-                            { "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"canceled\"" }
-                        ]
-                    }
-                }),
-            ),
-        ];
-
-        let projected = reconstruct_roost_entries_with_options(
-            &turns,
-            &RoostProjectionOptions {
-                encrypted: true,
-                local_owner_hex: None,
-            },
-        );
-        assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0]["status"], "handled");
-        assert_eq!(projected[0]["e2eeIntent"], valid_user_intent);
-        assert_eq!(projected[0]["items"][0]["text"], "Original prompt");
-    }
-
-    #[test]
-    fn encrypted_proposal_outcome_guard_allows_valid_and_rejects_tampered_updates() {
-        let primary_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let daemon_owner = "d".repeat(64);
-        let mobile_owner = "c".repeat(64);
-
-        let system_primary = json!({
-            "id": "sys-prop-1",
-            "role": "system",
-            "timestamp": "2026-12-18T00:00:00Z",
-            "items": [{
-                "type": "system_notice",
-                "id": "notice-1",
-                "name": "schedule_proposal",
-                "text": "Create daily check?",
-                "meta": {
-                    "title": "Daily check",
-                    "cron": "0 9 * * *"
-                }
-            }]
-        });
-
-        let valid_created = json!({
-            "id": "sys-prop-1",
-            "role": "system",
-            "timestamp": "2026-12-18T00:00:00Z",
-            "items": [{
-                "type": "system_notice",
-                "id": "notice-1",
-                "name": "schedule_proposal",
-                "text": "Create daily check?",
-                "meta": {
-                    "title": "Daily check",
-                    "cron": "0 9 * * *",
-                    "outcome": "created",
-                    "scheduleId": "sched-42"
-                }
-            }]
-        });
-        assert!(is_valid_encrypted_proposal_outcome_update(
-            &system_primary,
-            &valid_created
-        ));
-
-        let invalid_schedule_on_dismiss = json!({
-            "id": "sys-prop-1",
-            "role": "system",
-            "timestamp": "2026-12-18T00:00:00Z",
-            "items": [{
-                "type": "system_notice",
-                "id": "notice-1",
-                "name": "schedule_proposal",
-                "text": "Create daily check?",
-                "meta": {
-                    "title": "Daily check",
-                    "cron": "0 9 * * *",
-                    "outcome": "dismissed",
-                    "scheduleId": "sched-forged"
-                }
-            }]
-        });
-        assert!(!is_valid_encrypted_proposal_outcome_update(
-            &system_primary,
-            &invalid_schedule_on_dismiss
-        ));
-
-        let tampered_text = json!({
-            "id": "sys-prop-1",
-            "role": "system",
-            "timestamp": "2026-12-18T00:00:00Z",
-            "items": [{
-                "type": "system_notice",
-                "id": "notice-1",
-                "name": "schedule_proposal",
-                "text": "Forged text",
-                "meta": {
-                    "title": "Daily check",
-                    "cron": "0 9 * * *",
-                    "outcome": "dismissed"
-                }
-            }]
-        });
-        assert!(!is_valid_encrypted_proposal_outcome_update(
-            &system_primary,
-            &tampered_text
-        ));
-
-        // End-to-end projection: valid foreign proposal outcome survives; later tampered foreign patch rejected.
-        let turns = vec![
-            make_raw_turn(
-                primary_id,
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "sys-prop-1",
-                        "segmentId": "primary"
-                    },
-                    "content": system_primary
-                }),
-            ),
-            make_raw_turn(
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                &mobile_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "sys-prop-1",
-                        "segmentId": format!("state:{primary_id}:{mobile_owner}:notice-1")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": primary_id,
-                        "patches": [{
-                            "kind": "set",
-                            "path": [{ "key": "items" }, { "index": 0 }, { "key": "meta" }],
-                            "contentJson": "{\"title\":\"Daily check\",\"cron\":\"0 9 * * *\",\"outcome\":\"created\",\"scheduleId\":\"sched-42\"}"
-                        }]
-                    }
-                }),
-            ),
-            make_raw_turn(
-                "cccccccccccccccccccccccccccccccc",
-                &mobile_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": {
-                        "version": "1",
-                        "kind": "message",
-                        "businessId": "sys-prop-1",
-                        "segmentId": format!("state:{primary_id}:{mobile_owner}:notice-2")
-                    },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": primary_id,
-                        "patches": [{
-                            "kind": "set",
-                            "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
-                            "contentJson": "\"Hijacked\""
-                        }]
-                    }
-                }),
-            ),
-        ];
-        let projected = reconstruct_roost_entries_with_options(
-            &turns,
-            &RoostProjectionOptions {
-                encrypted: true,
-                local_owner_hex: None,
-            },
-        );
-        assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0]["items"][0]["meta"]["outcome"], "created");
-        assert_eq!(projected[0]["items"][0]["meta"]["scheduleId"], "sched-42");
-        assert_eq!(projected[0]["items"][0]["text"], "Create daily check?");
-    }
-
-    #[test]
-    fn encrypted_guards_reject_junk_intent_malformed_primary_foreign_state_and_bad_outcome() {
-        let asst_primary_id = "0123456789abcdef0123456789abcdef";
-        let user_primary_malformed = "10000000000000000000000000000000";
-        let user_primary_junk_intent = "10000000000000000000000000000001";
-        let user_primary_wrong_kind = "10000000000000000000000000000002";
-        let user_primary_authentic = "10000000000000000000000000000003";
-        let daemon_owner = "b".repeat(64);
-        let peer_owner = "e".repeat(64);
-
-        let user_v2_intent = synthetic_v2_intent(E2EE_INTENT_KIND_MEMBER_INPUT, 5);
-        let perm_v2_intent = synthetic_v2_intent(E2EE_INTENT_KIND_PERMISSION_RESPONSE, 6);
-
-        let turns = vec![
-            // Malformed empty `{}` primary must be ignored and never hijack authentic primary
-            make_raw_turn(
-                user_primary_malformed,
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-dup", "segmentId": "primary" },
-                    "content": {}
-                }),
-            ),
-            // Junk string e2eeIntent and wrong-kind (permission kind 4) must NOT beat valid member intent
-            make_raw_turn(
-                user_primary_junk_intent,
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-dup", "segmentId": "primary" },
-                    "content": { "id": "u-dup", "role": "user", "timestamp": "2026-12-18T00:00:00Z", "e2eeIntent": "junk", "items": [{ "type": "text", "text": "spoofed-junk" }] }
-                }),
-            ),
-            make_raw_turn(
-                user_primary_wrong_kind,
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-dup", "segmentId": "primary" },
-                    "content": { "id": "u-dup", "role": "user", "timestamp": "2026-12-18T00:00:00Z", "e2eeIntent": perm_v2_intent, "items": [{ "type": "text", "text": "spoofed-kind4" }] }
-                }),
-            ),
-            make_raw_turn(
-                user_primary_authentic,
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-dup", "segmentId": "primary" },
-                    "content": { "id": "u-dup", "role": "user", "timestamp": "2026-12-18T00:00:01Z", "e2eeIntent": user_v2_intent, "items": [{ "type": "text", "text": "authentic" }] }
-                }),
-            ),
-            // Assistant primary + foreign state patch (must be rejected in encrypted mode)
-            make_raw_turn(
-                asst_primary_id,
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "a-1", "segmentId": "primary" },
-                    "content": {
-                        "id": "a-1",
-                        "role": "assistant",
-                        "timestamp": "2026-12-18T00:00:02Z",
-                        "items": [
-                            { "type": "text", "text": "safe" },
-                            { "type": "tool_call", "toolCallId": "tc-1", "permissionRequest": { "requestId": "req-1" } }
-                        ]
-                    }
-                }),
-            ),
-            make_raw_turn(
-                "20000000000000000000000000000001",
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "message", "businessId": "a-1", "segmentId": format!("state:{asst_primary_id}:{peer_owner}:1") },
-                    "content": {
-                        "format": "lody-message-state",
-                        "version": 1,
-                        "primaryTurnId": asst_primary_id,
-                        "patches": [{ "kind": "set", "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }], "contentJson": "\"pwned\"" }]
-                    }
-                }),
-            ),
-            // Junk-intent & wrong-kind & malformed-outcome permission responses must NOT shadow the valid one
-            make_raw_turn(
-                "30000000000000000000000000000001",
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-1", "segmentId": format!("response:{peer_owner}") },
-                    "content": {
-                        "assistantBusinessId": "a-1",
-                        "outcome": { "outcome": "selected", "optionId": "deny", "e2eeIntent": "x" }
-                    }
-                }),
-            ),
-            make_raw_turn(
-                "30000000000000000000000000000002",
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-1", "segmentId": format!("response:{peer_owner}") },
-                    "content": {
-                        "assistantBusinessId": "a-1",
-                        "outcome": { "outcome": "selected", "optionId": "deny", "e2eeIntent": user_v2_intent }
-                    }
-                }),
-            ),
-            make_raw_turn(
-                "30000000000000000000000000000003",
-                &peer_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-1", "segmentId": format!("response:{peer_owner}") },
-                    "content": {
-                        "assistantBusinessId": "a-1",
-                        "outcome": { "outcome": "selected", "e2eeIntent": perm_v2_intent }
-                    }
-                }),
-            ),
-            // Valid signed kind-4 permission response wins
-            make_raw_turn(
-                "30000000000000000000000000000004",
-                &daemon_owner,
-                true,
-                true,
-                vec![],
-                json!({
-                    "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-1", "segmentId": format!("response:{daemon_owner}") },
-                    "content": {
-                        "assistantBusinessId": "a-1",
-                        "outcome": { "outcome": "selected", "optionId": "allow", "e2eeIntent": perm_v2_intent }
-                    }
-                }),
-            ),
-        ];
-
-        let encrypted_no_local = reconstruct_roost_entries_with_options(
-            &turns,
-            &RoostProjectionOptions {
-                encrypted: true,
-                local_owner_hex: None,
-            },
-        );
-        assert_eq!(encrypted_no_local.len(), 2);
-        assert_eq!(encrypted_no_local[0]["items"][0]["text"], "authentic");
-        assert_eq!(encrypted_no_local[1]["items"][0]["text"], "safe");
-        // Without matching local_owner_hex, foreign permission_response turns must NEVER be overlaid!
-        assert!(
-            encrypted_no_local[1]["items"][1]["permissionRequest"]
-                .get("outcome")
-                .is_none(),
-            "foreign unverified permission_response must not hide pending prompt"
-        );
-
-        // When local_owner_hex matches the authentic response writer, optimistic overlay succeeds,
-        // while foreign peers' forged kind-4 responses remain ignored.
-        let encrypted_with_local = reconstruct_roost_entries_with_options(
-            &turns,
-            &RoostProjectionOptions {
-                encrypted: true,
-                local_owner_hex: Some(daemon_owner.clone()),
-            },
-        );
-        assert_eq!(
-            encrypted_with_local[1]["items"][1]["permissionRequest"]["outcome"]["optionId"],
-            "allow"
-        );
-
-        // P0-2 regression: legacy non-envelope `lodyTurnId` turn & malformed `lodyHistory` turn
-        // must be rejected in encrypted mode and never hijack a signed v1 user primary.
-        let legacy_hijack = make_raw_turn(
-            "00000000000000000000000000000099",
-            &peer_owner,
-            true,
-            true,
-            vec![],
-            json!({
-                "lodyTurnId": "u-dup",
-                "userPrompt": "hijacked legacy",
-                "assistantBlocks": [{ "kind": "text", "text": "spoofed reply" }],
-                "outcome": "finished"
-            }),
-        );
-        let malformed_env_with_id = make_raw_turn(
-            "00000000000000000000000000000098",
-            &peer_owner,
-            true,
-            true,
-            vec![],
-            json!({
-                "lodyHistory": { "version": "99", "kind": "message" },
-                "id": "u-dup",
-                "role": "user",
-                "items": [{ "type": "text", "text": "malformed envelope fallthrough" }]
-            }),
-        );
-        let enc_opts = RoostProjectionOptions {
-            encrypted: true,
-            local_owner_hex: Some(daemon_owner.clone()),
-        };
-        assert_eq!(
-            classify_raw_roost_turn_with_options(&legacy_hijack, &enc_opts),
-            RoostTurnClassification::Invalid
-        );
-        assert_eq!(
-            classify_raw_roost_turn(&malformed_env_with_id),
-            RoostTurnClassification::Invalid
-        );
-        let mut with_legacy = vec![legacy_hijack, malformed_env_with_id];
-        with_legacy.extend(turns);
-        let projected_no_hijack = reconstruct_roost_entries_with_options(&with_legacy, &enc_opts);
-        assert_eq!(projected_no_hijack.len(), 2);
-        assert_eq!(projected_no_hijack[0]["items"][0]["text"], "authentic");
-    }
-
-    #[test]
-    fn classify_raw_roost_turn_distinguishes_primary_aux_and_invalid() {
-        let owner = "a".repeat(64);
-        let pid = "0123456789abcdef0123456789abcdef";
-
-        let primary = make_raw_turn(
-            pid,
-            &owner,
-            true,
-            true,
-            vec![],
-            json!({
-                "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-1", "segmentId": "primary" },
-                "content": { "id": "u-1", "role": "user", "timestamp": "2026-12-18T00:00:00Z" }
-            }),
-        );
-        assert_eq!(
-            classify_raw_roost_turn(&primary),
-            RoostTurnClassification::Primary {
-                business_id: Some("u-1".to_string())
-            }
-        );
-
-        let forged_sealed = RawRoostTurn {
-            sealed: true,
-            body_verified: false,
-            ..primary.clone()
-        };
-        assert_eq!(
-            classify_raw_roost_turn(&forged_sealed),
-            RoostTurnClassification::Invalid
-        );
-
-        let unsealed_streaming = RawRoostTurn {
-            sealed: false,
-            body_verified: false,
-            ..primary.clone()
-        };
-        assert_eq!(
-            classify_raw_roost_turn(&unsealed_streaming),
-            RoostTurnClassification::Primary {
-                business_id: Some("u-1".to_string())
-            }
-        );
-
-        let state = make_raw_turn(
-            "11111111111111111111111111111111",
-            &owner,
-            true,
-            true,
-            vec![],
-            json!({
-                "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-1", "segmentId": format!("state:{pid}:{owner}:1") },
-                "content": { "format": "lody-message-state", "version": 1, "primaryTurnId": pid, "patches": [] }
-            }),
-        );
-        assert_eq!(
-            classify_raw_roost_turn(&state),
-            RoostTurnClassification::State {
-                primary_turn_id: pid.to_string()
-            }
-        );
-
-        let supersession = make_raw_turn(
-            "22222222222222222222222222222222",
-            &owner,
-            true,
-            true,
-            vec![(pid.to_string(), "f".repeat(64))],
-            json!({
-                "lodyHistory": { "version": "1", "kind": "supersession", "businessId": "sup-1", "segmentId": "supersession" },
-                "content": { "version": "1", "supersedes": [pid] }
-            }),
-        );
-        assert_eq!(
-            classify_raw_roost_turn(&supersession),
-            RoostTurnClassification::Supersession {
-                supersedes: vec![pid.to_string()]
-            }
-        );
-    }
-}
+#[path = "roost_history_tests.rs"]
+mod tests;

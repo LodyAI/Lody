@@ -762,3 +762,81 @@ async fn assert_roost_write_allowed_fails_closed_when_machine_metadata_missing()
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_or_clears() {
+    use crate::rpc::turns::{SaveExtras, plan_mq_mutation};
+    use lody_mobile_projection::ManageMessageQueueParams;
+
+    let base_mq = vec![json!({
+        "id": "q-1",
+        "task": "old task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "old task",
+            "inputBlocks": [{ "type": "text", "text": "old task" }],
+            "agentRoleId": "role-old",
+            "agentRoleRevision": 4,
+            "agentRoleSnapshot": {
+                "id": "role-old",
+                "revision": 4,
+                "name": "Old Role",
+                "emoji": "🤖"
+            }
+        }
+    })];
+    let root = json!({ "mq": base_mq });
+    let extras = SaveExtras::default();
+
+    let params_clear: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-1",
+        "userId": "u-1",
+        "text": "updated task",
+        "agentRoleId": { "value": null }
+    }))
+    .expect("parse clear save params");
+    let (ops_clear, _, _, _) =
+        plan_mq_mutation(&params_clear, &extras, &base_mq, 1_000, &root).expect("clear role save");
+    let cleared_cfg = &ops_clear[1]["value"];
+    assert_eq!(cleared_cfg["agentRoleId"], Value::Null);
+    assert!(cleared_cfg.get("agentRoleRevision").is_none());
+    assert!(cleared_cfg.get("agentRoleSnapshot").is_none());
+
+    let params_change: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-1",
+        "userId": "u-1",
+        "text": "updated task",
+        "agentRoleId": "role-new"
+    }))
+    .expect("parse change save params");
+    let (ops_change, _, _, _) = plan_mq_mutation(&params_change, &extras, &base_mq, 1_000, &root)
+        .expect("change role save");
+    let changed_cfg = &ops_change[1]["value"];
+    assert_eq!(changed_cfg["agentRoleId"], json!("role-new"));
+    assert!(changed_cfg.get("agentRoleRevision").is_none());
+    assert!(changed_cfg.get("agentRoleSnapshot").is_none());
+
+    let params_same: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-1",
+        "userId": "u-1",
+        "text": "updated task",
+        "agentRoleId": "role-old"
+    }))
+    .expect("parse same save params");
+    let (ops_same, _, _, _) =
+        plan_mq_mutation(&params_same, &extras, &base_mq, 1_000, &root).expect("same role save");
+    let same_cfg = &ops_same[1]["value"];
+    assert_eq!(same_cfg["agentRoleId"], json!("role-old"));
+    assert_eq!(same_cfg["agentRoleRevision"], json!(4));
+    assert_eq!(same_cfg["agentRoleSnapshot"]["id"], json!("role-old"));
+}

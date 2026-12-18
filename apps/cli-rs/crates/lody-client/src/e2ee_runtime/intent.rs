@@ -3,14 +3,14 @@
 //! The host computes every content digest from the data it is about to persist or send;
 //! callers never supply a digest or reach the device signing seed. Three closed uses:
 //! - a member turn (`entry.e2eeIntent` / queued `mq[].e2eeIntent`, kind `MemberMessage`)
-//!   bound to `(session, turn id, canonical input)` like `turnExecutionContent`;
+//!   bound to `(session, turn id, canonical input)` via `lody_core::turn_execution_content`;
 //! - a permission answer (`outcome.e2eeIntent`, kind `PermissionResponse`) bound to
-//!   `(session, request id, canonical prompt + outcome)` like `permissionResponseContent`;
+//!   `(session, request id, canonical prompt + outcome)` via `lody_core::permission_response_content`;
 //! - an encrypted write RPC (`params.e2eeIntent`, kind `MemberMessage`) bound to
 //!   `(target, request id, {v, method, params})`, which the Rust machine gateway verifies.
 //!
-//! The module also owns the persistent per-installation Roost writer seed that native
-//! hosts never supply (WebView keeps one per device in `upstream-roost-history.ts`).
+//! The module also owns the crash-safe, per-`(serverId, accountId)` Roost writer seed
+//! persisted inside the client's scoped data directory.
 
 use super::LoroE2eeRuntimeEngine;
 use base64::Engine as _;
@@ -22,8 +22,10 @@ use lody_core::{
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
-use serde_json::{Map, Value, json};
-use std::path::Path;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// Internal engine method: sign a member turn. Never routed from product RPC names,
 /// which must start with `e2ee` and be S5-listed to reach the engine.
@@ -33,7 +35,10 @@ pub(crate) const SIGN_PERMISSION_RESPONSE: &str = "lodyInternal/signPermissionRe
 /// Internal engine method: this installation's Roost writer seed (base64, 32 bytes).
 pub(crate) const ROOST_WRITER_SEED: &str = "lodyInternal/roostWriterSeed";
 
-const ROOST_WRITER_SEED_FILE: &str = "roost_writer_seed.bin";
+const LEGACY_ROOST_WRITER_SEED_FILE: &str = "roost_writer_seed.bin";
+const ROOST_WRITER_SEED_PREFIX: &str = "roost_writer_seed.";
+const ANONYMOUS_ACCOUNT_SCOPE: &str = "anonymous";
+const MAX_SEED_CREATE_ATTEMPTS: usize = 4;
 
 fn invalid(msg: &str) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, msg.to_string())
@@ -48,151 +53,63 @@ fn required<'a>(params: &'a Value, key: &str) -> PortResult<&'a str> {
         .ok_or_else(|| invalid(&format!("invalid_params: {key} is required")))
 }
 
-/// Canonical bytes of what a member chose for a turn (`turnExecutionContent` /
-/// `queuedInputEvidence`): the closed composer fields without `resume`, an empty MCP
-/// selection meaning "none", and a prompt-only input expanded to one text block.
+/// Canonical bytes of what a member chose for a turn (`turnExecutionContent`).
+/// Delegates directly to `lody_core::turn_execution_content` as single source of truth.
 pub(crate) fn turn_execution_content(input_config: &Value) -> PortResult<String> {
-    let config = input_config
-        .as_object()
-        .ok_or_else(|| invalid("e2ee_intent_input_invalid"))?;
-    let complete = ["cliType", "agentType"].iter().all(|k| {
-        config
-            .get(*k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    });
-    let input = if complete {
-        let mut chosen = Map::new();
-        for key in [
-            "prompt",
-            "agentConfigId",
-            "cliType",
-            "agentType",
-            "modeId",
-            "modelId",
-            "memory",
-            "agentRoleId",
-            "agentRoleRevision",
-            "agentRoleSnapshot",
-            "issuePRMentions",
-            "_lodyAutomation",
-        ] {
-            if let Some(v) = config.get(key) {
-                chosen.insert(key.to_string(), v.clone());
-            }
-        }
-        let blocks = match config.get("inputBlocks").and_then(Value::as_array) {
-            Some(blocks) if !blocks.is_empty() => Value::Array(blocks.clone()),
-            _ => match config.get("prompt").and_then(Value::as_str) {
-                Some(p) if !p.trim().is_empty() => json!([{ "type": "text", "text": p }]),
-                _ => return Err(invalid("e2ee_intent_input_empty")),
-            },
-        };
-        chosen.insert("inputBlocks".to_string(), blocks);
-        for key in ["configOptionValues", "mcpServerIds"] {
-            let non_empty = match config.get(key) {
-                Some(Value::Object(m)) => !m.is_empty(),
-                Some(Value::Array(a)) => !a.is_empty(),
-                _ => false,
-            };
-            if non_empty {
-                chosen.insert(key.to_string(), config[key].clone());
-            }
-        }
-        Value::Object(chosen)
-    } else {
-        let mut chosen = config.clone();
-        chosen.remove("resume");
-        Value::Object(chosen)
-    };
-    lody_core::canonical_intent_json(&json!({ "v": 1, "input": input }))
+    lody_core::turn_execution_content(input_config, None, None)
 }
 
-fn strip_cid(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(strip_cid).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(k, v)| k.as_str() != "$cid" && !v.is_null())
-                .map(|(k, v)| (k.clone(), strip_cid(v)))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-/// Canonical prompt binding of a pending `tool_call` item carrying `permissionRequest`
-/// (`extractPermissionResponsePrompt`).
+/// Canonical prompt binding of a pending `tool_call` or standalone `permission_request` item.
+/// Delegates directly to `lody_core::permission_prompt_binding`.
 pub(crate) fn permission_prompt_binding(item: &Value) -> PortResult<Value> {
-    let request = item
-        .get("permissionRequest")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid("e2ee_permission_prompt_missing"))?;
-    let tool_call_id = item
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| invalid("e2ee_permission_prompt_missing"))?;
-    let raw_options = request
-        .get("options")
-        .or_else(|| item.get("options"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("e2ee_permission_prompt_missing"))?;
-    let mut options = Vec::with_capacity(raw_options.len());
-    for raw in raw_options {
-        let (Some(option_id), Some(name)) = (
-            raw.get("optionId").and_then(Value::as_str),
-            raw.get("name").and_then(Value::as_str),
-        ) else {
-            return Err(invalid("e2ee_permission_prompt_invalid"));
-        };
-        let mut option = json!({ "optionId": option_id, "name": name });
-        for key in ["kind", "description"] {
-            if let Some(v) = raw.get(key).and_then(Value::as_str) {
-                option[key] = json!(v);
-            }
-        }
-        if let Some(meta) = raw.get("_meta").filter(|v| v.is_object()) {
-            option["_meta"] = strip_cid(meta);
-        }
-        options.push(option);
-    }
-    let mut binding = json!({ "toolCallId": tool_call_id, "options": options });
-    for key in ["title", "kind"] {
-        if let Some(v) = item.get(key).and_then(Value::as_str) {
-            binding[key] = json!(v);
-        }
-    }
-    for key in ["content", "locations"] {
-        if let Some(list) = item
-            .get(key)
-            .and_then(Value::as_array)
-            .filter(|a| !a.is_empty())
-        {
-            binding[key] = strip_cid(&Value::Array(list.clone()));
-        }
-    }
-    if let Some(raw_input) = item.get("rawInput").filter(|v| v.is_object()) {
-        binding["rawInput"] = strip_cid(raw_input);
-    }
-    if let Some(meta) = request.get("_meta").filter(|v| v.is_object()) {
-        binding["_meta"] = strip_cid(meta);
-    }
-    Ok(binding)
+    lody_core::permission_prompt_binding(item)
 }
 
 /// Canonical content signed for a permission answer (`permissionResponseContent`).
+/// Delegates directly to `lody_core::permission_response_content`.
 pub(crate) fn permission_response_content(outcome: &Value, prompt: &Value) -> PortResult<String> {
-    let mut clean = strip_cid(outcome);
-    if let Some(map) = clean.as_object_mut() {
-        map.remove("e2eeIntent");
-    }
-    lody_core::canonical_intent_json(&json!({ "v": 1, "outcome": clean, "prompt": prompt }))
+    lody_core::permission_response_content(outcome, prompt)
+}
+
+/// Computes the per-`(serverId, accountId)` Roost writer seed filename:
+/// `roost_writer_seed.<sha256_hex_32("v1\0{server_id}\0{account_id}")>.bin`.
+pub(crate) fn scoped_roost_writer_seed_filename(server_id: &str, account_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"v1\0");
+    hasher.update(server_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(account_id.as_bytes());
+    let digest_hex = hex::encode(hasher.finalize());
+    format!("{ROOST_WRITER_SEED_PREFIX}{}.bin", &digest_hex[..32])
 }
 
 fn sha256(content: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
     Sha256::digest(content.as_bytes()).into()
+}
+
+/// RAII guard that removes only its own unique temporary seed file on drop.
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn cleanup_now(mut self) {
+        self.active = false;
+        drop(std::fs::remove_file(&self.path));
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            drop(std::fs::remove_file(&self.path));
+        }
+    }
 }
 
 /// What an intent binds besides the workspace, genesis and verified ledger tip.
@@ -239,8 +156,8 @@ impl LoroE2eeRuntimeEngine {
     }
 
     /// Signs an encrypted write-lane RPC exactly as the machine gateway re-derives it:
-    /// `{v: 1, method, params}` without `e2eeIntent`, scoped to the policy target and
-    /// bound to the encrypted request id. Read-lane methods carry no intent.
+    /// `{v: 1, method, params}` without `e2eeIntent`/`e2ee_intent`, scoped to the policy
+    /// target and bound to the encrypted request id. Read-lane methods carry no intent.
     pub(crate) async fn sign_rpc_intent(
         &self,
         ws: &WorkspaceId,
@@ -255,6 +172,7 @@ impl LoroE2eeRuntimeEngine {
         let mut signed_params = params.clone();
         if let Some(map) = signed_params.as_object_mut() {
             map.remove("e2eeIntent");
+            map.remove("e2ee_intent");
         }
         let scope = match e2ee_feature_target(method, &signed_params) {
             E2eeFeatureTarget::Session { session_id }
@@ -289,6 +207,7 @@ impl LoroE2eeRuntimeEngine {
             SIGN_PERMISSION_RESPONSE => self.internal_sign_permission(params).await,
             ROOST_WRITER_SEED => self
                 .roost_writer_seed_b64()
+                .await
                 .map(|seed| json!({ "seedB64": seed })),
             _ => return None,
         };
@@ -308,7 +227,11 @@ impl LoroE2eeRuntimeEngine {
 
     async fn internal_sign_turn(&self, params: &Value) -> PortResult<Value> {
         let ws = self.encrypted_workspace(params)?;
-        let content = turn_execution_content(&params["inputConfig"])?;
+        let content = lody_core::turn_execution_content(
+            &params["inputConfig"],
+            params.get("derivedFrom"),
+            params.get("scheduleRun"),
+        )?;
         let intent = self
             .sign_execution_intent(
                 &ws,
@@ -343,40 +266,178 @@ impl LoroE2eeRuntimeEngine {
         Ok(json!({ "e2eeIntent": intent }))
     }
 
-    /// One Ed25519 Roost writer seed per installation, created on first use beside the
-    /// client's scoped data. A lost file only starts a new writer identity.
-    fn roost_writer_seed_b64(&self) -> PortResult<String> {
-        let dir = self.legacy_ts_data_dir.read().clone().ok_or_else(|| {
+    fn seed_data_dir(&self) -> Option<PathBuf> {
+        self.scoped_dir()
+            .or_else(|| self.legacy_ts_data_dir.read().clone())
+    }
+
+    async fn is_authenticated_remote_context(&self) -> bool {
+        if self
+            .control_backend
+            .auth_and_access()
+            .has_local_auth_credential()
+            == Some(true)
+        {
+            return true;
+        }
+        let server_id = &self.control_backend.profile().server_id;
+        match self.host_bridge.current_auth_token(server_id).await {
+            Ok(Some(token)) if !token.trim().is_empty() => return true,
+            Err(_) => return true,
+            Ok(_) => {}
+        }
+        let profile = self.control_backend.profile();
+        profile.discovery.streams_sync_url.is_some()
+            || self.cloud_rpc.is_some()
+            || self.blind_backend.is_some()
+            || self.blind_backend_factory.is_some()
+    }
+
+    async fn resolve_seed_account_scope(&self) -> PortResult<String> {
+        match self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+        {
+            Ok(Some(uid)) => {
+                let trimmed = uid.0.trim();
+                if !trimmed.is_empty() {
+                    let account_id = trimmed.to_string();
+                    *self.last_bound_account_id.write() = Some(account_id.clone());
+                    return Ok(account_id);
+                }
+            }
+            Err(err) => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("roost_writer_seed_unavailable: {err}"),
+                ));
+            }
+            Ok(None) => {}
+        }
+        if self.is_authenticated_remote_context().await {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "roost_writer_seed_unavailable: authenticated remote context missing account_id",
+            ));
+        }
+        let anon = ANONYMOUS_ACCOUNT_SCOPE.to_string();
+        *self.last_bound_account_id.write() = Some(anon.clone());
+        Ok(anon)
+    }
+
+    /// One Ed25519 Roost writer seed per `(serverId, accountId)`, created atomically on first use
+    /// inside the client's scoped data directory under the async `seed_lock` fence.
+    async fn roost_writer_seed_b64(&self) -> PortResult<String> {
+        let _guard = self.seed_lock.lock().await;
+        let dir = self.seed_data_dir().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unavailable,
                 "roost_writer_seed_unavailable: client data dir is not bound",
             )
         })?;
-        load_or_create_seed(&dir.join(ROOST_WRITER_SEED_FILE)).map(|seed| STANDARD.encode(seed))
+        let account_id = self.resolve_seed_account_scope().await?;
+        let server_id = self.control_backend.profile().server_id.as_str();
+        let filename = scoped_roost_writer_seed_filename(server_id, &account_id);
+        load_or_create_seed(&dir.join(filename)).map(|seed| STANDARD.encode(seed))
     }
 
-    /// Removes the per-installation Ed25519 Roost writer seed (`roost_writer_seed.bin` and any
-    /// stale `.tmp` file) from the bound scoped data directory. Ignores `NotFound`.
-    pub fn delete_roost_writer_seed(&self) -> PortResult<()> {
-        let Some(dir) = self.legacy_ts_data_dir.read().clone() else {
-            return Ok(());
+    /// Removes candidate per-`(serverId, accountId)` Roost writer seed files, legacy
+    /// `roost_writer_seed.bin`, and any `roost_writer_seed*.tmp` files while the caller
+    /// holds `self.seed_lock`. Ignores `NotFound` and surfaces real I/O errors.
+    pub(super) async fn delete_roost_writer_seeds_under_lock(
+        &self,
+        payload_account_id: Option<&str>,
+    ) -> PortResult<()> {
+        let mut candidate_accounts = BTreeSet::new();
+        if let Ok(Some(uid)) = self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+        {
+            let trimmed = uid.0.trim();
+            if !trimmed.is_empty() {
+                candidate_accounts.insert(trimmed.to_string());
+            }
+        }
+        if let Some(cached) = self.last_bound_account_id.read().clone() {
+            let trimmed = cached.trim();
+            if !trimmed.is_empty() {
+                candidate_accounts.insert(trimmed.to_string());
+            }
+        }
+        if let Some(raw) = payload_account_id {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                candidate_accounts.insert(trimmed.to_string());
+            }
+        }
+
+        let dir = self.seed_data_dir();
+        let result = if let Some(ref dir) = dir {
+            let server_id = self.control_backend.profile().server_id.as_str();
+            remove_scoped_seed_files(dir, server_id, &candidate_accounts)
+        } else {
+            Ok(())
         };
-        remove_seed_files(&dir.join(ROOST_WRITER_SEED_FILE))
+        *self.last_bound_account_id.write() = None;
+        result
+    }
+
+    /// Removes the bound account's Ed25519 Roost writer seed and any stale temp files
+    /// under `self.seed_lock`. Ignores `NotFound`.
+    pub async fn delete_roost_writer_seed(&self) -> PortResult<()> {
+        let _guard = self.seed_lock.lock().await;
+        self.delete_roost_writer_seeds_under_lock(None).await
     }
 }
 
-fn remove_seed_files(path: &Path) -> PortResult<()> {
-    let io_err = |err: std::io::Error| {
-        PortError::new(
+fn remove_file_ignoring_not_found(path: &Path) -> PortResult<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(PortError::new(
             PortErrorKind::Unavailable,
             format!("roost_writer_seed_io: {err}"),
-        )
+        )),
+    }
+}
+
+fn remove_scoped_seed_files(
+    dir: &Path,
+    server_id: &str,
+    candidate_accounts: &BTreeSet<String>,
+) -> PortResult<()> {
+    for account_id in candidate_accounts {
+        let filename = scoped_roost_writer_seed_filename(server_id, account_id);
+        remove_file_ignoring_not_found(&dir.join(filename))?;
+    }
+    remove_file_ignoring_not_found(&dir.join(LEGACY_ROOST_WRITER_SEED_FILE))?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                format!("roost_writer_seed_io: {err}"),
+            ));
+        }
     };
-    for candidate in [path.to_path_buf(), path.with_extension("tmp")] {
-        match std::fs::remove_file(&candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_err(err)),
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("roost_writer_seed_io: {err}"),
+            )
+        })?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with("roost_writer_seed") && name_str.ends_with(".tmp") {
+            remove_file_ignoring_not_found(&entry.path())?;
         }
     }
     Ok(())
@@ -389,38 +450,76 @@ fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
             format!("roost_writer_seed_io: {err}"),
         )
     };
-    // Only an absent file means "first use"; any other read failure surfaces.
-    let existing = match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(io_err(err)),
-    };
-    if let Some(bytes) = existing {
-        return bytes
-            .try_into()
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "roost_writer_seed_corrupt"));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(io_err)?;
-    }
-    let seed = crate::util::random_bytes::<32>()?;
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(&tmp).map_err(io_err)?, &seed).map_err(io_err)?;
-    // A concurrent first use keeps whichever seed landed first.
-    match std::fs::hard_link(&tmp, path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            drop(std::fs::remove_file(&tmp));
-            return load_or_create_seed(path);
+    for _attempt in 0..MAX_SEED_CREATE_ATTEMPTS {
+        // Only an absent file means "first use"; any other read failure surfaces.
+        let existing = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(io_err(err)),
+        };
+        if let Some(bytes) = existing {
+            return bytes
+                .try_into()
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "roost_writer_seed_corrupt"));
         }
-        Err(err) => return Err(io_err(err)),
+        if let Some(parent) = path.parent() {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(parent).map_err(io_err)?;
+        }
+
+        let seed = crate::util::random_bytes::<32>()?;
+        let rand_hex = hex::encode(crate::util::random_bytes::<8>()?);
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(LEGACY_ROOST_WRITER_SEED_FILE);
+        let tmp = path.with_file_name(format!("{base_name}.{}.{rand_hex}.tmp", std::process::id()));
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(io_err)?;
+        let guard = TempFileGuard::new(tmp.clone());
+        std::io::Write::write_all(&mut file, &seed).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
+        drop(file);
+
+        // Atomic placement: a concurrent first use keeps whichever seed linked first.
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Some(parent) = path.parent()
+                    && let Ok(dir_file) = std::fs::File::open(parent)
+                {
+                    drop(dir_file.sync_all());
+                }
+                guard.cleanup_now();
+                return Ok(seed);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                guard.cleanup_now();
+                continue;
+            }
+            Err(err) => {
+                guard.cleanup_now();
+                return Err(io_err(err));
+            }
+        }
     }
-    drop(std::fs::remove_file(&tmp));
-    Ok(seed)
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "roost_writer_seed_race_exhausted",
+    ))
 }
 
 #[cfg(test)]
@@ -481,39 +580,203 @@ mod tests {
     }
 
     #[test]
-    fn roost_writer_seed_is_stable_per_installation() {
+    fn roost_writer_seed_is_stable_and_crash_safe_under_concurrency() {
         let dir = std::env::temp_dir().join(format!(
             "lody-roost-seed-{}",
             hex::encode(crate::util::random_bytes::<8>().unwrap())
         ));
-        let path = dir.join(ROOST_WRITER_SEED_FILE);
-        let first = load_or_create_seed(&path).unwrap();
-        let second = load_or_create_seed(&path);
+        let path = dir.join(scoped_roost_writer_seed_filename("lody-cloud", "u-race"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let b = std::sync::Arc::clone(&barrier);
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_seed(&p).expect("concurrent load_or_create_seed")
+            }));
+        }
+        let results: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first = results[0];
+        for seed in &results[1..] {
+            assert_eq!(
+                seed, &first,
+                "all racing threads must observe identical seed"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "parent dir must be created 0o700");
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "seed file must be created 0o600");
+        }
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "no temp files may remain");
+
+        // Corrupt seed file (wrong length) must fail closed.
+        let corrupt = dir.join("corrupt_seed.bin");
+        std::fs::write(&corrupt, [0u8; 16]).unwrap();
+        let err = load_or_create_seed(&corrupt).expect_err("corrupt seed must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Internal);
+
         drop(std::fs::remove_dir_all(&dir));
-        assert_eq!(first, second.unwrap());
     }
 
     #[test]
-    fn remove_seed_files_clears_seed_and_tmp_and_rotates_identity() {
+    fn remove_scoped_seed_files_clears_scoped_legacy_and_all_tmp_files() {
         let dir = std::env::temp_dir().join(format!(
             "lody-roost-seed-del-{}",
             hex::encode(crate::util::random_bytes::<8>().unwrap())
         ));
-        let path = dir.join(ROOST_WRITER_SEED_FILE);
-        let tmp = path.with_extension("tmp");
-        let first = load_or_create_seed(&path).unwrap();
-        std::fs::write(&tmp, [0x55u8; 32]).unwrap();
-        assert!(path.exists());
-        assert!(tmp.exists());
+        let server_id = "lody-cloud";
+        let acct_a = "acct-a";
+        let acct_b = "acct-b";
+        let path_a = dir.join(scoped_roost_writer_seed_filename(server_id, acct_a));
+        let path_b = dir.join(scoped_roost_writer_seed_filename(server_id, acct_b));
+        let legacy = dir.join(LEGACY_ROOST_WRITER_SEED_FILE);
+        let first_a = load_or_create_seed(&path_a).unwrap();
+        let _seed_b = load_or_create_seed(&path_b).unwrap();
+        std::fs::write(&legacy, [0x44u8; 32]).unwrap();
+        let stale_tmp = dir.join(format!(
+            "{}.1234.deadbeefdeadbeef.tmp",
+            scoped_roost_writer_seed_filename(server_id, acct_a)
+        ));
+        std::fs::write(&stale_tmp, [0x55u8; 32]).unwrap();
 
-        remove_seed_files(&path).unwrap();
-        assert!(!path.exists());
-        assert!(!tmp.exists());
+        let mut candidates = BTreeSet::new();
+        candidates.insert(acct_a.to_string());
+        remove_scoped_seed_files(&dir, server_id, &candidates).unwrap();
+        assert!(!path_a.exists());
+        assert!(!legacy.exists());
+        assert!(!stale_tmp.exists());
+        assert!(
+            path_b.exists(),
+            "other account's scoped seed must remain isolated"
+        );
         // Idempotent when already deleted.
-        remove_seed_files(&path).unwrap();
+        remove_scoped_seed_files(&dir, server_id, &candidates).unwrap();
 
-        let rotated = load_or_create_seed(&path).unwrap();
+        let rotated = load_or_create_seed(&path_a).unwrap();
         drop(std::fs::remove_dir_all(&dir));
-        assert_ne!(first, rotated);
+        assert_ne!(first_a, rotated);
+    }
+
+    #[test]
+    fn scoped_roost_writer_seed_filename_matches_sha256_v1_contract() {
+        let name = scoped_roost_writer_seed_filename("lody-cloud", "user-42");
+        let expected_hash = hex::encode(Sha256::digest(b"v1\0lody-cloud\0user-42"));
+        assert_eq!(
+            name,
+            format!("roost_writer_seed.{}.bin", &expected_hash[..32])
+        );
+        assert_ne!(
+            scoped_roost_writer_seed_filename("lody-cloud", "user-42"),
+            scoped_roost_writer_seed_filename("lody-cloud", "user-99")
+        );
+        assert_ne!(
+            scoped_roost_writer_seed_filename("lody-cloud", "user-42"),
+            scoped_roost_writer_seed_filename("selfhost-1", "user-42")
+        );
+    }
+
+    #[test]
+    fn client_intent_helpers_match_ts_golden_vectors_byte_for_byte() {
+        let raw = include_str!(
+            "../../../lody-core/tests/fixtures/e2ee-intent-normalization-vectors.json"
+        );
+        let parsed: Value = serde_json::from_str(raw).expect("parse TS golden vectors");
+
+        for tc in parsed["turnCases"].as_array().expect("turnCases") {
+            let name = tc["name"].as_str().unwrap_or("");
+            if tc.get("derivedFrom").is_some() || tc.get("scheduleRun").is_some() {
+                continue;
+            }
+            let expected = tc["canonicalContent"].as_str().expect("canonicalContent");
+            let expected_hex = tc["digestHex"].as_str().expect("digestHex");
+            let actual = turn_execution_content(&tc["inputConfig"])
+                .unwrap_or_else(|e| panic!("client turn_execution_content failed for {name}: {e}"));
+            assert_eq!(actual, expected, "client turn JSON mismatch for {name}");
+            assert_eq!(
+                hex::encode(Sha256::digest(actual.as_bytes())),
+                expected_hex,
+                "client turn SHA-256 mismatch for {name}"
+            );
+        }
+
+        for pc in parsed["permissionCases"]
+            .as_array()
+            .expect("permissionCases")
+        {
+            let name = pc["name"].as_str().unwrap_or("");
+            let binding = permission_prompt_binding(&pc["item"]);
+            if let Some(expected_json) = pc["canonicalContent"].as_str() {
+                let b = binding.unwrap_or_else(|e| panic!("client binding failed for {name}: {e}"));
+                assert_eq!(b, pc["expectedBinding"], "binding mismatch for {name}");
+                let actual = permission_response_content(&pc["outcome"], &b)
+                    .unwrap_or_else(|e| panic!("client response failed for {name}: {e}"));
+                assert_eq!(
+                    actual, expected_json,
+                    "client perm JSON mismatch for {name}"
+                );
+                assert_eq!(
+                    hex::encode(Sha256::digest(actual.as_bytes())),
+                    pc["digestHex"].as_str().expect("digestHex"),
+                    "client perm SHA-256 mismatch for {name}"
+                );
+            } else {
+                assert!(binding.is_err(), "expected binding rejection for {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_load_or_create_seed_converges_atomically_with_strict_unix_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "lody-roost-seed-race-{}",
+            hex::encode(crate::util::random_bytes::<8>().unwrap())
+        ));
+        let nested = dir.join("scoped");
+        let path = nested.join(scoped_roost_writer_seed_filename("lody-cloud", "u-race"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = std::sync::Arc::clone(&barrier);
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                load_or_create_seed(&p).expect("atomic load_or_create_seed")
+            }));
+        }
+        let seeds: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for s in &seeds[1..] {
+            assert_eq!(
+                *s, seeds[0],
+                "all racing creators must observe winning seed"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "zero leftover temp files after atomic hard_link race"
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

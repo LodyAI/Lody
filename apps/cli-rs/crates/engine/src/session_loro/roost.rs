@@ -268,12 +268,14 @@ fn build_lody_message_envelope(business_id: &str, segment_id: &str, content: &Va
     })
 }
 
+/// Recursively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
+/// Legitimate data keys `"constructor"` / `"prototype"` are permitted on payloads and only
+/// blocked on state-patch traversal segments (`PatchSegment::Key`).
 fn has_unsafe_proto_keys(value: &Value) -> bool {
     match value {
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            matches!(k.as_str(), "__proto__" | "constructor" | "prototype")
-                || has_unsafe_proto_keys(v)
-        }),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.as_str() == "__proto__" || has_unsafe_proto_keys(v)),
         Value::Array(arr) => arr.iter().any(has_unsafe_proto_keys),
         _ => false,
     }

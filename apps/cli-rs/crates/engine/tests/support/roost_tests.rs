@@ -1626,3 +1626,40 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
             .all(|p| p["path"] != json!([{ "key": "id" }]))
     );
 }
+
+#[test]
+fn engine_roost_proto_guard_allows_constructor_and_prototype_payloads_while_blocking_dunder_proto()
+{
+    let valid_payload = json!({
+        "rawInput": {
+            "constructor": "Widget",
+            "prototype": { "render": true }
+        }
+    });
+    assert!(!has_unsafe_proto_keys(&valid_payload));
+
+    let bad_payload: Value =
+        serde_json::from_str(r#"{"rawInput":{"__proto__":{"polluted":true}}}"#).expect("json");
+    assert!(has_unsafe_proto_keys(&bad_payload));
+
+    // PatchSegment::Key must still reject "constructor", "prototype", and "__proto__"
+    let base = json!({ "items": [{ "rawInput": { "constructor": "Widget" } }] });
+    let patch_constructor = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": "0123456789abcdef0123456789abcdef",
+        "patches": [{
+            "kind": "set",
+            "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawInput" }, { "key": "constructor" }],
+            "contentJson": "\"Hijacked\""
+        }]
+    });
+    assert!(
+        apply_roost_message_state(
+            &base,
+            "0123456789abcdef0123456789abcdef",
+            &patch_constructor
+        )
+        .is_err()
+    );
+}

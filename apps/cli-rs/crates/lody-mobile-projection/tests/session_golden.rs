@@ -241,6 +241,7 @@ fn roost_turn_with_owner(
         sealed,
         sealed_hash: None,
         body_verified: true,
+        hash_verified: true,
         content,
     }
 }

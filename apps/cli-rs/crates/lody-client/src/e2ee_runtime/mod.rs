@@ -150,6 +150,7 @@ fn is_usable_content_grant(
 pub(super) type E2eeEventSink = Arc<dyn Fn(E2eeState) + Send + Sync>;
 pub(super) type E2eeEventSinkV2 = Arc<dyn Fn(E2eeStateV2) + Send + Sync>;
 pub(super) type E2eeRuntimeEventSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>;
+pub(super) type PreLogoutHook = Arc<dyn Fn() + Send + Sync>;
 /// Workspace-scoped factory producing an optional blind [`E2eeBackend`] transport.
 pub type BlindE2eeBackendFactory =
     Arc<dyn Fn(&WorkspaceId) -> Option<Arc<dyn E2eeBackend>> + Send + Sync>;
@@ -172,6 +173,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) event_sink: RwLock<Option<E2eeEventSink>>,
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
     pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
+    pub(super) pre_logout_hook: RwLock<Option<PreLogoutHook>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: WorkspaceModePins,
     pub(super) workspaces: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
@@ -184,6 +186,8 @@ pub struct LoroE2eeRuntimeEngine {
     pending_member_joins: AsyncMutex<BTreeMap<String, custody::PersistedPendingJoin>>,
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
+    pub(super) seed_lock: AsyncMutex<()>,
+    pub(super) last_bound_account_id: RwLock<Option<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
@@ -229,6 +233,7 @@ impl LoroE2eeRuntimeEngine {
             event_sink: RwLock::new(None),
             event_sink_v2: RwLock::new(None),
             runtime_event_sink: RwLock::new(None),
+            pre_logout_hook: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
             workspaces: RwLock::new(BTreeMap::new()),
@@ -240,6 +245,8 @@ impl LoroE2eeRuntimeEngine {
             pending_member_joins: AsyncMutex::new(BTreeMap::new()),
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
+            seed_lock: AsyncMutex::new(()),
+            last_bound_account_id: RwLock::new(None),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
@@ -491,6 +498,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     fn attach_runtime_event_sink(&self, sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {
         *self.runtime_event_sink.write() = Some(sink);
+    }
+
+    fn attach_pre_logout_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.pre_logout_hook.write() = Some(hook);
     }
 
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
@@ -901,14 +912,33 @@ mod tests {
         );
         let locked_events: Arc<std::sync::Mutex<Vec<WorkspaceId>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pre_logout_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pre_logout_hook_counter = Arc::clone(&pre_logout_count);
+        engine.attach_pre_logout_hook(Arc::new(move || {
+            pre_logout_hook_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let seed_path = dir.join(intent::scoped_roost_writer_seed_filename(
+            ServerId::official_cloud().as_str(),
+            "u-logout-test",
+        ));
         let locked_sink = Arc::clone(&locked_events);
+        let seed_path_for_sink = seed_path.clone();
+        let pre_logout_for_sink = Arc::clone(&pre_logout_count);
         *engine.event_sink.write() = Some(Arc::new(move |ev| {
             if let E2eeState::Locked { workspace_id } = ev {
+                assert!(
+                    !seed_path_for_sink.exists(),
+                    "scoped roost_writer_seed MUST be deleted strictly before E2eeState::Locked fires"
+                );
+                assert!(
+                    pre_logout_for_sink.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                    "pre_logout_hook MUST execute strictly before E2eeState::Locked fires"
+                );
                 locked_sink.lock().expect("lock").push(workspace_id);
             }
         }));
 
-        let seed_path = dir.join("roost_writer_seed.bin");
         let first_seed = engine
             .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
             .await
@@ -933,11 +963,11 @@ mod tests {
             );
             assert!(
                 seed_path.exists(),
-                "lock reason '{non_logout_reason}' must preserve roost_writer_seed.bin"
+                "lock reason '{non_logout_reason}' must preserve scoped roost_writer_seed"
             );
         }
 
-        // Logout with empty workspaceId succeeds, removes `roost_writer_seed.bin`, and emits
+        // Logout with empty workspaceId succeeds, removes scoped seed, and emits
         // `E2eeState::Locked` for every mounted encrypted workspace.
         locked_events.lock().expect("lock").clear();
         let reply = engine
@@ -951,7 +981,7 @@ mod tests {
         assert!(matches!(reply, ClientReply::Json { .. }));
         assert!(
             !seed_path.exists(),
-            "logout lock must remove roost_writer_seed.bin"
+            "logout lock must remove scoped roost_writer_seed"
         );
         assert!(
             locked_events.lock().expect("lock").contains(&ws_enc),
@@ -977,7 +1007,7 @@ mod tests {
             .expect("sign_out lock succeeds on plaintext workspace");
         assert!(
             !seed_path.exists(),
-            "sign_out lock must remove roost_writer_seed.bin"
+            "sign_out lock must remove scoped roost_writer_seed"
         );
         assert!(
             locked_events.lock().expect("lock").contains(&ws_enc),
@@ -985,7 +1015,7 @@ mod tests {
         );
 
         // Logout targeting an encrypted workspace directly must emit `E2eeState::Locked` for BOTH
-        // the target and every mounted encrypted sibling AND delete `roost_writer_seed.bin`.
+        // the target and every mounted encrypted sibling AND delete scoped seed.
         let ws_enc_2 = WorkspaceId("ws-enc-logout-2".to_string());
         engine
             .verify_and_pin_mode(
@@ -1017,7 +1047,7 @@ mod tests {
         );
         assert!(
             !seed_path.exists(),
-            "encrypted-target logout must delete roost_writer_seed.bin"
+            "encrypted-target logout must delete scoped roost_writer_seed"
         );
         let emitted = locked_events.lock().expect("lock").clone();
         assert!(
@@ -1026,5 +1056,632 @@ mod tests {
         );
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn roost_writer_seed_isolation_fail_closed_and_pre_cleared_token_logout_ordering() {
+        use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+        use async_trait::async_trait;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile,
+            StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+        use loro_e2ee::{CustodyScope, E2eeStore as _, GroupLocalState, MemE2eeStore};
+        use loro_repo_client::{ClientOptions, FramedStreamTransport};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SwitchableBackend {
+            profile: ServerProfile,
+            current_user: RwLock<Option<String>>,
+        }
+        #[async_trait]
+        impl AuthAndAccessPort for SwitchableBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(self.current_user.read().clone().map(UserId))
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for SwitchableBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                _: &WorkspaceId,
+                _: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for SwitchableBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.profile
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct TokenBridge(RwLock<Option<String>>);
+        #[async_trait]
+        impl ClientHostBridge for TokenBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(self.0.read().clone())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lody-e2ee-seed-iso-{}",
+            hex::encode(crate::util::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_profile = |with_remote_url: bool| ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-seed-iso".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: with_remote_url.then(|| "https://streams.lody.ai".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+
+        // 1. Remote authenticated context with missing account_id MUST fail closed (REQ-E2EE-10)
+        let (c_io, s_io) = tokio::io::duplex(1024);
+        drop(s_io);
+        let remote_backend = Arc::new(SwitchableBackend {
+            profile: make_profile(true),
+            current_user: RwLock::new(None),
+        });
+        let remote_bridge = Arc::new(TokenBridge(RwLock::new(Some("tok-present".to_string()))));
+        let store = Arc::new(MemE2eeStore::default());
+        let engine = LoroE2eeRuntimeEngine::new(
+            RepoClient::new(
+                Box::new(FramedStreamTransport::new(c_io)),
+                ClientOptions::default(),
+            ),
+            Arc::clone(&remote_backend) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&remote_bridge) as Arc<dyn ClientHostBridge>,
+            Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(1_000)),
+        );
+        engine.set_legacy_ts_data_dir(&dir);
+
+        let unavail_err = engine
+            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .await
+            .expect_err("authenticated remote context missing account_id must fail closed");
+        assert!(
+            unavail_err
+                .message
+                .contains("roost_writer_seed_unavailable"),
+            "unexpected error: {}",
+            unavail_err.message
+        );
+
+        // 2. Cross-account isolation: user-alpha and user-beta get distinct files & distinct seeds
+        *remote_backend.current_user.write() = Some("user-alpha".to_string());
+        let seed_alpha = engine
+            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .await
+            .expect("seed alpha")["seedB64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *remote_backend.current_user.write() = Some("user-beta".to_string());
+        let seed_beta = engine
+            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .await
+            .expect("seed beta")["seedB64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(seed_alpha, seed_beta);
+
+        let srv = ServerId::official_cloud();
+        let path_alpha = dir.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "user-alpha",
+        ));
+        let path_beta = dir.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "user-beta",
+        ));
+        let legacy_path = dir.join("roost_writer_seed.bin");
+        let stray_tmp = dir.join("roost_writer_seed.stray.tmp");
+        std::fs::write(&legacy_path, [0x11u8; 32]).unwrap();
+        std::fs::write(&stray_tmp, [0x22u8; 32]).unwrap();
+        assert!(path_alpha.exists() && path_beta.exists());
+
+        // Seed custody record in MemE2eeStore so we verify REQ-E2EE-12 custody preservation
+        let ws_enc = WorkspaceId("ws-enc-iso".to_string());
+        let group_id = [0xccu8; 32];
+        let scope = CustodyScope {
+            server_id: srv.as_str().to_string(),
+            group_id,
+        };
+        let _saved = store
+            .save_atomic(
+                &scope,
+                None,
+                &GroupLocalState {
+                    rev: 1,
+                    upgrade_required: false,
+                    custody_blob: vec![1, 2, 3, 4],
+                    ledger_checkpoint_cbor: Vec::new(),
+                    member_id: Some("aa".repeat(16)),
+                    safety_flags: Default::default(),
+                },
+            )
+            .await
+            .expect("save custody");
+        engine
+            .verify_and_pin_mode(
+                &ws_enc,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: hex::encode(group_id),
+                },
+            )
+            .expect("pin encrypted ws");
+        drop(
+            engine
+                .resolve_runtime_for_command(&ws_enc, Some(group_id))
+                .await
+                .expect("mount encrypted runtime"),
+        );
+
+        // 3. Pre-cleared auth token scenario (REQ-E2EE-11):
+        // Host clears auth token & current_user_id BEFORE calling `e2ee.lock(logout)`!
+        // `last_bound_account_id` holds "user-beta", and `payload["accountId"]` carries "user-alpha".
+        *remote_backend.current_user.write() = None;
+        *remote_bridge.0.write() = None;
+
+        let pre_hook_ran = Arc::new(AtomicBool::new(false));
+        let pre_hook_flag = Arc::clone(&pre_hook_ran);
+        engine.attach_pre_logout_hook(Arc::new(move || {
+            pre_hook_flag.store(true, Ordering::SeqCst);
+        }));
+
+        let v2_locked_observed = Arc::new(AtomicBool::new(false));
+        let v2_flag = Arc::clone(&v2_locked_observed);
+        let p_alpha_sink = path_alpha.clone();
+        let p_beta_sink = path_beta.clone();
+        let p_legacy_sink = legacy_path.clone();
+        let p_tmp_sink = stray_tmp.clone();
+        let pre_flag_sink = Arc::clone(&pre_hook_ran);
+        *engine.event_sink_v2.write() = Some(Arc::new(move |ev| {
+            if matches!(ev, E2eeStateV2::Locked { .. }) {
+                assert!(
+                    pre_flag_sink.load(Ordering::SeqCst),
+                    "pre_logout_hook must finish before E2eeStateV2::Locked"
+                );
+                assert!(
+                    !p_alpha_sink.exists(),
+                    "payload accountId seed deleted before Locked"
+                );
+                assert!(
+                    !p_beta_sink.exists(),
+                    "last_bound_account_id seed deleted before Locked"
+                );
+                assert!(!p_legacy_sink.exists(), "legacy seed deleted before Locked");
+                assert!(!p_tmp_sink.exists(), "stray tmp deleted before Locked");
+                v2_flag.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        engine
+            .execute_e2ee_command(
+                &WorkspaceId(String::new()),
+                "lock",
+                json!({ "reason": "logout", "accountId": "user-alpha" }),
+            )
+            .await
+            .expect("logout with pre-cleared token succeeds");
+
+        assert!(v2_locked_observed.load(Ordering::SeqCst));
+        assert!(!path_alpha.exists());
+        assert!(!path_beta.exists());
+        assert!(!legacy_path.exists());
+        assert!(!stray_tmp.exists());
+        // REQ-E2EE-12: E2EE custody in store MUST survive logout intact!
+        let preserved = store
+            .load(&scope)
+            .await
+            .expect("load custody")
+            .expect("custody must NOT be deleted on logout");
+        assert_eq!(preserved.custody_blob, vec![1, 2, 3, 4]);
+
+        // 4. Pure local unauthenticated mode uses independent `"anonymous"` scope (REQ-E2EE-10)
+        let (c_io2, s_io2) = tokio::io::duplex(1024);
+        drop(s_io2);
+        let local_backend = Arc::new(SwitchableBackend {
+            profile: make_profile(false),
+            current_user: RwLock::new(None),
+        });
+        let local_bridge = Arc::new(TokenBridge(RwLock::new(None)));
+        let local_engine = LoroE2eeRuntimeEngine::new(
+            RepoClient::new(
+                Box::new(FramedStreamTransport::new(c_io2)),
+                ClientOptions::default(),
+            ),
+            local_backend,
+            local_bridge,
+            Arc::new(MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(2_000)),
+        );
+        local_engine.set_legacy_ts_data_dir(&dir);
+        let anon_seed = local_engine
+            .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+            .await
+            .expect("pure local anonymous seed")["seedB64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!anon_seed.is_empty());
+        let anon_path = dir.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "anonymous",
+        ));
+        assert!(anon_path.exists());
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn sign_rpc_intent_strips_both_camel_and_snake_e2ee_intent_keys() {
+        use crate::KekCustodyPort;
+        use async_trait::async_trait;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ExecutionIntentSubject,
+            ExecutionIntentV2, IntentKind, ServerId, ServerProfile, StreamsTokenPort,
+            WellKnownDiscoveryDoc, canonical_intent_digest,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+        use loro_e2ee::clock::OsCryptoRng;
+        use loro_e2ee::custody;
+        use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+        use loro_e2ee::loro_e2ee_core::pq_sig::derive_device_p384_key;
+        use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{
+            NodeDeviceKind, NodeDeviceSecrets,
+        };
+        use loro_e2ee::{
+            CustodyContainer, CustodyScope, E2eeStore as _, GroupLocalState, KekCustody as _,
+            LedgerCheckpointPayload, MemE2eeStore,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use zeroize::Zeroizing;
+
+        struct StaticBackend(ServerProfile);
+        #[async_trait]
+        impl AuthAndAccessPort for StaticBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(Some(UserId("u-rpc-intent".to_string())))
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for StaticBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                _: &WorkspaceId,
+                _: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for StaticBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.0
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        #[derive(Default)]
+        struct MemKek(parking_lot::Mutex<BTreeMap<(String, String), Vec<u8>>>);
+        #[async_trait]
+        impl KekCustodyPort for MemKek {
+            async fn load_kek(&self, ns: &str, id: &str) -> PortResult<Option<Vec<u8>>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .get(&(ns.to_string(), id.to_string()))
+                    .cloned())
+            }
+            async fn store_kek(&self, ns: &str, id: &str, data: &[u8]) -> PortResult<()> {
+                self.0
+                    .lock()
+                    .insert((ns.to_string(), id.to_string()), data.to_vec());
+                Ok(())
+            }
+            async fn delete_kek(&self, ns: &str, id: &str) -> PortResult<()> {
+                self.0.lock().remove(&(ns.to_string(), id.to_string()));
+                Ok(())
+            }
+            async fn wrap_kek(&self, ns: &str, id: &str, pt: &[u8]) -> PortResult<Option<Vec<u8>>> {
+                let mut out = vec![0x5Au8];
+                out.extend_from_slice(pt);
+                self.0
+                    .lock()
+                    .insert((ns.to_string(), id.to_string()), out.clone());
+                Ok(Some(out))
+            }
+            async fn unwrap_kek(
+                &self,
+                ns: &str,
+                id: &str,
+                ct: &[u8],
+            ) -> PortResult<Option<Vec<u8>>> {
+                if self
+                    .0
+                    .lock()
+                    .get(&(ns.to_string(), id.to_string()))
+                    .map(Vec::as_slice)
+                    != Some(ct)
+                    || ct.first() != Some(&0x5Au8)
+                {
+                    return Err(PortError::new(PortErrorKind::Forbidden, "kek mismatch"));
+                }
+                Ok(Some(ct[1..].to_vec()))
+            }
+        }
+        struct KekBridge(Arc<MemKek>);
+        #[async_trait]
+        impl ClientHostBridge for KekBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+            fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-rpc-intent".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let (c_io, s_io) = tokio::io::duplex(1024);
+        drop(s_io);
+        let store = Arc::new(MemE2eeStore::default());
+        let kek = Arc::new(MemKek::default());
+        let engine = LoroE2eeRuntimeEngine::new(
+            RepoClient::new(
+                Box::new(FramedStreamTransport::new(c_io)),
+                ClientOptions::default(),
+            ),
+            Arc::new(StaticBackend(profile)),
+            Arc::new(KekBridge(kek)),
+            Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(1_000)),
+        );
+
+        let ws = WorkspaceId("ws-rpc-sign".to_string());
+        let genesis = [0x21u8; 32];
+        let head = [0x34u8; 32];
+        let scope = CustodyScope {
+            server_id: ServerId::official_cloud().as_str().to_string(),
+            group_id: genesis,
+        };
+        engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: hex::encode(genesis),
+                },
+            )
+            .expect("pin encrypted ws");
+        let _rt = engine
+            .resolve_runtime_for_command(&ws, Some(genesis))
+            .await
+            .expect("mount runtime");
+        if let Some(WorkspaceE2eeSlot::Encrypted(slot)) = engine.workspaces.write().get_mut(&ws) {
+            slot.unlocked = true;
+        }
+
+        let mut rng = OsCryptoRng;
+        let secrets = NodeDeviceSecrets {
+            transport_seed: [0x11; 32],
+            encryption_seed: [0x22; 32],
+            signature_seed: [0x33; 32],
+        };
+        let proto = ProtocolProfile::LODY_V1;
+        let dek = Zeroizing::new([0x77u8; 32]);
+        let (ident, enc_dev) = custody::seal_device_secrets(
+            &dek,
+            &genesis,
+            NodeDeviceKind::Personal,
+            &secrets,
+            &proto,
+            &mut rng,
+        )
+        .expect("seal device secrets");
+        let enc_cred = custody::seal_device_credential(
+            &dek,
+            &genesis,
+            &ident.device_id,
+            &[0x88u8; 32],
+            &mut rng,
+        )
+        .expect("seal cred");
+        let key_id = custody::scoped_kek_key_id(DEFAULT_KEK_ID, &scope);
+        let kek_aad = loro_e2ee::custody_kek_aad(&scope, &ident.device_id).expect("aad");
+        let wrapped_dek = engine
+            .kek_adapter(&ws, "lody-host-kek")
+            .wrap_kek(&key_id, &kek_aad, &dek)
+            .await
+            .expect("wrap dek");
+        let container = CustodyContainer {
+            version: 1,
+            wiped: false,
+            key_id,
+            wrapped_dek,
+            device_id: ident.device_id,
+            member_id: [0x99u8; 16],
+            user_id: [0x44u8; 32],
+            encrypted_device_blob: enc_dev,
+            installed_epochs: Vec::new(),
+            encrypted_credential_blob: Some(enc_cred),
+        };
+        let ckpt = LedgerCheckpointPayload {
+            genesis,
+            head,
+            length: 5,
+            state_digest: [0x55u8; 32],
+            retained_state_v7: Vec::new(),
+        };
+        let _saved = store
+            .save_atomic(
+                &scope,
+                None,
+                &GroupLocalState {
+                    rev: 1,
+                    upgrade_required: false,
+                    custody_blob: container.encode().expect("encode container"),
+                    ledger_checkpoint_cbor: ckpt.encode().expect("encode ckpt"),
+                    member_id: Some(hex::encode([0x99u8; 16])),
+                    safety_flags: Default::default(),
+                },
+            )
+            .await
+            .expect("save custody");
+
+        let clean_params = json!({
+            "sessionId": "sess-1",
+            "title": "Renamed Session"
+        });
+        let camel_params = json!({
+            "sessionId": "sess-1",
+            "title": "Renamed Session",
+            "e2eeIntent": "stale-camel"
+        });
+        let snake_params = json!({
+            "sessionId": "sess-1",
+            "title": "Renamed Session",
+            "e2ee_intent": "stale-snake"
+        });
+        let both_params = json!({
+            "sessionId": "sess-1",
+            "title": "Renamed Session",
+            "e2eeIntent": "stale-camel",
+            "e2ee_intent": "stale-snake"
+        });
+
+        // Verify write-lane RPC signs over clean params after stripping BOTH `e2eeIntent` and `e2ee_intent`
+        let method = "session/fork";
+        let expected_digest = canonical_intent_digest(&json!({
+            "v": 1,
+            "method": method,
+            "params": clean_params,
+        }))
+        .expect("digest");
+        let p384 = derive_device_p384_key(&secrets.signature_seed, &proto);
+        let signing_pk = p384.public_key();
+
+        for (label, params) in [
+            ("clean", &clean_params),
+            ("camel", &camel_params),
+            ("snake", &snake_params),
+            ("both", &both_params),
+        ] {
+            let b64 = engine
+                .sign_rpc_intent(&ws, "m-target", "req-99", method, params)
+                .await
+                .unwrap_or_else(|e| panic!("sign_rpc_intent({label}) failed: {e}"))
+                .expect("write-lane method must produce intent");
+            let record = ExecutionIntentV2::decode_base64url(&b64).expect("decode v2");
+            let subject = ExecutionIntentSubject {
+                kind: IntentKind::MemberMessage,
+                genesis,
+                workspace_id: ws.0.clone(),
+                target_machine_id: "m-target".to_string(),
+                scope: "sess-1".to_string(),
+                message_id: "req-99".to_string(),
+                content_digest: expected_digest,
+                ledger_position: 4,
+                ledger_head: head,
+            };
+            subject
+                .verify_signature(signing_pk, &record.signature)
+                .unwrap_or_else(|e| {
+                    panic!("ExecutionIntentSubject::verify_signature({label}) failed: {e}")
+                });
+        }
     }
 }

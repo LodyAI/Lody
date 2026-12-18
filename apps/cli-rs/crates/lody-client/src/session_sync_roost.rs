@@ -146,6 +146,7 @@ pub(crate) fn collect_roost_paging_seeds(
     let opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex: None,
+        ..Default::default()
     };
     let mut superseded = HashSet::new();
     let mut business_ids = HashSet::new();
@@ -635,6 +636,7 @@ pub(crate) async fn read_visible_roost_page(
     let classify_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex: None,
+        ..Default::default()
     };
 
     let mut cursor = before;
@@ -1137,6 +1139,7 @@ mod tests {
                 "next_seq": 1,
                 "sealed": true,
                 "body_verified": true,
+                "hash_verified": true,
                 "content": {
                     "lodyHistory": {
                         "version": "1",
@@ -1165,6 +1168,7 @@ mod tests {
                     "next_seq": 1,
                     "sealed": true,
                     "body_verified": true,
+                    "hash_verified": true,
                     "content": {
                         "lodyHistory": {
                             "version": "1",
@@ -1201,6 +1205,7 @@ mod tests {
             "next_seq": 1,
             "sealed": true,
             "body_verified": true,
+            "hash_verified": true,
             "content": {
                 "lodyHistory": {
                     "version": "1",
