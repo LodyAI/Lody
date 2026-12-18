@@ -95,6 +95,7 @@ import { useTodayEditor } from './editor/today-editor-context';
 import { TodayEditorContext } from './editor/today-editor-context';
 import { TodayEditorController, todayImageFiles } from './editor/today-editor-controller';
 import { pickTodayImageFiles } from './today-image-assets';
+import { reportTodayCopy } from './today-copy-toast';
 
 /** A drag that carries files whose type is an image (names are unknown until drop). */
 const hasDraggedImageFiles = (data: DataTransfer | null) =>
@@ -477,6 +478,17 @@ export function TodayView(props: {
     if (!controller) return;
     controller.onMovedLink = (link) =>
       toast.info(t('today.movedHint', 'This note moved to {{date}}', { date: link.date }));
+  }, [controller, t]);
+  useEffect(() => {
+    if (!controller) return;
+    controller.copyLabels = {
+      image: (alt) =>
+        t('today.copy.image', 'Image: {{alt}}', {
+          alt: alt?.trim() || t('today.copy.imageFallback', 'Image'),
+        }),
+      open: t('today.copy.open', '(Open in Lody)'),
+    };
+    controller.onCopyStatus = (status) => reportTodayCopy(status, t, controller);
   }, [controller, t]);
   const viewingMember =
     userId && userId !== self ? (members.find((member) => member.userId === userId) ?? null) : null;
@@ -1068,6 +1080,17 @@ function TodayNodeMenu(props: {
         >
           {t('common.copy', 'Copy')}
         </Menu.Item>
+        {controller.selectionHasImages() ? (
+          <Menu.Item
+            icon={<ImageOff size={16} />}
+            onClick={() => {
+              controller.copySelection({ images: false });
+              props.onClose(false);
+            }}
+          >
+            {t('today.copy.withoutImages', 'Copy without images')}
+          </Menu.Item>
+        ) : null}
         <Menu.Item
           icon={<Trash2 size={16} />}
           tone="destructive"

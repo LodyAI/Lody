@@ -243,11 +243,13 @@ export function parseTodayPaste(input: string): TodayFragment[] {
 /**
  * The Markdown body lines of one node, without its list marker (§5 export):
  * code as a fence, tables as stored GFM, images as `![alt](url)` after the text.
- * `imageUrl` maps an image to the address written for it.
+ * `imageUrl` maps an image to the address written for it; `imageLine`, when
+ * given, writes the whole image line instead (the clipboard's link line).
  */
 export function todayNodeMarkdownLines(
   node: { text: string; block?: TodayNodeBlock; image?: TodayImageRef },
-  imageUrl?: (image: TodayImageRef) => string
+  imageUrl?: (image: TodayImageRef) => string,
+  imageLine?: (image: TodayImageRef) => string
 ): string[] {
   const lines: string[] = [];
   if (node.block?.kind === 'code' && node.block.lang === 'math') {
@@ -262,7 +264,9 @@ export function todayNodeMarkdownLines(
   } else if (node.text) {
     lines.push(...node.text.split('\n'));
   }
-  if (node.image && imageUrl) {
+  if (node.image && imageLine) {
+    lines.push(imageLine(node.image));
+  } else if (node.image && imageUrl) {
     lines.push(`![${(node.image.alt ?? '').replace(/[[\]]/g, '')}](${imageUrl(node.image)})`);
   }
   return lines;

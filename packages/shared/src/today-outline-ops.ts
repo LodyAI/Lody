@@ -342,14 +342,15 @@ function hydrateFragments(
 /**
  * Serialize outline fragments to clean Markdown (2-space indent, `- ` bullets, `- [ ]`/`- [x]`).
  * Code blocks and tables are written as Markdown blocks under their bullet, and
- * images as `![alt](url)` when `imageUrl` gives them an address
- * (.agents/docs/today-rich-nodes.md §5).
+ * images as `![alt](url)` when `imageUrl` gives them an address, or as the
+ * line `imageLine` writes (.agents/docs/today-rich-nodes.md §5).
  */
 export function serializeTodayOutlineMarkdown(
   fragments: readonly TodayFragment[],
   formatMention: TodayMentionDisplay,
   depth = 0,
-  imageUrl?: (image: TodayImageRef) => string
+  imageUrl?: (image: TodayImageRef) => string,
+  imageLine?: (image: TodayImageRef) => string
 ): string {
   return fragments
     .map((fragment) => {
@@ -360,7 +361,8 @@ export function serializeTodayOutlineMarkdown(
           ...fragment,
           text: fragment.block ? fragment.text : renderTodayRichText(fragment, formatMention),
         },
-        imageUrl
+        imageUrl,
+        imageLine
       );
       // A block is its fenced code or table at the node's indent, without a
       // bullet, so the parser nests it under the list item above it again.
@@ -371,7 +373,8 @@ export function serializeTodayOutlineMarkdown(
         fragment.children,
         formatMention,
         depth + 1,
-        imageUrl
+        imageUrl,
+        imageLine
       );
       return children ? `${line}\n${children}` : line;
     })
