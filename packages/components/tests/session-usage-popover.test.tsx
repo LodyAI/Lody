@@ -381,7 +381,7 @@ describe('SessionUsagePopover', () => {
     }
   });
 
-  it('renders dual 5h & Weekly remaining rings in desktop-strip mode for new chats and Ctx + 5h + Weekly in sessions', async () => {
+  it('renders dual 5h & Weekly used rings in desktop-strip mode, consistent with Ctx, for new chats and Ctx + 5h + Weekly in sessions', async () => {
     const dualLimits: MachineRateLimits = {
       [getRateLimitEntryKey('claude', 'claude')]: {
         limitId: 'claude',
@@ -394,7 +394,7 @@ describe('SessionUsagePopover', () => {
       },
     };
 
-    // New chat (no context): explicit 5h + Weekly remaining rings.
+    // New chat (no context): explicit 5h + Weekly used rings.
     await renderUsage({
       agentType: 'claude',
       rateLimits: dualLimits,
@@ -402,8 +402,8 @@ describe('SessionUsagePopover', () => {
       displayMode: 'desktop-strip',
     });
     expect(container.querySelector('[data-usage-pill="context"]')).toBeNull();
-    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h64%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly78%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h36%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly22%');
 
     // Existing session: Ctx + 5h + Weekly side by side.
     await renderUsage({
@@ -414,8 +414,8 @@ describe('SessionUsagePopover', () => {
       displayMode: 'desktop-strip',
     });
     expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx34%');
-    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h64%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly78%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h36%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly22%');
   });
 
   it('labels Gemini 5-hour and Weekly windows cleanly and omits missing windows in desktop-strip mode', async () => {
@@ -437,8 +437,8 @@ describe('SessionUsagePopover', () => {
       showRateLimitWithoutContext: true,
       displayMode: 'desktop-strip',
     });
-    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h95%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly92%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h5%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly8%');
 
     await act(async () => {
       container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -466,7 +466,7 @@ describe('SessionUsagePopover', () => {
       displayMode: 'desktop-strip',
     });
     expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly8%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly92%');
     expect(container.querySelector('[data-usage-pill="weekly"]')?.getAttribute('data-usage-tone')).toBe('critical');
   });
 });

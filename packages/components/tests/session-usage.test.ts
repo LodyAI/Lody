@@ -6,7 +6,7 @@ import {
   formatRateLimitWindowShortLabel,
   getAgentRateLimitWindows,
   getContextWindowUsageData,
-  getQuotaRemainingTone,
+  getQuotaUsedTone,
   resolveAgentQuotaSummary,
   resolveAgentRateLimitForModel,
   type MachineRateLimits,
@@ -215,12 +215,13 @@ describe('session usage', () => {
     ).toBe(true);
   });
 
-  it('resolves remaining 5h and weekly quota summaries with warning/critical tones and Gemini preference', () => {
-    expect(getQuotaRemainingTone(78)).toBe('normal');
-    expect(getQuotaRemainingTone(24.9)).toBe('warning');
-    expect(getQuotaRemainingTone(14)).toBe('warning');
-    expect(getQuotaRemainingTone(9.9)).toBe('critical');
-    expect(getQuotaRemainingTone(0)).toBe('critical');
+  it('resolves used 5h and weekly quota summaries whose tones escalate as usage grows, with Gemini preference', () => {
+    expect(getQuotaUsedTone(22)).toBe('normal');
+    expect(getQuotaUsedTone(75)).toBe('normal');
+    expect(getQuotaUsedTone(75.1)).toBe('warning');
+    expect(getQuotaUsedTone(86)).toBe('warning');
+    expect(getQuotaUsedTone(90.1)).toBe('critical');
+    expect(getQuotaUsedTone(100)).toBe('critical');
 
     const codexSummary = resolveAgentQuotaSummary({
       agentType: 'codex',
@@ -237,8 +238,8 @@ describe('session usage', () => {
     expect(codexSummary).toMatchObject({
       planName: 'ChatGPT Pro',
       isGemini: false,
-      fiveHour: { remainingPercent: 28, tone: 'normal' },
-      weekly: { remainingPercent: 14, tone: 'warning' },
+      fiveHour: { usedPercent: 72, tone: 'normal' },
+      weekly: { usedPercent: 86, tone: 'warning' },
     });
 
     const geminiSummary = resolveAgentQuotaSummary({
@@ -258,8 +259,8 @@ describe('session usage', () => {
     });
     expect(geminiSummary).toMatchObject({
       isGemini: true,
-      fiveHour: { label: 'Gemini Models', remainingPercent: 95, tone: 'normal' },
-      weekly: { label: 'Gemini Models', remainingPercent: 92, tone: 'normal' },
+      fiveHour: { label: 'Gemini Models', usedPercent: 5, tone: 'normal' },
+      weekly: { label: 'Gemini Models', usedPercent: 8, tone: 'normal' },
     });
 
     const weeklyOnlySummary = resolveAgentQuotaSummary({
@@ -272,6 +273,6 @@ describe('session usage', () => {
       },
     });
     expect(weeklyOnlySummary?.fiveHour).toBeNull();
-    expect(weeklyOnlySummary?.weekly).toMatchObject({ remainingPercent: 8, tone: 'critical' });
+    expect(weeklyOnlySummary?.weekly).toMatchObject({ usedPercent: 92, tone: 'critical' });
   });
 });

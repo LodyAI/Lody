@@ -394,7 +394,7 @@ function AgentOptionItem({
     weekly || selected || reserveCheckSlot ? (
       <span {...stylex.props(styles.agentRowEnd)}>
         {weekly ? (
-          <AgentWeeklyQuotaChip remainingPercent={weekly.remainingPercent} tone={weekly.tone} />
+          <AgentWeeklyQuotaChip usedPercent={weekly.usedPercent} tone={weekly.tone} />
         ) : null}
         {reserveCheckSlot || selected ? (
           <span {...stylex.props(styles.agentCheckSlot)}>

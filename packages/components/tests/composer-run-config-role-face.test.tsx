@@ -412,7 +412,7 @@ describe('DesktopRunConfigMenu role face', () => {
     expect(actualSelection?.dataset.machineId).toBe(second.machineId);
   });
 
-  it('displays weekly remaining quota percentages and tones on desktop Harness agent rows', async () => {
+  it('displays weekly used quota percentages and tones on desktop Harness agent rows', async () => {
     const claudeCfg: AgentConfigMeta = {
       id: 'cfg-claude' as AgentConfigId,
       machineId,
@@ -494,11 +494,11 @@ describe('DesktopRunConfigMenu role face', () => {
       const claudeRow = options.find((el) => el.dataset.agentConfigId === claudeCfg.id)!;
       const codexRow = options.find((el) => el.dataset.agentConfigId === codexCfg.id)!;
 
-      expect(claudeRow.querySelector('[data-quota-tone]')?.textContent).toBe('78%');
+      expect(claudeRow.querySelector('[data-quota-tone]')?.textContent).toBe('22%');
       expect(claudeRow.querySelector('[data-quota-tone]')?.getAttribute('data-quota-tone')).toBe(
         'normal'
       );
-      expect(codexRow.querySelector('[data-quota-tone]')?.textContent).toBe('14%');
+      expect(codexRow.querySelector('[data-quota-tone]')?.textContent).toBe('86%');
       expect(codexRow.querySelector('[data-quota-tone]')?.getAttribute('data-quota-tone')).toBe(
         'warning'
       );
