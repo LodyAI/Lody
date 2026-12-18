@@ -29,6 +29,12 @@ the current conversation are highlighted, so they are easier to find.
 
 <SessionFilesPreview locale="en" />
 
+In ordinary workspaces, a connected Rust host lets you browse your own machine remotely by default.
+Compatible clients load folders and changes one page at a time and fetch text as you open it.
+Other workspace members with access to the request stream can see paths and search terms.
+The host encrypts replies for your device. To disable these v3 reads, set
+`LODY_CODE_COLLAB_V3_STREAMS_READ=0` and restart the host.
+
 Click a text file to open an in-session file preview. Long lines wrap automatically, which makes
 logs, generated files, and compact source files easier to read in the preview pane.
 

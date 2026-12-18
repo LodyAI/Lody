@@ -315,7 +315,7 @@ struct ReplySink {
     clock: Arc<VirtualClock>,
     meta: Arc<NoopSyncPort>,
     registration: Mutex<Vec<Value>>,
-    legacy: AtomicBool,
+    snapshot_error: Mutex<Option<(StatusCode, Value)>>,
     authorization: Mutex<Vec<Value>>,
     verdict: Mutex<(StatusCode, Value)>,
     raw_replies: Mutex<Vec<Vec<u8>>>,
@@ -338,7 +338,7 @@ async fn build_test_harness(
         clock: Arc::new(VirtualClock::new(1_800_000_000_000)),
         meta: Arc::new(NoopSyncPort::default()),
         registration: Mutex::new(Vec::new()),
-        legacy: AtomicBool::new(false),
+        snapshot_error: Mutex::new(None),
         authorization: Mutex::new(Vec::new()),
         verdict: Mutex::new((StatusCode::FORBIDDEN, Value::Null)),
         raw_replies: Mutex::new(Vec::new()),
@@ -347,10 +347,11 @@ async fn build_test_harness(
     let app = Router::new()
         .route("/api/mutation", post(|State(st): State<Arc<ReplySink>>, axum::Json(body): axum::Json<Value>| async move {
             st.registration.lock().push(body.clone());
-            if st.legacy.load(Ordering::SeqCst) && body["args"].get("codeCollabV3StreamsContext").is_some() {
-                return axum::Json(json!({"status":"error","errorMessage":"ArgumentValidationError: extra field codeCollabV3StreamsContext"}));
+            if body["args"].get("codeCollabV3StreamsContext").is_some()
+                && let Some((status, reply)) = st.snapshot_error.lock().clone() {
+                return (status, axum::Json(reply));
             }
-            axum::Json(json!({"status":"success","value":{"success":true,"existing":true,"sharedWithTeam":false}}))
+            (StatusCode::OK, axum::Json(json!({"status":"success","value":{"success":true,"existing":true,"sharedWithTeam":false}})))
         }))
         .route("/api/rpc/authorize-session-read", post(|State(st): State<Arc<ReplySink>>, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
             st.authorization.lock().push(body);
@@ -1869,6 +1870,111 @@ fn replay_window_survives_grant_reset_and_rejects_overflow() {
 }
 
 #[tokio::test]
+async fn only_confirmed_legacy_workspaces_retry_registration_without_discovery() {
+    let auth = Arc::new(MockStreamsAuth {
+        guest_pubkey: [7; 32],
+        owner_pubkey: [9; 32],
+        verify_calls: AtomicUsize::new(0),
+        revoked_guest: AtomicBool::new(false),
+        last_intent_digest: Mutex::new(None),
+    });
+    let (coord, _link, sink, _rx, server) = build_test_harness(
+        Some(Arc::new(MockCodeCollabRpc::new(HOST_INSTANCE))),
+        Some(auth),
+        false,
+    )
+    .await;
+    let failed = StatusCode::from_u16(560).unwrap();
+    let legacy = json!({"status":"error","errorMessage":"Server Error","errorData":{"code":"workspace_mode_unclassified"}});
+    for (status, body, compatible) in [
+        (failed, legacy.clone(), true),
+        (StatusCode::OK, legacy.clone(), true),
+        (StatusCode::UNAUTHORIZED, legacy.clone(), false),
+        (StatusCode::FORBIDDEN, legacy.clone(), false),
+        (StatusCode::TOO_MANY_REQUESTS, legacy, false),
+        (
+            failed,
+            json!({"status":"error","errorData":{"code":"e2ee_control_only"}}),
+            false,
+        ),
+        (
+            failed,
+            json!({"status":"error","errorData":{"code":"workspace_mode_unsupported"}}),
+            false,
+        ),
+        (
+            failed,
+            json!({"status":"error","errorMessage":"Unauthorized"}),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            json!({"status":"error","errorMessage":"ownerChanged"}),
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"status":"error","errorMessage":"Unauthorized"}),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            json!({"status":"error","errorMessage":"workspace_mode_unclassified"}),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            json!({"status":"error","errorMessage":"Server Error"}),
+            false,
+        ),
+    ] {
+        // Each case starts with a valid registration. Neither a refusal nor
+        // legacy success can leave discovery admitted for a previous session.
+        *sink.snapshot_error.lock() = None;
+        coord
+            .upsert_machine_registration_with_reload("ws_test")
+            .await
+            .unwrap();
+        assert!(
+            coord
+                .registration
+                .streams_read_contexts
+                .lock()
+                .contains_key("ws_test")
+        );
+        sink.registration.lock().clear();
+        *sink.snapshot_error.lock() = Some((status, body.clone()));
+        let result = coord
+            .upsert_machine_registration_with_reload("ws_test")
+            .await;
+        assert_eq!(result.is_ok(), compatible, "{status}: {body} {result:?}");
+        assert!(
+            !coord
+                .registration
+                .streams_read_contexts
+                .lock()
+                .contains_key("ws_test")
+        );
+        let requests = sink.registration.lock();
+        assert_eq!(requests.len(), if compatible { 2 } else { 1 });
+        assert!(
+            requests[0]["args"]
+                .get("codeCollabV3StreamsContext")
+                .is_some()
+        );
+        if compatible {
+            let mut without_snapshot = requests[0].clone();
+            without_snapshot["args"]
+                .as_object_mut()
+                .unwrap()
+                .remove("codeCollabV3StreamsContext");
+            assert_eq!(requests[1], without_snapshot);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_deadline() {
     let rpc = Arc::new(MockCodeCollabRpc::new(HOST_INSTANCE));
     let (mut coord, link, sink, _rx, server) =
@@ -1949,7 +2055,10 @@ async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_
 
     query("unregistered").await;
     assert_eq!(response("unregistered")["code"], "permission_denied");
-    sink.legacy.store(true, Ordering::SeqCst);
+    *sink.snapshot_error.lock() = Some((
+        StatusCode::OK,
+        json!({"status":"error","errorMessage":"ArgumentValidationError: extra field codeCollabV3StreamsContext"}),
+    ));
     coord
         .upsert_machine_registration_with_reload("ws_test")
         .await
@@ -1969,7 +2078,7 @@ async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_
     query("legacy").await;
     assert_eq!(response("legacy")["code"], "permission_denied");
 
-    sink.legacy.store(false, Ordering::SeqCst);
+    *sink.snapshot_error.lock() = None;
     coord
         .upsert_machine_registration_with_reload("ws_test")
         .await

@@ -2,7 +2,8 @@ use super::CloudCoordinator;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::StreamBackoff;
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
+    ConvexAsyncClient, LoroStreamsAuthToken, RegistrationCompatibility,
+    discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
@@ -259,17 +260,8 @@ impl CloudCoordinator {
                     }
                     return Ok(());
                 }
-                // Convex may return a validation error as a failed mutation in
-                // HTTP 200. Try the old args once, never retry transport, auth
-                // or rate-limit failures here. A fallback cannot enable reads.
-                Err(err)
-                    if !err.disposition.is_auth_revoked()
-                        && err.source.is_none()
-                        && matches!(
-                            err.code,
-                            lody_ports::ErrorCode::InvalidInput
-                                | lody_ports::ErrorCode::UpstreamUnavailable
-                        ) => {}
+                // A successful legacy registration never enables v3 reads.
+                Err(err) if RegistrationCompatibility::from_error(&err).is_some() => {}
                 Err(err) => return Err(err),
             }
         }
