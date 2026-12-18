@@ -109,6 +109,7 @@ import {
   parseLodyExtensionMessage,
   resolveAuthoritativeSessionTitle,
 } from './drivers/extensions/lody-extensions';
+import { parseSorbetPromptCacheMeta } from './sorbet-prompt-cache';
 import {
   negotiateWireDriverOnStream,
   type ProtocolVersionCacheStore,
@@ -1916,7 +1917,11 @@ export class AgentClient {
         return;
       }
       case 'usage': {
-        if (event.promptCache) this.latestPromptCacheObservation = event.promptCache;
+        // Vendor cache facts (Sorbet's `_meta.sorbet.promptCache`) ride the same
+        // notification but are not part of the extension contract; extract them
+        // here where vendor namespaces are known, not inside the neutral codecs.
+        const promptCache = parseSorbetPromptCacheMeta(params);
+        if (promptCache) this.latestPromptCacheObservation = promptCache;
         this.options.onUsageUpdate?.(event.update, event.accountingId);
         return;
       }

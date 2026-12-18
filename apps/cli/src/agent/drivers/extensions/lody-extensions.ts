@@ -206,12 +206,7 @@ const UsageScopeIdSchema = z.string().min(1).max(MAX_USAGE_SCOPE_ID_LENGTH);
 
 export type LodyExtensionEvent =
   | { readonly type: 'subagent'; readonly event: LodySubagentEvent }
-  | {
-      readonly type: 'usage';
-      readonly update: SessionUsageUpdate;
-      readonly accountingId?: string;
-      readonly promptCache?: import('@lody/shared').SessionPromptCacheObservation;
-    }
+  | { readonly type: 'usage'; readonly update: SessionUsageUpdate; readonly accountingId?: string }
   | { readonly type: 'rateLimits'; readonly snapshot: RateLimitsSnapshot }
   | {
       readonly type: 'sessionActivity';
@@ -245,31 +240,6 @@ function parseUsageScopeId(params: Record<string, unknown>): string | null {
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * Sorbet's usage metadata (`_meta.sorbet.promptCache`, versioned by the agent).
- * Lenient: any malformed or missing piece degrades to no observation rather
- * than dropping the usage update itself.
- */
-const SorbetPromptCacheSchema = z.object({
-  retention: z.enum(['none', 'short', 'long']).optional(),
-  ttlMs: z.number().positive().optional(),
-  warm: z.boolean(),
-  lastSettledAtUnixMs: z.number().positive().optional(),
-  expiresAtUnixMs: z.number().positive().optional(),
-  compactedSince: z.boolean(),
-});
-
-export function parseSorbetPromptCacheMeta(
-  params: Record<string, unknown>
-): import('@lody/shared').SessionPromptCacheObservation | null {
-  const meta = isPlainRecord(params._meta) ? params._meta : undefined;
-  const sorbet = meta && isPlainRecord(meta.sorbet) ? meta.sorbet : undefined;
-  const raw = sorbet && isPlainRecord(sorbet.promptCache) ? sorbet.promptCache : undefined;
-  if (!raw) return null;
-  const parsed = SorbetPromptCacheSchema.safeParse(raw);
-  return parsed.success ? parsed.data : null;
-}
-
 export function parseLodyExtensionMessage(args: {
   method: string;
   params: Record<string, unknown>;
@@ -284,11 +254,9 @@ export function parseLodyExtensionMessage(args: {
   if (method === LODY_EXTENSION_METHODS.sessionUsageUpdate) {
     const update = SessionUsageUpdateSchema.parse(args.params);
     const scopeId = parseUsageScopeId(args.params);
-    const promptCache = parseSorbetPromptCacheMeta(args.params);
     return {
       type: 'usage',
       update,
-      ...(promptCache ? { promptCache } : {}),
       ...(scopeId
         ? { accountingId: `${update.sessionId}:scope:${encodeURIComponent(scopeId)}` }
         : {}),
