@@ -49,7 +49,7 @@ import type { FileWorkspaceProvider } from '@/lib/file-workspace-provider';
 import { Button } from '@/ui';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import {
-  createFileIconComponent,
+  useFileIconFactory,
   createFolderIconComponent,
   DefaultFileIcon,
   DefaultFolderIcon,
@@ -208,6 +208,7 @@ const buildLocalFileRefreshToken = (session: SessionMeta): string => {
 
 const fileTreeToTreeData = (
   items: FileTreeItem[],
+  createFileIconComponent: ReturnType<typeof useFileIconFactory>,
   onFileOpen: (filePath: string) => void,
   onLazyDirectoryOpen?: (directoryId: string) => void
 ): TreeDataItem[] => {
@@ -624,10 +625,11 @@ function FileTreeBody({
   const { t } = useTranslation();
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const changedFilePathSet = useChangedFilePathSet(changedFilePaths);
+  const createFileIconComponent = useFileIconFactory();
   const fileTreeData = useMemo(() => {
     const marked = changedFilePathSet ? markFileTreeModified(items, changedFilePathSet) : items;
-    return fileTreeToTreeData(marked, handleOpenFile, onLazyDirectoryOpen);
-  }, [changedFilePathSet, items, handleOpenFile, onLazyDirectoryOpen]);
+    return fileTreeToTreeData(marked, createFileIconComponent, handleOpenFile, onLazyDirectoryOpen);
+  }, [changedFilePathSet, items, createFileIconComponent, handleOpenFile, onLazyDirectoryOpen]);
 
   if (branch === 'loading') {
     return <FileTreeSkeletonSurface />;
