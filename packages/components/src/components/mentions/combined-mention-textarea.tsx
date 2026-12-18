@@ -1203,7 +1203,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       if (!resetOnEmpty) return;
       if (prevValue !== '' && value === '') {
         setInternalMentions([]);
-        setHasLiveMentionSnapshot(false);
+        setHasLiveMentionSnapshot(true);
         handleMentionValuesChange([]);
         onExternalMentionsChange?.([]);
         onMentionRangesChange?.([]);

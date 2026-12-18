@@ -1393,6 +1393,9 @@ export const SessionChatInputArea = memo(
           setSessionMentionRanges(session.id, next);
           setDraftMentionRevision((revision) => revision + 1);
         }
+        if (next.length === 0) {
+          setPersistedMentionRanges((current) => (current.length === 0 ? current : []));
+        }
       },
       [session.id, submissionPending]
     );
