@@ -762,3 +762,440 @@ async fn assert_roost_write_allowed_fails_closed_when_machine_metadata_missing()
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_or_clears() {
+    use crate::rpc::turns::{SaveExtras, plan_mq_mutation};
+    use lody_mobile_projection::ManageMessageQueueParams;
+
+    let base_mq = vec![json!({
+        "id": "q-1",
+        "task": "old task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "old task",
+            "inputBlocks": [{ "type": "text", "text": "old task" }],
+            "agentRoleId": "role-old",
+            "agentRoleRevision": 4,
+            "agentRoleSnapshot": {
+                "id": "role-old",
+                "revision": 4,
+                "name": "Old Role",
+                "emoji": "🤖"
+            }
+        }
+    })];
+    let root = json!({ "mq": base_mq });
+    let extras = SaveExtras::default();
+
+    let params_clear: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-1",
+        "userId": "u-1",
+        "text": "updated task",
+        "agentRoleId": { "value": null }
+    }))
+    .expect("parse clear save params");
+    let (ops_clear, _, _, _) =
+        plan_mq_mutation(&params_clear, &extras, &base_mq, 1_000, &root).expect("clear role save");
+    let cleared_cfg = &ops_clear[1]["value"];
+    assert_eq!(cleared_cfg["agentRoleId"], Value::Null);
+    assert!(cleared_cfg.get("agentRoleRevision").is_none());
+    assert!(cleared_cfg.get("agentRoleSnapshot").is_none());
+
+    let params_change: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-1",
+        "userId": "u-1",
+        "text": "updated task",
+        "agentRoleId": "role-new"
+    }))
+    .expect("parse change save params");
+    let (ops_change, _, _, _) = plan_mq_mutation(&params_change, &extras, &base_mq, 1_000, &root)
+        .expect("change role save");
+    let changed_cfg = &ops_change[1]["value"];
+    assert_eq!(changed_cfg["agentRoleId"], json!("role-new"));
+    assert!(changed_cfg.get("agentRoleRevision").is_none());
+    assert!(changed_cfg.get("agentRoleSnapshot").is_none());
+
+    let params_same: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-1",
+        "userId": "u-1",
+        "text": "updated task",
+        "agentRoleId": "role-old"
+    }))
+    .expect("parse same save params");
+    let (ops_same, _, _, _) =
+        plan_mq_mutation(&params_same, &extras, &base_mq, 1_000, &root).expect("same role save");
+    let same_cfg = &ops_same[1]["value"];
+    assert_eq!(same_cfg["agentRoleId"], json!("role-old"));
+    assert_eq!(same_cfg["agentRoleRevision"], json!(4));
+    assert_eq!(same_cfg["agentRoleSnapshot"]["id"], json!("role-old"));
+
+    // C2-1b, C4-10, C4-11: retained attachments strip optional null keys, configOptionValues
+    // strips "$cid", orphan revision/snapshot cleared when agentRoleId is already null,
+    // and js_trim preserves U+0085 NEL while clearing U+FEFF BOM.
+    let dirty_mq = vec![json!({
+        "id": "q-dirty",
+        "task": "dirty task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "dirty task",
+            "agentRoleId": null,
+            "agentRoleRevision": 9,
+            "agentRoleSnapshot": { "id": "orphan", "revision": 9, "name": "Orphan", "emoji": "!" },
+            "configOptionValues": { "$cid": "loro:cid:1" },
+            "inputBlocks": [
+                { "type": "text", "text": "dirty task" },
+                {
+                    "type": "image",
+                    "imageId": "img-ret",
+                    "mimeType": "image/png",
+                    "sizeBytes": 128,
+                    "fileName": null,
+                    "width": null,
+                    "height": null,
+                    "machineId": null
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-ret",
+                    "fileName": "a.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 0,
+                    "sha256": "abc",
+                    "textPreview": false,
+                    "transport": "r2",
+                    "uploadedAt": 1_700_000_000,
+                    "machineId": null,
+                    "sourcePath": null
+                }
+            ]
+        }
+    })];
+    let dirty_root = json!({ "mq": dirty_mq });
+    let params_keep: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-dirty",
+        "userId": "u-1",
+        "text": "updated dirty task"
+    }))
+    .expect("parse dirty save");
+    let (ops_dirty, _, _, _) =
+        plan_mq_mutation(&params_keep, &extras, &dirty_mq, 1_000, &dirty_root).expect("dirty save");
+    let clean_cfg = &ops_dirty[1]["value"];
+    assert!(
+        clean_cfg.get("configOptionValues").is_none(),
+        "$cid-only configOptionValues omitted"
+    );
+    assert!(
+        clean_cfg.get("agentRoleRevision").is_none(),
+        "orphan revision cleared when role is null"
+    );
+    assert!(
+        clean_cfg.get("agentRoleSnapshot").is_none(),
+        "orphan snapshot cleared when role is null"
+    );
+    let blocks = clean_cfg["inputBlocks"].as_array().unwrap();
+    let ret_img = blocks.iter().find(|b| b["type"] == "image").unwrap();
+    for k in ["fileName", "width", "height", "machineId"] {
+        assert!(ret_img.get(k).is_none(), "retained image null {k} stripped");
+    }
+    let ret_file = blocks.iter().find(|b| b["type"] == "file").unwrap();
+    for k in ["machineId", "sourcePath"] {
+        assert!(ret_file.get(k).is_none(), "retained file null {k} stripped");
+    }
+
+    let params_nel: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-dirty",
+        "userId": "u-1",
+        "text": "nel role",
+        "agentRoleId": "\u{0085}"
+    }))
+    .expect("parse nel role");
+    let (ops_nel, _, _, _) =
+        plan_mq_mutation(&params_nel, &extras, &dirty_mq, 1_000, &dirty_root).expect("nel save");
+    assert_eq!(ops_nel[1]["value"]["agentRoleId"], json!("\u{0085}"));
+
+    let params_bom: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-dirty",
+        "userId": "u-1",
+        "text": "bom role",
+        "agentRoleId": "\u{FEFF}"
+    }))
+    .expect("parse bom role");
+    let (ops_bom, _, _, _) =
+        plan_mq_mutation(&params_bom, &extras, &dirty_mq, 1_000, &dirty_root).expect("bom save");
+    assert_eq!(ops_bom[1]["value"]["agentRoleId"], Value::Null);
+
+    // P1-4: plan_mq_mutation(Save) MUST enforce combined 8-image / 8-file / 16-total caps across
+    // retained + newly added attachments AND reject invalid newly added attachments.
+    let make_img = |id: &str| {
+        json!({
+            "type": "image",
+            "imageId": id,
+            "mimeType": "image/png",
+            "sizeBytes": 128
+        })
+    };
+    let make_file = |id: &str| {
+        json!({
+            "type": "file",
+            "fileId": id,
+            "fileName": format!("{id}.txt"),
+            "mimeType": "text/plain",
+            "sizeBytes": 64,
+            "sha256": "abc",
+            "textPreview": true,
+            "transport": "r2",
+            "uploadedAt": 1_700_000_000
+        })
+    };
+    let retained_5_imgs: Vec<Value> = (0..5).map(|i| make_img(&format!("ret-img-{i}"))).collect();
+    let cap_mq = vec![json!({
+        "id": "q-cap",
+        "task": "cap task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "cap task",
+            "inputBlocks": retained_5_imgs
+        }
+    })];
+    let cap_root = json!({ "mq": cap_mq });
+    let retained_ids_5: Vec<String> = (0..5).map(|i| format!("original:{i}")).collect();
+    let save_extras_5: SaveExtras =
+        serde_json::from_value(json!({ "retainedIds": retained_ids_5 })).expect("parse SaveExtras");
+
+    // 5 retained + 4 added = 9 images -> MUST fail with attachment_limit!
+    let add_4_imgs: Vec<Value> = (0..4).map(|i| make_img(&format!("add-img-{i}"))).collect();
+    let params_9_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-cap",
+        "userId": "u-1",
+        "text": "too many images",
+        "attachmentBlocks": add_4_imgs
+    }))
+    .expect("parse 9 imgs");
+    let err_9_imgs = plan_mq_mutation(&params_9_imgs, &save_extras_5, &cap_mq, 1_000, &cap_root)
+        .expect_err("5 retained + 4 added = 9 images must be rejected");
+    assert_eq!(err_9_imgs.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_9_imgs.message, "attachment_limit");
+
+    // 5 retained + 3 added = 8 images -> MUST succeed!
+    let add_3_imgs: Vec<Value> = (0..3).map(|i| make_img(&format!("add-img-{i}"))).collect();
+    let params_8_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-cap",
+        "userId": "u-1",
+        "text": "exact cap images",
+        "attachmentBlocks": add_3_imgs
+    }))
+    .expect("parse 8 imgs");
+    let (ops_8_imgs, _, _, _) =
+        plan_mq_mutation(&params_8_imgs, &save_extras_5, &cap_mq, 1_000, &cap_root)
+            .expect("5 retained + 3 added = 8 images must succeed");
+    assert_eq!(
+        ops_8_imgs[1]["value"]["inputBlocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count(),
+        8
+    );
+
+    // 5 retained files + 4 added files = 9 files -> MUST fail with attachment_limit!
+    let retained_5_files: Vec<Value> = (0..5)
+        .map(|i| make_file(&format!("ret-file-{i}")))
+        .collect();
+    let file_cap_mq = vec![json!({
+        "id": "q-fcap",
+        "task": "file cap",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "file cap",
+            "inputBlocks": retained_5_files
+        }
+    })];
+    let file_cap_root = json!({ "mq": file_cap_mq });
+    let add_4_files: Vec<Value> = (0..4)
+        .map(|i| make_file(&format!("add-file-{i}")))
+        .collect();
+    let params_9_files: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-fcap",
+        "userId": "u-1",
+        "text": "too many files",
+        "attachmentBlocks": add_4_files
+    }))
+    .expect("parse 9 files");
+    let err_9_files = plan_mq_mutation(
+        &params_9_files,
+        &save_extras_5,
+        &file_cap_mq,
+        1_000,
+        &file_cap_root,
+    )
+    .expect_err("5 retained + 4 added = 9 files must be rejected");
+    assert_eq!(err_9_files.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_9_files.message, "attachment_limit");
+
+    // Counterexample A via plan_mq_mutation(Save): newly added image with width: 0 MUST fail!
+    let params_bad_width: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-cap",
+        "userId": "u-1",
+        "text": "Look at screenshot",
+        "attachmentBlocks": [{
+            "type": "image",
+            "imageId": "img-w0",
+            "mimeType": "image/png",
+            "sizeBytes": 128,
+            "width": 0,
+            "height": 0
+        }]
+    }))
+    .expect("parse bad width");
+    let err_bad_width = plan_mq_mutation(&params_bad_width, &extras, &cap_mq, 1_000, &cap_root)
+        .expect_err("width: 0 image must be rejected on Save");
+    assert_eq!(err_bad_width.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_bad_width.message, "invalid_attachment");
+
+    // Round-5 P1: retained desktop `local_attachment` blocks MUST count toward the 8-image and
+    // 8-file caps in `plan_mq_mutation(Save)` (matching `SessionInputBlocksSchema:417-420`).
+    let retained_5_local_imgs: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/local-img-{i}.png"),
+                "kind": "image",
+                "fileName": format!("local-img-{i}.png"),
+                "mimeType": "image/png",
+                "sizeBytes": 128
+            })
+        })
+        .collect();
+    let local_img_mq = vec![json!({
+        "id": "q-local-img",
+        "task": "local img task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "local img task",
+            "inputBlocks": retained_5_local_imgs
+        }
+    })];
+    let local_img_root = json!({ "mq": local_img_mq });
+    let params_local_9_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-local-img",
+        "userId": "u-1",
+        "text": "5 local imgs + 4 added imgs",
+        "attachmentBlocks": add_4_imgs
+    }))
+    .expect("parse local 9 imgs");
+    let err_local_9 = plan_mq_mutation(
+        &params_local_9_imgs,
+        &save_extras_5,
+        &local_img_mq,
+        1_000,
+        &local_img_root,
+    )
+    .expect_err("5 retained local_attachment(image) + 4 added image = 9 must fail");
+    assert_eq!(err_local_9.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_local_9.message, "attachment_limit");
+
+    let params_local_8_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-local-img",
+        "userId": "u-1",
+        "text": "5 local imgs + 3 added imgs",
+        "attachmentBlocks": add_3_imgs
+    }))
+    .expect("parse local 8 imgs");
+    plan_mq_mutation(
+        &params_local_8_imgs,
+        &save_extras_5,
+        &local_img_mq,
+        1_000,
+        &local_img_root,
+    )
+    .expect("5 retained local_attachment(image) + 3 added image = 8 must succeed");
+
+    let retained_5_local_files: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/local-file-{i}.txt"),
+                "kind": "file",
+                "fileName": format!("local-file-{i}.txt"),
+                "mimeType": "text/plain",
+                "sizeBytes": 64
+            })
+        })
+        .collect();
+    let local_file_mq = vec![json!({
+        "id": "q-local-file",
+        "task": "local file task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "local file task",
+            "inputBlocks": retained_5_local_files
+        }
+    })];
+    let local_file_root = json!({ "mq": local_file_mq });
+    let params_local_9_files: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-local-file",
+        "userId": "u-1",
+        "text": "5 local files + 4 added files",
+        "attachmentBlocks": add_4_files
+    }))
+    .expect("parse local 9 files");
+    let err_local_9_files = plan_mq_mutation(
+        &params_local_9_files,
+        &save_extras_5,
+        &local_file_mq,
+        1_000,
+        &local_file_root,
+    )
+    .expect_err("5 retained local_attachment(file) + 4 added file = 9 must fail");
+    assert_eq!(err_local_9_files.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_local_9_files.message, "attachment_limit");
+}

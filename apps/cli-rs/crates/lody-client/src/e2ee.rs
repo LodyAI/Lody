@@ -312,6 +312,11 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Registers a callback invoked on every E2EE state transition for unified `e2eeStateChanged` events.
     fn attach_runtime_event_sink(&self, _sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {}
 
+    /// Registers a synchronous pre-logout hook invoked during `logout`/`sign_out` strictly
+    /// before broadcasting `E2eeState::Locked` / `E2eeStateV2::Locked` / `E2eeStateEvent`
+    /// (used by `LodyClientRuntime` to halt session observers and purge decrypted caches).
+    fn attach_pre_logout_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
+
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(None)

@@ -1051,8 +1051,65 @@ pub fn append_message_quotes(
     (out, spans)
 }
 
-/// Normalizes attachment blocks from `attachmentBlocks` / `attachments` / `images` / `files`
-/// and enforces attachment structural & count limits.
+/// Enforces the 8-image / 8-file / 16-total attachment caps across combined attachment blocks
+/// (counting both uploaded `image`/`file` blocks and retained desktop `local_attachment` blocks,
+/// matching `SessionInputBlocksSchema` in `packages/shared/src/message-schemas.ts:417-420`).
+pub fn check_attachment_limits(attachments: &[Value]) -> Result<(), &'static str> {
+    let image_count = attachments
+        .iter()
+        .filter(|b| match b.get("type").and_then(Value::as_str) {
+            Some("image") => true,
+            Some("local_attachment") => b.get("kind").and_then(Value::as_str) == Some("image"),
+            _ => false,
+        })
+        .count();
+    let file_count = attachments
+        .iter()
+        .filter(|b| match b.get("type").and_then(Value::as_str) {
+            Some("file") => true,
+            Some("local_attachment") => b.get("kind").and_then(Value::as_str) == Some("file"),
+            _ => false,
+        })
+        .count();
+    if image_count > MAX_IMAGE_ATTACHMENTS
+        || file_count > MAX_FILE_ATTACHMENTS
+        || image_count.saturating_add(file_count) > MAX_TOTAL_ATTACHMENTS
+    {
+        return Err("attachment_limit");
+    }
+    Ok(())
+}
+
+/// Strips explicit JSON `null` values on optional keys of `"image"` and `"file"`
+/// attachment blocks while leaving all other block kinds untouched.
+pub fn strip_null_optional_attachment_keys(block: &mut Value) {
+    let Some(obj) = block.as_object_mut() else {
+        return;
+    };
+    let opt_keys: &[&str] = match obj.get("type").and_then(Value::as_str) {
+        Some("image") => &[
+            "fileName",
+            "width",
+            "height",
+            "machineId",
+            "transport",
+            "localImageId",
+            "encryption",
+            "storageSessionId",
+        ],
+        Some("file") => &["machineId", "sourcePath", "encryption", "storageSessionId"],
+        _ => return,
+    };
+    for key in opt_keys {
+        if obj.get(*key).is_some_and(Value::is_null) {
+            obj.remove(*key);
+        }
+    }
+}
+
+/// Normalizes attachment blocks from `attachmentBlocks` / `attachments` / `images` / `files`,
+/// stripping `null` optional keys and validating 100% in parity with `SessionInputBlocksSchema`
+/// (`roost_history_blocks::is_valid_session_image_block_l1` / `is_valid_session_file_block_l1`).
 pub fn normalize_and_validate_attachments(
     attachment_blocks: Option<&[Value]>,
     attachments: Option<&[Value]>,
@@ -1084,48 +1141,36 @@ pub fn normalize_and_validate_attachments(
         return Err("attachment_limit");
     }
 
-    let mut image_count = 0usize;
-    let mut file_count = 0usize;
-    for block in &combined {
+    for block in &mut combined {
+        let Some(kind) = block
+            .as_object()
+            .and_then(|o| o.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Err("invalid_attachment");
+        };
+        if !matches!(kind.as_str(), "image" | "file") {
+            return Err("invalid_attachment");
+        }
+        strip_null_optional_attachment_keys(block);
         let Some(obj) = block.as_object() else {
             return Err("invalid_attachment");
         };
-        let kind = obj.get("type").and_then(Value::as_str);
-        match kind {
-            Some("image") => {
-                image_count += 1;
-                if trimmed_non_empty(obj.get("imageId")).is_none() {
-                    return Err("invalid_attachment");
-                }
+        if kind == "image" {
+            if crate::js_text::js_trimmed_non_empty(obj.get("imageId")).is_none()
+                || !crate::roost_history_blocks::is_valid_session_image_block_l1(obj)
+            {
+                return Err("invalid_attachment");
             }
-            Some("file") => {
-                file_count += 1;
-                if trimmed_non_empty(obj.get("fileId")).is_none() {
-                    return Err("invalid_attachment");
-                }
-            }
-            _ => return Err("invalid_attachment"),
-        }
-        if trimmed_non_empty(obj.get("mimeType")).is_none() {
-            return Err("invalid_attachment");
-        }
-        let valid_size = obj
-            .get("sizeBytes")
-            .and_then(|v| {
-                v.as_u64().or_else(|| {
-                    v.as_f64()
-                        .filter(|f| *f > 0.0 && f.fract() == 0.0)
-                        .map(|f| f as u64)
-                })
-            })
-            .is_some_and(|s| s > 0);
-        if !valid_size {
+        } else if crate::js_text::js_trimmed_non_empty(obj.get("fileId")).is_none()
+            || crate::js_text::js_trimmed_non_empty(obj.get("mimeType")).is_none()
+            || !crate::roost_history_blocks::is_valid_session_file_block_l1(obj)
+        {
             return Err("invalid_attachment");
         }
     }
-    if image_count > MAX_IMAGE_ATTACHMENTS || file_count > MAX_FILE_ATTACHMENTS {
-        return Err("attachment_limit");
-    }
+    check_attachment_limits(&combined)?;
     Ok(combined)
 }
 
@@ -1502,26 +1547,14 @@ pub fn build_replacement_input(
     }
     let validated_added = normalize_and_validate_attachments(Some(added), None, None, None)?;
     let mut attachments = Vec::new();
-    for (idx, blk) in original_blocks.into_iter().enumerate() {
+    for (idx, mut blk) in original_blocks.into_iter().enumerate() {
         if seen_retained.contains(format!("original:{idx}").as_str()) {
+            strip_null_optional_attachment_keys(&mut blk);
             attachments.push(blk);
         }
     }
     attachments.extend(validated_added);
-    if attachments.len() > MAX_TOTAL_ATTACHMENTS {
-        return Err("attachment_limit");
-    }
-    let image_count = attachments
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
-        .count();
-    let file_count = attachments
-        .iter()
-        .filter(|b| b.get("type").and_then(Value::as_str) == Some("file"))
-        .count();
-    if image_count > MAX_IMAGE_ATTACHMENTS || file_count > MAX_FILE_ATTACHMENTS {
-        return Err("attachment_limit");
-    }
+    check_attachment_limits(&attachments)?;
 
     let (composed_text, composed_spans) = append_message_quotes(text.trim(), Vec::new(), quotes);
     if composed_text.is_empty() && attachments.is_empty() {
@@ -1947,5 +1980,280 @@ mod tests {
             Some(QuotaReason::WorkspacePaymentRequired)
         );
         assert_eq!(check_turn_quota_reason(None, Some(999)), None);
+    }
+
+    #[test]
+    fn normalize_and_validate_attachments_strips_optional_nulls_and_rejects_unknown_keys() {
+        let blocks = vec![
+            json!({
+                "type": "image",
+                "imageId": "img-1",
+                "mimeType": "image/png",
+                "sizeBytes": 1024,
+                "fileName": null,
+                "width": null,
+                "height": null,
+                "machineId": null,
+            }),
+            json!({
+                "type": "file",
+                "fileId": "file-1",
+                "fileName": "report.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 512,
+                "sha256": "deadbeef",
+                "textPreview": true,
+                "transport": "r2",
+                "uploadedAt": 1_700_000_000,
+                "machineId": null,
+            }),
+        ];
+        let normalized =
+            normalize_and_validate_attachments(Some(&blocks), None, None, None).expect("valid");
+        assert_eq!(normalized.len(), 2);
+        let img = normalized[0].as_object().expect("img obj");
+        for key in ["fileName", "width", "height", "machineId"] {
+            assert!(
+                !img.contains_key(key),
+                "image null key {key} must be stripped"
+            );
+        }
+        let file = normalized[1].as_object().expect("file obj");
+        assert!(!file.contains_key("machineId"));
+        assert_eq!(file.get("fileName"), Some(&json!("report.txt")));
+
+        let bad_image = vec![json!({
+            "type": "image",
+            "imageId": "img-2",
+            "mimeType": "image/png",
+            "sizeBytes": 64,
+            "unknownExtraKey": true,
+        })];
+        assert_eq!(
+            normalize_and_validate_attachments(Some(&bad_image), None, None, None),
+            Err("invalid_attachment")
+        );
+
+        let bad_file = vec![json!({
+            "type": "file",
+            "fileId": "file-2",
+            "fileName": "a.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 64,
+            "unexpected": "x",
+        })];
+        assert_eq!(
+            normalize_and_validate_attachments(Some(&bad_file), None, None, None),
+            Err("invalid_attachment")
+        );
+
+        // C2-8 / C4-9: 0-byte file accepted, 0-byte image rejected, 1e20 & over-cap rejected,
+        // NEL accepted / BOM rejected on IDs, optional null keys stripped.
+        let zero_byte_file = vec![json!({
+            "type": "file",
+            "fileId": "\u{0085}f0",
+            "fileName": "empty.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 0,
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "textPreview": false,
+            "transport": "r2",
+            "uploadedAt": 1_700_000_000,
+            "sourcePath": null,
+            "encryption": null,
+            "storageSessionId": null,
+        })];
+        let norm_zero = normalize_and_validate_attachments(Some(&zero_byte_file), None, None, None)
+            .expect("0-byte file must be accepted");
+        assert!(norm_zero[0].get("sourcePath").is_none());
+        assert!(norm_zero[0].get("encryption").is_none());
+        assert!(norm_zero[0].get("storageSessionId").is_none());
+
+        // P1-4 Counterexample A: parity with SessionInputBlocksSchema — reject width:0/neg/float,
+        // non-allowlisted image MIME, invalid local image/file, missing required file fields,
+        // traversal sourcePath, and malformed encryption.
+        for rejected_block in [
+            json!({ "type": "image", "imageId": "i0", "mimeType": "image/png", "sizeBytes": 0 }),
+            json!({ "type": "image", "imageId": "i-big", "mimeType": "image/png", "sizeBytes": 5 * 1024 * 1024 + 1 }),
+            json!({ "type": "image", "imageId": "i-w0", "mimeType": "image/png", "sizeBytes": 128, "width": 0, "height": 100 }),
+            json!({ "type": "image", "imageId": "i-hneg", "mimeType": "image/png", "sizeBytes": 128, "width": 100, "height": -1 }),
+            json!({ "type": "image", "imageId": "i-wflt", "mimeType": "image/png", "sizeBytes": 128, "width": 12.5 }),
+            json!({ "type": "image", "imageId": "i-heic", "mimeType": "image/heic", "sizeBytes": 128 }),
+            json!({ "type": "image", "imageId": "i-svg", "mimeType": "image/svg+xml", "sizeBytes": 128 }),
+            json!({ "type": "image", "imageId": "550e8400-e29b-41d4-a716-446655440000", "mimeType": "image/png", "sizeBytes": 128, "transport": "local" }),
+            json!({ "type": "image", "imageId": "not-a-uuid", "localImageId": "not-a-uuid", "machineId": "m-1", "mimeType": "image/png", "sizeBytes": 128, "transport": "local" }),
+            json!({ "type": "image", "imageId": "i-enc-bad", "mimeType": "image/png", "sizeBytes": 128, "encryption": { "v": 2 } }),
+            json!({ "type": "file", "fileId": "f-missing-fields", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": 64 }),
+            json!({ "type": "file", "fileId": "f-local-null-mid", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": 64, "sha256": "aa", "textPreview": true, "transport": "local", "machineId": null, "uploadedAt": 1 }),
+            json!({ "type": "file", "fileId": "f-traversal", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": 64, "sha256": "aa", "textPreview": true, "transport": "r2", "sourcePath": "../etc/passwd", "uploadedAt": 1 }),
+            json!({ "type": "file", "fileId": "f-enc-bad", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": 64, "sha256": "aa", "textPreview": true, "transport": "r2", "uploadedAt": 1, "encryption": { "v": 1, "kind": "image" } }),
+            json!({ "type": "file", "fileId": "f-big", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": 100 * 1024 * 1024 + 1, "sha256": "aa", "textPreview": false, "transport": "r2", "uploadedAt": 1 }),
+            json!({ "type": "file", "fileId": "f-sci", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": 1e20, "sha256": "aa", "textPreview": false, "transport": "r2", "uploadedAt": 1 }),
+            json!({ "type": "file", "fileId": "f-unsafe", "fileName": "a.txt", "mimeType": "text/plain", "sizeBytes": (1u64 << 53), "sha256": "aa", "textPreview": false, "transport": "r2", "uploadedAt": 1 }),
+            json!({ "type": "image", "imageId": "\u{FEFF}", "mimeType": "image/png", "sizeBytes": 10 }),
+        ] {
+            assert_eq!(
+                normalize_and_validate_attachments(
+                    Some(std::slice::from_ref(&rejected_block)),
+                    None,
+                    None,
+                    None
+                ),
+                Err("invalid_attachment"),
+                "must reject invalid block: {rejected_block}"
+            );
+        }
+
+        // Valid local image + valid local file with safe relative sourcePath MUST succeed.
+        let valid_locals = vec![
+            json!({
+                "type": "image",
+                "imageId": "550e8400-e29b-41d4-a716-446655440000",
+                "localImageId": "550e8400-e29b-41d4-a716-446655440000",
+                "machineId": "m-1",
+                "transport": "local",
+                "mimeType": "image/webp",
+                "sizeBytes": 256,
+                "width": 640,
+                "height": 480
+            }),
+            json!({
+                "type": "file",
+                "fileId": "f-local-ok",
+                "fileName": "src/main.rs",
+                "mimeType": "text/plain",
+                "sizeBytes": 100,
+                "sha256": "abc123",
+                "textPreview": true,
+                "sourcePath": "src/main.rs",
+                "transport": "local",
+                "machineId": "m-1",
+                "uploadedAt": 1_700_000_001
+            }),
+        ];
+        assert_eq!(
+            normalize_and_validate_attachments(Some(&valid_locals), None, None, None)
+                .expect("valid local attachments")
+                .len(),
+            2
+        );
+
+        // C4-10: build_replacement_input strips null optional keys on retained image/file blocks.
+        let edit_turn = json!({
+            "id": "u-edit",
+            "role": "user",
+            "items": [
+                {
+                    "type": "image",
+                    "imageId": "img-old",
+                    "mimeType": "image/png",
+                    "sizeBytes": 128,
+                    "fileName": null,
+                    "width": null,
+                    "height": null,
+                    "machineId": null,
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-old",
+                    "fileName": "old.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 0,
+                    "sha256": "abc",
+                    "textPreview": false,
+                    "transport": "r2",
+                    "uploadedAt": 1_700_000_000,
+                    "machineId": null,
+                    "sourcePath": null,
+                }
+            ],
+            "inputConfig": { "cliType": "builtin", "agentType": "claude-code", "prompt": "old" }
+        });
+        let cfg = build_replacement_input(
+            &edit_turn,
+            "new prompt",
+            &["original:0".to_string(), "original:1".to_string()],
+            &[],
+            &[],
+        )
+        .expect("build_replacement_input");
+        let blocks = cfg["inputBlocks"].as_array().unwrap();
+        let ret_img = blocks.iter().find(|b| b["type"] == "image").unwrap();
+        for k in ["fileName", "width", "height", "machineId"] {
+            assert!(
+                ret_img.get(k).is_none(),
+                "retained image null {k} must be stripped"
+            );
+        }
+        let ret_file = blocks.iter().find(|b| b["type"] == "file").unwrap();
+        for k in ["machineId", "sourcePath"] {
+            assert!(
+                ret_file.get(k).is_none(),
+                "retained file null {k} must be stripped"
+            );
+        }
+
+        // Round-5 P1: check_attachment_limits MUST count retained `local_attachment` blocks by
+        // `kind` (`"image"` / `"file"`), matching `SessionInputBlocksSchema:417-420`.
+        let local_img = |i: usize| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/img-{i}.png"),
+                "kind": "image",
+                "fileName": format!("img-{i}.png"),
+                "mimeType": "image/png",
+                "sizeBytes": 128
+            })
+        };
+        let local_file = |i: usize| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": format!("/tmp/doc-{i}.txt"),
+                "kind": "file",
+                "fileName": format!("doc-{i}.txt"),
+                "mimeType": "text/plain",
+                "sizeBytes": 64
+            })
+        };
+        let mut mixed_9_imgs: Vec<Value> = (0..5).map(local_img).collect();
+        mixed_9_imgs.extend((0..4).map(|i| {
+            json!({
+                "type": "image",
+                "imageId": format!("u-img-{i}"),
+                "mimeType": "image/png",
+                "sizeBytes": 128
+            })
+        }));
+        assert_eq!(
+            check_attachment_limits(&mixed_9_imgs),
+            Err("attachment_limit"),
+            "5 local_attachment(image) + 4 image = 9 images must exceed 8-image cap"
+        );
+        mixed_9_imgs.pop();
+        assert_eq!(check_attachment_limits(&mixed_9_imgs), Ok(()));
+
+        let mut mixed_9_files: Vec<Value> = (0..5).map(local_file).collect();
+        mixed_9_files.extend((0..4).map(|i| {
+            json!({
+                "type": "file",
+                "fileId": format!("u-file-{i}"),
+                "fileName": format!("u-{i}.txt"),
+                "mimeType": "text/plain",
+                "sizeBytes": 64,
+                "sha256": "aa",
+                "textPreview": true,
+                "transport": "r2",
+                "uploadedAt": 1
+            })
+        }));
+        assert_eq!(
+            check_attachment_limits(&mixed_9_files),
+            Err("attachment_limit"),
+            "5 local_attachment(file) + 4 file = 9 files must exceed 8-file cap"
+        );
+        mixed_9_files.pop();
+        assert_eq!(check_attachment_limits(&mixed_9_files), Ok(()));
     }
 }

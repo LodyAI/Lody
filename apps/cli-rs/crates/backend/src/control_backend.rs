@@ -726,6 +726,20 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .map(UserId))
     }
 
+    fn cached_user_id(&self) -> Option<UserId> {
+        if let Some(provider) = &self.auth_provider {
+            return provider
+                .cached_convex_bearer()
+                .as_deref()
+                .and_then(parse_jwt_sub)
+                .map(UserId);
+        }
+        self.optional_token()
+            .as_deref()
+            .and_then(parse_jwt_sub)
+            .map(UserId)
+    }
+
     fn has_local_auth_credential(&self) -> Option<bool> {
         self.auth_provider
             .is_none()

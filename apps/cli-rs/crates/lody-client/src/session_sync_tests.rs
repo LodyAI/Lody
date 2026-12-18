@@ -1089,6 +1089,7 @@ fn merge_latest_roost_turns_distinguishes_subsumed_from_discontinuous_reset() {
             sealed: true,
             sealed_hash: None,
             body_verified: true,
+            hash_verified: true,
             content: serde_json::json!({
                 "lodyHistory": { "version": "1", "kind": "turn", "businessId": id, "segmentId": "primary" },
                 "content": { "id": id, "role": "user", "status": "complete", "finished": true, "items": [] }
@@ -1266,6 +1267,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                         "parents": [],
                                         "sealed": true,
                                         "body_verified": true,
+                                        "hash_verified": true,
                                         "content": {
                                             "lodyHistory": {
                                                 "version": "1",
@@ -1623,4 +1625,174 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
 
     hub.stop_all();
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn halt_all_for_logout_clears_local_owner_hex_and_purges_decrypted_session_caches() {
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use tokio::io::duplex;
+
+    let ws = WorkspaceId("ws-logout-purge".to_string());
+    let sid = SessionId("s-logout-purge".to_string());
+    let (client_io, server_io) = duplex(1024);
+    drop(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        Arc::new(crate::e2ee::PlaintextStubE2eeEngine::new()),
+        Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite)),
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+    *coord.local_owner_hex.write() = Some("a".repeat(64));
+    {
+        let mut store = coord.store.lock();
+        let st = store
+            .sessions
+            .entry(sid.clone())
+            .or_insert_with(|| TrackedSession::new(1, None, None, false));
+        st.doc_value = Some(serde_json::json!({ "history": [{ "id": "secret-1" }] }));
+        st.synced = true;
+    }
+
+    hub.halt_all_for_logout();
+
+    assert!(
+        coord.local_owner_hex.read().is_none(),
+        "logout halt must clear cached local_owner_hex"
+    );
+    let (synced, doc_val, roost_turns) = coord
+        .session_doc_and_roost_snapshot(&sid)
+        .expect("tracked session");
+    assert!(!synced);
+    assert!(
+        doc_val.is_none(),
+        "logout halt must purge decrypted doc cache"
+    );
+    assert!(roost_turns.is_empty(), "logout halt must purge roost cache");
+}
+
+#[tokio::test]
+async fn ensure_local_owner_hex_fences_inflight_seed_fetch_against_concurrent_logout() {
+    use async_trait::async_trait;
+    use base64::Engine as _;
+    use lody_ports::{VirtualClock, WorkspaceSecurityMode};
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use tokio::io::duplex;
+    use tokio::sync::Notify;
+
+    struct SlowSeedE2eeEngine {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        seed_b64: String,
+    }
+
+    #[async_trait]
+    impl crate::e2ee::ClientE2eeEngine for SlowSeedE2eeEngine {
+        fn engine_mode_name(&self) -> &'static str {
+            "test_slow_seed"
+        }
+        fn workspace_security_mode(&self, _: &WorkspaceId) -> WorkspaceSecurityMode {
+            WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "aa".repeat(32),
+            }
+        }
+        fn pinned_mode(&self, ws: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            Some(self.workspace_security_mode(ws))
+        }
+        fn verify_and_pin_mode(
+            &self,
+            _: &WorkspaceId,
+            _: &WorkspaceSecurityMode,
+        ) -> lody_ports::PortResult<()> {
+            Ok(())
+        }
+        async fn open_inbound_bytes(
+            &self,
+            _: &WorkspaceId,
+            bytes: &[u8],
+        ) -> lody_ports::PortResult<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+        async fn seal_outbound_bytes(
+            &self,
+            _: &WorkspaceId,
+            bytes: &[u8],
+        ) -> lody_ports::PortResult<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+        async fn execute_e2ee_command(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: serde_json::Value,
+        ) -> lody_ports::PortResult<crate::port::ClientReply> {
+            Ok(crate::port::ClientReply::Json {
+                schema_version: 1,
+                data: serde_json::json!({}),
+            })
+        }
+        async fn execute_s5_rpc(
+            &self,
+            method: &str,
+            _: serde_json::Value,
+        ) -> lody_ports::PortResult<serde_json::Value> {
+            if method == crate::e2ee_runtime::ROOST_WRITER_SEED {
+                self.entered.notify_one();
+                self.release.notified().await;
+                return Ok(serde_json::json!({ "seedB64": self.seed_b64 }));
+            }
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let seed_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    let e2ee = Arc::new(SlowSeedE2eeEngine {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        seed_b64,
+    });
+
+    let ws = WorkspaceId("ws-c35-fence".to_string());
+    let (client_io, server_io) = duplex(1024);
+    drop(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        e2ee,
+        Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite)),
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+
+    // Start ensure_local_owner_hex in flight, wait until it enters ROOST_WRITER_SEED,
+    // fire halt_all_for_logout() mid-flight, then release ROOST_WRITER_SEED.
+    let coord_c = Arc::clone(&coord);
+    let task = tokio::spawn(async move {
+        coord_c.ensure_local_owner_hex().await;
+    });
+    entered.notified().await;
+    hub.halt_all_for_logout();
+    release.notify_one();
+    task.await.expect("join ensure_local_owner_hex");
+
+    assert!(
+        coord.roost_projection_options().local_owner_hex.is_none(),
+        "C3-5: in-flight ensure_local_owner_hex must NOT write stale owner_hex after logout halt"
+    );
 }

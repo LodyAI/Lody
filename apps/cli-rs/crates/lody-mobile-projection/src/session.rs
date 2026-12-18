@@ -1132,7 +1132,10 @@ pub fn build_item_detail_with_options(
     }
     let truncated = next < content.len();
 
-    let perm = raw_item.get("permissionRequest");
+    let perm = raw_item.get("permissionRequest").or_else(|| {
+        (raw_item.get("type").and_then(Value::as_str) == Some("permission_request"))
+            .then_some(raw_item)
+    });
     let options = perm
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array)

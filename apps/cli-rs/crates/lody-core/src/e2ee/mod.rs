@@ -11,6 +11,7 @@
 pub mod account_id;
 pub mod encrypted_attachment;
 pub mod execution_intent;
+mod execution_intent_normalize;
 pub mod machine_custody;
 pub mod machine_pairing;
 pub mod machine_sharing;
@@ -35,7 +36,10 @@ pub use execution_intent::{
     EXECUTION_INTENT_MAX_FIELD_BYTES, EXECUTION_INTENT_MAX_LEDGER_POSITION,
     EXECUTION_INTENT_V2_BASE64URL_LEN, EXECUTION_INTENT_V2_BYTES, EXECUTION_INTENT_V2_DOMAIN,
     EXECUTION_INTENT_V2_VERSION, ExecutionIntentSubject, ExecutionIntentV2, IntentKind,
-    canonical_intent_digest, canonical_intent_json, format_ecma_number,
+    canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
+    format_ecma_number, has_unsafe_proto_key, is_js_whitespace, is_member_signable_input, js_trim,
+    js_trim_start, permission_prompt_binding, permission_response_content, strip_mirror_metadata,
+    turn_execution_content,
 };
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;
