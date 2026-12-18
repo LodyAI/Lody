@@ -1,4 +1,4 @@
-import { statusRefreshInterval } from './pr-poll-priority';
+import { discoveryRefreshInterval, statusRefreshInterval } from './pr-poll-priority';
 import { collectStatusTargets } from './pr-poll-targets';
 import { selectWorkflowHead } from './workflow-runs';
 import {
@@ -585,6 +585,11 @@ export class PrPollScheduler {
             ? collectStatusTargets(ownerMeta, true, knownInstances)
             : entry.statusTargets;
         for (const statusTarget of statusTargets) {
+          const prState = ownerMeta?.pullRequestState?.[statusTarget.url];
+          const activePrSignal =
+            statusTarget.pendingLink === 'checking' ||
+            ((statusTarget.status === 'open' || statusTarget.status === 'draft') &&
+              (prState?.m === 'q' || prState?.s === 'p' || prState?.s === 'x'));
           targets.push(
             this.makeTarget(runtime, entry, {
               kind: 'status',
@@ -595,7 +600,7 @@ export class PrPollScheduler {
               desiredIntervalMs:
                 statusTarget.pendingLink === 'unreadable'
                   ? config.lowDiscoveryIntervalMs
-                  : statusRefreshInterval(lane, workflowDemand, config),
+                  : statusRefreshInterval(lane, workflowDemand, config, activePrSignal),
               qualifier: String(statusTarget.prNumber),
               status: statusTarget,
             })
@@ -603,20 +608,43 @@ export class PrPollScheduler {
         }
         for (const discoveryTarget of entry.discoveryTargets ??
           (entry.discoveryTarget ? [entry.discoveryTarget] : [])) {
-          // A discovery target with open/draft PRs rides the status cadence
-          // (same batch, zero extra requests); a bare discovery target uses
-          // the slower discovery cadence.
-          const lowIntervalMs =
-            entry.statusTargets.length > 0
-              ? config.lowStatusIntervalMs
-              : config.lowDiscoveryIntervalMs;
+          // A discovery target in a repository that already has an open/draft PR
+          // rides that repository's status cadence (same batch, zero extra calls);
+          // bare discovery targets back off and pause once long-idle & confirmed.
+          const hasRepoStatusTarget = statusTargets.some(
+            (statusTarget) =>
+              (statusTarget.status === 'open' || statusTarget.status === 'draft') &&
+              statusTarget.pendingLink !== 'unreadable' &&
+              remoteReposEqual(statusTarget.remoteRepo, discoveryTarget.remoteRepo)
+          );
+          const fingerprintKey = `${runtime.handle.workspaceId}:${discoveryOwnerKey(entry.ownerSessionId, discoveryTarget.memberId)}`;
+          const expectedFingerprint = computeDiscoveryFingerprint(
+            discoveryTarget.repoFullName,
+            discoveryTarget.branch,
+            discoveryTarget.activityAtMs ?? null,
+            discoveryTarget.remoteRepo
+          );
+          const fingerprintConfirmed =
+            this.state.discoveryFingerprints[fingerprintKey] === expectedFingerprint;
+          const idleAgeMs =
+            entry.lastMessageAtMs !== null ? Math.max(0, nowMs - entry.lastMessageAtMs) : null;
+          const desiredIntervalMs = discoveryRefreshInterval({
+            lane,
+            hasRepoStatusTarget,
+            fingerprintConfirmed,
+            idleAgeMs,
+            config,
+          });
+          if (desiredIntervalMs === null) {
+            continue;
+          }
           targets.push(
             this.makeTarget(runtime, entry, {
               kind: 'discovery',
               repoFullName: discoveryTarget.repoFullName,
               remoteRepo: discoveryTarget.remoteRepo,
               lane,
-              desiredIntervalMs: lane === 'high' ? config.highIntervalMs : lowIntervalMs,
+              desiredIntervalMs,
               qualifier: discoveryTarget.memberId
                 ? JSON.stringify([discoveryTarget.memberId, discoveryTarget.branch])
                 : discoveryTarget.branch,

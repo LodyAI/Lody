@@ -2056,6 +2056,137 @@ describe('PrPollScheduler', () => {
       );
     });
   });
+
+  it('refreshes low-lane merge-queue PRs at activeStatusIntervalMs and isolates unrelated projectRun members', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    const prUrl = 'https://github.com/owner/app/pull/42';
+    workspace.metas.set(
+      sid('s1'),
+      makeMeta({
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+        pullRequests: [{ url: prUrl, status: 'open' }],
+        pullRequestState: { [prUrl]: { s: 's', m: 'q', t: now - 10_000 } },
+        projectRun: {
+          id: 'proj-1' as never,
+          name: 'Multi',
+          root: '/tmp/multi',
+          members: {
+            app: {
+              o: 0,
+              src: { kind: 'github', repoFullName: 'owner/app' },
+              placement: { kind: 'sibling' },
+              path: 'app',
+              access: 'worktree',
+              base: 'main',
+              branch: 'feat/queue',
+              diff: { add: 10, del: 2, files: 1 },
+            },
+            otherChanged: {
+              o: 1,
+              src: { kind: 'github', repoFullName: 'owner/other' },
+              placement: { kind: 'sibling' },
+              path: 'other',
+              access: 'worktree',
+              base: 'main',
+              branch: 'feat/queue',
+              diff: { add: 1, del: 0, files: 1 },
+            },
+            untouched: {
+              o: 2,
+              src: { kind: 'github', repoFullName: 'owner/untouched' },
+              placement: { kind: 'sibling' },
+              path: 'untouched',
+              access: 'worktree',
+              base: 'main',
+              branch: 'feat/queue',
+              diff: { add: 0, del: 0, files: 0 },
+              dirty: false,
+              unpushed: false,
+            },
+          },
+        },
+      })
+    );
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success') {
+        for (const item of outcome.batch.pullRequests) {
+          item.pr = observation(item.prNumber, {
+            url: prUrl,
+            status: 'open',
+            ciState: 's',
+            mergeState: 'q',
+          });
+        }
+      }
+      return outcome;
+    };
+
+    const repoOf = (call: { batch: PrPollBatchQuery }) =>
+      `${call.batch.variables.owner}/${call.batch.variables.name}`;
+
+    await startWith([workspace]);
+    // Untouched zero-diff worktree member must never be polled.
+    expect(calls().some((call) => repoOf(call) === 'owner/untouched')).toBe(false);
+
+    const appCallsAfterStart = calls().filter((c) => repoOf(c) === 'owner/app').length;
+    const otherCallsAfterStart = calls().filter((c) => repoOf(c) === 'owner/other').length;
+    expect(appCallsAfterStart).toBe(1);
+    expect(otherCallsAfterStart).toBe(1);
+
+    // After activeStatusIntervalMs (60s), the queued PR refreshes without waiting 5m,
+    // while unrelated repo `owner/other` stays on its 20m discovery cadence.
+    await advance(config.activeStatusIntervalMs);
+    expect(calls().filter((c) => repoOf(c) === 'owner/app').length).toBe(appCallsAfterStart + 1);
+    expect(calls().filter((c) => repoOf(c) === 'owner/other').length).toBe(otherCallsAfterStart);
+
+    // Even at lowStatusIntervalMs (5m), `owner/other` still does not ride `owner/app`'s status cadence.
+    await advance(config.lowStatusIntervalMs - config.activeStatusIntervalMs);
+    expect(calls().filter((c) => repoOf(c) === 'owner/other').length).toBe(otherCallsAfterStart);
+  });
+
+  it('pauses confirmed long-idle no-PR discovery and resumes immediately on viewing presence or new activity', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    const idleLastMessageAt = now - config.idleDiscoveryStopAfterMs - 60_000;
+    workspace.metas.set(
+      sid('s1'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+        branchName: 'feat/old-branch',
+        lastMessageAt: idleLastMessageAt,
+      })
+    );
+
+    await startWith([workspace]);
+    // First discovery runs once to confirm no PR and persist the fingerprint.
+    expect(calls()).toHaveLength(1);
+    expect(scheduler.peekState().discoveryFingerprints['ws1:s1']).toBe(
+      computeDiscoveryFingerprint('owner/repo', 'feat/old-branch', idleLastMessageAt)
+    );
+
+    // Once confirmed and >7d idle, low-lane discovery pauses even past lowDiscoveryIntervalMs.
+    await advance(config.lowDiscoveryIntervalMs + 60_000);
+    expect(calls()).toHaveLength(1);
+
+    // Viewing the session promotes it to the high lane and resumes discovery immediately.
+    workspace.setPresence(viewingPresence(sid('s1'), now));
+    await advance(1_000);
+    expect(calls()).toHaveLength(2);
+
+    // Clearing presence returns to low lane and pauses again.
+    workspace.setPresence({});
+    await advance(config.lowDiscoveryIntervalMs + 60_000);
+    expect(calls()).toHaveLength(2);
+
+    // New conversation activity updates lastMessageAt and wakes discovery after metadata debounce.
+    workspace.metas.set(sid('s1'), {
+      ...workspace.metas.get(sid('s1'))!,
+      lastMessageAt: now,
+    });
+    workspace.notifyMetaChanged(sid('s1'));
+    await advance(2_000);
+    expect(calls()).toHaveLength(3);
+  });
 });
 
 /** Wake cap: truncated targets are picked up within one capped wake. */

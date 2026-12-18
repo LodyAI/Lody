@@ -124,11 +124,12 @@ export function planDueBatches(
 }
 
 /**
- * Anti-starvation pick: high before low, oldest-due first within a lane —
- * but after `lowEveryNBatches − 1` consecutive high dispatches, a due low
- * batch MUST be picked next (low gets ≥1/N of dispatch opportunities under
- * contention). `consecutiveHighDispatches` is the caller-maintained streak of
- * actually-dispatched high batches.
+ * Anti-starvation pick: high before low; within a lane, batches containing
+ * `status` targets (existing open/draft PRs) rank ahead of discovery-only
+ * batches, then oldest-due first. After `lowEveryNBatches − 1` consecutive
+ * high dispatches, a due low batch MUST be picked next (low gets ≥1/N of
+ * dispatch opportunities under contention). `consecutiveHighDispatches` is
+ * the caller-maintained streak of actually-dispatched high batches.
  */
 export function pickNextBatch(
   batches: readonly PrPollBatchPlan[],
@@ -138,14 +139,17 @@ export function pickNextBatch(
   if (batches.length === 0) {
     return null;
   }
-  const byOldest = (a: PrPollBatchPlan, b: PrPollBatchPlan): number =>
+  const hasStatus = (batch: PrPollBatchPlan): boolean =>
+    batch.targets.some((target) => target.kind === 'status');
+  const byPriority = (a: PrPollBatchPlan, b: PrPollBatchPlan): number =>
+    Number(hasStatus(b)) - Number(hasStatus(a)) ||
     a.oldestDueAtMs - b.oldestDueAtMs ||
     (a.workspaceId + pollRepoIdentity(a.repoFullName, a.remoteRepo) <
     b.workspaceId + pollRepoIdentity(b.repoFullName, b.remoteRepo)
       ? -1
       : 1);
-  const highs = batches.filter((batch) => batch.lane === 'high').sort(byOldest);
-  const lows = batches.filter((batch) => batch.lane === 'low').sort(byOldest);
+  const highs = batches.filter((batch) => batch.lane === 'high').sort(byPriority);
+  const lows = batches.filter((batch) => batch.lane === 'low').sort(byPriority);
   if (
     lows.length > 0 &&
     (highs.length === 0 || consecutiveHighDispatches >= lowEveryNBatches - 1)
