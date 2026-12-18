@@ -17,7 +17,9 @@ import {
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -49,7 +51,9 @@ import {
   sorbetProvidersQueryOptions,
   sorbetQueryKeys,
   useSorbetHostSettingsQuery,
+  useSorbetPluginsQuery,
   type SorbetAuthCatalogStatus,
+  type SorbetPluginsStatus,
   type SorbetStoreStatus,
 } from '@/queries/sorbet';
 
@@ -101,6 +105,7 @@ export interface SorbetHostSettingsState {
   status: HostSettingsStatus;
   feedbackSupported: boolean;
   clearSupported: boolean;
+  localeSupported: boolean;
   saving: boolean;
   update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
   retry: () => void;
@@ -156,6 +161,7 @@ const defaultHostSettingsState: SorbetHostSettingsState = {
   status: 'unsupported',
   feedbackSupported: false,
   clearSupported: false,
+  localeSupported: false,
   saving: false,
   update: noopUpdateHostSettings,
   retry: () => {},
@@ -350,6 +356,66 @@ export function supportsSorbetHostSettingsClear(
   );
 }
 
+/** Whether the machine's Host settings support `locale` (protocol v4+). */
+export function supportsSorbetHostSettingsLocale(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetHostSettings(
+    machine,
+    localMachineId,
+    SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the machine serves `sorbet/plugins-{scan,config-*,entry-configure}` over local, sealed, or E2EE RPC. */
+export function supportsSorbetPlugins(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null,
+  minimumVersion = SORBET_PLUGINS_PROTOCOL_VERSION
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetPlugins' : 'sorbetPluginsRemote',
+      minimumVersion
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(machine, 'sorbetPlugins', minimumVersion))
+  );
+}
+
+export type { SorbetPluginsStatus };
+
+/**
+ * Lazily scans external Sorbet & Pi plugins on the currently selected harness
+ * machine. Mounted only inside `PluginsPanel` so other harness tabs never run
+ * filesystem / AST preflight scans unnecessarily.
+ */
+export function useSorbetPlugins() {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
+  const { machine, machineId, isLoading } = useHarnessMachine();
+  const effectiveLoading =
+    (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
+  const workspaceScope = runtime?.workspaceId ?? '';
+  const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+
+  return useSorbetPluginsQuery({
+    runtime,
+    workspaceId: workspaceScope,
+    machineId,
+    effectiveLoading,
+    pluginsCapable,
+  });
+}
+
 /**
  * What a machine mirrored into its Flock, as the drawn lists. `null` when the
  * connection list itself was never published: every control that offers a
@@ -512,6 +578,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const hostClearCapable = Boolean(
     machine && supportsSorbetHostSettingsClear(machine, localMachineId)
   );
+  const hostLocaleCapable = Boolean(
+    machine && supportsSorbetHostSettingsLocale(machine, localMachineId)
+  );
 
   const hostSettings = useSorbetHostSettingsQuery({
     runtime,
@@ -521,6 +590,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     hostSettingsCapable,
     hostFeedbackCapable,
     hostClearCapable,
+    hostLocaleCapable,
   });
 
   const sorbetState = useMemo<SorbetState>(() => {

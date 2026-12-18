@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   LocalMachineRpcResponseSchema,
   LocalMachineRpcRequestSchema,
+  SorbetHostSettingsSchema,
+  SorbetHostSettingsUpdateSchema,
+  SorbetRemoteControlOperationSchema,
+  SorbetRemoteControlResultSchema,
+  normalizeSorbetLocale,
   safeParseLocalMachineRpcRequest,
 } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod, E2eeFeatureInputSchema, e2eeRpcPolicy } from '../src/e2ee-rpc';
@@ -355,5 +360,111 @@ describe('Code Collab v3 RPC transport contracts', () => {
         },
       })
     ).toBeDefined();
+  });
+
+  it('normalizes Sorbet locales and validates hostSettings.locale + plugin control RPC contracts', () => {
+    expect(normalizeSorbetLocale(undefined)).toBe('en');
+    expect(normalizeSorbetLocale('')).toBe('en');
+    expect(normalizeSorbetLocale('zh')).toBe('zh');
+    expect(normalizeSorbetLocale('zh-CN')).toBe('zh');
+    expect(normalizeSorbetLocale('zh_Hans_CN.UTF-8')).toBe('zh');
+    expect(normalizeSorbetLocale('zh_Hant')).toBe('zh');
+    expect(normalizeSorbetLocale('en-US')).toBe('en');
+    expect(normalizeSorbetLocale('ja')).toBe('en');
+
+    expect(SorbetHostSettingsSchema.parse({ locale: 'zh-CN' })).toEqual({ locale: 'zh-CN' });
+    expect(SorbetHostSettingsSchema.safeParse({ locale: null }).success).toBe(false);
+    expect(SorbetHostSettingsSchema.safeParse({ locale: '   ' }).success).toBe(false);
+    expect(SorbetHostSettingsUpdateSchema.parse({ locale: null })).toEqual({ locale: null });
+    expect(SorbetHostSettingsUpdateSchema.parse({ locale: 'zh' })).toEqual({ locale: 'zh' });
+
+    const pluginOperations = [
+      { method: 'sorbet/plugins-scan' as const, params: {} },
+      {
+        method: 'sorbet/plugins-scan' as const,
+        params: { workspace: '/repo', skipPiPreflight: true },
+      },
+      { method: 'sorbet/plugins-config-get' as const, params: {} },
+      {
+        method: 'sorbet/plugins-config-update' as const,
+        params: { patch: { discovery: { piUser: true, piWorkspace: false } } },
+      },
+      {
+        method: 'sorbet/plugins-entry-configure' as const,
+        params: {
+          entryId: 'pi:user:my-ext',
+          enabled: true,
+          config: { timeoutMs: 5000, nested: ['a', true, null] },
+        },
+      },
+    ];
+
+    for (const op of pluginOperations) {
+      expect(SorbetRemoteControlOperationSchema.parse(op)).toEqual(op);
+      const request = { machineId: 'm1', workspaceId: 'w1', ...op };
+      expect(LocalMachineRpcRequestSchema.parse(request)).toEqual(request);
+      expect(isE2eeFeatureMethod(op.method)).toBe(true);
+      expect(e2eeRpcPolicy(op.method)).toEqual({
+        lane: 'write',
+        scope: 'machine',
+        ownerOnly: true,
+      });
+      expect(E2eeFeatureInputSchema.safeParse({ requestId: 'd'.repeat(32), request }).success).toBe(
+        true
+      );
+    }
+
+    const scanResult = {
+      type: 'sorbet/plugins-scan' as const,
+      scan: {
+        dataDirectory: '/home/user/.lody/sorbet',
+        config: { discovery: { piUser: true, piWorkspace: false } },
+        sources: [
+          {
+            id: 'pi-user',
+            kind: 'pi-user' as const,
+            ecosystem: 'pi' as const,
+            entryPrefix: 'pi:user:',
+            path: '/home/user/.pi/agent/extensions',
+            canonicalPath: '/home/user/.pi/agent/extensions',
+            enabled: true,
+            exists: true,
+          },
+        ],
+        entries: [
+          {
+            entryId: 'pi:user:helper',
+            sourceId: 'pi-user',
+            ecosystem: 'pi' as const,
+            format: 'pi-package' as const,
+            name: 'helper',
+            version: '1.2.0',
+            description: 'Pi helper extension',
+            path: '/home/user/.pi/agent/extensions/helper',
+            entrypoints: ['index.ts'],
+            skillDirectories: [],
+            hasLocalNodeModules: false,
+            configuredEnabled: true,
+            effectiveEnabled: true,
+            status: 'ready' as const,
+            diagnostics: [
+              {
+                severity: 'warning' as const,
+                code: 'dynamic_import',
+                message: 'Uses dynamic import',
+                sourceId: 'pi-user',
+                entryId: 'pi:user:helper',
+              },
+            ],
+          },
+        ],
+        diagnostics: [],
+      },
+    };
+    expect(SorbetRemoteControlResultSchema.parse(scanResult)).toEqual(scanResult);
+    expect(LocalMachineRpcResponseSchema.parse({ ok: true, result: scanResult })).toEqual({
+      ok: true,
+      result: scanResult,
+    });
   });
 });

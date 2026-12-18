@@ -17,6 +17,7 @@ import {
   Blocks,
   Boxes,
   KeyRound,
+  Languages,
   LifeBuoy,
   MonitorSmartphone,
   Pencil,
@@ -27,6 +28,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
+import { normalizeSorbetLocale } from '@lody/shared/local-machine-rpc';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
@@ -46,6 +48,7 @@ import {
   DeviceGlyph,
   NoticeBanner,
   Row,
+  Segmented,
   Spinner,
   Switch,
   SelectionIndicator,
@@ -210,11 +213,16 @@ function SupportPanel() {
   const { machine } = useHarnessMachine();
   const [failed, setFailed] = useState(false);
   const label = t('harness.support.feedback', 'Lody Agent tool feedback');
+  const languageLabel = t('harness.support.language', 'Agent language');
   const isLoading = host.status === 'loading';
   const isReadError = host.status === 'error' && host.settings === null;
   const available =
     host.supported &&
     (host.settings?.harnessFeedback !== undefined || (isLoading && host.feedbackSupported));
+  const localeAvailable = host.supported && host.localeSupported;
+  const localeSelection: 'system' | 'en' | 'zh' = host.settings?.locale
+    ? normalizeSorbetLocale(host.settings.locale)
+    : 'system';
 
   async function change(enabled: boolean) {
     setFailed(false);
@@ -225,12 +233,21 @@ function SupportPanel() {
     }
   }
 
+  async function changeLocale(value: 'system' | 'en' | 'zh') {
+    setFailed(false);
+    try {
+      await host.update({ locale: value === 'system' ? null : value });
+    } catch {
+      setFailed(true);
+    }
+  }
+
   return (
     <Section
       title={t('harness.support.tab', 'Support')}
       hint={t(
         'harness.support.sectionHint',
-        'Diagnostics and feedback tools for Lody Agent on the selected device.'
+        'Diagnostics, language, and feedback tools for Lody Agent on the selected device.'
       )}
     >
       <div {...stylex.props(parts.panel)}>
@@ -250,6 +267,39 @@ function SupportPanel() {
               onChange={(enabled) => void change(enabled)}
             />
           </Row>
+          <div {...stylex.props(parts.listRuled)}>
+            <Row
+              title={
+                <>
+                  <Languages size={13} {...stylex.props(parts.rowTitleGlyph)} /> {languageLabel}
+                </>
+              }
+              hint={t(
+                'harness.support.languageHint',
+                'Preferred language for Lody Agent messages on this device. Changes apply to new sessions.'
+              )}
+              badge={
+                !localeAvailable && !isLoading ? (
+                  <span {...stylex.props(parts.tag)}>
+                    {t('harness.common.unsupportedByAgent', 'Not supported by Lody Agent yet')}
+                  </span>
+                ) : undefined
+              }
+            >
+              <Segmented
+                label={languageLabel}
+                size="sm"
+                value={localeSelection}
+                disabled={!localeAvailable || isLoading || !host.settings}
+                onChange={(value) => void changeLocale(value as 'system' | 'en' | 'zh')}
+                options={[
+                  { id: 'system', label: t('harness.support.localeSystem', 'System') },
+                  { id: 'en', label: 'English' },
+                  { id: 'zh', label: '中文' },
+                ]}
+              />
+            </Row>
+          </div>
         </div>
         {isReadError ? (
           <NoticeBanner

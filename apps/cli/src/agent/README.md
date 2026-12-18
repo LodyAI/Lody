@@ -57,7 +57,8 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
-  and model catalog reads directly through the pinned `@sorbetai/control` package against the same
+  model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
+  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
   `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use

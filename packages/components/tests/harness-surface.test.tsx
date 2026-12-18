@@ -74,6 +74,7 @@ const mockSorbet = vi.hoisted(() => {
     status: 'unsupported',
     feedbackSupported: false,
     clearSupported: false,
+    localeSupported: false,
     saving: false,
   });
   let sorbetState: SorbetState = initialSorbet();
@@ -109,6 +110,7 @@ const mockSorbet = vi.hoisted(() => {
         status?: HostSettingsStatus;
         feedbackSupported?: boolean;
         clearSupported?: boolean;
+        localeSupported?: boolean;
       }
     ) => {
       hostState = {
@@ -118,6 +120,7 @@ const mockSorbet = vi.hoisted(() => {
         feedbackSupported:
           options?.feedbackSupported ?? (supported && settings?.harnessFeedback !== undefined),
         clearSupported: options?.clearSupported ?? false,
+        localeSupported: options?.localeSupported ?? false,
         saving: false,
       };
       notify();
@@ -181,6 +184,16 @@ vi.mock('../src/components/harness/sorbet', () => {
       };
     },
     useSorbetActions: () => actions,
+    useSorbetPlugins: () => ({
+      scan: null,
+      supported: false,
+      status: 'unsupported' as const,
+      saving: false,
+      rescanning: false,
+      rescan: () => {},
+      updateConfig: async () => {},
+      configureEntry: async () => {},
+    }),
   };
 });
 

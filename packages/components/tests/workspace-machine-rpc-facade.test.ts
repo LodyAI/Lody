@@ -1766,6 +1766,246 @@ describe('local MCP discovery routing', () => {
     version = 2;
     expect((await read()).settings.harnessFeedback).toEqual({ enabled: false });
   });
+  it('gates hostSettings.locale behind protocol v4 and forwards includeLocale only to v4+ daemons', async () => {
+    let version = 3;
+    const seen: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        seen.push({ method: request.method, params: request.params });
+        if (request.method === 'sorbet/host-settings-get') {
+          if (version < 4 && 'includeLocale' in request.params) {
+            throw new Error('Unknown v3 parameter');
+          }
+          return {
+            ok: true,
+            result: {
+              type: 'sorbet/host-settings-get',
+              settings: request.params.includeLocale ? { locale: 'zh' } : {},
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            type: 'sorbet/host-settings-update',
+            settings:
+              request.method === 'sorbet/host-settings-update' &&
+              typeof request.params.patch.locale === 'string'
+                ? { locale: request.params.patch.locale }
+                : {},
+          },
+        };
+      },
+    });
+
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-get',
+          params: {},
+        })
+      ).settings
+    ).toEqual({});
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { locale: 'zh' } },
+      })
+    ).rejects.toThrow('unsupported');
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { locale: null } },
+      })
+    ).rejects.toThrow('unsupported');
+
+    version = 4;
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-get',
+          params: {},
+        })
+      ).settings
+    ).toEqual({ locale: 'zh' });
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-update',
+          params: { patch: { locale: null } },
+        })
+      ).settings
+    ).toEqual({});
+    expect(seen).toEqual([
+      { method: 'sorbet/host-settings-get', params: { includeHarnessFeedback: true } },
+      {
+        method: 'sorbet/host-settings-get',
+        params: { includeHarnessFeedback: true, includeLocale: true },
+      },
+      {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { locale: null }, includeLocale: true },
+      },
+    ]);
+  });
+  it('routes sorbet/plugins-* over E2EE when sorbetPluginsRemote is advertised and refuses older daemons', async () => {
+    let caps: Record<string, number> = {};
+    const received: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => caps,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        received.push(request);
+        if (request.method === 'sorbet/plugins-scan') {
+          return {
+            ok: true,
+            result: {
+              type: 'sorbet/plugins-scan',
+              scan: {
+                dataDirectory: '/tmp/sorbet',
+                config: {},
+                sources: [],
+                entries: [],
+                diagnostics: [],
+              },
+            },
+          };
+        }
+        if (request.method === 'sorbet/plugins-config-update') {
+          return {
+            ok: true,
+            result: {
+              type: 'sorbet/plugins-config-update',
+              config: { discovery: { piUser: false } },
+            },
+          };
+        }
+        throw new Error(`Unexpected method: ${request.method}`);
+      },
+    });
+
+    await expect(
+      facade.requestLocalSorbetPlugins(remoteMachineId, {
+        method: 'sorbet/plugins-scan',
+        params: {},
+      })
+    ).rejects.toThrow('unsupported on this machine');
+    expect(received).toEqual([]);
+
+    caps = { sorbetPluginsRemote: 1 };
+    const scanned = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-scan',
+      params: {},
+    });
+    expect(scanned.type).toBe('sorbet/plugins-scan');
+    const updated = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-config-update',
+      params: { patch: { discovery: { piUser: false } } },
+    });
+    expect(updated).toEqual({
+      type: 'sorbet/plugins-config-update',
+      config: { discovery: { piUser: false } },
+    });
+    expect(received).toHaveLength(2);
+  });
+  it('routes sorbet/plugins-entry-configure through sealed machine/sorbet-control on ordinary shared workspaces', async () => {
+    const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
+    const nonce = '550e8400-e29b-41d4-a716-446655440099';
+    let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | null = null;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({
+        rpcSecretV2: 1,
+        sorbetRemoteRpc: 1,
+        sorbetPlugins: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineSorbetControl: async (params: {
+            action: string;
+            requestId: string;
+            operationEnvelope?: never;
+            responseKey?: never;
+          }) => {
+            if (params.action === 'prepare') {
+              machineRecipient = await createRpcSecretRecipient();
+              return {
+                type: 'machine/sorbet-control_response',
+                machineId: remoteMachineId,
+                success: true,
+                action: 'prepare',
+                requestId: params.requestId,
+                runtimeNonce: nonce,
+                operationPublicKey: machineRecipient.publicKey,
+                expiresAt: Date.now() + 60_000,
+              };
+            }
+            const context = JSON.stringify([
+              'machine/sorbet-control',
+              workspaceId,
+              remoteMachineId,
+              params.requestId,
+              nonce,
+            ]);
+            const operation = JSON.parse(
+              await machineRecipient!.decrypt(params.operationEnvelope!, context)
+            );
+            expect(operation).toEqual({
+              method: 'sorbet/plugins-entry-configure',
+              params: { entryId: 'pi:user:helper', enabled: true },
+            });
+            return {
+              type: 'machine/sorbet-control_response',
+              machineId: remoteMachineId,
+              success: true,
+              action: 'execute',
+              requestId: params.requestId,
+              runtimeNonce: nonce,
+              resultEnvelope: await encryptRpcSecret(
+                params.responseKey!,
+                JSON.stringify({
+                  result: {
+                    type: 'sorbet/plugins-entry-configure',
+                    config: { entries: { 'pi:user:helper': { enabled: true } } },
+                  },
+                }),
+                context,
+                SorbetRemoteResultEnvelopeSchema
+              ),
+            };
+          },
+        }) as never,
+    });
+
+    const response = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-entry-configure',
+      params: { entryId: 'pi:user:helper', enabled: true },
+    });
+    expect(response).toEqual({
+      type: 'sorbet/plugins-entry-configure',
+      config: { entries: { 'pi:user:helper': { enabled: true } } },
+    });
+  });
   it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
     'routes remote %s only through encrypted feature RPC',
     async (method) => {
