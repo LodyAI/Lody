@@ -26,7 +26,9 @@ mod recovery;
 
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
-pub(crate) use intent::{ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE};
+pub(crate) use intent::{
+    ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
+};
 pub use pins::{VerifiedPinProof, WorkspaceModePins};
 
 use crate::e2ee::{

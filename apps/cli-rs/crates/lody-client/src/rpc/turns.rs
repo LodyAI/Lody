@@ -27,6 +27,15 @@ use loro_repo_client::loro_repo_types::repo_meta::{set_doc_meta_field, upsert_do
 use loro_repo_client::loro_repo_types::{RoomKey, RoostBatchWrite, WritePrecondition};
 use serde_json::{Map, Value, json};
 
+use super::roost_access::{
+    assert_roost_write_allowed, check_encrypted_e2ee_write_gate, is_roost_session,
+    resolve_new_session_history_backend_from_sources,
+};
+use super::roost_write::{
+    RoostSendTurnContext, dispatch_roost_initial_turn_rpc, hydrate_roost_turns_if_cold,
+    normalize_roost_input_config, promote_roost_queued_item_to_stream, send_roost_direct_turn,
+    send_roost_guide_turn, should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
+};
 use super::steer::{
     SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row, steer_queued_input,
     upsert_steer_turn_status_meta_cas,
@@ -85,25 +94,75 @@ pub(super) async fn handle_check_turn_quota(
     encode_result("checkTurnQuota", result)
 }
 
+async fn load_session_meta_for_write(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<(
+    loro_repo_client::loro_repo_types::TxId,
+    BTreeMap<String, Value>,
+)> {
+    match load_session_meta_fields_cas(runtime, ws, sid).await {
+        Ok(loaded) => Ok(loaded),
+        Err(err) => {
+            if is_encrypted_workspace(runtime, ws) {
+                check_encrypted_e2ee_write_gate(runtime, ws).await?;
+            }
+            if runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole {
+                require_writable(runtime)?;
+            }
+            Err(err)
+        }
+    }
+}
+
 pub(super) async fn handle_send_turn(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SendTurnParams = decode_params("sendTurn", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
-    let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
-    let (_meta_tx, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+
+    let is_roost = is_roost_session(&meta_fields);
+    if is_roost {
+        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::NotSent {
+                    reason: err.message,
+                    id: parsed.id,
+                },
+            );
+        }
+        if runtime.read_only_offline() {
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::NotSent {
+                    reason: "workspace_read_only".to_string(),
+                    id: parsed.id,
+                },
+            );
+        }
+    } else {
+        if is_encrypted_workspace(runtime, &ws) {
+            check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+        }
+        require_writable(runtime)?;
+    }
+
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_archived"));
     }
+
+    let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
 
     let billable = match session_coord.billable_turn_count(&sid) {
         Some(n) => Some(n),
@@ -201,12 +260,17 @@ pub(super) async fn handle_send_turn(
         parsed.mcp_server_ids.take(),
     )
     .await?;
-    let input_config =
+    let raw_input_config =
         build_turn_input_config(&meta_fields, &parsed, &composed_text, &spans, &attachments);
+    let input_config = if is_roost {
+        normalize_roost_input_config(&raw_input_config, &composed_text, &meta_fields)
+    } else {
+        raw_input_config
+    };
     let target_machine_id = trimmed_str(Some(&Value::String(parsed.machine_id.clone())))
         .or_else(|| trimmed_str(meta_fields.get("machineId")))
         .unwrap_or_default();
-    let e2ee_intent = sign_member_turn(
+    let e2ee_intent = match sign_member_turn(
         runtime,
         &ws,
         &target_machine_id,
@@ -214,25 +278,82 @@ pub(super) async fn handle_send_turn(
         &turn_id,
         &input_config,
     )
-    .await?;
+    .await
+    {
+        Ok(intent) => intent,
+        Err(err) if is_roost => {
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::NotSent {
+                    reason: err.message,
+                    id: Some(turn_id),
+                },
+            );
+        }
+        Err(err) => return Err(err),
+    };
+    if is_roost && is_encrypted_workspace(runtime, &ws) && e2ee_intent.is_none() {
+        return encode_result(
+            "sendTurn",
+            SendTurnResult::NotSent {
+                reason: "e2ee_workspace_locked".to_string(),
+                id: Some(turn_id),
+            },
+        );
+    }
 
-    let (_synced, tracked_doc, tracked_roost) = session_coord
+    let (tracked_synced, tracked_doc, tracked_roost) = session_coord
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
+    let effective_roost = hydrate_roost_turns_if_cold(
+        &ns,
+        &ws,
+        &sid,
+        is_roost,
+        tracked_synced,
+        tracked_roost,
+        roost_opts.encrypted,
+        mode,
+    )
+    .await;
+
     let active_target = if parsed.guide == Some(true) {
-        find_active_assistant_turn_id(
-            tracked_doc.as_ref(),
-            &tracked_roost,
-            meta_fields.get("latestUserMsgId").and_then(Value::as_str),
-            &roost_opts,
-        )
+        find_active_assistant_turn_id(tracked_doc.as_ref(), &effective_roost, &roost_opts)
     } else {
         None
     };
 
     if let Some(target_assistant_id) = active_target {
+        if is_roost {
+            let result = send_roost_guide_turn(
+                RoostSendTurnContext {
+                    runtime,
+                    ws: &ws,
+                    ns: &ns,
+                    sid: &sid,
+                    doc: &doc,
+                    mode,
+                    catalog_coord: &catalog_coord,
+                    session_coord: &session_coord,
+                    meta_fields: &meta_fields,
+                    target_machine_id: &target_machine_id,
+                    turn_id,
+                    user_id: &user_id,
+                    now_ms,
+                    iso: &iso,
+                    composed_text: &composed_text,
+                    input_config: &input_config,
+                    e2ee_intent: e2ee_intent.as_deref(),
+                    background_task_id: parsed.background_task_id.as_deref(),
+                },
+                &target_assistant_id,
+            )
+            .await?;
+            return encode_result("sendTurn", result);
+        }
+
         let user_row = build_steer_user_row(SteerUserRowInput {
             turn_id: &turn_id,
             user_id: &user_id,
@@ -307,6 +428,42 @@ pub(super) async fn handle_send_turn(
         );
     }
 
+    if is_roost
+        && !should_queue_roost_send_turn(
+            &doc,
+            mode,
+            &meta_fields,
+            &turn_id,
+            parsed.queue == Some(true),
+            &effective_roost,
+            &roost_opts,
+        )
+        .await?
+    {
+        let result = send_roost_direct_turn(RoostSendTurnContext {
+            runtime,
+            ws: &ws,
+            ns: &ns,
+            sid: &sid,
+            doc: &doc,
+            mode,
+            catalog_coord: &catalog_coord,
+            session_coord: &session_coord,
+            meta_fields: &meta_fields,
+            target_machine_id: &target_machine_id,
+            turn_id,
+            user_id: &user_id,
+            now_ms,
+            iso: &iso,
+            composed_text: &composed_text,
+            input_config: &input_config,
+            e2ee_intent: e2ee_intent.as_deref(),
+            background_task_id: parsed.background_task_id.as_deref(),
+        })
+        .await?;
+        return encode_result("sendTurn", result);
+    }
+
     let task_preview = build_queue_task_preview(&composed_text, &attachments);
     let mut mq_item = json!({
         "userTurnId": turn_id,
@@ -331,6 +488,14 @@ pub(super) async fn handle_send_turn(
     let (updated_doc, queue_had_items_ahead, doc_had_pending) =
         append_mq_turn_doc_cas(&doc, mode, &turn_id, &mq_item).await?;
 
+    if is_roost {
+        publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, false).await?;
+        session_coord.set_doc_value_and_flush(&sid, updated_doc);
+        catalog_coord.flush_after_mutation().await?;
+        drop(session_coord.refresh_session(&sid, false, true).await);
+        return encode_result("sendTurn", SendTurnResult::Queued { id: turn_id });
+    }
+
     let paused_queue = updated_doc
         .get("meta")
         .and_then(|m| m.get("queuePaused"))
@@ -338,7 +503,7 @@ pub(super) async fn handle_send_turn(
         == Some(true);
     // Roost sessions keep their turns outside the Loro document, so its history alone
     // cannot tell that the agent is still working.
-    let roost_busy = reconstruct_roost_entries_with_options(&tracked_roost, &roost_opts)
+    let roost_busy = reconstruct_roost_entries_with_options(&effective_roost, &roost_opts)
         .iter()
         .any(history_entry_in_flight);
     let is_queued = parsed.queue == Some(true)
@@ -403,8 +568,6 @@ pub(super) async fn handle_manage_message_queue(
         SaveExtras::default()
     };
     let parsed: ManageMessageQueueParams = decode_params("manageMessageQueue", params)?;
-    require_writable(runtime)?;
-
     let sid = validate_non_empty_session_id(parsed.session_id())?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -412,6 +575,50 @@ pub(super) async fn handle_manage_message_queue(
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
     let now_ms = now_epoch_ms(runtime);
+    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let is_roost = is_roost_session(&meta_fields);
+    if is_roost {
+        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
+            return encode_result(
+                "manageMessageQueue",
+                ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Rejected,
+                    reason: Some(err.message),
+                },
+            );
+        }
+        if runtime.read_only_offline() {
+            return encode_result(
+                "manageMessageQueue",
+                ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Rejected,
+                    reason: Some("workspace_read_only".to_string()),
+                },
+            );
+        }
+        if let ManageMessageQueueParams::Send { item_id, .. } = &parsed {
+            let result = promote_roost_queued_item_to_stream(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                mode,
+                &meta_fields,
+                &catalog_coord,
+                &session_coord,
+                item_id,
+                now_ms,
+            )
+            .await?;
+            return encode_result("manageMessageQueue", result);
+        }
+    } else {
+        if is_encrypted_workspace(runtime, &ws) {
+            check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+        }
+        require_writable(runtime)?;
+    }
 
     let mut applied_state = ManageMessageQueueResultState::Gone;
     let mut reject_reason: Option<String> = None;
@@ -790,7 +997,6 @@ fn apply_full_run_config(
 fn find_active_assistant_turn_id(
     doc: Option<&Value>,
     roost_turns: &[RawRoostTurn],
-    latest_user_msg_id: Option<&str>,
     roost_opts: &RoostProjectionOptions,
 ) -> Option<String> {
     if let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) {
@@ -819,14 +1025,11 @@ fn find_active_assistant_turn_id(
             }
         }
     }
-    latest_user_msg_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
+    None
 }
 
 /// A user turn the agent has not finished with, or an assistant turn still running.
-fn history_entry_in_flight(entry: &Value) -> bool {
+pub(super) fn history_entry_in_flight(entry: &Value) -> bool {
     let role = entry.get("role").and_then(Value::as_str);
     let st = entry.get("status").and_then(Value::as_str);
     (role == Some("user") && matches!(st, Some("pending" | "processing" | "seen")))
@@ -1346,11 +1549,14 @@ pub(super) async fn handle_create_session(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateSessionParams = decode_params("createSession", params)?;
-    require_writable(runtime)?;
 
-    let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
+    if is_encrypted_workspace(runtime, &ws) {
+        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+    }
+    require_writable(runtime)?;
+    let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
 
     let snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
@@ -1421,11 +1627,16 @@ pub(super) async fn handle_create_session(
             },
         );
     };
-    let history_backend = if parsed.prefer_roost == Some(true) {
-        "roost"
-    } else {
-        "loro"
-    };
+    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
+    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+    let history_backend = resolve_new_session_history_backend_from_sources(
+        rows.map(Vec::as_slice),
+        &meta_rows,
+        &machine_id,
+        parsed.prefer_roost == Some(true)
+            && !matches!(security_mode, WorkspaceSecurityMode::Unknown),
+        encrypted,
+    );
 
     let tab_owner = parsed
         .parent_session_id
@@ -1658,7 +1869,10 @@ pub(super) async fn handle_create_session(
     if let Some(rev) = parsed.agent_role_revision {
         meta_map.push(("agentRoleRevision", json!(rev)));
     }
-    if let Some(ref tid) = initial_turn_id {
+    let is_roost_backend = history_backend == "roost";
+    if let Some(ref tid) = initial_turn_id
+        && !is_roost_backend
+    {
         meta_map.push(("messageQueueUpdatedAt", json!(now_ms)));
         meta_map.push(("latestUserMsgId", json!(tid)));
     }
@@ -1755,9 +1969,43 @@ pub(super) async fn handle_create_session(
             .as_ref()
             .map(|(owner, _)| owner.as_str())
             .or(parsed.parent_session_id.as_deref()),
-        initial_mq_item.as_ref(),
+        if is_roost_backend {
+            None
+        } else {
+            initial_mq_item.as_ref()
+        },
     )
     .await?;
+
+    // 1b. For Roost sessions with an initial prompt, persist `humanInputReceipts`, atomically
+    //     write and seal the Roost `primary` turn, and confirm upload BEFORE publishing `:meta`
+    //     `latestUserMsgId` so neither daemon strands an unactivated turn nor retires missingHistory.
+    let mut initial_roost_dispatch: Option<(String, Value)> = None;
+    if is_roost_backend
+        && let (Some(item), Some(tid)) = (initial_mq_item.as_ref(), initial_turn_id.as_deref())
+    {
+        let normalized_cfg = write_and_sync_roost_initial_turn(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &doc,
+            read_mode(runtime),
+            session_coord.is_remote_configured(),
+            &machine_id,
+            tid,
+            &user_id,
+            &iso,
+            &composed_text,
+            &item["acpSessionConfig"],
+            trimmed_str(item.get("e2eeIntent")),
+            &meta_kv,
+        )
+        .await?;
+        meta_map.push(("messageQueueUpdatedAt", json!(now_ms)));
+        meta_map.push(("latestUserMsgId", json!(tid)));
+        initial_roost_dispatch = Some((tid.to_string(), normalized_cfg));
+    }
 
     // 2. Atomically publish Meta Flock entry (`["e", "session-{sid}"] = true`, `["m", "session-{sid}", ...]`).
     let mut wire_fields = Vec::with_capacity(meta_map.len());
@@ -1782,6 +2030,22 @@ pub(super) async fn handle_create_session(
             Err(err) if is_precondition_failed(&err) => continue,
             Err(err) => return Err(map_client_err(err)),
         }
+    }
+
+    if let Some((tid, input_cfg)) = initial_roost_dispatch {
+        dispatch_roost_initial_turn_rpc(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &session_coord,
+            &machine_id,
+            &tid,
+            &user_id,
+            &iso,
+            &input_cfg,
+        )
+        .await;
     }
 
     // 3. Flush catalog projection & immediately open/subscribe to the new session.
@@ -1826,9 +2090,11 @@ pub(super) async fn handle_create_tab(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateTabParams = decode_params("createTab", params)?;
-    require_writable(runtime)?;
-
     let (ws, _ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
+    if is_encrypted_workspace(runtime, &ws) {
+        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+    }
+    require_writable(runtime)?;
     drop(
         catalog_coord
             .ensure_snapshot(!runtime.read_only_offline())
@@ -1871,7 +2137,9 @@ pub(super) async fn handle_create_tab(
         session_id: parsed.session_id,
         machine_id,
         agent_config_id,
-        user_id: trimmed_str(parent_fields.get("userId")),
+        // Always attribute tabs and their initial prompts to the authenticated calling user,
+        // never spoofing a different member who created the parent session (P1-6).
+        user_id: None,
         prefer_roost: parsed.prefer_roost.or_else(|| {
             Some(trimmed_str(parent_fields.get("historyBackend")).as_deref() == Some("roost"))
         }),
@@ -1923,13 +2191,19 @@ pub(super) async fn handle_control_turn(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: ControlTurnParams = decode_params("controlTurn", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
-    let (_meta_tx, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let is_roost = is_roost_session(&meta_fields);
+    if is_roost {
+        assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+    } else if is_encrypted_workspace(runtime, &ws) {
+        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+    }
+    require_writable(runtime)?;
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_archived"));
     }
@@ -1937,22 +2211,43 @@ pub(super) async fn handle_control_turn(
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
     let (_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
-    let (_synced, _tracked_doc, tracked_roost) = session_coord
+    let (tracked_synced, _tracked_doc, tracked_roost) = session_coord
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
+    let effective_roost = hydrate_roost_turns_if_cold(
+        &ns,
+        &ws,
+        &sid,
+        is_roost,
+        tracked_synced,
+        tracked_roost,
+        roost_opts.encrypted,
+        mode,
+    )
+    .await;
     let active_turn_id = Some(parsed.turn_id.trim())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
-            resolve_active_turn_id_for_cancel(&root_val, &tracked_roost, &meta_fields, &roost_opts)
+            if parsed.action == ControlTurnAction::Steer {
+                find_active_assistant_turn_id(Some(&root_val), &effective_roost, &roost_opts)
+            } else {
+                resolve_active_turn_id_for_cancel(
+                    &root_val,
+                    &effective_roost,
+                    &meta_fields,
+                    &roost_opts,
+                )
+            }
         });
 
     if parsed.action == ControlTurnAction::Steer {
         let out = steer_queued_input(
             runtime,
             &ws,
+            &ns,
             &sid,
             &doc,
             mode,

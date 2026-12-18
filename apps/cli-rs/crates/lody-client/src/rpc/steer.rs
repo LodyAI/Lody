@@ -1,18 +1,28 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lody_mobile_projection::{ControlTurnParams, ControlTurnResult, mq_item_matches_id};
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::{DocHandle, Namespace, ReadMode};
 use serde_json::{Map, Value, json};
 
+use super::roost_access::{assert_roost_write_allowed, is_roost_session};
+use super::roost_write::{
+    ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUploadOutcome, RoostUserEntryInput,
+    atomic_write_and_seal_roost_turn, build_lody_message_envelope, build_roost_user_entry,
+    load_roost_writer_identity, normalize_roost_input_config, persist_roost_control_receipt,
+    remove_mq_item_doc_cas, resolve_promoted_mq_turn_identity, resolve_roost_e2ee_intent,
+    roost_binding_key_b64, sync_roost_upload_bounded,
+};
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
     load_session_meta_fields_cas, now_epoch_ms, now_iso, read_session_doc_root, require_user_id,
     trimmed_str,
 };
-use crate::rooms::{session_doc_id, wire_value_from_json};
+use crate::rooms::{DEFAULT_REMOTE_ID, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
@@ -76,7 +86,7 @@ pub(super) fn build_steer_user_row(input: SteerUserRowInput<'_>) -> Value {
     row
 }
 
-fn build_human_author(user_id: &str, user_name: Option<&str>) -> Value {
+pub(super) fn build_human_author(user_id: &str, user_name: Option<&str>) -> Value {
     let mut map = Map::new();
     map.insert("v".to_string(), json!(1));
     map.insert("kind".to_string(), json!("human"));
@@ -91,7 +101,7 @@ fn build_human_author(user_id: &str, user_name: Option<&str>) -> Value {
     Value::Object(map)
 }
 
-fn history_items_from_input_config(
+pub(super) fn history_items_from_input_config(
     input_config: &Map<String, Value>,
     fallback_prompt: &str,
 ) -> Vec<Value> {
@@ -233,7 +243,7 @@ pub(super) async fn append_steer_turn_doc_cas(
     ))
 }
 
-fn push_map_entry_set_op(
+pub(super) fn push_map_entry_set_op(
     ops: &mut Vec<Value>,
     root_val: &Value,
     root_key: &str,
@@ -302,6 +312,7 @@ pub(super) async fn upsert_steer_turn_status_meta_cas(
 pub(super) async fn steer_queued_input(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
+    ns: &Namespace,
     sid: &SessionId,
     doc: &DocHandle,
     mode: ReadMode,
@@ -314,6 +325,10 @@ pub(super) async fn steer_queued_input(
     let not_applied = |reason: &str| ControlTurnResult::NotApplied {
         reason: Some(reason.to_string()),
     };
+    let is_roost = is_roost_session(meta_fields);
+    if is_roost {
+        assert_roost_write_allowed(runtime, ws, meta_fields, None).await?;
+    }
     let Some(message_id) = parsed
         .message_id
         .as_deref()
@@ -349,14 +364,154 @@ pub(super) async fn steer_queued_input(
         Some(id) => id,
         None => require_user_id(runtime, None).await?,
     };
-    let timestamp =
-        trimmed_str(item.get("timestamp")).unwrap_or_else(|| now_iso(now_epoch_ms(runtime)));
-    let is_roost = trimmed_str(meta_fields.get("historyBackend")).as_deref() == Some("roost");
+    let now_ms = now_epoch_ms(runtime);
+    let timestamp = trimmed_str(item.get("timestamp")).unwrap_or_else(|| now_iso(now_ms));
     let rpc_input_config = item
         .get("acpSessionConfig")
         .cloned()
         .unwrap_or_else(|| json!({}));
     let fallback_prompt = item.get("task").and_then(Value::as_str).unwrap_or("");
+
+    if is_roost {
+        let identity = resolve_promoted_mq_turn_identity(runtime, item, message_id, now_ms).await?;
+        let normalized_input_config =
+            normalize_roost_input_config(&rpc_input_config, fallback_prompt, meta_fields);
+        let e2ee_intent = resolve_roost_e2ee_intent(
+            runtime,
+            ws,
+            &machine_id,
+            sid,
+            &identity.turn_id,
+            &rpc_input_config,
+            &normalized_input_config,
+            identity.existing_intent,
+        )
+        .await?;
+        let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
+        let receipt_doc = persist_roost_control_receipt(
+            doc,
+            mode,
+            &identity.turn_id,
+            &identity.user_id,
+            Some(expected_turn_id),
+        )
+        .await?;
+        // Human steer omits `derivedFrom` so member-signed entries pass TS/Rust E2EE verification.
+        let roost_entry = build_roost_user_entry(RoostUserEntryInput {
+            turn_id: &identity.turn_id,
+            user_id: &identity.user_id,
+            timestamp: &identity.timestamp,
+            input_config: &normalized_input_config,
+            fallback_prompt,
+            author: identity.author.as_ref(),
+            user_name: identity.user_name.as_deref(),
+            e2ee_intent: e2ee_intent.as_deref(),
+            derived_from: None,
+            background_task_id: item.get("backgroundTaskId").and_then(Value::as_str),
+            is_steer: true,
+            meta_fields,
+        });
+        let envelope = build_lody_message_envelope(&identity.turn_id, "primary", &roost_entry);
+        let key_b64 = roost_binding_key_b64("message", &identity.turn_id, "primary");
+        atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
+            .await?;
+
+        // Never delete `mq` before the daemon confirms ownership (`applied || recoveryOwned`),
+        // and never write daemon-owned `:meta` `steerTurnStatuses` from the client. Keeping `mq`
+        // intact on RPC unavailability, upload refusal, or non-`recoveryOwned` rejection prevents
+        // silent message loss because `atomic_write_and_seal_roost_turn` is idempotent on retries
+        // and later `manageMessageQueue(send)` / daemon drain promotes the turn via `:meta`.
+        session_coord.set_steer_receipt(
+            sid,
+            identity.turn_id.clone(),
+            expected_turn_id.to_string(),
+            "pending",
+        );
+        session_coord.set_doc_value_and_flush(sid, receipt_doc);
+
+        // Immediately dispatch `session/steer` RPC concurrently with bounded `[roost_room, doc_room]`
+        // upload push, without blocking the RPC on cloud upload ACK (`session-send-delivery.ts:708-744`).
+        let remote_configured = session_coord.is_remote_configured();
+        let rpc_fut = best_effort_feature_rpc(
+            runtime,
+            ws,
+            &machine_id,
+            "session/steer",
+            json!({
+                "sessionId": sid.0,
+                "expectedTurnId": expected_turn_id,
+                "userTurnId": identity.turn_id,
+                "userId": identity.user_id,
+                "timestamp": identity.timestamp,
+                "inputConfig": normalized_input_config,
+            }),
+        );
+        let upload_fut = sync_roost_upload_bounded(
+            runtime,
+            ns,
+            ws,
+            sid,
+            remote_configured,
+            ROOST_UPLOAD_ACK_TIMEOUT_MS,
+            false,
+        );
+        let (rpc_res, upload) = tokio::join!(rpc_fut, upload_fut);
+        let reply = match rpc_res {
+            Ok(reply) => reply,
+            Err(_) => {
+                session_coord.clear_steer_receipt(sid, &identity.turn_id);
+                drop(session_coord.refresh_session(sid, false, true).await);
+                if let RoostUploadOutcome::Terminal { reason }
+                | RoostUploadOutcome::WriteBlocked { reason, .. } = upload
+                {
+                    return Ok(not_applied(&reason));
+                }
+                return Ok(not_applied("rpc_unavailable"));
+            }
+        };
+        let applied = reply.get("applied").and_then(Value::as_bool) == Some(true);
+        let recovery_owned = reply.get("recoveryOwned").and_then(Value::as_bool) == Some(true);
+        if applied || recovery_owned {
+            let post_mq_doc = remove_mq_item_doc_cas(doc, mode, message_id, false).await?;
+            if applied {
+                session_coord.set_steer_receipt(
+                    sid,
+                    identity.turn_id.clone(),
+                    expected_turn_id.to_string(),
+                    "accepted",
+                );
+                session_coord.mark_rpc_delivered(sid, identity.turn_id);
+            } else {
+                session_coord.clear_steer_receipt(sid, &identity.turn_id);
+            }
+            session_coord.set_doc_value_and_flush(sid, post_mq_doc);
+            if remote_configured {
+                drop(
+                    tokio::time::timeout(
+                        Duration::from_millis(ROOST_UPLOAD_ACK_TIMEOUT_MS),
+                        ns.sync_rooms(
+                            vec![RoomKey::doc(session_doc_id(sid))],
+                            Some(DEFAULT_REMOTE_ID),
+                            false,
+                        ),
+                    )
+                    .await,
+                );
+            }
+            drop(session_coord.refresh_session(sid, false, true).await);
+            if applied {
+                return Ok(ControlTurnResult::Applied);
+            }
+        } else {
+            session_coord.clear_steer_receipt(sid, &identity.turn_id);
+            drop(session_coord.refresh_session(sid, false, true).await);
+        }
+        let reason = trimmed_str(reply.get("disposition"))
+            .or_else(|| trimmed_str(reply.get("error")))
+            .unwrap_or_else(|| "not_applied".to_string());
+        return Ok(not_applied(&reason));
+    }
+
     let user_row = build_steer_user_row(SteerUserRowInput {
         turn_id: message_id,
         user_id: &user_id,
@@ -370,21 +525,16 @@ pub(super) async fn steer_queued_input(
         meta_fields,
     });
 
-    let pre_write = if !is_roost {
-        let pre =
-            append_steer_turn_doc_cas(doc, mode, message_id, expected_turn_id, &user_id, &user_row)
-                .await?;
-        session_coord.set_steer_receipt(
-            sid,
-            message_id.to_string(),
-            expected_turn_id.to_string(),
-            "pending",
-        );
-        session_coord.set_doc_value_and_flush(sid, pre.doc_val.clone());
-        Some(pre)
-    } else {
-        None
-    };
+    let pre =
+        append_steer_turn_doc_cas(doc, mode, message_id, expected_turn_id, &user_id, &user_row)
+            .await?;
+    session_coord.set_steer_receipt(
+        sid,
+        message_id.to_string(),
+        expected_turn_id.to_string(),
+        "pending",
+    );
+    session_coord.set_doc_value_and_flush(sid, pre.doc_val.clone());
 
     let reply = match best_effort_feature_rpc(
         runtime,
@@ -404,20 +554,15 @@ pub(super) async fn steer_queued_input(
     {
         Ok(reply) => reply,
         Err(err) => {
-            if let Some(ref pre) = pre_write {
-                drop(
-                    rollback_steer_turn_doc_cas(doc, mode, sid, message_id, pre, session_coord)
-                        .await,
-                );
-            }
+            drop(
+                rollback_steer_turn_doc_cas(doc, mode, sid, message_id, &pre, session_coord).await,
+            );
             return Err(err);
         }
     };
 
     if reply.get("applied").and_then(Value::as_bool) != Some(true) {
-        if let Some(ref pre) = pre_write {
-            rollback_steer_turn_doc_cas(doc, mode, sid, message_id, pre, session_coord).await?;
-        }
+        rollback_steer_turn_doc_cas(doc, mode, sid, message_id, &pre, session_coord).await?;
         let reason = trimmed_str(reply.get("disposition"))
             .or_else(|| trimmed_str(reply.get("error")))
             .unwrap_or_else(|| "not_applied".to_string());
@@ -431,19 +576,17 @@ pub(super) async fn steer_queued_input(
         expected_turn_id,
         &user_id,
         &user_row,
-        !is_roost,
+        true,
     )
     .await?;
     session_coord.set_doc_value_and_flush(sid, committed_doc);
-    if !is_roost {
-        session_coord.set_steer_receipt(
-            sid,
-            message_id.to_string(),
-            expected_turn_id.to_string(),
-            "accepted",
-        );
-        session_coord.mark_rpc_delivered(sid, message_id.to_string());
-    }
+    session_coord.set_steer_receipt(
+        sid,
+        message_id.to_string(),
+        expected_turn_id.to_string(),
+        "accepted",
+    );
+    session_coord.mark_rpc_delivered(sid, message_id.to_string());
     Ok(ControlTurnResult::Applied)
 }
 
