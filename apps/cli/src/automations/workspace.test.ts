@@ -855,6 +855,79 @@ describe('Automation control authority', () => {
     expect(await backend.getMessageQueue()).toHaveLength(1);
     expect(meta.autoDelivery).toMatchObject({ state: 'merge', prUrl });
   });
+  it('defers a queued mark_ready request when unpushed commits arrive before idle and resumes after push', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://gitlab.com/team/service/-/merge_requests/11';
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceUnpushed: false,
+      pullRequests: [{ url: prUrl, status: 'draft' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await host.recordObservations(
+      meta as never,
+      'team/service',
+      [
+        {
+          provider: 'gitlab',
+          number: 11,
+          url: prUrl,
+          status: 'draft',
+          headSha: 'd'.repeat(40),
+          ciState: 'pending',
+          mergeState: 'unknown',
+          updatedAt: new Date(Date.now()).toISOString(),
+        },
+      ],
+      Date.now()
+    );
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const receiptsBefore = host.ledger
+      .activities()
+      .filter((receipt) => receipt.event.source === 'lody/auto-delivery');
+    expect(receiptsBefore).toHaveLength(1);
+    expect(receiptsBefore[0]).toMatchObject({ state: 'blocked', reason: 'session_work_active' });
+
+    // Agent finishes turn with an unpushed commit before the mark_ready receipt dispatches.
+    meta.workspaceUnpushed = true;
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(receiptsBefore[0].id)).toMatchObject({
+      state: 'blocked',
+      reason: 'guard:delivery_workspace_unpushed',
+    });
+    expect(meta.autoDelivery).toMatchObject({
+      state: 'stalled',
+      reason: 'workspace_unpushed',
+      prUrl,
+    });
+
+    // After pushing, the same mark_ready receipt dispatches without burning a second attempt.
+    meta.workspaceUnpushed = false;
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await backend.getMessageQueue()).toHaveLength(1);
+    expect(
+      host.ledger.activities().filter((receipt) => receipt.event.source === 'lody/auto-delivery')
+    ).toHaveLength(1);
+    expect(meta.autoDelivery).toMatchObject({ state: 'pr', prUrl });
+  });
   it('enables recovery for the current confirmed failure without replaying a later input', async () => {
     const meta = {
       id: 'session-a',

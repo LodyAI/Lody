@@ -337,6 +337,11 @@ export function decideDelivery(input: {
   if (input.lastStep?.state === 'stopped')
     return emit(lastUrl, { state: 'stalled', reason: 'stopped' });
   if (input.lastStep?.state === 'blocked') {
+    if (last && input.lastStep.reason === 'guard:delivery_workspace_unpushed') {
+      return input.workspacePending
+        ? emit(lastUrl, { state: 'stalled', reason: 'workspace_unpushed' })
+        : emit(lastUrl, stepStatusPayload(last));
+    }
     if (input.lastStep.transient && last) {
       const since = last.blockedSince ?? now;
       if (last.blockedSince === undefined) progress.lastStep = { ...last, blockedSince: since };
@@ -564,14 +569,13 @@ export function reconcileDeliveryProgressOnConfigure(
 
   let cancelledEventId: string | undefined;
   const last = progress.lastStep;
-  if (last && !isDeliveryStepAllowedByOptions(last, options).allowed) {
+  if (
+    last &&
+    !isDeliveryStepAllowedByOptions(last, options).allowed &&
+    isUnsentStep(ledger, last.eventId)
+  ) {
     cancelledEventId = last.eventId;
-    const receipts = ledger.eventReceipts(DELIVERY_EVENT_SOURCE, last.eventId);
-    const hasDeliveredReceipt = receipts.some(
-      (receipt) =>
-        receipt.state === 'running' || receipt.state === 'settled' || receipt.state === 'unknown'
-    );
-    if (!hasDeliveredReceipt && last.step !== 'create_pr') {
+    if (last.step !== 'create_pr') {
       const attempts = readPrAttempts(progress, last.prUrl);
       if (last.step === 'mark_ready') {
         delete attempts.readyRequested;
@@ -650,6 +654,26 @@ function stepOutcome(ledger: AutomationLedger, eventId: string): StepOutcome {
     item.updatedAt > latest.updatedAt ? item : latest
   );
   return receiptOutcome(receipt);
+}
+
+/**
+ * True only when a step has not yet started executing and has not already reached a
+ * terminal or permanent-block state. Failed/cancelled steps stay stopped until the
+ * user turns Auto delivery on again.
+ */
+function isUnsentStep(ledger: AutomationLedger, eventId: string): boolean {
+  const receipts = ledger.eventReceipts(DELIVERY_EVENT_SOURCE, eventId);
+  if (receipts.length === 0) {
+    return ledger.hasEventDelivery(DELIVERY_EVENT_SOURCE, eventId);
+  }
+  const outcome = stepOutcome(ledger, eventId);
+  const resumableBlock =
+    outcome.state === 'blocked' &&
+    (outcome.transient === true || outcome.reason === 'guard:delivery_workspace_unpushed');
+  if (outcome.state !== 'outstanding' && !resumableBlock) {
+    return false;
+  }
+  return receipts.every((receipt) => CANCELLABLE_DELIVERY_STATES.has(receipt.state));
 }
 
 const receiptOutcome = (receipt: AutomationReceipt): StepOutcome => {
@@ -733,12 +757,24 @@ export function advanceDelivery(input: {
     const snapshot = readPullRequestSnapshot(ledger, meta.id, url);
     if (snapshot) prs[url] = snapshot;
   }
+  const workspacePending = meta.workspaceDirty === true || meta.workspaceUnpushed === true;
+  if (!workspacePending && progress.lastStep) {
+    for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, progress.lastStep.eventId)) {
+      if (
+        receipt.state === 'blocked' &&
+        receipt.reason === 'guard:delivery_workspace_unpushed' &&
+        (receipt.retryAt ?? 0) > now
+      ) {
+        ledger.update(receipt.id, 'blocked', { retryAt: now }, now);
+      }
+    }
+  }
   const decision = decideDelivery({
     options,
     progress,
     candidates,
     prs,
-    workspacePending: meta.workspaceDirty === true || meta.workspaceUnpushed === true,
+    workspacePending,
     ...(progress.lastStep ? { lastStep: stepOutcome(ledger, progress.lastStep.eventId) } : {}),
     now,
   });
@@ -864,13 +900,15 @@ function buildDeliveryStepEvent({
 }
 
 /**
- * Admission guard: the request is still the latest one and its pull request has
- * not moved on (a new head, a merge or a close makes it obsolete).
+ * Admission guard: the request is still the latest one, its options still permit it,
+ * its pull request has not moved on (a new head, a merge or a close makes it obsolete),
+ * and the workspace has no unpublished local work.
  */
 export function deliveryStepCurrent(
   ledger: AutomationLedger,
   sessionId: string,
-  eventId: string
+  eventId: string,
+  context?: { workspacePending?: boolean }
 ): ConditionObservation {
   const step = readDeliveryProgress(ledger, sessionId)?.lastStep;
   if (step?.eventId !== eventId) return { value: 'no', reason: 'delivery_step_replaced' };
@@ -882,21 +920,22 @@ export function deliveryStepCurrent(
   if (!step.prUrl) return { value: 'no', reason: 'delivery_pr_changed' };
   const pr = readPullRequestSnapshot(ledger, sessionId, step.prUrl);
   if (!pr) return { value: 'unknown', reason: 'delivery_pr_unobserved' };
-  switch (step.step) {
-    case 'mark_ready':
-      return pr.status === 'draft'
-        ? { value: 'yes', reason: 'delivery_current' }
-        : { value: 'no', reason: 'delivery_pr_changed' };
-    case 'fix_ci':
-    case 'resolve_conflicts':
-      return pr.status === 'open' && pr.headSha === step.headSha
-        ? { value: 'yes', reason: 'delivery_current' }
-        : { value: 'no', reason: 'delivery_pr_changed' };
-    case 'merge':
-      return pr.status === 'open' && pr.headSha === step.headSha && pr.mergeability !== 'queued'
-        ? { value: 'yes', reason: 'delivery_current' }
-        : { value: 'no', reason: 'delivery_pr_changed' };
+  const stillApplicable = (() => {
+    switch (step.step) {
+      case 'mark_ready':
+        return pr.status === 'draft';
+      case 'fix_ci':
+      case 'resolve_conflicts':
+        return pr.status === 'open' && pr.headSha === step.headSha;
+      case 'merge':
+        return pr.status === 'open' && pr.headSha === step.headSha && pr.mergeability !== 'queued';
+    }
+  })();
+  if (!stillApplicable) return { value: 'no', reason: 'delivery_pr_changed' };
+  if (context?.workspacePending) {
+    return { value: 'unknown', reason: 'delivery_workspace_unpushed' };
   }
+  return { value: 'yes', reason: 'delivery_current' };
 }
 
 const prTargetFields = {
@@ -1009,6 +1048,31 @@ const deliveryStatusKey = (
   ]);
 };
 
+/** Owner linkage and workspace publication for a child Tab; writes stay Session-scoped. */
+export async function resolveDeliveryMeta(
+  manager: LoroDocumentManager,
+  meta: SessionMeta
+): Promise<SessionMeta> {
+  if (!meta.parentSessionId) return meta;
+  const ownerRecord = await manager.repo.getDocMeta(getSessionRoomId(meta.parentSessionId));
+  const owner = ownerRecord?.meta as SessionMeta | undefined;
+  if (!ownerRecord || !owner || isLoroRepoDocDeleted(ownerRecord)) return meta;
+  if (resolveSessionPullRequests(meta).length > 0) {
+    return {
+      ...meta,
+      workspaceDirty: meta.workspaceDirty ?? owner.workspaceDirty,
+      workspaceUnpushed: meta.workspaceUnpushed ?? owner.workspaceUnpushed,
+    };
+  }
+  return {
+    ...meta,
+    pullRequests: owner.pullRequests,
+    pullRequestState: owner.pullRequestState,
+    workspaceDirty: owner.workspaceDirty,
+    workspaceUnpushed: owner.workspaceUnpushed,
+  };
+}
+
 /**
  * Serializes `SessionMeta.autoDelivery` publication separately from engine `gate`.
  * Invariant: release `statusLock` before calling `Automations.cancel` (AB-BA order).
@@ -1057,25 +1121,6 @@ export class DeliveryCoordinator {
     );
   }
 
-  /** Owner linkage and workspace publication for a child Tab; writes stay Session-scoped. */
-  private async deliveryMeta(
-    manager: LoroDocumentManager,
-    meta: SessionMeta
-  ): Promise<SessionMeta> {
-    if (!meta.parentSessionId) return meta;
-    if (resolveSessionPullRequests(meta).length > 0) return meta;
-    const ownerRecord = await manager.repo.getDocMeta(getSessionRoomId(meta.parentSessionId));
-    const owner = ownerRecord?.meta as SessionMeta | undefined;
-    if (!ownerRecord || !owner || isLoroRepoDocDeleted(ownerRecord)) return meta;
-    return {
-      ...meta,
-      pullRequests: owner.pullRequests,
-      pullRequestState: owner.pullRequestState,
-      workspaceDirty: owner.workspaceDirty,
-      workspaceUnpushed: owner.workspaceUnpushed,
-    };
-  }
-
   /** Advance all enabled Auto delivery rules on this machine and sync status transitions. */
   advanceAll(): Effect.Effect<void, unknown> {
     return this.withStatusLock(async (now) => {
@@ -1088,7 +1133,7 @@ export class DeliveryCoordinator {
           const record = await manager.repo.getDocMeta(roomId);
           const meta = record?.meta as SessionMeta | undefined;
           if (!record || !meta || isLoroRepoDocDeleted(record) || meta.isArchived) continue;
-          const effectiveMeta = await this.deliveryMeta(manager, meta);
+          const effectiveMeta = await resolveDeliveryMeta(manager, meta);
           const decision = advanceDelivery({
             ledger,
             meta: effectiveMeta,

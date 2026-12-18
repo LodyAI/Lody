@@ -2649,6 +2649,117 @@ describe('Auto delivery', () => {
     expect(deliver(ledger, 127)).toHaveLength(1);
   });
 
+  it('keeps failed or cancelled delivery stopped when options are retuned', () => {
+    const head = 'a'.repeat(40);
+    // 1. Failed fix_ci stays stopped even after CI passes and user turns off fixCi.
+    {
+      const opts = { fixCi: true, resolveConflicts: true, merge: true };
+      const ledger = enabled(opts);
+      try {
+        observePullRequests(ledger, linked, 'owner/project', [pr(head, 'f', 'c')], 100);
+        expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 101 }).step?.step).toBe(
+          'fix_ci'
+        );
+        const fixReceipt = required(deliver(ledger, 102)[0]);
+        ledger.update(fixReceipt.id, 'accepted', { state: 'failed', reason: 'turn_failed' }, 103);
+
+        observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+        const fixOff = { ...opts, fixCi: false };
+        configureSessionPolicies(ledger, 'session', 'user', { autoDeliver: fixOff }, 111);
+        expect(reconcileDeliveryProgressOnConfigure(ledger, linked, fixOff, 111)).toBeUndefined();
+
+        const next = advanceDelivery({ ledger, meta: linked, options: fixOff, now: 112 });
+        expect(next.step).toBeUndefined();
+        expect(next.status).toMatchObject({ state: 'stalled', reason: 'request_failed' });
+      } finally {
+        ledger.close();
+      }
+    }
+
+    // 2. Failed merge stays stopped and does not re-issue merge for the same head when mergeMethod changes.
+    {
+      const opts = {
+        fixCi: true,
+        resolveConflicts: true,
+        merge: true,
+        mergeMethod: 'squash' as const,
+      };
+      const ledger = enabled(opts);
+      try {
+        observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+        expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 101 }).step?.step).toBe(
+          'merge'
+        );
+        const mergeReceipt = required(deliver(ledger, 102)[0]);
+        ledger.update(
+          mergeReceipt.id,
+          'accepted',
+          { state: 'failed', reason: 'merge_command_failed' },
+          103
+        );
+
+        const rebaseOpts = { ...opts, mergeMethod: 'rebase' as const };
+        configureSessionPolicies(ledger, 'session', 'user', { autoDeliver: rebaseOpts }, 110);
+        expect(
+          reconcileDeliveryProgressOnConfigure(ledger, linked, rebaseOpts, 110)
+        ).toBeUndefined();
+
+        const next = advanceDelivery({ ledger, meta: linked, options: rebaseOpts, now: 111 });
+        expect(next.step).toBeUndefined();
+        expect(next.status).toMatchObject({ state: 'stalled', reason: 'request_failed' });
+      } finally {
+        ledger.close();
+      }
+    }
+  });
+
+  it('defers an unsent mark_ready step when workspace becomes unpushed and resumes without burning the attempt', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'd'.repeat(40);
+      observePullRequests(
+        ledger,
+        linked,
+        'owner/project',
+        [{ ...pr(head, 'p', 'u'), status: 'draft' }],
+        100
+      );
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('mark_ready');
+      const receipt = required(deliver(ledger, 102)[0]);
+
+      // Admission guard defers while workspace has unpublished local changes.
+      expect(
+        deliveryStepCurrent(ledger, 'session', receipt.event.id, { workspacePending: true })
+      ).toEqual({ value: 'unknown', reason: 'delivery_workspace_unpushed' });
+
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        103
+      );
+
+      const unpushedMeta = { ...linked, workspaceUnpushed: true };
+      const paused = advanceDelivery({ ledger, meta: unpushedMeta, options: opts, now: 104 });
+      expect(paused.step).toBeUndefined();
+      expect(paused.status).toMatchObject({ state: 'stalled', reason: 'workspace_unpushed' });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
+
+      // Once pushed, retryAt wakes immediately and the original mark_ready receipt is eligible again.
+      const resumed = advanceDelivery({ ledger, meta: linked, options: opts, now: 105 });
+      expect(resumed.step).toBeUndefined();
+      expect(resumed.status).toMatchObject({ state: 'pr', prUrl });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(105);
+      expect(
+        deliveryStepCurrent(ledger, 'session', receipt.event.id, { workspacePending: false })
+      ).toEqual({ value: 'yes', reason: 'delivery_current' });
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('acts immediately on an already-observed new head after a superseded step', () => {
     const ledger = enabled({ fixCi: true, resolveConflicts: true, merge: false });
     try {
