@@ -215,6 +215,72 @@ describe('Today convert-to-task prompt', () => {
   });
 });
 
+describe('Today convert-to-task prompt with blocks and images', () => {
+  const chart = (seed: number, alt?: string): TodayImageRef => ({
+    assetId: createTodayAssetId(seed, (bytes) => bytes.fill(seed)),
+    transport: 'cloud',
+    mime: 'image/png',
+    bytes: 10,
+    width: 8,
+    height: 4,
+    ...(alt ? { alt } : {}),
+  });
+
+  it('keeps the node and its children whole: to-dos, code, tables and image links', async () => {
+    const { buildConvertPrompt, TODAY_CONVERT_IMAGE_HINT } = await import(
+      '../src/components/today/editor/block-selection'
+    );
+    const fragment: TodayFragment = {
+      text: 'Fix [the] chart',
+      todo: 'todo',
+      image: chart(1, 'p95 [week]'),
+      children: [
+        { text: 'retry()\n  .run()', block: { kind: 'code', lang: 'ts' }, children: [] },
+        {
+          text: '| A | B |\n| --- | --- |\n| 1 | 2 |',
+          block: { kind: 'table' },
+          children: [],
+        },
+        { text: '', image: chart(2), children: [] },
+      ],
+    };
+    const links = new Map([
+      [chart(1).assetId, 'https://lody.ai/acme/today?member=u&date=2026-12-18&workspace=ws&focus=1%400'],
+      [chart(2).assetId, 'lody://today/u/2026-12-18?workspace=ws&focus=3%400'],
+    ]);
+    const prompt = buildConvertPrompt(fragment, () => '', [], (image) => links.get(image.assetId) ?? null);
+    expect(prompt).toBe(
+      [
+        '[ ] Fix [the] chart',
+        '![p95 week](https://lody.ai/acme/today?member=u&date=2026-12-18&workspace=ws&focus=1%400)',
+        '```ts',
+        'retry()',
+        '  .run()',
+        '```',
+        '| A | B |',
+        '| --- | --- |',
+        '| 1 | 2 |',
+        '- ![](lody://today/u/2026-12-18?workspace=ws&focus=3%400)',
+        '',
+        TODAY_CONVERT_IMAGE_HINT,
+      ].join('\n')
+    );
+    expect(TODAY_CONVERT_IMAGE_HINT).toContain('lody_today');
+    expect(TODAY_CONVERT_IMAGE_HINT).toContain('getImage');
+    expect(TODAY_CONVERT_IMAGE_HINT).toContain('lody today image get');
+  });
+
+  it('writes a code or table node itself as its block, and adds no hint without images', async () => {
+    const { buildConvertPrompt } = await import('../src/components/today/editor/block-selection');
+    const code: TodayFragment = {
+      text: 'a < b',
+      block: { kind: 'code', lang: 'sh' },
+      children: [{ text: 'run it', children: [] }],
+    };
+    expect(buildConvertPrompt(code, () => '')).toBe('```sh\na < b\n```\n- run it');
+  });
+});
+
 describe('Today Mod+A on a block selection', () => {
   it('climbs one ancestor per press, to the common ancestor of several, then the whole day, then stops', async () => {
     const { escalateSelection } = await import('../src/components/today/editor/block-selection');
