@@ -2,8 +2,9 @@ import {
   getCurrentPullRequestsByRepository,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  knownGitHostInstancesFromSession,
   LODY_MAX_CHAIN_DEPTH,
-  parseGitHubPullRequestUrl,
+  parsePullRequestUrl,
   resolveSessionPullRequests,
   type AgentConfigId,
   type MachineId,
@@ -262,12 +263,14 @@ export async function observeCurrentPr(
   const meta = await readPullRequestOwnerMeta(deps.manager, sessionId);
   if (!meta) return { value: 'unknown', reason: 'source_session_unavailable' };
   const linked = resolveSessionPullRequests(meta);
-  const repository = parseGitHubPullRequestUrl(prUrl)?.repoFullName.toLowerCase();
-  const pr = linked
-    .filter(
-      (item) => parseGitHubPullRequestUrl(item.url)?.repoFullName.toLowerCase() === repository
-    )
-    .at(-1);
+  const knownInstances = knownGitHostInstancesFromSession(meta);
+  const prRepoIdentity = (url: string): string | null => {
+    const parsed = parsePullRequestUrl(url, knownInstances);
+    if (!parsed) return null;
+    return `${parsed.provider}|${parsed.baseUrl.toLowerCase()}|${parsed.repoFullName.toLowerCase()}`;
+  };
+  const repository = prRepoIdentity(prUrl);
+  const pr = linked.filter((item) => prRepoIdentity(item.url) === repository).at(-1);
   if (!repository || !pr) return { value: 'unknown', reason: 'pr_link_unconfirmed' };
   if (pr.url !== prUrl) return { value: 'no', reason: 'pr_superseded' };
   const observation = deps.ledger.checkpoint(pullRequestCheckpointId(sessionId, prUrl));

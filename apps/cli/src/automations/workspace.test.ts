@@ -650,6 +650,57 @@ describe('Automation control authority', () => {
     }
   );
 
+  it('archives an idle Session after its self-hosted GitLab MR merges', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    const url = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/19';
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      collaborationStopped: false,
+      isArchived: false,
+      project: {
+        kind: 'gitlab' as const,
+        branch: 'main',
+        remoteRepo: {
+          provider: 'gitlab' as const,
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'org/team/app',
+        },
+      },
+      pullRequests: [{ url, status: 'merged' as const }],
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    await host.recordObservations(
+      meta as never,
+      'org/team/app',
+      [
+        {
+          number: 19,
+          url,
+          status: 'merged',
+          headRefName: 'feat/gitlab',
+          headSha: 'abc123',
+          updatedAt: '2026-01-01T00:00:00Z',
+          ciState: 's',
+          mergeState: 'c',
+        },
+      ],
+      100_000
+    );
+    await host.command({
+      type: 'configure',
+      sessionId: meta.id,
+      settings: { archiveAfterMerge: true },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(meta.isArchived).toBe(true);
+    expect(host.ledger.activities()).toEqual([
+      expect.objectContaining({ state: 'settled', reason: 'session_archived' }),
+    ]);
+  });
+
   it('settles a fresh archive receipt when the Session group is already archived', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(100_000);

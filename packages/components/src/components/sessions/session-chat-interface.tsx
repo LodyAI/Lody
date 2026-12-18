@@ -216,6 +216,7 @@ import {
   machineSupportsMessageQuotes,
   formatPullRequestUrl,
   formatPullRequestShortLabel,
+  knownGitHostInstancesFromSession,
   parsePullRequestUrl,
   DEFAULT_GITLAB_BASE_URL,
   SESSION_FILE_MAX_COUNT,
@@ -3436,11 +3437,13 @@ export const SessionChatInterface = memo(
       sessionMachineOnlineStatus,
       sessionMachine
     );
-    const latestPrNumber = getPullRequestNumber(latestPr);
-    const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
+    const latestPrNumber = latestPrView?.number ?? getPullRequestNumber(latestPr);
+    const latestPrRepoFullName =
+      latestPrView?.repoFullName ?? getPullRequestRepoFullName(latestPr) ?? repoFullName;
     const latestPrIsGitLab = latestPrView?.provider === 'gitlab';
     const latestPrBaseUrl = latestPrIsGitLab
-      ? ((latestPr?.url ? parsePullRequestUrl(latestPr.url)?.baseUrl : undefined) ??
+      ? (latestPrView?.baseUrl ??
+        (latestPr?.url ? parsePullRequestUrl(latestPr.url)?.baseUrl : undefined) ??
         DEFAULT_GITLAB_BASE_URL)
       : undefined;
     const isGitLabContext = gitHostProvider === 'gitlab';
@@ -6658,6 +6661,7 @@ export const SessionChatInterface = memo(
         await dispatchPrompt(
           buildResolvePrConflictsPrompt(
             {
+              provider: latestPrView?.provider ?? gitHostProvider,
               repoFullName: latestPrRepoFullName,
               prNumber: latestPrNumber,
               prUrl: latestPr.url,
@@ -6673,10 +6677,12 @@ export const SessionChatInterface = memo(
       captureSessionEvent,
       dispatchPrompt,
       executionTurnConfigOverrides,
+      gitHostProvider,
       isResolvingConflicts,
       latestPr,
       latestPrNumber,
       latestPrRepoFullName,
+      latestPrView?.provider,
       session.id,
       t,
       workspaceDirty,
@@ -6697,6 +6703,7 @@ export const SessionChatInterface = memo(
         const accepted = await dispatchPrompt(
           buildFixCiErrorsPrompt(
             {
+              provider: latestPrView?.provider ?? gitHostProvider,
               repoFullName: latestPrRepoFullName,
               prNumber: latestPrNumber,
               prUrl: latestPr.url,
@@ -6715,10 +6722,12 @@ export const SessionChatInterface = memo(
       captureSessionEvent,
       dispatchPrompt,
       executionTurnConfigOverrides,
+      gitHostProvider,
       isPrActionPending,
       latestPr,
       latestPrNumber,
       latestPrRepoFullName,
+      latestPrView?.provider,
       session.id,
       t,
       workspaceDirty,
@@ -7438,9 +7447,13 @@ export const SessionChatInterface = memo(
     ]);
     const autoDeliveryOpenPullRequests = useMemo(() => {
       const ownerSession = workspaceSession ?? session;
+      const knownInstances = knownGitHostInstancesFromSession(ownerSession);
       return resolveSessionPullRequests(ownerSession)
         .filter((pr) => pr.status === 'open' || pr.status === 'draft')
-        .map((pr) => ({ url: pr.url, label: formatPullRequestShortLabel(pr.url) }));
+        .map((pr) => ({
+          url: pr.url,
+          label: formatPullRequestShortLabel(pr.url, knownInstances),
+        }));
     }, [session, workspaceSession]);
     const autoDeliveryActionState = resolveSessionInfoBarAutoDeliveryAction({
       canShowRemoteActions: canShowGitHubActions,

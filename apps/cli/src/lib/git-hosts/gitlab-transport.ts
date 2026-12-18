@@ -762,10 +762,46 @@ export class GitLabTransport {
         const parsed = parseRestMrItem(item);
         if (parsed && !seen.has(parsed.url)) {
           seen.add(parsed.url);
-          prs.push(parsed);
+          prs.push(statusByIid.get(parsed.number) ?? parsed);
         }
       }
       discoveries.push({ branch, prs, ok: true });
+    }
+
+    const discoveryIidsNeedingPipeline = new Set<number>();
+    for (const entry of discoveries) {
+      for (const pr of entry.prs) {
+        if (
+          (pr.status === 'open' || pr.status === 'draft') &&
+          pr.ciState === null &&
+          !statusByIid.has(pr.number)
+        ) {
+          discoveryIidsNeedingPipeline.add(pr.number);
+        }
+      }
+    }
+    if (discoveryIidsNeedingPipeline.size > 0) {
+      const enriched = new Map<number, PrObservation>();
+      const details = await mapWithConcurrency(
+        [...discoveryIidsNeedingPipeline],
+        DEFAULT_POLL_CONCURRENCY,
+        (iid) => restGet(`${baseApi}/${iid}`)
+      );
+      for (const detail of details) {
+        if (!detail.ok) {
+          if (detail.outcome.kind === 'rate-limited' || detail.outcome.kind === 'token-invalid') {
+            return detail.outcome;
+          }
+          continue;
+        }
+        const parsed = parseRestMrItem(detail.data);
+        if (parsed) enriched.set(parsed.number, parsed);
+      }
+      if (enriched.size > 0) {
+        for (const entry of discoveries) {
+          entry.prs = entry.prs.map((pr) => enriched.get(pr.number) ?? pr);
+        }
+      }
     }
 
     return {

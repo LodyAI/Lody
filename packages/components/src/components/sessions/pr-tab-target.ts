@@ -60,7 +60,8 @@ export function prViewToSelectedTab(view: SessionPullRequestView): SelectedPrTab
   const headCommitSha = getSessionPullRequestLegacyFields(view.pr).headCommitSha;
   if (view.provider === 'gitlab') {
     const baseUrl =
-      normalizeOptionalBaseUrl(parsePullRequestUrl(view.url)?.baseUrl) ?? DEFAULT_GITLAB_BASE_URL;
+      normalizeOptionalBaseUrl(view.baseUrl ?? parsePullRequestUrl(view.url)?.baseUrl) ??
+      DEFAULT_GITLAB_BASE_URL;
     return {
       provider: 'gitlab',
       baseUrl,

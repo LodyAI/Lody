@@ -3,6 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
+import {
+  classifyGitLabCiStatus,
+  classifyGitLabMergeability,
+  parseGraphQlMrNode,
+  parseRestMrItem,
+} from './gitlab-protocol';
 import { GitLabTransport } from './gitlab-transport';
 import { GitHostStore, parseGlabConfigYaml } from './host-store';
 import { GitHostService, handleMachineGitHostControl } from './index';
@@ -828,5 +834,144 @@ Host corp-gl
       status: 'unavailable',
       reason: 'binary',
     });
+  });
+
+  it('classifies GitLab mergeability, manual CI, auto-merge queue, and REST discovery pipelines safely', async () => {
+    // 1. Never treat ci_still_running or unrecognized detailed_merge_status as clean/mergeable.
+    expect(
+      classifyGitLabMergeability({
+        detailedMergeStatus: 'ci_still_running',
+        mergeStatus: 'can_be_merged',
+      })
+    ).toEqual({ mergeable: null, mergeableState: 'unknown', compactState: null });
+    expect(
+      classifyGitLabMergeability({
+        detailedMergeStatus: 'future_enterprise_policy_gate',
+        mergeStatus: 'can_be_merged',
+      })
+    ).toEqual({ mergeable: null, mergeableState: 'unknown', compactState: null });
+    for (const blocked of [
+      'status_checks_must_pass',
+      'security_policy_violations',
+      'merge_time',
+      'locked_paths',
+      'title_regex',
+      'merge_request_blocked',
+    ]) {
+      expect(
+        classifyGitLabMergeability({
+          detailedMergeStatus: blocked,
+          mergeStatus: 'can_be_merged',
+        })
+      ).toEqual({ mergeable: false, mergeableState: 'blocked', compactState: 'b' });
+    }
+
+    // 2. Manual pipeline jobs require human action rather than spinning in pending forever.
+    expect(classifyGitLabCiStatus('manual')).toEqual({
+      status: 'completed',
+      conclusion: 'action_required',
+      compactState: null,
+    });
+
+    // 3. Auto-merge / merge train maps to queuedForMerge only for open MRs.
+    expect(
+      parseGraphQlMrNode({
+        iid: '14',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/14',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'aaa111',
+        conflicts: false,
+        autoMergeEnabled: true,
+        detailedMergeStatus: 'mergeable',
+        headPipeline: { status: 'RUNNING' },
+      })
+    ).toMatchObject({ number: 14, status: 'open', queuedForMerge: true, ciState: 'p' });
+    expect(
+      parseRestMrItem({
+        iid: 15,
+        web_url: 'https://gitlab.com/org/app/-/merge_requests/15',
+        state: 'opened',
+        draft: true,
+        source_branch: 'feat/draft',
+        updated_at: '2026-01-01T00:00:00Z',
+        sha: 'bbb222',
+        has_conflicts: false,
+        merge_when_pipeline_succeeds: true,
+        detailed_merge_status: 'draft_status',
+      })?.queuedForMerge
+    ).toBeUndefined();
+
+    // 4. REST v4 fallback enriches newly discovered open MRs with head_pipeline via single-MR fetch.
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const href =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (href.endsWith('/api/graphql')) {
+        return new Response(JSON.stringify({ errors: [{ message: 'GraphQL is disabled' }] }), {
+          status: 200,
+        });
+      }
+      if (href.includes('/merge_requests/42')) {
+        return new Response(
+          JSON.stringify({
+            iid: 42,
+            web_url: 'https://git.corp.internal/org/app/-/merge_requests/42',
+            state: 'opened',
+            draft: false,
+            source_branch: 'feat/rest-discovery',
+            updated_at: '2026-01-01T00:00:00Z',
+            sha: 'ccc333',
+            has_conflicts: false,
+            auto_merge_enabled: true,
+            detailed_merge_status: 'mergeable',
+            head_pipeline: { status: 'success' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/merge_requests?')) {
+        return new Response(
+          JSON.stringify([
+            {
+              iid: 42,
+              web_url: 'https://git.corp.internal/org/app/-/merge_requests/42',
+              state: 'opened',
+              draft: false,
+              source_branch: 'feat/rest-discovery',
+              updated_at: '2026-01-01T00:00:00Z',
+              sha: 'ccc333',
+              has_conflicts: false,
+              detailed_merge_status: 'mergeable',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    const transport = track(new GitLabTransport({ fetchImpl }));
+    const outcome = await transport.executeBatch({
+      instance: {
+        id: 'git.corp.internal',
+        kind: 'gitlab',
+        baseUrl: 'https://git.corp.internal',
+        authMode: 'pat',
+      },
+      token: 'glpat-test',
+      repoPath: 'org/app',
+      statusIids: [],
+      discoveryBranches: ['feat/rest-discovery'],
+    });
+    expect(outcome.kind).toBe('success');
+    if (outcome.kind === 'success') {
+      expect(outcome.batch.discoveries[0]?.prs[0]).toMatchObject({
+        number: 42,
+        ciState: 's',
+        queuedForMerge: true,
+      });
+    }
   });
 });

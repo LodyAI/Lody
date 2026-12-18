@@ -1598,10 +1598,14 @@ export class PrPollScheduler {
           )
           .map((alive) => alive.meta),
       ];
+      const recordedByUrl = new Map<string, PrObservation>();
+      for (const observation of [...args.observations, ...discovered, ...newlyAssociated]) {
+        recordedByUrl.set(observation.url, observation);
+      }
       await runtime.handle.recordObservations?.(
         freshMeta,
         repoFullName,
-        [...args.observations, ...discovered],
+        [...recordedByUrl.values()],
         this.nowMs(),
         memberMetas
       );

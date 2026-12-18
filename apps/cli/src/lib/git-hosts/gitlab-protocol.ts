@@ -115,8 +115,9 @@ export function classifyGitLabCiStatus(
     case 'preparing':
     case 'waiting_for_resource':
     case 'scheduled':
-    case 'manual':
       return { status: 'queued', conclusion: null, compactState: 'p' };
+    case 'manual':
+      return { status: 'completed', conclusion: 'action_required', compactState: null };
     default:
       return null;
   }
@@ -145,36 +146,49 @@ export function classifyGitLabMergeability(args: {
     return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
   }
 
-  switch (args.detailedMergeStatus?.toLowerCase()) {
-    case 'mergeable':
-      return { mergeable: true, mergeableState: 'clean', compactState: 'c' };
-    case 'conflict':
-    case 'broken_status':
-      return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
-    case 'need_rebase':
-      return { mergeable: false, mergeableState: 'behind', compactState: 'h' };
-    case 'ci_still_running':
-      return { mergeable: true, mergeableState: 'unstable', compactState: 'u' };
-    case 'not_approved':
-    case 'discussions_not_resolved':
-    case 'ci_must_pass':
-    case 'requested_changes':
-    case 'blocked_status':
-    case 'approvals_syncing':
-    case 'external_status_checks':
-    case 'jira_association_missing':
-    case 'commits_status':
-      return { mergeable: false, mergeableState: 'blocked', compactState: 'b' };
-    case 'draft_status':
-      return { mergeable: false, mergeableState: 'draft', compactState: null };
-    case 'checking':
-    case 'unchecked':
-    case 'preparing':
-    case 'cannot_be_merged_recheck':
-    case 'not_open':
-      return { mergeable: null, mergeableState: 'unknown', compactState: null };
-    default:
-      break;
+  const detailed = args.detailedMergeStatus?.trim().toLowerCase() ?? '';
+  if (detailed) {
+    switch (detailed) {
+      case 'mergeable':
+        return { mergeable: true, mergeableState: 'clean', compactState: 'c' };
+      case 'conflict':
+      case 'broken_status':
+        return { mergeable: false, mergeableState: 'dirty', compactState: 'd' };
+      case 'need_rebase':
+        return { mergeable: false, mergeableState: 'behind', compactState: 'h' };
+      case 'not_approved':
+      case 'discussions_not_resolved':
+      case 'ci_must_pass':
+      case 'requested_changes':
+      case 'blocked_status':
+      case 'approvals_syncing':
+      case 'external_status_checks':
+      case 'status_checks_must_pass':
+      case 'security_policy_violations':
+      case 'jira_association_missing':
+      case 'commits_status':
+      case 'merge_time':
+      case 'locked_paths':
+      case 'locked_lfs_files':
+      case 'title_regex':
+      case 'merge_request_blocked':
+      case 'merge_request_blocked_by_other_mrs':
+      case 'need_rebase_after_conflict':
+        return { mergeable: false, mergeableState: 'blocked', compactState: 'b' };
+      case 'draft_status':
+        return { mergeable: false, mergeableState: 'draft', compactState: null };
+      case 'ci_still_running':
+      case 'checking':
+      case 'unchecked':
+      case 'preparing':
+      case 'cannot_be_merged_recheck':
+      case 'not_open':
+      default:
+        // Never fall through to legacy `merge_status: 'can_be_merged'` when
+        // `detailed_merge_status` is present: GitLab can still report legacy
+        // `can_be_merged` alongside a newer merge-blocking detailed status.
+        return { mergeable: null, mergeableState: 'unknown', compactState: null };
+    }
   }
 
   switch (args.mergeStatus?.toLowerCase()) {
@@ -224,6 +238,7 @@ const MR_GRAPHQL_FIELDS = `
   updatedAt
   diffHeadSha
   conflicts
+  autoMergeEnabled
   mergeStatus
   detailedMergeStatus
   headPipeline { status }
@@ -277,6 +292,7 @@ type NormalizedMrFields = {
   updatedAt: unknown;
   headSha: unknown;
   hasConflicts: unknown;
+  autoMergeEnabled?: unknown;
   mergeStatus: unknown;
   detailedMergeStatus: unknown;
   pipelineStatus: unknown;
@@ -314,6 +330,9 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
       classifyGitLabCiStatus(
         typeof fields.pipelineStatus === 'string' ? fields.pipelineStatus : null
       )?.compactState ?? null,
+    ...(status === 'open' && fields.autoMergeEnabled === true
+      ? { queuedForMerge: true as const }
+      : {}),
     mergeState: classifyGitLabMergeability({
       detailedMergeStatus:
         typeof fields.detailedMergeStatus === 'string' ? fields.detailedMergeStatus : null,
@@ -337,6 +356,7 @@ export function parseGraphQlMrNode(raw: unknown): PrObservation | null {
     updatedAt: node.updatedAt,
     headSha: node.diffHeadSha,
     hasConflicts: node.conflicts,
+    autoMergeEnabled: node.autoMergeEnabled,
     mergeStatus: node.mergeStatus,
     detailedMergeStatus: node.detailedMergeStatus,
     pipelineStatus: pipeline?.status,
@@ -357,6 +377,8 @@ export function parseRestMrItem(raw: unknown): PrObservation | null {
     updatedAt: item.updated_at,
     headSha: item.sha,
     hasConflicts: item.has_conflicts,
+    autoMergeEnabled:
+      item.auto_merge_enabled === true || item.merge_when_pipeline_succeeds === true,
     mergeStatus: item.merge_status,
     detailedMergeStatus: item.detailed_merge_status,
     pipelineStatus: pipeline?.status,
