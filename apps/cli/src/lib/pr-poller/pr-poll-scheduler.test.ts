@@ -2187,6 +2187,122 @@ describe('PrPollScheduler', () => {
     await advance(2_000);
     expect(calls()).toHaveLength(3);
   });
+
+  it('does not starve discovery batches under exhausted quota when status batches stay continuously due', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    // Pre-drain the shared credential bucket so every dispatch competes for the 4 pts/min refill.
+    const drainedState = emptyPrPollerState();
+    drainedState.scopes['managed:scope-1'] = {
+      tokens: 0,
+      lastRefillAtMs: now,
+      frozenUntilMs: null,
+    };
+    stateStore = makeStateStore(drainedState);
+    scheduler = makeScheduler();
+
+    // 3 high-lane repos with open PRs (every 20s -> 9 pts/min > 4 pts/min refill)
+    // plus a 4th viewed high-lane repo waiting for its first PR discovery.
+    for (const idx of [1, 2, 3]) {
+      const repo = `owner/status-${idx}`;
+      workspace.metas.set(
+        sid(`s-high-${idx}`),
+        makeMeta({
+          project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
+          branchName: `feat/s-${idx}`,
+          lastMessageAt: now,
+          pullRequests: [{ url: `https://github.com/${repo}/pull/${idx}`, status: 'open' }],
+        })
+      );
+    }
+    workspace.metas.set(
+      sid('s-high-new'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/new-repo' } as SessionMeta['project'],
+        branchName: 'feat/new',
+        lastMessageAt: now,
+      })
+    );
+    workspace.setPresence(viewingPresence(sid('s-high-new'), now));
+
+    // Also add 5 low-lane queued-PR repos competing with a low-lane repo waiting for first discovery.
+    for (const idx of [1, 2, 3, 4, 5]) {
+      const repo = `owner/low-q-${idx}`;
+      const url = `https://github.com/${repo}/pull/${idx}`;
+      workspace.metas.set(
+        sid(`s-low-${idx}`),
+        makeMeta({
+          project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
+          branchName: `feat/q-${idx}`,
+          lastMessageAt: now - config.activityWindowMs - 60_000,
+          pullRequests: [{ url, status: 'open' }],
+          pullRequestState: { [url]: { s: 's', m: 'q', t: now - 10_000 } },
+        })
+      );
+    }
+    workspace.metas.set(
+      sid('s-low-new'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/low-new' } as SessionMeta['project'],
+        branchName: 'feat/low-new',
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+      })
+    );
+
+    const repoOf = (call: { batch: PrPollBatchQuery }) =>
+      `${call.batch.variables.owner}/${call.batch.variables.name}`;
+
+    await startWith([workspace]);
+    // Keep viewing presence fresh across an 8-minute window under sustained contention.
+    for (let minute = 0; minute < 8; minute += 1) {
+      workspace.setPresence(viewingPresence(sid('s-high-new'), now));
+      await advance(60_000);
+    }
+
+    expect(calls().some((call) => repoOf(call) === 'owner/new-repo')).toBe(true);
+    expect(calls().some((call) => repoOf(call) === 'owner/low-new')).toBe(true);
+  });
+
+  it('wakes discovery for a long-idle session when local work returns after zero-diff pruning without new chat messages', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    const idleLastMessageAt = now - config.idleDiscoveryStopAfterMs - 60_000;
+    const baseMeta = makeMeta({
+      project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+      branchName: 'feat/old-work',
+      baseBranch: 'main',
+      lastMessageAt: idleLastMessageAt,
+    });
+    workspace.metas.set(sid('s1'), baseMeta);
+
+    await startWith([workspace]);
+    expect(calls()).toHaveLength(1);
+
+    // Local diff drops to zero: discovery is pruned and its stale no-PR fingerprint is cleared.
+    workspace.metas.set(sid('s1'), {
+      ...baseMeta,
+      diffStats: { allChange: { add: 0, del: 0, files: 0 } },
+      workspaceDirty: false,
+      workspaceUnpushed: false,
+    });
+    workspace.notifyMetaChanged(sid('s1'));
+    await advance(2_000);
+    expect(scheduler.peekState().discoveryFingerprints['ws1:s1']).toBeUndefined();
+
+    // Restart scheduler while still zero-work -> still 0 extra calls.
+    scheduler.stop();
+    scheduler = makeScheduler();
+    await startWith([workspace]);
+    expect(calls()).toHaveLength(1);
+
+    // Local edits appear without any new chat message -> discovery is no longer paused
+    // and runs once it reaches the low discovery cadence (instead of staying paused forever).
+    workspace.metas.set(sid('s1'), {
+      ...workspace.metas.get(sid('s1'))!,
+      workspaceDirty: true,
+    });
+    workspace.notifyMetaChanged(sid('s1'));
+    await advance(config.lowDiscoveryIntervalMs);
+    expect(calls()).toHaveLength(2);
+  });
 });
 
 /** Wake cap: truncated targets are picked up within one capped wake. */

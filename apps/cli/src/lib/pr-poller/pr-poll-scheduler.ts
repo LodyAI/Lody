@@ -178,8 +178,9 @@ export class PrPollScheduler {
   private state: PrPollerState = emptyPrPollerState();
   /** In-memory attempt stamps (spacing between attempts, incl. failures). */
   private readonly lastAttemptAtMs = new Map<string, number>();
-  /** Anti-starvation streak across wakes (see `pickNextBatch`). */
+  /** Anti-starvation streaks across wakes (see `pickNextBatch`). */
   private consecutiveHighDispatches = 0;
+  private readonly consecutiveStatusDispatches = { high: 0, low: 0 };
   /**
    * Last observed `(workspace, repo) → credential scope`, with the observation
    * time. Credentials decide scopes, so this is the only way to know which
@@ -498,6 +499,15 @@ export class PrPollScheduler {
       undefined,
       this.deps.gitHostService?.listDescriptors() ?? []
     );
+    for (const entry of runtime.entries) {
+      for (const zeroKey of entry.prunedZeroWorkDiscoveryKeys ?? []) {
+        const stateKey = `${runtime.handle.workspaceId}:${zeroKey}`;
+        if (stateKey in this.state.discoveryFingerprints) {
+          delete this.state.discoveryFingerprints[stateKey];
+          this.deps.stateStore.deleteDiscoveryFingerprint(stateKey);
+        }
+      }
+    }
   }
 
   /** Re-project targets and schedule a wake (e.g. after Git host instance or PAT updates). */
@@ -779,7 +789,8 @@ export class PrPollScheduler {
       const batch = pickNextBatch(
         remaining,
         this.consecutiveHighDispatches,
-        this.deps.config.lowLaneEveryNBatches
+        this.deps.config.lowLaneEveryNBatches,
+        this.consecutiveStatusDispatches
       );
       if (!batch) {
         break;
@@ -789,6 +800,10 @@ export class PrPollScheduler {
       if (dispatched) {
         this.consecutiveHighDispatches =
           batch.lane === 'high' ? this.consecutiveHighDispatches + 1 : 0;
+        const batchHasStatus = batch.targets.some((target) => target.kind === 'status');
+        this.consecutiveStatusDispatches[batch.lane] = batchHasStatus
+          ? this.consecutiveStatusDispatches[batch.lane] + 1
+          : 0;
       }
     }
     const afterMs = this.nowMs();

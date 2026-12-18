@@ -216,6 +216,15 @@ describe('enumeratePrPollTargets', () => {
       enumeratePrPollTargets([alive('s3', zeroWithOpenPr)])[0]?.discoveryTarget
     ).not.toBeNull();
 
+    // An open PR in an unrelated repository must not bypass zero-diff pruning for the session's repo.
+    const zeroWithOtherRepoPr = makeMeta({
+      ...zeroWorkMeta,
+      pullRequests: [{ url: 'https://github.com/owner/other-repo/pull/7', status: 'open' }],
+    });
+    expect(
+      enumeratePrPollTargets([alive('s3b', zeroWithOtherRepoPr)])[0]?.discoveryTarget
+    ).toBeNull();
+
     // Flipping from zero work to non-zero work restores discovery and changes signature,
     // while raw line count edits on non-zero work keep the signature stable.
     const dirtyMeta = makeMeta({ ...zeroWorkMeta, workspaceDirty: true });
@@ -303,6 +312,21 @@ describe('enumeratePrPollTargets', () => {
     });
     expect(
       enumeratePrPollTargets([alive('s3', onBaseWithOpenPr)])[0]?.discoveryTarget
+    ).not.toBeNull();
+
+    // Direct Local sessions may open directly on an existing feature branch whose
+    // PR targets `main`, so `branchName === project.branch` must not prune them.
+    const directLocalOnFeature = makeMeta({
+      project: {
+        kind: 'local',
+        localProjectId: 'lp-1',
+        githubRepoFullName: 'owner/repo',
+        branch: 'feat/x',
+      } as never,
+      branchName: 'feat/x',
+    });
+    expect(
+      enumeratePrPollTargets([alive('s4', directLocalOnFeature)])[0]?.discoveryTarget
     ).not.toBeNull();
   });
 });
@@ -539,6 +563,12 @@ describe('pr-poll-select', () => {
     expect(pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5)?.repoFullName).toBe(
       'owner/active'
     );
+    // Bounded fairness within a lane: after N-1 consecutive status dispatches,
+    // a waiting discovery-only batch must be picked so new PRs cannot starve.
+    expect(
+      pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5, { high: 0, low: 4 })
+        ?.repoFullName
+    ).toBe('owner/idle');
   });
 });
 
