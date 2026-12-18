@@ -140,22 +140,22 @@ impl LodyClientRuntime {
     /// Called only by the online native composition. The general RPC bridge
     /// still refuses ordinary v3 calls, including calls from JSON extensions.
     pub fn with_plain_session_reads(
-        mut self,
+        self,
         control: Arc<dyn PlainReadControl>,
         http: Arc<dyn RpcStreamsHttp>,
     ) -> Self {
-        self.plain_reads = Some(PlainReads {
+        *self.plain_reads.lock() = Some(Arc::new(PlainReads {
             generation: Default::default(),
             epoch: Default::default(),
             control,
             http,
             active: Mutex::new(None),
-        });
+        }));
         self
     }
 
     pub(crate) fn close_plain_reads(&self) {
-        if let Some(reads) = &self.plain_reads {
+        if let Some(reads) = self.plain_reads.lock().clone() {
             reads.invalidate();
         }
     }
@@ -244,7 +244,7 @@ impl Session {
 }
 
 impl PlainReads {
-    fn invalidate(&self) {
+    pub(crate) fn invalidate(&self) {
         let mut active = self.active.lock();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         *active = None;
@@ -543,13 +543,13 @@ impl ReadTarget {
         params: Value,
         owner: &str,
     ) -> PortResult<Value> {
-        let reads = rt.plain_reads.as_ref().ok_or_else(rejected)?;
+        let reads = rt.plain_reads.lock().clone().ok_or_else(rejected)?;
         let start = now(rt);
         let expires = start
             .saturating_add(30_000)
             .min(self.deadline)
             .min(self.identity.expires);
-        self.check(rt, reads, expires).await?;
+        self.check(rt, &reads, expires).await?;
         let id = random_uuid_v4()?;
         let ws = &self.session.workspace.0;
         let reply = format!("{ws}:rpc:res:{}", hex::encode(random_bytes::<16>()?));
@@ -571,18 +571,18 @@ impl ReadTarget {
         let req = stream(&format!("{ws}:rpc:req:{}", self.machine));
         let res = stream(&reply);
         let expires = expires.min(grant.expires);
-        self.check(rt, reads, expires).await?;
+        self.check(rt, &reads, expires).await?;
         reads.http.ensure(&res, token).await?;
-        self.check(rt, reads, expires).await?;
+        self.check(rt, &reads, expires).await?;
         reads.http.ensure(&req, token).await?;
-        self.check(rt, reads, expires).await?;
+        self.check(rt, &reads, expires).await?;
         reads.http.append(&req, token, frame).await?;
         let mut offset = "-1".to_owned();
         loop {
-            self.check(rt, reads, expires).await?;
+            self.check(rt, &reads, expires).await?;
             let (next, body) = reads.http.read(&res, token, &offset).await?;
             if let Some(result) = open_reply(&body, &id, &self.machine, method, &cipher)? {
-                self.check(rt, reads, expires).await?;
+                self.check(rt, &reads, expires).await?;
                 return Ok(result);
             }
             if next.is_empty() {

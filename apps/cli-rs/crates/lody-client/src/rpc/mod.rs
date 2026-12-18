@@ -236,8 +236,8 @@ pub(crate) async fn handle_runtime_call(
 
 pub(super) const S3_S4_CAS_RETRIES: usize = 8;
 
-pub(super) fn require_writable(runtime: &LodyClientRuntime) -> PortResult<()> {
-    if runtime.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+pub(super) fn require_writable(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
+    if runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole
         || matches!(
             runtime.connectivity_mode(),
             ConnectivityMode::OfflineLocalOnly

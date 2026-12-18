@@ -1,0 +1,883 @@
+//! Real-`RepoEngine` integration tests for Fix PR-2 Stage 1 (`REQ-E2EE-19..22`, `REQ-CONS-08`,
+//! `REQ-SYNC-05`, `REQ-IOS-01`):
+//! - Over-128-turn cross-page anti-hijack in encrypted & plaintext Roost streams (`openSession` &
+//!   `loadOlderSession`), proving a forged tail duplicate `businessId` on page 1 cannot hijack an
+//!   older primary on page 2 or consume a visible slot.
+//! - Cross-page `lody_mc_st_v1` state patch and `lody_mc_perm_v1` (keyed by
+//!   `sha256(assistant_business_id)`) hydration from page 1 onto page 2 entries.
+//! - Over-40 non-user tail turns preserving `composer.mcpServerIds` (`last_known_user_mcp_server_ids`)
+//!   and reporting `billableTurnCount: None` while `hasMore: true`.
+//! - `MobileLodyClient::set_workspace_read_only_for` per-workspace isolation and `start()` replay.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, VerifiedNamespaceEncryption};
+use lody_client::host_bridge::ClientHostBridge;
+use lody_client::{ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime};
+use lody_core::{
+    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+};
+use lody_mobile_uniffi::{
+    MobileAuthBridge, MobileEventListener, MobileProductionConfig,
+    open_mobile_lody_client_production,
+};
+use lody_ports::{
+    MachineAccessCheck, MachineAccessDecision, PortError, PortResult, SessionId, StreamsSyncToken,
+    UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
+use loro_repo_client::loro_repo_types::{
+    DocNodeKind, DocRootContainerKind, DocSchema, RoostBatchWrite, RoostQuery, WirePatternSeg,
+    WireValue,
+};
+use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, ReadMode, RoostWriteBatchOpts};
+use loro_repo_engine::RepoEngine;
+use serde_json::{Value, json};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn shared_test_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build shared tokio test runtime")
+    })
+}
+
+fn make_temp_dir(label: &str) -> std::path::PathBuf {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("lody-pr2-stage1-{label}-{pid}-{seq}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn wire_val(value: &Value) -> WireValue {
+    serde_json::from_value(value.clone()).expect("encode WireValue")
+}
+
+fn session_doc_id(sid: &SessionId) -> String {
+    format!("session-{}", sid.0)
+}
+
+fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
+    format!("{}:sh:{}", ws.0, sid.0)
+}
+
+fn encrypted_ns_config(ws: &WorkspaceId) -> NamespaceConfig {
+    VerifiedNamespaceEncryption::from_security_mode(
+        ws,
+        &WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "aa".repeat(32),
+        },
+    )
+    .expect("encrypted namespace config")
+    .into_namespace_config(None)
+}
+
+fn session_doc(ns: &Namespace, sid: &SessionId) -> loro_repo_client::DocHandle {
+    let schema = DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("meta".to_string(), DocRootContainerKind::Map),
+            ("control".to_string(), DocRootContainerKind::Map),
+            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    };
+    let roots = schema.roots.clone();
+    ns.doc(session_doc_id(sid), Some(schema))
+        .with_root_containers(roots)
+}
+
+struct TestBackend {
+    profile: ServerProfile,
+}
+
+#[async_trait]
+impl AuthAndAccessPort for TestBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    async fn register_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &lody_ports::MachineId,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(Some(UserId("u-stage1".to_string())))
+    }
+}
+
+#[async_trait]
+impl StreamsTokenPort for TestBackend {
+    async fn mint_streams_sync_token(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+
+    async fn mint_streams_sync_token_with_host_auth(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _host_auth_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+}
+
+impl LodyControlBackend for TestBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        self
+    }
+}
+
+struct TestHostBridge;
+
+#[async_trait]
+impl ClientHostBridge for TestHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+struct StaticE2eeEngine {
+    modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
+    writer_seed: [u8; 32],
+}
+
+impl StaticE2eeEngine {
+    fn new(writer_seed: [u8; 32]) -> Self {
+        Self {
+            modes: Mutex::new(BTreeMap::new()),
+            states: Mutex::new(BTreeMap::new()),
+            writer_seed,
+        }
+    }
+
+    fn set_encrypted(&self, ws: &WorkspaceId) {
+        self.modes.lock().expect("lock").insert(
+            ws.clone(),
+            WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "aa".repeat(32),
+            },
+        );
+        self.states.lock().expect("lock").insert(
+            ws.clone(),
+            E2eeStateV2::Unlocked {
+                workspace_id: ws.clone(),
+                genesis_hash: "aa".repeat(32),
+                epoch: Some(1),
+                can_seal_writes: true,
+                installed_epochs: vec![1],
+                write_grace_deadline_ms: None,
+            },
+        );
+    }
+
+    fn set_plaintext(&self, ws: &WorkspaceId) {
+        self.modes
+            .lock()
+            .expect("lock")
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+        self.states.lock().expect("lock").insert(
+            ws.clone(),
+            E2eeStateV2::Plaintext {
+                workspace_id: ws.clone(),
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl ClientE2eeEngine for StaticE2eeEngine {
+    fn engine_mode_name(&self) -> &'static str {
+        "loro_e2ee"
+    }
+    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+        self.modes.lock().expect("lock").get(workspace_id).cloned()
+    }
+    fn verify_and_pin_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        self.modes
+            .lock()
+            .expect("lock")
+            .insert(workspace_id.clone(), mode.clone());
+        Ok(())
+    }
+    async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+        Ok(self.states.lock().expect("lock").get(workspace_id).cloned())
+    }
+    async fn open_inbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    async fn seal_outbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    async fn execute_e2ee_command(
+        &self,
+        _workspace_id: &WorkspaceId,
+        action: &str,
+        _payload: Value,
+    ) -> PortResult<lody_client::ClientReply> {
+        if action == "lodyInternal/roostWriterSeed" {
+            return Ok(lody_client::ClientReply::Json {
+                schema_version: 1,
+                data: json!({ "seedB64": STANDARD.encode(self.writer_seed) }),
+            });
+        }
+        Err(PortError::capability_unavailable(action))
+    }
+}
+
+fn test_profile() -> ServerProfile {
+    ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-stage1-int".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    }
+}
+
+async fn seal_roost_turn(
+    roost: &loro_repo_client::RoostHandle,
+    seed: [u8; 32],
+    kind: &str,
+    business_id: &str,
+    segment_id: &str,
+    payload: Value,
+) -> (String, String) {
+    let key_b64 = STANDARD
+        .encode(serde_json::to_vec(&json!([kind, business_id, segment_id])).expect("key json"));
+    let envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": kind,
+            "businessId": business_id,
+            "segmentId": segment_id,
+        },
+        "content": payload,
+    });
+    let res = roost
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&envelope).expect("envelope json"),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                writer_seed_b64: STANDARD.encode(seed),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("atomic create+seal roost turn");
+    let tid = res.updates[0].turn_id_hex.clone();
+    let wire = roost
+        .read(
+            RoostQuery::Turns {
+                turn_ids: vec![tid.clone()],
+            },
+            ReadMode::LocalOnly,
+        )
+        .await
+        .expect("read sealed turn");
+    let val = serde_json::to_value(WireValue(wire)).expect("decode turn");
+    let root = val.get("data").unwrap_or(&val);
+    let owner = root["turns"][0]["turn"]["owner"]
+        .as_str()
+        .expect("turn owner hex")
+        .to_string();
+    (tid, owner)
+}
+
+async fn wait_for_session_event(
+    rx: &mut tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
+    target_sid: &str,
+) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ev = rx.recv().await.expect("broadcast event");
+            if let ClientEventKind::Runtime { event_json } = ev.kind {
+                let parsed: Value = serde_json::from_str(&event_json).expect("runtime event json");
+                if parsed["method"] == "session"
+                    && parsed["payload"]["sessionId"].as_str() == Some(target_sid)
+                    && let Some(session_str) = parsed["payload"]["session"].as_str()
+                {
+                    let snap: Value =
+                        serde_json::from_str(session_str).expect("session snapshot json");
+                    if snap["status"].as_str() == Some("live")
+                        && snap["historyLoading"] != json!(true)
+                    {
+                        return snap;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for session event")
+}
+
+#[test]
+fn real_repo_engine_over_128_turns_cross_page_anti_hijack_state_and_perm_hydration() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("anti-hijack-128");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-hijack-128".to_string());
+        let sid = SessionId("sess-hijack-128".to_string());
+        let seed_honest = [0x11u8; 32];
+        let seed_attacker = [0x22u8; 32];
+        let seed_local = [0x33u8; 32];
+
+        let e2ee = Arc::new(StaticE2eeEngine::new(seed_local));
+        e2ee.set_encrypted(&ws);
+
+        let profile = test_profile();
+        let runtime = Arc::new(LodyClientRuntime::new(
+            client.clone(),
+            Arc::new(TestBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(TestHostBridge),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: true,
+            })
+            .await
+            .expect("start runtime");
+
+        let ns = client.namespace(&ws.0, encrypted_ns_config(&ws));
+        let roost = ns.roost(session_roost_id(&ws, &sid));
+        ns.meta()
+            .batch(
+                vec![
+                    set_doc_meta_field(
+                        session_doc_id(&sid),
+                        "historyBackend",
+                        wire_val(&json!("roost")),
+                    ),
+                    set_doc_meta_field(session_doc_id(&sid), "machineId", wire_val(&json!("m-1"))),
+                ],
+                None,
+            )
+            .await
+            .expect("seed meta");
+        let _doc = session_doc(&ns, &sid);
+
+        // 1. Write honest original primary `u-001` at the very start (will sit >135 turns behind tail).
+        let (orig_u1_tid, honest_owner_hex) = seal_roost_turn(
+            &roost,
+            seed_honest,
+            "message",
+            "u-001",
+            "primary",
+            json!({
+                "id": "u-001",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "REAL_ORIGINAL_MESSAGE" }]
+            }),
+        )
+        .await;
+
+        // 2. Write an older assistant turn `a-perm-001` with a permission_request on page 2.
+        let _orig_perm_tid = seal_roost_turn(
+            &roost,
+            seed_honest,
+            "message",
+            "a-perm-001",
+            "primary",
+            json!({
+                "id": "a-perm-001",
+                "role": "assistant",
+                "userTurnId": "u-001",
+                "status": "processing",
+                "finished": false,
+                "timestamp": "2026-12-18T00:00:02Z",
+                "items": [{
+                    "type": "permission_request",
+                    "requestId": "perm-cross-page-1",
+                    "toolCallId": "tc-1",
+                    "title": "Run shell command",
+                    "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+                }]
+            }),
+        )
+        .await;
+
+        // 3. Write 135 newer filler turns pushing `u-001` and `a-perm-001` beyond page 1 (>128 raw headers!).
+        for idx in 1..=135u32 {
+            let biz = format!("m-{idx:03}");
+            let _ = seal_roost_turn(
+                &roost,
+                seed_honest,
+                "message",
+                &biz,
+                "primary",
+                json!({
+                    "id": biz,
+                    "role": "assistant",
+                    "status": "handled",
+                    "finished": true,
+                    "timestamp": "2026-12-18T00:01:00Z",
+                    "items": [{ "type": "text", "text": format!("filler turn {idx}") }]
+                }),
+            )
+            .await;
+        }
+
+        // 4. At the TAIL (page 1), write:
+        //    (a) A FORGED duplicate primary for `u-001` by attacker key -> MUST NOT hijack `u-001`
+        //        or consume a visible slot on page 1!
+        let _forged_u1_tid = seal_roost_turn(
+            &roost,
+            seed_attacker,
+            "message",
+            "u-001",
+            "primary",
+            json!({
+                "id": "u-001",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:05:00Z",
+                "items": [{ "type": "text", "text": "HIJACKED_TAIL_MESSAGE" }]
+            }),
+        )
+        .await;
+
+        //    (b) A cross-page `state:` patch at the tail updating `orig_u1_tid`'s status to `handled`.
+        let _cross_page_state_tid = seal_roost_turn(
+            &roost,
+            seed_honest,
+            "message",
+            "u-001",
+            &format!("state:{orig_u1_tid}:{honest_owner_hex}:1"),
+            json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": orig_u1_tid,
+                "patches": [{
+                    "kind": "set",
+                    "path": [{ "key": "status" }],
+                    "contentJson": "\"handled\""
+                }]
+            }),
+        )
+        .await;
+
+        //    (c) A cross-page `permission_response` at the tail written by `seed_local` resolving
+        //    `perm-cross-page-1` on `a-perm-001`. Derive `local_owner_hex` via a tiny probe turn
+        //    on a sibling session so `segmentId == response:<local_owner_hex>` matches `REQ-E2EE-14`.
+        let probe_roost = ns.roost(session_roost_id(&ws, &SessionId("probe-local-owner".to_string())));
+        let (_, local_owner_hex) = seal_roost_turn(
+            &probe_roost,
+            seed_local,
+            "message",
+            "probe-1",
+            "primary",
+            json!({ "id": "probe-1", "role": "user", "status": "handled", "items": [] }),
+        )
+        .await;
+        let _cross_page_perm_tid = seal_roost_turn(
+            &roost,
+            seed_local,
+            "permission_response",
+            "a-perm-001:perm-cross-page-1",
+            &format!("response:{local_owner_hex}"),
+            json!({
+                "assistantBusinessId": "a-perm-001",
+                "requestId": "perm-cross-page-1",
+                "outcome": { "outcome": "selected", "optionId": "allow" }
+            }),
+        )
+        .await;
+
+        // Subscribe to runtime events and call `openSession`!
+        let mut rx = runtime.subscribe_events().await.expect("subscribe");
+        drop(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "openSession",
+                    json!({ "workspaceId": ws.0, "sessionId": sid.0 }),
+                )
+                .await
+                .expect("openSession"),
+        );
+        let page1_payload = wait_for_session_event(&mut rx, &sid.0).await;
+        let page1_json = serde_json::to_string(&page1_payload).expect("serialize page1");
+        assert!(
+            !page1_json.contains("HIJACKED_TAIL_MESSAGE"),
+            "forged tail duplicate businessId on page 1 MUST be dropped by 7-table cross-page anti-hijack"
+        );
+        let page1_entries = page1_payload["entries"]
+            .as_array()
+            .expect("entries array");
+        assert_eq!(
+            page1_entries.len(),
+            40,
+            "dropping forged tail duplicate must NOT consume a visible slot on page 1"
+        );
+        assert_eq!(
+            page1_payload["historyHasMore"],
+            json!(true),
+            "older turns must remain paginated"
+        );
+
+        // Walk back with `loadOlderSession` until `u-001` and `a-perm-001` are loaded!
+        let mut latest_payload = page1_payload;
+        for _ in 0..10 {
+            if latest_payload["historyHasMore"] != json!(true) {
+                break;
+            }
+            let prev_len = latest_payload["entries"].as_array().map_or(0, Vec::len);
+            drop(
+                runtime
+                    .runtime_call(
+                        Some(&ws),
+                        "loadOlderSession",
+                        json!({ "workspaceId": ws.0, "sessionId": sid.0 }),
+                    )
+                    .await
+                    .expect("loadOlderSession"),
+            );
+            loop {
+                let next = wait_for_session_event(&mut rx, &sid.0).await;
+                let next_len = next["entries"].as_array().map_or(0, Vec::len);
+                let done = next["historyHasMore"] != json!(true);
+                latest_payload = next;
+                if next_len > prev_len || done {
+                    break;
+                }
+            }
+        }
+        let all_json = serde_json::to_string(&latest_payload).expect("serialize all");
+        let entry_ids: Vec<&str> = latest_payload["entries"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|e| e["id"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            all_json.contains("REAL_ORIGINAL_MESSAGE"),
+            "honest original primary on page 2 must surface cleanly; count={}, hasMore={:?}, orig_tid={orig_u1_tid}, forged_tid={}, first_ids={:?}, last_ids={:?}",
+            entry_ids.len(),
+            latest_payload["historyHasMore"],
+            _forged_u1_tid.0,
+            &entry_ids[..entry_ids.len().min(5)],
+            &entry_ids[entry_ids.len().saturating_sub(5)..]
+        );
+        assert!(
+            !all_json.contains("HIJACKED_TAIL_MESSAGE"),
+            "forged duplicate must NEVER appear after loading all older pages"
+        );
+        // Verify cross-page `lody_mc_st_v1` and `lody_mc_perm_v1` hydrated tail patches onto page-2 entries!
+        let all_entries = latest_payload["entries"].as_array().expect("all entries");
+        let u1_entries: Vec<&Value> = all_entries
+            .iter()
+            .filter(|e| e["id"].as_str() == Some("u-001"))
+            .collect();
+        assert_eq!(u1_entries.len(), 1, "u-001 must appear exactly once");
+        assert_eq!(
+            u1_entries[0]["status"],
+            json!("handled"),
+            "cross-page lody_mc_st_v1 state patch must update u-001 status from pending to handled: {:?}",
+            u1_entries[0]
+        );
+
+        let perm_entry = all_entries
+            .iter()
+            .find(|e| e["id"].as_str() == Some("a-perm-001"))
+            .expect("a-perm-001 loaded");
+        let perm_entry_json = serde_json::to_string(perm_entry).expect("perm entry json");
+        assert!(
+            perm_entry_json.contains("allow"),
+            "cross-page lody_mc_perm_v1 must hydrate tail permission_response onto older page entry: {perm_entry_json}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+#[test]
+fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_truncated_billable_count()
+ {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("deep-mcp-tail");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-deep-mcp".to_string());
+        let sid = SessionId("sess-deep-mcp".to_string());
+        let seed = [0x44u8; 32];
+
+        let e2ee = Arc::new(StaticE2eeEngine::new(seed));
+        e2ee.set_plaintext(&ws);
+        let profile = test_profile();
+        let runtime = Arc::new(LodyClientRuntime::new(
+            client.clone(),
+            Arc::new(TestBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(TestHostBridge),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: true,
+            })
+            .await
+            .expect("start runtime");
+
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        let roost = ns.roost(session_roost_id(&ws, &sid));
+        ns.meta()
+            .batch(
+                vec![
+                    set_doc_meta_field(
+                        session_doc_id(&sid),
+                        "historyBackend",
+                        wire_val(&json!("roost")),
+                    ),
+                    set_doc_meta_field(session_doc_id(&sid), "machineId", wire_val(&json!("m-1"))),
+                ],
+                None,
+            )
+            .await
+            .expect("seed meta");
+        let _doc = session_doc(&ns, &sid);
+
+        // 1 user turn carrying `mcpServerIds: ["mcp-alpha", "mcp-beta"]`, followed by 45 assistant turns!
+        let _ = seal_roost_turn(
+            &roost,
+            seed,
+            "message",
+            "u-deep-1",
+            "primary",
+            json!({
+                "id": "u-deep-1",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "inputConfig": { "mcpServerIds": ["mcp-alpha", "mcp-beta"] },
+                "items": [{ "type": "text", "text": "first prompt" }]
+            }),
+        )
+        .await;
+        for idx in 1..=45u32 {
+            let biz = format!("a-tail-{idx:02}");
+            let _ = seal_roost_turn(
+                &roost,
+                seed,
+                "message",
+                &biz,
+                "primary",
+                json!({
+                    "id": biz,
+                    "role": "assistant",
+                    "status": "handled",
+                    "finished": true,
+                    "timestamp": "2026-12-18T00:01:00Z",
+                    "items": [{ "type": "text", "text": format!("step {idx}") }]
+                }),
+            )
+            .await;
+        }
+
+        let mut rx = runtime.subscribe_events().await.expect("subscribe");
+        drop(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "openSession",
+                    json!({ "workspaceId": ws.0, "sessionId": sid.0 }),
+                )
+                .await
+                .expect("openSession"),
+        );
+        let payload = wait_for_session_event(&mut rx, &sid.0).await;
+        assert_eq!(payload["historyHasMore"], json!(true));
+        assert_eq!(
+            payload["composer"]["mcpServerIds"],
+            json!(["mcp-alpha", "mcp-beta"]),
+            "REQ-CONS-08: >40 non-user tail must still preserve last_known_user_mcp_server_ids"
+        );
+        assert!(
+            payload.get("billableTurnCount").is_none() || payload["billableTurnCount"].is_null(),
+            "REQ-CONS-08: billableTurnCount must be None when hasMore == true and full total is unknown"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+struct StubMobileAuth;
+impl MobileAuthBridge for StubMobileAuth {
+    fn current_auth_token(
+        &self,
+        _server_id: String,
+    ) -> Result<Option<String>, lody_mobile_uniffi::MobileClientError> {
+        Ok(None)
+    }
+}
+
+struct NoopMobileListener;
+impl MobileEventListener for NoopMobileListener {
+    fn on_client_event(&self, _event: lody_mobile_uniffi::MobileClientEvent) {}
+}
+
+#[test]
+fn mobile_lody_client_set_workspace_read_only_for_isolates_workspaces_and_replays_at_start() {
+    let dir = make_temp_dir("uniffi-role-policy");
+    let client = open_mobile_lody_client_production(MobileProductionConfig {
+        server_id: String::new(),
+        base_data_dir: dir.to_string_lossy().into_owned(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+        instance_id: "inst-role-isolation".to_string(),
+        control_api_url: "http://127.0.0.1:1/api".to_string(),
+        auth_issuer_url: "http://127.0.0.1:1".to_string(),
+        streams_sync_url: None,
+        user_id: Some("u-mobile-role".to_string()),
+    })
+    .expect("open production mobile client");
+
+    // Set per-workspace read-only policies BEFORE start() -> must replay cleanly at start()!
+    client
+        .set_workspace_read_only_for("ws-ro-a".to_string(), true)
+        .expect("set ws-ro-a read-only");
+    client
+        .set_workspace_read_only_for("ws-rw-b".to_string(), false)
+        .expect("set ws-rw-b read-write");
+
+    client
+        .start(
+            Box::new(StubMobileAuth),
+            None,
+            None,
+            Box::new(NoopMobileListener),
+        )
+        .expect("start mobile client");
+
+    client
+        .verify_plaintext_workspace("ws-ro-a".to_string())
+        .expect("pin ws-ro-a");
+    client
+        .verify_plaintext_workspace("ws-rw-b".to_string())
+        .expect("pin ws-rw-b");
+
+    // Write on ws-ro-a MUST be rejected with `workspace_read_only`.
+    let err_a = client
+        .runtime_call(
+            "renameSession".to_string(),
+            json!({ "workspaceId": "ws-ro-a", "sessionId": "s-1", "title": "x" }).to_string(),
+        )
+        .expect_err("ws-ro-a write must fail closed");
+    assert!(
+        err_a.to_string().contains("workspace_read_only"),
+        "expected workspace_read_only, got {err_a:?}"
+    );
+
+    // Write on ws-rw-b MUST NOT be blocked by ws-ro-a's ReadOnlyRole (passes role gate and reaches
+    // handler, returning session_not_found rather than workspace_read_only!).
+    let err_b = client
+        .runtime_call(
+            "renameSession".to_string(),
+            json!({ "workspaceId": "ws-rw-b", "sessionId": "s-missing", "title": "x" }).to_string(),
+        )
+        .expect_err("ws-rw-b missing session fails in handler, not role policy");
+    assert!(
+        !err_b.to_string().contains("workspace_read_only"),
+        "ws-ro-a read-only policy must NEVER bleed into sibling ws-rw-b: {err_b:?}"
+    );
+
+    // Flipping ws-rw-b to read-only after start() takes effect immediately without mutating ws-ro-a.
+    client
+        .set_workspace_read_only_for("ws-rw-b".to_string(), true)
+        .expect("set ws-rw-b read-only");
+    let err_b_after = client
+        .runtime_call(
+            "renameSession".to_string(),
+            json!({ "workspaceId": "ws-rw-b", "sessionId": "s-missing", "title": "x" }).to_string(),
+        )
+        .expect_err("ws-rw-b now read-only");
+    assert!(
+        err_b_after.to_string().contains("workspace_read_only"),
+        "expected workspace_read_only after flip, got {err_b_after:?}"
+    );
+
+    client.stop().expect("stop mobile client");
+    drop(std::fs::remove_dir_all(&dir));
+}

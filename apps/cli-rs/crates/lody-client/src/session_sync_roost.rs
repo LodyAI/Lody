@@ -19,6 +19,11 @@ use serde_json::Value;
 use crate::e2ee::E2eeStateV2;
 use crate::error::map_client_err;
 use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, session_doc_id, session_roost_id};
+use crate::roost_index_client::{
+    ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
+    read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
+    resolve_authoritative_primary_turn_ids,
+};
 
 /// Upper bound on raw `RoostQuery::Headers` pages fetched per visible page request so
 /// streams dominated by auxiliary turns cannot loop unboundedly.
@@ -40,22 +45,34 @@ pub(crate) struct RoostVisiblePage {
     pub oldest_cursor: Option<String>,
     /// Whether the underlying Roost stream returned any raw headers at all.
     pub non_empty: bool,
+    /// Physical Roost turn IDs suppressed via `lody_mc_supp_v1`.
+    pub suppressed_turn_ids: HashSet<String>,
+    /// Full-stream authoritative `business_id -> primary_turn_id` map resolved via
+    /// `lody_mc_biz_v1` to prevent cross-page duplicate `businessId` hijacks (`REQ-E2EE-22`).
+    pub authoritative_primary_by_business_id: HashMap<String, String>,
 }
 
 /// Classification of a `sync_rooms` `blocked_rooms > 0` outcome for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoostBlockedSyncDecision {
     /// Terminal refusal (`e2ee_upgrade_required`, `e2ee_device_revoked`, `e2ee_workspace_locked`,
-    /// confirmed `workspace_read_only`, `InvalidFrame`, or unknown fail-closed block).
+    /// confirmed writer `workspace_read_only`, `InvalidFrame`, or unknown fail-closed block).
     Terminal {
         reason: String,
         sync_state: RoostHistorySyncState,
     },
-    /// Transient auth, key-catchup, epoch-hold, or transport-retrying block.
+    /// Transient auth, key-catchup, epoch-hold, paused remote, or transport-retrying block.
     /// Keeps cached local `roost_turns` readable and projects `historySync.phase = "retrying"`.
     TransientRetrying {
         reason: String,
         should_refresh_e2ee: bool,
+        sync_state: RoostHistorySyncState,
+    },
+    /// Read-only role (`Guest`) hit write-side `Seal + Unauthorized` or `WriteDenied`, while
+    /// inbound read/open succeeded (`REQ-SYNC-06`). Read paths stay online/readable with
+    /// `write_blocked: Some(true)`; write upload confirmation MUST map this to `WriteBlocked(403)`.
+    ReadAllowedWriteBlocked {
+        reason: String,
         sync_state: RoostHistorySyncState,
     },
     /// Only unrelated rooms in the workspace were reported in `blocked_rooms`; this session's
@@ -307,12 +324,12 @@ fn classify_single_blocked_room(
         ProtectFailureKind::Unauthorized => match blocked.direction {
             BlockedDirection::Seal => {
                 if read_only_role {
-                    RoostBlockedSyncDecision::Terminal {
+                    RoostBlockedSyncDecision::ReadAllowedWriteBlocked {
                         reason: "workspace_read_only".to_string(),
                         sync_state: RoostHistorySyncState {
                             source: "streams".to_string(),
-                            phase: "refused".to_string(),
-                            http_status: Some(403),
+                            phase: "ready".to_string(),
+                            http_status: None,
                             write_blocked: Some(true),
                         },
                     }
@@ -434,7 +451,8 @@ pub(crate) fn classify_blocked_sync_decision(
             })
             .collect();
 
-        let mut first_transient: Option<RoostBlockedSyncDecision> = None;
+        let mut merged_transient: Option<(String, bool, RoostHistorySyncState)> = None;
+        let mut first_read_only_write_blocked: Option<RoostBlockedSyncDecision> = None;
         for room_status in &matching_rooms {
             match classify_single_blocked_room(
                 room_status,
@@ -443,17 +461,59 @@ pub(crate) fn classify_blocked_sync_decision(
                 allow_unauthorized_refresh,
             ) {
                 terminal @ RoostBlockedSyncDecision::Terminal { .. } => return terminal,
-                transient @ RoostBlockedSyncDecision::TransientRetrying { .. } => {
-                    if first_transient.is_none() {
-                        first_transient = Some(transient);
+                RoostBlockedSyncDecision::TransientRetrying {
+                    reason,
+                    should_refresh_e2ee,
+                    sync_state,
+                } => match &mut merged_transient {
+                    None => {
+                        merged_transient = Some((reason, should_refresh_e2ee, sync_state));
+                    }
+                    Some((_, cur_refresh, cur_sync)) => {
+                        *cur_refresh |= should_refresh_e2ee;
+                        if sync_state.write_blocked == Some(true) {
+                            cur_sync.write_blocked = Some(true);
+                        }
+                        if cur_sync.http_status.is_none() {
+                            cur_sync.http_status = sync_state.http_status;
+                        }
+                    }
+                },
+                read_only @ RoostBlockedSyncDecision::ReadAllowedWriteBlocked { .. } => {
+                    if first_read_only_write_blocked.is_none() {
+                        first_read_only_write_blocked = Some(read_only);
                     }
                 }
                 RoostBlockedSyncDecision::UnrelatedRoomsOnly => {}
             }
         }
-        if let Some(transient) = first_transient {
-            return transient;
+        if let Some((reason, should_refresh_e2ee, mut sync_state)) = merged_transient {
+            if first_read_only_write_blocked.is_some() {
+                sync_state.write_blocked = Some(true);
+            }
+            return RoostBlockedSyncDecision::TransientRetrying {
+                reason,
+                should_refresh_e2ee,
+                sync_state,
+            };
         }
+
+        // Paused remote MUST never be treated as `UnrelatedRoomsOnly` or `"ready"` (`REQ-SYNC-06`).
+        if remote_status.paused || remote_status.health == RemoteHealthState::Paused {
+            return RoostBlockedSyncDecision::TransientRetrying {
+                reason: remote_status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "sync_paused".to_string()),
+                should_refresh_e2ee: false,
+                sync_state: retrying_roost_sync_state(write_blocked, None),
+            };
+        }
+
+        if let Some(read_only) = first_read_only_write_blocked {
+            return read_only;
+        }
+
         // Per-room status is present and every blocked room belongs to another session.
         // Only treat this as unrelated when remote health itself is NOT a workspace-wide
         // failure (AuthRequired / WriteDenied / Retrying / Paused).
@@ -482,15 +542,22 @@ pub(crate) fn classify_blocked_sync_decision(
                 };
             }
             RemoteHealthState::WriteDenied => {
+                if read_only_role {
+                    return RoostBlockedSyncDecision::ReadAllowedWriteBlocked {
+                        reason: "workspace_read_only".to_string(),
+                        sync_state: RoostHistorySyncState {
+                            source: "streams".to_string(),
+                            phase: "ready".to_string(),
+                            http_status: None,
+                            write_blocked: Some(true),
+                        },
+                    };
+                }
                 return RoostBlockedSyncDecision::Terminal {
-                    reason: if read_only_role {
-                        "workspace_read_only".to_string()
-                    } else {
-                        remote_status
-                            .last_error
-                            .clone()
-                            .unwrap_or_else(|| "write_denied".to_string())
-                    },
+                    reason: remote_status
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "write_denied".to_string()),
                     sync_state: RoostHistorySyncState {
                         source: "streams".to_string(),
                         phase: "refused".to_string(),
@@ -614,8 +681,9 @@ pub(crate) async fn fetch_roost_turns_batch(
 }
 
 /// Reads enough raw Roost `Headers` pages backward from `before` to gather `target_visible`
-/// non-superseded logical primary turns (or reach stream start / `MAX_ROOST_RAW_PAGES`),
-/// preserving all associated `state:*`, `permission_response`, and `supersession` turns.
+/// authoritative non-superseded, non-suppressed logical primary turns (or reach stream start /
+/// `MAX_ROOST_RAW_PAGES`), hydrating cross-page `lody_mc_st_v1` & `lody_mc_perm_v1` turns and
+/// filtering out cross-page duplicate `businessId` hijacks via `roost_index_client` (`REQ-E2EE-22`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_visible_roost_page(
     ns: &Namespace,
@@ -625,6 +693,7 @@ pub(crate) async fn read_visible_roost_page(
     target_visible: usize,
     read_mode: ReadMode,
     encrypted: bool,
+    local_owner_hex: Option<String>,
     seed_superseded: &HashSet<String>,
     seed_business_ids: &HashSet<String>,
 ) -> Result<RoostVisiblePage, RoostReadError> {
@@ -635,21 +704,38 @@ pub(crate) async fn read_visible_roost_page(
     let roost = ns.roost(session_roost_id(workspace_id, session_id));
     let classify_opts = RoostProjectionOptions {
         encrypted,
-        local_owner_hex: None,
+        local_owner_hex: local_owner_hex.clone(),
         ..Default::default()
     };
 
     let mut cursor = before;
-    let mut collected_newest_first: Vec<RawRoostTurn> = Vec::new();
+    let mut collected: Vec<RawRoostTurn> = Vec::new();
     let mut seen_turn_ids: HashSet<String> = HashSet::new();
     let mut superseded: HashSet<String> = seed_superseded.clone();
     let mut visible_business_ids: HashSet<String> = seed_business_ids.clone();
+    let mut authoritative_by_biz: HashMap<String, String> = HashMap::new();
+    let mut eliminated_biz: HashSet<String> = HashSet::new();
+    let mut kept_primary_turn_ids: Vec<String> = Vec::new();
+    let mut kept_assistant_biz_ids: Vec<String> = Vec::new();
+    let mut suppressed_turn_ids: HashSet<String> = HashSet::new();
+    let mut index_ready = false;
+    let mut resolve_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex,
+        suppressed_turn_ids: HashSet::new(),
+        authoritative_primary_by_business_id: None,
+    };
     let mut visible_count = 0usize;
     let mut oldest_consumed_cursor: Option<String> = None;
     let mut final_has_more = false;
     let mut non_empty = false;
 
     for page_idx in 0..MAX_ROOST_RAW_PAGES {
+        let headers_mode = if page_idx == 0 {
+            read_mode
+        } else {
+            ReadMode::LocalOnly
+        };
         let headers_wire = match roost
             .read(
                 RoostQuery::Headers {
@@ -657,7 +743,7 @@ pub(crate) async fn read_visible_roost_page(
                     after: None,
                     limit: raw_batch,
                 },
-                read_mode,
+                headers_mode,
             )
             .await
         {
@@ -674,6 +760,8 @@ pub(crate) async fn read_visible_roost_page(
                             has_more: false,
                             oldest_cursor: None,
                             non_empty: false,
+                            suppressed_turn_ids: HashSet::new(),
+                            authoritative_primary_by_business_id: HashMap::new(),
                         });
                     }
                     final_has_more = false;
@@ -695,6 +783,13 @@ pub(crate) async fn read_visible_roost_page(
             break;
         }
         non_empty = true;
+
+        if !index_ready {
+            let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
+            suppressed_turn_ids = load_suppressed_turn_ids(&roost).await?;
+            resolve_opts.suppressed_turn_ids = suppressed_turn_ids.clone();
+            index_ready = true;
+        }
 
         let mut header_turn_ids: Vec<String> = Vec::with_capacity(headers.len());
         for h in &headers {
@@ -727,13 +822,43 @@ pub(crate) async fn read_visible_roost_page(
         let mut decoded_by_id = if fetch_ids.is_empty() {
             HashMap::new()
         } else {
-            fetch_roost_turns_batch(&roost, fetch_ids, read_mode).await?
+            fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?
         };
+
+        // Pre-resolve authoritative full-stream primary for every `business_id` appearing in
+        // this batch so cross-page duplicate `businessId` hijacks are dropped before counting.
+        let mut page_biz_ids: HashSet<String> = HashSet::new();
+        for tid in &header_turn_ids {
+            if let Some(turn) = decoded_by_id.get(tid)
+                && let RoostTurnClassification::Primary {
+                    business_id: Some(biz),
+                } = classify_raw_roost_turn_with_options(turn, &classify_opts)
+                && !authoritative_by_biz.contains_key(&biz)
+                && !eliminated_biz.contains(&biz)
+            {
+                page_biz_ids.insert(biz);
+            }
+        }
+        if !page_biz_ids.is_empty() {
+            let resolved = resolve_authoritative_primary_turn_ids(
+                &roost,
+                &page_biz_ids,
+                &decoded_by_id,
+                &resolve_opts,
+            )
+            .await?;
+            authoritative_by_biz.extend(resolved.authoritative);
+            superseded.extend(resolved.superseded_turn_ids);
+            eliminated_biz.extend(resolved.eliminated_business_ids);
+        }
 
         let mut reached_target = false;
         for (idx, tid) in header_turn_ids.iter().enumerate() {
             oldest_consumed_cursor = Some(tid.clone());
             if !seen_turn_ids.insert(tid.clone()) {
+                continue;
+            }
+            if suppressed_turn_ids.contains(tid) {
                 continue;
             }
             let Some(turn) = decoded_by_id.remove(tid) else {
@@ -742,28 +867,51 @@ pub(crate) async fn read_visible_roost_page(
             match classify_raw_roost_turn_with_options(&turn, &classify_opts) {
                 RoostTurnClassification::Supersession { supersedes } => {
                     superseded.extend(supersedes);
-                    collected_newest_first.push(turn);
+                    collected.push(turn);
                 }
                 RoostTurnClassification::State { .. }
                 | RoostTurnClassification::PermissionResponse { .. } => {
-                    collected_newest_first.push(turn);
+                    collected.push(turn);
                 }
                 RoostTurnClassification::Primary { business_id } => {
-                    let is_visible = !superseded.contains(tid);
-                    collected_newest_first.push(turn);
-                    if is_visible {
-                        let newly_counted = match business_id {
-                            Some(biz) => visible_business_ids.insert(biz),
-                            None => true,
-                        };
-                        if newly_counted {
-                            visible_count += 1;
-                            if visible_count >= target_visible {
-                                let unconsumed_in_page = idx + 1 < header_turn_ids.len();
-                                final_has_more = unconsumed_in_page || raw_has_more;
-                                reached_target = true;
-                                break;
-                            }
+                    let is_superseded = superseded.contains(tid);
+                    if is_superseded {
+                        continue;
+                    }
+                    if let Some(ref biz) = business_id {
+                        if eliminated_biz.contains(biz) {
+                            continue;
+                        }
+                        if let Some(auth_tid) = authoritative_by_biz.get(biz)
+                            && !auth_tid.eq_ignore_ascii_case(tid)
+                        {
+                            // Drop non-authoritative cross-page duplicate primary without
+                            // consuming a visible slot (`REQ-E2EE-22`).
+                            continue;
+                        }
+                    }
+                    let is_assistant = turn
+                        .content
+                        .pointer("/content/role")
+                        .or_else(|| turn.content.get("role"))
+                        .and_then(Value::as_str)
+                        == Some("assistant");
+                    kept_primary_turn_ids.push(tid.clone());
+                    if is_assistant && let Some(ref biz) = business_id {
+                        kept_assistant_biz_ids.push(biz.clone());
+                    }
+                    collected.push(turn);
+                    let newly_counted = match business_id {
+                        Some(biz) => visible_business_ids.insert(biz),
+                        None => true,
+                    };
+                    if newly_counted {
+                        visible_count = visible_count.saturating_add(1);
+                        if visible_count >= target_visible {
+                            let unconsumed_in_page = idx.saturating_add(1) < header_turn_ids.len();
+                            final_has_more = unconsumed_in_page || raw_has_more;
+                            reached_target = true;
+                            break;
                         }
                     }
                 }
@@ -786,12 +934,64 @@ pub(crate) async fn read_visible_roost_page(
         cursor = page_oldest_header_id;
     }
 
-    collected_newest_first.reverse();
+    // Hydrate cross-page `state:*` (`lody_mc_st_v1`) and `permission_response` (`lody_mc_perm_v1`)
+    // turns referenced by kept primaries so state patches and permission decisions written on
+    // newer/older pages are never lost across page boundaries (`REQ-E2EE-22`).
+    if index_ready && (!kept_primary_turn_ids.is_empty() || !kept_assistant_biz_ids.is_empty()) {
+        let mut missing_aux: Vec<String> = Vec::new();
+        let mut missing_aux_seen: HashSet<String> = HashSet::new();
+
+        if !kept_primary_turn_ids.is_empty() {
+            let state_map =
+                read_state_turn_ids_for_primaries(&roost, &kept_primary_turn_ids).await?;
+            for state_ids in state_map.into_values() {
+                for st_id in state_ids {
+                    let lower = st_id.to_ascii_lowercase();
+                    if !seen_turn_ids.contains(&lower)
+                        && !suppressed_turn_ids.contains(&lower)
+                        && missing_aux_seen.insert(lower.clone())
+                    {
+                        missing_aux.push(lower);
+                    }
+                }
+            }
+        }
+        if !kept_assistant_biz_ids.is_empty() {
+            let perm_map =
+                read_perm_turn_ids_for_assistants(&roost, &kept_assistant_biz_ids).await?;
+            for perm_ids in perm_map.into_values() {
+                for pm_id in perm_ids {
+                    let lower = pm_id.to_ascii_lowercase();
+                    if !seen_turn_ids.contains(&lower)
+                        && !suppressed_turn_ids.contains(&lower)
+                        && missing_aux_seen.insert(lower.clone())
+                    {
+                        missing_aux.push(lower);
+                    }
+                }
+            }
+        }
+        if !missing_aux.is_empty() {
+            let hydrated =
+                fetch_roost_turns_batch(&roost, missing_aux, ReadMode::LocalOnly).await?;
+            for (tid, turn) in hydrated {
+                if seen_turn_ids.insert(tid) {
+                    collected.push(turn);
+                }
+            }
+        }
+    }
+
+    // Order strictly by Roost 16-byte TurnId chronological order (ascending lowercase hex)
+    // so hydrated cross-page `state:*` and `permission_response` turns project deterministically.
+    collected.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     Ok(RoostVisiblePage {
-        turns: collected_newest_first,
+        turns: collected,
         has_more: final_has_more,
         oldest_cursor: oldest_consumed_cursor,
         non_empty,
+        suppressed_turn_ids,
+        authoritative_primary_by_business_id: authoritative_by_biz,
     })
 }
 
@@ -957,7 +1157,7 @@ mod tests {
             } if sync_state.phase == "retrying" && sync_state.write_blocked == Some(true)
         ));
 
-        // 5. Same Seal Unauthorized under ReadOnlyRole -> Terminal workspace_read_only (403)
+        // 5. Same Seal Unauthorized under ReadOnlyRole -> ReadAllowedWriteBlocked (REQ-SYNC-06)
         let dec = classify_blocked_sync_decision(
             &ws,
             &sid,
@@ -970,10 +1170,9 @@ mod tests {
         );
         assert!(matches!(
             dec,
-            RoostBlockedSyncDecision::Terminal { ref reason, ref sync_state }
+            RoostBlockedSyncDecision::ReadAllowedWriteBlocked { ref reason, ref sync_state }
                 if reason == "workspace_read_only"
-                    && sync_state.phase == "refused"
-                    && sync_state.http_status == Some(403)
+                    && sync_state.phase == "ready"
                     && sync_state.write_blocked == Some(true)
         ));
 
@@ -1229,8 +1428,16 @@ mod tests {
             .collect();
 
         let (client_io, server_io) = duplex(512 * 1024);
+        let events_oldest_first: Vec<String> = all_turns_oldest_first
+            .iter()
+            .map(|t| t["turn_id"].as_str().unwrap().to_string())
+            .collect();
         let srv_task = tokio::spawn(async move {
+            use base64::Engine as _;
+            use base64::engine::general_purpose::STANDARD;
             let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut idx_store: std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>> =
+                std::collections::BTreeMap::new();
             let mut len_buf = [0u8; 4];
             while reader.read_exact(&mut len_buf).await.is_ok() {
                 let len = u32::from_be_bytes(len_buf) as usize;
@@ -1242,6 +1449,36 @@ mod tests {
                     continue;
                 };
                 let data = match env.request {
+                    ClientRequest::RoostCompareAndWriteIndex {
+                        expected, changes, ..
+                    } => {
+                        let matched = expected.iter().all(|e| {
+                            let k = STANDARD.decode(&e.key_b64).unwrap_or_default();
+                            let exp_v = e
+                                .value_b64
+                                .as_deref()
+                                .map(|b| STANDARD.decode(b).unwrap_or_default());
+                            idx_store.get(&(e.table.clone(), k)) == exp_v.as_ref()
+                        });
+                        if matched {
+                            for ch in changes {
+                                let k = STANDARD.decode(&ch.key_b64).unwrap_or_default();
+                                match ch.value_b64 {
+                                    Some(b) => {
+                                        let v = STANDARD.decode(b).unwrap_or_default();
+                                        idx_store.insert((ch.table, k), v);
+                                    }
+                                    None => {
+                                        idx_store.remove(&(ch.table, k));
+                                    }
+                                }
+                            }
+                        }
+                        RpcResult::RoostIndexCas {
+                            tx_id: TxId(1),
+                            committed: matched,
+                        }
+                    }
                     ClientRequest::RoostRead { query, .. } => match query {
                         RoostQuery::Headers { before, limit, .. } => {
                             let start_idx = match before {
@@ -1285,6 +1522,92 @@ mod tests {
                                 .expect("wire turns"),
                             }
                         }
+                        RoostQuery::Events { after, limit } => {
+                            let after_u = after.parse::<usize>().unwrap_or(0);
+                            let end = (after_u + limit).min(events_oldest_first.len());
+                            let events: Vec<Value> = events_oldest_first[after_u..end]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, tid)| {
+                                    json!({
+                                        "cursor": (after_u + i + 1).to_string(),
+                                        "change": { "kind": "changed", "turn_id": tid }
+                                    })
+                                })
+                                .collect();
+                            RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": {
+                                        "events": events,
+                                        "next_cursor": end.to_string(),
+                                        "has_more": end < events_oldest_first.len()
+                                    }
+                                }))
+                                .expect("wire events"),
+                            }
+                        }
+                        RoostQuery::IndexRead { keys } => {
+                            let values_b64: Vec<Value> = keys
+                                .iter()
+                                .map(|k| {
+                                    let raw_k = STANDARD.decode(&k.key_b64).unwrap_or_default();
+                                    match idx_store.get(&(k.table.clone(), raw_k)) {
+                                        Some(v) => Value::String(STANDARD.encode(v)),
+                                        None => Value::Null,
+                                    }
+                                })
+                                .collect();
+                            RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "values_b64": values_b64 }
+                                }))
+                                .expect("wire index_read"),
+                            }
+                        }
+                        RoostQuery::IndexScan {
+                            table,
+                            start_b64,
+                            end_b64,
+                            reverse,
+                            limit,
+                        } => {
+                            let start = start_b64.map(|b| STANDARD.decode(b).unwrap_or_default());
+                            let end = end_b64.map(|b| STANDARD.decode(b).unwrap_or_default());
+                            let mut rows: Vec<(Vec<u8>, Vec<u8>)> = idx_store
+                                .iter()
+                                .filter(|((t, k), _)| {
+                                    t == &table
+                                        && start.as_ref().is_none_or(|s| k >= s)
+                                        && end.as_ref().is_none_or(|e| k < e)
+                                })
+                                .map(|((_, k), v)| (k.clone(), v.clone()))
+                                .collect();
+                            if reverse {
+                                rows.reverse();
+                            }
+                            rows.truncate(limit);
+                            let json_rows: Vec<Value> = rows
+                                .into_iter()
+                                .map(|(k, v)| {
+                                    json!({
+                                        "key_b64": STANDARD.encode(k),
+                                        "value_b64": STANDARD.encode(v)
+                                    })
+                                })
+                                .collect();
+                            RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(json!({
+                                    "data": { "rows": json_rows }
+                                }))
+                                .expect("wire index_scan"),
+                            }
+                        }
                         _ => RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
@@ -1322,6 +1645,7 @@ mod tests {
             40,
             ReadMode::LocalOnly,
             true,
+            None,
             &HashSet::new(),
             &HashSet::new(),
         )
@@ -1352,6 +1676,7 @@ mod tests {
             40,
             ReadMode::LocalOnly,
             true,
+            None,
             &seeded_superseded,
             &seeded_business_ids,
         )

@@ -448,7 +448,7 @@ pub(super) async fn handle_local_projects(
                     name,
                     ..
                 } => {
-                    require_writable(runtime)?;
+                    require_writable(runtime, &ws)?;
                     (
                         machine_id,
                         "directoryCreated",
@@ -458,7 +458,7 @@ pub(super) async fn handle_local_projects(
                 LocalProjectsParams::Add {
                     machine_id, path, ..
                 } => {
-                    require_writable(runtime)?;
+                    require_writable(runtime, &ws)?;
                     (
                         machine_id,
                         "project",
@@ -586,7 +586,7 @@ pub(super) async fn handle_agent_roles(
             ));
         }
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     if user_id.trim().is_empty() {
         return Err(role_error("role_invalid"));
     }
@@ -1709,7 +1709,7 @@ async fn agent_providers_change(
     user_id: Option<&str>,
     params: &Value,
 ) -> PortResult<lody_mobile_projection::AgentProvidersResult> {
-    require_writable(runtime)?;
+    require_writable(runtime, ws)?;
     let action = text_of(&params["action"]);
     let selected = match action {
         "delete" | "refresh" => text_of(&params["base"]["machineId"]),

@@ -111,10 +111,10 @@ pub(super) async fn load_session_meta_for_write(
         Ok(loaded) => Ok(loaded),
         Err(err) => {
             check_workspace_e2ee_write_pregate(runtime, ws).await?;
-            if runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole
+            if runtime.role_policy_for(ws) == crate::port::WorkspaceRolePolicy::ReadOnlyRole
                 || runtime.read_only_offline()
             {
-                require_writable(runtime)?;
+                require_writable(runtime, ws)?;
             }
             Err(err)
         }
@@ -160,7 +160,7 @@ pub(super) async fn handle_send_turn(
         if is_encrypted_workspace(runtime, &ws) {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
         }
-        require_writable(runtime)?;
+        require_writable(runtime, &ws)?;
     }
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
@@ -635,7 +635,7 @@ pub(super) async fn handle_manage_message_queue(
         if is_encrypted_workspace(runtime, &ws) {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
         }
-        require_writable(runtime)?;
+        require_writable(runtime, &ws)?;
     }
 
     let mut applied_state = ManageMessageQueueResultState::Gone;
@@ -729,7 +729,7 @@ pub(super) async fn handle_retry_pending_input(
         ));
     };
     check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
-    require_writable(runtime)?;
+    require_writable(runtime, ws_for_gate)?;
     let (ws, ns, _catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
@@ -741,7 +741,7 @@ pub(super) async fn handle_retry_pending_input(
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
@@ -1638,7 +1638,7 @@ pub(super) async fn handle_create_session(
     if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
 
     let snap = catalog_coord
@@ -2177,7 +2177,7 @@ pub(super) async fn handle_create_tab(
     if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     drop(
         catalog_coord
             .ensure_snapshot(!runtime.read_only_offline())
@@ -2282,7 +2282,7 @@ pub(super) async fn handle_control_turn(
         ));
     };
     check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
-    require_writable(runtime)?;
+    require_writable(runtime, ws_for_gate)?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -2294,7 +2294,7 @@ pub(super) async fn handle_control_turn(
     } else if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_archived"));
     }
@@ -2460,7 +2460,7 @@ pub(super) async fn handle_respond_permission(
         ));
     };
     check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
-    require_writable(runtime)?;
+    require_writable(runtime, ws_for_gate)?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -2473,7 +2473,7 @@ pub(super) async fn handle_respond_permission(
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
 
     let answers_val = parsed.answers.map(Value::Object);
     let has_explicit_outcome = parsed.outcome.as_ref().is_some_and(Value::is_object);

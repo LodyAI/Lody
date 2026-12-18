@@ -1318,6 +1318,8 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
             synced: true,
             history_loading: false,
             roost_has_more: Some(false),
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
             history_sync: None,
             history_start: None,
             history_anchor_id: None,

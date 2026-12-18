@@ -64,7 +64,9 @@ pub(super) async fn handle_set_collaboration_stopped(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetCollaborationStoppedParams = decode_params("setCollaborationStopped", params)?;
-    require_writable(runtime)?;
+    if let Some(ref ws_for_gate) = effective_workspace {
+        require_writable(runtime, ws_for_gate)?;
+    }
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = catalog_coord
@@ -265,7 +267,7 @@ pub(super) async fn handle_fork_session(
         );
     }
 
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     let destination = parsed.destination.unwrap_or(ForkSessionDestination::Shared);
     if destination == ForkSessionDestination::NewWorktree
         && worktree_status != ForkWorktreeStatus::Available
@@ -368,7 +370,7 @@ pub(super) async fn handle_edit_session(
                 },
             );
         }
-        if let Err(err) = require_writable(runtime) {
+        if let Err(err) = require_writable(runtime, &ws_for_gate) {
             return encode_result(
                 "editSession",
                 EditSessionResult::NotSent {
@@ -422,7 +424,7 @@ pub(super) async fn handle_edit_session(
                 },
             );
         }
-        if let Err(err) = require_writable(runtime) {
+        if let Err(err) = require_writable(runtime, &ws) {
             return encode_result(
                 "editSession",
                 EditSessionResult::NotSent {
@@ -794,7 +796,9 @@ pub(super) async fn handle_set_parent_conversation(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetParentConversationParams = decode_params("setParentConversation", params)?;
-    require_writable(runtime)?;
+    if let Some(ref ws_for_gate) = effective_workspace {
+        require_writable(runtime, ws_for_gate)?;
+    }
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let _snap = catalog_coord
@@ -869,7 +873,9 @@ pub(super) async fn handle_set_session_owner(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetSessionOwnerParams = decode_params("setSessionOwner", params)?;
-    require_writable(runtime)?;
+    if let Some(ref ws_for_gate) = effective_workspace {
+        require_writable(runtime, ws_for_gate)?;
+    }
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let owner = parsed.user_id.trim();
     if owner.is_empty() {
@@ -900,7 +906,9 @@ pub(super) async fn handle_set_tab_closed(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetTabClosedParams = decode_params("setTabClosed", params)?;
-    require_writable(runtime)?;
+    if let Some(ref ws_for_gate) = effective_workspace {
+        require_writable(runtime, ws_for_gate)?;
+    }
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     upsert_meta_fields_cas(
@@ -2149,7 +2157,7 @@ pub(super) async fn handle_decide_proposal(
     let session_id = text_of(&params["sessionId"]).trim().to_string();
     let run = async {
         check_workspace_e2ee_write_pregate(runtime, &ws).await?;
-        super::require_writable(runtime)?;
+        super::require_writable(runtime, &ws)?;
         let sid = SessionId(session_id.clone());
         let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid)
             .await
@@ -2173,7 +2181,7 @@ pub(super) async fn handle_decide_proposal(
         } else if encrypted {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
         }
-        super::require_writable(runtime)?;
+        super::require_writable(runtime, &ws)?;
         let user_id = super::require_user_id(runtime, None).await?;
         let (storage, notice) = proposal_notice(runtime, &ws, &params, is_roost, true).await?;
         let meta = &notice.meta;

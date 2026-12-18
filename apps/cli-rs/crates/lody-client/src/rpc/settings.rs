@@ -306,7 +306,7 @@ pub(super) async fn handle_schedule_command(
     if !is_schedule_identifier(&p.schedule_id) || !is_schedule_identifier(&p.request_id) {
         return Err(invalid());
     }
-    super::require_writable(runtime)?;
+    super::require_writable(runtime, &ws)?;
     let actor = super::require_user_id(runtime, None).await?;
     let run = match p.action {
         ScheduleCommandAction::Delete => false,
@@ -712,8 +712,8 @@ pub(super) async fn handle_project_settings(
             phase,
             config,
         } => {
-            super::require_writable(runtime)?;
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            super::require_writable(runtime, &ws)?;
             let phase = if phase == "cleanup" {
                 "cleanup"
             } else {
@@ -787,7 +787,7 @@ pub(super) async fn handle_project_settings(
                     .found
                     .then(|| json_from_wire_value(WireValue(entry.value)))
                     .transpose()?,
-                !runtime.workspace_read_only(),
+                !runtime.workspace_read_only_for(&ws),
             )
         }
         ProjectSettingsParams::SetDefaultMcp {
@@ -799,12 +799,9 @@ pub(super) async fn handle_project_settings(
             server_ids,
             ..
         } => {
-            super::require_writable(runtime)?;
-            let (ws, ns, coord) = resolve_s1_ctx(
-                runtime,
-                Some(effective_workspace.unwrap_or(WorkspaceId(workspace_id))),
-            )
-            .await?;
+            let ws_target = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            super::require_writable(runtime, &ws_target)?;
+            let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_target)).await?;
             let wf_id = workspace_flock_id(&ws);
             let key_id = project_mcp_key_json(
                 &project_kind,
@@ -826,7 +823,12 @@ pub(super) async fn handle_project_settings(
                 .await
                 .map(|s| map_to_flock_rows(&s.rows))
                 .unwrap_or_default();
-            build_default_mcp_response(&ws_rows, true, Some(val), !runtime.workspace_read_only())
+            build_default_mcp_response(
+                &ws_rows,
+                true,
+                Some(val),
+                !runtime.workspace_read_only_for(&ws),
+            )
         }
         ProjectSettingsParams::DeleteLocalProject {
             workspace_id,

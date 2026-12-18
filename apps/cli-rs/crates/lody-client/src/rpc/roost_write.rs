@@ -249,8 +249,8 @@ pub(crate) async fn resolve_promoted_mq_turn_identity(
 
 /// Hydrates the newest visible Roost turns when a session has not yet been opened/synced
 /// in `session_coord` (cold session send/control/edit path). Uses `mode` (`PullOnce` when online)
-/// so cold operations see active remote turns, while propagating `RoostReadError::ReceiveHalted`
-/// fail-closed instead of silently downgrading to `LocalOnly`.
+/// so cold operations see active remote turns, failing closed on ANY pull/read error instead
+/// of silently swallowing errors into `Ok(Vec::new())` (`REQ-CONS-06`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hydrate_roost_turns_if_cold(
     ns: &Namespace,
@@ -264,38 +264,11 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
 ) -> Result<Vec<RawRoostTurn>, crate::session_sync_roost::RoostReadError> {
     if is_roost && !tracked_synced && tracked_roost.is_empty() {
         let empty_set = HashSet::new();
-        match crate::session_sync_roost::read_visible_roost_page(
-            ns, ws, sid, None, 8, mode, encrypted, &empty_set, &empty_set,
+        let page = crate::session_sync_roost::read_visible_roost_page(
+            ns, ws, sid, None, 8, mode, encrypted, None, &empty_set, &empty_set,
         )
-        .await
-        {
-            Ok(page) => Ok(page.turns),
-            Err(crate::session_sync_roost::RoostReadError::ReceiveHalted) => {
-                Err(crate::session_sync_roost::RoostReadError::ReceiveHalted)
-            }
-            Err(_) if mode != ReadMode::LocalOnly => {
-                match crate::session_sync_roost::read_visible_roost_page(
-                    ns,
-                    ws,
-                    sid,
-                    None,
-                    8,
-                    ReadMode::LocalOnly,
-                    encrypted,
-                    &empty_set,
-                    &empty_set,
-                )
-                .await
-                {
-                    Ok(page) => Ok(page.turns),
-                    Err(crate::session_sync_roost::RoostReadError::ReceiveHalted) => {
-                        Err(crate::session_sync_roost::RoostReadError::ReceiveHalted)
-                    }
-                    Err(_) => Ok(Vec::new()),
-                }
-            }
-            Err(_) => Ok(Vec::new()),
-        }
+        .await?;
+        Ok(page.turns)
     } else {
         Ok(tracked_roost)
     }
@@ -713,6 +686,12 @@ fn outcome_from_blocked_decision(
                 reason: Some(reason),
             }
         }
+        RoostBlockedSyncDecision::ReadAllowedWriteBlocked { reason, .. } => {
+            RoostUploadOutcome::WriteBlocked {
+                reason,
+                http_status: Some(403),
+            }
+        }
     }
 }
 
@@ -741,15 +720,18 @@ pub(crate) async fn sync_roost_upload_bounded(
         runtime.e2ee_engine().workspace_security_mode(ws),
         WorkspaceSecurityMode::Encrypted { .. }
     );
-    let read_only_role = runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
-    let mut e2ee_state = if encrypted {
-        runtime.e2ee_engine().state_v2(ws).await.ok().flatten()
-    } else {
-        None
-    };
-    if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state.as_ref()) {
-        return RoostUploadOutcome::Terminal { reason };
-    }
+    let read_only_role =
+        runtime.role_policy_for(ws) == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
+    let mut e2ee_state =
+        match super::roost_access::resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws)
+            .await
+        {
+            super::roost_access::CustodyVerdict::Plaintext => None,
+            super::roost_access::CustodyVerdict::Active(state) => Some(state),
+            super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                return RoostUploadOutcome::Terminal { reason };
+            }
+        };
 
     let rooms = || {
         let mut list = vec![
@@ -818,10 +800,18 @@ pub(crate) async fn sync_roost_upload_bounded(
                         )
                         .await,
                     );
-                    e2ee_state = runtime.e2ee_engine().state_v2(ws).await.ok().flatten();
-                    if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state.as_ref()) {
-                        return RoostUploadOutcome::Terminal { reason };
-                    }
+                    e2ee_state = match super::roost_access::resolve_e2ee_custody_state(
+                        runtime.e2ee_engine().as_ref(),
+                        ws,
+                    )
+                    .await
+                    {
+                        super::roost_access::CustodyVerdict::Plaintext => None,
+                        super::roost_access::CustodyVerdict::Active(state) => Some(state),
+                        super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                            return RoostUploadOutcome::Terminal { reason };
+                        }
+                    };
                     match tokio::time::timeout(
                         Duration::from_millis(timeout_ms.max(1)),
                         ns.sync_rooms(rooms(), Some(DEFAULT_REMOTE_ID), false),
@@ -890,10 +880,15 @@ pub(crate) async fn sync_roost_upload_bounded(
             }
         }
         Ok(Err(ClientError::Rpc(RepoError::ReceiveHalted { .. }))) => {
-            let state = runtime.e2ee_engine().state_v2(ws).await.ok().flatten();
-            let reason = terminal_e2ee_sync_state(state.as_ref())
-                .map(|(r, _, _)| r)
-                .unwrap_or_else(|| "e2ee_upgrade_required".to_string());
+            let reason = match super::roost_access::resolve_e2ee_custody_state(
+                runtime.e2ee_engine().as_ref(),
+                ws,
+            )
+            .await
+            {
+                super::roost_access::CustodyVerdict::Terminal { reason, .. } => reason,
+                _ => "e2ee_upgrade_required".to_string(),
+            };
             RoostUploadOutcome::Terminal { reason }
         }
         Ok(Err(raw)) => {

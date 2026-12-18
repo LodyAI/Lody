@@ -663,7 +663,7 @@ pub(super) async fn handle_prompt_shortcuts(
             body_doc_id,
             ..
         } => {
-            require_writable(runtime)?;
+            require_writable(runtime, &ws)?;
             let user_id = super::require_user_id(runtime, Some(&user_id)).await?;
             save_prompt_shortcut(runtime, &ns, &ws, &user_id, base, *value, &body_doc_id).await
         }
@@ -1491,7 +1491,8 @@ async fn resolve_file_target(
     ));
     let caps = &meta["protocolCapabilities"];
     let user_id = runtime.resolved_user_id().await;
-    let plain_read = match (&runtime.plain_reads, encrypted) {
+    let plain_reads = runtime.plain_reads.lock().clone();
+    let plain_read = match (plain_reads.as_ref(), encrypted) {
         (Some(reads), false) => {
             reads
                 .target(

@@ -889,7 +889,7 @@ impl MobileLodyClient {
         command: MobileTodayCommand,
     ) -> Result<MobileTodayCommandResult, MobileClientError> {
         self.ensure_ready()?;
-        self.require_writable()?;
+        self.require_writable_for(&workspace_id)?;
         self.require_plaintext_today_workspace(&workspace_id)?;
         let result =
             self.today
@@ -942,7 +942,7 @@ impl MobileLodyClient {
         cached_snapshot_base64: Option<String>,
     ) -> Result<MobileTodayAppendSessionResult, MobileClientError> {
         self.ensure_ready()?;
-        self.require_writable()?;
+        self.require_writable_for(&workspace_id)?;
         self.require_plaintext_today_workspace(&workspace_id)?;
         let result = if self.today.manager.has_repo_client() {
             let mgr = Arc::clone(&self.today.manager);

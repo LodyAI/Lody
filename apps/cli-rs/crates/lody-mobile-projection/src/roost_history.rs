@@ -53,6 +53,34 @@ pub enum RoostTurnClassification {
     Invalid,
 }
 
+/// Detailed structural classification for the 7-table client Roost index (`roost_index_client.rs`),
+/// sharing exact integrity, `__proto__`, envelope, and primary-content validation rules with
+/// [`reconstruct_roost_entries_detailed_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoostIndexTurnInfo {
+    Primary {
+        business_id: Option<String>,
+        role: Option<String>,
+        user_turn_id: Option<String>,
+        abandoned: bool,
+        sealed: bool,
+        owner_hex: String,
+        uses_lody_envelope: bool,
+    },
+    State {
+        primary_turn_id: String,
+        business_id: String,
+    },
+    PermissionResponse {
+        request_id: String,
+        assistant_business_id: Option<String>,
+    },
+    Supersession {
+        supersedes: Vec<String>,
+    },
+    Invalid,
+}
+
 /// Raw Roost turn payload read from `loro-repo-client` (`RoostQuery::Turns`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -730,33 +758,46 @@ pub fn classify_raw_roost_turn(turn: &RawRoostTurn) -> RoostTurnClassification {
     classify_raw_roost_turn_with_options(turn, &RoostProjectionOptions::default())
 }
 
-/// Classifies one raw Roost turn so callers paginating raw `Headers` count the exact same
-/// visible logical primary turns as [`reconstruct_roost_entries_with_options`] (rejecting
-/// legacy non-envelope turns and timestamp-less primaries when `opts.encrypted` is `true`).
-pub fn classify_raw_roost_turn_with_options(
-    turn: &RawRoostTurn,
-    opts: &RoostProjectionOptions,
-) -> RoostTurnClassification {
+/// Classifies one raw Roost turn for the 7-table client Roost index, enforcing the exact same
+/// sealed integrity, `__proto__`, envelope, primary-content, and permission-outcome validation
+/// rules as [`reconstruct_roost_entries_detailed_with_options`].
+pub fn inspect_roost_turn_for_index(turn: &RawRoostTurn, encrypted: bool) -> RoostIndexTurnInfo {
     if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
-        return RoostTurnClassification::Invalid;
+        return RoostIndexTurnInfo::Invalid;
     }
     if let Some(env) = parse_lody_envelope(turn) {
         return match env {
             ParsedEnvelope::Supersession { supersedes } => {
                 if is_strictly_sealed_and_verified(turn) {
-                    RoostTurnClassification::Supersession { supersedes }
+                    RoostIndexTurnInfo::Supersession { supersedes }
                 } else {
-                    RoostTurnClassification::Invalid
+                    RoostIndexTurnInfo::Invalid
                 }
             }
             ParsedEnvelope::PermissionResponse {
                 request_id,
                 content,
             } => {
-                if is_strictly_sealed_and_verified(turn) && !has_unsafe_proto_keys(&content) {
-                    RoostTurnClassification::PermissionResponse { request_id }
-                } else {
-                    RoostTurnClassification::Invalid
+                if !is_strictly_sealed_and_verified(turn) || has_unsafe_proto_keys(&content) {
+                    return RoostIndexTurnInfo::Invalid;
+                }
+                let assistant_business_id = content.as_object().and_then(|obj| {
+                    let asst_id = obj
+                        .get("assistantBusinessId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !js_trim(s).is_empty())?;
+                    let outcome = obj.get("outcome").filter(|v| v.is_object())?;
+                    if has_unsafe_proto_keys(outcome)
+                        || !is_valid_permission_outcome(outcome)
+                        || (encrypted && !has_valid_permission_e2ee_intent(outcome))
+                    {
+                        return None;
+                    }
+                    Some(asst_id.to_string())
+                });
+                RoostIndexTurnInfo::PermissionResponse {
+                    request_id,
+                    assistant_business_id,
                 }
             }
             ParsedEnvelope::Message {
@@ -765,32 +806,103 @@ pub fn classify_raw_roost_turn_with_options(
                 content,
             } => {
                 if has_unsafe_proto_keys(&content) {
-                    RoostTurnClassification::Invalid
+                    RoostIndexTurnInfo::Invalid
                 } else if is_primary_segment_id(&segment_id)
-                    && is_valid_roost_primary_content(&content, Some(&business_id), opts.encrypted)
+                    && is_valid_roost_primary_content(&content, Some(&business_id), encrypted)
                 {
-                    RoostTurnClassification::Primary {
+                    let role = content
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let user_turn_id = content
+                        .get("userTurnId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let abandoned =
+                        content.get("status").and_then(Value::as_str) == Some("abandoned");
+                    RoostIndexTurnInfo::Primary {
                         business_id: Some(business_id),
+                        role,
+                        user_turn_id,
+                        abandoned,
+                        sealed: turn.sealed,
+                        owner_hex: turn.owner_hex.to_ascii_lowercase(),
+                        uses_lody_envelope: true,
                     }
                 } else if let Some((primary_hex, _, _)) = parse_state_segment_id(&segment_id) {
-                    RoostTurnClassification::State {
+                    RoostIndexTurnInfo::State {
                         primary_turn_id: primary_hex.to_string(),
+                        business_id,
                     }
                 } else {
-                    RoostTurnClassification::Invalid
+                    RoostIndexTurnInfo::Invalid
                 }
             }
         };
     }
-    if opts.encrypted {
-        return RoostTurnClassification::Invalid;
+    if encrypted {
+        return RoostIndexTurnInfo::Invalid;
     }
     if let Some(candidate) = classify_non_envelope_primary(turn) {
-        RoostTurnClassification::Primary {
+        let role = candidate
+            .primary_entry
+            .get("role")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                candidate
+                    .primary_entry
+                    .get("lodyTurnId")
+                    .and_then(Value::as_str)
+                    .map(|_| "user".to_string())
+            });
+        let user_turn_id = candidate
+            .primary_entry
+            .get("userTurnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let abandoned = candidate
+            .primary_entry
+            .get("status")
+            .and_then(Value::as_str)
+            == Some("abandoned");
+        RoostIndexTurnInfo::Primary {
             business_id: candidate.business_id,
+            role,
+            user_turn_id,
+            abandoned,
+            sealed: candidate.sealed,
+            owner_hex: candidate.owner_hex.to_ascii_lowercase(),
+            uses_lody_envelope: false,
         }
     } else {
-        RoostTurnClassification::Invalid
+        RoostIndexTurnInfo::Invalid
+    }
+}
+
+/// Classifies one raw Roost turn so callers paginating raw `Headers` count the exact same
+/// visible logical primary turns as [`reconstruct_roost_entries_with_options`] (rejecting
+/// legacy non-envelope turns and timestamp-less primaries when `opts.encrypted` is `true`).
+pub fn classify_raw_roost_turn_with_options(
+    turn: &RawRoostTurn,
+    opts: &RoostProjectionOptions,
+) -> RoostTurnClassification {
+    match inspect_roost_turn_for_index(turn, opts.encrypted) {
+        RoostIndexTurnInfo::Primary { business_id, .. } => {
+            RoostTurnClassification::Primary { business_id }
+        }
+        RoostIndexTurnInfo::State {
+            primary_turn_id, ..
+        } => RoostTurnClassification::State { primary_turn_id },
+        RoostIndexTurnInfo::PermissionResponse { request_id, .. } => {
+            RoostTurnClassification::PermissionResponse { request_id }
+        }
+        RoostIndexTurnInfo::Supersession { supersedes } => {
+            RoostTurnClassification::Supersession { supersedes }
+        }
+        RoostIndexTurnInfo::Invalid => RoostTurnClassification::Invalid,
     }
 }
 
@@ -1991,6 +2103,109 @@ fn has_valid_permission_e2ee_intent(outcome: &Value) -> bool {
         == Some(E2EE_INTENT_KIND_PERMISSION_RESPONSE)
 }
 
+fn pick_authoritative_primary_index(
+    primaries: &[PrimaryTurnCandidate],
+    candidates: &[usize],
+    local_owner: Option<&str>,
+    encrypted: bool,
+) -> Option<usize> {
+    if candidates.len() == 1 || !encrypted {
+        return candidates.last().copied();
+    }
+    // Mirror `selectAuthoritativeRoostPrimary` (`roost-message-state.ts:713-776`,
+    // `projection.ts:138-144`, `preferLocalAssistant: false`):
+    // prefer latest local-owner non-assistant primary, then signed user primary, else earliest valid.
+    if let Some(local_hex) = local_owner
+        && let Some(local_non_asst) = candidates.iter().copied().rev().find(|&idx| {
+            primaries.get(idx).is_some_and(|p| {
+                p.owner_hex == local_hex
+                    && p.primary_entry.get("role").and_then(Value::as_str) != Some("assistant")
+            })
+        })
+    {
+        return Some(local_non_asst);
+    }
+    let first_idx = *candidates.first()?;
+    let first = primaries.get(first_idx)?;
+    let first_is_user = first.primary_entry.get("role").and_then(Value::as_str) == Some("user");
+    if first_is_user && !has_valid_user_e2ee_intent(&first.primary_entry) {
+        Some(
+            candidates
+                .iter()
+                .copied()
+                .find(|&idx| {
+                    primaries.get(idx).is_some_and(|p| {
+                        p.primary_entry.get("role").and_then(Value::as_str) == Some("user")
+                            && has_valid_user_e2ee_intent(&p.primary_entry)
+                    })
+                })
+                .unwrap_or(first_idx),
+        )
+    } else {
+        Some(first_idx)
+    }
+}
+
+/// Resolves the authoritative physical `turn_id` for one `business_id` from candidate turns
+/// supplied in Roost `Headers`/stream chronological order (oldest first), applying the exact
+/// same rules as [`reconstruct_roost_entries_detailed_with_options`].
+pub fn select_authoritative_primary_turn_id(
+    candidates_oldest_first: &[RawRoostTurn],
+    business_id: &str,
+    opts: &RoostProjectionOptions,
+) -> Option<String> {
+    let mut primaries: Vec<PrimaryTurnCandidate> = Vec::new();
+    for turn in candidates_oldest_first {
+        if !opts.suppressed_turn_ids.is_empty()
+            && opts
+                .suppressed_turn_ids
+                .contains(&turn.turn_id.to_ascii_lowercase())
+        {
+            continue;
+        }
+        if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
+            continue;
+        }
+        if let Some(env) = parse_lody_envelope(turn) {
+            if let ParsedEnvelope::Message {
+                business_id: biz,
+                segment_id,
+                content,
+            } = env
+                && biz == business_id
+                && !has_unsafe_proto_keys(&content)
+                && is_primary_segment_id(&segment_id)
+                && is_valid_roost_primary_content(&content, Some(&biz), opts.encrypted)
+            {
+                primaries.push(PrimaryTurnCandidate {
+                    turn_id: turn.turn_id.to_ascii_lowercase(),
+                    owner_hex: turn.owner_hex.to_ascii_lowercase(),
+                    sealed: turn.sealed,
+                    business_id: Some(biz),
+                    uses_lody_envelope: true,
+                    primary_entry: content,
+                });
+            }
+        } else if !opts.encrypted
+            && let Some(mut candidate) = classify_non_envelope_primary(turn)
+            && candidate.business_id.as_deref() == Some(business_id)
+        {
+            candidate.turn_id = candidate.turn_id.to_ascii_lowercase();
+            candidate.owner_hex = candidate.owner_hex.to_ascii_lowercase();
+            primaries.push(candidate);
+        }
+    }
+    let indices: Vec<usize> = (0..primaries.len()).collect();
+    let local_owner = opts.local_owner_hex.as_deref().map(str::to_ascii_lowercase);
+    let chosen = pick_authoritative_primary_index(
+        &primaries,
+        &indices,
+        local_owner.as_deref(),
+        opts.encrypted,
+    )?;
+    primaries.get(chosen).map(|p| p.turn_id.clone())
+}
+
 fn select_authoritative_primary_indices(
     primaries: &[PrimaryTurnCandidate],
     superseded_turn_ids: &HashSet<String>,
@@ -2016,51 +2231,22 @@ fn select_authoritative_primary_indices(
             && let Some(expected_turn_id) = auth_map.get(*biz)
         {
             if let Some(matched) = candidates.iter().copied().find(|&idx| {
-                primaries[idx]
-                    .turn_id
-                    .eq_ignore_ascii_case(expected_turn_id)
+                primaries
+                    .get(idx)
+                    .is_some_and(|p| p.turn_id.eq_ignore_ascii_case(expected_turn_id))
             }) {
                 chosen.push(matched);
             }
             continue;
         }
-        if candidates.len() == 1 || !opts.encrypted {
-            if let Some(&last) = candidates.last() {
-                chosen.push(last);
-            }
-            continue;
+        if let Some(picked) = pick_authoritative_primary_index(
+            primaries,
+            candidates,
+            local_owner.as_deref(),
+            opts.encrypted,
+        ) {
+            chosen.push(picked);
         }
-        // Mirror `selectAuthoritativeRoostPrimary` (`projection.ts:138-144`, `preferLocalAssistant: false`):
-        // prefer latest local-owner non-assistant primary, then signed user primary, else earliest valid.
-        if let Some(local_hex) = local_owner.as_deref()
-            && let Some(local_non_asst) = candidates.iter().copied().rev().find(|&idx| {
-                let p = &primaries[idx];
-                p.owner_hex == local_hex
-                    && p.primary_entry.get("role").and_then(Value::as_str) != Some("assistant")
-            })
-        {
-            chosen.push(local_non_asst);
-            continue;
-        }
-        let Some(&first_idx) = candidates.first() else {
-            continue;
-        };
-        let first = &primaries[first_idx];
-        let first_is_user = first.primary_entry.get("role").and_then(Value::as_str) == Some("user");
-        let picked = if first_is_user && !has_valid_user_e2ee_intent(&first.primary_entry) {
-            candidates
-                .iter()
-                .copied()
-                .find(|&idx| {
-                    let entry = &primaries[idx].primary_entry;
-                    entry.get("role").and_then(Value::as_str) == Some("user")
-                        && has_valid_user_e2ee_intent(entry)
-                })
-                .unwrap_or(first_idx)
-        } else {
-            first_idx
-        };
-        chosen.push(picked);
     }
     chosen.sort_unstable();
     chosen

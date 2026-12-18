@@ -1896,6 +1896,13 @@ impl CatalogSyncHub {
         coord
     }
 
+    pub(crate) fn set_read_only_for(&self, workspace_id: &WorkspaceId, read_only: bool) {
+        if let Some(coord) = self.get_workspace(workspace_id) {
+            let current_user = coord.data.lock().current_user_id.clone();
+            coord.set_scope_context(current_user, read_only);
+        }
+    }
+
     pub(crate) fn set_read_only_all(&self, read_only: bool) {
         let coords: Vec<Arc<WorkspaceCatalogCoordinator>> =
             self.workspaces.lock().values().cloned().collect();

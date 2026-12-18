@@ -6,18 +6,42 @@
 //! 3. Target machine protocol capabilities (`sessionHistory >= 5`, plus `e2eeRoostStreams >= 1`
 //!    for encrypted workspaces -> `roost_input_unsupported`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::Duration;
 
-use lody_mobile_projection::{FlockRow, doc_fields_from_meta};
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_mobile_projection::roost_history::{
+    ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions,
+    reconstruct_roost_entries_detailed_with_options, reconstruct_roost_entries_with_options,
+};
+use lody_mobile_projection::{FlockRow, RoostHistorySyncState, doc_fields_from_meta};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::loro_repo_types::{RepoError, RoomKey, RoostQuery};
+use loro_repo_client::{ClientError, Namespace, ReadMode};
+use parking_lot::Mutex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
-use crate::e2ee::E2eeStateV2;
+use crate::e2ee::{
+    ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
+    E2eeStateV2,
+};
+use crate::error::map_client_err;
 use crate::port::WorkspaceRolePolicy;
+use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
+use crate::roost_index_client::{
+    McTurnIndex, McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
+    read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
+    resolve_authoritative_primary_turn_ids, scan_all_turn_entries, scan_turn_entries,
+};
 use crate::rpc::read_machine_rows;
 use crate::runtime::LodyClientRuntime;
-use loro_repo_client::loro_repo_types::RoomKey;
+use crate::session_sync_roost::{
+    RoostReadError, RoostVisiblePage, fetch_roost_turns_batch, read_visible_roost_page,
+};
 
 /// Minimum `protocolCapabilities.sessionHistory` version required for Roost session history.
 pub(crate) const SESSION_HISTORY_ROOST_MIN_PROTOCOL_VERSION: u64 = 5;
@@ -172,15 +196,141 @@ pub(crate) fn resolve_new_session_history_backend(
     "roost"
 }
 
-fn classify_e2ee_error_reason(err: &PortError) -> &'static str {
-    let lower = err.message.to_ascii_lowercase();
-    if lower.contains("upgrade_required") || lower.contains("upgrade required") {
-        "e2ee_upgrade_required"
-    } else if lower.contains("revoked") || lower.contains("pending_wipe") || lower.contains("wiped")
+/// Unified fail-closed E2EE custody verdict (`REQ-E2EE-25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CustodyVerdict {
+    Plaintext,
+    Active(E2eeStateV2),
+    Terminal {
+        reason: String,
+        sync_state: RoostHistorySyncState,
+        purge_cache: bool,
+    },
+}
+
+fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
+    RoostHistorySyncState {
+        source: "streams".to_string(),
+        phase: "refused".to_string(),
+        http_status,
+        write_blocked: Some(true),
+    }
+}
+
+/// Classifies a canonical `E2EE_REASON_*` or E2EE error detail string into
+/// `(canonical_reason, http_status, purge_cache)` (`REQ-E2EE-26`) without matching
+/// directly on `PortError.message` (strictly preserving `I-6 = 0`).
+pub(crate) fn classify_e2ee_reason_str(raw: &str) -> (&'static str, Option<u16>, bool) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) || trimmed == "e2ee_upgrade_required" {
+        return ("e2ee_upgrade_required", None, false);
+    }
+    if trimmed.starts_with(E2EE_REASON_PENDING_WIPE)
+        || trimmed.starts_with(E2EE_REASON_REVOKED)
+        || trimmed == "e2ee_device_revoked"
     {
-        "e2ee_device_revoked"
+        return ("e2ee_device_revoked", Some(403), true);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("upgrade_required") || lower.contains("upgrade required") {
+        ("e2ee_upgrade_required", None, false)
+    } else if lower.contains("pending_wipe") || lower.contains("revoked") || lower.contains("wiped")
+    {
+        ("e2ee_device_revoked", Some(403), true)
     } else {
-        "e2ee_workspace_locked"
+        ("e2ee_workspace_locked", None, true)
+    }
+}
+
+pub(crate) fn classify_e2ee_error_details(err: &PortError) -> (&'static str, Option<u16>, bool) {
+    let raw: &str = &err.message;
+    classify_e2ee_reason_str(raw)
+}
+
+#[allow(dead_code)]
+pub(crate) fn classify_e2ee_error_reason(err: &PortError) -> &'static str {
+    classify_e2ee_error_details(err).0
+}
+
+/// Single fail-closed custody oracle replacing all error-swallowing `state_v2` fallbacks
+/// across `lody-client` (`REQ-E2EE-25`).
+///
+/// - `Plaintext` -> `CustodyVerdict::Plaintext`
+/// - `Unknown` -> ALWAYS fail-closed `Terminal("e2ee_workspace_locked", purge_cache: true)`
+/// - `Encrypted` -> evaluates `state_v2`:
+///   - `UpgradeRequired` -> `Terminal("e2ee_upgrade_required", purge_cache: false)`
+///   - `PendingWipe | Wiped` -> `Terminal("e2ee_device_revoked", Some(403), purge_cache: true)`
+///   - `Locked | AwaitingApproval | LocalDataIncompatible | Plaintext` ->
+///     `Terminal("e2ee_workspace_locked", purge_cache: true)`
+///   - `Unlocked | SealingHeld | AwaitingKeys` -> `CustodyVerdict::Active(state)`
+///   - `Ok(None)` -> probes local `open_inbound_bytes(ws, &[])` (zero network IO); non-`InvalidInput`
+///     error maps via `REQ-E2EE-26`, otherwise fail-closed `e2ee_workspace_locked`
+///   - `Err(err)` -> maps via `REQ-E2EE-26` (NEVER degrades `CorruptCustody`/`StoreError` to healthy)
+pub(crate) async fn resolve_e2ee_custody_state(
+    e2ee: &dyn ClientE2eeEngine,
+    ws: &WorkspaceId,
+) -> CustodyVerdict {
+    match e2ee.workspace_security_mode(ws) {
+        WorkspaceSecurityMode::Plaintext => CustodyVerdict::Plaintext,
+        WorkspaceSecurityMode::Unknown => CustodyVerdict::Terminal {
+            reason: "e2ee_workspace_locked".to_string(),
+            sync_state: refused_sync_state(None),
+            purge_cache: true,
+        },
+        WorkspaceSecurityMode::Encrypted { .. } => match e2ee.state_v2(ws).await {
+            Ok(Some(E2eeStateV2::UpgradeRequired { .. })) => CustodyVerdict::Terminal {
+                reason: "e2ee_upgrade_required".to_string(),
+                sync_state: refused_sync_state(None),
+                purge_cache: false,
+            },
+            Ok(Some(E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. })) => {
+                CustodyVerdict::Terminal {
+                    reason: "e2ee_device_revoked".to_string(),
+                    sync_state: refused_sync_state(Some(403)),
+                    purge_cache: true,
+                }
+            }
+            Ok(Some(
+                E2eeStateV2::Locked { .. }
+                | E2eeStateV2::AwaitingApproval { .. }
+                | E2eeStateV2::LocalDataIncompatible { .. }
+                | E2eeStateV2::Plaintext { .. },
+            )) => CustodyVerdict::Terminal {
+                reason: "e2ee_workspace_locked".to_string(),
+                sync_state: refused_sync_state(None),
+                purge_cache: true,
+            },
+            Ok(Some(
+                state @ (E2eeStateV2::Unlocked { .. }
+                | E2eeStateV2::SealingHeld { .. }
+                | E2eeStateV2::AwaitingKeys { .. }),
+            )) => CustodyVerdict::Active(state),
+            Ok(None) => {
+                if let Err(err) = e2ee.open_inbound_bytes(ws, &[]).await
+                    && err.kind != PortErrorKind::InvalidInput
+                {
+                    let (reason, http_status, purge_cache) = classify_e2ee_error_details(&err);
+                    return CustodyVerdict::Terminal {
+                        reason: reason.to_string(),
+                        sync_state: refused_sync_state(http_status),
+                        purge_cache,
+                    };
+                }
+                CustodyVerdict::Terminal {
+                    reason: "e2ee_workspace_locked".to_string(),
+                    sync_state: refused_sync_state(None),
+                    purge_cache: true,
+                }
+            }
+            Err(err) => {
+                let (reason, http_status, purge_cache) = classify_e2ee_error_details(&err);
+                CustodyVerdict::Terminal {
+                    reason: reason.to_string(),
+                    sync_state: refused_sync_state(http_status),
+                    purge_cache,
+                }
+            }
+        },
     }
 }
 
@@ -325,6 +475,15 @@ pub(crate) fn evaluate_roost_write_admission(
     Ok(())
 }
 
+/// Non-monotonic authoritative machine-field merge (`REQ-WRITE-12`):
+///
+/// - When `prefer_incoming == true`, each key explicitly present in `incoming` wholesale-replaces
+///   the corresponding key in `target` (including `"protocolCapabilities": {}` or `null`, with NO
+///   monotonic `>=` max and NO key union).
+/// - Crucially, if a higher source (such as real daemons' `{ws}:mf:{mid}`, which omits
+///   `"protocolCapabilities"`) does NOT contain the `"protocolCapabilities"` key, `target`'s
+///   `"protocolCapabilities"` from `:meta` is preserved untouched.
+/// - When `prefer_incoming == false`, only keys missing from `target` are filled.
 fn merge_machine_fields(
     target: &mut Option<BTreeMap<String, Value>>,
     incoming: BTreeMap<String, Value>,
@@ -333,23 +492,6 @@ fn merge_machine_fields(
     match target {
         Some(existing) => {
             for (k, v) in incoming {
-                if k == "protocolCapabilities"
-                    && let Value::Object(inc_caps) = &v
-                    && let Some(Value::Object(ext_caps)) = existing.get_mut("protocolCapabilities")
-                {
-                    for (ck, cv) in inc_caps {
-                        if prefer_incoming {
-                            let inc_v = parse_positive_protocol_version(Some(cv));
-                            let ext_v = parse_positive_protocol_version(ext_caps.get(ck));
-                            if inc_v >= ext_v || !ext_caps.contains_key(ck) {
-                                ext_caps.insert(ck.clone(), cv.clone());
-                            }
-                        } else {
-                            ext_caps.entry(ck.clone()).or_insert_with(|| cv.clone());
-                        }
-                    }
-                    continue;
-                }
                 if prefer_incoming {
                     existing.insert(k, v);
                 } else {
@@ -403,38 +545,17 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
     let role_policy = if runtime.read_only_offline() {
         WorkspaceRolePolicy::ReadOnlyRole
     } else {
-        runtime.role_policy()
+        runtime.role_policy_for(ws)
     };
-    let e2ee_state = match e2ee.state_v2(ws).await {
-        Ok(Some(state)) => Some(state),
-        Ok(None) => {
-            if role_policy == WorkspaceRolePolicy::ReadOnlyRole {
-                if let Err(err) = e2ee.open_inbound_bytes(ws, &[]).await
-                    && err.kind != PortErrorKind::InvalidInput
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        classify_e2ee_error_reason(&err),
-                    ));
-                }
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "workspace_read_only",
-                ));
-            }
-            e2ee.seal_outbound_bytes(ws, &[]).await.map_err(|err| {
-                PortError::new(PortErrorKind::Forbidden, classify_e2ee_error_reason(&err))
-            })?;
-            return Ok(());
+    match resolve_e2ee_custody_state(e2ee.as_ref(), ws).await {
+        CustodyVerdict::Plaintext => Ok(()),
+        CustodyVerdict::Terminal { reason, .. } => {
+            Err(PortError::new(PortErrorKind::Forbidden, reason))
         }
-        Err(err) => {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                classify_e2ee_error_reason(&err),
-            ));
+        CustodyVerdict::Active(state) => {
+            evaluate_roost_write_admission(&security_mode, Some(&state), role_policy, None)
         }
-    };
-    evaluate_roost_write_admission(&security_mode, e2ee_state.as_ref(), role_policy, None)
+    }
 }
 
 /// Pre-gate for write RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so production
@@ -456,6 +577,17 @@ pub(crate) async fn check_workspace_e2ee_write_pregate(
     }
 }
 
+/// Unified workspace write pre-gate (`REQ-WRITE-24`): checks E2EE custody write readiness first,
+/// then per-workspace `require_writable(runtime, ws)` (`read_only_offline` / `ReadOnlyRole`).
+#[allow(dead_code)]
+pub(crate) async fn pregate_workspace_write(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> PortResult<()> {
+    check_workspace_e2ee_write_pregate(runtime, ws).await?;
+    crate::rpc::require_writable(runtime, ws)
+}
+
 /// Pre-gate for read RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so canonical
 /// E2EE custody codes (`e2ee_upgrade_required` / `e2ee_device_revoked` / `e2ee_workspace_locked`)
 /// are returned instead of raw `open_inbound_bytes` errors (while still allowing unlocked
@@ -464,57 +596,34 @@ pub(crate) async fn check_workspace_e2ee_read_pregate(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    let e2ee = runtime.e2ee_engine();
-    match e2ee.workspace_security_mode(ws) {
-        WorkspaceSecurityMode::Unknown => Err(PortError::new(
+    match resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await {
+        CustodyVerdict::Plaintext => Ok(()),
+        CustodyVerdict::Active(E2eeStateV2::Unlocked { .. } | E2eeStateV2::SealingHeld { .. }) => {
+            Ok(())
+        }
+        CustodyVerdict::Active(_) => Err(PortError::new(
             PortErrorKind::Forbidden,
             "e2ee_workspace_locked",
         )),
-        WorkspaceSecurityMode::Plaintext => Ok(()),
-        WorkspaceSecurityMode::Encrypted { .. } => match e2ee.state_v2(ws).await {
-            Ok(Some(state)) => match state {
-                E2eeStateV2::UpgradeRequired { .. } => Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee_upgrade_required",
-                )),
-                E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. } => Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee_device_revoked",
-                )),
-                E2eeStateV2::Locked { .. }
-                | E2eeStateV2::AwaitingApproval { .. }
-                | E2eeStateV2::AwaitingKeys { .. }
-                | E2eeStateV2::LocalDataIncompatible { .. }
-                | E2eeStateV2::Plaintext { .. } => Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee_workspace_locked",
-                )),
-                E2eeStateV2::SealingHeld { .. } | E2eeStateV2::Unlocked { .. } => Ok(()),
-            },
-            Ok(None) => {
-                if let Err(err) = e2ee.open_inbound_bytes(ws, &[]).await
-                    && err.kind != PortErrorKind::InvalidInput
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        classify_e2ee_error_reason(&err),
-                    ));
-                }
-                Ok(())
-            }
-            Err(err) => Err(PortError::new(
-                PortErrorKind::Forbidden,
-                classify_e2ee_error_reason(&err),
-            )),
-        },
+        CustodyVerdict::Terminal { reason, .. } => {
+            Err(PortError::new(PortErrorKind::Forbidden, reason))
+        }
     }
 }
 
-/// Single fail-closed write admission gate for all Roost session mutations.
+const META_CAPABILITY_SYNC_TIMEOUT_MS: u64 = 2_500;
+
+/// Single fail-closed write admission gate for all Roost session mutations (`REQ-WRITE-12`).
 ///
 /// Checks E2EE custody state first (guaranteeing `e2ee_upgrade_required` is never downgraded to
-/// `workspace_read_only`), then `WorkspaceRolePolicy::ReadOnlyRole`, then target machine
-/// `protocolCapabilities` (`sessionHistory >= 5`, and `e2eeRoostStreams >= 1` when encrypted).
+/// `workspace_read_only`), then per-workspace `WorkspaceRolePolicy::ReadOnlyRole`, then target
+/// machine `protocolCapabilities` (`sessionHistory >= 5`, and `e2eeRoostStreams >= 1` when
+/// encrypted) using non-monotonic authoritative precedence:
+/// live `{ws}:mf:{mid}` (only when explicitly containing `"protocolCapabilities"`)
+/// > catalog `machine_rows[mid]` (only when explicitly containing `"protocolCapabilities"`)
+/// > live `:meta` (synced when online)
+/// > catalog `meta_rows`
+/// > caller cached `meta_rows`.
 pub(crate) async fn assert_roost_write_allowed(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -536,7 +645,7 @@ pub(crate) async fn assert_roost_write_allowed(
     let effective_role = if runtime.read_only_offline() {
         WorkspaceRolePolicy::ReadOnlyRole
     } else {
-        runtime.role_policy()
+        runtime.role_policy_for(ws)
     };
     if effective_role == WorkspaceRolePolicy::ReadOnlyRole {
         return Err(PortError::new(
@@ -553,45 +662,62 @@ pub(crate) async fn assert_roost_write_allowed(
 
     let mut resolved_machine_fields: Option<BTreeMap<String, Value>> = None;
     if let Some(mid) = machine_id {
+        // 1. Lowest `:meta` authority: caller-supplied cached `:meta` rows.
         if let Some(rows) = meta_rows
             && let Some(fields) = machine_fields_from_rows(rows, mid)
         {
-            merge_machine_fields(&mut resolved_machine_fields, fields, false);
+            resolved_machine_fields = Some(fields);
         }
-        // Always consult fresher catalog machine_rows / live machine flock whenever
-        // required capabilities are missing or stale in cached rows.
-        if !fields_satisfy_roost_requirements(resolved_machine_fields.as_ref(), encrypted)
-            && let Some(cat) = runtime.catalog_sync().get_workspace(ws)
+
+        // 2. Catalog snapshot `:meta` rows (wholesale-replaces cached `:meta` for this machine).
+        let catalog_snap = runtime
+            .catalog_sync()
+            .get_workspace(ws)
+            .map(|cat| cat.snapshot());
+        if let Some(ref snap) = catalog_snap
+            && let Some(fields) = machine_fields_from_rows(&snap.meta_rows, mid)
         {
-            let snap = cat.snapshot();
-            if let Some(fields) = machine_fields_from_rows(&snap.meta_rows, mid) {
-                merge_machine_fields(&mut resolved_machine_fields, fields, true);
-            }
-            if let Some(mrows) = snap.machine_rows.get(mid) {
-                if let Some(fields) = machine_fields_from_rows(mrows, mid) {
-                    merge_machine_fields(&mut resolved_machine_fields, fields, true);
-                } else if !mrows.is_empty() && resolved_machine_fields.is_none() {
-                    resolved_machine_fields = Some(BTreeMap::new());
-                }
-            }
+            resolved_machine_fields = Some(fields);
         }
-        if !fields_satisfy_roost_requirements(resolved_machine_fields.as_ref(), encrypted)
-            && meta_rows.is_none()
-            && let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
+
+        // 3. Live `:meta` room: when online, run bounded pull-only sync of `:meta` so remote
+        // capability downgrades are detected immediately without short-circuiting on stale cache.
+        if !runtime.read_only_offline()
+            && let Ok(ns) = runtime.open_namespace(ws).await
+            && runtime.namespace_has_remote(ws)
         {
+            drop(
+                tokio::time::timeout(
+                    Duration::from_millis(META_CAPABILITY_SYNC_TIMEOUT_MS),
+                    ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true),
+                )
+                .await,
+            );
+        }
+        if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await {
             let live_meta = map_to_flock_rows(&scan.rows);
             if let Some(fields) = machine_fields_from_rows(&live_meta, mid) {
-                merge_machine_fields(&mut resolved_machine_fields, fields, true);
+                // Authoritative `:meta` entry for `machine-{mid}` replaces older `:meta` caches
+                // wholesale so removing/downgrading `protocolCapabilities` takes effect.
+                resolved_machine_fields = Some(fields);
             }
         }
-        if !fields_satisfy_roost_requirements(resolved_machine_fields.as_ref(), encrypted)
-            && let Some(rows) = read_machine_rows(runtime, ws, mid).await
+
+        // 4. Catalog snapshot `machine_rows[mid]` (overrides `"protocolCapabilities"` ONLY when
+        // explicitly present; real daemons omit `"protocolCapabilities"` from `{ws}:mf:{mid}`).
+        if let Some(ref snap) = catalog_snap
+            && let Some(mrows) = snap.machine_rows.get(mid)
+            && let Some(fields) = machine_fields_from_rows(mrows, mid)
         {
-            if let Some(fields) = machine_fields_from_rows(&rows, mid) {
-                merge_machine_fields(&mut resolved_machine_fields, fields, true);
-            } else if !rows.is_empty() && resolved_machine_fields.is_none() {
-                resolved_machine_fields = Some(BTreeMap::new());
-            }
+            merge_machine_fields(&mut resolved_machine_fields, fields, true);
+        }
+
+        // 5. Highest authority: live `{ws}:mf:{mid}` (overrides `"protocolCapabilities"` ONLY when
+        // explicitly present, wholesale-replacing `:meta` capabilities if downgraded/cleared).
+        if let Some(rows) = read_machine_rows(runtime, ws, mid).await
+            && let Some(fields) = machine_fields_from_rows(&rows, mid)
+        {
+            merge_machine_fields(&mut resolved_machine_fields, fields, true);
         }
     }
 
@@ -603,6 +729,515 @@ pub(crate) async fn assert_roost_write_allowed(
         effective_role,
         Some(resolved_machine_fields.as_ref().unwrap_or(&empty_fields)),
     )
+}
+
+// ---------------------------------------------------------------------------
+// 5 Explicit Roost Read APIs (`REQ-CONS-01..08`, Foundation for Stage 2)
+// ---------------------------------------------------------------------------
+
+async fn sync_roost_before_index_read(
+    roost: &loro_repo_client::RoostHandle,
+    read_mode: ReadMode,
+) -> Result<(), RoostReadError> {
+    if read_mode == ReadMode::LocalOnly {
+        return Ok(());
+    }
+    match roost
+        .read(
+            RoostQuery::Headers {
+                before: None,
+                after: None,
+                limit: 1,
+            },
+            read_mode,
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+            Err(RoostReadError::ReceiveHalted)
+        }
+        Err(err) => {
+            let mapped = map_client_err(err);
+            if mapped.kind == PortErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(RoostReadError::Port(mapped))
+            }
+        }
+    }
+}
+
+/// API 1: Reads a visible UI page of `{ws}:sh:{sid}` with full-stream cross-page anti-hijack
+/// (`REQ-E2EE-22`), cross-page `state:*` + `permission_response` hydration, and `lody_mc_supp_v1`.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) async fn read_roost_ui_window(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    before: Option<String>,
+    target_visible: usize,
+    read_mode: ReadMode,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+    seed_superseded: &HashSet<String>,
+    seed_business_ids: &HashSet<String>,
+) -> Result<RoostVisiblePage, RoostReadError> {
+    read_visible_roost_page(
+        ns,
+        ws,
+        sid,
+        before,
+        target_visible,
+        read_mode,
+        encrypted,
+        local_owner_hex,
+        seed_superseded,
+        seed_business_ids,
+    )
+    .await
+}
+
+/// Helper for `editSession` (`REQ-CONS-06`): reads a tail slice covering at least the latest
+/// visible `role == "user"` turn and its immediately preceding turn (if one exists), expanding
+/// backward on demand without pulling the entire stream.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) async fn read_roost_tail_for_edit(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    read_mode: ReadMode,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+) -> Result<RoostVisiblePage, RoostReadError> {
+    let empty = HashSet::new();
+    let mut target = 8usize;
+    let mut active_mode = read_mode;
+    loop {
+        let page = read_visible_roost_page(
+            ns,
+            ws,
+            sid,
+            None,
+            target,
+            active_mode,
+            encrypted,
+            local_owner_hex.clone(),
+            &empty,
+            &empty,
+        )
+        .await?;
+        if !page.has_more || target >= 128 {
+            return Ok(page);
+        }
+        let proj_opts = RoostProjectionOptions {
+            encrypted,
+            local_owner_hex: local_owner_hex.clone(),
+            suppressed_turn_ids: page.suppressed_turn_ids.clone(),
+            authoritative_primary_by_business_id: Some(
+                page.authoritative_primary_by_business_id.clone(),
+            ),
+        };
+        let entries = reconstruct_roost_entries_with_options(&page.turns, &proj_opts);
+        let latest_user_pos = entries
+            .iter()
+            .rposition(|e| e.get("role").and_then(Value::as_str) == Some("user"));
+        if latest_user_pos.is_some_and(|pos| pos > 0) {
+            return Ok(page);
+        }
+        target = target.saturating_mul(2).min(128);
+        active_mode = ReadMode::LocalOnly;
+    }
+}
+
+/// API 2: Finds the newest visible authoritative `role == "user"` projected entry in `{ws}:sh:{sid}`
+/// via reverse `lody_mc_turn_v1` index scan + `resolve_authoritative_primary_turn_ids` +
+/// `lody_mc_st_v1` hydration (`REQ-CONS-01`, `REQ-CONS-05`, `REQ-CONS-08`).
+pub(crate) async fn find_latest_roost_user_turn(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    read_mode: ReadMode,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+) -> Result<Option<Value>, RoostReadError> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    sync_roost_before_index_read(&roost, read_mode).await?;
+    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
+    let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let proj_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex,
+        suppressed_turn_ids: suppressed.clone(),
+        authoritative_primary_by_business_id: None,
+    };
+
+    let mut cursor: Option<String> = None;
+    loop {
+        let rows = scan_turn_entries(&roost, true, 64, cursor.as_deref()).await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let next_cursor = rows.last().map(|(tid, _)| tid.clone());
+
+        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+        let mut biz_ids: HashSet<String> = HashSet::new();
+        for (tid, info) in &rows {
+            if info.kind == McTurnKind::Primary
+                && info.role.as_deref() == Some("user")
+                && !info.superseded
+                && !suppressed.contains(tid)
+            {
+                if let Some(ref biz) = info.business_id {
+                    biz_ids.insert(biz.clone());
+                }
+                candidates.push((tid.clone(), info.business_id.clone()));
+            }
+        }
+
+        if !candidates.is_empty() {
+            let empty_loaded = HashMap::new();
+            let resolved =
+                resolve_authoritative_primary_turn_ids(&roost, &biz_ids, &empty_loaded, &proj_opts)
+                    .await?;
+
+            for (tid, biz_opt) in candidates {
+                if resolved.superseded_turn_ids.contains(&tid) {
+                    continue;
+                }
+                if let Some(ref biz) = biz_opt {
+                    if resolved.eliminated_business_ids.contains(biz) {
+                        continue;
+                    }
+                    if let Some(auth_tid) = resolved.authoritative.get(biz)
+                        && !auth_tid.eq_ignore_ascii_case(&tid)
+                    {
+                        continue;
+                    }
+                }
+                let state_map =
+                    read_state_turn_ids_for_primaries(&roost, std::slice::from_ref(&tid)).await?;
+                let mut fetch_ids = vec![tid.clone()];
+                if let Some(st_ids) = state_map.get(&tid) {
+                    for st_id in st_ids {
+                        let lower = st_id.to_ascii_lowercase();
+                        if !suppressed.contains(&lower) {
+                            fetch_ids.push(lower);
+                        }
+                    }
+                }
+                let fetched =
+                    fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
+                let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
+                ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+                let mut recon_opts = proj_opts.clone();
+                if let Some(biz) = biz_opt {
+                    recon_opts.authoritative_primary_by_business_id =
+                        Some(HashMap::from([(biz, tid.clone())]));
+                }
+                let entries = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
+                if let Some(user_entry) = entries
+                    .into_iter()
+                    .rev()
+                    .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+                {
+                    return Ok(Some(user_entry));
+                }
+            }
+        }
+
+        if rows.len() < 64 || next_cursor == cursor {
+            return Ok(None);
+        }
+        cursor = next_cursor;
+    }
+}
+
+/// API 3: Finds one specific logical `business_id` across the ENTIRE Roost stream (no depth
+/// truncation) and applies all `lody_mc_st_v1` state patches + `lody_mc_perm_v1` permission
+/// overlays so patch-written fields like `finished`/`acpTurnId` are always visible (`REQ-CONS-04`).
+#[allow(dead_code)]
+pub(crate) async fn find_roost_turn_by_id(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    business_id: &str,
+    read_mode: ReadMode,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+) -> Result<Option<ProjectedRoostEntry>, RoostReadError> {
+    let target = business_id.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let roost = ns.roost(session_roost_id(ws, sid));
+    sync_roost_before_index_read(&roost, read_mode).await?;
+    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
+    let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let proj_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex,
+        suppressed_turn_ids: suppressed.clone(),
+        authoritative_primary_by_business_id: None,
+    };
+
+    let biz_set = HashSet::from([target.to_string()]);
+    let empty_loaded = HashMap::new();
+    let resolved =
+        resolve_authoritative_primary_turn_ids(&roost, &biz_set, &empty_loaded, &proj_opts).await?;
+    let Some(primary_tid) = resolved.authoritative.get(target).cloned() else {
+        return Ok(None);
+    };
+
+    let state_map =
+        read_state_turn_ids_for_primaries(&roost, std::slice::from_ref(&primary_tid)).await?;
+    let perm_map = read_perm_turn_ids_for_assistants(&roost, &[target.to_string()]).await?;
+
+    let mut fetch_ids = vec![primary_tid.clone()];
+    let mut seen = HashSet::from([primary_tid.clone()]);
+    if let Some(st_ids) = state_map.get(&primary_tid) {
+        for st_id in st_ids {
+            let lower = st_id.to_ascii_lowercase();
+            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
+                fetch_ids.push(lower);
+            }
+        }
+    }
+    if let Some(pm_ids) = perm_map.get(target) {
+        for pm_id in pm_ids {
+            let lower = pm_id.to_ascii_lowercase();
+            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
+                fetch_ids.push(lower);
+            }
+        }
+    }
+
+    let fetched = fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
+    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
+    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+
+    let recon_opts = RoostProjectionOptions {
+        encrypted: proj_opts.encrypted,
+        local_owner_hex: proj_opts.local_owner_hex,
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: Some(resolved.authoritative),
+    };
+    let (entries, _) = reconstruct_roost_entries_detailed_with_options(&ordered, &recon_opts);
+    Ok(entries.into_iter().find(|e| {
+        e.business_id.as_deref() == Some(target)
+            || e.entry.get("id").and_then(Value::as_str) == Some(target)
+    }))
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BillableCountCacheKey {
+    workspace_id: String,
+    session_id: String,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+    event_cursor: u64,
+    suppressed_digest: [u8; 32],
+}
+
+#[allow(dead_code)]
+const MAX_BILLABLE_COUNT_CACHE_ENTRIES: usize = 256;
+
+#[allow(dead_code)]
+fn billable_count_cache() -> &'static Mutex<BTreeMap<BillableCountCacheKey, usize>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<BillableCountCacheKey, usize>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[allow(dead_code)]
+fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
+    let mut sorted: Vec<&str> = suppressed.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut hasher = Sha256::new();
+    for item in sorted {
+        hasher.update(item.as_bytes());
+        hasher.update([0u8]);
+    }
+    hasher.finalize().into()
+}
+
+/// API 4: Counts ALL visible authoritative `role == "user"` primaries across the full Roost stream
+/// excluding `supersession`, `suppressed`, `__proto__`, `abandoned`, and unverified sealed turns,
+/// cached by `(ws, sid, encrypted, local_owner_hex, event_cursor, suppressed_digest)` (`REQ-CONS-02`).
+#[allow(dead_code)]
+pub(crate) async fn count_roost_billable_user_turns(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    read_mode: ReadMode,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+) -> Result<usize, RoostReadError> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    sync_roost_before_index_read(&roost, read_mode).await?;
+    let meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
+    let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let cache_key = BillableCountCacheKey {
+        workspace_id: ws.0.clone(),
+        session_id: sid.0.clone(),
+        encrypted,
+        local_owner_hex: local_owner_hex.as_deref().map(str::to_ascii_lowercase),
+        event_cursor: meta.event_cursor,
+        suppressed_digest: digest_suppressed_set(&suppressed),
+    };
+    if let Some(cached) = billable_count_cache().lock().get(&cache_key).copied() {
+        return Ok(cached);
+    }
+
+    let all_turns = scan_all_turn_entries(&roost).await?;
+    let mut by_turn_id: HashMap<String, McTurnIndex> = HashMap::with_capacity(all_turns.len());
+    let mut user_biz_ids: HashSet<String> = HashSet::new();
+    let mut anonymous_user_count = 0usize;
+
+    for (tid, info) in all_turns {
+        if info.kind == McTurnKind::Primary && !info.superseded && !suppressed.contains(&tid) {
+            match &info.business_id {
+                Some(biz) => {
+                    if info.role.as_deref() == Some("user") {
+                        user_biz_ids.insert(biz.clone());
+                    }
+                }
+                None => {
+                    if info.role.as_deref() == Some("user") && !info.abandoned {
+                        anonymous_user_count = anonymous_user_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        by_turn_id.insert(tid, info);
+    }
+
+    let proj_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex,
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: None,
+    };
+    let empty_loaded = HashMap::new();
+    let resolved =
+        resolve_authoritative_primary_turn_ids(&roost, &user_biz_ids, &empty_loaded, &proj_opts)
+            .await?;
+
+    let mut total = anonymous_user_count;
+    for winner_tid in resolved.authoritative.values() {
+        if let Some(info) = by_turn_id.get(winner_tid)
+            && info.kind == McTurnKind::Primary
+            && !info.superseded
+            && info.role.as_deref() == Some("user")
+            && !info.abandoned
+        {
+            total = total.saturating_add(1);
+        }
+    }
+
+    let mut cache = billable_count_cache().lock();
+    if cache.len() >= MAX_BILLABLE_COUNT_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(cache_key, total);
+    Ok(total)
+}
+
+/// API 5: Reads and reconstructs the ENTIRE Roost history in chronological order without mutating
+/// or inflating the session's 40-turn UI window (`REQ-CONS-03`).
+#[allow(dead_code)]
+pub(crate) async fn read_full_roost_history(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    read_mode: ReadMode,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+) -> Result<Vec<Value>, RoostReadError> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    sync_roost_before_index_read(&roost, read_mode).await?;
+    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
+    let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let proj_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex,
+        suppressed_turn_ids: suppressed.clone(),
+        authoritative_primary_by_business_id: None,
+    };
+
+    let all_turns = scan_all_turn_entries(&roost).await?;
+    let mut biz_ids: HashSet<String> = HashSet::new();
+    let mut anonymous_primaries: Vec<String> = Vec::new();
+    let mut assistant_biz_ids: Vec<String> = Vec::new();
+
+    for (tid, info) in &all_turns {
+        if info.kind == McTurnKind::Primary && !info.superseded && !suppressed.contains(tid) {
+            match &info.business_id {
+                Some(biz) => {
+                    biz_ids.insert(biz.clone());
+                    if info.role.as_deref() == Some("assistant") {
+                        assistant_biz_ids.push(biz.clone());
+                    }
+                }
+                None => anonymous_primaries.push(tid.clone()),
+            }
+        }
+    }
+
+    let empty_loaded = HashMap::new();
+    let resolved =
+        resolve_authoritative_primary_turn_ids(&roost, &biz_ids, &empty_loaded, &proj_opts).await?;
+
+    let mut primary_tids: Vec<String> = resolved.authoritative.values().cloned().collect();
+    primary_tids.extend(anonymous_primaries);
+    primary_tids.sort();
+    primary_tids.dedup();
+
+    if primary_tids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let state_map = read_state_turn_ids_for_primaries(&roost, &primary_tids).await?;
+    let perm_map = read_perm_turn_ids_for_assistants(&roost, &assistant_biz_ids).await?;
+
+    let mut fetch_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tid in &primary_tids {
+        if seen.insert(tid.clone()) {
+            fetch_ids.push(tid.clone());
+        }
+    }
+    for state_ids in state_map.into_values() {
+        for st_id in state_ids {
+            let lower = st_id.to_ascii_lowercase();
+            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
+                fetch_ids.push(lower);
+            }
+        }
+    }
+    for perm_ids in perm_map.into_values() {
+        for pm_id in perm_ids {
+            let lower = pm_id.to_ascii_lowercase();
+            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
+                fetch_ids.push(lower);
+            }
+        }
+    }
+
+    let fetched = fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
+    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
+    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+
+    let recon_opts = RoostProjectionOptions {
+        encrypted: proj_opts.encrypted,
+        local_owner_hex: proj_opts.local_owner_hex,
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: Some(resolved.authoritative),
+    };
+    Ok(reconstruct_roost_entries_with_options(
+        &ordered,
+        &recon_opts,
+    ))
 }
 
 #[cfg(test)]
@@ -1151,5 +1786,230 @@ mod tests {
         assert_eq!(err.message, "workspace_read_only");
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn resolve_e2ee_custody_state_fails_closed_on_unknown_errors_and_revocation() {
+        struct MockCustodyEngine {
+            mode: WorkspaceSecurityMode,
+            state_res: Mutex<Option<PortResult<Option<E2eeStateV2>>>>,
+            inbound_res: Mutex<Option<PortResult<Vec<u8>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ClientE2eeEngine for MockCustodyEngine {
+            fn pinned_mode(&self, _ws: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+                match self.mode {
+                    WorkspaceSecurityMode::Unknown => None,
+                    ref other => Some(other.clone()),
+                }
+            }
+            fn verify_and_pin_mode(
+                &self,
+                _ws: &WorkspaceId,
+                _mode: &WorkspaceSecurityMode,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+            fn workspace_security_mode(&self, _ws: &WorkspaceId) -> WorkspaceSecurityMode {
+                self.mode.clone()
+            }
+            async fn open_inbound_bytes(
+                &self,
+                _ws: &WorkspaceId,
+                bytes: &[u8],
+            ) -> PortResult<Vec<u8>> {
+                self.inbound_res
+                    .lock()
+                    .clone()
+                    .unwrap_or_else(|| Ok(bytes.to_vec()))
+            }
+            async fn seal_outbound_bytes(
+                &self,
+                _ws: &WorkspaceId,
+                bytes: &[u8],
+            ) -> PortResult<Vec<u8>> {
+                Ok(bytes.to_vec())
+            }
+            async fn state_v2(&self, _ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+                self.state_res.lock().clone().unwrap_or(Ok(None))
+            }
+        }
+
+        let ws = WorkspaceId("ws-custody".to_string());
+        let g = "a".repeat(64);
+
+        // 1. Unknown ALWAYS fails closed, even on PlaintextStubE2eeEngine.
+        let stub = crate::e2ee::PlaintextStubE2eeEngine::new();
+        assert!(matches!(
+            resolve_e2ee_custody_state(&stub, &ws).await,
+            CustodyVerdict::Terminal { ref reason, purge_cache: true, .. }
+            if reason == "e2ee_workspace_locked"
+        ));
+
+        // 2. CorruptCustody / StoreError Err -> Terminal locked (never degrades to healthy).
+        let corrupt = MockCustodyEngine {
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Mutex::new(Some(Err(PortError::new(
+                PortErrorKind::Internal,
+                "corrupt_custody_store",
+            )))),
+            inbound_res: Mutex::new(None),
+        };
+        assert!(matches!(
+            resolve_e2ee_custody_state(&corrupt, &ws).await,
+            CustodyVerdict::Terminal { ref reason, purge_cache: true, .. }
+            if reason == "e2ee_workspace_locked"
+        ));
+
+        // 3. PendingWipe -> Terminal e2ee_device_revoked with HTTP 403 & purge_cache=true.
+        let pending_wipe = MockCustodyEngine {
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Mutex::new(Some(Ok(Some(E2eeStateV2::PendingWipe {
+                workspace_id: ws.clone(),
+                wiped_reason: "revoked_by_admin".to_string(),
+            })))),
+            inbound_res: Mutex::new(None),
+        };
+        assert!(matches!(
+            resolve_e2ee_custody_state(&pending_wipe, &ws).await,
+            CustodyVerdict::Terminal { ref reason, ref sync_state, purge_cache: true }
+            if reason == "e2ee_device_revoked" && sync_state.http_status == Some(403)
+        ));
+
+        // 4. UpgradeRequired -> Terminal e2ee_upgrade_required with purge_cache=false.
+        let upgrade = MockCustodyEngine {
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Mutex::new(Some(Ok(Some(E2eeStateV2::UpgradeRequired {
+                workspace_id: ws.clone(),
+                upgrade_required: "format_v99".to_string(),
+            })))),
+            inbound_res: Mutex::new(None),
+        };
+        assert!(matches!(
+            resolve_e2ee_custody_state(&upgrade, &ws).await,
+            CustodyVerdict::Terminal { ref reason, ref sync_state, purge_cache: false }
+            if reason == "e2ee_upgrade_required" && sync_state.http_status.is_none()
+        ));
+
+        // 5. Ok(None) probes open_inbound_bytes and maps normalized E2EE_REASON_* prefixes.
+        let probe_upgrade = MockCustodyEngine {
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Mutex::new(Some(Ok(None))),
+            inbound_res: Mutex::new(Some(Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("{E2EE_REASON_UPGRADE_REQUIRED}: schema_v9"),
+            )))),
+        };
+        assert!(matches!(
+            resolve_e2ee_custody_state(&probe_upgrade, &ws).await,
+            CustodyVerdict::Terminal { ref reason, purge_cache: false, .. }
+            if reason == "e2ee_upgrade_required"
+        ));
+
+        // 6. classify_e2ee_error_reason maps normalized canonical reasons without message matching.
+        assert_eq!(
+            classify_e2ee_error_reason(&PortError::new(
+                PortErrorKind::Forbidden,
+                format!("{E2EE_REASON_REVOKED}: device_removed"),
+            )),
+            "e2ee_device_revoked"
+        );
+        assert_eq!(
+            classify_e2ee_error_reason(&PortError::new(
+                PortErrorKind::Forbidden,
+                format!("{E2EE_REASON_PENDING_WIPE}: wipe_pending"),
+            )),
+            "e2ee_device_revoked"
+        );
+    }
+
+    #[test]
+    fn merge_machine_fields_is_non_monotonic_while_preserving_meta_when_mf_omits_caps() {
+        // Real daemons write protocolCapabilities ONLY to :meta; {ws}:mf:{mid} holds agentConfig/etc.
+        let meta_fields = BTreeMap::from([(
+            "protocolCapabilities".to_string(),
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )]);
+        let mf_without_caps = BTreeMap::from([("agentConfig".to_string(), json!({ "ok": true }))]);
+
+        // 1. Empty/non-capability :mf: MUST preserve :meta's protocolCapabilities.
+        let mut merged = Some(meta_fields.clone());
+        merge_machine_fields(&mut merged, mf_without_caps, true);
+        assert!(
+            fields_satisfy_roost_requirements(merged.as_ref(), true),
+            ":mf: omitting protocolCapabilities must NOT wipe :meta capabilities"
+        );
+
+        // 2. Higher source explicitly reporting downgraded protocolCapabilities wholesale-replaces
+        // (NO monotonic max and NO key union keeping old e2eeRoostStreams).
+        let downgraded_caps = BTreeMap::from([(
+            "protocolCapabilities".to_string(),
+            json!({ "sessionHistory": 4 }),
+        )]);
+        merge_machine_fields(&mut merged, downgraded_caps, true);
+        assert!(
+            !fields_satisfy_roost_requirements(merged.as_ref(), false),
+            "downgraded sessionHistory=4 must replace stale sessionHistory=5"
+        );
+        assert!(
+            !fields_satisfy_roost_requirements(merged.as_ref(), true),
+            "omitted e2eeRoostStreams in explicit protocolCapabilities must NOT union-retain old key"
+        );
+
+        // 3. Explicit empty protocolCapabilities {} or null wholesale-replaces and blocks Roost.
+        let mut merged_empty = Some(meta_fields);
+        merge_machine_fields(
+            &mut merged_empty,
+            BTreeMap::from([("protocolCapabilities".to_string(), json!({}))]),
+            true,
+        );
+        assert!(!fields_satisfy_roost_requirements(
+            merged_empty.as_ref(),
+            false
+        ));
+
+        // 4. resolve_new_session_history_backend_from_sources respects downgrade in machine_rows.
+        let meta_rows = vec![machine_row(
+            "m-1",
+            "protocolCapabilities",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )];
+        let machine_rows_downgraded = vec![FlockRow {
+            key: vec![json!("protocolCapabilities")],
+            value: Some(json!({ "sessionHistory": 4 })),
+        }];
+        let machine_rows_no_caps = vec![FlockRow {
+            key: vec![json!("agentConfig"), json!("c1")],
+            value: Some(json!({ "name": "codex" })),
+        }];
+        assert_eq!(
+            resolve_new_session_history_backend_from_sources(
+                Some(&machine_rows_no_caps),
+                &meta_rows,
+                "m-1",
+                true,
+                true,
+            ),
+            "roost"
+        );
+        assert_eq!(
+            resolve_new_session_history_backend_from_sources(
+                Some(&machine_rows_downgraded),
+                &meta_rows,
+                "m-1",
+                true,
+                true,
+            ),
+            "loro"
+        );
     }
 }

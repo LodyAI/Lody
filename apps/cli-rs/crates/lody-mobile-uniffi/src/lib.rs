@@ -342,6 +342,7 @@ pub struct MobileLodyClient {
     base_data_dir: PathBuf,
     read_only_offline: bool,
     workspace_read_only: AtomicBool,
+    workspace_read_only_by_ws: RwLock<std::collections::BTreeMap<WorkspaceId, bool>>,
     system_clock: Arc<SystemClock>,
     clock: Arc<dyn ClockPort>,
     client_port: RwLock<Option<Arc<dyn LodyClientPort>>>,
@@ -409,6 +410,7 @@ pub fn create_mobile_lody_client(
         base_data_dir: PathBuf::from(config.base_data_dir),
         read_only_offline: config.read_only_offline,
         workspace_read_only: AtomicBool::new(false),
+        workspace_read_only_by_ws: RwLock::new(std::collections::BTreeMap::new()),
         system_clock,
         clock,
         client_port: RwLock::new(None),
@@ -572,6 +574,7 @@ pub fn open_mobile_lody_client_with_ca(
         base_data_dir: base_dir,
         read_only_offline: config.read_only_offline,
         workspace_read_only: AtomicBool::new(false),
+        workspace_read_only_by_ws: RwLock::new(std::collections::BTreeMap::new()),
         system_clock,
         clock,
         client_port: RwLock::new(None),
@@ -885,8 +888,15 @@ impl MobileLodyClient {
         })
     }
 
-    pub(crate) fn require_writable(&self) -> Result<(), MobileClientError> {
-        if self.workspace_read_only.load(Ordering::Acquire) {
+    pub(crate) fn require_writable_for(&self, workspace_id: &str) -> Result<(), MobileClientError> {
+        let ws = WorkspaceId(workspace_id.to_string());
+        let ro = self
+            .workspace_read_only_by_ws
+            .read()
+            .ok()
+            .and_then(|map| map.get(&ws).copied())
+            .unwrap_or_else(|| self.workspace_read_only.load(Ordering::Acquire));
+        if ro {
             return Err(MobileClientError::new(
                 lody_ports::ErrorCode::Forbidden.as_str(),
                 "workspace_read_only",
@@ -1146,6 +1156,11 @@ impl MobileLodyClient {
                 }
                 let runtime = Arc::new(runtime);
                 runtime.set_workspace_read_only(self.workspace_read_only.load(Ordering::Acquire));
+                if let Ok(by_ws) = self.workspace_read_only_by_ws.read() {
+                    for (ws_id, ro) in by_ws.iter() {
+                        runtime.set_workspace_read_only_for(ws_id, *ro);
+                    }
+                }
                 self.tokio_runtime
                     .block_on(runtime.start(ClientStartConfig {
                         server_profile: plan.profile.clone(),
@@ -1791,17 +1806,70 @@ impl MobileLodyClient {
     /// Updates whether the active workspace role is read-only (`viewer`/`guest`) without
     /// disabling Streams sync or E2EE unlock/ledger verification.
     pub fn set_workspace_read_only(&self, read_only: bool) -> Result<(), MobileClientError> {
-        self.workspace_read_only.store(read_only, Ordering::Release);
-        if let Ok(guard) = self.client_runtime.read()
-            && let Some(ref rt) = *guard
-        {
-            rt.set_workspace_read_only(read_only);
+        let active_ws = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.active_workspace.clone());
+        if let Some(ws) = active_ws {
+            if let Ok(mut by_ws) = self.workspace_read_only_by_ws.write() {
+                by_ws.insert(ws.clone(), read_only);
+            }
+            if let Ok(guard) = self.client_runtime.read()
+                && let Some(ref rt) = *guard
+            {
+                rt.set_workspace_read_only_for(&ws, read_only);
+            }
+        } else {
+            self.workspace_read_only.store(read_only, Ordering::Release);
+            if let Ok(guard) = self.client_runtime.read()
+                && let Some(ref rt) = *guard
+            {
+                rt.set_workspace_read_only(read_only);
+            }
         }
         Ok(())
     }
 
-    /// Returns whether write operations are gated by a read-only workspace role.
+    /// Updates whether `workspace_id` has a read-only (`viewer`/`guest`) role without
+    /// affecting sibling workspaces, Streams sync, or E2EE unlock (`REQ-SYNC-05`, `REQ-IOS-01`).
+    pub fn set_workspace_read_only_for(
+        &self,
+        workspace_id: String,
+        read_only: bool,
+    ) -> Result<(), MobileClientError> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() {
+            return Err(MobileClientError::invalid_input(
+                "workspace_id must not be empty",
+            ));
+        }
+        let ws = WorkspaceId(trimmed.to_string());
+        if let Ok(mut by_ws) = self.workspace_read_only_by_ws.write() {
+            by_ws.insert(ws.clone(), read_only);
+        }
+        if let Ok(guard) = self.client_runtime.read()
+            && let Some(ref rt) = *guard
+        {
+            rt.set_workspace_read_only_for(&ws, read_only);
+        }
+        Ok(())
+    }
+
+    /// Returns whether write operations are gated by a read-only workspace role for the active
+    /// workspace (or default policy when no active workspace is selected).
     pub fn workspace_read_only(&self) -> bool {
+        let active_ws = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.active_workspace.clone());
+        if let Some(ws) = active_ws
+            && let Ok(by_ws) = self.workspace_read_only_by_ws.read()
+            && let Some(ro) = by_ws.get(&ws).copied()
+        {
+            return ro;
+        }
         self.workspace_read_only.load(Ordering::Acquire)
     }
 

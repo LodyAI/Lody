@@ -51,7 +51,7 @@ use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::session_sync_roost::{
     MAX_ROOST_RAW_PAGES, RoostBlockedSyncDecision, RoostReadError, classify_blocked_sync_decision,
-    fetch_roost_turns_batch, terminal_e2ee_sync_state,
+    fetch_roost_turns_batch,
 };
 
 /// Bounded wait budget for remote Roost pull during `retryPendingInput` recovery.
@@ -536,10 +536,15 @@ pub(crate) async fn map_roost_read_error(
 ) -> PortError {
     match err {
         RoostReadError::ReceiveHalted => {
-            let state = runtime.e2ee_engine().state_v2(ws).await.ok().flatten();
-            let reason = terminal_e2ee_sync_state(state.as_ref())
-                .map(|(r, _, _)| r)
-                .unwrap_or_else(|| "e2ee_upgrade_required".to_string());
+            let reason = match super::roost_access::resolve_e2ee_custody_state(
+                runtime.e2ee_engine().as_ref(),
+                ws,
+            )
+            .await
+            {
+                super::roost_access::CustodyVerdict::Terminal { reason, .. } => reason,
+                _ => "e2ee_upgrade_required".to_string(),
+            };
             PortError::new(PortErrorKind::Forbidden, reason)
         }
         RoostReadError::Port(port) => port,
@@ -776,7 +781,7 @@ async fn pull_room_strict_bounded(
     ws: &WorkspaceId,
     sid: &SessionId,
     room: RoomKey,
-    encrypted: bool,
+    _encrypted: bool,
     timeout_ms: u64,
     timeout_reason: &'static str,
 ) -> PortResult<()> {
@@ -809,13 +814,20 @@ async fn pull_room_strict_bounded(
                         .remote_status(Some(DEFAULT_REMOTE_ID))
                         .await
                         .unwrap_or_default();
-                    let e2ee_state = if encrypted {
-                        runtime.e2ee_engine().state_v2(ws).await.ok().flatten()
-                    } else {
-                        None
+                    let e2ee_state = match super::roost_access::resolve_e2ee_custody_state(
+                        runtime.e2ee_engine().as_ref(),
+                        ws,
+                    )
+                    .await
+                    {
+                        super::roost_access::CustodyVerdict::Plaintext => None,
+                        super::roost_access::CustodyVerdict::Active(state) => Some(state),
+                        super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+                        }
                     };
-                    let read_only_role =
-                        runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
+                    let read_only_role = runtime.role_policy_for(ws)
+                        == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
                     let target_room_blocked = statuses.iter().any(|st| {
                         st.namespace == ws.0 && st.blocked_rooms.iter().any(|b| b.room == room)
                     });
@@ -835,6 +847,7 @@ async fn pull_room_strict_bounded(
                         RoostBlockedSyncDecision::TransientRetrying { reason, .. } => {
                             Err(PortError::new(PortErrorKind::Unavailable, reason))
                         }
+                        RoostBlockedSyncDecision::ReadAllowedWriteBlocked { .. } => Ok(()),
                         RoostBlockedSyncDecision::UnrelatedRoomsOnly => {
                             if target_room_blocked {
                                 Err(PortError::new(
@@ -2370,6 +2383,8 @@ mod tests {
                 synced: true,
                 history_loading: false,
                 roost_has_more: Some(false),
+                roost_total_billable_user_turns: None,
+                last_known_user_mcp_server_ids: None,
                 history_sync: None,
                 history_start: None,
                 history_anchor_id: None,
@@ -2462,6 +2477,8 @@ mod tests {
                 synced: true,
                 history_loading: false,
                 roost_has_more: None,
+                roost_total_billable_user_turns: None,
+                last_known_user_mcp_server_ids: None,
                 history_sync: None,
                 history_start: None,
                 history_anchor_id: None,
@@ -2527,6 +2544,8 @@ mod tests {
                 synced: true,
                 history_loading: false,
                 roost_has_more: Some(false),
+                roost_total_billable_user_turns: None,
+                last_known_user_mcp_server_ids: None,
                 history_sync: None,
                 history_start: None,
                 history_anchor_id: None,
@@ -2568,6 +2587,8 @@ mod tests {
                 synced: true,
                 history_loading: false,
                 roost_has_more: None,
+                roost_total_billable_user_turns: None,
+                last_known_user_mcp_server_ids: None,
                 history_sync: None,
                 history_start: None,
                 history_anchor_id: None,
