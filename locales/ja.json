@@ -7651,6 +7651,8 @@
   "schedules.mcp.removedServer": "ワークスペースから削除済み",
   "schedules.mcp.removedHint": "選択された一部の MCP サーバーがワークスペースから削除されました。チェックを外して整理してください。",
   "schedules.mcp.upgrade": "スケジュールに MCP サーバーを指定するには対象マシンの CLI を更新してください。",
+  "schedules.agentRole.upgrade": "スケジュールでエージェントロールを使用するには対象マシンの CLI を更新してください。",
+  "schedules.agentRole.removedHint": "エージェントロール「{{name}}」はこのマシンでは利用できなくなりました。別のロールを選ぶかエージェントを変更するまで、保存済みの設定がそのまま使われます。",
   "schedules.mcp.menuDefault": "MCP：デフォルト",
   "schedules.mcp.menuDefaultCount": "MCP：デフォルト（{{count}} 件）",
   "schedules.mcp.menuDefaultNone": "MCP：デフォルト（なし）",

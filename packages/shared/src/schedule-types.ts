@@ -7,6 +7,7 @@ import {
   SessionInputBlocksSchema,
   ACPTurnConfigSchema,
 } from './message-schemas';
+import { AgentRoleSnapshotSchema } from './message-author';
 import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 import { classifyPermissionModeFace, type AcpConfigOptionSummary } from './ai';
@@ -102,8 +103,34 @@ export const ScheduleAgentSchema = z
       )
       .refine((value) => Object.keys(value).length <= 50, 'Too many config options')
       .optional(),
+    agentRoleId: z.string().trim().min(1).max(128).optional(),
+    agentRoleRevision: z.number().int().nonnegative().optional(),
+    agentRoleSnapshot: AgentRoleSnapshotSchema.optional(),
+    rolePromptPrefix: z.string().max(32768).optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (agent) =>
+      agent.agentRoleId !== undefined ||
+      (agent.agentRoleRevision === undefined &&
+        agent.agentRoleSnapshot === undefined &&
+        agent.rolePromptPrefix === undefined),
+    'Agent Role metadata requires agentRoleId'
+  );
+
+export function scheduleAgentHasRole(
+  agent: Pick<
+    z.infer<typeof ScheduleAgentSchema>,
+    'agentRoleId' | 'agentRoleRevision' | 'agentRoleSnapshot' | 'rolePromptPrefix'
+  >
+): boolean {
+  return (
+    agent.agentRoleId !== undefined ||
+    agent.agentRoleRevision !== undefined ||
+    agent.agentRoleSnapshot !== undefined ||
+    agent.rolePromptPrefix !== undefined
+  );
+}
 
 /**
  * Older Schedule writers stringified ACP booleans. Interpret exact boolean
@@ -234,6 +261,8 @@ export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   scheduledMessage: z.literal(true).optional(),
   definitionFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   agentConfigId: z.string().min(1),
+  agentRoleId: z.string().trim().min(1).max(128).optional(),
+  agentRoleSnapshot: AgentRoleSnapshotSchema.optional(),
   projectKind: z.enum(['local', 'github', 'gitlab']).optional(),
   projectKey: z.string().min(1).optional(),
 });

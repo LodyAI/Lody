@@ -491,6 +491,10 @@ pub struct ScheduleSummary {
     pub trigger: Value,
     pub destination: ScheduleDestination,
     pub agent_config_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_snapshot: Option<Value>,
     pub definition_fingerprint: String,
     pub elevated_permissions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -7,6 +7,7 @@ import {
   scheduledMessagePrompt,
   ScheduleRegistryRowSchema,
   ScheduleTombstoneSchema,
+  scheduleAgentHasRole,
   scheduleUsesElevatedPermissions,
   validateSchedulePrompt,
   type ScheduleDestination,
@@ -61,6 +62,8 @@ export function scheduleDefinitionFingerprint(
   if (document.message) {
     if (definition.mcpServerIds !== undefined)
       throw new Error('Scheduled messages store MCP selection in the message payload');
+    if (scheduleAgentHasRole(definition.agent))
+      throw new Error('Scheduled messages store Agent Role selection in the message payload');
     ScheduledMessageSchema.parse(document.message);
     const text = scheduledMessagePrompt(document.message);
     if (text !== document.prompt)
@@ -87,6 +90,12 @@ export function scheduleDefinitionFingerprint(
 
 export function buildScheduleRegistryRow(document: ScheduleDocument): ScheduleRegistryRow {
   const d = document.definition;
+  const agentRoleId = document.message
+    ? (document.message.agentRoleId ?? undefined)
+    : d.agent.agentRoleId;
+  const agentRoleSnapshot = document.message
+    ? document.message.agentRoleSnapshot
+    : d.agent.agentRoleSnapshot;
   return ScheduleRegistryRowSchema.parse({
     scheduleId: d.scheduleId,
     title: d.title,
@@ -98,6 +107,8 @@ export function buildScheduleRegistryRow(document: ScheduleDocument): ScheduleRe
     trigger: d.trigger,
     destination: d.destination,
     agentConfigId: d.agent.agentConfigId,
+    ...(agentRoleId ? { agentRoleId } : {}),
+    ...(agentRoleSnapshot ? { agentRoleSnapshot } : {}),
     projectKind: d.project?.kind,
     projectKey: d.project
       ? d.project.kind === 'local'

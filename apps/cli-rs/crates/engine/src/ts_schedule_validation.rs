@@ -1,8 +1,37 @@
-use super::{TsScheduleRegistryRow, non_empty_str, trimmed_non_empty_str};
+use super::{TsScheduleRegistryRow, json_as_u64, non_empty_str, trimmed_non_empty_str};
 use lody_ports::backend::GithubRepository;
 use serde_json::{Map, Value};
 
-const ALLOWED_AGENT_KEYS: &[&str] = &["agentConfigId", "modeId", "modelId", "configOptionValues"];
+const ALLOWED_AGENT_KEYS: &[&str] = &[
+    "agentConfigId",
+    "modeId",
+    "modelId",
+    "configOptionValues",
+    "agentRoleId",
+    "agentRoleRevision",
+    "agentRoleSnapshot",
+    "rolePromptPrefix",
+];
+
+pub(crate) fn schedule_agent_has_role(agent: &Map<String, Value>) -> bool {
+    agent.contains_key("agentRoleId")
+        || agent.contains_key("agentRoleRevision")
+        || agent.contains_key("agentRoleSnapshot")
+        || agent.contains_key("rolePromptPrefix")
+}
+
+pub(crate) fn is_valid_agent_role_snapshot(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    trimmed_non_empty_str(obj.get("id")).is_some_and(|s| s.len() <= 256)
+        && obj.get("revision").and_then(json_as_u64).is_some()
+        && trimmed_non_empty_str(obj.get("name")).is_some_and(|s| s.len() <= 256)
+        && obj
+            .get("emoji")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() <= 64)
+}
 const ALLOWED_LOCAL_PROJECT_KEYS: &[&str] = &[
     "kind",
     "localProjectId",
@@ -71,6 +100,31 @@ pub(super) fn is_safe_schedule_agent_spec(
         return false;
     }
     if non_empty_str(obj.get("agentConfigId")).is_none() {
+        return false;
+    }
+    if let Some(role_id_val) = obj.get("agentRoleId") {
+        if trimmed_non_empty_str(Some(role_id_val)).is_none_or(|s| s.len() > 128) {
+            return false;
+        }
+    } else if obj.contains_key("agentRoleRevision")
+        || obj.contains_key("agentRoleSnapshot")
+        || obj.contains_key("rolePromptPrefix")
+    {
+        return false;
+    }
+    if let Some(rev_val) = obj.get("agentRoleRevision")
+        && json_as_u64(rev_val).is_none()
+    {
+        return false;
+    }
+    if let Some(snap_val) = obj.get("agentRoleSnapshot")
+        && !is_valid_agent_role_snapshot(snap_val)
+    {
+        return false;
+    }
+    if let Some(prefix_val) = obj.get("rolePromptPrefix")
+        && prefix_val.as_str().is_none_or(|s| s.len() > 32_768)
+    {
         return false;
     }
     for key in ["modeId", "modelId"] {

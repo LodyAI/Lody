@@ -7879,6 +7879,8 @@
   "schedules.mcp.removedServer": "已从工作区移除",
   "schedules.mcp.removedHint": "部分已选 MCP 服务已从工作区移除，取消勾选即可清理。",
   "schedules.mcp.upgrade": "请更新目标机器的 CLI，以为定时任务指定 MCP 服务。",
+  "schedules.agentRole.upgrade": "请更新目标机器的 CLI，以在定时任务中使用 Agent 角色。",
+  "schedules.agentRole.removedHint": "Agent 角色“{{name}}”在此机器上已不可用。已保存的配置仍会生效，直到你重新选择角色或更改 Agent。",
   "schedules.mcp.menuDefault": "MCP：默认",
   "schedules.mcp.menuDefaultCount": "MCP：默认（{{count}} 个）",
   "schedules.mcp.menuDefaultNone": "MCP：默认（无）",

@@ -7792,6 +7792,8 @@
   "schedules.mcp.removedServer": "Удалено из рабочего пространства",
   "schedules.mcp.removedHint": "Некоторые выбранные MCP-серверы удалены из рабочего пространства. Снимите флажки, чтобы очистить список.",
   "schedules.mcp.upgrade": "Обновите CLI на целевой машине, чтобы выбирать MCP-серверы для расписаний.",
+  "schedules.agentRole.upgrade": "Обновите CLI на целевой машине, чтобы использовать роли агентов в расписаниях.",
+  "schedules.agentRole.removedHint": "Роль агента «{{name}}» больше недоступна на этой машине. Сохранённые настройки останутся в силе, пока вы не выберете другую роль или не измените агента.",
   "schedules.mcp.menuDefault": "MCP: По умолчанию",
   "schedules.mcp.menuDefaultCount": "MCP: По умолчанию ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: По умолчанию (нет)",

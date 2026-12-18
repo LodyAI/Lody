@@ -14,6 +14,7 @@ import {
   isLoroRepoDocDeleted,
   isWorkspaceServicePrincipalForWorkspace,
   machineSupportsManagedCloudSchedules,
+  machineSupportsScheduleAgentRoleProtocol,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   ScheduleRuntimeRowSchema,
@@ -24,6 +25,7 @@ import {
   ScheduledMessageSchema,
   ScheduleTombstoneSchema,
   ScheduleTriggerSchema,
+  scheduleAgentHasRole,
   scheduleContentRevision,
   scheduleProposalRuleToRecurrence,
   scheduleProposalRuleToTrigger,
@@ -432,6 +434,14 @@ export async function executeScheduleCommand(
       : existingDocument?.definition.mcpServerIds !== undefined;
   if (needsTarget && needsScheduleMcp && !machineSupportsScheduleMcpProtocol(machine))
     throw new Error('Update the target machine CLI to configure MCP servers for schedules');
+  const needsScheduleAgentRole =
+    command.action === 'create' || command.action === 'edit'
+      ? scheduleAgentHasRole(command.draft.agent)
+      : existingDocument
+        ? scheduleAgentHasRole(existingDocument.definition.agent)
+        : false;
+  if (needsTarget && needsScheduleAgentRole && !machineSupportsScheduleAgentRoleProtocol(machine))
+    throw new Error('Update the target machine CLI to use Agent Roles for schedules');
   const now = getServerNow();
   if (command.action === 'create' || command.action === 'edit') {
     if (!machine) throw new Error('Target machine is unavailable');
@@ -489,7 +499,12 @@ export async function executeScheduleCommand(
         },
         dispatchConfig: {
           ...resolveTurnDispatchConfig({}),
-          ...draft.agent,
+          ...(draft.agent.memory ? { memory: draft.agent.memory } : {}),
+          ...(draft.agent.modeId ? { modeId: draft.agent.modeId } : {}),
+          ...(draft.agent.modelId ? { modelId: draft.agent.modelId } : {}),
+          ...(draft.agent.configOptionValues
+            ? { configOptionValues: draft.agent.configOptionValues }
+            : {}),
           ...(draft.mcpServerIds !== undefined ? { mcpServerIds: draft.mcpServerIds } : {}),
         },
         skipMachineAvailabilityCheck: true,
