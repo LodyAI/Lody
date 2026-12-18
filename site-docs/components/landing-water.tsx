@@ -78,7 +78,13 @@ function RunningSessions() {
   );
 }
 
-export function WaterControls({ language }: { language: 'en' | 'zh' | 'zh-hant' }) {
+export function WaterControls({
+  language,
+  memphis = false,
+}: {
+  memphis?: boolean;
+  language: 'en' | 'zh' | 'zh-hant';
+}) {
   const [speed, setSpeed] = useState(1);
   const [rays, setRays] = useState(true);
   const en = language === 'en';
@@ -88,16 +94,26 @@ export function WaterControls({ language }: { language: 'en' | 'zh' | 'zh-hant' 
   useEffect(() => {
     const hero = ref.current?.closest<HTMLElement>('.landing-hero');
     if (!hero) return;
+    if (memphis) {
+      for (const animation of ref.current?.querySelector('.mem-waves')?.getAnimations() ?? [])
+        animation.updatePlaybackRate(speed);
+    }
     hero.style.setProperty('--water-rays', String(Number(rays)));
     hero.dispatchEvent(new Event('waterchange'));
-  }, [speed, rays]);
+  }, [speed, rays, memphis]);
   return (
     <>
-      <RunningSessions />
+      {!memphis && <RunningSessions />}
       <div className="landing-water" ref={ref}>
         <div className="landing-water__scene" aria-hidden="true">
-          <WaterPoster hero />
-          <canvas width="940" height="236" />
+          {memphis ? (
+            <div className="mem-waves" />
+          ) : (
+            <>
+              <WaterPoster hero />
+              <canvas width="940" height="236" />
+            </>
+          )}
         </div>
         <div className="landing-water__controls">
           <label htmlFor="water-speed">

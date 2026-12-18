@@ -22,6 +22,7 @@ import {
   ChevronRight,
   X,
 } from 'lucide-react';
+import { MemphisScene } from './landing-memphis';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useHydrated } from '@tanstack/react-router';
 import { useTheme } from 'fumadocs-ui/provider/base';
@@ -152,12 +153,14 @@ function InlineDemo({ src, poster }: { src: string; poster: string }) {
 }
 
 export function FeatureExplorer({
+  memphis,
   diagrams,
   copy,
   language,
 }: {
   diagrams: Record<'roles' | 'checks' | 'worktrees', ReactNode>;
   language: string;
+  memphis: boolean;
   copy: LandingCopy['workflow'];
 }) {
   const { title, previous, next } = copy;
@@ -192,7 +195,8 @@ export function FeatureExplorer({
   }
 
   function preview(key: Tool, enlarged = false) {
-    if (key === 'roles' || key === 'checks' || key === 'worktrees') {
+    if (memphis && enlarged && !hasDemo(key)) return <MemphisScene cell={tools.indexOf(key)} />;
+    if (!memphis && (key === 'roles' || key === 'checks' || key === 'worktrees')) {
       return (
         <div className="flow-diagram" aria-hidden="true">
           {diagrams[key]}
@@ -233,7 +237,9 @@ export function FeatureExplorer({
           setIndex(tools.indexOf(key));
         }}
       >
-        {selected === key && (!accordion || !collapsed) && hasDemo(key) && !active ? (
+        {memphis ? (
+          <MemphisScene cell={tools.indexOf(key)} />
+        ) : selected === key && (!accordion || !collapsed) && hasDemo(key) && !active ? (
           <InlineDemo src={src(key, 'mp4')} poster={src(key)} />
         ) : (
           <ThemedCapture base={base(key)} />

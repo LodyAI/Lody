@@ -48,7 +48,8 @@ function SignalBreak() {
   );
 }
 
-export function useLandingEgg() {
+export function useLandingEgg(onSwitch: () => void) {
+  const trigger = useRef<'icon' | 'jellyfish' | null>(null);
   const taps = useRef<{ icon: number[]; jellyfish: number[] }>({ icon: [], jellyfish: [] });
   const [sheen, setSheen] = useState(0);
   const [ready, setReady] = useState(false);
@@ -61,16 +62,24 @@ export function useLandingEgg() {
     taps.current[target] = [...taps.current[target].filter((t) => now - t < 1500), now];
     if (taps.current[target].length < 3) return;
     taps.current[target] = [];
-    setPhase((current) => (current === 'idle' ? 0 : current));
+    if (trigger.current) return;
+    trigger.current = target;
+    setPhase(0);
   }, []);
 
   useEffect(() => {
     if (phase === 'idle') return;
     const timer = window.setTimeout(() => {
-      setPhase(phase + 1 < variants.length ? phase + 1 : 'idle');
+      if (phase + 1 < variants.length) {
+        setPhase(phase + 1);
+        return;
+      }
+      if (trigger.current === 'icon') onSwitch();
+      trigger.current = null;
+      setPhase('idle');
     }, 210);
     return () => clearTimeout(timer);
-  }, [phase]);
+  }, [phase, onSwitch]);
 
   const icon = (
     <button

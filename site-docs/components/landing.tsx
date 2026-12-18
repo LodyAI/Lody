@@ -1,4 +1,3 @@
-import { useLandingEgg } from './landing-icon';
 import {
   ArrowRight,
   Check,
@@ -14,7 +13,15 @@ import {
   SkipForward,
   TriangleAlert,
 } from 'lucide-react';
-import { useEffect, useRef, type CSSProperties, type ReactNode, type PointerEvent } from 'react';
+import {
+  useEffect,
+  useCallback,
+  useState,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+  type PointerEvent,
+} from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
@@ -31,6 +38,9 @@ import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interacti
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { canUseRichEffects, jellyfishQuality } from '@site/lib/site-effects';
 import { WaterControls } from './landing-water';
+import { useLandingEgg } from './landing-icon';
+import { MemphisChat, MemphisJelly, MemphisScene } from './landing-memphis';
+import memphisStyles from '../app/landing-memphis.css?raw';
 import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
 import { LandingPromoBanner } from './promo-banner';
@@ -39,8 +49,8 @@ import { SiteNav } from './site-nav';
 
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
-function ClosingJellyfish() {
-  const { icon, tap } = useLandingEgg();
+function ClosingJellyfish({ onSwitch, memphis }: { onSwitch: () => void; memphis: boolean }) {
+  const { icon, tap } = useLandingEgg(onSwitch);
   const waterRef = useRef<HTMLCanvasElement>(null);
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -73,7 +83,14 @@ function ClosingJellyfish() {
       observer.disconnect();
       dispose?.();
     };
-  }, [tap]);
+  }, [tap, memphis]);
+  if (memphis)
+    return (
+      <>
+        <MemphisJelly onHit={() => tap('jellyfish')} />
+        {icon}
+      </>
+    );
   return (
     <>
       <canvas className="landing-plankton" aria-hidden="true" ref={waterRef} />
@@ -314,6 +331,7 @@ function GlassPanel({ machine, children }: { machine: boolean; children: ReactNo
 }
 
 function Feature({
+  memphis,
   copy,
   href,
   children,
@@ -323,6 +341,7 @@ function Feature({
   href: string;
   children: ReactNode;
   command?: ReactNode;
+  memphis?: boolean;
 }) {
   return (
     <section id={command ? 'connect' : 'dispatch'} className="landing-feature">
@@ -338,13 +357,25 @@ function Feature({
         </SiteAnchor>
       </div>
       <div className="landing-feature__visual">
-        <GlassPanel machine={!!command}>{children}</GlassPanel>
+        {memphis ? (
+          <MemphisScene cell={15} />
+        ) : (
+          <GlassPanel machine={!!command}>{children}</GlassPanel>
+        )}
       </div>
     </section>
   );
 }
 
-function MobileApp({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
+function MobileApp({
+  language,
+  copy,
+  memphis,
+}: {
+  language: ScreenshotLanguage;
+  copy: LandingCopy;
+  memphis: boolean;
+}) {
   const t = copy.mobileApp;
   return (
     <section className="landing-feature" id="mobile">
@@ -381,15 +412,19 @@ function MobileApp({ language, copy }: { language: ScreenshotLanguage; copy: Lan
           </a>
         </div>
       </div>
-      <div className="landing-mobile-screen">
-        <ThemedCapture
-          className="landing-capture"
-          base={'/landing/continuation-' + language}
-          width={680}
-          height={1479}
-          alt={t.alt}
-        />
-      </div>
+      {memphis ? (
+        <MemphisChat language={language} phone />
+      ) : (
+        <div className="landing-mobile-screen">
+          <ThemedCapture
+            className="landing-capture"
+            base={'/landing/continuation-' + language}
+            width={680}
+            height={1479}
+            alt={t.alt}
+          />
+        </div>
+      )}
     </section>
   );
 }
@@ -493,6 +528,8 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
   const home = useRef<HTMLDivElement>(null);
+  const [memphis, setMemphis] = useState(false);
+  const toggleMemphis = useCallback(() => setMemphis((active) => !active), []);
   useEffect(() => {
     const root = home.current;
     const { connection } = navigator as Navigator & {
@@ -528,7 +565,13 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
   }, [language]);
 
   return (
-    <div ref={home} className="site-frame landing-home" data-locale={locale}>
+    <div
+      ref={home}
+      className="site-frame landing-home"
+      data-locale={locale}
+      data-memphis={memphis || undefined}
+    >
+      {memphis && <style>{memphisStyles}</style>}
       <SiteAnchor className="landing-skip" href="#main-content">
         {t.skipToContent}
       </SiteAnchor>
@@ -539,9 +582,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
       <main id="main-content">
         <section className="landing-hero">
           <div className="landing-hero__backdrop" aria-hidden="true">
-            <div className="landing-hero__water">
-              <LightRibbon hero />
-            </div>
+            <div className="landing-hero__water">{!memphis && <LightRibbon hero />}</div>
           </div>
           <div className="landing-hero__intro">
             <h1 className="landing-hero__title">
@@ -555,7 +596,11 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
             </p>
             <LandingDownloads locale={locale} hero />
           </div>
-          <Workspace language={language} copy={t} />
+          {memphis ? (
+            <MemphisChat language={language} />
+          ) : (
+            <Workspace language={language} copy={t} />
+          )}
         </section>
         <div className="landing-story">
           <section className="landing-agents">
@@ -575,6 +620,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
             </ul>
           </section>
           <Feature
+            memphis={memphis}
             copy={t.devices}
             href={localizeSitePath('/docs/encrypted-workspaces', locale)}
             command={
@@ -598,8 +644,9 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
             <Dispatch locale={locale} />
           </Feature>
-          <MobileApp copy={t} language={language} />
+          <MobileApp memphis={memphis} copy={t} language={language} />
           <FeatureExplorer
+            memphis={memphis}
             copy={t.workflow}
             language={language}
             diagrams={{
@@ -611,7 +658,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Community locale={locale} />
         </div>
         <section className="landing-close" id="get-started">
-          <ClosingJellyfish />
+          <ClosingJellyfish memphis={memphis} onSwitch={toggleMemphis} />
           <h2>{t.close}</h2>
           <LandingDownloads locale={locale} />
         </section>
