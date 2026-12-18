@@ -5,60 +5,82 @@ histories, and current-shape records that would otherwise crowd out the rules.
 The rules themselves stay in [`site-docs/AGENTS.md`](../../site-docs/AGENTS.md)
 and [`site-docs/components/AGENTS.md`](../../site-docs/components/AGENTS.md);
 file-by-file ownership is in [`site-docs/README.md`](../../site-docs/README.md).
-Demo sequencing and screenshot notes stay in `site-docs/context/landing-demos.md`.
+Capture settings and visual checks live in `site-docs/context/landing-demos.md`.
 
-## Marketing shell palette
+## Shared appearance and rendering cost
 
-`marketing-shell` is a deep-ocean field matching the homepage dark treatment:
-ice ink, restrained aqua, seamless nav. Surfaces share one atmosphere hue
-(~208 navy-teal) through the `--mkt-panel-*` frosted panels. Light mode is
-shallow water (the landing's pale blue) with dark ink; dark mode is abyss with
-ice ink.
+SitePage reuses the homepage navigation and footer. Docs and Blog skip the
+water header and its preload in both themes. Release details and legal pages
+use a shorter fade. Plan and platform cards use static glass highlights. On touch screens only the closed navigation bar uses backdrop blur.
 
-## Ambient field cost and pacing
+The previous fixed water field sampled and blended textures even while a
+visitor was reading. A long changelog also loaded every MDX article and its
+illustrations. The index now renders localized descriptions from frontmatter.
+Earlier releases are grouped by month with native disclosures. Every release
+has a normal link and only opening it loads the full article. The article
+compiler adds dimensions and lazy loading to inline screenshots.
 
-`components/marketing-atmosphere.tsx` samples at up to 15Hz into two
-full-drawing-buffer textures and blends cached endpoints on display frames, at
-most 60 per second; a frame identical to the one on screen is not redrawn.
-Every presented frame also makes the compositor re-blur the frosted
-`--mkt-panel-*` panels over the canvas, which is why presentation is capped.
+Subpages animate the water image and glint only when visible, once on touch
+devices. While visible, the homepage loops the phone poster at the speed
+set in the conversation. Devices reporting at most four logical processors or
+4 GiB of memory skip the second reflection and subpage motion. At two or fewer
+processors or 2 GiB or less the poster stays still. Reduced motion and data
+saving disable all water animation.
+To check for regressions, profile a fresh page on mobile with normal motion
+settings, scroll to the end and check idle frames after scrolling stops.
+Opening a subpage should never create a WebGL context.
 
-The field is an expensive pass: four `warped()` calls per pixel at about 100
-`sin()` each. Two of them are the forward-difference taps feeding `ridge`, one
-ridge step (0.016 field units, about 27px on a 1620px buffer) to the right and
-above. They look redundant but carry the filigree, so they are never replaced
-by a cheaper difference. Temporal samples instead split the field
-(`marketing-atmosphere-shaders.ts`): pass one stores `n` and `n2` as 16-bit
-fixed point in an RGBA8 target that extends one ridge step past the right and
-top edges, and pass two reads the taps as exact neighbour texels. The step is
-rounded to whole buffer pixels (under 2% change on desktop-sized canvases). On
-SwiftShader at 960×540 the split sample is about 1.8× cheaper than the single
-pass, and differs from it by at most 2/255 per channel (mean under 0.07/255).
-The single-pass program remains for still frames when the split target cannot
-be allocated.
+## Homepage rendering
 
-Sample pacing keeps the field near 20% of GPU time. It uses a GPU timer query
-where the browser exposes one (`EXT_disjoint_timer_query_webgl2` on WebGL2, the
-WebGL1 extension otherwise). Without a timer, a WebGL2 fence measures the sample;
-because fence status reaches script frames after the GPU finishes, the sampler
-subtracts the latency of a reference fence placed after a cheap present frame.
-A sample that takes 25ms or more drops presentation to 30fps. The floor was
-12ms while no browser exposed the timer the old code read; once timers worked,
-12ms fired on an M2 Max at dpr 2 and halved its blend rate (~38fps measured). Software
-rasterisers (SwiftShader, llvmpipe) get one still frame, as reduced motion does:
-an animated full-screen sample costs them seconds of every CPU core.
+The homepage prioritizes a desktop or phone screenshot in the static HTML.
+Wide layouts layer a small native iOS screenshot over the desktop. Narrow
+screens show the native conversation alone. The hero stays level under
+touch, hover and scrolling. Inlined CSS selects the visible theme before
+hydration. The machine picker uses transparent Storybook captures with
+sample data in both themes. A parent chat dispatches three
+sub-conversations to Codex, Claude Code and DeepSeek Harness on separate
+machines, flags a Windows startup regression and marks them settled.
+The mobile section continues the Windows example in a native iOS capture.
+The feature list starts with MCP integrations,
+GitHub and GitLab repositories, then team usage. GenUI comes last. Native
+radio controls switch between screenshots, diagrams and video posters even
+before hydration. GenUI and team usage loop silently when selected and
+visible. Opening the dialog replaces inline playback with a full player
+with controls. Community quotes appear only for locales that
+have attributed quotes with source links in `landing.tsx`.
+The closing download links lead to platform downloads and plan comparison.
 
-## Landing renderer cost
+On capable desktops the hero loads one WebGL canvas after load and idle.
+`landing-light.ts` builds a repeating slope texture once and filters fine
+reflections at the canvas resolution. The renderer follows the GenUI controls,
+targets 30 fps and pauses when both views are offscreen or the tab is hidden.
+Keep the compressed first frame in sync with the shader. Reduced motion, data
+saving and constrained hardware keep it still. Only the top of the page has
+a water surface. The feature sections keep a solid background. Static CSS
+gradients shine up from below the footer, with the same fine grain as the
+header to soften color bands. The light needs no extra images or rendering
+loop and stays behind the closing links in both themes.
 
-The landing's three.js scene is a fixed layer that stays visible (dimmed)
-behind every post-demo section, so it keeps rendering while the page scrolls;
-the FPS cap (40) and the tier watchdog bound it. The renderer uses the browser's
-default GPU instead of `high-performance`, so dual-GPU laptops do not wake the
-discrete GPU for a background. MSAA is requested only below a 2× drawing
-buffer: at 2× the soft point sprites are already supersampled, and 4× MSAA
-multiplied every blended sample for no visible edge difference in side-by-side
-crops. Software rasterisers render the single still frame used for reduced
-motion.
+The previous homepage used a full-screen three.js point cloud, a terrain worker
+and scripted previews after the hero. Deferring those imports reduced contention
+for the first paint but still meant transferring a second renderer before the
+visitor could see the product. The machine picker and cross-platform report
+load their shared glass renderer on viewport entry. The picker draws once
+per size and theme. The report pauses offscreen and loops after three seconds
+on the result. Skipping holds the result until manual replay. A mouse can lift
+the near edge of either panel. CSS preserves both
+surfaces without scripting, with reduced motion or data saving, or on WebGL
+failure.
+The [capture guide](../../site-docs/context/landing-demos.md) covers refreshing
+the images when the product changes.
+
+Route metadata is part of the initial client graph. Loading the MDX registry
+there also downloads code highlighting, docs previews and unrelated content.
+Article loaders fetch those modules only for matching routes. The docs layout
+and the selected article both finish loading before hydration so direct links
+to a heading retain a scroll target. Only documentation with preview tags
+needs the product view library. Search fetches the current language index
+on first use and normalizes it once.
 
 ## Why pricing carries no clock
 
@@ -69,51 +91,6 @@ the client from the read-only `/api/billing/public-promo` endpoint after mount
 (and after first-paint idle on the landing banner), keeping SSR/hydration
 deterministic and expiring immediately at the server-authoritative `endsAt`; see
 [promotional campaign display](../notes/implemented/feature/2026-11-26-promo-campaign-display.md).
-
-## Why the underwater background starts in three stages
-
-Loading three.js through `lazy(() => import())` keeps it out of the landing's
-critical chunk, with the CSS gradient on `.underwater-bg` standing in until
-mount. The import starts only when the experience mounts (not at module
-evaluation), then waits for `load` plus idle so docs routes do not download the
-3D chunk and the hero title can paint. The preview chunk and rotating H1 words
-use the same gate — a one-viewport `rootMargin` used to start the preview
-download during LCP because the stage sits just below a 100dvh hero.
-The seabed attributes are computed in a worker from pure math shared
-via `underwater-terrain-math.ts`, using one regular height grid for normals
-instead of four extra noise samples per point, and fade in through the terrain
-`uReveal` uniform while gradient, particles, and jellyfish render immediately.
-Waiting on `renderer.compileAsync` keeps shader compilation off the main thread
-for the first render.
-
-`landing-app-preview.tsx` deliberately does not use the same module-eval
-`import()`: the stage is below a 100dvh hero, so a plain `lazy()` behind the
-`previewArmed` latch keeps first-paint bandwidth for the hero and the WebGL
-scene. Since the stage became a site-owned replica it no longer pulls in the app's
-CRDT runtime, markdown renderer, or analytics module (measurements in the
-[standalone replica note](../notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md)).
-
-## Recorded shape of the product replica
-
-`components/landing-replica/` copies the app's markup as it looked when the
-replica was written (2026-09-24). It does not follow the app: when the app's
-look changes enough that the landing misrepresents it, copy the new markup and
-classes into the replica and compare screenshots. The record below is the shape
-the replica reproduces, so a later change can tell drift from intent.
-
-- ONE merged desktop top row (session tabs `h-11` plus a right-slot toolbar);
-  no repo-title header row and no header PR badge.
-- The info bar glued above the composer: repo, branch, PR, ±diff, actions, and
-  the emerald Browser chip that appears once a dev server reports a preview.
-- ONE right panel (Files / All Changes / conditional PR + Browser, plus a
-  closeable diff tab) that starts closed; file and diff viewers live in it,
-  never in a second pane. The diff itself is `@pierre/diffs` used directly.
-- A composer with no bottom bar: machine → project → branch/worktree pill in the
-  top row on the chat landing, run config + permission chips in the footer.
-  Mobile keeps one run-config chip and a round send button.
-- The mobile session is a floating frosted header over the conversation, glass
-  chrome, no session tab bar, and the bottom info bar without the branch. The
-  new-chat sheet stacks title, Machine, Type, composer, then agent + permission.
 
 ## Why the landing stopped rendering app components
 
@@ -127,10 +104,10 @@ removed the alias, shims, declarations, and dependencies; `scripts/app-boundary.
 keeps them out. See the
 [standalone replica note](../notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
 
-## Why the static check mounts the app preview
+## Verifying the screenshot
 
-The app preview renders inside an `OptionalEnhancement` boundary, so a crash
-blanks the product stage while the hero, copy, and every other check stay green.
-`test:static` therefore waits for the stage composer on `/` and `/zh`. It was
-added when an app composer hook crashed the stage;
-it still guards replica regressions.
+The screenshot is independent of React startup. The static browser suite
+opens the homepage without JavaScript on desktop and mobile, checks that the
+image actually loaded, and verifies that its first portion is inside the
+viewport. Documentation examples use pure `@lody/views` inside
+`SiteViewsPreviewScope` alongside the remaining replica primitives.

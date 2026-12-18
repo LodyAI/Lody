@@ -98,8 +98,11 @@ function snapshot(page) {
     paragraphs: [...document.querySelectorAll('main p, #nd-page p')]
       .map((el) => el.textContent.trim())
       .filter(Boolean),
-    articleText: document.querySelector('#nd-page .prose, .blog-prose')?.innerText,
+    articleText: document.querySelector('#nd-page .prose, .blog-prose, .cl-prose')?.innerText,
     text: (document.querySelector('main, #nd-page') ?? document.body).innerText,
+    stylesheets: [...document.querySelectorAll('link[rel~="stylesheet"][href]')].map(
+      (el) => el.href
+    ),
     links: [...document.querySelectorAll('a[href]')].map((el) => el.getAttribute('href')),
     linkDetails: [...document.querySelectorAll('a[href]')].map((el) => ({
       href: el.getAttribute('href'),
@@ -144,6 +147,7 @@ async function scan() {
   const context = await newContext({ js: false });
   const queue = [...pagePaths];
   const targets = new Set();
+  const stylesheets = new Set();
   const idsByPath = new Map();
   const hashLinks = [];
   try {
@@ -220,6 +224,9 @@ async function scan() {
               assert.ok(data.articleText?.length > 40, 'Prerendered article body must be present');
             }
             assert.ok(!data.text.includes('Something went wrong!'));
+            for (const href of data.stylesheets) {
+              if (new URL(href).origin === origin) stylesheets.add(href);
+            }
             assert.ok(data.links.length > 0);
             idsByPath.set(normalize(urlPath), new Set(data.ids));
             for (const { href, rel } of data.linkDetails) {
@@ -271,6 +278,16 @@ async function scan() {
         await page.close();
       })
     );
+    await run('prerendered stylesheets must resolve to published client CSS', async () => {
+      assert.ok(stylesheets.size > 0);
+      for (const href of stylesheets) {
+        const response = await fetch(href, { redirect: 'manual' });
+        await response.body?.cancel();
+        assert.equal(response.status, 200, href);
+        assert.match(response.headers.get('content-type') ?? '', /^text\/css\b/iu, href);
+      }
+      return { stylesheets: stylesheets.size };
+    });
     await run('all internal static link targets', async () => {
       const broken = [];
       for (const target of targets) {
@@ -391,18 +408,6 @@ async function faults() {
           'Healthy hydration must not replace mismatched server HTML'
         );
       });
-      if (urlPath === '/' || urlPath === '/zh') {
-        // The app preview renders real workspace components inside an
-        // OptionalEnhancement boundary, so an app-only hook it newly reaches
-        // blanks the stage without failing anything else on the page.
-        await run(`landing app preview mounts ${urlPath}`, async () => {
-          await page.locator('section.underwater-reveal').scrollIntoViewIfNeeded();
-          await page
-            .locator('.underwater-reveal__frame textarea')
-            .first()
-            .waitFor({ state: 'visible' });
-        });
-      }
     } finally {
       await context.close();
     }
@@ -622,6 +627,86 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  const releaseContext = await newContext({ js: false, mobile: true });
+  try {
+    await run('All releases remain reachable on a phone without JavaScript', async () => {
+      const page = await releaseContext.newPage();
+      await page.goto(origin + '/changelog/');
+      const releases = pagePaths.filter((path) => /^\/changelog\/.+/u.test(path));
+      assert.ok(releases.length > 0);
+      const links = await page
+        .locator('main a[href^="/changelog/"]')
+        .evaluateAll((anchors) => anchors.map((a) => a.pathname));
+      assert.deepEqual(new Set(links.map(normalize)), new Set(releases.map(normalize)));
+      const oldest = page.locator('main details').last();
+      await oldest.locator('summary').click();
+      const link = oldest.getByRole('link').last();
+      const path = await link.getAttribute('href');
+      const version = await link.locator('span').innerText();
+      await link.click();
+      await page.waitForURL((url) => url.pathname === path);
+      assert.equal(await page.locator('h1').innerText(), version);
+      assert.ok((await snapshot(page)).articleText?.length > 40);
+    });
+  } finally {
+    await releaseContext.close();
+  }
+  for (const mobile of [false, true]) {
+    const context = await newContext({ mobile });
+    try {
+      await run(
+        `A saved light theme loads only matching App screenshots on ${mobile ? 'mobile' : 'desktop'}`,
+        async () => {
+          await context.addInitScript(() => localStorage.setItem('theme', 'light'));
+          const page = await context.newPage();
+          const captures = new Set();
+          const gallery = new Set();
+          page.on('request', (request) => {
+            const { pathname } = new URL(request.url());
+            if (/^\/landing\/(?:workspace|phone|handset|workflow\/machines)-/u.test(pathname))
+              captures.add(pathname);
+            if (pathname.startsWith('/landing/')) gallery.add(pathname);
+          });
+          await page.goto(origin);
+          await settled(page);
+          const hero = page.locator('main section').first().getByRole('img');
+          await hero.evaluate((image) => image.decode());
+          const picker = page.locator('#connect').getByRole('img');
+          await picker.scrollIntoViewIfNeeded();
+          await picker.evaluate((image) => image.decode());
+          const expected = mobile
+            ? ['/landing/phone-sm-en-light.avif']
+            : ['/landing/workspace-en-light.webp', '/landing/handset-en-light.webp'];
+          assert.deepEqual(
+            captures,
+            new Set([...expected, '/landing/workflow/machines-en-light.webp'])
+          );
+
+          const card = page.locator('#workflow-list a').first();
+          await card.click();
+          const enlarged = page.getByRole('dialog').getByRole('img');
+          await enlarged.evaluate((image) => image.decode());
+          const href = await card.getAttribute('href');
+          assert.match(href, /-light\.webp$/u);
+          assert.ok(gallery.has(href));
+          assert.ok(
+            !gallery.has(href.replace(/-light\.webp$/u, '.webp')),
+            'Avoid fetching the opposite theme before hydration'
+          );
+          assert.equal(await enlarged.getAttribute('src'), href);
+          await page.keyboard.press('Escape');
+          await page.getByRole('button', { name: 'Toggle color theme' }).click();
+          await page.locator('html.dark').waitFor();
+          await hero.scrollIntoViewIfNeeded();
+          await hero.evaluate((image) => image.decode());
+          assert.doesNotMatch(await hero.evaluate((image) => image.currentSrc), /-light/u);
+          assert.notEqual(await card.getAttribute('href'), href);
+        }
+      );
+    } finally {
+      await context.close();
+    }
+  }
   for (const prefix of ['', '/zh']) {
     for (const mobile of [false, true]) {
       const context = await newContext({ js: false, mobile });
@@ -631,6 +716,35 @@ async function navigation() {
           async () => {
             const page = await context.newPage();
             await page.goto(origin + (prefix || '/'));
+            // Without platform detection, keep the download first and the public source link available.
+            const intro = page.locator('main section').first();
+            assert.deepEqual(
+              await intro
+                .getByRole('link')
+                .evaluateAll((links) => links.map((a) => a.getAttribute('href'))),
+              [`${prefix}/download/`, 'https://github.com/LodyAI/Lody']
+            );
+            assert.equal(await page.locator('main a[href="/login"]').count(), 0);
+            assert.equal(await page.locator('footer a[href="/login"]').count(), 1);
+            await run(
+              'App screenshot is visible before scrolling without JS ' +
+                `${prefix || '/'} ${mobile ? 'mobile' : 'desktop'}`,
+              async () => {
+                const screenshot = page.locator('main section').first().getByRole('img');
+                await screenshot.waitFor({ state: 'visible' });
+                const visible = await screenshot.evaluate((image) => {
+                  const bounds = image.getBoundingClientRect();
+                  return {
+                    height: Math.min(bounds.bottom, innerHeight) - Math.max(bounds.top, 0),
+                    loaded: image.complete && image.naturalWidth > 0,
+                    portrait: image.naturalHeight > image.naturalWidth,
+                  };
+                });
+                assert.ok(visible.loaded, 'The screenshot should load without JavaScript');
+                assert.ok(visible.height > 0, 'Show the App in the first viewport');
+                assert.equal(visible.portrait, mobile, 'Use the App layout for this screen size');
+              }
+            );
             if (mobile) await page.locator('summary.site-nav__toggle').click();
             const nav = page.getByRole('navigation', {
               name: navName(prefix, mobile),
@@ -870,7 +984,12 @@ async function anchors() {
           await page.goto(`${origin}${prefix}/docs/session/`);
           await settled(page);
           if (mobile) await page.getByRole('button', { name: 'Open Sidebar', exact: true }).click();
-          await clickTo(page, page.locator(`a[href="${source}"]`).first(), normalize(source));
+          // The site header also links to /docs/. Use the open docs sidebar
+          // so both screen sizes exercise the Fumadocs link adapter.
+          const sidebarLink = page
+            .locator('a[href="' + source + '"]:visible:not(.site-nav *)')
+            .first();
+          await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;
           const link = page.locator('#nd-page').getByRole('link', {
             name: prefix ? 'CLI 命令' : 'Daemon Mode',
