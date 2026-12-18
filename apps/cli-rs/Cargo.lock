@@ -2797,6 +2797,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "hex",
+ "image",
  "lody-backend",
  "lody-client",
  "lody-core",

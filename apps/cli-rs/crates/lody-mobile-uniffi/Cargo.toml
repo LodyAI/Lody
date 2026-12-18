@@ -46,6 +46,7 @@ zeroize.workspace = true
 rusqlite.workspace = true
 axum.workspace = true
 hex.workspace = true
+image.workspace = true
 lody-engine.workspace = true
 loro.workspace = true
 tempfile.workspace = true

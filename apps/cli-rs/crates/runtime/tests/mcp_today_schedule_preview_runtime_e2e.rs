@@ -788,7 +788,8 @@ fn today_tables_are_structured_and_moved_nodes_follow_redirects() {
         )
         .unwrap();
     assert_eq!(edited["moved"], true);
-    assert_eq!(edited["link"], new_link.as_str());
+    assert!(edited.get("link").is_none());
+    assert_eq!(edited["node"]["link"], new_link.as_str());
     assert_eq!(edited["node"]["id"], new_id.as_str());
     assert_eq!(edited["node"]["text"], "wish!");
     let missing = runtime.today_edit(&caller, &ws, "edit", json!({ "ref": "78@9", "text": "x" }));

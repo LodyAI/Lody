@@ -313,7 +313,8 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
 - Every node reference that points at a node moved to another day resolves through §2
   redirects: targets, `todo`/`rm`/`move` refs, the anchors of `add` and `move`, and
   `read`'s `under` (owner decision). A reply about one node (`edit`, `cell`, the image
-  actions, `read` with `under`) carries `moved: true` and the node's current `link`. A
+  actions, `read` with `under`) carries `moved: true` and the node's current `link` (the
+  reply's `node.link`, or its top-level `link` for `getImage` and `read`; no extra field). A
   reply for several refs (`add`, `todo`, `move`, `rm`) carries
   `movedRefs: [{ref, link}]`, one entry per moved ref in input order (`ref` as given,
   `link` the current `lody://today` link), omitted when none moved. Resolved refs keep
@@ -354,6 +355,13 @@ Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon foll
 - `webUrl` uses the configured app origin (`SITE_URL`, default `https://lody.ai`) and the
   workspace slug; it is omitted for local-only workspaces and workspaces without a slug.
   Markdown writes an image as `![alt](<node webUrl, else node lody:// link>)`.
+- The read reply carries `webUrl` only on nodes, not on the page.
+- Parity is checked against the self-host backend (`apps/cli-rs/parity-e2e/mobile-selfhost-server.mts`,
+  whose today-assets routes mirror the hosted ones): `today-rich-selfhost-parity.test.mts`
+  compares the reply shapes of both surfaces on a cloud workspace, and
+  `today-cloud-sync-and-e2ee.test.mts` compares the image actions on an encrypted one.
+  Read `markdown` still differs: the Node CLI tags every node with its `[id]`, the daemon
+  does not.
 
 ## 7. Work split
 

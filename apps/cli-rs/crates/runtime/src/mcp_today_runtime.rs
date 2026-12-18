@@ -383,11 +383,11 @@ impl OpenedTarget {
         build_today_node_link(workspace_id, &self.user_id, &self.date, &self.node_id)
     }
 
-    /// Adds `moved: true` and the node's current `link` to a reply when it moved.
-    fn mark_moved(&self, workspace_id: &str, reply: &mut Value) {
+    /// Adds `moved: true` to a reply when the node moved; the node's current link is the
+    /// reply's `node.link` (or `link` for `getImage`), as in the Node CLI.
+    fn mark_moved(&self, reply: &mut Value) {
         if let (true, Some(map)) = (self.moved, reply.as_object_mut()) {
             map.insert("moved".into(), json!(true));
-            map.insert("link".into(), json!(self.link(workspace_id)));
         }
     }
 }
@@ -1119,7 +1119,6 @@ pub(crate) fn handle_today_read(
                 "timeZone": time_zone,
                 "docId": doc_id,
                 "link": link,
-                "webUrl": web.web_url(&workspace_id.0, &user_id, &date, None),
                 "exists": exists,
                 "totalNodes": total_nodes,
                 "returnedNodes": nodes_json.len(),
@@ -1339,7 +1338,7 @@ pub(crate) fn handle_today_read(
                 "image": image_json(&image),
                 "bytes": bytes.len(),
             });
-            opened.mark_moved(&workspace_id.0, &mut reply);
+            opened.mark_moved(&mut reply);
             if let (Some((mime, data)), Some(map)) = (inline, reply.as_object_mut()) {
                 map.insert(
                     TODAY_INLINE_IMAGE_KEY.into(),
@@ -1887,7 +1886,7 @@ pub(crate) fn handle_today_edit(
                 "node": updated_node_json(&web, workspace_id, &opened, &resolver)?,
                 "sync": sync,
             });
-            opened.mark_moved(&workspace_id.0, &mut reply);
+            opened.mark_moved(&mut reply);
             Ok(reply)
         }
         "cell" => {
@@ -1958,7 +1957,7 @@ pub(crate) fn handle_today_edit(
                 "node": updated_node_json(&web, workspace_id, &opened, &resolver)?,
                 "sync": sync,
             });
-            opened.mark_moved(&workspace_id.0, &mut reply);
+            opened.mark_moved(&mut reply);
             Ok(reply)
         }
         "uploadImage" | "removeImage" | "editImage" => {
@@ -2027,7 +2026,7 @@ pub(crate) fn handle_today_edit(
             if let (Some(removed), Some(map)) = (removed, result.as_object_mut()) {
                 map.insert("removed".into(), json!(removed));
             }
-            opened.mark_moved(&workspace_id.0, &mut result);
+            opened.mark_moved(&mut result);
             Ok(result)
         }
         "todo" => {

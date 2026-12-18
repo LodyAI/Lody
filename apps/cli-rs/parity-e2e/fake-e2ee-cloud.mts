@@ -38,6 +38,11 @@ import {
   verifyLedger,
   type LedgerView,
 } from '../../../packages/e2ee-core/src/protocol/index.ts';
+import {
+  createTodayAssetStore,
+  handleTodayAssetChunk,
+  parseTodayAssetRoute,
+} from './today-asset-routes.mts';
 
 const { WebSocket, WebSocketServer } = createRequire(import.meta.url)(
   '../../cli/node_modules/ws'
@@ -265,6 +270,7 @@ export async function startFakeE2eeCloud(options: {
     { workspaceId: string; device: string; expiresAt: number }
   >();
   const attachments = new Map<string, Buffer>();
+  const todayAssets = createTodayAssetStore();
   const encryptedAttachmentStats = {
     imagesUploaded: 0,
     imagesDownloaded: 0,
@@ -568,6 +574,7 @@ export async function startFakeE2eeCloud(options: {
     tokens.clear();
     attachmentTokens.clear();
     attachments.clear();
+    todayAssets.clear();
     encryptedAttachmentStats.imagesUploaded = 0;
     encryptedAttachmentStats.imagesDownloaded = 0;
     encryptedAttachmentStats.filesUploaded = 0;
@@ -765,6 +772,18 @@ export async function startFakeE2eeCloud(options: {
           )
             return json(409, { code: 'e2ee_conflict' });
           return json(200, session.state);
+        }
+        const todayRoute = parseTodayAssetRoute(url.pathname);
+        if (todayRoute?.kind === 'chunk') {
+          const grant = attachmentTokens.get(
+            req.headers.authorization?.replace(/^Bearer /i, '') ?? ''
+          );
+          if (grant === undefined || now() >= grant.expiresAt)
+            return json(401, { error: 'Encrypted attachment access unavailable' });
+          if (!authorizeToken(attachmentTokens, req.headers.authorization, todayRoute.workspaceId))
+            return json(403, { error: 'Encrypted attachment access unavailable' });
+          handleTodayAssetChunk(todayAssets, todayRoute, req, res, body);
+          return null;
         }
         if (/\/session-encrypted-(files|images)\//.test(url.pathname)) {
           const encKindMatch = url.pathname.match(
@@ -1258,6 +1277,7 @@ export async function startFakeE2eeCloud(options: {
       encryptedAttachmentStats.filesUploaded = 0;
       encryptedAttachmentStats.filesDownloaded = 0;
     },
+    todayAssets,
     listAttachments: () => [...attachments.keys()],
     getAttachmentBytes: (fileId: string) => attachments.get(fileId),
     getEncryptedAttachmentStats: () => ({ ...encryptedAttachmentStats }),
