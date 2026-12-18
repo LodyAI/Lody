@@ -877,7 +877,10 @@ export function buildWorkspacePulse(input: {
   const waitSamplesMs: number[] = [];
   let liveWaitingCount = 0;
   const allTurnSpans: Interval[] = [];
-  const dayAgentMs = new Map<number, number>();
+  // Per-day spans are merged with mergeIntervals before summing: concurrent
+  // turns overlap, and summing raw turn durations inflates a busy day past its
+  // wall-clock hours (13 parallel agents over 24h reported as a 300h day).
+  const daySpans = new Map<number, Interval[]>();
   const daySessions = new Map<number, Set<string>>();
 
   const modelStats = new Map<
@@ -1012,14 +1015,28 @@ export function buildWorkspacePulse(input: {
       }
       modelEntry.runtimeMs += effectiveWorkMs;
 
-      const dayKey = localDayStartMs(turnStart);
-      dayAgentMs.set(dayKey, (dayAgentMs.get(dayKey) ?? 0) + turnTotalMs);
-      let set = daySessions.get(dayKey);
-      if (!set) {
-        set = new Set();
-        daySessions.set(dayKey, set);
+      // Split the span at midnight boundaries so each day gets only the
+      // wall-clock segment that ran inside it.
+      for (
+        let segStart = localDayStartMs(turnStart);
+        segStart < turnEnd;
+        segStart += DAY_MS
+      ) {
+        if (turnTotalMs > 0) {
+          let spans = daySpans.get(segStart);
+          if (!spans) {
+            spans = [];
+            daySpans.set(segStart, spans);
+          }
+          spans.push([Math.max(turnStart, segStart), Math.min(turnEnd, segStart + DAY_MS)]);
+        }
+        let set = daySessions.get(segStart);
+        if (!set) {
+          set = new Set();
+          daySessions.set(segStart, set);
+        }
+        set.add(s.session.sessionId);
       }
-      set.add(s.session.sessionId);
 
       const toolSpans: Interval[] = [];
       for (const call of turn.toolCalls) {
@@ -1124,7 +1141,7 @@ export function buildWorkspacePulse(input: {
     const dayStartMs = todayStart - i * DAY_MS;
     rawBuckets.push({
       dayStartMs,
-      agentMs: dayAgentMs.get(dayStartMs) ?? 0,
+      agentMs: sumIntervalsMs(daySpans.get(dayStartMs) ?? []),
       sessionCount: daySessions.get(dayStartMs)?.size ?? 0,
     });
   }
