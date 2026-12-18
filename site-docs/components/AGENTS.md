@@ -43,7 +43,7 @@ Screenshot notes live in
   report hold. An explicit skip holds the report until replay.
   Keep the hero light idle-loaded. Pause animations offscreen and preserve a static view
   on failure, reduced motion or data saving. Load the jellyfish only near the
-  closing section. Pause between passes, cap touch rendering, stop on sustained slow frames and keep
+  closing section. Keep particles drifting between passes. Cap the touch jellyfish at 30 fps without changing resolution mid-pass and keep
   the closing glow independent of WebGL.
 - The hero and closing section share `landing-hero-download.tsx` and
   `landing-platform-download.ts`. The unhydrated primary link opens the

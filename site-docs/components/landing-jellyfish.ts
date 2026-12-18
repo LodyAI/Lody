@@ -3,9 +3,7 @@ import { linkProgram } from './landing-webgl';
 // Each instance is one strip of a parametric surface.
 const vertex = `#version 300 es
 precision highp float;
-uniform float time;
 uniform float swim;
-uniform float fade;
 uniform float reaction;
 uniform vec2 size;
 uniform vec2 centre;
@@ -21,19 +19,42 @@ out vec2 uv;
 out float variation;
 const float tau = 6.2831853;
 
+// The bell is the densest mesh. Differentiate its radius and height in
+// (u, angle) alongside position instead of evaluating the shell three times.
+vec3 bell(float u, float a, float t, out vec3 n) {
+  float phase = t*2.18;
+  float pulse = sin(phase-.9*u);
+  float dp = -.9*cos(phase-.9*u);
+  float width = .96+.132*pulse-.145*reaction;
+  float height = .87-.12*pulse+.1*reaction;
+  float polar = u*(1.62-.13*pulse);
+  float polarU = 1.62-.13*(pulse+u*dp);
+  float angle = 18.*a+.39*sin(6.*a+phase)+.58*sin(5.*u-phase);
+  float wave = cos(angle);
+  float waveU = -sin(angle)*2.9*cos(5.*u-phase);
+  float waveA = -sin(angle)*(18.+2.34*cos(6.*a+phase));
+  float fold = 1.+.018*wave*u*u+.013*sin(5.*a+t)*u;
+  float rim = .058*wave+.02*cos(9.*a);
+  float u6 = u*u*u*u*u*u;
+  float r = width*sin(polar)*fold;
+  float h = height*cos(polar)+rim*u6*u;
+  float ru = (.132*dp*sin(polar)+width*cos(polar)*polarU)*fold
+    +width*sin(polar)*(.018*u*(waveU*u+2.*wave)+.013*sin(5.*a+t));
+  float ra = width*sin(polar)*(.018*waveA*u*u+.065*cos(5.*a+t)*u);
+  float hu = -.12*dp*cos(polar)-height*sin(polar)*polarU+u6*(7.*rim+.058*waveU*u);
+  float ha = (.058*waveA-.18*sin(9.*a))*u6*u;
+  vec3 radial = vec3(cos(a),0.,sin(a));
+  vec3 du = ru*radial+vec3(0.,hu,0.);
+  vec3 da = ra*radial+vec3(-r*sin(a),ha,r*cos(a));
+  n = u == 0. ? vec3(0.,-1.,0.) : normalize(cross(du,da));
+  return radial*r+vec3(0.,h,0.);
+}
+
 vec3 surface(int kind, float strand, float u, float v, float t) {
   float phase = t*2.18;
   float a = tau*v;
   float pulse = sin(phase-.9*u);
   float width = .96+.132*pulse-.145*reaction;
-  if (kind == 0) {
-    // Thick fluted bell. The rim lags the crown during each stroke.
-    float polar = u*(1.62-.13*pulse);
-    float wave = cos(18.*a+.39*sin(6.*a+phase)+.58*sin(5.*u-phase));
-    float r = width*sin(polar)*(1.+.018*wave*u*u+.013*sin(5.*a+t)*u);
-    float h = (.87-.12*pulse+.1*reaction)*cos(polar)+(.058*wave+.02*cos(9.*a))*pow(u,7.);
-    return vec3(r*cos(a),h,r*sin(a));
-  }
   if (kind == 1) {
     // Lobed inner body suspended beneath the transparent shell.
     float b = (u-.5)*3.14159;
@@ -68,52 +89,9 @@ vec3 surface(int kind, float strand, float u, float v, float t) {
   } else {
     p.y += (.87-.12*edgePulse+.1*reaction)*cos(edgePolar)+.058*edgeWave+.02*cos(9.*a);
     p.x += smoothstep(0.,.25,d)*(.014*sin(17.*d+3.*sin(8.*d+t)+a+t)+.005*sin(49.*d+phase+a));
-    p.x += (v-.5)*max(.014,1.85/(resolution*min(size.y*.205,size.x*.20)));
+    p.x += (v-.5)*max(.014,3.2/(resolution*radius));
   }
   return p;
-}
-
-// A handful of soft light shafts and one moving halo. Only shade the area
-// covered by each strip instead of ray marching across the entire viewport.
-void shaft() {
-  float i = float(gl_InstanceID);
-  vec2 corner = vec2(gl_VertexID%2,gl_VertexID/2);
-  uv = corner;
-  vec2 pos;
-  if(gl_InstanceID == 0){
-    pos = centre + (corner-.5)*3.8*radius/size;
-    variation = -1.;
-  }else{
-    float y = corner.y;
-    float x = .49+.35*sin(2.42*i)+.028*sin(.36*time+i);
-    x += (1.-y)*(.44*(x-.5)+.065*sin(i+.21*time));
-    x += (corner.x-.5)*(.14+.21*(1.-y)+.065*cos(i*2.));
-    pos = vec2(x,y);
-    variation = .68+.31*sin(.63*time+i*4.);
-  }
-  gl_Position = vec4(pos*2.-1.,0.,1.);
-}
-
-void plankton(vec2 axis, float phase){
-  float id = float(gl_VertexID)+1.;
-  vec3 seed = fract(vec3(id)*vec3(.1031,.1030,.0973));
-  seed += dot(seed,seed.yzx+33.33);
-  seed = fract((seed.xxy+seed.yzz)*seed.zyx);
-  float depth = seed.z*seed.z;
-  vec2 pos = seed.xy+time*vec2(-2.-5.*depth,3.+8.*depth)/size;
-  pos = fract(pos+.012*sin(seed.yx*51.+time*.43));
-  // Displace the flecks sideways around the bell and pull a wake behind it.
-  vec2 relative = (pos-centre)*size/radius;
-  vec2 side = vec2(-axis.y,axis.x);
-  float along = dot(relative,axis);
-  float across = dot(relative,side);
-  float wake = fade*exp(-.53*along*along-1.6*across*across);
-  float swirl = sin(phase+along*2.);
-  pos += radius/size*wake*(side*(across*(.82+.68*reaction)+.10*swirl)+axis*(.18-.12*swirl+.28*reaction));
-  gl_Position = vec4(pos*2.-1.,0.,1.);
-  gl_PointSize = resolution*(1.4+depth*2.8+7.*smoothstep(.91,1.,depth));
-  variation = (.20+.38*seed.y+.24*wake)*(.77+.22*sin(time+id))*(1.-.82*depth);
-  uv = vec2(depth,wake);
 }
 
 // Horizontal travel, vertical rise, arc height and progress for this pass.
@@ -125,12 +103,13 @@ vec2 headingAt(float progress) {
 void main(){
   float t = swim;
   float phase = t*2.18;
-  if(part==4){ shaft(); return; }
-  if(part==5){ plankton(headingAt(path.w),phase); return; }
   float row = float(gl_InstanceID);
   float strand = floor(row/grid.y);
   uv = vec2(float(gl_VertexID/2)/grid.x,(mod(row,grid.y)+float(gl_VertexID%2))/grid.y);
-  vec3 p = surface(part,strand,uv.x,uv.y,t);
+  vec3 p;
+  normal = vec3(0.);
+  if(part == 0) p = bell(uv.x,tau*uv.y,t,normal);
+  else p = surface(part,strand,uv.x,uv.y,t);
   float pitch = -.22+.13*sin(.78*t)+.045*sin(phase);
 
   // The bell points along the path in screen pixels. Trailing arms still
@@ -139,14 +118,17 @@ void main(){
   vec2 heading = headingAt(path.w-.5*trail);
   mat2 turn = mat2(heading.y,-heading.x,heading.x,heading.y);
   mat2 side = mat2(cos(pitch),-sin(pitch),sin(pitch),cos(pitch));
-  normal = vec3(0.);
-  if (part < 2) {
+  if (part == 1) {
     // Interpolate surface normals across facets to keep highlights smooth.
     float u = clamp(uv.x,.001,.999);
-    vec3 origin = surface(part,strand,u,uv.y,t);
+    // Reuse the vertex except at the poles where the tangent collapses.
+    vec3 origin = p;
+    if (u != uv.x) origin = surface(part,strand,u,uv.y,t);
     vec3 du = surface(part,strand,u+.0005,uv.y,t)-origin;
     vec3 dv = surface(part,strand,u,uv.y+.0005,t)-origin;
     normal = normalize(cross(du,dv));
+  }
+  if (part < 2) {
     normal.yz = side*normal.yz;
     normal.xy = turn*normal.xy;
   }
@@ -160,7 +142,6 @@ void main(){
 
 const fragment = `#version 300 es
 precision highp float;
-uniform float time;
 uniform float swim;
 uniform float fade;
 uniform float reaction;
@@ -206,22 +187,9 @@ void main(){
   vec3 indigo = light ? vec3(.12,.19,.57) : vec3(.18,.25,.78);
   vec3 c;
   float alpha;
-  if(part==4){
-    c = light ? vec3(.26,.64,.97) : vec3(.28,.66,1.);
-    if(variation < 0.){
-      float r = length(uv-.5);
-      alpha = fade*(.23)*(1.-smoothstep(.0,.5,r));
-    }else{
-      float beam = 1.-smoothstep(0.,.50,abs(uv.x-.5));
-      float distanceFade = smoothstep(.02,.63,uv.y)*(1.-smoothstep(.56,1.,uv.y));
-      alpha = .099*variation*beam*distanceFade;
-    }
-  } else if(part==5){
-    float r = length(gl_PointCoord-.5);
-    c = light ? vec3(.10,.43,.79) : vec3(.67,.91,1.);
-    alpha = variation*(1.-smoothstep(.0,.49,r))*(1.+uv.y);
-  } else if(part==3){
-    float line = 1.-smoothstep(.02,.5,abs(uv.y-.5));
+  if(part==3){
+    float aa = clamp(.5*fwidth(uv.y),.08,.25);
+    float line = 1.-smoothstep(.25-aa,.25+aa,abs(uv.y-.5));
     float glint = pow(.5+.5*cos(8.*uv.x-2.18*t+variation*2.),10.);
     c = mix(mix(indigo,ice,.5+.5*variation),vec3(.55,1.,.95),glint);
     alpha = line*(.39+.31*glint)*(1.-smoothstep(.48,1.,uv.x));
@@ -262,18 +230,17 @@ void main(){
     vec3 h = fract(floor(cell).xyx*vec3(.1031,.1030,.0973));
     h += dot(h,h.yzx+33.33);
     float seed = fract((h.x+h.y)*h.z);
+    // Fade subpixel flecks where the translucent surface turns edge-on.
+    vec2 footprint = fwidth(cell);
     float dust = smoothstep(.88,1.,seed)*(1.-smoothstep(.02,.31,length(fract(cell)-.5)));
+    dust *= 1.-smoothstep(.5,1.5,max(footprint.x,footprint.y));
     dust *= .64+.36*sin(t*2.+seed*167.);
     c += dust*.84;
     alpha += dust*.65;
   }
-  alpha = clamp(alpha,0.,1.)*(part<4 ? fade : 1.);
-  if (part >= 4) {
-    alpha *= smoothstep(0.,.8,time);
-
-  }
-  if (part<4) c += reaction*vec3(.06,.18,.15);
-  if (impact.w > 0. && part < 4) {
+  alpha = clamp(alpha,0.,1.)*fade;
+  c += reaction*vec3(.06,.18,.15);
+  if (impact.w > 0.) {
     float distanceToFront = abs(length(gl_FragCoord.xy-impact.xy)-impact.z);
     if (distanceToFront < .38*radius*resolution) {
       vec4 wave = causticPulse();
@@ -284,10 +251,165 @@ void main(){
   color = vec4(c*alpha,alpha);
 }`;
 
-export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
+const waterVertex = `#version 300 es
+precision highp float;
+uniform float time;
+uniform float swim;
+uniform float fade;
+uniform float reaction;
+uniform vec2 size;
+uniform vec2 centre;
+uniform float radius;
+uniform vec2 axis;
+uniform highp int part;
+uniform float resolution;
+out vec2 uv;
+out float variation;
+
+// A handful of soft light shafts and one moving halo. Only shade the area
+// covered by each strip instead of ray marching across the entire viewport.
+void shaft() {
+  float i = float(gl_InstanceID);
+  vec2 corner = vec2(gl_VertexID%2,gl_VertexID/2);
+  uv = corner;
+  vec2 pos;
+  if(gl_InstanceID == 0){
+    pos = centre + (corner-.5)*3.8*radius/size;
+    variation = -1.;
+  }else{
+    float y = corner.y;
+    float x = .49+.35*sin(2.42*i)+.028*sin(.36*time+i);
+    x += (1.-y)*(.44*(x-.5)+.065*sin(i+.21*time));
+    x += (corner.x-.5)*(.14+.21*(1.-y)+.065*cos(i*2.));
+    pos = vec2(x,y);
+    variation = .68+.31*sin(.63*time+i*4.);
+  }
+  gl_Position = vec4(pos*2.-1.,0.,1.);
+}
+
+void plankton(vec2 axis, float phase){
+  float id = float(gl_VertexID)+1.;
+  vec3 seed = fract(vec3(id)*vec3(.1031,.1030,.0973));
+  seed += dot(seed,seed.yzx+33.33);
+  seed = fract((seed.xxy+seed.yzz)*seed.zyx);
+  float depth = seed.z*seed.z;
+  vec2 pos = seed.xy+time*vec2(-2.-5.*depth,3.+8.*depth)/size;
+  pos = fract(pos+.012*sin(seed.yx*51.+time*.43));
+  // Displace the flecks sideways around the bell and pull a wake behind it.
+  vec2 relative = (pos-centre)*size/radius;
+  vec2 side = vec2(-axis.y,axis.x);
+  float along = dot(relative,axis);
+  float across = dot(relative,side);
+  float wake = fade*exp(-.53*along*along-1.6*across*across);
+  float swirl = sin(phase+along*2.);
+  pos += radius/size*wake*(side*(across*(.82+.68*reaction)+.10*swirl)+axis*(.18-.12*swirl+.28*reaction));
+  gl_Position = vec4(pos*2.-1.,0.,1.);
+  gl_PointSize = resolution*(1.4+depth*2.8+7.*smoothstep(.91,1.,depth));
+  variation = (.20+.38*seed.y+.24*wake)*(.77+.22*sin(time+id))*(1.-.82*depth);
+  uv = vec2(depth,wake);
+}
+
+void main(){
+  if(part==4) shaft();
+  else plankton(axis,swim*2.18);
+}`;
+
+const waterFragment = `#version 300 es
+precision highp float;
+uniform float time;
+uniform float fade;
+uniform bool light;
+uniform highp int part;
+in vec2 uv;
+in float variation;
+out vec4 color;
+void main(){
+  vec3 c;
+  float alpha;
+  if(part==4){
+    c = light ? vec3(.26,.64,.97) : vec3(.28,.66,1.);
+    if(variation < 0.){
+      float r = length(uv-.5);
+      alpha = fade*.23*(1.-smoothstep(.0,.5,r));
+    }else{
+      float beam = 1.-smoothstep(0.,.50,abs(uv.x-.5));
+      float distanceFade = smoothstep(.02,.63,uv.y)*(1.-smoothstep(.56,1.,uv.y));
+      alpha = .099*variation*beam*distanceFade;
+    }
+  } else{
+    float r = length(gl_PointCoord-.5);
+    c = light ? vec3(.10,.43,.79) : vec3(.67,.91,1.);
+    alpha = variation*(1.-smoothstep(.0,.49,r))*(1.+uv.y);
+  }
+  alpha *= smoothstep(0.,.8,time);
+  color = vec4(c*alpha,alpha);
+}`;
+
+function createWater(canvas: HTMLCanvasElement, compact: boolean) {
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    depth: false,
+    powerPreference: 'low-power',
+  });
+  if (!gl) return;
+  const program = linkProgram(gl, waterVertex, waterFragment);
+  if (!program) return;
+  gl.useProgram(program);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const uniform = (name: string) => gl.getUniformLocation(program, name);
+  const size = uniform('size'),
+    radius = uniform('radius'),
+    resolution = uniform('resolution');
+  const centre = uniform('centre'),
+    axis = uniform('axis'),
+    fade = uniform('fade');
+  const reaction = uniform('reaction'),
+    swim = uniform('swim'),
+    time = uniform('time');
+  const light = uniform('light'),
+    part = uniform('part');
+  return {
+    resize(width: number, height: number, r: number) {
+      // Diffuse beams and tiny points don't need the shell's 3x MSAA buffer.
+      const scale = Math.min(devicePixelRatio, 1.25, Math.sqrt(900000 / (width * height)));
+      canvas.width = Math.floor(width * scale);
+      canvas.height = Math.floor(height * scale);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform2f(size, width, height);
+      gl.uniform1f(radius, r);
+      gl.uniform1f(resolution, scale);
+    },
+    track(x: number, y: number, angle: number, opacity: number, phase: number, kick: number) {
+      gl.uniform2f(centre, x, y);
+      gl.uniform2f(axis, Math.cos(angle), Math.sin(angle));
+      gl.uniform1f(fade, opacity);
+      gl.uniform1f(swim, phase);
+      gl.uniform1f(reaction, kick);
+    },
+    draw(seconds: number, isLight: boolean) {
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform1i(light, Number(isLight));
+      gl.uniform1f(time, seconds);
+      gl.uniform1i(part, 4);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, compact ? 5 : 8);
+      gl.uniform1i(part, 5);
+      gl.drawArrays(gl.POINTS, 0, compact ? 145 : 530);
+    },
+    dispose() {
+      gl.deleteProgram(program);
+    },
+  };
+}
+
+export function mountJellyfish(
+  canvas: HTMLCanvasElement,
+  compact: boolean,
+  background: HTMLCanvasElement
+) {
   const gl = canvas.getContext('webgl2', {
     alpha: true,
-    antialias: !compact,
+    antialias: true,
     depth: false,
     powerPreference: 'low-power',
   });
@@ -309,7 +431,7 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 2 * (steps + 1), strips * count);
   };
   const light = gl.getUniformLocation(program, 'light');
-  const time = gl.getUniformLocation(program, 'time');
+  const water = createWater(background, compact);
   const size = gl.getUniformLocation(program, 'size');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const swim = gl.getUniformLocation(program, 'swim');
@@ -334,11 +456,11 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
     touched = -10;
   let pass = 0,
     distance = 0.11;
-  let interval = 1000 / (compact ? 30 : 60);
-  let slowTime = 0,
-    previous = 0,
+  const interval = 1000 / (compact ? 30 : 60);
+  let previous = 0,
     frame = 0,
-    timer = 0;
+    nextPass = 0,
+    lastBody = -1;
   let visible = false;
 
   // Use the last drawn bell and trailing body for hit testing. Leave the
@@ -364,24 +486,19 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
   const draw = (now: number) => {
     const delta = previous ? now - previous : 0;
     frame = requestAnimationFrame(draw);
-    if (!r || (previous && delta < interval - 1)) return;
+    if (!r || (previous && delta < 1000 / 60 - 1)) return;
     previous = now;
-    // A slower display or GPU first gets a lower target. Only shut down if
-    // the low-cost setting is itself unsustainable.
-    if (elapsed > 1) {
-      slowTime = Math.max(0, slowTime + (delta > interval * 1.45 ? Math.min(delta, 150) : -delta));
-      if (slowTime >= 2000) {
-        slowTime = 0;
-        if (interval < 49) interval = 1000 / (interval < 20 ? 30 : 20);
-        else {
-          dispose();
-          canvas.width = canvas.height = 1;
-          return;
-        }
-      }
+    elapsed += Math.min(100, delta) / 1000;
+    const isLight = document.documentElement.classList.contains('light');
+    if (elapsed >= nextPass && (lastBody < 0 || (elapsed - lastBody) * 1000 >= interval - 1)) {
+      const dt = lastBody < 0 ? 0 : elapsed - lastBody;
+      lastBody = elapsed;
+      drawBody(dt, isLight);
     }
-    const dt = Math.min(100, delta) / 1000;
-    elapsed += dt;
+    water?.draw(elapsed, isLight);
+  };
+
+  const drawBody = (dt: number, isLight: boolean) => {
     const age = elapsed - touched;
     const kick = age < 1.6 ? (1 - Math.exp(-age * 19)) * Math.exp(-age * 2.45) * 1.5 : 0;
     // Integrate thrust without reversing the contraction or the tentacle wave.
@@ -401,8 +518,16 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
     heading = Math.atan2(height * (rise + lift * Math.PI * Math.cos(Math.PI * u)), width * travel);
     opacity = Math.min(1, elapsed / 1.3, u * 10, (1 - u) * 8);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.uniform1i(light, Number(document.documentElement.classList.contains('light')));
-    gl.uniform1f(time, elapsed);
+    water?.track(x / width, y / height, heading, opacity, swimTime, kick);
+    if (u >= 1) {
+      // The water clock continues while the animal rests beyond the edge.
+      nextPass = elapsed + (compact ? 5 : 3) + 0.75 * Math.sin(pass * 1.7);
+      pass++;
+      distance = 0;
+      lastBody = -1;
+      return;
+    }
+    gl.uniform1i(light, Number(isLight));
     gl.uniform1f(swim, swimTime);
     gl.uniform1f(fade, opacity);
     gl.uniform1f(reaction, kick);
@@ -418,31 +543,12 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
     );
     gl.uniform2f(centre, x / width, y / height);
     gl.uniform4f(path, travel, rise, lift, u);
-    gl.uniform1i(part, 4);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, compact ? 5 : 8);
-    gl.uniform1i(part, 5);
-    gl.drawArrays(gl.POINTS, 0, compact ? 145 : 530);
-    // Rest beyond the edge with no RAF or GPU work, then enter from that
-    // same edge. Keep the water clock and stroke phase continuous.
-    if (u >= 1) {
-      cancelAnimationFrame(frame);
-      timer = window.setTimeout(
-        () => {
-          pass++;
-          distance = 0;
-          timer = 0;
-          sync();
-        },
-        (compact ? 5000 : 3000) + 750 * Math.sin(pass * 1.7)
-      );
-      return;
-    }
     // Render the translucent shell over the filaments and inner ring.
     if (compact) {
-      surface(3, 84, 1, 13);
-      surface(2, 100, 5, 5);
-      surface(1, 14, 48);
-      surface(0, 26, 108);
+      surface(3, 192, 1, 13);
+      surface(2, 208, 9, 5);
+      surface(1, 26, 96);
+      surface(0, 46, 216);
       return;
     }
     surface(3, 196, 1, 26);
@@ -453,23 +559,24 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
   function sync() {
     cancelAnimationFrame(frame);
     previous = 0;
-    slowTime = 0;
-    if (!timer && visible && !document.hidden && !motion.matches)
-      frame = requestAnimationFrame(draw);
+    lastBody = -1;
+    if (visible && !document.hidden && !motion.matches) frame = requestAnimationFrame(draw);
   }
   const resize = new ResizeObserver(([entry]) => {
     width = entry.contentRect.width;
     height = entry.contentRect.height;
     if (!width || !height) return;
+    // Native 3x on phones. Bound the backing store on large tablets.
     const scale = Math.min(
       devicePixelRatio,
-      compact ? 1.25 : 1.75,
-      Math.sqrt((compact ? 300000 : 2000000) / (width * height))
+      compact ? 3 : 1.75,
+      Math.sqrt((compact ? 3_600_000 : 2000000) / (width * height))
     );
     r = Math.min(
       height * 0.205,
       width * (0.14 + 0.08 * Math.max(0, Math.min(1, (1.38 - width / height) / 0.66)))
     );
+    water?.resize(width, height, r);
     gl.uniform1f(radius, r);
     gl.uniform1f(resolution, scale);
     canvas.width = Math.floor(width * scale);
@@ -492,7 +599,7 @@ export function mountJellyfish(canvas: HTMLCanvasElement, compact: boolean) {
   motion.addEventListener('change', sync);
   canvas.addEventListener('webglcontextlost', dispose);
   function dispose() {
-    clearTimeout(timer);
+    water?.dispose();
     section.removeEventListener('click', onClick);
     view.disconnect();
     resize.disconnect();

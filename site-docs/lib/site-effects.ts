@@ -9,7 +9,6 @@ function canAnimateWebGL() {
     !matchMedia('(prefers-reduced-motion: reduce)').matches &&
     !connection?.saveData &&
     !connection?.effectiveType?.includes('2g') &&
-    (!navigator.hardwareConcurrency || navigator.hardwareConcurrency > 4) &&
     (!deviceMemory || deviceMemory > 4)
   );
 }
@@ -17,6 +16,7 @@ function canAnimateWebGL() {
 export function canUseRichEffects() {
   return (
     canAnimateWebGL() &&
+    (!navigator.hardwareConcurrency || navigator.hardwareConcurrency > 4) &&
     matchMedia('(hover: hover) and (pointer: fine)').matches &&
     !matchMedia('(any-pointer: coarse)').matches
   );
@@ -25,7 +25,8 @@ export function canUseRichEffects() {
 export function jellyfishQuality() {
   if (!canAnimateWebGL()) return null;
   if (matchMedia('(any-pointer: coarse), (hover: none), (max-width: 768px)').matches) {
-    return navigator.hardwareConcurrency > 4 ? 'compact' : null;
+    // Reported CPU concurrency can be capped on phones.
+    return 'compact';
   }
-  return 'full';
+  return navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4 ? null : 'full';
 }

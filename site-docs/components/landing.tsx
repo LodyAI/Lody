@@ -39,10 +39,12 @@ import { SiteNav } from './site-nav';
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
 function ClosingJellyfish() {
+  const waterRef = useRef<HTMLCanvasElement>(null);
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
-    if (!canvas || !window.IntersectionObserver || !jellyfishQuality()) return;
+    const water = waterRef.current;
+    if (!canvas || !water || !window.IntersectionObserver || !jellyfishQuality()) return;
     let cancelled = false;
     let dispose: (() => void) | undefined;
     const observer = new IntersectionObserver(
@@ -52,7 +54,8 @@ function ClosingJellyfish() {
         void import('./landing-jellyfish')
           .then(({ mountJellyfish }) => {
             const quality = jellyfishQuality();
-            if (!cancelled && quality) dispose = mountJellyfish(canvas, quality === 'compact');
+            if (!cancelled && quality)
+              dispose = mountJellyfish(canvas, quality === 'compact', water);
           })
           .catch(() => {
             // The closing glow is also the static fallback.
@@ -67,7 +70,12 @@ function ClosingJellyfish() {
       dispose?.();
     };
   }, []);
-  return <canvas className="landing-jellyfish" aria-hidden="true" ref={ref} />;
+  return (
+    <>
+      <canvas className="landing-plankton" aria-hidden="true" ref={waterRef} />
+      <canvas className="landing-jellyfish" aria-hidden="true" ref={ref} />
+    </>
+  );
 }
 
 function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
