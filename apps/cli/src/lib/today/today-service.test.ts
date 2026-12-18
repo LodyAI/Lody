@@ -26,6 +26,7 @@ import { bindTestPresenceApplication } from '../../../tests/presence-application
 import {
   addToTodayPage,
   collectTodayExportPages,
+  editTodayImage,
   editTodayNode,
   getTodayImage,
   listTodayPages,
@@ -348,6 +349,30 @@ describe('today-service real-boundary invariants', () => {
     await expect(
       uploadTodayImage(ctx, { ref: heading!.id, date: day, path: 'notes.txt' })
     ).rejects.toThrow(/not a PNG, JPEG, WebP or GIF/);
+
+    // editImage changes alt and width in place: same asset, nothing uploaded.
+    const assetId = uploaded.node.image!.assetId;
+    const relabelled = await editTodayImage(ctx, {
+      ref: heading!.id,
+      date: day,
+      alt: '  Release screen ',
+      displayWidth: null,
+    });
+    expect(relabelled.node.image).toEqual({
+      assetId,
+      mime: 'image/png',
+      width: 320,
+      height: 200,
+      alt: 'Release screen',
+    });
+    const narrowed = await editTodayImage(ctx, { ref: heading!.id, date: day, displayWidth: 120 });
+    expect(narrowed.node.image).toMatchObject({ displayWidth: 120, alt: 'Release screen' });
+    const unlabelled = await editTodayImage(ctx, { ref: heading!.id, date: day, alt: '' });
+    expect(unlabelled.node.image).not.toHaveProperty('alt');
+    expect(unlabelled.node.image).toMatchObject({ assetId, displayWidth: 120 });
+    await expect(editTodayImage(ctx, { ref: heading!.id, date: day })).rejects.toThrow(
+      /alt and\/or displayWidth/
+    );
 
     const removed = await removeTodayImage(ctx, { ref: heading!.id, date: day });
     expect(removed.removed).toBe(true);

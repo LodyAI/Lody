@@ -167,7 +167,10 @@ User decisions (2026-12-17); the shared data and protocol contract is
   still image is scaled and re-encoded before upload (screenshots stay sharp: lossless first, and long
   screenshots keep a readable width). Before an image loads its box shows a blurred preview. Dragging a bar on either side of an
   image changes its width with the aspect ratio locked (as in Notion); double-clicking a bar restores the natural width. Every client fits images to the column; an image taller than 480 px shows its top with a fade and
-  "Expand", and a click opens a viewer with zoom and pan.
+  "Expand", and a click opens a viewer with zoom and pan. On desktop and Web a small toolbar at the image's
+  top-right (on hover or keyboard focus; after a tap on touch screens) offers View original, Download, Alt text,
+  and a menu to replace, copy, reset the width or remove the image; replacing keeps the node and its alt text.
+  Agents can change an image's alt text and width the same way.
 - Pasting Markdown (text with a code fence, table or math block, several headings, or a heading with a list)
   keeps its structure; a single `# comment` line stays plain text. When the clipboard has both, the Markdown
   text wins over the rich-text copy chat apps add. Structure: each heading becomes a node

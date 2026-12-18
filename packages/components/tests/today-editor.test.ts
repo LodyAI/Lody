@@ -3838,6 +3838,80 @@ describe('Today image compression before upload', () => {
     vi.unstubAllGlobals();
   });
 
+  it('on touch screens a tap shows the image toolbar, and a tap elsewhere hides it', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const { seedTodayImage } = await import('../src/components/today/today-image-assets');
+    const { TodayImageView } = await import('../src/components/today/today-image-view');
+    const image = {
+      assetId: 'a_touchtoolbar01',
+      transport: 'cloud' as const,
+      mime: 'image/png' as const,
+      bytes: 4,
+      width: 800,
+      height: 600,
+    };
+    const env = {
+      workspaceId: 'ws1',
+      storage: 'cloud' as const,
+      encrypted: false,
+      localMachineId: null,
+      token: () => 'token',
+    };
+    seedTodayImage('ws1', image, new Blob([new Uint8Array(4)], { type: 'image/png' }));
+    class Observer {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('ResizeObserver', Observer);
+    vi.stubGlobal('IntersectionObserver', Observer);
+    const host = document.createElement('div');
+    const outside = document.createElement('button');
+    document.body.append(host, outside);
+    const reactRoot = createRoot(host);
+    const render = (touch: boolean) =>
+      act(async () =>
+        reactRoot.render(
+          withTestI18n(
+            createElement(TodayImageView, { image, env, touch, onRemove: () => {} }),
+            createTestI18n()
+          )
+        )
+      );
+    const toolbar = () => host.querySelector('[data-today-image-toolbar]');
+    const frame = () => host.querySelector<HTMLElement>('[role="button"]')!;
+    await render(false);
+    // Desktop: the toolbar is always laid out (CSS shows it on hover or focus).
+    expect(toolbar()).not.toBeNull();
+    await render(true);
+    expect(toolbar()).toBeNull();
+    await act(async () => frame().click());
+    expect(toolbar()).not.toBeNull();
+    // The tap showed the toolbar instead of opening the viewer.
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await act(async () => {
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    });
+    expect(toolbar()).toBeNull();
+    act(() => reactRoot.unmount());
+    host.remove();
+    outside.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it('names a downloaded image after its alt text, safely, with the stored type', async () => {
+    const { todayImageFileName } = await import('../src/components/today/today-image-assets');
+    const ref = { assetId: 'ta_01JTEST', mime: 'image/jpeg' };
+    expect(todayImageFileName(ref)).toBe('ta_01JTEST.jpg');
+    expect(todayImageFileName({ ...ref, alt: 'Q3 / plan: "final"?' })).toBe('Q3 plan final.jpg');
+    expect(todayImageFileName({ ...ref, alt: '../../etc/passwd' })).toBe('etc passwd.jpg');
+    expect(todayImageFileName({ ...ref, alt: 'shot.JPG' })).toBe('shot.JPG');
+    expect(todayImageFileName({ ...ref, alt: '   ' })).toBe('ta_01JTEST.jpg');
+  });
+
   it('keeps the original when it is within the limits and the re-encode saves under 10 %', async () => {
     const { prepareTodayImage } = await import('../src/components/today/today-image-assets');
     const original = file(5.5 * MB, 'image/jpeg');

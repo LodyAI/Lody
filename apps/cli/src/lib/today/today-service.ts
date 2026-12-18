@@ -1350,6 +1350,50 @@ export async function uploadTodayImage(
   });
 }
 
+/**
+ * Change an image's alt text and/or display width in place (same asset, no upload).
+ * An empty alt removes it; a `null` width goes back to the natural (auto) width.
+ * Width only, aspect locked, as the editors resize: a free height goes with it.
+ */
+export async function editTodayImage(
+  ctx: TodayServiceContext,
+  input: TodayNodeWriteInput & { alt?: string; displayWidth?: number | null }
+): Promise<{ node: TodayOutputNode; sync: TodaySyncState; moved?: true }> {
+  const writeCtx = authorizeTodayWrite(ctx);
+  if (input.alt === undefined && input.displayWidth === undefined) {
+    throw new Error('Pass alt and/or displayWidth.');
+  }
+  if (
+    input.displayWidth !== undefined &&
+    input.displayWidth !== null &&
+    !(Number.isFinite(input.displayWidth) && input.displayWidth > 0)
+  ) {
+    throw new Error('displayWidth must be a positive number of CSS pixels, or null for auto.');
+  }
+  await syncMetaIfOnline(writeCtx, `today.image:${writeCtx.workspace.id}:prewrite`);
+  const target = await resolveSingleTarget(writeCtx, input);
+  return await writeTodayNode(writeCtx, target, 'today.image', (outline) => {
+    const image = outline.getNode(target.nodeId)?.image;
+    if (!image) throw new Error(`Node ${target.nodeId} has no image.`);
+    const { alt: _alt, displayWidth: _width, displayHeight: _height, ...rest } = image;
+    const alt = input.alt === undefined ? image.alt : input.alt.trim() || undefined;
+    const size =
+      input.displayWidth === undefined
+        ? {
+            ...(image.displayWidth !== undefined ? { displayWidth: image.displayWidth } : {}),
+            ...(image.displayHeight !== undefined ? { displayHeight: image.displayHeight } : {}),
+          }
+        : input.displayWidth === null
+          ? {}
+          : { displayWidth: input.displayWidth };
+    return setTodayOutlineImage(outline, target.nodeId, {
+      ...rest,
+      ...size,
+      ...(alt ? { alt } : {}),
+    }).changed;
+  });
+}
+
 /** Remove a node's image; the stored asset is kept (undo and history may restore it). */
 export async function removeTodayImage(
   ctx: TodayServiceContext,

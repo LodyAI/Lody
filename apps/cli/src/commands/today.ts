@@ -23,6 +23,7 @@ import {
   moveTodayNodes,
   readTodayPage,
   removeTodayImage,
+  editTodayImage,
   setTodayTableNodeCell,
   removeTodayNodes,
   renderTodayNodesMarkdown,
@@ -793,6 +794,45 @@ const todayImageRemoveCommand = addTodayCommonOptions(
   });
 });
 
+const todayImageEditCommand = addTodayCommonOptions(
+  new Command('edit')
+    .description("Change a node image's alt text and/or display width (same stored file)")
+    .argument('<ref>', 'Target node (TreeID, lody://today/... link, or https Today URL)')
+    .option('--date <date>', 'Page date when <ref> is a bare TreeID')
+    .option('--alt <text>', 'Alternative text; an empty string removes it')
+    .option(
+      '--display-width <px|auto>',
+      'Display width in CSS pixels, or auto for the intrinsic width',
+      (v): number | null =>
+        v.trim() === 'auto' ? null : parsePositiveNumberOption(v, '--display-width')
+    ),
+  imageWriteOptions
+).action(
+  async (
+    ref: string,
+    options: TodayCommonOptions & { date?: string; alt?: string; displayWidth?: number | null }
+  ) => {
+    await runOneShotCommand('today-image-edit', options, async () => {
+      const result = await runWithTodayContext('today-image-edit', options, (ctx) =>
+        editTodayImage(ctx, {
+          ref,
+          alt: options.alt,
+          displayWidth: options.displayWidth,
+          date: options.date,
+          member: options.member,
+          timeZone: options.tz,
+        })
+      );
+      if (options.json) {
+        printJson({ ok: true, ...result });
+        return;
+      }
+      console.log(result.node.link);
+      if (result.sync === 'pending') console.error('Saved locally; remote sync pending.');
+    });
+  }
+);
+
 const todayImageGetCommand = addTodayCommonOptions(
   new Command('get')
     .description("Download a node's original image and print the file path")
@@ -826,6 +866,7 @@ const todayImageCommand = new Command('image')
   .description('Upload, remove, or download the image of a Today node')
   .addCommand(todayImageUploadCommand)
   .addCommand(todayImageRemoveCommand)
+  .addCommand(todayImageEditCommand)
   .addCommand(todayImageGetCommand);
 
 export const todayCommand = addTodayCommonOptions(

@@ -402,6 +402,33 @@ export function resolveTodayImage(
   });
 }
 
+const TODAY_IMAGE_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+/**
+ * A download's file name: the alt text (or the asset id) made safe for every
+ * file system, plus the extension of the stored type.
+ */
+export function todayImageFileName(image: Pick<TodayImageRef, 'alt' | 'assetId' | 'mime'>): string {
+  const base =
+    (image.alt ?? '')
+      // Path separators, reserved characters and control characters never reach a file name.
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      // No hidden or relative-looking names: leading dots and spaces go.
+      .replace(/^[.\s]+/, '')
+      .slice(0, 80)
+      .trim() || image.assetId;
+  const extension = TODAY_IMAGE_EXTENSIONS[image.mime.toLowerCase()];
+  if (!extension) return base;
+  // An alt that already names its file ("chart.png") is not doubled.
+  return base.toLowerCase().endsWith(`.${extension}`) ? base : `${base}.${extension}`;
+}
+
 /** The system file picker for images; resolves the chosen files (none on cancel). */
 export function pickTodayImageFiles(ownerDocument: Document = document): Promise<File[]> {
   return new Promise((resolve) => {
