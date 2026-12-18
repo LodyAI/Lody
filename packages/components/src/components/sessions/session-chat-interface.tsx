@@ -1608,6 +1608,8 @@ export function SessionHeaderMenu({
   isLauncherPillVisible,
   pullRequest,
   continuationTweaks,
+  infoOpen: controlledInfoOpen,
+  onInfoOpenChange: controlledOnInfoOpenChange,
   t,
 }: {
   session: SessionMeta;
@@ -1669,6 +1671,8 @@ export function SessionHeaderMenu({
   isLauncherPillVisible?: () => boolean;
   /** The session's current pull request, listed in the info dialog. */
   pullRequest?: SessionInfoPullRequest;
+  infoOpen?: boolean;
+  onInfoOpenChange?: (open: boolean) => void;
   t: SessionSharingTranslator;
 }) {
   const { copyTextToClipboard } = useWindowClipboard();
@@ -1705,7 +1709,9 @@ export function SessionHeaderMenu({
       (sharing.privateReason === 'machine-not-registered' || !sharing.canManage));
   const conversationWide = useAtomValue(conversationWideModeAtom);
   const setConversationWide = useSetAtom(conversationWideModeAtom);
-  const [infoOpen, setInfoOpen] = useState(false);
+  const [internalInfoOpen, setInternalInfoOpen] = useState(false);
+  const infoOpen = controlledInfoOpen ?? internalInfoOpen;
+  const setInfoOpen = controlledOnInfoOpenChange ?? setInternalInfoOpen;
   const [launcherPillVisible, setLauncherPillVisible] = useState(false);
   const infoOwner = isArchived ? undefined : owner;
   const sessionPlacement =
@@ -3684,6 +3690,7 @@ export const SessionChatInterface = memo(
     const steerForceInterrupt = useAtomValue(steerForceInterruptAtom);
     const {
       markSessionRead,
+      markSessionUnread,
       acknowledgeSessionFailure,
       requestSessionCancel,
       requestSessionDispatch,
@@ -3692,6 +3699,7 @@ export const SessionChatInterface = memo(
       touchSessionActivity,
       transferSessionOwner,
       setSessionParentConversation,
+      setSessionPinned,
       setTreeCollaborationStopped,
       updateSessionMetadata,
       updateSessionTitle,
@@ -3703,6 +3711,11 @@ export const SessionChatInterface = memo(
     const statusViewWritable = useStatusViewWritable(workspaceRole);
     const openParentPickerForSlash = useOpenParentConversationPicker();
     const slashExportReason = useWorkspaceFeatureReason('export');
+    const slashSharingReason = useWorkspaceFeatureReason('sharing');
+    const slashRpcReason = useMachineRpcFeatureReason(session.machineId);
+    const conversationWide = useAtomValue(conversationWideModeAtom);
+    const setConversationWide = useSetAtom(conversationWideModeAtom);
+    const [sessionInfoOpen, setSessionInfoOpen] = useState(false);
     const aiRenamingSessionIdRef = useRef<SessionId | null>(null);
     // Linked pull requests: the user unlinks through their own records (the reconciler
     // alone publishes `pullRequests`). Rows open the primary PR's tab, others on GitHub.
@@ -8422,6 +8435,50 @@ export const SessionChatInterface = memo(
           };
     const headerArchiveAction = toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession;
     const headerRestoreAction = toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession;
+    const headerDeleteAction = toolbarActions ? toolbarActions.onDeleteSession : onDeleteSession;
+    const headerOpenSearchAction = toolbarActions
+      ? toolbarActions.onOpenSearch
+      : hideMessageArea
+        ? onOpenSearchExternal
+        : openSearch;
+    const headerForkAction = toolbarActions
+      ? hasAgentSwitchedAfterLastCompletedAssistant
+        ? undefined
+        : toolbarActions.onForkSession
+      : canForkFromMenu
+        ? handleForkFromMenu
+        : undefined;
+    const headerIsForking = toolbarActions
+      ? toolbarActions.forkingAssistantMessageId != null
+      : forkingAssistantMessageId != null;
+    const headerForkWorktreeAvailability = toolbarActions
+      ? toolbarActions.forkWorktreeAvailability
+      : forkWorktreeAvailability;
+    const headerForkMenuOpen = toolbarActions
+      ? toolbarActions.onForkWorktreeMenuOpen
+      : onForkWorktreeMenuOpen;
+    const headerCopyUrlAction = useCallback(() => {
+      void (toolbarActions ? toolbarActions.onCopyUrl('https') : handleCopySessionLink('https'));
+    }, [handleCopySessionLink, toolbarActions]);
+    const headerCopyDeepLinkAction = useCallback(() => {
+      void (toolbarActions
+        ? toolbarActions.onCopyUrl('deeplink')
+        : handleCopySessionLink('deeplink'));
+    }, [handleCopySessionLink, toolbarActions]);
+    const recoverCapacitySupported =
+      Boolean(continuation.value?.recoverCapacity) ||
+      session.agentType === 'codex' ||
+      Boolean(
+        session.agentConfigId &&
+          committedSessionAgentConfig &&
+          sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits?.query === true &&
+          canShowSubscriptionRateLimits({
+            cliType: session.cliType,
+            agentType: session.agentType,
+            config: committedSessionAgentConfig,
+            capability: sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
+          })
+      );
     const slashHubSessionActions = useMemo<SlashHubSessionActions>(() => {
       const readOnlySession = headerSharing?.access === 'read';
       const onCopyMarkdown =
@@ -8431,6 +8488,7 @@ export const SessionChatInterface = memo(
           isArchived: true,
           onCopyMarkdown,
           onUnarchive: !readOnlySession ? headerRestoreAction : undefined,
+          onDelete: !readOnlySession ? headerDeleteAction : undefined,
         };
       }
 
@@ -8534,6 +8592,206 @@ export const SessionChatInterface = memo(
                 }
           : undefined;
 
+      const copyWithToast = (text: string, successMessage: string) => {
+        void copyTextToClipboard(text)
+          .then(() => toast.success(successMessage))
+          .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
+      };
+
+      const project = session.project;
+      const repoFullName = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
+      const isRemoteRepo =
+        project?.kind === 'github' || project?.kind === 'gitlab' || Boolean(repoFullName);
+      const baseBranch = session.baseBranch?.trim() || getProjectRefBranch(project) || '';
+      const currentBranch = session.branchName?.trim() || '';
+      const trimmedWorkspacePath = sessionWorkspacePath?.trim() || '';
+      const localPath = resolvedLocalProjectMeta?.rootPath ?? '';
+      const showBaseBranchContext = Boolean(
+        currentBranch && baseBranch && currentBranch !== baseBranch
+      );
+      const hasSessionInfo = Boolean(
+        (isRemoteRepo && repoFullName) ||
+          currentBranch ||
+          baseBranch ||
+          latestPr ||
+          sessionMachine?.name ||
+          trimmedWorkspacePath ||
+          localPath ||
+          headerSharing ||
+          ownerMenuState
+      );
+
+      const fork =
+        !readOnlySession && !slashRpcReason && headerForkAction
+          ? {
+              isForking: headerIsForking,
+              options: getSessionForkDestinationOptions(
+                t,
+                headerForkWorktreeAvailability ?? 'hidden'
+              ).map((opt) => ({
+                  id: opt.id,
+                  label: opt.label,
+                  description: opt.description,
+                  disabled: opt.disabled,
+                  status: opt.status,
+                })
+              ),
+              onPrepare: headerForkMenuOpen,
+              onFork: headerForkAction,
+            }
+          : undefined;
+
+      const automation =
+        !readOnlySession && continuation.value
+          ? {
+              disabled: continuation.busy,
+              unavailable: continuation.settingsUnavailable,
+              items: [
+                {
+                  key: 'recoverCapacity' as const,
+                  label: t('sessions.continuation.tweaks.recover', '容量恢复后继续'),
+                  description: t(
+                    'sessions.continuation.tweaks.recoverDescription',
+                    '额度耗尽或模型满载时自动重试，遵循会话停止状态'
+                  ),
+                  enabled: continuation.value.recoverCapacity,
+                  disabledReason: recoverCapacitySupported
+                    ? undefined
+                    : t(
+                        'sessions.continuation.quotaUnavailable',
+                        'Quota recovery support could not be confirmed for this provider.'
+                      ),
+                  onToggle: (next: boolean) => continuation.setTweak('recoverCapacity', next),
+                },
+                {
+                  key: 'archiveAfterMerge' as const,
+                  label: t('sessions.continuation.tweaks.archive', '合并后自动归档'),
+                  description: t(
+                    'sessions.continuation.tweaks.archiveDescription',
+                    '包括子会话和排队消息'
+                  ),
+                  enabled: continuation.value.archiveAfterMerge,
+                  onToggle: (next: boolean) => continuation.setTweak('archiveAfterMerge', next),
+                },
+                {
+                  key: 'compactWhenIdle' as const,
+                  label: t('sessions.continuation.tweaks.compact', '空闲时自动压缩'),
+                  description: t(
+                    'sessions.continuation.tweaks.compactDescription',
+                    '达到配置的上下文阈值后压缩'
+                  ),
+                  enabled: continuation.value.compactWhenIdle,
+                  onToggle: (next: boolean) => continuation.setTweak('compactWhenIdle', next),
+                },
+              ],
+            }
+          : undefined;
+
+      const shareTeamActionDisabled =
+        !headerShareWithTeam ||
+        headerSharing?.visibility === 'unknown' ||
+        (headerSharing?.visibility === 'private' &&
+          (headerSharing.privateReason === 'machine-not-registered' || !headerSharing.canManage));
+      const shareTeam =
+        !readOnlySession && headerSharing && !slashSharingReason && headerSharing.visibility !== 'team'
+          ? {
+              label:
+                headerSharing.visibility === 'unknown'
+                  ? t('sessions.sharing.loadingAction', 'Checking sharing…')
+                  : headerSharing.privateReason === 'machine-not-registered'
+                    ? t(
+                        'sessions.sharing.registerDeviceToShare',
+                        'Register this device before sharing'
+                      )
+                    : headerSharing.canManage
+                      ? t('sessions.sharing.shareWithTeam', 'Share with team…')
+                      : t('sessions.sharing.onlyOwnerCanShare', 'Only the device owner can share'),
+              disabled: shareTeamActionDisabled,
+              onShare: () => headerShareWithTeam?.(),
+            }
+          : undefined;
+      const share = !readOnlySession
+        ? {
+            onPublicLink:
+              publicShareWorkspaceId && !slashSharingReason
+                ? () => setPublicShareSessionId(session.id)
+                : undefined,
+            team: shareTeam,
+            onShareAsImage: !slashExportReason ? headerShareAsImage : undefined,
+            exportDisabledReason: slashExportReason,
+            sharingDisabledReason: slashSharingReason,
+          }
+        : undefined;
+
+      const copy = {
+        onCopyMarkdown,
+        onCopyPath: trimmedWorkspacePath
+          ? () =>
+              copyWithToast(
+                trimmedWorkspacePath,
+                t('sessions.workspacePathCopied', 'Session workspace path copied to clipboard')
+              )
+          : undefined,
+        pathUnavailableReason:
+          !readOnlySession && !trimmedWorkspacePath
+            ? t('sessions.copyPathUnavailable', 'Workspace path unavailable')
+            : undefined,
+        onCopyBaseBranch: showBaseBranchContext
+          ? () =>
+              copyWithToast(
+                baseBranch,
+                t('sessions.baseBranchCopied', 'Base branch name copied to clipboard')
+              )
+          : undefined,
+        onCopyUrl: headerCopyUrlAction,
+        onCopyDeepLink: headerCopyDeepLinkAction,
+      };
+
+      const openInIdeOptions =
+        shouldShowOpenInIdeButton && isElectronRendererForPathLaunch
+          ? pathLauncherOptions.map((launcher) => ({
+              id: getPathLauncherId(launcher),
+              label: t('sessions.openInIde', 'Open in {{name}}', { name: launcher.label }),
+              onOpen: () => {
+                void handleSelectPathLauncher(launcher);
+              },
+            }))
+          : undefined;
+      const openIn =
+        (openInIdeOptions && openInIdeOptions.length > 0) || canOpenInFileManager
+          ? {
+              ideOptions: openInIdeOptions,
+              fileManager: canOpenInFileManager
+                ? {
+                    label: openInFileManagerLabel,
+                    onOpen: () => {
+                      void handleOpenInFileManager();
+                    },
+                  }
+                : undefined,
+            }
+          : undefined;
+
+      const openedChildren = openedByRelations?.opened ?? [];
+      const relations =
+        openedByRelations && (openedByRelations.openedBy || openedChildren.length > 0)
+          ? {
+              openedBy: openedByRelations.openedBy
+                ? {
+                    title: openedByRelations.openedBy.title,
+                    onOpen: openedByRelations.openedBy.target
+                      ? () => openedByRelations.onOpenSession(openedByRelations.openedBy!.target!)
+                      : undefined,
+                  }
+                : undefined,
+              opened: openedChildren.map((child) => ({
+                id: child.sessionId,
+                title: child.title,
+                onOpen: child.target ? () => openedByRelations.onOpenSession(child.target!) : undefined,
+              })),
+            }
+          : undefined;
+
       return {
         isArchived: false,
         getStatusGroup: () => resolveSessionStatusGroup(session),
@@ -8565,8 +8823,31 @@ export const SessionChatInterface = memo(
                 title: session.title ?? '',
               })
           : undefined,
+        onOpenInfo: hasSessionInfo ? () => setSessionInfoOpen(true) : undefined,
+        fullWidth: {
+          enabled: conversationWide,
+          onToggle: () => setConversationWide(!conversationWide),
+        },
+        pin: canMutateStatus
+          ? {
+              pinned: session.isPinned === true,
+              onToggle: () =>
+                setSessionPinned(session.id, !(session.isPinned === true)).catch(
+                  reportStatusActionError
+                ),
+            }
+          : undefined,
+        onMarkUnread: !readOnlySession
+          ? () => markSessionUnread(session.id).catch(reportStatusActionError)
+          : undefined,
+        onOpenSearch: headerOpenSearchAction,
+        fork,
+        automation,
+        share,
+        copy,
+        openIn,
+        relations,
         parent,
-        onCopyMarkdown,
         onArchive: !readOnlySession ? headerArchiveAction : undefined,
         onRename: !readOnlySession && headerRenameAction ? () => void headerRenameAction() : undefined,
         aiRename,
@@ -8574,21 +8855,52 @@ export const SessionChatInterface = memo(
       };
     }, [
       autoDeliveryToggle,
+      canOpenInFileManager,
       continuation,
+      conversationWide,
+      copyTextToClipboard,
+      handleOpenInFileManager,
+      handleSelectPathLauncher,
       headerArchiveAction,
       headerCopyConversation,
+      headerCopyDeepLinkAction,
+      headerCopyUrlAction,
+      headerDeleteAction,
+      headerForkAction,
+      headerForkMenuOpen,
+      headerForkWorktreeAvailability,
+      headerIsForking,
+      headerOpenSearchAction,
       headerRenameAction,
       headerRestoreAction,
-      headerSharing?.access,
+      headerShareAsImage,
+      headerShareWithTeam,
+      headerSharing,
+      isElectronRendererForPathLaunch,
+      latestPr,
+      markSessionUnread,
       moveToFocusWithConfirmation,
+      openInFileManagerLabel,
       openParentPickerForSlash,
+      openedByRelations,
+      ownerMenuState,
+      pathLauncherOptions,
+      publicShareWorkspaceId,
+      recoverCapacitySupported,
+      resolvedLocalProjectMeta?.rootPath,
       runtime,
       session,
       sessionMachine,
       sessionMachineOnlineStatus,
+      sessionWorkspacePath,
+      setConversationWide,
       setSessionParentConversation,
+      setSessionPinned,
       settleSessionWithConfirmation,
+      shouldShowOpenInIdeButton,
       slashExportReason,
+      slashRpcReason,
+      slashSharingReason,
       snoozeSessionWithConfirmation,
       statusViewWritable,
       t,
@@ -8603,6 +8915,8 @@ export const SessionChatInterface = memo(
     const headerMenuNode = (
       <SessionHeaderMenu
         key={`${workspaceId}:${session.id}`}
+        infoOpen={sessionInfoOpen}
+        onInfoOpenChange={setSessionInfoOpen}
         onOpenPublicShare={
           publicShareWorkspaceId ? () => setPublicShareSessionId(session.id) : undefined
         }
@@ -8616,22 +8930,7 @@ export const SessionChatInterface = memo(
               unavailable={continuation.settingsUnavailable}
               capabilities={{
                 recoverCapacity: {
-                  supported:
-                    continuation.value.recoverCapacity ||
-                    session.agentType === 'codex' ||
-                    Boolean(
-                      session.agentConfigId &&
-                      committedSessionAgentConfig &&
-                      sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits
-                        ?.query === true &&
-                      canShowSubscriptionRateLimits({
-                        cliType: session.cliType,
-                        agentType: session.agentType,
-                        config: committedSessionAgentConfig,
-                        capability:
-                          sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
-                      })
-                    ),
+                  supported: recoverCapacitySupported,
                   reason: t(
                     'sessions.continuation.quotaUnavailable',
                     'Quota recovery support could not be confirmed for this provider.'
@@ -8650,44 +8949,16 @@ export const SessionChatInterface = memo(
         workspacePath={sessionWorkspacePath}
         machineName={sessionMachine?.name}
         onCopyConversationHistory={headerCopyConversation}
-        onCopyUrl={() => {
-          void (toolbarActions
-            ? toolbarActions.onCopyUrl('https')
-            : handleCopySessionLink('https'));
-        }}
-        onCopyDeepLink={() =>
-          toolbarActions ? toolbarActions.onCopyUrl('deeplink') : handleCopySessionLink('deeplink')
-        }
+        onCopyUrl={headerCopyUrlAction}
+        onCopyDeepLink={headerCopyDeepLinkAction}
         sharing={headerSharing}
         onShareWithTeam={headerShareWithTeam}
         onShareAsImage={headerShareAsImage}
-        onOpenSearch={
-          toolbarActions
-            ? toolbarActions.onOpenSearch
-            : hideMessageArea
-              ? onOpenSearchExternal
-              : openSearch
-        }
-        onFork={
-          toolbarActions
-            ? hasAgentSwitchedAfterLastCompletedAssistant
-              ? undefined
-              : toolbarActions.onForkSession
-            : canForkFromMenu
-              ? handleForkFromMenu
-              : undefined
-        }
-        isForking={
-          toolbarActions
-            ? toolbarActions.forkingAssistantMessageId != null
-            : forkingAssistantMessageId != null
-        }
-        forkWorktreeAvailability={
-          toolbarActions ? toolbarActions.forkWorktreeAvailability : forkWorktreeAvailability
-        }
-        onForkMenuOpen={
-          toolbarActions ? toolbarActions.onForkWorktreeMenuOpen : onForkWorktreeMenuOpen
-        }
+        onOpenSearch={headerOpenSearchAction}
+        onFork={headerForkAction}
+        isForking={headerIsForking}
+        forkWorktreeAvailability={headerForkWorktreeAvailability}
+        onForkMenuOpen={headerForkMenuOpen}
         onRename={
           toolbarActions
             ? toolbarActions.onRequestRename

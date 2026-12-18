@@ -17,25 +17,39 @@ import {
   Clock,
   Cloud,
   Copy,
+  CornerLeftUp,
+  Ellipsis,
   Folder,
+  FolderOpen,
   Gauge,
   GitBranch,
   GitBranchPlus,
+  GitFork,
+  Image,
+  Info,
   Lightbulb,
+  Link,
+  Mail,
   Monitor,
   Moon,
+  MoveHorizontal,
   Paperclip,
   Pencil,
+  Pin,
+  PinOff,
   Play,
   Plug,
   Power,
   RefreshCw,
   Rocket,
   ScrollText,
+  Search,
+  Share2,
   Shield,
   SlidersHorizontal,
   Sparkles,
   Terminal,
+  Trash2,
   Unlink,
   User,
   Wand2,
@@ -47,7 +61,7 @@ import type { AcpCommandSummary, LodyMachinePresenceResources } from '@lody/shar
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { corner, space } from '@lody/ui/tokens/scales.stylex';
-import { themeColors } from '@/style/theme-colors.stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import {
   AgentQuotaHoverCard,
@@ -466,6 +480,20 @@ function renderItemIcon(item: SlashHubMenuItem): React.ReactNode {
     command: <Terminal {...iconProps} />,
     refresh: <RefreshCw {...iconProps} />,
     config: <SlidersHorizontal {...iconProps} />,
+    actions: <Ellipsis {...iconProps} />,
+    info: <Info {...iconProps} />,
+    'full-width': <MoveHorizontal {...iconProps} />,
+    pin: <Pin {...iconProps} />,
+    unpin: <PinOff {...iconProps} />,
+    unread: <Mail {...iconProps} />,
+    search: <Search {...iconProps} />,
+    fork: <GitFork {...iconProps} />,
+    share: <Share2 {...iconProps} />,
+    image: <Image {...iconProps} />,
+    link: <Link {...iconProps} />,
+    'external-open': <FolderOpen {...iconProps} />,
+    relation: <CornerLeftUp {...iconProps} />,
+    trash: <Trash2 {...iconProps} />,
     settle: <CheckCircle2 {...iconProps} />,
     focus: <ArrowUpCircle {...iconProps} />,
     snooze: <AlarmClock {...iconProps} />,
@@ -797,15 +825,26 @@ export const DesktopSlashCommandHub = React.forwardRef<
     [onPromptChange]
   );
 
+  const parentScopeRef = React.useRef<SlashHubScope | null>(null);
+
   const enterScope = React.useCallback(
     (scope: SlashHubScope) => {
       if (!triggerMatch) return;
+      parentScopeRef.current = effectiveScope;
       if (scope === 'whats-new' && whatsNewUnread) {
         markWhatsNewSeen();
         setWhatsNewUnread(false);
       }
       if (scope === 'usage') {
         void controller.usage?.onRefresh?.();
+      }
+      if (
+        scope === 'fork' &&
+        controller.surface === 'session' &&
+        controller.sessionActions &&
+        !controller.sessionActions.isArchived
+      ) {
+        controller.sessionActions.fork?.onPrepare?.();
       }
       setActiveScope(scope);
       const token = getScopeSlashToken(scope);
@@ -817,7 +856,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       );
       applyRewrite(nextValue, nextCaret);
     },
-    [applyRewrite, controller.usage, promptValue, triggerMatch, whatsNewUnread]
+    [applyRewrite, controller, effectiveScope, promptValue, triggerMatch, whatsNewUnread]
   );
 
   const view = React.useMemo(
@@ -1007,6 +1046,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
       const isConfigMutation = Boolean(item.isConfigMutation);
       const keepOpenOnEnter =
+        item.kind === 'toggle' ||
         item.kind === 'action' ||
         item.kind === 'option' ||
         item.kind === 'mcp-server' ||
@@ -1093,12 +1133,20 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const navigateBackToRoot = React.useCallback(() => {
     if (!triggerMatch || effectiveScope === null) return false;
-    setActiveScope(null);
+    const parentScope =
+      parentScopeRef.current && parentScopeRef.current !== effectiveScope
+        ? parentScopeRef.current
+        : null;
+    parentScopeRef.current = null;
+    setActiveScope(parentScope);
+    const replacement = parentScope
+      ? `${triggerMatch.trigger}${getScopeSlashToken(parentScope)} `
+      : triggerMatch.trigger;
     const { nextValue, nextCaret } = replaceSlashTriggerSpan(
       promptValue,
       triggerMatch.triggerIndex,
       triggerMatch.replaceEnd,
-      triggerMatch.trigger
+      replacement
     );
     applyRewrite(nextValue, nextCaret);
     return true;

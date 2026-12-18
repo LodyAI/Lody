@@ -8,6 +8,7 @@ import type {
   StatusViewTier,
 } from '@lody/shared';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
+import type { SessionForkDestination } from '@/components/sessions/session-fork-destination-menu';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
 import type { CloudMachineDisplayInfo, CloudMachineDisplayState } from '@/lib/cloud-machines';
@@ -100,11 +101,29 @@ export type SlashHubSessionParentAction = {
   onDetach?: () => void | Promise<void>;
 };
 
+export type SlashHubSessionForkOption = {
+  id: SessionForkDestination;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+  status?: string;
+};
+
+export type SlashHubSessionAutomationItem = {
+  key: 'recoverCapacity' | 'archiveAfterMerge' | 'compactWhenIdle';
+  label: string;
+  description: string;
+  enabled: boolean;
+  disabledReason?: string;
+  onToggle: (next: boolean) => void;
+};
+
 export type SlashHubSessionActions =
   | {
       isArchived: true;
       onCopyMarkdown?: () => void | Promise<void>;
       onUnarchive?: () => void | Promise<void>;
+      onDelete?: () => void | Promise<void>;
     }
   | {
       isArchived: false;
@@ -113,8 +132,56 @@ export type SlashHubSessionActions =
       onMoveToFocus?: () => void | Promise<void>;
       onSnooze?: (snoozedUntil: number) => void | Promise<void>;
       onOpenCustomSnooze?: () => void;
+      onOpenInfo?: () => void;
+      fullWidth?: {
+        enabled: boolean;
+        onToggle: () => void;
+      };
+      pin?: {
+        pinned: boolean;
+        onToggle: () => void | Promise<void>;
+      };
+      onMarkUnread?: () => void | Promise<void>;
+      onOpenSearch?: () => void | Promise<void>;
+      fork?: {
+        isForking: boolean;
+        options: ReadonlyArray<SlashHubSessionForkOption>;
+        onPrepare?: () => void;
+        onFork: (destination: SessionForkDestination) => void | Promise<void>;
+      };
+      automation?: {
+        disabled: boolean;
+        unavailable: boolean;
+        items: ReadonlyArray<SlashHubSessionAutomationItem>;
+      };
+      share?: {
+        onPublicLink?: () => void;
+        team?: {
+          label: string;
+          disabled: boolean;
+          onShare: () => void | Promise<void>;
+        };
+        onShareAsImage?: () => void;
+        exportDisabledReason?: string;
+        sharingDisabledReason?: string;
+      };
+      copy?: {
+        onCopyMarkdown?: () => void | Promise<void>;
+        onCopyPath?: () => void;
+        pathUnavailableReason?: string;
+        onCopyBaseBranch?: () => void;
+        onCopyUrl?: () => void | Promise<void>;
+        onCopyDeepLink?: () => void | Promise<void>;
+      };
+      openIn?: {
+        ideOptions?: ReadonlyArray<{ id: string; label: string; onOpen: () => void }>;
+        fileManager?: { label: string; onOpen: () => void };
+      };
+      relations?: {
+        openedBy?: { title: string; onOpen?: () => void };
+        opened?: ReadonlyArray<{ id: string; title: string; onOpen?: () => void }>;
+      };
       parent?: SlashHubSessionParentAction;
-      onCopyMarkdown?: () => void | Promise<void>;
       onArchive?: () => void | Promise<void>;
       onRename?: () => void;
       aiRename?: SlashHubAiRenameAction;

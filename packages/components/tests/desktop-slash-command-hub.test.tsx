@@ -377,7 +377,7 @@ describe('slash-hub-items view & gating rules', () => {
       t: testI18n.t,
     });
 
-  it('deprioritizes Agent Role in existing sessions below core config and frequent session actions', () => {
+  it('groups session actions under Conversation actions in root and deprioritizes Agent Role', () => {
     const sessionController = createSessionController({
       reasoning: {
         configId: 'thought_level',
@@ -399,7 +399,7 @@ describe('slash-hub-items view & gating rules', () => {
         getStatusGroup: () => 'focus',
         onSettle: vi.fn(),
         onSnooze: vi.fn(),
-        onCopyMarkdown: vi.fn(),
+        copy: { onCopyMarkdown: vi.fn() },
         onArchive: vi.fn(),
         onRename: vi.fn(),
       },
@@ -411,6 +411,9 @@ describe('slash-hub-items view & gating rules', () => {
     const sessionIds = resolveView(sessionController, '').items.map((item) => item.id);
     const roleIdx = sessionIds.indexOf('cat:role');
     expect(sessionIds[0]).toBe('cat:model');
+    expect(sessionIds).not.toContain('action:session-settle');
+    expect(sessionIds).not.toContain('cat:session-snooze');
+    expect(sessionIds).not.toContain('action:session-archive');
     for (const higherId of [
       'cat:model',
       'cat:reasoning',
@@ -419,15 +422,13 @@ describe('slash-hub-items view & gating rules', () => {
       'cat:mcp',
       'action:attach',
       'toggle:plan',
-      'action:session-settle',
-      'action:session-copy-markdown',
-      'action:session-archive',
+      'cat:session-actions',
     ]) {
       expect(roleIdx).toBeGreaterThan(sessionIds.indexOf(higherId));
     }
   });
 
-  it('gates session actions cleanly across status groups, archive state, auto-delivery, AI rename, and parent detach', () => {
+  it('gates all Conversation actions cleanly and makes them searchable via English, Chinese, and Pinyin', () => {
     const noop = () => {};
     const buildActions = (
       statusGroup: 'focus' | 'later' | 'settled',
@@ -439,8 +440,47 @@ describe('slash-hub-items view & gating rules', () => {
       onMoveToFocus: noop,
       onSnooze: noop,
       onOpenCustomSnooze: noop,
+      onOpenInfo: noop,
+      fullWidth: { enabled: false, onToggle: noop },
+      pin: { pinned: false, onToggle: noop },
+      onMarkUnread: noop,
+      onOpenSearch: noop,
+      fork: {
+        isForking: false,
+        options: [
+          { id: 'shared', label: 'In this workspace' },
+          { id: 'new-worktree', label: 'In new worktree' },
+        ],
+        onFork: noop,
+      },
+      automation: {
+        disabled: false,
+        unavailable: false,
+        items: [
+          {
+            key: 'recoverCapacity',
+            label: 'Continue after capacity recovers',
+            description: 'Retry when rate limit resets',
+            enabled: true,
+            onToggle: noop,
+          },
+        ],
+      },
+      share: {
+        onPublicLink: noop,
+        onShareAsImage: noop,
+      },
+      copy: {
+        onCopyMarkdown: noop,
+        onCopyPath: noop,
+        onCopyUrl: noop,
+        onCopyDeepLink: noop,
+      },
+      openIn: {
+        ideOptions: [{ id: 'cursor', label: 'Open in Cursor', onOpen: noop }],
+        fileManager: { label: 'Open in Finder', onOpen: noop },
+      },
       parent: { onOpenPicker: noop, onDetach: noop },
-      onCopyMarkdown: noop,
       onArchive: noop,
       onRename: noop,
       aiRename: { status: 'available', onGenerate: noop },
@@ -448,15 +488,50 @@ describe('slash-hub-items view & gating rules', () => {
       ...extra,
     });
 
-    const focusRoot = resolveView(
-      createSessionController({ sessionActions: buildActions('focus') }),
-      ''
-    ).items;
-    expect(focusRoot.some((i) => i.id === 'action:session-settle')).toBe(true);
-    expect(focusRoot.some((i) => i.id === 'action:session-focus')).toBe(false);
-    expect(focusRoot.find((i) => i.id === 'action:session-auto-delivery')?.description).toContain(
+    const focusController = createSessionController({ sessionActions: buildActions('focus') });
+    const focusMenu = resolveView(focusController, '', { scope: 'session-actions' }).items;
+    expect(focusMenu.some((i) => i.id === 'action:session-settle')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'action:session-focus')).toBe(false);
+    expect(focusMenu.some((i) => i.id === 'cat:session-snooze')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'action:session-pin')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'action:session-unread')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'action:session-search')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'toggle:session-full-width')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'action:session-info')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'cat:session-fork')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'cat:session-automation')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'cat:session-open')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'cat:session-share')).toBe(true);
+    expect(focusMenu.some((i) => i.id === 'cat:session-copy')).toBe(true);
+    expect(focusMenu.find((i) => i.id === 'action:session-auto-delivery')?.description).toContain(
       'Off'
     );
+
+    const searchCases: Array<[string, string]> = [
+      ['settle', 'action:session-settle'],
+      ['稍后', 'cat:session-snooze'],
+      ['shaohou', 'cat:session-snooze'],
+      ['归档', 'action:session-archive'],
+      ['guidang', 'action:session-archive'],
+      ['置顶', 'action:session-pin'],
+      ['zhiding', 'action:session-pin'],
+      ['宽屏', 'toggle:session-full-width'],
+      ['kuanping', 'toggle:session-full-width'],
+      ['分叉', 'cat:session-fork'],
+      ['fencha', 'cat:session-fork'],
+      ['截图', 'share:image'],
+      ['jietu', 'share:image'],
+      ['fuzhilujing', 'copy:path'],
+      ['访达', 'open:file-manager'],
+      ['搜', 'action:session-search'],
+      ['detach', 'action:session-detach-parent'],
+    ];
+    for (const [query, expectedId] of searchCases) {
+      expect(
+        resolveView(focusController, query).items.some((i) => i.id === expectedId),
+        `query "${query}" should surface "${expectedId}"`
+      ).toBe(true);
+    }
 
     const snoozedController = createSessionController({
       sessionActions: buildActions('later', {
@@ -473,22 +548,16 @@ describe('slash-hub-items view & gating rules', () => {
       'snooze:preset:nextWeek',
       'snooze:custom',
     ]);
-    const snoozedRoot = resolveView(snoozedController, '').items;
-    expect(snoozedRoot.some((i) => i.id === 'action:session-focus')).toBe(true);
-    expect(snoozedRoot.find((i) => i.id === 'action:session-ai-rename')).toMatchObject({
+    const snoozedMenu = resolveView(snoozedController, '', { scope: 'session-actions' }).items;
+    expect(snoozedMenu.some((i) => i.id === 'action:session-focus')).toBe(true);
+    expect(snoozedMenu.find((i) => i.id === 'action:session-ai-rename')).toMatchObject({
       disabled: true,
       description: 'Machine is offline.',
     });
-    expect(snoozedRoot.find((i) => i.id === 'action:session-auto-delivery')).toMatchObject({
+    expect(snoozedMenu.find((i) => i.id === 'action:session-auto-delivery')).toMatchObject({
       disabled: true,
       description: 'Encrypted workspace',
     });
-
-    const detachSearch = resolveView(
-      createSessionController({ sessionActions: buildActions('focus') }),
-      'detach'
-    );
-    expect(detachSearch.items.some((i) => i.id === 'action:session-detach-parent')).toBe(true);
 
     const noDetachSearch = resolveView(
       createSessionController({
@@ -498,16 +567,23 @@ describe('slash-hub-items view & gating rules', () => {
     );
     expect(noDetachSearch.items.some((i) => i.id === 'action:session-detach-parent')).toBe(false);
 
-    const archivedRoot = resolveView(
+    const archivedMenu = resolveView(
       createSessionController({
-        sessionActions: { isArchived: true, onCopyMarkdown: noop, onUnarchive: noop },
+        sessionActions: {
+          isArchived: true,
+          onCopyMarkdown: noop,
+          onUnarchive: noop,
+          onDelete: noop,
+        },
       }),
-      ''
+      '',
+      { scope: 'session-actions' }
     ).items;
-    expect(archivedRoot.some((i) => i.id === 'action:session-unarchive')).toBe(true);
-    expect(archivedRoot.some((i) => i.id === 'action:session-copy-markdown')).toBe(true);
-    expect(archivedRoot.some((i) => i.id === 'action:session-settle')).toBe(false);
-    expect(archivedRoot.some((i) => i.id === 'action:session-rename')).toBe(false);
+    expect(archivedMenu.some((i) => i.id === 'action:session-unarchive')).toBe(true);
+    expect(archivedMenu.some((i) => i.id === 'action:session-copy-markdown')).toBe(true);
+    expect(archivedMenu.some((i) => i.id === 'action:session-delete')).toBe(true);
+    expect(archivedMenu.some((i) => i.id === 'action:session-settle')).toBe(false);
+    expect(archivedMenu.some((i) => i.id === 'action:session-rename')).toBe(false);
   });
 
   it.each<{

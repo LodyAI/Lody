@@ -68,6 +68,20 @@ export type SlashHubItemIcon =
   | 'command'
   | 'refresh'
   | 'config'
+  | 'actions'
+  | 'info'
+  | 'full-width'
+  | 'pin'
+  | 'unpin'
+  | 'unread'
+  | 'search'
+  | 'fork'
+  | 'share'
+  | 'image'
+  | 'link'
+  | 'external-open'
+  | 'relation'
+  | 'trash'
   | 'settle'
   | 'focus'
   | 'snooze'
@@ -139,8 +153,9 @@ export type SlashHubMenuItem =
   | (SlashHubMenuItemBase & {
       kind: 'toggle';
       enabled: boolean;
-      isConfigMutation: true;
-      onExecute: () => void;
+      isConfigMutation?: boolean;
+      keepOpenOnEnter?: boolean;
+      onExecute?: () => void;
     })
   | (SlashHubMenuItemBase & {
       kind: 'action' | 'option' | 'mcp-server' | 'mcp-preset';
@@ -332,15 +347,49 @@ function getPromptCandidates(
   return source.getCandidates(term, 50);
 }
 
+function rankKeywordAliases(keywords: string, rawTerm: string): SlashMatchRank | null {
+  const term = normalizeSlashSearchTerm(rawTerm);
+  if (!term) return null;
+  let best: SlashMatchRank | null = null;
+  for (const token of keywords.toLowerCase().split(/\s+/)) {
+    if (!token) continue;
+    let rank: SlashMatchRank | null = null;
+    if (token === term) {
+      rank = { tier: 1, field: 1, position: 0, gaps: 0, extraLength: 0 };
+    } else if (token.startsWith(term)) {
+      rank = { tier: 2, field: 1, position: 0, gaps: 0, extraLength: token.length - term.length };
+    } else {
+      const idx = token.indexOf(term);
+      if (idx !== -1) {
+        rank = {
+          tier: 3,
+          field: 1,
+          position: idx,
+          gaps: 0,
+          extraLength: token.length - term.length,
+        };
+      }
+    }
+    if (rank && (!best || compareSlashMatchRanks(rank, best) < 0)) {
+      best = rank;
+    }
+  }
+  return best;
+}
+
 function rankMenuItem(item: SlashHubMenuItem, term: string): SlashMatchRank | null {
-  return rankSlashMatch(
+  const base = rankSlashMatch(
     {
       token: item.searchToken,
       name: item.label,
-      description: [item.keywords, item.description].filter(Boolean).join(' '),
+      description: item.description,
     },
     term
   );
+  const keywordRank = item.keywords ? rankKeywordAliases(item.keywords, term) : null;
+  if (!base) return keywordRank;
+  if (!keywordRank) return base;
+  return compareSlashMatchRanks(base, keywordRank) <= 0 ? base : keywordRank;
 }
 
 function filterAndRankItems(
@@ -459,7 +508,7 @@ export function buildCloudMachinePowerItems(
       kind: 'action',
       label: t('slashHub.cloudMachine.wake', 'Wake cloud machine'),
       searchToken: 'wake',
-      keywords: `start boot resume power cloud machine ${machineName}`,
+      keywords: `start boot resume power cloud machine wake 唤醒 启动 开机 huanxing qidong kaiji ${machineName}`,
       description:
         wakeDisabledReason ??
         t('slashHub.cloudMachine.wakeDesc', 'Start {{machine}} now', { machine: machineName }),
@@ -472,7 +521,7 @@ export function buildCloudMachinePowerItems(
       kind: 'action',
       label: t('slashHub.cloudMachine.sleep', 'Sleep cloud machine'),
       searchToken: 'sleep',
-      keywords: `pause suspend sleep power cloud machine ${machineName}`,
+      keywords: `pause suspend sleep power cloud machine 休眠 暂停 挂起 xiumian zanting ${machineName}`,
       description:
         sleepDisabledReason ??
         t('slashHub.cloudMachine.sleepDesc', 'Pause {{machine}} (disk preserved, auto-wakes)', {
@@ -487,7 +536,7 @@ export function buildCloudMachinePowerItems(
       kind: 'action',
       label: t('slashHub.cloudMachine.stop', 'Shut down cloud machine'),
       searchToken: 'shutdown',
-      keywords: `stop shutdown power off halt cloud machine ${machineName}`,
+      keywords: `stop shutdown power off halt cloud machine 关机 停止 关闭 guanji tingzhi ${machineName}`,
       description:
         sleepDisabledReason ??
         t('slashHub.cloudMachine.stopDesc', 'Stop {{machine}} compute instance (disk preserved)', {
@@ -500,7 +549,246 @@ export function buildCloudMachinePowerItems(
   ];
 }
 
-function buildSessionActionRootItems(
+function buildSessionForkItems(
+  actions: Extract<SlashHubSessionActions, { isArchived: false }>
+): SlashHubMenuItem[] {
+  const fork = actions.fork;
+  if (!fork) return [];
+  return fork.options.map((opt) => {
+    const disabled = Boolean(opt.disabled || fork.isForking);
+    return {
+      id: `fork:${opt.id}`,
+      kind: 'action',
+      label: opt.label,
+      searchToken: opt.id,
+      keywords:
+        opt.id === 'new-worktree'
+          ? 'fork worktree branch 分叉 新工作树 派生 fencha worktree'
+          : 'fork workspace current branch 分叉 当前工作区 派生 fencha',
+      description: opt.description,
+      trailingText: opt.status,
+      icon: 'fork',
+      disabled,
+      onExecute: disabled ? undefined : () => void fork.onFork(opt.id),
+    };
+  });
+}
+
+function buildSessionAutomationItems(
+  actions: Extract<SlashHubSessionActions, { isArchived: false }>,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const items: SlashHubMenuItem[] = [];
+  const auto = actions.automation;
+  if (auto) {
+    for (const row of auto.items) {
+      const disabled = Boolean(auto.disabled || auto.unavailable || row.disabledReason);
+      const stateLabel = row.enabled
+        ? t('slashHub.toggle.on', 'On')
+        : t('slashHub.toggle.off', 'Off');
+      const kw =
+        row.key === 'recoverCapacity'
+          ? 'recover capacity quota retry continuation automation 容量恢复 额度恢复 自动重试 自动化 ronglianghuifu zidongchongshi'
+          : row.key === 'archiveAfterMerge'
+            ? 'archive merge pr automation 合并后自动归档 自动归档 自动化 hebingguidang zidongguidang'
+            : 'compact idle context automation 空闲自动压缩 自动压缩 自动化 zidongyasuo kongxianyasuo';
+      items.push({
+        id: `automation:${row.key}`,
+        kind: 'toggle',
+        enabled: row.enabled,
+        label: row.label,
+        searchToken: row.key,
+        keywords: kw,
+        description: row.disabledReason ?? `${stateLabel} · ${row.description}`,
+        icon: 'config',
+        disabled,
+        keepOpenOnEnter: true,
+        onExecute: disabled ? undefined : () => row.onToggle(!row.enabled),
+      });
+    }
+  }
+  if (actions.autoDelivery) {
+    const ad = actions.autoDelivery;
+    const isEnabled = ad.status === 'on' || (ad.status === 'disabled' && ad.enabled);
+    const stateLabel = isEnabled ? t('slashHub.toggle.on', 'On') : t('slashHub.toggle.off', 'Off');
+    items.push({
+      id: 'action:session-auto-delivery',
+      kind: 'action',
+      label: t('sessions.autoDelivery.title', 'Auto delivery'),
+      searchToken: 'auto-delivery',
+      keywords:
+        'autodeliver auto delivery ci merge pr automation 自动交付 自动合并 自动化 zidongjiaofu zidonghebing jiaofu',
+      description:
+        ad.status === 'disabled'
+          ? ad.reason ?? t('slashHub.session.autoDeliveryUnavailable', 'Unavailable')
+          : ad.status === 'on'
+            ? `${stateLabel} · ${t('slashHub.session.autoDeliveryDisableDesc', 'Turn off auto delivery')}`
+            : `${stateLabel} · ${t('slashHub.session.autoDeliveryStartDesc', 'Fix CI, resolve conflicts & merge')}`,
+      icon: 'auto-delivery',
+      disabled: ad.status === 'disabled',
+      onExecute:
+        ad.status === 'disabled'
+          ? undefined
+          : ad.status === 'on'
+            ? () => void ad.onDisable()
+            : ad.onStart,
+    });
+  }
+  return items;
+}
+
+function buildSessionShareItems(
+  actions: Extract<SlashHubSessionActions, { isArchived: false }>,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const share = actions.share;
+  if (!share) return [];
+  const items: SlashHubMenuItem[] = [];
+  if (share.onPublicLink && !share.sharingDisabledReason) {
+    items.push({
+      id: 'share:public-link',
+      kind: 'action',
+      label: t('sessions.share.publicLink', 'Public link…'),
+      searchToken: 'public-link',
+      keywords: 'share public link web 公开链接 分享链接 分享 gongkailianjie fenxiang',
+      icon: 'link',
+      onExecute: share.onPublicLink,
+    });
+  }
+  if (share.team && !share.sharingDisabledReason) {
+    items.push({
+      id: 'share:team',
+      kind: 'action',
+      label: share.team.label,
+      searchToken: 'share-team',
+      keywords: 'share team workspace 分享给团队 团队分享 分享 tuanduifenxiang fenxiang',
+      icon: 'share',
+      disabled: share.team.disabled,
+      onExecute: share.team.disabled ? undefined : () => void share.team?.onShare(),
+    });
+  }
+  if (share.onShareAsImage || share.exportDisabledReason) {
+    const disabled = Boolean(share.exportDisabledReason || !share.onShareAsImage);
+    items.push({
+      id: 'share:image',
+      kind: 'action',
+      label: t('sessions.shareAsImage', 'Share as image…'),
+      searchToken: 'share-image',
+      keywords:
+        'share image screenshot png export 分享图片 生成图片 截图 分享 fenxiangtupian shengchengtupian jietu',
+      description: share.exportDisabledReason,
+      icon: 'image',
+      disabled,
+      onExecute: disabled ? undefined : share.onShareAsImage,
+    });
+  }
+  return items;
+}
+
+function buildSessionCopyItems(
+  actions: Extract<SlashHubSessionActions, { isArchived: false }>,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const copy = actions.copy;
+  if (!copy) return [];
+  const items: SlashHubMenuItem[] = [];
+  if (copy.onCopyMarkdown) {
+    items.push({
+      id: 'action:session-copy-markdown',
+      kind: 'action',
+      label: t('slashHub.session.copyMarkdown', 'Copy as Markdown'),
+      searchToken: 'copy-markdown',
+      keywords:
+        'copy markdown export transcript history md 复制 导出 记录 fuzhi daochu fuzhimarkdown',
+      description: t('slashHub.session.copyMarkdownDesc', 'Copy conversation history as Markdown'),
+      icon: 'copy',
+      onExecute: () => void copy.onCopyMarkdown?.(),
+    });
+  }
+  if (copy.onCopyPath || copy.pathUnavailableReason) {
+    const disabled = !copy.onCopyPath;
+    items.push({
+      id: 'copy:path',
+      kind: 'action',
+      label: t('sessions.copyPath', 'Copy path'),
+      searchToken: 'copy-path',
+      keywords: 'copy path workspace directory folder 复制路径 工作区路径 目录 fuzhilujing lujing',
+      description: copy.pathUnavailableReason,
+      icon: 'project',
+      disabled,
+      onExecute: copy.onCopyPath,
+    });
+  }
+  if (copy.onCopyBaseBranch) {
+    items.push({
+      id: 'copy:base-branch',
+      kind: 'action',
+      label: t('sessions.copyBaseBranch', 'Copy base branch'),
+      searchToken: 'copy-base-branch',
+      keywords: 'copy base branch git 复制分支 基准分支 fuzhifenzhi fenzhi',
+      icon: 'branch',
+      onExecute: copy.onCopyBaseBranch,
+    });
+  }
+  if (copy.onCopyUrl) {
+    items.push({
+      id: 'copy:url',
+      kind: 'action',
+      label: t('sessions.copyUrl', 'Copy URL'),
+      searchToken: 'copy-url',
+      keywords: 'copy url link 复制链接 网址 fuzhilianjie lianjie',
+      icon: 'link',
+      onExecute: () => void copy.onCopyUrl?.(),
+    });
+  }
+  if (copy.onCopyDeepLink) {
+    items.push({
+      id: 'copy:deeplink',
+      kind: 'action',
+      label: t('sessions.copyDeepLink', 'Copy deeplink'),
+      searchToken: 'copy-deeplink',
+      keywords: 'copy deeplink deep link lody 复制深度链接 深度链接 shendulianjie fuzhishendulianjie',
+      icon: 'link',
+      onExecute: () => void copy.onCopyDeepLink?.(),
+    });
+  }
+  return items;
+}
+
+function buildSessionOpenInItems(
+  actions: Extract<SlashHubSessionActions, { isArchived: false }>
+): SlashHubMenuItem[] {
+  const openIn = actions.openIn;
+  if (!openIn) return [];
+  const items: SlashHubMenuItem[] = [];
+  for (const ide of openIn.ideOptions ?? []) {
+    items.push({
+      id: `open:ide:${ide.id}`,
+      kind: 'action',
+      label: ide.label,
+      searchToken: `open-${ide.id}`,
+      keywords: `open ide editor vscode cursor zed 打开 编辑器 dakai bianjiqi ${ide.label}`,
+      icon: 'external-open',
+      onExecute: ide.onOpen,
+    });
+  }
+  if (openIn.fileManager) {
+    const fm = openIn.fileManager;
+    items.push({
+      id: 'open:file-manager',
+      kind: 'action',
+      label: fm.label,
+      searchToken: 'open-folder',
+      keywords:
+        'open folder finder explorer reveal directory 打开文件夹 访达 资源管理器 目录 dakaiwenjianjia fangda mulu',
+      icon: 'external-open',
+      onExecute: fm.onOpen,
+    });
+  }
+  return items;
+}
+
+function buildSessionActionsMenuItems(
   actions: SlashHubSessionActions,
   t: TFunction
 ): SlashHubMenuItem[] {
@@ -513,7 +801,7 @@ function buildSessionActionRootItems(
         kind: 'action',
         label: t('slashHub.session.copyMarkdown', 'Copy as Markdown'),
         searchToken: 'copy-markdown',
-        keywords: 'copy markdown export transcript history md',
+        keywords: 'copy markdown export transcript history md 复制 导出 fuzhi daochu',
         description: t('slashHub.session.copyMarkdownDesc', 'Copy conversation history as Markdown'),
         icon: 'copy',
         onExecute: () => void actions.onCopyMarkdown?.(),
@@ -525,10 +813,25 @@ function buildSessionActionRootItems(
         kind: 'action',
         label: t('slashHub.session.unarchive', 'Unarchive conversation'),
         searchToken: 'unarchive',
-        keywords: 'unarchive restore conversation',
+        keywords: 'unarchive restore conversation 取消归档 恢复对话 quxiaoguidang huifu',
         description: t('slashHub.session.unarchiveDesc', 'Restore this conversation from Archive'),
         icon: 'unarchive',
         onExecute: () => void actions.onUnarchive?.(),
+      });
+    }
+    if (actions.onDelete) {
+      items.push({
+        id: 'action:session-delete',
+        kind: 'action',
+        label: t('archive.delete', 'Delete permanently'),
+        searchToken: 'delete',
+        keywords: 'delete remove permanently 永久删除 删除 shanchu yongjiushanchu',
+        description: t(
+          'slashHub.session.deleteDesc',
+          'Permanently delete this archived conversation'
+        ),
+        icon: 'trash',
+        onExecute: () => void actions.onDelete?.(),
       });
     }
     return items;
@@ -547,7 +850,7 @@ function buildSessionActionRootItems(
       kind: 'action',
       label: t('slashHub.session.settle', 'Settle conversation'),
       searchToken: 'settle',
-      keywords: 'done complete finish unsettle status',
+      keywords: 'done complete finish status 完成 结束 移出焦点 结算 wancheng jieshu settle',
       description: t('slashHub.session.settleDesc', 'Move this conversation out of Focus'),
       icon: 'settle',
       onExecute: () => void actions.onSettle?.(),
@@ -560,7 +863,8 @@ function buildSessionActionRootItems(
       kind: 'action',
       label: t('slashHub.session.moveToFocus', 'Move to Focus'),
       searchToken: 'focus',
-      keywords: 'unsettle unsnooze focus return active status',
+      keywords:
+        'unsettle unsnooze focus return active status 焦点 回到焦点 取消稍后 取消完成 jiaodian quxiaoshaohou',
       description:
         statusGroup === 'later'
           ? t('slashHub.session.cancelSnoozeDesc', 'Cancel snooze and return to Focus')
@@ -576,7 +880,7 @@ function buildSessionActionRootItems(
       kind: 'scope',
       label: t('slashHub.session.snooze', 'Snooze'),
       searchToken: 'snooze',
-      keywords: 'later defer remind tomorrow timer',
+      keywords: 'later defer remind tomorrow timer 稍后 推迟 提醒 延后 shaohou tuichi tixing',
       description:
         statusGroup === 'later'
           ? t('slashHub.session.snoozeActiveDesc', 'Snoozed · change duration or cancel')
@@ -592,10 +896,131 @@ function buildSessionActionRootItems(
       kind: 'scope',
       label: t('sessions.status.change', 'Change status'),
       searchToken: 'status',
-      keywords: 'focus later snooze settled state',
+      keywords: 'focus later snooze settled state 状态 修改状态 切换状态 zhuangtai xiugaizhuangtai',
       description: formatStatusGroupLabel(statusGroup, t),
       icon: 'status',
       targetScope: 'status',
+    });
+  }
+
+  if (actions.pin) {
+    const pin = actions.pin;
+    items.push({
+      id: 'action:session-pin',
+      kind: 'action',
+      label: pin.pinned
+        ? t('sessions.contextMenu.unpin', 'Unpin Session')
+        : t('sessions.contextMenu.pin', 'Pin Session'),
+      searchToken: pin.pinned ? 'unpin' : 'pin',
+      keywords: 'pin unpin top 置顶 取消置顶 zhiding quxiaozhiding',
+      description: pin.pinned
+        ? t('slashHub.session.unpinDesc', 'Remove this conversation from Pinned')
+        : t('slashHub.session.pinDesc', 'Keep this conversation at the top'),
+      icon: pin.pinned ? 'unpin' : 'pin',
+      onExecute: () => void pin.onToggle(),
+    });
+  }
+
+  if (actions.onMarkUnread) {
+    items.push({
+      id: 'action:session-unread',
+      kind: 'action',
+      label: t('sessions.contextMenu.markUnread', 'Mark as unread'),
+      searchToken: 'unread',
+      keywords: 'unread mark read 标为未读 未读 weidu biaoweiweidu',
+      description: t('slashHub.session.markUnreadDesc', 'Mark this conversation as unread'),
+      icon: 'unread',
+      onExecute: () => void actions.onMarkUnread?.(),
+    });
+  }
+
+  if (actions.onRename) {
+    items.push({
+      id: 'action:session-rename',
+      kind: 'action',
+      label: t('sidebar.renameChat.title', 'Rename Chat'),
+      searchToken: 'rename',
+      keywords: 'title edit name rename conversation 重命名 改名 标题 chongmingming gaiming biaoti',
+      description: t('slashHub.session.renameDesc', 'Edit conversation title'),
+      icon: 'rename',
+      onExecute: actions.onRename,
+    });
+  }
+
+  if (actions.aiRename) {
+    const aiRename = actions.aiRename;
+    items.push({
+      id: 'action:session-ai-rename',
+      kind: 'action',
+      label: t('slashHub.session.aiRename', 'Auto-rename with AI'),
+      searchToken: 'ai-rename',
+      keywords:
+        'auto rename generate title ai agent smart 自动重命名 生成标题 智能命名 zidongchongmingming shengchengbiaoti',
+      description:
+        aiRename.status === 'unavailable'
+          ? aiRename.reason
+          : t('slashHub.session.aiRenameDesc', 'Let the agent generate a title for this conversation'),
+      icon: 'ai-rename',
+      disabled: aiRename.status === 'unavailable',
+      onExecute: aiRename.status === 'available' ? () => void aiRename.onGenerate() : undefined,
+    });
+  }
+
+  if (actions.onOpenSearch) {
+    items.push({
+      id: 'action:session-search',
+      kind: 'action',
+      label: t('sessions.findInConversation', 'Find in session'),
+      searchToken: 'find',
+      keywords: 'find search ctrl+f 搜索 查找 会话内搜索 sousuo chazhao',
+      description: t('slashHub.session.findDesc', 'Search messages in this conversation'),
+      icon: 'search',
+      onExecute: () => void actions.onOpenSearch?.(),
+    });
+  }
+
+  if (actions.fullWidth) {
+    const fw = actions.fullWidth;
+    const stateLabel = fw.enabled
+      ? t('slashHub.toggle.on', 'On')
+      : t('slashHub.toggle.off', 'Off');
+    items.push({
+      id: 'toggle:session-full-width',
+      kind: 'toggle',
+      enabled: fw.enabled,
+      label: t('sessions.fullWidth', 'Full width'),
+      searchToken: 'full-width',
+      keywords: 'full width wide layout 宽屏 全宽 宽屏模式 kuanping quankuan',
+      description: `${stateLabel} · ${t('slashHub.session.fullWidthDesc', 'Toggle wide conversation layout')}`,
+      icon: 'full-width',
+      keepOpenOnEnter: true,
+      onExecute: fw.onToggle,
+    });
+  }
+
+  if (actions.onOpenInfo) {
+    items.push({
+      id: 'action:session-info',
+      kind: 'action',
+      label: t('sessions.info.menu', 'Session info…'),
+      searchToken: 'info',
+      keywords: 'info details metadata 会话信息 详情 信息 xinxi xiangqing huihuaxinxi',
+      description: t('slashHub.session.infoDesc', 'View repository, branch, machine & access'),
+      icon: 'info',
+      onExecute: actions.onOpenInfo,
+    });
+  }
+
+  if (actions.fork && actions.fork.options.length > 0) {
+    items.push({
+      id: 'cat:session-fork',
+      kind: 'scope',
+      label: t('sessions.forkSession', 'Fork session'),
+      searchToken: 'fork',
+      keywords: 'fork branch worktree clone 分叉 派生 复制会话 fencha paisheng',
+      description: t('slashHub.session.forkDesc', 'Branch this conversation into a new session'),
+      icon: 'fork',
+      targetScope: 'fork',
     });
   }
 
@@ -608,7 +1033,8 @@ function buildSessionActionRootItems(
       kind: 'action',
       label: t('sessions.autoDelivery.title', 'Auto delivery'),
       searchToken: 'auto-delivery',
-      keywords: 'autodeliver ci merge pr automation',
+      keywords:
+        'autodeliver auto delivery ci merge pr automation 自动交付 自动合并 自动化 zidongjiaofu zidonghebing jiaofu',
       description:
         ad.status === 'disabled'
           ? ad.reason ?? t('slashHub.session.autoDeliveryUnavailable', 'Unavailable')
@@ -626,47 +1052,20 @@ function buildSessionActionRootItems(
     });
   }
 
-  if (actions.onCopyMarkdown) {
+  if (actions.automation && actions.automation.items.length > 0) {
     items.push({
-      id: 'action:session-copy-markdown',
-      kind: 'action',
-      label: t('slashHub.session.copyMarkdown', 'Copy as Markdown'),
-      searchToken: 'copy-markdown',
-      keywords: 'copy markdown export transcript history md',
-      description: t('slashHub.session.copyMarkdownDesc', 'Copy conversation history as Markdown'),
-      icon: 'copy',
-      onExecute: () => void actions.onCopyMarkdown?.(),
-    });
-  }
-
-  if (actions.onRename) {
-    items.push({
-      id: 'action:session-rename',
-      kind: 'action',
-      label: t('sidebar.renameChat.title', 'Rename Chat'),
-      searchToken: 'rename',
-      keywords: 'title edit name rename conversation',
-      description: t('slashHub.session.renameDesc', 'Edit conversation title'),
-      icon: 'rename',
-      onExecute: actions.onRename,
-    });
-  }
-
-  if (actions.aiRename) {
-    const aiRename = actions.aiRename;
-    items.push({
-      id: 'action:session-ai-rename',
-      kind: 'action',
-      label: t('slashHub.session.aiRename', 'Auto-rename with AI'),
-      searchToken: 'ai-rename',
-      keywords: 'auto rename generate title ai agent smart',
-      description:
-        aiRename.status === 'unavailable'
-          ? aiRename.reason
-          : t('slashHub.session.aiRenameDesc', 'Let the agent generate a title for this conversation'),
-      icon: 'ai-rename',
-      disabled: aiRename.status === 'unavailable',
-      onExecute: aiRename.status === 'available' ? () => void aiRename.onGenerate() : undefined,
+      id: 'cat:session-automation',
+      kind: 'scope',
+      label: t('sessions.continuation.tweaks.title', '自动化设置'),
+      searchToken: 'automation',
+      keywords:
+        'automation continuation tweaks recover capacity idle compact 自动化设置 自动化 自动续跑 容量恢复 zidonghuashezhi zidonghua',
+      description: t(
+        'slashHub.session.automationDesc',
+        'Per-conversation continuation & idle settings'
+      ),
+      icon: 'config',
+      targetScope: 'automation',
     });
   }
 
@@ -678,12 +1077,102 @@ function buildSessionActionRootItems(
         ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
         : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
       searchToken: 'parent',
-      keywords: 'parent relation reparent attach hierarchy',
+      keywords:
+        'parent relation reparent attach hierarchy 父对话 修改父对话 设置父对话 fuduihua xiugaifuduihua',
       description: actions.parent.onDetach
         ? t('slashHub.session.parentChangeDesc', 'Change or detach logical parent conversation')
         : t('slashHub.session.parentSetDesc', 'Attach under a parent conversation'),
       icon: 'parent',
       onExecute: actions.parent.onOpenPicker,
+    });
+    if (actions.parent.onDetach) {
+      const onDetach = actions.parent.onDetach;
+      items.push({
+        id: 'action:session-detach-parent',
+        kind: 'action',
+        label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
+        searchToken: 'detach',
+        keywords:
+          'unlink parent detach standalone 解除父对话 独立对话 取消关联 jiechufuduihua duli',
+        description: t('slashHub.session.detachParentDesc', 'Remove parent conversation link'),
+        icon: 'unlink',
+        onExecute: () => void onDetach(),
+      });
+    }
+  }
+
+  if (actions.relations?.openedBy) {
+    const openedBy = actions.relations.openedBy;
+    items.push({
+      id: 'relation:opened-by',
+      kind: 'action',
+      label: t('slashHub.session.openedBy', 'Opened by {{title}}', { title: openedBy.title }),
+      searchToken: 'opened-by',
+      keywords: `opened by parent related source 来源对话 关联对话 laiyuanduihua guanlianduihua ${openedBy.title}`,
+      icon: 'relation',
+      disabled: !openedBy.onOpen,
+      onExecute: openedBy.onOpen,
+    });
+  }
+
+  for (const child of actions.relations?.opened ?? []) {
+    items.push({
+      id: `relation:opened:${child.id}`,
+      kind: 'action',
+      label: t('slashHub.session.openedSession', 'Opened {{title}}', { title: child.title }),
+      searchToken: 'opened-session',
+      keywords: `opened child related 子对话 关联对话 ziduihua guanlianduihua ${child.title}`,
+      icon: 'relation',
+      disabled: !child.onOpen,
+      onExecute: child.onOpen,
+    });
+  }
+
+  const openInItems = buildSessionOpenInItems(actions);
+  if (openInItems.length > 0) {
+    items.push({
+      id: 'cat:session-open',
+      kind: 'scope',
+      label: t('slashHub.session.openIn', 'Open in…'),
+      searchToken: 'open',
+      keywords:
+        'open ide editor finder explorer folder vscode cursor 打开 编辑器 访达 目录 dakai bianjiqi fangda',
+      description: t(
+        'slashHub.session.openInDesc',
+        'Open workspace in an editor or file manager'
+      ),
+      icon: 'external-open',
+      targetScope: 'open',
+    });
+  }
+
+  const shareItems = buildSessionShareItems(actions, t);
+  if (shareItems.length > 0) {
+    items.push({
+      id: 'cat:session-share',
+      kind: 'scope',
+      label: t('sharing.manager.title', 'Share'),
+      searchToken: 'share',
+      keywords:
+        'share public link team image export 分享 公开链接 团队分享 图片 fenxiang gongkailianjie tupian',
+      description: t('slashHub.session.shareDesc', 'Public link, team access & image export'),
+      icon: 'share',
+      targetScope: 'share',
+    });
+  }
+
+  const copyItems = buildSessionCopyItems(actions, t);
+  if (copyItems.length > 0) {
+    items.push({
+      id: 'cat:session-copy',
+      kind: 'scope',
+      label: t('sessions.copy', 'Copy'),
+      searchToken: 'copy',
+      keywords:
+        'copy markdown path branch url deeplink 复制 路径 链接 分支 fuzhi lujing lianjie markdown',
+      description: t('slashHub.session.copyDesc', 'Markdown, path, branch, URL & deeplink'),
+      icon: 'copy',
+      targetScope: 'copy',
     });
   }
 
@@ -693,7 +1182,7 @@ function buildSessionActionRootItems(
       kind: 'action',
       label: t('slashHub.session.archive', 'Archive conversation'),
       searchToken: 'archive',
-      keywords: 'archive hide close conversation',
+      keywords: 'archive hide close conversation 归档 归档对话 guidang',
       description: t('slashHub.session.archiveDesc', 'Move this conversation to Archive'),
       icon: 'archive',
       onExecute: () => void actions.onArchive?.(),
@@ -701,6 +1190,29 @@ function buildSessionActionRootItems(
   }
 
   return items;
+}
+
+function buildSearchableSessionActionItems(
+  actions: SlashHubSessionActions,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const menuItems = buildSessionActionsMenuItems(actions, t);
+  if (actions.isArchived) return menuItems;
+  const seen = new Set(menuItems.map((item) => item.id));
+  const extra: SlashHubMenuItem[] = [
+    ...buildSessionForkItems(actions),
+    ...buildSessionAutomationItems(actions, t),
+    ...buildSessionShareItems(actions, t),
+    ...buildSessionCopyItems(actions, t),
+    ...buildSessionOpenInItems(actions),
+  ];
+  const merged = [...menuItems];
+  for (const item of extra) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
 }
 
 export function buildSlashHubRootItems({
@@ -749,7 +1261,7 @@ export function buildSlashHubRootItems({
         kind: 'scope',
         label: t('slashHub.root.role', 'Role'),
         searchToken: 'role',
-        keywords: 'roles agent role preset',
+        keywords: 'roles agent role preset 角色 智能体角色 juese',
         description:
           controller.roles.activeRoleName ?? t('slashHub.root.roleDesc', 'Switch to an Agent Role'),
         icon: 'role',
@@ -767,7 +1279,7 @@ export function buildSlashHubRootItems({
         kind: 'scope',
         label: t('slashHub.root.agent', 'Agent'),
         searchToken: 'agent',
-        keywords: 'harness provider cli',
+        keywords: 'harness provider cli 智能体 代理 zhinengti daili',
         description:
           controller.agent.currentConfig?.name ?? t('slashHub.root.agentDesc', 'Choose an agent'),
         icon: 'agent',
@@ -786,7 +1298,7 @@ export function buildSlashHubRootItems({
         kind: 'scope',
         label: t('slashHub.root.cloudMachine', 'Cloud machine'),
         searchToken: 'cloud',
-        keywords: `cloud machine power wake start sleep pause stop shutdown ${cm.machineName}`,
+        keywords: `cloud machine power wake start sleep pause stop shutdown 云端机器 云机器 唤醒 休眠 关机 yunduan yunduanjiqi huanxing xiumian guanji ${cm.machineName}`,
         description: `${cm.machineName} · ${formatCloudMachineDisplayStateShortLabel(cm.displayState, t)}`,
         icon: 'cloud',
         targetScope: 'cloud-machine',
@@ -805,7 +1317,7 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.model', 'Model'),
       searchToken: 'model',
-      keywords: 'llm',
+      keywords: 'llm 模型 moxing',
       description: controller.model.currentLabel ?? t('slashHub.root.modelDesc', 'Choose a model'),
       icon: 'model',
       targetScope: 'model',
@@ -818,7 +1330,7 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.reasoning', 'Reasoning'),
       searchToken: 'reasoning',
-      keywords: 'effort thinking',
+      keywords: 'effort thinking 推理 思考 tuili sikao',
       description: controller.reasoning.currentLabel ?? undefined,
       icon: 'reasoning',
       targetScope: 'reasoning',
@@ -841,7 +1353,7 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.usage', 'Usage'),
       searchToken: 'usage',
-      keywords: 'quota limits rate',
+      keywords: 'quota limits rate 用量 额度 配额 yongliang edu peie',
       description: summaryLine ?? t('slashHub.root.usageDesc', 'View & refresh quota'),
       icon: 'usage',
       targetScope: 'usage',
@@ -860,7 +1372,7 @@ export function buildSlashHubRootItems({
         kind: 'scope',
         label: t('slashHub.root.machine', 'Machine'),
         searchToken: 'machine',
-        keywords: 'host computer cloud',
+        keywords: 'host computer cloud 机器 设备 主机 jiqi shebei',
         description: desc ?? t('slashHub.root.machineDesc', 'Choose a machine'),
         icon: 'machine',
         targetScope: 'machine',
@@ -879,7 +1391,7 @@ export function buildSlashHubRootItems({
         kind: 'scope',
         label: t('slashHub.root.project', 'Project'),
         searchToken: 'project',
-        keywords: 'folder repo repository directory workdir',
+        keywords: 'folder repo repository directory workdir 项目 仓库 目录 xiangmu cangku',
         description: projectDescParts.join(' · '),
         icon: 'project',
         targetScope: 'project',
@@ -892,7 +1404,7 @@ export function buildSlashHubRootItems({
         kind: 'scope',
         label: t('slashHub.root.branch', 'Branch'),
         searchToken: 'branch',
-        keywords: 'git worktree',
+        keywords: 'git worktree 分支 fenzhi',
         description: controller.branch.currentLabel ?? undefined,
         icon: 'branch',
         targetScope: 'branch',
@@ -906,7 +1418,7 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.permission', 'Permission'),
       searchToken: 'permission',
-      keywords: 'mode approval sandbox',
+      keywords: 'mode approval sandbox 权限 审批 quanxian shenpi',
       description: controller.permission.lockedByRole
         ? `${controller.permission.currentLabel ?? ''} · ${t('slashHub.permission.lockedByRole', 'Pinned by Role')}`
         : (controller.permission.currentLabel ?? undefined),
@@ -940,7 +1452,7 @@ export function buildSlashHubRootItems({
       kind: 'action',
       label: t('slashHub.root.attach', 'Attach'),
       searchToken: 'attach',
-      keywords: 'file image upload photo',
+      keywords: 'file image upload photo 附件 上传 文件 图片 fujian shangchuan',
       description: t('slashHub.root.attachDesc', 'Add files or images'),
       icon: 'attach',
       onExecute: controller.onAttach,
@@ -957,7 +1469,7 @@ export function buildSlashHubRootItems({
       enabled: controller.plan.enabled,
       label: t('slashHub.root.plan', 'Plan'),
       searchToken: 'plan',
-      keywords: 'plan mode',
+      keywords: 'plan mode 计划 规划 jihua guihua',
       description: `${stateLabel} · ${t('slashHub.root.planDesc', 'Toggle plan mode')}`,
       icon: 'plan',
       isConfigMutation: true,
@@ -1022,7 +1534,7 @@ export function buildSlashHubRootItems({
       kind: 'action',
       label: t('slashHub.root.schedule', 'Schedule'),
       searchToken: 'schedule',
-      keywords: 'timer later cron delay',
+      keywords: 'timer later cron delay 定时 定时任务 dingshi',
       description:
         controller.scheduleDisabledReason ??
         t('slashHub.root.scheduleDesc', 'Schedule this message'),
@@ -1033,8 +1545,24 @@ export function buildSlashHubRootItems({
   }
 
   if (controller.surface === 'session') {
-    if (controller.sessionActions) {
-      items.push(...buildSessionActionRootItems(controller.sessionActions, t));
+    if (
+      controller.sessionActions &&
+      buildSessionActionsMenuItems(controller.sessionActions, t).length > 0
+    ) {
+      items.push({
+        id: 'cat:session-actions',
+        kind: 'scope',
+        label: t('slashHub.root.sessionActions', 'Conversation actions'),
+        searchToken: 'session-actions',
+        keywords:
+          'session conversation actions more menu 会话操作 对话操作 更多 操作 huihuacaozuo duihuacaozuo gengduo caozuo',
+        description: t(
+          'slashHub.root.sessionActionsDesc',
+          'Status, rename, fork, share, copy & more'
+        ),
+        icon: 'actions',
+        targetScope: 'session-actions',
+      });
     }
     pushCloudMachineItem();
     pushRoleItem();
@@ -1343,6 +1871,57 @@ export function resolveSlashHubView({
     };
   }
 
+  if (scope === 'session-actions') {
+    const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
+    const rawItems = actions
+      ? term
+        ? buildSearchableSessionActionItems(actions, t)
+        : buildSessionActionsMenuItems(actions, t)
+      : [];
+    return buildScopeView(
+      scope,
+      t('slashHub.root.sessionActions', 'Conversation actions'),
+      rawItems,
+      term,
+      { disabledLast: 'on-search' }
+    );
+  }
+
+  if (scope === 'fork') {
+    const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
+    const rawItems = actions && !actions.isArchived ? buildSessionForkItems(actions) : [];
+    return buildScopeView(scope, t('sessions.forkSession', 'Fork session'), rawItems, term);
+  }
+
+  if (scope === 'automation') {
+    const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
+    const rawItems = actions && !actions.isArchived ? buildSessionAutomationItems(actions, t) : [];
+    return buildScopeView(
+      scope,
+      t('sessions.continuation.tweaks.title', '自动化设置'),
+      rawItems,
+      term
+    );
+  }
+
+  if (scope === 'share') {
+    const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
+    const rawItems = actions && !actions.isArchived ? buildSessionShareItems(actions, t) : [];
+    return buildScopeView(scope, t('sharing.manager.title', 'Share'), rawItems, term);
+  }
+
+  if (scope === 'copy') {
+    const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
+    const rawItems = actions && !actions.isArchived ? buildSessionCopyItems(actions, t) : [];
+    return buildScopeView(scope, t('sessions.copy', 'Copy'), rawItems, term);
+  }
+
+  if (scope === 'open') {
+    const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
+    const rawItems = actions && !actions.isArchived ? buildSessionOpenInItems(actions) : [];
+    return buildScopeView(scope, t('slashHub.session.openIn', 'Open in…'), rawItems, term);
+  }
+
   if (scope === 'snooze') {
     const actions = controller.surface === 'session' ? controller.sessionActions : undefined;
     const rawItems: SlashHubMenuItem[] = [];
@@ -1604,6 +2183,18 @@ export function resolveSlashHubView({
     pushScored(item, rankMenuItem(item, term));
   }
 
+  if (controller.surface === 'session' && controller.sessionActions) {
+    for (const actionItem of buildSearchableSessionActionItems(controller.sessionActions, t)) {
+      pushScored(actionItem, rankMenuItem(actionItem, term));
+    }
+  }
+
+  if (controller.cloudMachine) {
+    for (const powerItem of buildCloudMachinePowerItems(controller.cloudMachine, t)) {
+      pushScored(powerItem, rankMenuItem(powerItem, term));
+    }
+  }
+
   for (const candidate of getPromptCandidates(promptShortcutSource, term)) {
     const item = buildPromptMenuItem(candidate);
     pushScored(item, candidate.slashRank ?? rankMenuItem(item, term));
@@ -1748,32 +2339,6 @@ export function resolveSlashHubView({
           onExecute: () => controller.permission?.onSelect(opt.value),
         });
       }
-    }
-
-    if (controller.cloudMachine) {
-      for (const powerItem of buildCloudMachinePowerItems(controller.cloudMachine, t)) {
-        pushScored(powerItem, rankMenuItem(powerItem, term));
-      }
-    }
-
-    if (
-      controller.surface === 'session' &&
-      controller.sessionActions &&
-      !controller.sessionActions.isArchived &&
-      controller.sessionActions.parent?.onDetach
-    ) {
-      const onDetach = controller.sessionActions.parent.onDetach;
-      const detachItem: SlashHubMenuItem = {
-        id: 'action:session-detach-parent',
-        kind: 'action',
-        label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
-        searchToken: 'detach',
-        keywords: 'unlink parent detach standalone',
-        description: t('slashHub.session.detachParentDesc', 'Remove parent conversation link'),
-        icon: 'unlink',
-        onExecute: () => void onDetach(),
-      };
-      pushScored(detachItem, rankMenuItem(detachItem, term));
     }
   }
 

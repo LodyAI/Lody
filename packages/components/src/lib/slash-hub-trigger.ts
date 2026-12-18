@@ -19,8 +19,14 @@ export type SlashHubScope =
   | 'branch'
   | 'permission'
   | 'mcp'
+  | 'session-actions'
   | 'snooze'
   | 'status'
+  | 'fork'
+  | 'automation'
+  | 'share'
+  | 'copy'
+  | 'open'
   | 'prompts'
   | 'commands'
   | `config:${string}`;
@@ -62,9 +68,29 @@ const INLINE_SCOPE_ALIAS_MAP: Readonly<Record<string, SlashHubScope>> = {
   permission: 'permission',
   mode: 'permission',
   mcp: 'mcp',
+  actions: 'session-actions',
+  session: 'session-actions',
+  'session-actions': 'session-actions',
+  more: 'session-actions',
+  会话: 'session-actions',
+  会话操作: 'session-actions',
+  操作: 'session-actions',
+  更多: 'session-actions',
   snooze: 'snooze',
   later: 'snooze',
+  稍后: 'snooze',
   status: 'status',
+  状态: 'status',
+  fork: 'fork',
+  分叉: 'fork',
+  automation: 'automation',
+  自动化: 'automation',
+  share: 'share',
+  分享: 'share',
+  copy: 'copy',
+  复制: 'copy',
+  open: 'open',
+  打开: 'open',
   prompt: 'prompts',
   prompts: 'prompts',
   command: 'commands',
