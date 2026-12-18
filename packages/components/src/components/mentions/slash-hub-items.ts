@@ -43,6 +43,7 @@ import type {
   SlashHubCloudMachinePower,
   SlashHubController,
   SlashHubMachineOption,
+  SlashHubProjectOption,
   SlashHubRoleItem,
   SlashHubSessionActions,
 } from './slash-hub-types';
@@ -57,6 +58,10 @@ export type SlashHubItemIcon =
   | 'machine'
   | 'cloud'
   | 'project'
+  | 'github'
+  | 'gitlab'
+  | 'project-group'
+  | 'project-none'
   | 'branch'
   | 'permission'
   | 'mcp'
@@ -171,6 +176,21 @@ export type SlashHubViewResult = {
   items: SlashHubMenuItem[];
   topMatchTier: number | null;
 };
+
+function resolveProjectOptionIcon(kind: SlashHubProjectOption['kind']): SlashHubItemIcon {
+  switch (kind) {
+    case 'github':
+      return 'github';
+    case 'gitlab':
+      return 'gitlab';
+    case 'group':
+      return 'project-group';
+    case 'none':
+      return 'project-none';
+    case 'local':
+      return 'project';
+  }
+}
 
 function formatCompactMachineHeaderResources(
   machineName: string | null | undefined,
@@ -1382,6 +1402,7 @@ export function buildSlashHubRootItems({
     pushCloudMachineItem();
 
     if (controller.project && controller.project.options.length > 0) {
+      const selectedProject = controller.project.options.find((p) => p.selected);
       const projectDescParts = [
         controller.project.currentLabel ?? t('slashHub.project.none', 'No project'),
         controller.project.currentBranchLabel,
@@ -1393,7 +1414,10 @@ export function buildSlashHubRootItems({
         searchToken: 'project',
         keywords: 'folder repo repository directory workdir 项目 仓库 目录 xiangmu cangku',
         description: projectDescParts.join(' · '),
-        icon: 'project',
+        icon:
+          selectedProject && selectedProject.kind !== 'none'
+            ? resolveProjectOptionIcon(selectedProject.kind)
+            : 'project',
         targetScope: 'project',
       });
     }
@@ -1768,9 +1792,15 @@ export function resolveSlashHubView({
       kind: 'option',
       label: opt.label,
       searchToken: opt.label,
-      keywords: opt.detail,
+      keywords:
+        [
+          opt.detail,
+          opt.kind === 'github' ? 'github' : opt.kind === 'gitlab' ? 'gitlab' : undefined,
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined,
       description: opt.detail,
-      icon: 'project',
+      icon: resolveProjectOptionIcon(opt.kind),
       selected: opt.selected,
       reserveCheckSlot: true,
       isConfigMutation: true,
@@ -2299,7 +2329,7 @@ export function resolveSlashHubView({
             label: p.label,
             searchToken: p.label,
             description: t('slashHub.root.project', 'Project'),
-            icon: 'project',
+            icon: resolveProjectOptionIcon(p.kind),
             selected: p.selected,
             isConfigMutation: true,
             onExecute: () => controller.project?.onSelect(p.id),

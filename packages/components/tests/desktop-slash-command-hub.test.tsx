@@ -704,6 +704,51 @@ describe('slash-hub-items view & gating rules', () => {
     expect(agentText.toLowerCase()).not.toContain('running low');
     expect(agentText.toLowerCase()).not.toContain('left');
   });
+
+  it('uses distinct icons for GitHub, GitLab, group, local, and none projects across root, scope, and search', () => {
+    const options = [
+      { id: 'none', label: 'No project', kind: 'none' as const, selected: false },
+      { id: 'local:m:p1', label: 'my-local', detail: '/tmp/my-local', kind: 'local' as const, selected: false },
+      { id: 'github:LodyAI/Lody', label: 'LodyAI/Lody', kind: 'github' as const, selected: true },
+      { id: 'gitlab:gl|org/repo', label: 'org/repo', kind: 'gitlab' as const, selected: false },
+      { id: 'group:g1', label: 'Core Group', kind: 'group' as const, selected: false },
+    ];
+    const controller = createNewChatController({
+      project: {
+        currentLabel: 'LodyAI/Lody',
+        options,
+        onSelect: vi.fn(),
+      },
+    });
+
+    const rootProject = resolveView(controller, '').items.find((i) => i.id === 'cat:project');
+    expect(rootProject?.icon).toBe('github');
+
+    const scopeItems = resolveView(controller, '', { scope: 'project' }).items;
+    expect(Object.fromEntries(scopeItems.map((i) => [i.id, i.icon]))).toEqual({
+      'project:none': 'project-none',
+      'project:local:m:p1': 'project',
+      'project:github:LodyAI/Lody': 'github',
+      'project:gitlab:gl|org/repo': 'gitlab',
+      'project:group:g1': 'project-group',
+    });
+
+    const searchGithub = resolveView(controller, 'LodyAI').items.find(
+      (i) => i.id === 'val:project:github:LodyAI/Lody'
+    );
+    expect(searchGithub?.icon).toBe('github');
+
+    const noneSelectedController = createNewChatController({
+      project: {
+        currentLabel: null,
+        options: options.map((opt) => ({ ...opt, selected: opt.id === 'none' })),
+        onSelect: vi.fn(),
+      },
+    });
+    expect(
+      resolveView(noneSelectedController, '').items.find((i) => i.id === 'cat:project')?.icon
+    ).toBe('project');
+  });
 });
 
 describe('DesktopSlashCommandHub component behavior', () => {

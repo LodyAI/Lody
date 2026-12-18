@@ -14,6 +14,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleDot,
+  CircleSlash2,
   Clock,
   Cloud,
   Copy,
@@ -21,10 +22,12 @@ import {
   Ellipsis,
   Folder,
   FolderOpen,
+  Folders,
   Gauge,
   GitBranch,
   GitBranchPlus,
   GitFork,
+  Github,
   Image,
   Info,
   Lightbulb,
@@ -63,6 +66,7 @@ import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { corner, space } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
+import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   AgentQuotaHoverCard,
   AgentWeeklyQuotaChip,
@@ -469,6 +473,10 @@ function renderItemIcon(item: SlashHubMenuItem): React.ReactNode {
     machine: <Monitor {...iconProps} />,
     cloud: <Cloud {...iconProps} />,
     project: <Folder {...iconProps} />,
+    github: <Github {...iconProps} />,
+    gitlab: <GitLabIcon {...iconProps} />,
+    'project-group': <Folders {...iconProps} />,
+    'project-none': <CircleSlash2 {...iconProps} />,
     branch: <GitBranch {...iconProps} />,
     permission: <Shield {...iconProps} />,
     mcp: <Plug {...iconProps} />,
