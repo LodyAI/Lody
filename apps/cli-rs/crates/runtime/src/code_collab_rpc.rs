@@ -1442,6 +1442,20 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
         lody_app::CodeCollabV3Capabilities::streams_read_only()
     }
 
+    fn v3_streams_save_ready(&self) -> bool {
+        self.is_v3_local_save_ready()
+    }
+
+    fn v3_streams_save(
+        &self,
+        caller: &lody_app::CodeCollabV3VerifiedStreamsCaller,
+        req: &CodeCollabV3SaveRequest,
+        budget: CodeCollabV3MessageBudget,
+        guard: &(dyn Fn() -> bool + Sync),
+    ) -> PortResult<CodeCollabV3SaveResponse> {
+        self.v3_streams_save_impl(caller, req, budget, guard)
+    }
+
     fn v3_streams_query(
         &self,
         caller: &lody_app::CodeCollabV3VerifiedStreamsCaller,

@@ -16,6 +16,7 @@ base64.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
 hyper-util.workspace = true
 lody-core.workspace = true

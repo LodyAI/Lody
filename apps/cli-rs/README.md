@@ -43,17 +43,27 @@ refreshes owner and member statistics with a conditional Meta write. The
 ordinary Streams read adapter is enabled by default on connected Rust hosts.
 Set `LODY_CODE_COLLAB_V3_STREAMS_READ=0` to disable it. Only an unset value
 or an explicit `1` enables it. It requires an HTTPS grant
-verifier and successful registration of the current read-only capability
+verifier and successful registration of the current capability
 snapshot. Older backends can still register the machine without v3.
 The host verifies each signed RPC locally and checks the target and parent
 Sessions. Concurrent reads share the backend decision for the same identity
 and Session. Authorization expires at the backend deadline, within two minutes.
 The response uses a secret shared by the broker with the requesting device
 and target host over HTTPS. AES-GCM binds the result to the exact signed
-request. The public Session-derived key only wraps requests, whose parameters
-remain observable to ordinary workspace stream readers.
+request. The public Session-derived key wraps read requests. Ordinary workspace
+stream readers can observe read parameters.
 No revocation subscription is required. Known local revocation and archival
 still stop delivery immediately.
+
+Ordinary remote saves require `LODY_CODE_COLLAB_V3_STREAMS_SAVE=1`, enabled
+reads, a working receipt ledger and successful registration of the Save
+capability. Hosts retry read-only registration when a backend rejects Save.
+Only a non-guest machine owner with a separate write grant can save. The
+client encrypts each save payload with a machine key derived for this request
+and signs the ciphertext. The Host caches read and write grants separately,
+checks the device proof for every operation and rechecks access before
+replacement. On a lost reply, query the original save ID before retrying.
+If the outcome is unknown, preserve the draft.
 
 An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
 in encrypted machine metadata. These hints select a protocol. The host verifies the signed
@@ -62,7 +72,7 @@ owner access. Session read access covers retained turn diffs and current diffs o
 session-exclusive roots. Shared roots also require machine read access for
 current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
-underlying comparison before returning blocks. Remote v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
 
 ### Native mobile reads
 

@@ -49,6 +49,22 @@ import {
   getFreePort,
   waitUntil,
 } from './harness.mts';
+import {
+  createLoroStreamsJsonStreamClient,
+  LoroStreamsMachineRpcClient,
+} from '../../../packages/loro-streams-rpc/src/rpc.ts';
+import {
+  createEd25519CodeCollabV3IdentityProofSigner,
+  createPlainStreamsCodeCollabV3Transport,
+} from '../../../packages/loro-streams-rpc/src/code-collab-v3-streams.ts';
+import {
+  CodeCollabV3TrustedRemoteContextSchema,
+  CodeCollabV3QueryFileOkSchema,
+  CodeCollabV3SaveBeginOkSchema,
+  CodeCollabV3SaveUploadingStatusSchema,
+  CodeCollabV3SaveConflictResponseSchema,
+  CodeCollabV3SaveCommitOkSchema,
+} from '../../../packages/shared/src/code-collab-v3.ts';
 import { ensureDevTlsCerts, startMobileSelfhostServer } from './mobile-selfhost-server.mts';
 
 for (const key of [
@@ -101,6 +117,7 @@ test(
       port: 0,
       certDir,
       readyFile,
+      enableCodeCollabWrites: true,
       buildIfMissing: false,
     });
     const daemonPid = server.readyInfo.daemonPid;
@@ -599,13 +616,20 @@ test(
       });
       try {
         await once(wsTest, 'open', { signal: AbortSignal.timeout(5000) });
-        const authReplyPromise = once(wsTest, 'message', { signal: AbortSignal.timeout(5000) });
+        const frames = on(wsTest, 'message', { signal: AbortSignal.timeout(5000) });
+        const nextFrame = async () => {
+          const { value } = await frames.next();
+          assert.ok(value);
+          return decodeServerFrame(new Uint8Array(value[0]), true);
+        };
         wsTest.send(encodeClientFrame({ type: 'auth', reqId: 1, token: streamsTok.token }, true));
-        const [authRaw] = (await authReplyPromise) as [Buffer];
-        const authFrame = decodeServerFrame(new Uint8Array(authRaw), true);
+        // Riverrun may announce the initial connection (reqId 0) before our explicit auth.
+        let authFrame = await nextFrame();
         assert.equal(authFrame.type, 'auth_ok');
+        if (authFrame.reqId === 0) authFrame = await nextFrame();
+        assert.equal(authFrame.type, 'auth_ok');
+        assert.equal(authFrame.reqId, 1);
 
-        const joinReplyPromise = once(wsTest, 'message', { signal: AbortSignal.timeout(5000) });
         wsTest.send(
           encodeClientFrame(
             {
@@ -619,9 +643,8 @@ test(
             true
           )
         );
-        const [joinRaw] = (await joinReplyPromise) as [Buffer];
-        const joinFrame = decodeServerFrame(new Uint8Array(joinRaw), true);
-        assert.equal(joinFrame.type, 'join_ok');
+        assert.equal((await nextFrame()).type, 'join_ok');
+        await frames.return?.();
 
         const closedPromise = once(wsTest, 'close', { signal: AbortSignal.timeout(5000) });
         wsTest.send(
@@ -742,6 +765,142 @@ test(
       await metaCrdt.close?.();
       sessDoc.free();
       metaFlock.free?.();
+
+      await t.test(
+        'ordinary Code Collab signs and resumes saves through the real Rust host',
+        async () => {
+          const machineId = server.readyInfo.machineId;
+          const context = await waitUntil(async () => {
+            const directory = await convex<
+              Array<{ machineId: string; codeCollabV3StreamsContext?: unknown }>
+            >('query', 'machines:listSessionAccess', { workspaceId: wsId });
+            return directory.find((m) => m.machineId === machineId)?.codeCollabV3StreamsContext;
+          }, 'trusted ordinary host capabilities');
+          const snapshot = CodeCollabV3TrustedRemoteContextSchema.parse(context);
+          assert.equal(snapshot.capabilities.codeCollabV3StreamsSave, 1);
+          const stop = new AbortController();
+          const client = new LoroStreamsMachineRpcClient({
+            workspaceId: wsId,
+            machineId,
+            streamClient: createLoroStreamsJsonStreamClient({
+              baseUrl: server.httpsOrigin,
+              bucketId: 'lody',
+              getToken: remoteAuth,
+              fetchImpl: (url, init) => httpsFetch(String(url), init as Record<string, unknown>),
+            }),
+          });
+          try {
+            const transport = createPlainStreamsCodeCollabV3Transport({
+              client,
+              ownerSessionId: sid,
+              allowSave: true,
+              getTrustedRemoteContext: () => snapshot,
+              signProof: createEd25519CodeCollabV3IdentityProofSigner({
+                workspaceId: wsId,
+                signal: stop.signal,
+                allowSave: true,
+                onGeneration: () => {},
+                issueIdentity: async (input, signal) => {
+                  const response = await httpsFetch('/api/rpc/identity', {
+                    method: 'POST',
+                    signal,
+                    headers: { ...bearerHeaders, 'content-type': 'application/json' },
+                    body: JSON.stringify(input),
+                  });
+                  assert.equal(response.status, 200);
+                  return response.json();
+                },
+              }),
+            });
+            const target = { sessionId: sid, rootId: 'main' } as const;
+            const path = 'README.md';
+            const disk = join(server.projectDir, path);
+            const original = readFileSync(disk);
+            const digest = (bytes: Buffer) => `sha256:${sha256Hex(bytes)}` as const;
+            const { file } = CodeCollabV3QueryFileOkSchema.parse(
+              await transport.query({
+                ...target,
+                kind: 'file',
+                path,
+                requireDigest: true,
+              })
+            );
+            assert.equal(file.digest, digest(original));
+            const payload = Buffer.from('🚀text\r\n'.repeat(15_000));
+            const request = { ...target, saveId: randomBytes(16).toString('hex') };
+            const base = { baseDigest: digest(original), baseVersion: file.version };
+            const { uploadId, blockBytes } = CodeCollabV3SaveBeginOkSchema.parse(
+              await transport.save({
+                ...request,
+                ...base,
+                op: 'begin',
+                path,
+                newDigest: digest(payload),
+                rawBytes: payload.length,
+                maxBlockBytes: 65536,
+              })
+            );
+            assert.equal(blockBytes, 65536);
+            const put = async (index: number) => {
+              const chunk = payload.subarray(index * blockBytes, (index + 1) * blockBytes);
+              assert.deepEqual(
+                await transport.save({
+                  ...request,
+                  op: 'put',
+                  uploadId,
+                  index,
+                  blockDigest: digest(chunk),
+                  data: chunk.toString('base64'),
+                }),
+                { status: 'ok', index, accepted: true }
+              );
+            };
+            await Promise.all([put(0), put(2)]);
+            const status = () => transport.save({ ...request, op: 'status' });
+            const staging = CodeCollabV3SaveUploadingStatusSchema.parse(await status());
+            assert.equal(staging.uploadId, uploadId);
+            assert.deepEqual(Buffer.from(staging.receivedBitmap, 'base64'), Buffer.from([5]));
+            assert.deepEqual(readFileSync(disk), original);
+            await put(1);
+            const committed = CodeCollabV3SaveCommitOkSchema.parse(
+              await transport.save({ ...request, op: 'commit', uploadId })
+            );
+            assert.equal(committed.digest, digest(payload));
+            assert.deepEqual(readFileSync(disk), payload);
+            assert.deepEqual(await status(), committed);
+            const replacement = Buffer.from('stale draft');
+            const single = (path: string) =>
+              transport.save({
+                ...target,
+                ...base,
+                path,
+                op: 'single',
+                saveId: randomBytes(16).toString('hex'),
+                newDigest: digest(replacement),
+                rawBytes: replacement.length,
+                data: replacement.toString('base64'),
+              });
+            const conflict = CodeCollabV3SaveConflictResponseSchema.parse(await single(path));
+            assert.equal(conflict.diskDigest, committed.digest);
+            assert.ok(conflict.diskRef);
+            assert.deepEqual(await single('.ssh/id_rsa'), {
+              status: 'error',
+              code: 'permission_denied',
+            });
+            assert.deepEqual(readFileSync(disk), payload);
+            const audit = (await (await httpsFetch('/__audit/native-reads')).json()) as Record<
+              string,
+              number
+            >;
+            assert.equal(audit.issued, 1);
+            assert.equal(audit.verified, 1);
+            assert.equal(audit.verifiedWrites, 1);
+          } finally {
+            stop.abort();
+            client.stop();
+          }
+        }
+      );
 
       const stateBeforeReset = (await (await httpsFetch('/__state')).json()) as {
         daemon: { online: boolean };

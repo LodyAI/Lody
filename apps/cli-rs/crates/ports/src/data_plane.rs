@@ -2262,8 +2262,11 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
-    /// Connected bridges may provide an authenticated Session read verifier.
-    fn code_collab_streams_auth(&self) -> Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>> {
+    /// Connected bridges may verify Session access. Writes require explicit Host opt-in.
+    fn code_collab_streams_auth(
+        &self,
+        _writes_enabled: bool,
+    ) -> Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>> {
         None
     }
 

@@ -32,6 +32,7 @@ pub mod keys {
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
     pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
     pub const LODY_MCP_HTTP_DISABLED: &str = "LODY_MCP_HTTP_DISABLED";
@@ -922,6 +923,13 @@ pub fn code_collab_v3_streams_read_enabled() -> bool {
 
 fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v == "1")
+}
+
+/// Saves additionally require an explicit opt-in on a read-enabled host.
+pub fn code_collab_v3_streams_save_enabled() -> bool {
+    code_collab_v3_streams_read_enabled()
+        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
 }
 
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.

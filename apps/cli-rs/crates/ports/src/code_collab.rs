@@ -394,9 +394,28 @@ pub trait CodeCollabRpcPort: Send + Sync {
         )
     }
 
-    /// Declares which plain-Streams Code Collab v3 capabilities this RPC handler implements.
-    /// Defaults to list-only (`streams_list()`); `code_collab_v3_streams_save` is always
-    /// sanitized off by the plain-Streams transport until Save is end-to-end ready.
+    /// All save operations require a verified machine write grant. Recheck
+    /// `guard` under the physical path lock immediately before replacing a file.
+    fn v3_streams_save(
+        &self,
+        _caller: &crate::code_collab_v3::CodeCollabV3VerifiedStreamsCaller,
+        _req: &crate::code_collab_v3_files::CodeCollabV3SaveRequest,
+        _budget: CodeCollabV3MessageBudget,
+        _guard: &(dyn Fn() -> bool + Sync),
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3SaveResponse> {
+        Ok(
+            crate::code_collab_v3_files::CodeCollabV3SaveResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::UnsupportedBeforeDispatch,
+            ),
+        )
+    }
+
+    /// Check ledger readiness only for opted-in registration and saves.
+    fn v3_streams_save_ready(&self) -> bool {
+        false
+    }
+
+    /// Declares the plain-Streams read capabilities implemented by this handler.
     fn v3_streams_capabilities(&self) -> crate::code_collab_v3::CodeCollabV3Capabilities {
         crate::code_collab_v3::CodeCollabV3Capabilities::streams_list()
     }

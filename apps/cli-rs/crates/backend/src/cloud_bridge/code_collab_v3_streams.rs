@@ -1,5 +1,5 @@
 //! Plain Loro Streams transport, encryption, PoP proof verification, replay protection,
-//! capability-gated read dispatch, and budget enforcement for Code Collab v3
+//! capability-gated dispatch, and budget enforcement for Code Collab v3
 //! (`code-collab/v3-{query,read,diff,diff-read,save}`).
 //!
 //! Security & budget invariants (specs/code-collab-v3.md §2–§6):
@@ -22,10 +22,11 @@
 //!   `codeCollabV3StreamsFiles: 1`), `v3-read` (requires `codeCollabV3StreamsFiles: 1`),
 //!   `v3-diff` (`path`/`paths`/`focusPath`/`comparisonId`/inline/encoding fields require
 //!   `codeCollabV3StreamsDiff: 1`), and `v3-diff-read` (requires `codeCollabV3StreamsDiff: 1`);
-//!   always rejects `deltaFrom` and local-only `responseFormat`, and keeps `v3-save` disabled.
+//!   rejects `deltaFrom` and local-only `responseFormat`. Every opt-in `v3-save` requires
+//!   a separate machine write grant, encrypted parameters and an execution claim.
 
 mod cloud_auth;
-pub(super) use cloud_auth::cloud_read_verifier;
+pub(super) use cloud_auth::cloud_verifier;
 
 use super::{CloudCoordinator, WorkspaceCloudLink, WorkspaceId, WorkspaceStreamMode};
 use crate::loro_streams::durable_stream_url;
@@ -35,15 +36,16 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
+use hmac::{Hmac, Mac};
 use lody_ports::{
     CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_MAX_MESSAGE_BYTES, CodeCollabRpcPort,
     CodeCollabV3Capabilities, CodeCollabV3DiffRequest, CodeCollabV3ErrorCode,
     CodeCollabV3ErrorResponse, CodeCollabV3MessageBudget, CodeCollabV3QueryRequest,
-    CodeCollabV3ReadRequest, CodeCollabV3StreamsAuthKind, CodeCollabV3StreamsAuthPort,
-    CodeCollabV3StreamsAuthRequest, CodeCollabV3StreamsContextSnapshot,
-    CodeCollabV3StreamsVerifiedGrant, CodeCollabV3VerifiedStreamsCaller, UserId,
-    parse_v3_diff_read_request, parse_v3_diff_request, validate_v3_query_request_with_file,
-    validate_v3_read_request,
+    CodeCollabV3ReadRequest, CodeCollabV3SaveRequest, CodeCollabV3StreamsAuthKind,
+    CodeCollabV3StreamsAuthPort, CodeCollabV3StreamsAuthRequest,
+    CodeCollabV3StreamsContextSnapshot, CodeCollabV3StreamsVerifiedGrant,
+    CodeCollabV3VerifiedStreamsCaller, UserId, parse_v3_diff_read_request, parse_v3_diff_request,
+    validate_v3_query_request_with_file, validate_v3_read_request, validate_v3_save_request,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -112,7 +114,7 @@ pub(super) struct CodeCollabV3StreamsAuthCache {
     pending: Mutex<BTreeMap<AuthCacheKey, Weak<GrantAttempt>>>,
     recent_misses: Mutex<VecDeque<u64>>,
     entries: Mutex<BTreeMap<AuthCacheKey, CodeCollabV3StreamsVerifiedGrant>>,
-    seen_proofs: Mutex<BTreeMap<(String, String), u64>>,
+    seen_proofs: StreamsReplayWindow,
 }
 
 impl CodeCollabV3StreamsAuthCache {
@@ -145,7 +147,12 @@ impl CodeCollabV3StreamsAuthCache {
         misses.push_back(now_mono_ms);
         true
     }
+}
 
+#[derive(Default)]
+pub(super) struct StreamsReplayWindow(Mutex<BTreeMap<(String, String), u64>>);
+
+impl StreamsReplayWindow {
     /// Atomically checks and records `(workspace_id, request_id)` to prevent replay of
     /// captured requests (even within `expiresAt`). Returns `false` on replay.
     fn claim_request_id(
@@ -155,7 +162,7 @@ impl CodeCollabV3StreamsAuthCache {
         expires_at_ms: u64,
         now_ms: u64,
     ) -> bool {
-        let mut guard = self.seen_proofs.lock();
+        let mut guard = self.0.lock();
         guard.retain(|_, exp| *exp > now_ms);
         let key = (workspace_id.to_string(), request_id.to_string());
         if expires_at_ms <= now_ms
@@ -167,7 +174,9 @@ impl CodeCollabV3StreamsAuthCache {
         guard.insert(key, expires_at_ms);
         true
     }
+}
 
+impl CodeCollabV3StreamsAuthCache {
     fn get_valid(
         &self,
         key: &AuthCacheKey,
@@ -261,6 +270,43 @@ pub(crate) struct StreamsV3RequestProof {
 struct StreamsV3InnerRequest {
     v3_proof: StreamsV3RequestProof,
     params: Value,
+}
+
+/// The bootstrap envelope is readable by workspace participants who know
+/// the owner Session ID. Keep draft bytes under a device/target-only key.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SealedSave {
+    session_id: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+fn save_cipher(reply_key: &[u8; 32], request_id: &str) -> Option<Aes256Gcm> {
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(reply_key).ok()?;
+    mac.update(b"lody.rpc.machine.save.v1\0");
+    mac.update(request_id.as_bytes());
+    let key = Zeroizing::new(<[u8; 32]>::from(mac.finalize().into_bytes()));
+    Aes256Gcm::new_from_slice(&*key).ok()
+}
+
+fn open_sealed_save(params: Value, reply_key: &[u8; 32], request_id: &str) -> Option<Value> {
+    let sealed = SealedSave::deserialize(params).ok()?;
+    let nonce: [u8; 12] = URL_SAFE_NO_PAD.decode(sealed.nonce).ok()?.try_into().ok()?;
+    let ciphertext = URL_SAFE_NO_PAD.decode(sealed.ciphertext).ok()?;
+    let raw = Zeroizing::new(
+        save_cipher(reply_key, request_id)?
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: b"code-collab/v3-save",
+                },
+            )
+            .ok()?,
+    );
+    let params: Value = serde_json::from_slice(&raw).ok()?;
+    (params.get("sessionId")?.as_str()? == sealed.session_id).then_some(params)
 }
 
 /// Canonical JSON serialization with recursively sorted object keys so TS and Rust
@@ -712,18 +758,35 @@ impl CloudCoordinator {
         &self,
         workspace_id: &str,
     ) -> Option<CodeCollabV3StreamsContextSnapshot> {
+        let mut ctx = self.current_streams_context(workspace_id)?;
+        if ctx.capabilities.code_collab_v3_streams_save == Some(1)
+            && !self.ctx.code_collab_rpc.as_ref()?.v3_streams_save_ready()
+        {
+            ctx.capabilities.code_collab_v3_streams_save = None;
+        }
+        Some(ctx)
+    }
+
+    // Request and publication guards must not open the SQLite save ledger.
+    fn current_streams_context(
+        &self,
+        workspace_id: &str,
+    ) -> Option<CodeCollabV3StreamsContextSnapshot> {
         if self.workspace_stream_mode(workspace_id) != WorkspaceStreamMode::Plaintext
             || self.auth_revoked.load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
         }
         let rpc = self.ctx.code_collab_rpc.as_ref()?;
-        self.ctx.code_collab_streams_auth.as_ref()?;
+        let auth = self.ctx.code_collab_streams_auth.as_ref()?;
         let host_instance = rpc.v3_host_instance()?;
         if !is_valid_host_instance(&host_instance) {
             return None;
         }
-        let capabilities = rpc.v3_streams_capabilities().sanitize_plain_streams_read();
+        let mut capabilities = rpc.v3_streams_capabilities().sanitize_plain_streams_read();
+        if capabilities.code_collab_v3_streams_files == Some(1) && auth.supports_machine_write() {
+            capabilities.code_collab_v3_streams_save = Some(1);
+        }
         if !capabilities.has_any_plain_streams_read() {
             return None;
         }
@@ -734,15 +797,26 @@ impl CloudCoordinator {
         })
     }
 
-    fn registered_streams_context(&self, workspace_id: &str) -> bool {
-        self.code_collab_v3_streams_context(workspace_id)
-            .is_some_and(|current| {
-                self.registration
-                    .streams_read_contexts
-                    .lock()
-                    .get(workspace_id)
-                    == Some(&current)
-            })
+    fn registered_streams_context(
+        &self,
+        workspace_id: &str,
+    ) -> Option<CodeCollabV3StreamsContextSnapshot> {
+        let mut current = self.current_streams_context(workspace_id)?;
+        let mut registered = self
+            .registration
+            .streams_read_contexts
+            .lock()
+            .get(workspace_id)?
+            .clone();
+        // A failed save ledger probe must not disable independent file reads.
+        let writable = current.capabilities.code_collab_v3_streams_save.take() == Some(1)
+            && registered.capabilities.code_collab_v3_streams_save == Some(1);
+        registered.capabilities.code_collab_v3_streams_save = None;
+        if current != registered {
+            return None;
+        }
+        current.capabilities.code_collab_v3_streams_save = writable.then_some(1);
+        Some(current)
     }
 
     /// Resolve the caller's target and its actual owner separately. No caller
@@ -944,7 +1018,14 @@ impl CloudCoordinator {
         };
         let budget = CodeCollabV3MessageBudget::plain_streams(fixed_overhead);
         let min_err = CodeCollabV3ErrorResponse::new(CodeCollabV3ErrorCode::BudgetTooSmall);
-        if !budget.fits(&min_err) {
+        // Reserve enough room for a full commit receipt including a 256-byte
+        // version with maximum JSON escaping, before claiming any operation.
+        if !budget.fits(&min_err)
+            || (method == "code-collab/v3-save"
+                && budget
+                    .encoded_bytes(2048)
+                    .is_none_or(|len| len > budget.max_message_bytes))
+        {
             return;
         }
 
@@ -1029,6 +1110,10 @@ impl CloudCoordinator {
         };
 
         let is_write = method == "code-collab/v3-save";
+        let registered = || {
+            self.registered_streams_context(&ws.0)
+                .filter(|ctx| !is_write || ctx.capabilities.code_collab_v3_streams_save == Some(1))
+        };
         if is_write && proof.kind != CodeCollabV3StreamsAuthKind::MachineWrite {
             if let Some(bytes) = deny() {
                 self.send_raw_rpc_bytes(link, &reply_to, bytes).await;
@@ -1053,7 +1138,7 @@ impl CloudCoordinator {
             &expected_intent_digest,
         );
         let Some(proof_key) = auth_port.proof_key_hint(&proof.grant_token).filter(|key| {
-            self.registered_streams_context(&ws.0)
+            registered().is_some()
                 && (is_write || proof.kind == CodeCollabV3StreamsAuthKind::SessionRead)
                 && verify_ed25519_pop_signature(key, &signing_input, &proof.pop_signature)
         }) else {
@@ -1073,7 +1158,7 @@ impl CloudCoordinator {
         let active = || {
             !link.cancel.is_cancelled()
                 && !link.auth.is_revoked()
-                && self.registered_streams_context(&ws.0)
+                && registered().is_some()
                 && scope().as_ref() == Some(&target)
         };
         let cache_key = AuthCacheKey {
@@ -1088,19 +1173,13 @@ impl CloudCoordinator {
             kind: u8::from(is_write),
         };
 
-        // 9. Only successful read grants may be reused. Admission is still checked
-        // for each signed operation, and a cache hit never extends the lease.
-        let attempt = if is_write {
-            Arc::new(OnceCell::new())
-        } else {
-            auth_cache.attempt(&cache_key)
-        };
+        // 9. Coalesce and cache grants separately by access kind. Each
+        // operation still needs its own fresh signature and request ID.
+        let attempt = auth_cache.attempt(&cache_key);
         let grant = attempt
             .get_or_init(|| async {
                 let now = self.ctx.clock.now_epoch_ms().as_u64();
-                if !is_write
-                    && let Some(grant) = auth_cache.get_valid(&cache_key, now, auth_port.as_ref())
-                {
+                if let Some(grant) = auth_cache.get_valid(&cache_key, now, auth_port.as_ref()) {
                     return Some(grant);
                 }
                 if now >= proof.expires_at
@@ -1145,20 +1224,19 @@ impl CloudCoordinator {
                     || !lody_ports::code_collab::is_valid_v3_id(&grant.subject_user_id)
                     || grant.caller_device_id != proof.caller_device_id
                     || grant.auth_generation != proof.auth_generation
+                    || (is_write && self.cloud_user_id.lock().as_str() != grant.subject_user_id)
                     || checked_at >= grant.expires_at_ms
                     || !active()
                 {
                     return None;
                 }
-                if !is_write
-                    && !auth_port.is_revoked(
-                        &ws.0,
-                        &session_id,
-                        &grant.subject_user_id,
-                        &grant.caller_device_id,
-                        &grant.auth_generation,
-                    )
-                {
+                if !auth_port.is_revoked(
+                    &ws.0,
+                    &session_id,
+                    &grant.subject_user_id,
+                    &grant.caller_device_id,
+                    &grant.auth_generation,
+                ) {
                     auth_cache.insert(cache_key.clone(), grant.clone(), checked_at);
                 }
                 Some(grant)
@@ -1167,7 +1245,9 @@ impl CloudCoordinator {
             .clone();
         // Do not let slow response publication extend a completed attempt.
         drop(attempt);
-        let Some(grant) = grant.filter(|g| g.pop_public_key == proof_key) else {
+        let Some(grant) =
+            grant.filter(|g| g.pop_public_key == proof_key && g.granted_access == proof.kind)
+        else {
             if let Some(bytes) = deny() {
                 self.send_raw_rpc_bytes(link, &reply_to, bytes).await;
             }
@@ -1187,6 +1267,7 @@ impl CloudCoordinator {
         let principal_key = verified_caller.principal_key();
         let admitted = || {
             active()
+                && (!is_write || self.cloud_user_id.lock().as_str() == grant.subject_user_id)
                 && !auth_port.is_revoked(
                     &ws.0,
                     &session_id,
@@ -1213,10 +1294,28 @@ impl CloudCoordinator {
             return;
         }
 
-        // 10. Replay protection: claim `(workspaceId, requestId)` after PoP succeeds.
+        let params_for_rpc = if is_write {
+            let Some(params) = open_sealed_save(inner.params, &grant.reply_key, &id) else {
+                if let Some(bytes) = deny() {
+                    self.send_raw_rpc_bytes(link, &reply_to, bytes).await;
+                }
+                return;
+            };
+            params
+        } else {
+            inner.params
+        };
+        // 10. Claim every operation once after authenticating its complete intent.
+        // Writes survive link replacement. A daemon restart changes hostInstance
+        // and a fresh status request can reconcile the durable save ledger.
+        let claims = if is_write {
+            &self.registration.streams_write_claims
+        } else {
+            &auth_cache.seen_proofs
+        };
         let now_claim = self.ctx.clock.now_epoch_ms().as_u64();
         if now_claim >= grant.expires_at_ms
-            || !auth_cache.claim_request_id(&ws.0, &id, proof.expires_at, now_claim)
+            || !claims.claim_request_id(&ws.0, &id, proof.expires_at, now_claim)
         {
             if let Some(bytes) = deny() {
                 self.send_raw_rpc_bytes(link, &reply_to, bytes).await;
@@ -1224,18 +1323,47 @@ impl CloudCoordinator {
             return;
         }
 
-        // 11. Dispatch with negotiated read capabilities.
+        // 11. Blocking writes can outlive cancellation of this async task.
+        // Pass a live check through to the last physical replacement boundary.
         let method_for_rpc = method.clone();
-        let params_for_rpc = inner.params;
         let rpc_for_task = Arc::clone(&rpc);
-
-        let response_value: Value = match tokio::task::spawn_blocking(move || {
+        let coordinator = Arc::clone(self);
+        let worker_link = Arc::clone(link);
+        let worker_auth = Arc::clone(&auth_port);
+        let worker_target = target.clone();
+        let mut response_value: Value = match tokio::task::spawn_blocking(move || {
+            let caller = &verified_caller;
+            let guard = || {
+                !worker_link.cancel.is_cancelled()
+                    && !worker_link.auth.is_revoked()
+                    && coordinator.ctx.clock.now_epoch_ms().as_u64() < caller.expires_at_ms
+                    && coordinator.cloud_user_id.lock().as_str() == caller.subject_user_id.0
+                    && coordinator
+                        .registered_streams_context(&caller.workspace_id.0)
+                        .is_some_and(|ctx| ctx.capabilities.code_collab_v3_streams_save == Some(1))
+                    && !worker_auth.is_revoked(
+                        &caller.workspace_id.0,
+                        &caller.session_id,
+                        &caller.subject_user_id.0,
+                        &caller.caller_device_id,
+                        &caller.auth_generation,
+                    )
+                    && coordinator
+                        .session_read_scope(
+                            &caller.workspace_id,
+                            &caller.session_id,
+                            &caller.owner_session_id,
+                        )
+                        .as_ref()
+                        == Some(&worker_target)
+            };
             dispatch_verified_v3_streams_rpc(
                 rpc_for_task.as_ref(),
-                &verified_caller,
+                caller,
                 &method_for_rpc,
                 &params_for_rpc,
                 budget,
+                &guard,
             )
         })
         .await
@@ -1261,6 +1389,15 @@ impl CloudCoordinator {
             return;
         }
 
+        if response_value["code"] == "context_mismatch"
+            && let Some(ctx) = registered()
+        {
+            response_value = json!(CodeCollabV3ErrorResponse::context_mismatch(
+                ctx.host_instance,
+                ctx.capability_generation,
+                ctx.capabilities,
+            ));
+        }
         // 13. Seal response and verify final serialized bytes <= 262,144 before sending.
         let reply_cipher = cipher.for_reply(&grant.reply_key, &proof.pop_signature);
         if let Some(bytes) =
@@ -1316,6 +1453,7 @@ fn dispatch_verified_v3_streams_rpc(
     method: &str,
     params: &Value,
     budget: CodeCollabV3MessageBudget,
+    write_guard: &(dyn Fn() -> bool + Sync),
 ) -> Value {
     // Spec §4: strictly reject `deltaFrom` everywhere in v1.
     // Spec §2: `responseFormat` (binary framing) is local IPC only.
@@ -1440,8 +1578,40 @@ fn dispatch_verified_v3_streams_rpc(
                 )),
             }
         }
-        // Save remains strictly disabled on plain Streams until end-to-end write auth & staging land.
-        "code-collab/v3-save" => check_host_context_before_unsupported(rpc, params, &caps),
+        "code-collab/v3-save" => {
+            if caller.scope != CodeCollabV3StreamsAuthKind::MachineWrite || !write_guard() {
+                return json!(CodeCollabV3ErrorResponse::new(
+                    CodeCollabV3ErrorCode::PermissionDenied
+                ));
+            }
+            let Ok(req) = CodeCollabV3SaveRequest::deserialize(params) else {
+                return json!(CodeCollabV3ErrorResponse::new(
+                    CodeCollabV3ErrorCode::InvalidRequest
+                ));
+            };
+            let (session, _, instance, generation, _) = req.routing();
+            if session != caller.session_id || !validate_v3_save_request(&req) {
+                return json!(CodeCollabV3ErrorResponse::new(
+                    CodeCollabV3ErrorCode::InvalidRequest
+                ));
+            }
+            if !rpc.v3_streams_save_ready() {
+                return json!(CodeCollabV3ErrorResponse::new(
+                    CodeCollabV3ErrorCode::Unavailable
+                ));
+            }
+            if rpc.v3_host_instance().as_deref() != Some(instance)
+                || generation != CODE_COLLAB_V3_CAPABILITY_GENERATION
+            {
+                return check_host_context_before_unsupported(rpc, params, &caps);
+            }
+            match rpc.v3_streams_save(caller, &req, budget, write_guard) {
+                Ok(resp) => json!(resp),
+                Err(_) => json!(CodeCollabV3ErrorResponse::new(
+                    CodeCollabV3ErrorCode::Unavailable
+                )),
+            }
+        }
         _ => json!(CodeCollabV3ErrorResponse::new(
             CodeCollabV3ErrorCode::InvalidRequest
         )),

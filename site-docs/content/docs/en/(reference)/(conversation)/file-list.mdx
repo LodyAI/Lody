@@ -35,6 +35,11 @@ Other workspace members with access to the request stream can see paths and sear
 The host encrypts replies for your device. To disable these v3 reads, set
 `LODY_CODE_COLLAB_V3_STREAMS_READ=0` and restart the host.
 
+To save text remotely from Web or desktop in an ordinary workspace, the machine owner
+needs write access and a compatible host with `LODY_CODE_COLLAB_V3_STREAMS_SAVE=1`.
+The client uploads large edits in chunks. If a save cannot be confirmed, keep the draft
+and check the file on the host before saving again.
+
 Click a text file to open an in-session file preview. Long lines wrap automatically, which makes
 logs, generated files, and compact source files easier to read in the preview pane.
 

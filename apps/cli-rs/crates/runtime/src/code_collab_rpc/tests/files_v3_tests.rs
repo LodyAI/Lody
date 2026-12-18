@@ -2056,3 +2056,304 @@ fn v3_remote_e2ee_and_streams_file_read_isolation_filtering_and_revocation() {
         CodeCollabV3ReadResponse::Error(err) if err.code == CodeCollabV3ErrorCode::Stale
     ));
 }
+
+fn write_grant() -> lody_app::CodeCollabV3VerifiedStreamsCaller {
+    lody_app::CodeCollabV3VerifiedStreamsCaller {
+        workspace_id: WorkspaceId("ws_a".into()),
+        machine_id: "m_here".into(),
+        session_id: "s_main".into(),
+        owner_session_id: "s_main".into(),
+        subject_user_id: lody_app::UserId("owner".into()),
+        caller_device_id: "paired-device".into(),
+        auth_generation: "generation-one".into(),
+        scope: lody_app::CodeCollabV3StreamsAuthKind::MachineWrite,
+        expires_at_ms: u64::MAX,
+    }
+}
+
+fn save_request(host: &str, id: &str, mut operation: serde_json::Value) -> CodeCollabV3SaveRequest {
+    operation["sessionId"] = json!("s_main");
+    operation["rootId"] = json!("main");
+    operation["hostInstance"] = json!(host);
+    operation["capabilityGeneration"] = json!(1);
+    operation["saveId"] = json!(id);
+    serde_json::from_value(operation).unwrap()
+}
+
+#[test]
+fn v3_streams_save_scopes_each_chunk_and_receipt_to_verified_write_authority() {
+    use lody_app::{CodeCollabV3StreamsAuthKind, CodeCollabV3VerifiedStreamsCaller};
+    let h = TestHarness::new();
+    let owner = write_grant();
+    let reader = CodeCollabV3VerifiedStreamsCaller {
+        scope: CodeCollabV3StreamsAuthKind::SessionRead,
+        ..owner.clone()
+    };
+    let other = CodeCollabV3VerifiedStreamsCaller {
+        auth_generation: "next".into(),
+        ..owner.clone()
+    };
+    let budget = CodeCollabV3MessageBudget::plain_streams(600);
+    let host = h.host_instance();
+    let id = "deed6eea00112233445566778899aabb";
+    let file = h.repo_dir.join("stream.txt");
+    let initial = b"original";
+    std::fs::write(&file, initial).unwrap();
+    let mut params = default_file_params("stream.txt");
+    params.require_digest = Some(true);
+    let CodeCollabV3QueryResponse::FileOk(opened) = h
+        .rpc
+        .v3_streams_query(
+            &reader,
+            &CodeCollabV3QueryRequest {
+                common: CodeCollabV3CommonParams {
+                    session_id: "s_main".into(),
+                    root_id: "main".into(),
+                    host_instance: host.clone(),
+                    capability_generation: 1,
+                    limit: None,
+                    cursor: None,
+                    if_revision: None,
+                },
+                kind: CodeCollabV3QueryKind::File(Box::new(params)),
+            },
+            budget,
+        )
+        .unwrap()
+    else {
+        panic!("open for edit")
+    };
+    let payload = "abc🚀\r\n".repeat(9_000).into_bytes();
+    let begin = save_request(
+        &host,
+        id,
+        json!({
+            "op":"begin", "path":"stream.txt", "baseVersion":opened.file.version,
+            "baseDigest":opened.file.digest, "newDigest":sha256_prefixed(&payload),
+            "rawBytes":payload.len(), "maxBlockBytes":65536
+        }),
+    );
+    let status = save_request(&host, id, json!({"op":"status"}));
+    let denied = CodeCollabV3SaveResponse::error(CodeCollabV3ErrorCode::PermissionDenied);
+    let invoke = |caller: &CodeCollabV3VerifiedStreamsCaller, req: &CodeCollabV3SaveRequest| {
+        h.rpc
+            .v3_streams_save(caller, req, budget, &|| true)
+            .unwrap()
+    };
+    assert!(h.rpc.v3_streams_save_ready());
+    for caller in [
+        reader.clone(),
+        CodeCollabV3VerifiedStreamsCaller {
+            expires_at_ms: 1,
+            ..owner.clone()
+        },
+        CodeCollabV3VerifiedStreamsCaller {
+            machine_id: "other".into(),
+            ..owner.clone()
+        },
+        CodeCollabV3VerifiedStreamsCaller {
+            owner_session_id: "other".into(),
+            ..owner.clone()
+        },
+    ] {
+        assert_eq!(invoke(&caller, &begin), denied);
+    }
+    assert_eq!(invoke(&owner, &status), CodeCollabV3SaveResponse::unknown());
+    let (first, replay) = std::thread::scope(|s| {
+        let first = s.spawn(|| invoke(&owner, &begin));
+        let second = invoke(&owner, &begin);
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(first, replay);
+    let CodeCollabV3SaveResponse::BeginOk(upload) = first else {
+        panic!("expected upload")
+    };
+    let mut changed = begin.clone();
+    if let CodeCollabV3SaveRequest::Begin {
+        max_block_bytes, ..
+    } = &mut changed
+    {
+        *max_block_bytes = 32_768;
+    }
+    assert_eq!(
+        invoke(&owner, &changed),
+        CodeCollabV3SaveResponse::error(CodeCollabV3ErrorCode::IntentMismatch)
+    );
+    let put = |index: usize| {
+        let data = payload.chunks(upload.block_bytes).nth(index).unwrap();
+        save_request(
+            &host,
+            id,
+            json!({
+                "op":"put","uploadId":upload.upload_id,"index":index,
+                "data":BASE64_STANDARD.encode(data),"blockDigest":sha256_prefixed(data)
+            }),
+        )
+    };
+    let commit = save_request(
+        &host,
+        id,
+        json!({"op":"commit","uploadId":upload.upload_id}),
+    );
+    let abort = save_request(&host, id, json!({"op":"abort","uploadId":upload.upload_id}));
+    for req in [&put(1), &status, &commit, &abort] {
+        assert_eq!(invoke(&reader, req), denied);
+    }
+    assert_eq!(invoke(&owner, &put(1)), CodeCollabV3SaveResponse::put_ok(1));
+    assert_eq!(invoke(&other, &status), CodeCollabV3SaveResponse::unknown());
+    assert_eq!(
+        invoke(&other, &commit),
+        CodeCollabV3SaveResponse::upload_expired()
+    );
+    assert_eq!(
+        h.rpc
+            .v3_save(h.ctx(), &status, CodeCollabV3MessageBudget::LOCAL_IPC)
+            .unwrap(),
+        CodeCollabV3SaveResponse::unknown()
+    );
+    assert_eq!(
+        invoke(&owner, &commit),
+        CodeCollabV3SaveResponse::error(CodeCollabV3ErrorCode::MissingBlocks)
+    );
+    let CodeCollabV3SaveResponse::Uploading(receipt) = invoke(&owner, &status) else {
+        panic!("missing staging")
+    };
+    assert_eq!(
+        BASE64_STANDARD.decode(receipt.received_bitmap).unwrap(),
+        [2]
+    );
+    assert_eq!(invoke(&owner, &put(0)), CodeCollabV3SaveResponse::put_ok(0));
+    assert_eq!(std::fs::read(&file).unwrap(), initial);
+    let result = invoke(&owner, &commit);
+    assert!(
+        matches!(&result,CodeCollabV3SaveResponse::Ok(ok) if ok.digest == sha256_prefixed(&payload))
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), payload);
+    std::fs::write(&file, "edited again").unwrap();
+    assert_eq!(invoke(&owner, &commit), result);
+    assert_eq!(invoke(&owner, &abort), result);
+    assert_eq!(invoke(&other, &status), CodeCollabV3SaveResponse::unknown());
+    assert_eq!(std::fs::read(&file).unwrap(), b"edited again");
+    let restarted = h.restart_rpc();
+    let current_status = save_request(restarted.host_instance(), id, json!({"op":"status"}));
+    assert_eq!(
+        restarted
+            .v3_streams_save(&owner, &current_status, budget, &|| true)
+            .unwrap(),
+        result
+    );
+    let CodeCollabV3SaveResponse::Error(mismatch) = restarted
+        .v3_streams_save(&owner, &commit, budget, &|| true)
+        .unwrap()
+    else {
+        panic!("old context must never commit")
+    };
+    assert_eq!(mismatch.code, CodeCollabV3ErrorCode::ContextMismatch);
+    let caps = mismatch.capabilities.unwrap();
+    assert_eq!(caps.code_collab_v3_local_save, None);
+    assert_eq!(caps.code_collab_v3_streams_save, Some(1));
+    std::fs::remove_file(h.data_dir.join("code-collab-v3-save-ledger.sqlite")).unwrap();
+    assert!(!restarted.v3_streams_save_ready());
+    assert_eq!(
+        restarted
+            .v3_streams_save(&owner, &current_status, budget, &|| true)
+            .unwrap(),
+        CodeCollabV3SaveResponse::error(CodeCollabV3ErrorCode::Unavailable)
+    );
+}
+
+#[test]
+fn v3_streams_save_protects_sensitive_paths_and_rechecks_authority_under_lock_and_after_rename() {
+    let h = TestHarness::new();
+    let owner = write_grant();
+    let budget = CodeCollabV3MessageBudget::plain_streams(600);
+    let host = h.host_instance();
+    let path = h.repo_dir.join("current.txt");
+    let original = b"first";
+    std::fs::write(&path, original).unwrap();
+    let CodeCollabV3QueryResponse::FileOk(opened) =
+        h.query_file(&host, default_file_params("current.txt"))
+    else {
+        panic!("expected file")
+    };
+    let id = "cece6eea00112233445566778899aabb";
+    let single = |path: &str, id: &str| {
+        save_request(
+            &host,
+            id,
+            json!({
+                "op":"single","path":path,"baseVersion":opened.file.version,
+                "baseDigest":sha256_prefixed(original),"newDigest":sha256_prefixed(b"second"),
+                "rawBytes":6, "data":BASE64_STANDARD.encode(b"second")
+            }),
+        )
+    };
+    let invoke = |req: &CodeCollabV3SaveRequest, guard: &(dyn Fn() -> bool + Sync)| {
+        h.rpc.v3_streams_save(&owner, req, budget, guard).unwrap()
+    };
+    let denied = CodeCollabV3SaveResponse::error(CodeCollabV3ErrorCode::PermissionDenied);
+    std::fs::create_dir(h.repo_dir.join(".ssh")).unwrap();
+    std::fs::write(h.repo_dir.join(".ssh/existing"), b"private").unwrap();
+    for target in [
+        ".ssh/existing",
+        ".SSH/nonexistent",
+        "code-collab-v3-save-ledger.sqlite",
+        "sub/.lody-v3-save-abc",
+    ] {
+        assert_eq!(invoke(&single(target, id), &|| true), denied);
+    }
+    let write = single("current.txt", id);
+    // Real filesystem signals locate withdrawal immediately before and after replacement.
+    let before_rename = || {
+        !std::fs::read_dir(&h.repo_dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lody-v3-save-")
+        })
+    };
+    assert_eq!(invoke(&write, &before_rename), denied);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(before_rename());
+    let after_rename = || std::fs::read(&path).unwrap() == original;
+    assert_eq!(invoke(&write, &after_rename), denied);
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    let status = save_request(&host, id, json!({"op":"status"}));
+    assert!(matches!(
+        invoke(&status, &|| true),
+        CodeCollabV3SaveResponse::Ok(_)
+    ));
+
+    let conflict = single("current.txt", "bbbb6eea00112233445566778899aabb");
+    let CodeCollabV3SaveResponse::Conflict(response) = invoke(&conflict, &|| true) else {
+        panic!("expected conflict")
+    };
+    let handle = response.disk_ref.unwrap().handle;
+    let req = CodeCollabV3ReadRequest {
+        session_id: "s_main".into(),
+        root_id: "main".into(),
+        host_instance: host,
+        capability_generation: 1,
+        handle,
+        offset: 0,
+        length: 6,
+        accept_encodings: None,
+    };
+    let mut reader = owner.clone();
+    reader.scope = lody_app::CodeCollabV3StreamsAuthKind::SessionRead;
+    let CodeCollabV3ReadResponse::Ok(read) = h.rpc.v3_streams_read(&reader, &req, budget).unwrap()
+    else {
+        panic!("read conflict reference")
+    };
+    assert_eq!(
+        BASE64_STANDARD.decode(&read.blocks[0].data).unwrap(),
+        b"second"
+    );
+    h.dp.metas
+        .lock()
+        .get_mut(&("ws_a".into(), "s_main".into()))
+        .unwrap()
+        .insert("isArchived".into(), json!(true));
+    assert_eq!(invoke(&status, &|| true), denied);
+}

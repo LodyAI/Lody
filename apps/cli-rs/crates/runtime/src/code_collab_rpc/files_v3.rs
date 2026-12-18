@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod streams_save;
+
 const HANDLE_TTL_MS: i64 = 600_000; // 10 minutes idle TTL
 const MAX_HANDLES: usize = 512;
 const MAX_SEEK_CURSORS: usize = 128;
@@ -107,6 +109,7 @@ struct StagedUpload {
     new_digest: String,
     raw_bytes: u64,
     format: Option<CodeCollabTextFormat>,
+    max_block_bytes: usize,
     block_bytes: usize,
     total_blocks: usize,
     chunks: BTreeMap<u32, Vec<u8>>,
@@ -392,6 +395,9 @@ impl FilesV3State {
 /// Bounded per-runtime state for `code-collab/v3-query(file)`, `v3-read`, and `v3-save`.
 #[derive(Default)]
 pub(crate) struct FilesV3Registry {
+    /// Bound lock storage independent of caller-chosen IDs. Serializes remote
+    /// begin/replay and abort/commit without holding the registry across I/O.
+    streams_save_locks: [Mutex<()>; 32],
     state: Mutex<FilesV3State>,
 }
 
@@ -1351,9 +1357,7 @@ impl RuntimeCodeCollabRpc {
             ));
         }
 
-        // Only verified LocalHost is authorized for v3-save in this phase; explicitly deny all
-        // remote / guest / agent principals before touching disk or ledger (and without purging
-        // other principals' active read handles).
+        // This entry is local only. Streams must use the separately authenticated write port.
         if !caller_has_save_permission(ctx.caller) {
             return Ok(CodeCollabV3SaveResponse::Error(
                 self.make_v3_error_for_caller(ctx.caller, CodeCollabV3ErrorCode::PermissionDenied),
@@ -1374,7 +1378,19 @@ impl RuntimeCodeCollabRpc {
             }
         };
 
-        // Enforce LocalSave gate: lifecycle-initialized durable ledger MUST be readable.
+        self.execute_v3_save(&resolved, req, save_id, budget, &|| true)
+    }
+
+    fn execute_v3_save(
+        &self,
+        resolved: &ResolvedV3Session,
+        req: &CodeCollabV3SaveRequest,
+        save_id: &str,
+        budget: CodeCollabV3MessageBudget,
+        write_authorized: &(dyn Fn() -> bool + Sync),
+    ) -> PortResult<CodeCollabV3SaveResponse> {
+        let (_, _, host_instance, capability_generation, _) = req.routing();
+        // The lifecycle-initialized durable ledger MUST be readable on either plane.
         let Ok(files) = self.files() else {
             return Ok(CodeCollabV3SaveResponse::Error(
                 self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
@@ -1400,7 +1416,7 @@ impl RuntimeCodeCollabRpc {
 
         match req {
             CodeCollabV3SaveRequest::Status { .. } => {
-                self.handle_v3_save_status(files, &ledger_path, &resolved, save_id, now_ms)
+                self.handle_v3_save_status(files, &ledger_path, resolved, save_id, now_ms)
             }
             CodeCollabV3SaveRequest::Single {
                 path,
@@ -1412,9 +1428,10 @@ impl RuntimeCodeCollabRpc {
                 data,
                 ..
             } => self.handle_v3_save_single(
+                write_authorized,
                 files,
                 &ledger_path,
-                &resolved,
+                resolved,
                 host_instance,
                 capability_generation,
                 save_id,
@@ -1440,7 +1457,7 @@ impl RuntimeCodeCollabRpc {
             } => self.handle_v3_save_begin(
                 files,
                 &ledger_path,
-                &resolved,
+                resolved,
                 host_instance,
                 capability_generation,
                 save_id,
@@ -1463,7 +1480,7 @@ impl RuntimeCodeCollabRpc {
             } => self.handle_v3_save_put(
                 files,
                 &ledger_path,
-                &resolved,
+                resolved,
                 save_id,
                 upload_id,
                 *index,
@@ -1472,9 +1489,10 @@ impl RuntimeCodeCollabRpc {
                 now_ms,
             ),
             CodeCollabV3SaveRequest::Commit { upload_id, .. } => self.handle_v3_save_commit(
+                write_authorized,
                 files,
                 &ledger_path,
-                &resolved,
+                resolved,
                 host_instance,
                 capability_generation,
                 save_id,
@@ -1482,14 +1500,9 @@ impl RuntimeCodeCollabRpc {
                 now_ms,
                 budget,
             ),
-            CodeCollabV3SaveRequest::Abort { upload_id, .. } => self.handle_v3_save_abort(
-                files,
-                &ledger_path,
-                &resolved,
-                save_id,
-                upload_id,
-                now_ms,
-            ),
+            CodeCollabV3SaveRequest::Abort { upload_id, .. } => {
+                self.handle_v3_save_abort(files, &ledger_path, resolved, save_id, upload_id, now_ms)
+            }
         }
     }
 
@@ -1517,6 +1530,16 @@ impl RuntimeCodeCollabRpc {
         if record.resolved_root != resolved.root.to_string_lossy() {
             return Ok(CodeCollabV3SaveResponse::Error(
                 self.make_v3_error(CodeCollabV3ErrorCode::Stale),
+            ));
+        }
+        if resolved.is_remote
+            && super::remote_sensitive_path::is_remote_sensitive_path(
+                &resolved.root,
+                &record.rel_path,
+            )
+        {
+            return Ok(CodeCollabV3SaveResponse::Error(
+                self.make_v3_error(CodeCollabV3ErrorCode::PermissionDenied),
             ));
         }
         if let Some(intent) = expected_intent
@@ -1654,6 +1677,7 @@ impl RuntimeCodeCollabRpc {
     #[allow(clippy::too_many_arguments)]
     fn handle_v3_save_single(
         &self,
+        write_authorized: &(dyn Fn() -> bool + Sync),
         files: &dyn CodeCollabFilesPort,
         ledger_path: &Path,
         resolved: &ResolvedV3Session,
@@ -1746,6 +1770,7 @@ impl RuntimeCodeCollabRpc {
         }
 
         self.execute_v3_save_commit_bytes(
+            write_authorized,
             files,
             ledger_path,
             resolved,
@@ -1833,7 +1858,9 @@ impl RuntimeCodeCollabRpc {
                         self.make_v3_error(CodeCollabV3ErrorCode::Stale),
                     ));
                 }
-                if existing.intent_hash != intent_hash {
+                if existing.intent_hash != intent_hash
+                    || existing.max_block_bytes != max_block_bytes
+                {
                     return Ok(CodeCollabV3SaveResponse::Error(
                         self.make_v3_error(CodeCollabV3ErrorCode::IntentMismatch),
                     ));
@@ -1982,6 +2009,7 @@ impl RuntimeCodeCollabRpc {
                     new_digest: new_digest.to_string(),
                     raw_bytes,
                     format: format.cloned(),
+                    max_block_bytes,
                     block_bytes,
                     total_blocks,
                     chunks: BTreeMap::new(),
@@ -2113,6 +2141,7 @@ impl RuntimeCodeCollabRpc {
     #[allow(clippy::too_many_arguments)]
     fn handle_v3_save_commit(
         &self,
+        write_authorized: &(dyn Fn() -> bool + Sync),
         files: &dyn CodeCollabFilesPort,
         ledger_path: &Path,
         resolved: &ResolvedV3Session,
@@ -2218,6 +2247,7 @@ impl RuntimeCodeCollabRpc {
         let (rel_path, intent_hash, base_version, base_digest, new_digest, format, bytes) =
             extracted;
         self.execute_v3_save_commit_bytes(
+            write_authorized,
             files,
             ledger_path,
             resolved,
@@ -2353,6 +2383,7 @@ impl RuntimeCodeCollabRpc {
     #[allow(clippy::too_many_arguments)]
     fn execute_v3_save_commit_bytes(
         &self,
+        write_authorized: &(dyn Fn() -> bool + Sync),
         files: &dyn CodeCollabFilesPort,
         ledger_path: &Path,
         resolved: &ResolvedV3Session,
@@ -2401,7 +2432,8 @@ impl RuntimeCodeCollabRpc {
         let temp_nonce = Uuid::new_v4().simple().to_string();
         let fault_mode = self.runtime.code_collab_v3_files.fault_mode();
         let reverify_in_lock = || match self.reverify_v3_access(resolved) {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) if write_authorized() => Ok(()),
+            Ok(Ok(())) => Err(CodeCollabV3ErrorCode::PermissionDenied),
             Ok(Err(code)) => Err(code),
             Err(_) => Err(CodeCollabV3ErrorCode::Unavailable),
         };

@@ -478,7 +478,11 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     return Boolean(this.v3Runtime?.client.hasFeature('diff'));
   }
   get supportsV3Save(): boolean {
-    return Boolean(this.v3Runtime?.client.hasFeature('save'));
+    const client = this.v3Runtime?.client;
+    return Boolean(
+      client?.hasFeature('save') &&
+      (client.getPlane() !== 'streams' || this.role === 'write' || this.role === 'host')
+    );
   }
   get supportsOnDemandQueries(): boolean {
     return this.supportsV3Browse || this.runtime?.onDemandQueries !== undefined;
@@ -2075,6 +2079,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           fileId: path,
           kind: 'text',
           sizeBytes: preview.file.rawBytes,
+          ...(startV3.client.getPlane() === 'streams' ? { readonly: !this.supportsV3Save } : {}),
           ...(format?.eol === undefined ? {} : { textEol: format.eol }),
           ...(format?.bom === undefined ? {} : { hasBom: format.bom }),
         },
@@ -2174,7 +2179,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         fileId: path,
         kind: 'text',
         sizeBytes: result.file.rawBytes,
-        readonly: startV3.client.getPlane() === 'streams',
+        readonly: startV3.client.getPlane() === 'streams' && !this.supportsV3Save,
         ...(format?.eol === undefined ? {} : { textEol: format.eol }),
         ...(format?.bom === undefined ? {} : { hasBom: format.bom }),
       },
@@ -2353,7 +2358,11 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       text,
       format,
     });
-    if (this.v3Runtime !== startV3) {
+    if (
+      this.v3Runtime !== startV3 ||
+      (startV3.client.getPlane() === 'streams' &&
+        (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
+    ) {
       return unavailable(entry, 'transient-io', 'Code Collab context changed.');
     }
     if (!result) {
@@ -2656,7 +2665,11 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       text: conflict.userText,
       format,
     });
-    if (this.v3Runtime !== startV3) {
+    if (
+      this.v3Runtime !== startV3 ||
+      (startV3.client.getPlane() === 'streams' &&
+        (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
+    ) {
       throw new Error('Code Collab context changed.');
     }
     if (!res) {

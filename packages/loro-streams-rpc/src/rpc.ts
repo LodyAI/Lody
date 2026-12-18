@@ -8,6 +8,10 @@ import {
   CodeCollabV3ErrorResponseSchema,
   CodeCollabV3QueryRequestSchema,
   CodeCollabV3ReadRequestSchema,
+  CodeCollabV3SaveRequestSchema,
+  safeParseCodeCollabV3SaveResponseForRequest,
+  type CodeCollabV3SaveRequest,
+  type CodeCollabV3SaveResponse,
   CodeCollabV3StreamsRequestProofSchema,
   isCodeCollabV3RemoteMethod,
   measureCodeCollabV3MessageBytes,
@@ -2185,6 +2189,7 @@ export type LoroMachineRpcResult =
   | CodeCollabV3ReadResponse
   | CodeCollabV3DiffResponse
   | CodeCollabV3DiffReadResponse
+  | CodeCollabV3SaveResponse
   | CodeCollabV3ErrorResponse
   | {
       readonly type?: never;
@@ -2733,6 +2738,14 @@ async function parseV3Reply(
     );
     return parsed.success ? parsed.data : null;
   }
+  if (response.method === 'code-collab/v3-save') {
+    if (!codeCollabV3Context?.saveRequest) return null;
+    const parsed = safeParseCodeCollabV3SaveResponseForRequest(
+      codeCollabV3Context.saveRequest,
+      decrypted
+    );
+    return parsed.success ? parsed.data : null;
+  }
   if (response.method === 'code-collab/v3-diff-read') {
     if (!codeCollabV3Context?.diffReadRequest) return null;
     const parsed = safeParseCodeCollabV3DiffReadResponseForRequest(
@@ -3012,6 +3025,7 @@ export type LoroStreamsRpcPendingRegistration = {
     readonly readRequest?: CodeCollabV3ReadRequest;
     readonly diffRequest?: CodeCollabV3DiffRequest;
     readonly diffReadRequest?: CodeCollabV3DiffReadRequest;
+    readonly saveRequest?: CodeCollabV3SaveRequest;
   };
   onAcpBinaryProgress?: (message: MachineAcpBinaryProgressMessage) => void;
   onAcpAuthenticationProgress?: (message: MachineAcpAuthenticationProgressMessage) => void;
@@ -5075,6 +5089,7 @@ export class LoroStreamsMachineRpcClient {
   }
 
   async requestCodeCollabV3Remote(options: {
+    readonly isRevoked?: () => boolean;
     readonly method: CodeCollabV3RemoteMethod;
     readonly params: Record<string, unknown>;
     readonly ownerSessionId?: string;
@@ -5123,13 +5138,21 @@ export class LoroStreamsMachineRpcClient {
         timeoutMs: options.timeoutMs,
       });
     }
+    const save = CodeCollabV3SaveRequestSchema.safeParse(options.params);
+    if (
+      !save.success ||
+      measureCodeCollabV3MessageBytes(save.data) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+    )
+      return { status: 'error', code: 'invalid_request' };
+    if (options.isRevoked?.()) return { status: 'error', code: 'permission_denied' };
     return await this.sendRequest({
       method: options.method,
       timeoutMs: options.timeoutMs ?? 30_000,
       ownerSessionId: options.ownerSessionId ?? parsedRouting.data.sessionId,
       sessionId: parsedRouting.data.sessionId,
       signProof: options.signProof,
-      params: options.params,
+      params: save.data,
+      isRevoked: options.isRevoked,
     });
   }
 
@@ -5771,7 +5794,16 @@ export class LoroStreamsMachineRpcClient {
           params: CodeCollabV3DiffRequest;
         }
       | {
-          method: 'code-collab/v3-read' | 'code-collab/v3-diff-read' | 'code-collab/v3-save';
+          method: 'code-collab/v3-save';
+          timeoutMs: number;
+          ownerSessionId: string;
+          sessionId: string;
+          signProof: CodeCollabV3StreamsProofSigner;
+          params: CodeCollabV3SaveRequest;
+          isRevoked?: () => boolean;
+        }
+      | {
+          method: 'code-collab/v3-read' | 'code-collab/v3-diff-read';
           timeoutMs: number;
           ownerSessionId: string;
           sessionId: string;
@@ -5945,7 +5977,9 @@ export class LoroStreamsMachineRpcClient {
               ? { diffRequest: args.params }
               : args.method === 'code-collab/v3-diff-read'
                 ? { diffReadRequest: args.params as CodeCollabV3DiffReadRequest }
-                : undefined,
+                : args.method === 'code-collab/v3-save'
+                  ? { saveRequest: args.params }
+                  : undefined,
       historySubscription:
         args.method === 'session/history-subscribe' || args.method === 'session/history-unsubscribe'
           ? {
@@ -6187,8 +6221,34 @@ export class LoroStreamsMachineRpcClient {
             args.method === 'code-collab/v3-save'
               ? ('machine-write-pop-v1' as const)
               : ('session-read-pop-v1' as const);
-          const intentDigest = await computeCodeCollabV3IntentDigest(args.params);
+          // Session members can open the outer content envelope. Never put plaintext
+          // path, draft, digest or upload metadata in that shared envelope.
+          let wireParams: Record<string, unknown> | undefined =
+            args.method === 'code-collab/v3-save' ? undefined : args.params;
+          let intentDigest = wireParams ? await computeCodeCollabV3IntentDigest(wireParams) : '';
           const rawProof = await args.signProof({
+            sealSave:
+              args.method === 'code-collab/v3-save'
+                ? async (key) => {
+                    const nonce = crypto.getRandomValues(new Uint8Array(12));
+                    const ciphertext = await crypto.subtle.encrypt(
+                      {
+                        name: 'AES-GCM',
+                        iv: nonce,
+                        additionalData: sharedRpcTextEncoder.encode(args.method),
+                      },
+                      key,
+                      sharedRpcTextEncoder.encode(JSON.stringify(args.params))
+                    );
+                    wireParams = {
+                      sessionId: args.sessionId,
+                      nonce: bytesToBase64Url(nonce),
+                      ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+                    };
+                    intentDigest = await computeCodeCollabV3IntentDigest(wireParams);
+                    return intentDigest;
+                  }
+                : undefined,
             bindReplyKey: (key) => {
               if (v3Reply) v3Reply.key = key;
             },
@@ -6205,6 +6265,7 @@ export class LoroStreamsMachineRpcClient {
           });
           const parsedProof = CodeCollabV3StreamsRequestProofSchema.safeParse(rawProof);
           if (
+            !wireParams ||
             !v3Reply?.key ||
             !parsedProof.success ||
             parsedProof.data.requestId !== envelope.id ||
@@ -6223,7 +6284,7 @@ export class LoroStreamsMachineRpcClient {
             method: args.method,
             params: await encryptCodeCollabV2RpcPayload(args.ownerSessionId, {
               v3Proof: parsedProof.data,
-              params: args.params,
+              params: wireParams,
             }),
           };
           break;
@@ -6350,6 +6411,18 @@ export class LoroStreamsMachineRpcClient {
             params: { intent, requestToken },
           });
           this.responseDispatcher.markAppendFinished(requestId);
+          return;
+        }
+        if (
+          args.method === 'code-collab/v3-save' &&
+          (this.stopped ||
+            args.isRevoked?.() ||
+            Date.now() - startedAtMs >= timeoutMs ||
+            (this.options.now?.() ?? Date.now()) >= request.expiresAt)
+        ) {
+          this.responseDispatcher
+            .takePending(requestId)
+            ?.resolve({ status: 'error', code: 'permission_denied' });
           return;
         }
         const serializedV3Request = isCodeCollabV3RemoteMethod(request.method)
