@@ -454,6 +454,29 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       fs.existsSync(path.join(stagedSorbetDir, 'node_modules', 'effect', 'dist', 'http-api')),
       false
     )
+    assert.equal(
+      fs.existsSync(path.join(stagedSorbetDir, 'node_modules', 'koffi')),
+      process.platform === 'win32'
+    )
+    assert.equal(
+      fs.existsSync(path.join(stagedSorbetDir, 'node_modules', '@koromix')),
+      process.platform === 'win32'
+    )
+    if (process.platform === 'win32') {
+      assert.equal(
+        fs.existsSync(
+          path.join(
+            stagedSorbetDir,
+            'node_modules',
+            '@koromix',
+            `koffi-win32-${process.arch}`,
+            `win32_${process.arch}`,
+            'koffi.node'
+          )
+        ),
+        true
+      )
+    }
     const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'build-id')), true)
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'plugin', 'runtime.js')), true)
@@ -538,12 +561,26 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       const hpaChunks = [];
       for (const name of distEntries) {
         const text = fs.readFileSync(distDir + '/' + name, 'utf8');
+        assert.equal(
+          text.includes('from"@azure/core-process"') || text.includes("from '@azure/core-process'"),
+          false,
+          'Expected @azure/core-process to be bundled cleanly in ' + name
+        );
         if (text.includes('as EnvHttpProxyAgent') && text.includes('as getGlobalDispatcher')) {
           undiciChunks.push(name);
         }
         if (text.includes('as HttpsProxyAgent')) {
           hpaChunks.push(name);
         }
+      }
+      if (process.platform === 'win32' && process.arch !== 'ia32') {
+        const cjsKoffi = req('koffi');
+        assert.equal(typeof cjsKoffi.load, 'function');
+        const { default: esmKoffi } = await import(
+          ${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'node_modules', 'koffi', 'index.js')).href)}
+        );
+        assert.equal(typeof esmKoffi.load, 'function');
+        esmKoffi.load('kernel32.dll');
       }
       assert.ok(undiciChunks.length > 0, 'Expected wrapped undici dynamic-import chunk');
       const undiciMod = await import(new URL(undiciChunks[0], ${JSON.stringify(pathToFileURL(path.join(stagedSorbetDir, 'dist', 'index.js')).href)}).href);
@@ -822,15 +859,81 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       )
       assert.equal(workerProbe.status, 0, workerProbe.stderr)
     }
+
+    if (process.platform !== 'win32') {
+      // Also prove real workspace `koffi` resolution + cleanup against the bundled Sorbet tree.
+      const fetchedKoffi = []
+      installSorbetTargetBinaries(
+        { platform: 'win32', arch: 'x64' },
+        {
+          sorbetRoot: stagedSorbetDir,
+          sourceRoot: cliRoot,
+          fetchPackage: (packageName, packageVersion) => {
+            fetchedKoffi.push(`${packageName}@${packageVersion}`)
+            const dlRoot = fs.mkdtempSync(path.join(root, 'real-koffi-dl-'))
+            const pkgDir = path.join(dlRoot, 'pkg')
+            fs.mkdirSync(path.join(pkgDir, 'win32_x64'), { recursive: true })
+            fs.writeFileSync(
+              path.join(pkgDir, 'package.json'),
+              JSON.stringify({ name: packageName, version: packageVersion, main: './index.js' })
+            )
+            fs.writeFileSync(
+              path.join(pkgDir, 'index.js'),
+              "module.exports = require('./win32_x64/koffi.node');\n"
+            )
+            fs.writeFileSync(path.join(pkgDir, 'win32_x64', 'koffi.node'), 'synthetic-win32-x64')
+            return {
+              packageDir: pkgDir,
+              cleanup() {
+                fs.rmSync(dlRoot, { recursive: true, force: true })
+              }
+            }
+          }
+        }
+      )
+      assert.deepEqual(fetchedKoffi, [`@koromix/koffi-win32-x64@${sorbetPkg.dependencies.koffi}`])
+      assert.equal(
+        fs.existsSync(
+          path.join(stagedSorbetDir, 'node_modules', 'koffi', 'src', 'koffi', 'index.js')
+        ),
+        true
+      )
+      assert.equal(
+        fs.existsSync(
+          path.join(
+            stagedSorbetDir,
+            'node_modules',
+            '@koromix',
+            'koffi-win32-x64',
+            'win32_x64',
+            'koffi.node'
+          )
+        ),
+        true
+      )
+      stagedFiles.length = 0
+      walkStaged(stagedSorbetDir)
+      assert.ok(
+        stagedFiles.length < 1000,
+        `Expected win32 bundled Sorbet to have <1000 files, got ${stagedFiles.length}`
+      )
+      installSorbetTargetBinaries(
+        { platform: process.platform, arch: process.arch },
+        { sorbetRoot: stagedSorbetDir, sourceRoot: cliRoot }
+      )
+      assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'node_modules', 'koffi')), false)
+      assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'node_modules', '@koromix')), false)
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
 
-test('Sorbet target binary staging swaps connector and sandbox-runtime vendor assets per target platform and arch', async () => {
+test('Sorbet target binary staging swaps connector, sandbox-runtime vendor assets, and win32 koffi per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.44'
+    const version = '0.1.0-alpha.46'
+    const koffiVersion = '3.3.7'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })
     await writeFile(path.join(emptySourceRoot, 'package.json'), JSON.stringify({ name: 'empty' }))
@@ -843,6 +946,9 @@ test('Sorbet target binary staging swaps connector and sandbox-runtime vendor as
       JSON.stringify({
         name: '@sorbetai/acp',
         version,
+        dependencies: {
+          koffi: koffiVersion
+        },
         optionalDependencies: {
           '@sorbetai/acp-darwin-arm64': version,
           '@sorbetai/acp-darwin-x64': version,
@@ -869,18 +975,81 @@ test('Sorbet target binary staging swaps connector and sandbox-runtime vendor as
       await writeFile(fullPath, relPath)
     }
 
+    const koffiSrcDir = path.join(root, 'koffi-source')
+    const koffiRuntimeFiles = [
+      'index.js',
+      'index.cjs',
+      'indirect.js',
+      'indirect.cjs',
+      'src/koffi/index.js',
+      'src/koffi/index.cjs',
+      'src/koffi/indirect.js',
+      'src/koffi/indirect.cjs',
+      'src/koffi/src/static.js',
+      'src/koffi/src/static.cjs'
+    ]
+    await mkdir(koffiSrcDir, { recursive: true })
+    await writeFile(
+      path.join(koffiSrcDir, 'package.json'),
+      JSON.stringify({
+        name: 'koffi',
+        version: koffiVersion,
+        optionalDependencies: {
+          '@koromix/koffi-win32-x64': koffiVersion,
+          '@koromix/koffi-win32-arm64': koffiVersion
+        }
+      })
+    )
+    await writeFile(path.join(koffiSrcDir, 'LICENSE.txt'), 'MIT')
+    for (const relPath of [
+      ...koffiRuntimeFiles,
+      'README.md',
+      'CHANGELOG.md',
+      'cnoke.cjs',
+      'index.d.ts',
+      'doc/start.md',
+      'lib/native/base/base.cc',
+      'src/koffi/src/ffi.cc',
+      'vendor/node-api-headers/include/node_api.h'
+    ]) {
+      const fullPath = path.join(koffiSrcDir, relPath)
+      await mkdir(path.dirname(fullPath), { recursive: true })
+      await writeFile(fullPath, relPath)
+    }
+
     const fetchPackage = (packageName, packageVersion) => {
       const downloadRoot = fs.mkdtempSync(path.join(root, 'dl-'))
       const pkgDir = path.join(downloadRoot, 'pkg')
-      fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true })
-      fs.writeFileSync(
-        path.join(pkgDir, 'package.json'),
-        JSON.stringify({ name: packageName, version: packageVersion })
-      )
-      fs.writeFileSync(
-        path.join(pkgDir, 'bin', 'sorbet-acp-connector'),
-        `${packageName}@${packageVersion}`
-      )
+      if (packageName.startsWith('@koromix/koffi-win32-')) {
+        const arch = packageName.slice('@koromix/koffi-win32-'.length)
+        const triplet = `win32_${arch}`
+        fs.mkdirSync(path.join(pkgDir, triplet), { recursive: true })
+        fs.writeFileSync(
+          path.join(pkgDir, 'package.json'),
+          JSON.stringify({ name: packageName, version: packageVersion, main: './index.js' })
+        )
+        fs.writeFileSync(
+          path.join(pkgDir, 'index.js'),
+          `module.exports = require('./${triplet}/koffi.node');\n`
+        )
+        fs.writeFileSync(path.join(pkgDir, 'README.md'), 'ignore me')
+        fs.writeFileSync(
+          path.join(pkgDir, triplet, 'koffi.node'),
+          `${packageName}@${packageVersion}`
+        )
+        fs.writeFileSync(path.join(pkgDir, triplet, 'koffi.lib'), 'link-time-only')
+        fs.writeFileSync(path.join(pkgDir, triplet, 'koffi.exp'), 'link-time-only')
+      } else {
+        fs.mkdirSync(path.join(pkgDir, 'bin'), { recursive: true })
+        fs.writeFileSync(
+          path.join(pkgDir, 'package.json'),
+          JSON.stringify({ name: packageName, version: packageVersion })
+        )
+        fs.writeFileSync(
+          path.join(pkgDir, 'bin', 'sorbet-acp-connector'),
+          `${packageName}@${packageVersion}`
+        )
+      }
       return {
         packageDir: pkgDir,
         cleanup() {
@@ -889,15 +1058,28 @@ test('Sorbet target binary staging swaps connector and sandbox-runtime vendor as
       }
     }
 
+    const listRelativeFiles = (dir, base = dir) => {
+      const out = []
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) out.push(...listRelativeFiles(full, base))
+        else out.push(path.relative(base, full).replaceAll('\\', '/'))
+      }
+      return out.sort()
+    }
+
     const sorbetScopeDir = path.join(sorbetRoot, 'node_modules', '@sorbetai')
     const vendorDestDir = path.join(srtDestDir, 'vendor')
+    const koffiDestDir = path.join(sorbetRoot, 'node_modules', 'koffi')
+    const koromixScopeDir = path.join(sorbetRoot, 'node_modules', '@koromix')
     for (const [platform, arch] of [
       ['darwin', 'arm64'],
       ['darwin', 'x64'],
       ['linux', 'x64'],
       ['linux', 'arm64'],
       ['win32', 'x64'],
-      ['win32', 'arm64']
+      ['win32', 'arm64'],
+      ['darwin', 'arm64']
     ]) {
       installSorbetTargetBinaries(
         { platform, arch },
@@ -905,6 +1087,7 @@ test('Sorbet target binary staging swaps connector and sandbox-runtime vendor as
           sorbetRoot,
           sourceRoot: emptySourceRoot,
           sandboxRuntimeSourceDir: srtSrcDir,
+          koffiSourceDir: koffiSrcDir,
           fetchPackage
         }
       )
@@ -940,24 +1123,92 @@ test('Sorbet target binary staging swaps connector and sandbox-runtime vendor as
       if (platform === 'win32') {
         assert.deepEqual(await readdir(path.join(vendorDestDir, 'srt-win')), [arch])
         assert.equal(fs.existsSync(path.join(vendorDestDir, 'srt-win', arch, 'srt-win.exe')), true)
+        assert.deepEqual(
+          listRelativeFiles(koffiDestDir),
+          ['LICENSE.txt', 'package.json', ...koffiRuntimeFiles].sort()
+        )
+        assert.deepEqual(await readdir(koromixScopeDir), [`koffi-win32-${arch}`])
+        assert.deepEqual(
+          listRelativeFiles(path.join(koromixScopeDir, `koffi-win32-${arch}`)),
+          ['index.js', 'package.json', `win32_${arch}/koffi.node`].sort()
+        )
+        assert.equal(
+          await readFile(
+            path.join(koromixScopeDir, `koffi-win32-${arch}`, `win32_${arch}`, 'koffi.node'),
+            'utf8'
+          ),
+          `@koromix/koffi-win32-${arch}@${koffiVersion}`
+        )
+      } else {
+        assert.equal(fs.existsSync(koffiDestDir), false)
+        assert.equal(fs.existsSync(koromixScopeDir), false)
       }
     }
 
+    // Exact-target win32 reuse must skip fetching and preserve koffi on a failed arch swap.
     installSorbetTargetBinaries(
-      { platform: 'linux', arch: 'arm64' },
+      { platform: 'win32', arch: 'arm64' },
       {
         sorbetRoot,
         sourceRoot: emptySourceRoot,
         sandboxRuntimeSourceDir: srtSrcDir,
+        koffiSourceDir: koffiSrcDir,
         fetchPackage
       }
     )
     installSorbetTargetBinaries(
+      { platform: 'win32', arch: 'arm64' },
+      {
+        sorbetRoot,
+        sourceRoot: emptySourceRoot,
+        sandboxRuntimeSourceDir: srtSrcDir,
+        koffiSourceDir: koffiSrcDir,
+        fetchPackage: () => {
+          throw new Error('must reuse exact win32 koffi target')
+        }
+      }
+    )
+    assert.throws(
+      () =>
+        installSorbetTargetBinaries(
+          { platform: 'win32', arch: 'x64' },
+          {
+            sorbetRoot,
+            sourceRoot: emptySourceRoot,
+            sandboxRuntimeSourceDir: srtSrcDir,
+            koffiSourceDir: koffiSrcDir,
+            fetchPackage: (name) => fetchPackage(name, '0.0.0-wrong')
+          }
+        ),
+      /Invalid koffi binary package/
+    )
+    assert.deepEqual(await readdir(koromixScopeDir), ['koffi-win32-arm64'])
+    assert.equal(
+      fs.existsSync(path.join(koromixScopeDir, 'koffi-win32-arm64', 'win32_arm64', 'koffi.node')),
+      true
+    )
+    assert.equal(fs.existsSync(path.join(vendorDestDir, 'srt-win', 'arm64', 'srt-win.exe')), true)
+
+    // Swapping from win32 back to linux cleans up koffi and reuses the exact linux target.
+    installSorbetTargetBinaries(
       { platform: 'linux', arch: 'arm64' },
       {
         sorbetRoot,
         sourceRoot: emptySourceRoot,
         sandboxRuntimeSourceDir: srtSrcDir,
+        koffiSourceDir: koffiSrcDir,
+        fetchPackage
+      }
+    )
+    assert.equal(fs.existsSync(koffiDestDir), false)
+    assert.equal(fs.existsSync(koromixScopeDir), false)
+    installSorbetTargetBinaries(
+      { platform: 'linux', arch: 'arm64' },
+      {
+        sorbetRoot,
+        sourceRoot: emptySourceRoot,
+        sandboxRuntimeSourceDir: srtSrcDir,
+        koffiSourceDir: koffiSrcDir,
         fetchPackage: () => {
           throw new Error('must reuse exact target')
         }
@@ -972,6 +1223,7 @@ test('Sorbet target binary staging swaps connector and sandbox-runtime vendor as
             sorbetRoot,
             sourceRoot: emptySourceRoot,
             sandboxRuntimeSourceDir: srtSrcDir,
+            koffiSourceDir: koffiSrcDir,
             fetchPackage: (name) => fetchPackage(name, '0.0.0-wrong')
           }
         ),
