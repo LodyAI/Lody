@@ -90,7 +90,12 @@ type Capture = {
 
 // A turn can render consecutive text entries as separate virtual rows. Do not
 // mistake those rows for separate messages, or snapshot a gap in a virtualized
-// selection while its intervening rows are still unavailable.
+// selection while its intervening rows are still unavailable. Intervening rows
+// may be process chrome (group headers, activity summaries, tool steps): the
+// Markdown snapshot only captures [data-message-quote-text] prose regions, so
+// drag-selecting continuous narration across them loses nothing the user meant
+// to quote. What stays rejected is a cross-turn selection or an interval whose
+// rows are not all mounted, where prose could be missing from the snapshot.
 function isSinglePassage(root: HTMLElement, start: Element, end: Element): boolean {
   if (start === end) return true;
   const startRow = start.closest<HTMLElement>('[data-conversation-row-key]');
@@ -114,10 +119,7 @@ function isSinglePassage(root: HTMLElement, start: Element, end: Element): boole
   );
   return (
     rows.length === last - first + 1 &&
-    rows.every(
-      (row) =>
-        row.dataset.conversationTurnId === turnId && row.querySelector('[data-message-quote-text]')
-    )
+    rows.every((row) => row.dataset.conversationTurnId === turnId)
   );
 }
 

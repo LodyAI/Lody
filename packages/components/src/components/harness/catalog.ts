@@ -1,9 +1,5 @@
 /* Presentation types and pairing choices. Provider availability comes from Sorbet. */
 
-/** The product the copy and shell name. */
-export const BRAND = 'Lody';
-export const CLI = 'lody';
-
 export type DeviceKind = 'laptop' | 'desktop' | 'server' | 'cloud';
 export type DeviceStatus = 'online' | 'idle' | 'offline';
 
