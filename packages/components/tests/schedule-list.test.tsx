@@ -50,7 +50,9 @@ import {
   lodyPresenceSyncStateAtom,
 } from '../src/atoms/presence';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
-import { scheduleRegistryAtom } from '../src/atoms/schedules';
+import { pendingDesktopScheduleModalAtom, scheduleRegistryAtom } from '../src/atoms/schedules';
+import { useOpenSchedule } from '../src/hooks/use-open-schedule';
+import { Route as SchedulesRoute } from '../src/routes/$workspaceName/_auth/schedules.lazy';
 import { currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
 import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
 import { scheduleDeclarationSigner } from './helpers/encrypted-dispatch-signer';
@@ -76,6 +78,8 @@ const workspaceHarness = vi.hoisted(() => ({
   detailDoc: null as ScheduleDocument | null,
   toasts: [] as string[],
   navigates: [] as unknown[],
+  routeParams: { workspaceName: 'ws-slug', scheduleId: undefined as string | undefined },
+  pathname: '/ws-slug/schedules',
 }));
 
 vi.mock('../src/hooks/use-mobile', () => ({
@@ -92,9 +96,26 @@ vi.mock('../src/lib/electron', async (importOriginal) => {
   };
 });
 vi.mock('@tanstack/react-router', () => ({
+  createLazyFileRoute: () => (options: { component: () => unknown }) => ({
+    ...options,
+    useParams: () => ({ workspaceName: workspaceHarness.routeParams.workspaceName }),
+  }),
+  useParams: () => ({ scheduleId: workspaceHarness.routeParams.scheduleId }),
   useNavigate: () => (arg: unknown) => {
     workspaceHarness.navigates.push(arg);
   },
+  useRouter: () => ({
+    navigate: (arg: unknown) => {
+      workspaceHarness.navigates.push(arg);
+    },
+    state: {
+      location: {
+        get pathname() {
+          return workspaceHarness.pathname;
+        },
+      },
+    },
+  }),
 }));
 vi.mock('../src/hooks/use-workspace-feature', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/hooks/use-workspace-feature')>();
@@ -1141,6 +1162,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     workspaceHarness.toasts = [];
     workspaceHarness.navigates = [];
     workspaceHarness.detailDoc = null;
+    workspaceHarness.routeParams = { workspaceName: 'ws-slug', scheduleId: undefined };
+    workspaceHarness.pathname = '/ws-slug/schedules';
     workspaceHarness.machines = new Map([
       [
         machineId,
@@ -2401,7 +2424,8 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         ['cloudMachines:upsertScheduleAlarm', cloudBId],
         ['cloudMachines:deleteScheduleAlarm', cloudAId],
       ]);
-      expect(workspaceHarness.navigates).toHaveLength(1);
+      expect(workspaceHarness.navigates).toEqual([]);
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     } finally {
       onlineSpy.mockRestore();
     }
@@ -2494,6 +2518,216 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     expect(api).not.toBeNull();
     await renderWithPlatform(TEST_CLOUD_PLATFORM);
     expect(api).not.toBeNull();
+  });
+
+  it('opens, closes, creates, cancels and opens a chat from the desktop modal without pushing modal history entries', async () => {
+    const doc = await seedSchedule({
+      scheduleId: 'sched-modal-history',
+      title: 'History check',
+      destination: { kind: 'existing_session', sessionId: boundSessionId },
+    });
+    workspaceHarness.detailDoc = doc;
+    await mountWorkspace();
+
+    // Open an existing schedule row on desktop: modal opens locally without calling navigate.
+    const rowButton = [...container.querySelectorAll<HTMLButtonElement>('[data-schedule-row] button')]
+      .find((el) => el.textContent?.includes('History check'));
+    expect(rowButton).toBeTruthy();
+    await act(async () => {
+      rowButton!.click();
+    });
+    await flushUi();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(workspaceHarness.navigates).toEqual([]);
+
+    // Close the modal via its Close button: modal closes without calling navigate.
+    const closeBtn = document.body.querySelector<HTMLButtonElement>(
+      '[role="dialog"] button[aria-label="Close"]'
+    );
+    expect(closeBtn).toBeTruthy();
+    await act(async () => {
+      closeBtn!.click();
+    });
+    await flushUi();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(workspaceHarness.navigates).toEqual([]);
+
+    // Open New schedule modal and cancel it: still zero navigate calls.
+    await clickButtonText(container, i18nInstance.t('schedules.new', 'New schedule'));
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(workspaceHarness.navigates).toEqual([]);
+    await clickButtonText(document.body.querySelector('[role="dialog"]')!, 'Cancel');
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(workspaceHarness.navigates).toEqual([]);
+
+    // Reopen schedule, switch to Run history, and open its bound chat:
+    // modal closes and pushes ONLY the session route.
+    await act(async () => {
+      rowButton!.click();
+    });
+    await flushUi();
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    const historyTab = [...dialog.querySelectorAll<HTMLElement>('[role="tab"]')].find((tab) =>
+      tab.textContent?.includes(i18nInstance.t('schedules.tabs.history', 'Run history'))
+    );
+    expect(historyTab).toBeTruthy();
+    await act(async () => {
+      historyTab!.click();
+    });
+    await flushUi();
+    const openChatBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+      btn.textContent?.includes(i18nInstance.t('schedules.history.openChat', 'Open chat'))
+    );
+    expect(openChatBtn).toBeTruthy();
+    await act(async () => {
+      openChatBtn!.click();
+    });
+    await flushUi();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(workspaceHarness.navigates).toEqual([
+      {
+        to: '/$workspaceName/sessions/$sessionId',
+        params: { workspaceName: 'ws-slug', sessionId: boundSessionId },
+      },
+    ]);
+  });
+
+  it('hands off desktop /schedules/$scheduleId deep links via replace: true and keeps mobile pushed routes', async () => {
+    const doc = await seedSchedule({
+      scheduleId: 'sched-deep-link',
+      title: 'Deep linked task',
+    });
+    workspaceHarness.detailDoc = doc;
+    workspaceHarness.routeParams = { workspaceName: 'ws-slug', scheduleId: 'sched-deep-link' };
+    const SchedulesLayoutComponent = (
+      SchedulesRoute as unknown as { component: () => React.ReactNode }
+    ).component;
+
+    const testPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQuery: () => undefined as never,
+        useMutation: (() => async () => ({ synced: true, nextWakeAt: Date.now() + 60_000 })) as never,
+        useAction: (() => async () => ({ status: 'waking', powerState: 'waking' })) as never,
+      },
+    };
+
+    // Desktop deep link opens modal and replaces URL back to /schedules.
+    await act(async () => {
+      root.render(
+        <PlatformContext.Provider value={testPlatform}>
+          <I18nextProvider i18n={i18nInstance}>
+            <Provider store={store}>
+              <SchedulesLayoutComponent />
+            </Provider>
+          </I18nextProvider>
+        </PlatformContext.Provider>
+      );
+    });
+    await flushUi();
+    await flushUi();
+
+    expect(workspaceHarness.navigates).toEqual([
+      {
+        to: '/$workspaceName/schedules',
+        params: { workspaceName: 'ws-slug' },
+        replace: true,
+      },
+    ]);
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain(
+      'Deep linked task'
+    );
+    expect(store.get(pendingDesktopScheduleModalAtom)).toBeNull();
+
+    // Mobile deep link keeps the pushed full-page view without replacing to /schedules.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    workspaceHarness.navigates = [];
+    layout.mobile = true;
+    await act(async () => {
+      root.render(
+        <PlatformContext.Provider value={testPlatform}>
+          <I18nextProvider i18n={i18nInstance}>
+            <Provider store={store}>
+              <SchedulesLayoutComponent />
+            </Provider>
+          </I18nextProvider>
+        </PlatformContext.Provider>
+      );
+    });
+    await flushUi();
+    await flushUi();
+
+    expect(workspaceHarness.navigates).toEqual([]);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.textContent).toContain('Deep linked task');
+  });
+
+  it('useOpenSchedule avoids duplicate /schedules navigation on desktop and pushes child route on mobile', async () => {
+    function OpenScheduleProbe() {
+      const { openSchedule } = useOpenSchedule();
+      return (
+        <button type="button" data-testid="open-new-schedule" onClick={() => openSchedule('new')}>
+          Open
+        </button>
+      );
+    }
+
+    // Already on /ws-slug/schedules on desktop: sets handoff atom, zero navigate calls.
+    workspaceHarness.pathname = '/ws-slug/schedules/';
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <OpenScheduleProbe />
+        </Provider>
+      );
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-new-schedule"]')!.click();
+    });
+    expect(store.get(pendingDesktopScheduleModalAtom)).toEqual({
+      workspaceName: 'ws-slug',
+      scheduleId: 'new',
+    });
+    expect(workspaceHarness.navigates).toEqual([]);
+
+    // On /ws-slug/chat on desktop: sets handoff atom and navigates once to /schedules.
+    store.set(pendingDesktopScheduleModalAtom, null);
+    workspaceHarness.pathname = '/ws-slug/chat';
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-new-schedule"]')!.click();
+    });
+    expect(store.get(pendingDesktopScheduleModalAtom)).toEqual({
+      workspaceName: 'ws-slug',
+      scheduleId: 'new',
+    });
+    expect(workspaceHarness.navigates).toEqual([
+      { to: '/$workspaceName/schedules', params: { workspaceName: 'ws-slug' } },
+    ]);
+
+    // On mobile: navigates directly to /$workspaceName/schedules/$scheduleId.
+    store.set(pendingDesktopScheduleModalAtom, null);
+    workspaceHarness.navigates = [];
+    layout.mobile = true;
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <OpenScheduleProbe />
+        </Provider>
+      );
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="open-new-schedule"]')!.click();
+    });
+    expect(store.get(pendingDesktopScheduleModalAtom)).toBeNull();
+    expect(workspaceHarness.navigates).toEqual([
+      {
+        to: '/$workspaceName/schedules/$scheduleId',
+        params: { workspaceName: 'ws-slug', scheduleId: 'new' },
+      },
+    ]);
   });
 });
 

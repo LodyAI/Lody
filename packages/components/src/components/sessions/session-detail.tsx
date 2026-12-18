@@ -65,6 +65,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { PluginRoute } from '../../plugins/plugin-route';
 import { MobilePluginContainer } from '../../plugins/mobile-container';
+import { buildPluginPanelCloseNavigation } from '../../plugins/routed-navigation';
 import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
@@ -7182,7 +7183,9 @@ const SessionDetail = ({
   const [pluginId, panelId] = panelKey?.split(':') ?? [];
   panelParams.delete('panel');
   const closePanel = () =>
-    void router.navigate({ href: router.state.location.pathname + '?' + panelParams });
+    void router.navigate(
+      buildPluginPanelCloseNavigation(router.state.location.pathname, panelParams)
+    );
   const pluginPanel =
     workspaceSlug && currentWorkspaceId && pluginId && panelId ? (
       <PluginRoute

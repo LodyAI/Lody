@@ -13,7 +13,7 @@ import { markMobileBackNavigation } from '@/lib/mobile-back-navigation';
 import { useCommand } from '@/lib/commands';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtomValue, useSetAtom, useStore } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { toast } from '@/lib/toast';
 import { useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
@@ -49,6 +49,7 @@ import {
 } from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { mobileHomeReturnTabAtom } from '@/atoms/mobile-home-state';
+import { pendingDesktopScheduleModalAtom } from '@/atoms/schedules';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
   onlineMachineIdsAtom,
@@ -227,17 +228,36 @@ function SupportedSchedulesWorkspace({
   const localProjects = useVisibleLocalProjects({ includeMachineFlock: true });
   const onlineMachines = useAtomValue(onlineMachineIdsAtom);
   const presenceSync = useAtomValue(lodyPresenceSyncStateAtom);
+  const mobile = useIsMobile();
+  const [pendingDesktopModal, setPendingDesktopModal] = useAtom(pendingDesktopScheduleModalAtom);
+  const [desktopModalId, setDesktopModalId] = useState<string | null>(() =>
+    !mobile && scheduleId ? scheduleId : null
+  );
+  useEffect(() => {
+    if (!mobile && scheduleId) {
+      setDesktopModalId(scheduleId);
+    }
+  }, [mobile, scheduleId]);
+  useEffect(() => {
+    if (mobile || !pendingDesktopModal) return;
+    if (pendingDesktopModal.workspaceName !== slug) return;
+    setDesktopModalId(pendingDesktopModal.scheduleId);
+    setPendingDesktopModal(null);
+  }, [mobile, pendingDesktopModal, setPendingDesktopModal, slug]);
+  const activeScheduleId = mobile ? scheduleId : (desktopModalId ?? undefined);
   const openSession = (id: string) => {
+    if (!mobile) {
+      setDesktopModalId(null);
+    }
     if (slug)
       void navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: slug, sessionId: id as SessionId },
       });
   };
-  const mobile = useIsMobile();
   const { openSettings } = useOpenSettings();
   const store = useStore();
-  const detail = useScheduleDocument(scheduleId);
+  const detail = useScheduleDocument(activeScheduleId);
   const [error, setError] = useState<{ message: string; machineId?: MachineId }>();
   const [confirmation, setConfirmation] = useState<{
     title: string;
@@ -252,9 +272,15 @@ function SupportedSchedulesWorkspace({
   const inFlightRunsRef = useRef(new Set<string>());
   const [inFlightRunIds, setInFlightRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const runGenerationRef = useRef(0);
+  const previousWorkspaceIdRef = useRef(runtime?.workspaceId);
   useEffect(() => {
     runGenerationRef.current += 1;
     setConfirmation(undefined);
+    const prevWorkspaceId = previousWorkspaceIdRef.current;
+    previousWorkspaceIdRef.current = runtime?.workspaceId;
+    if (prevWorkspaceId && prevWorkspaceId !== runtime?.workspaceId) {
+      setDesktopModalId(null);
+    }
   }, [runtime?.workspaceId]);
   useEffect(
     () => () => {
@@ -286,12 +312,17 @@ function SupportedSchedulesWorkspace({
       cancelled = true;
     };
   }, [runtime]);
-  // Phone list lives on the home schedules tab (workspace switch, search,
-  // settings, bottom bar). Closing or saving replaces this page with that
-  // tab. Desktop still returns to the schedules route.
+  // Desktop manages the detail modal in local state so opening or closing it
+  // never occupies a router history entry. Phone list lives on the home
+  // schedules tab (workspace switch, search, settings, bottom bar), so closing
+  // or saving replaces this page with that tab.
   const open = (id?: string) => {
+    if (!mobile) {
+      setDesktopModalId(id ?? null);
+      return;
+    }
     if (!slug) return;
-    if (!id && mobile) {
+    if (!id) {
       setReturnTab('schedules');
       void navigate({
         to: '/$workspaceName/chat',
@@ -300,21 +331,17 @@ function SupportedSchedulesWorkspace({
       });
       return;
     }
-    void navigate(
-      id
-        ? {
-            to: '/$workspaceName/schedules/$scheduleId',
-            params: { workspaceName: slug, scheduleId: id },
-          }
-        : { to: '/$workspaceName/schedules', params: { workspaceName: slug } }
-    );
+    void navigate({
+      to: '/$workspaceName/schedules/$scheduleId',
+      params: { workspaceName: slug, scheduleId: id },
+    });
   };
   useMobileBackHandler(
     () => {
       markMobileBackNavigation();
       open();
     },
-    { enabled: Boolean(mobile && scheduleId), layer: 'page' }
+    { enabled: Boolean(mobile && activeScheduleId), layer: 'page' }
   );
   if (createScheduleRef) createScheduleRef.current = () => open('new');
   useEffect(() => {
@@ -701,7 +728,7 @@ function SupportedSchedulesWorkspace({
       }
       throw err;
     }
-    if (scheduleId === id) open();
+    if (activeScheduleId === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!repository || !user || !runtime) return;
@@ -874,7 +901,7 @@ function SupportedSchedulesWorkspace({
         })),
     chat: chatFor(item),
   });
-  const row = registry.rows.find((r) => r.scheduleId === scheduleId);
+  const row = registry.rows.find((r) => r.scheduleId === activeScheduleId);
   const isOwner = !!row && row.ownerId === user?.id;
   const rowMachine = row ? machines.get(row.machineId as never) : undefined;
   const canManage =
@@ -885,7 +912,7 @@ function SupportedSchedulesWorkspace({
       cloudMachinesById,
     });
   const [tab, setTab] = useState<'settings' | 'history'>('settings');
-  useEffect(() => setTab('settings'), [scheduleId]);
+  useEffect(() => setTab('settings'), [activeScheduleId]);
   useCommand({
     id: 'schedules.pause',
     title: t('commands.schedules.pause', 'Pause Schedule'),
@@ -946,7 +973,11 @@ function SupportedSchedulesWorkspace({
     <ScheduleDetailHeader
       kind={row?.scheduledMessage ? 'message' : 'task'}
       title={
-        row ? displayTitle(row) : scheduleId === 'new' ? t('schedules.new', 'New schedule') : ''
+        row
+          ? displayTitle(row)
+          : activeScheduleId === 'new'
+            ? t('schedules.new', 'New schedule')
+            : ''
       }
       status={status}
       enabled={
@@ -973,7 +1004,7 @@ function SupportedSchedulesWorkspace({
   );
   const showTabs = !!row && !row.scheduledMessage;
   // Saving and closing return to the full list.
-  const settings = !scheduleId ? null : scheduleId === 'new' ? (
+  const settings = !activeScheduleId ? null : activeScheduleId === 'new' ? (
     <ScheduleEditor
       key={`${runtime?.workspaceId}:new`}
       onSaved={() => open()}
@@ -1009,7 +1040,7 @@ function SupportedSchedulesWorkspace({
       ) : null}
       {detail.document.message ? (
         <ScheduledMessageEditor
-          key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
+          key={`${runtime?.workspaceId}:${activeScheduleId}:${row.activationId}`}
           document={detail.document}
           disabledReason={
             !isOwner
@@ -1039,7 +1070,7 @@ function SupportedSchedulesWorkspace({
         />
       ) : (
         <ScheduleEditor
-          key={`${runtime?.workspaceId}:${scheduleId}:${row.activationId}`}
+          key={`${runtime?.workspaceId}:${activeScheduleId}:${row.activationId}`}
           document={detail.document}
           disabledReason={
             !isOwner
@@ -1079,7 +1110,7 @@ function SupportedSchedulesWorkspace({
     <ScheduleListView
       currentUserId={user?.id}
       {...registry}
-      selectedId={scheduleId}
+      selectedId={activeScheduleId}
       onOpen={open}
       onNew={() => open('new')}
       onToggle={toggle}
@@ -1154,11 +1185,11 @@ function SupportedSchedulesWorkspace({
         </p>
       ) : null}
       <div {...stylex.props(styles.content)}>
-        {mobile && scheduleId ? <ScheduleDetailPage>{body}</ScheduleDetailPage> : list}
+        {mobile && activeScheduleId ? <ScheduleDetailPage>{body}</ScheduleDetailPage> : list}
       </div>
       {mobile ? null : (
         <ScheduleDetailModal
-          open={!!scheduleId}
+          open={!!activeScheduleId}
           title={row ? displayTitle(row) : t('schedules.new', 'New schedule')}
           onClose={() => open()}
         >

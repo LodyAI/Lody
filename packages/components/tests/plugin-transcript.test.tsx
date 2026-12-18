@@ -1389,3 +1389,110 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await owner.close();
   }
 }, 15_000);
+
+it('replaces router history when opening or closing a plugin panel on the active session', async () => {
+  const {
+    createMemoryHistory,
+    createRootRoute,
+    createRoute,
+    createRouter,
+    Outlet,
+    RouterProvider,
+    useRouter,
+  } = await import('@tanstack/react-router');
+  const { buildPluginPanelCloseNavigation, usePluginNavigation } = await import(
+    '../src/plugins/routed-navigation'
+  );
+
+  let openPlugin: ReturnType<typeof usePluginNavigation> | null = null;
+  let closeActivePanel: (() => void) | null = null;
+
+  const rootRoute = createRootRoute({ component: () => <Outlet /> });
+  const workspaceRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '$workspaceName',
+    component: () => <Outlet />,
+  });
+  const sessionRoute = createRoute({
+    getParentRoute: () => workspaceRoute,
+    path: 'sessions/$sessionId',
+    component: function SessionProbe() {
+      const router = useRouter();
+      openPlugin = usePluginNavigation();
+      closeActivePanel = () => {
+        const panelParams = new URLSearchParams(router.state.location.searchStr);
+        panelParams.delete('panel');
+        void router.navigate(
+          buildPluginPanelCloseNavigation(router.state.location.pathname, panelParams)
+        );
+      };
+      return <div data-testid="session-probe">{router.state.location.href}</div>;
+    },
+  });
+  const routeTree = rootRoute.addChildren([workspaceRoute.addChildren([sessionRoute])]);
+  const history = createMemoryHistory({
+    initialEntries: ['/acme/sessions/sess-1', '/acme/sessions/sess-2'],
+  });
+  const router = createRouter({ routeTree, history });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(<RouterProvider router={router} />);
+    });
+    await act(async () => {
+      await router.load();
+    });
+
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2');
+
+    // Opening a panel on the SAME session replaces history instead of pushing.
+    await act(async () => {
+      openPlugin!('demo', 'inspector', 'panel', { tab: 'logs' }, {
+        machineId: 'm1',
+        sessionId: 'sess-2',
+      });
+      await router.load();
+    });
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe(
+      '/acme/sessions/sess-2?tab=logs&panel=demo%3Ainspector'
+    );
+
+    // Closing the panel replaces history and preserves non-panel search params.
+    await act(async () => {
+      closeActivePanel!();
+      await router.load();
+    });
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2?tab=logs');
+
+    // Opening a panel with no extra params and closing removes the `?` cleanly.
+    await act(async () => {
+      await router.navigate({ href: '/acme/sessions/sess-2', replace: true });
+      openPlugin!('demo', 'inspector', 'panel', {}, { machineId: 'm1', sessionId: 'sess-2' });
+      await router.load();
+    });
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2?panel=demo%3Ainspector');
+    await act(async () => {
+      closeActivePanel!();
+      await router.load();
+    });
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2');
+
+    // Opening a panel on a DIFFERENT session pushes a new history entry as usual.
+    await act(async () => {
+      openPlugin!('demo', 'inspector', 'panel', {}, { machineId: 'm1', sessionId: 'sess-3' });
+      await router.load();
+    });
+    expect(history.length).toBe(3);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-3?panel=demo%3Ainspector');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
