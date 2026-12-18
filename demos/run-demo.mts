@@ -984,7 +984,7 @@ async function seedPresetIntoCache(
                   v: 1,
                   kind: 'human',
                   userId: localUserId,
-                  name: 'Demo User',
+                  name: turn.authorName ?? 'Maya Lin',
                 },
                 inputOrigin: 'human',
                 inputConfig: {
@@ -1060,12 +1060,12 @@ async function seedPresetIntoCache(
                     timestamp: new Date(turnMs).toISOString(),
                     status: 'handled',
                     items: [{ type: 'text', text: turn.user }],
-                    userId: localUserId,
+                    userId: turn.authorId ?? localUserId,
                     author: {
                       v: 1,
                       kind: 'human',
-                      userId: localUserId,
-                      name: 'Demo User',
+                      userId: turn.authorId ?? localUserId,
+                      name: turn.authorName ?? 'Maya Lin',
                     },
                     inputOrigin: 'human',
                     inputConfig: {

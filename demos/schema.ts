@@ -74,9 +74,19 @@ export type DemoAgentSpec = {
   defaultGeneratedTitle?: string;
 };
 
+export type DemoTeamMember = {
+  id: string;
+  name: string;
+  role: string;
+};
+
 export type DemoSessionTurn = {
   user: string;
   reply: string;
+  /** Optional display name of the team member who sent this user turn. */
+  authorName?: string;
+  /** Optional synthetic user ID of the team member who sent this user turn. */
+  authorId?: string;
   writeFiles?: DemoAcpWriteFile[];
 };
 
@@ -124,6 +134,8 @@ export type DemoScenario = {
   id: string;
   name: string;
   description: string;
+  /** Team members who collaborate and author turns across workspace sessions. */
+  teamMembers?: DemoTeamMember[];
   /** Display name for the primary local connected machine. */
   primaryMachineName?: string;
   /** Additional built-in machines seeded into workspace metadata. */
