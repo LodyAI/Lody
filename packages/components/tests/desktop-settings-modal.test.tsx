@@ -29,6 +29,8 @@ import { PlatformContext } from '@lody/platform/react';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
+  useParams: () => ({}),
   useRouter: () => ({ navigate: vi.fn() }),
 }));
 
