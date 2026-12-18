@@ -3356,6 +3356,8 @@ describe('Today code blocks and node links in the editor', () => {
       await import('../src/components/today/editor/today-editor-controller');
     expect(todayTypedTableHeader('| Owner | Due |')).toEqual(['Owner', 'Due']);
     expect(todayTypedTableHeader('| a \\| b | c |')).toEqual(['a | b', 'c']);
+    expect(todayTypedTableHeader('| a\\|b || c |')).toEqual(['a|b', '', 'c']);
+    expect(todayTypedTableHeader('| a\\|b |')).toBeNull();
     expect(todayTypedTableHeader('| one |')).toBeNull();
     expect(todayTypedTableHeader('a | b')).toBeNull();
     const ctx = await mount('| Owner | Due |');

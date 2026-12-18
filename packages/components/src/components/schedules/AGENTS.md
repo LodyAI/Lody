@@ -46,8 +46,10 @@
   not fork look-alikes; pass props to shared controls.
 - Machine choices are owned machines with agents. New schedules use
   `pickScheduleAgent` over `readChatLandingDefaults`, then `seedScheduleAgentRunRef`
-  to restore the landing's Agent, model, options and advertised permissions from
-  `agentDefaultsCache`. Reseed on machine or Agent changes; never carry credentials.
+  for Agent defaults. Reseed on machine or Agent changes; never carry credentials.
+  `useScheduleAgentState` owns Role selection: freeze via `freezeAgentRoleIntoRunRef`
+  (requiring `BoundAgentRole`), allow offline machines (`ignoreOfflineMachines`),
+  detach on pinned-knob or reconcile drift, and keep frozen settings when a Role is deleted.
 - `collectScheduleSaveIssues` tags every blocker with the control that fixes it
   (`form | machine | agent | destination | mcp`) and `missing | invalid`. Each is an
   exclamation mark (`FieldIssueMark`) next to that control, never a list at the
@@ -89,19 +91,17 @@
   create/edit/resume/run require the machine's protocol capability. Never fall
   back to a different Agent.
 - List (`schedule-list.tsx`): two sections, Scheduled tasks and Scheduled
-  messages. Only messages get an ⓘ popover saying they send once; tasks need
-  none. Rows are name + summary (frequency · Agent · machine), destination (a
-  chat destination is a button that opens the chat) and status in words from
-  `describeScheduleState`; colour and glyph mark only states needing a look.
-  A scheduled message shows its own text (the stored title is fallback only)
-  on the viewer's clock. No status pills or dots, no resizable columns. Project, ownership (`ownerId`),
-  and status filters and sort sit above the sections. Every row has a ⋯ menu and the same
-  context menu (open, run, pause/resume, open chat, last run, delete); delete
-  always confirms. The hover action is Run for a manual task, Pause/Resume
-  (`RotateCcw`, never `Play`) for a timed one, Delete for a finished message;
-  it is visible by default and hidden only behind `@media (hover: hover)`.
-  "Clear finished" deletes every finished scheduled message after one confirm.
-  Run from the list confirms busy or unknown bound chats; otherwise it starts immediately.
+  messages. Only messages get an ⓘ popover saying they send once. Rows show
+  name + summary (frequency · owner · Role · Agent · machine), destination (a
+  chat button when bound) and status words from `describeScheduleState`.
+  A scheduled message shows its own text (title fallback) on the viewer's clock.
+  No status pills, dots, or resizable columns. Project, ownership (`ownerId`),
+  status filters and sort sit above sections. Row ⋯ and context menus match
+  (open, run, pause/resume, open chat, last run, delete); delete confirms.
+  Hover action is Run (manual), Pause/Resume (`RotateCcw`, never `Play`), or
+  Delete (ended message); hidden only behind `@media (hover: hover)`.
+  "Clear finished" deletes ended messages after one confirm.
+  Run from the list confirms busy or unknown bound chats.
 - Chrome: every control is an `@lody/ui` primitive (Button, Input, Select,
   Combobox, Menu, Popover, Switch, Tabs, Tooltip, ContextMenu, Skeleton,
   `@/ui/dialog`); `className` carries

@@ -32,10 +32,11 @@ pub use publication::{
     creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
 };
 pub use roost_history::{
-    RawRoostTurn, RoostProjectionOptions, RoostTurnClassification, classify_raw_roost_turn,
-    classify_raw_roost_turn_with_options, is_valid_encrypted_proposal_outcome_update,
-    merge_loro_and_roost_entries, normalize_history_entry_records,
-    preserves_immutable_encrypted_user_fields, reconstruct_roost_entries,
+    ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions, RoostTurnClassification,
+    classify_raw_roost_turn, classify_raw_roost_turn_with_options,
+    is_valid_encrypted_proposal_outcome_update, merge_loro_and_roost_entries,
+    normalize_history_entry_records, preserves_immutable_encrypted_user_fields,
+    reconstruct_roost_entries, reconstruct_roost_entries_detailed_with_options,
     reconstruct_roost_entries_with_options,
 };
 pub use s1::{

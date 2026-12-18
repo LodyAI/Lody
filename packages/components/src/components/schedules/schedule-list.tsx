@@ -88,6 +88,8 @@ export type ScheduleRowContext = {
   owner?: string;
   machine: string;
   timeZone?: string;
+  /** Live or snapshot Role label (`emoji name`), when the schedule uses an Agent Role. */
+  role?: string;
   agent: string;
   /** `null` for a chat-only schedule that is not bound to any project. */
   project: string | null;
@@ -712,6 +714,12 @@ function ScheduleListRow({
           >
             {entry.owner}
           </span>
+          {context?.role ? (
+            <>
+              <span {...stylex.props(styles.separator)}>·</span>
+              <span {...stylex.props(styles.summaryPart)}>{context.role}</span>
+            </>
+          ) : null}
           {context?.chat ? (
             <span {...stylex.props(styles.narrowOnly)}>
               <span {...stylex.props(styles.separator)}>·</span>
@@ -1034,7 +1042,9 @@ export function ScheduleListView({
   const visible = entries
     .filter(
       (entry) =>
-        nameOf(entry.row).toLowerCase().includes(query) &&
+        (!query ||
+          nameOf(entry.row).toLowerCase().includes(query) ||
+          (entry.context?.role?.toLowerCase().includes(query) ?? false)) &&
         matchesOwner(entry, currentUserId ? ownerFilter : 'all') &&
         matchesProject(entry, project) &&
         matchesStatus(entry, statusFilter)

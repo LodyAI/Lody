@@ -168,11 +168,21 @@ fn require_nonempty_param(params: &Value, key: &str) -> PortResult<()> {
 pub(crate) async fn handle_machine_rpc(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
     }
+    let raw_request_bytes = body.len();
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return rpc_port_err(&PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid JSON request body: {err}"),
+            ));
+        }
+    };
     if !payload.is_object() {
         return rpc_port_err(&PortError::new(
             PortErrorKind::InvalidInput,
@@ -223,7 +233,9 @@ pub(crate) async fn handle_machine_rpc(
             .unwrap_or("local")
             .to_string(),
     );
-    let caller = if method == "session/get-active-invocation-context" {
+    let caller = if method == "session/get-active-invocation-context"
+        || method.starts_with("code-collab/v3-")
+    {
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
             account_id: (!st.local_user_id.trim().is_empty())
@@ -409,6 +421,23 @@ pub(crate) async fn handle_machine_rpc(
                 Ok(val) => rpc_ok(val),
                 Err(e) => rpc_port_err(&PortError::new(PortErrorKind::Internal, e)),
             }
+        }
+        "code-collab/v3-context"
+        | "code-collab/v3-query"
+        | "code-collab/v3-diff"
+        | "code-collab/v3-read"
+        | "code-collab/v3-save"
+        | "code-collab/v3-diff-read" => {
+            crate::code_collab_ipc::handle_code_collab_v3_machine_rpc(
+                &st,
+                caller,
+                workspace_id,
+                owner_session_id,
+                &method,
+                &payload,
+                raw_request_bytes,
+            )
+            .await
         }
         "code-collab/get-file-index"
         | "code-collab/list-dir"

@@ -1003,15 +1003,28 @@ impl ConvexAsyncClient {
         _os: &str,
         _cli_version: &str,
     ) -> PortResult<()> {
+        self.register_machine(workspace_id, machine_id, None).await
+    }
+
+    pub(crate) async fn register_machine(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        context: Option<&lody_ports::CodeCollabV3StreamsContextSnapshot>,
+    ) -> PortResult<()> {
+        let mut args = json!({
+            "cliToken": self.cfg.credentials.token,
+            "workspaceId": workspace_id,
+            "machineId": machine_id,
+        });
+        if let Some(snapshot) = context {
+            args["codeCollabV3StreamsContext"] = json!(snapshot);
+        }
         let value = self
             .call_convex(
                 "mutation",
                 "machines:upsertMachineRegistrationFromCliToken",
-                json!({
-                    "cliToken": self.cfg.credentials.token,
-                    "workspaceId": workspace_id,
-                    "machineId": machine_id,
-                }),
+                args,
             )
             .await?;
         let response: MachineRegistrationResponse = serde_json::from_value(value).map_err(|e| {

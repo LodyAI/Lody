@@ -7,6 +7,7 @@
       "@/lib/*": ["./src/lib/*"],
       "@/ui/*": ["./src/ui/*"],
       "@/hooks/*": ["./src/hooks/*"],
+      "@/queries/*": ["./src/queries/*"],
       "@/atoms/*": ["./src/atoms/*"],
       "@/components/*": ["./src/components/*"],
       "@pkg": ["../../package.json"],

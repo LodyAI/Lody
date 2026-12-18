@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { initI18n } from '../src/i18n';
 import { MotionConfig } from 'framer-motion';
-import { act } from 'react';
+import { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDefaultStore } from 'jotai';
@@ -12,6 +12,7 @@ import type {
   ProviderSetupTask,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
+import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
 import { __agentConfigs } from '../src/atoms/agents';
 import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
@@ -22,7 +23,12 @@ import {
   ProvidersPanel,
 } from '../src/components/harness/panels';
 import { Settings } from '../src/components/harness/settings';
-import { getHarness, harness, type HarnessState } from '../src/components/harness/store';
+import {
+  harness,
+  type CustomProvider,
+  type HostSettingsStatus,
+} from '../src/components/harness/store';
+import type { SorbetHostSettingsState, SorbetState } from '../src/components/harness/sorbet';
 import type { DeviceCapabilities } from '../src/components/harness/device-capabilities';
 
 // The machine bridge is mocked at the boundary the panel reads: the resolved
@@ -39,6 +45,7 @@ vi.mock('../src/components/harness/device-capabilities', () => ({
 /** Machines whose Agent store refuses a patch, and how; empty means every write lands. */
 const agentStore = vi.hoisted(() => ({
   refused: new Map<string, 'conflict' | 'not-found' | 'invalid' | 'unavailable'>(),
+  pendingGate: null as null | (() => Promise<void>),
 }));
 const machine = vi.hoisted(() => ({
   supportsEdit: true,
@@ -50,11 +57,84 @@ const machine = vi.hoisted(() => ({
   }>,
   hostPatches: [] as Array<Record<string, unknown>>,
 }));
+const mockSorbet = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  const initialSorbet = (): SorbetState => ({
+    status: 'ready',
+    mirroredAt: null,
+    credentials: {},
+    customs: [],
+    models: [],
+    authenticationMethods: [],
+    authenticationStatus: 'ready',
+  });
+  const initialHost = (): Omit<SorbetHostSettingsState, 'update' | 'retry'> => ({
+    settings: null,
+    supported: false,
+    status: 'unsupported',
+    feedbackSupported: false,
+    clearSupported: false,
+    saving: false,
+  });
+  let sorbetState: SorbetState = initialSorbet();
+  let hostState = initialHost();
+  const notify = () => listeners.forEach((listener) => listener());
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getState: () => sorbetState,
+    getHostState: () => hostState,
+    reset: () => {
+      sorbetState = initialSorbet();
+      hostState = initialHost();
+      notify();
+    },
+    applyRemote: (patch: Partial<SorbetState>) => {
+      sorbetState = { ...sorbetState, ...patch };
+      notify();
+    },
+    applyAuthentication: (
+      authenticationMethods: SorbetState['authenticationMethods'],
+      authenticationStatus: SorbetState['authenticationStatus']
+    ) => {
+      sorbetState = { ...sorbetState, authenticationMethods, authenticationStatus };
+      notify();
+    },
+    applyHostSettings: (
+      settings: SorbetHostSettings | null,
+      supported: boolean,
+      options?: {
+        status?: HostSettingsStatus;
+        feedbackSupported?: boolean;
+        clearSupported?: boolean;
+      }
+    ) => {
+      hostState = {
+        settings,
+        supported,
+        status: options?.status ?? (supported ? 'ready' : 'unsupported'),
+        feedbackSupported:
+          options?.feedbackSupported ?? (supported && settings?.harnessFeedback !== undefined),
+        clearSupported: options?.clearSupported ?? false,
+        saving: false,
+      };
+      notify();
+    },
+  };
+});
+
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
+    disconnect: async () => {},
+    createEndpoint: async () => '',
+    checkEndpoint: async () => undefined,
+    reloadMethods: async () => {},
+    deleteEndpoint: async () => {},
     refresh: async (providerId?: string) => {
-      const state = getHarness();
-      harness.applyRemote({
+      const state = mockSorbet.getState();
+      mockSorbet.applyRemote({
         credentials: state.credentials,
         customs: state.customs,
         status: 'ready',
@@ -65,10 +145,10 @@ vi.mock('../src/components/harness/sorbet', () => {
     },
     updateEndpoint: async (
       providerId: string,
-      endpoint: Pick<HarnessState['customs'][number], 'name' | 'protocol' | 'baseUrl'>
+      endpoint: Pick<CustomProvider, 'name' | 'protocol' | 'baseUrl'>
     ) => {
-      const state = getHarness();
-      harness.applyRemote({
+      const state = mockSorbet.getState();
+      mockSorbet.applyRemote({
         credentials: state.credentials,
         models: state.models,
         status: 'ready',
@@ -77,21 +157,30 @@ vi.mock('../src/components/harness/sorbet', () => {
         ),
       });
     },
+    updateHostSettings: async (patch: SorbetHostSettingsUpdate) => {
+      machine.hostPatches.push(patch as Record<string, unknown>);
+    },
   };
   return {
     useSorbetTarget: () => null,
     useSorbetManagementTarget: () => null,
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
-    sorbet: {
-      ...actions,
-      updateHostSettings: async (patch: Record<string, unknown>) => {
-        machine.hostPatches.push(patch);
-      },
-      refreshHostSettings: () => {},
+    useSorbetState: () =>
+      useSyncExternalStore(mockSorbet.subscribe, mockSorbet.getState, mockSorbet.getState),
+    useSorbetHostSettings: () => {
+      const state = useSyncExternalStore(
+        mockSorbet.subscribe,
+        mockSorbet.getHostState,
+        mockSorbet.getHostState
+      );
+      return {
+        ...state,
+        update: actions.updateHostSettings,
+        retry: () => {},
+      };
     },
-    captureSorbetActions: () => actions,
-    isCurrentSorbetActions: (value: unknown) => value === actions,
+    useSorbetActions: () => actions,
   };
 });
 
@@ -140,6 +229,9 @@ vi.mock('../src/atoms/agents', async () => {
     }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
     cmdPatchAgentConfigAtom: atom(null, async (get, set, input: AgentConfigPatchInput) => {
+      if (agentStore.pendingGate) {
+        await agentStore.pendingGate();
+      }
       const refused = agentStore.refused.get(input.config.machineId);
       if (refused) {
         const { MachineAgentError } = await import('../src/lib/machine-agent-control');
@@ -250,6 +342,7 @@ describe('harness models page', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    mockSorbet.reset();
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
     capabilities.current = { status: 'ready', models: [] };
@@ -472,7 +565,7 @@ describe('harness models page', () => {
     // The selector's first segment is a vendor prefix (`opencode-go/…`), never
     // the provider: the endpoint is the provider, and its several vendors each
     // earn a sub-group so one gateway's catalogue stays navigable.
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {},
       customs: [
         {
@@ -522,7 +615,7 @@ describe('harness models page', () => {
   });
 
   it('keeps a single-vendor endpoint as one group under its own name', async () => {
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {},
       customs: [
         {
@@ -559,7 +652,7 @@ describe('harness models page', () => {
   });
 
   it('writes the stored child model by its real provider pair and clears back to the main model', async () => {
-    harness.applyHostSettings(
+    mockSorbet.applyHostSettings(
       {
         defaultChildModel: {
           providerId: 'endpoint-uuid',
@@ -607,7 +700,7 @@ describe('harness models page', () => {
   });
 
   it('writes a picked child model by its real provider pair, not the split selector', async () => {
-    harness.applyHostSettings({}, true, { status: 'ready', clearSupported: true });
+    mockSorbet.applyHostSettings({}, true, { status: 'ready', clearSupported: true });
     withCapabilities({
       status: 'ready',
       capability: sorbetEntry({}),
@@ -681,12 +774,13 @@ describe('harness providers page: custom endpoints', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    mockSorbet.reset();
     machine.supportsEdit = true;
     machine.discovered = [
       { selector: 'gateway/m-1', providerId: 'gateway', modelId: 'm-1', displayName: 'Meridian 1' },
       { selector: 'other/x', providerId: 'other', modelId: 'x', displayName: 'Other X' },
     ];
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {
         gateway: { provider: 'gateway', method: 'key', account: 'API key', addedAt: 0 },
       },
@@ -740,14 +834,14 @@ describe('harness providers page: custom endpoints', () => {
       (container.querySelector('form') as HTMLFormElement).requestSubmit();
     });
 
-    expect(getHarness().customs[0]?.name).toBe('Team Gateway');
+    expect(mockSorbet.getState().customs[0]?.name).toBe('Team Gateway');
     expect(container.textContent).toContain('Team Gateway');
     expect(container.querySelector('form')).toBeNull();
   });
 
   it('names the backend on the two OpenAI rows instead of their auth methods', async () => {
     act(() =>
-      harness.applyAuthentication(
+      mockSorbet.applyAuthentication(
         [
           {
             id: 'sorbet:openai:api_key',
@@ -811,6 +905,7 @@ describe('harness permissions and plugins pages', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    mockSorbet.reset();
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
     agentStore.refused.clear();
@@ -872,6 +967,38 @@ describe('harness permissions and plugins pages', () => {
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
     for (const chip of container.querySelectorAll('[aria-pressed]'))
       expect((chip as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('optimistically selects Autonomy on frame 0 while the device write is in flight, and reverts if refused', async () => {
+    let releasePatch!: () => void;
+    agentStore.pendingGate = () =>
+      new Promise<void>((resolve) => {
+        releasePatch = resolve;
+      });
+    agentStore.refused.set('machine-a', 'unavailable');
+    try {
+      await act(async () => {
+        root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      });
+      expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
+
+      await act(async () => {
+        card('Full access').click();
+      });
+      // Immediately reflects clicked card before the RPC completes.
+      expect(card('Full access').getAttribute('aria-checked')).toBe('true');
+      expect(card('Ask first').getAttribute('aria-checked')).toBe('false');
+
+      await act(async () => {
+        releasePatch();
+        await Promise.resolve();
+      });
+      // Reverts to the persisted value once the machine refuses the write.
+      expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
+      expect(card('Full access').getAttribute('aria-checked')).toBe('false');
+    } finally {
+      agentStore.pendingGate = null;
+    }
   });
 
   it('names the device and the reason when a profile write misses one machine', async () => {
@@ -1016,7 +1143,7 @@ describe('harness permissions and plugins pages', () => {
 
   it('localizes the Settings navigation and Providers surface in Chinese without leaking Sorbet codenames', async () => {
     await initI18n('zh_CN');
-    harness.applyAuthentication(
+    mockSorbet.applyAuthentication(
       [
         {
           id: 'sorbet:anthropic:oauth',
@@ -1029,7 +1156,7 @@ describe('harness permissions and plugins pages', () => {
       ],
       'ready'
     );
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {},
       customs: [],
       models: [],
@@ -1113,7 +1240,7 @@ describe('harness permissions and plugins pages', () => {
       ],
     };
     harness.select('machine-a');
-    harness.applyHostSettings(
+    mockSorbet.applyHostSettings(
       {
         approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku-4-5' },
       },
@@ -1121,7 +1248,7 @@ describe('harness permissions and plugins pages', () => {
     );
 
     await act(async () => {
-      root.render(<PermissionsPanel />);
+      root.render(<PermissionsPanel scope="profile" />);
     });
 
     const text = container.textContent ?? '';
@@ -1142,7 +1269,7 @@ describe('harness permissions and plugins pages', () => {
     });
 
     await act(async () => {
-      harness.applyHostSettings(
+      mockSorbet.applyHostSettings(
         {
           sandboxMode: 'workspace-write',
           network: {

@@ -52,12 +52,13 @@ import {
   resolveLocalAttachment,
   downloadLocalAttachment,
 } from './session-local-attachments';
-import type {
-  SorbetCustomProvider,
-  SorbetCustomProviderEdit,
-  SorbetCustomProviderInput,
-  SorbetHostSettings,
-  SorbetHostSettingsUpdate,
+import {
+  isCodeCollabV3Method,
+  type SorbetCustomProvider,
+  type SorbetCustomProviderEdit,
+  type SorbetCustomProviderInput,
+  type SorbetHostSettings,
+  type SorbetHostSettingsUpdate,
 } from '@lody/shared/local-machine-rpc';
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import { readLatestUserId, summarizeHistoryQuery } from '@lody/shared/session-data';
@@ -197,7 +198,6 @@ import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
   ACPSessionId,
-  getCodeCollabFileIndexSignalFlockDocId,
   type SessionContextWindowUsage,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
@@ -301,7 +301,6 @@ import {
   isSessionActiveWithHeartbeat,
   type LiveActivityConversationItem,
   type LiveActivityStatusCounts,
-  getCodeCollabFileIndexFlockDocId,
   shouldBypassSessionQuota,
   normalizeSessionTurnInputConfig,
   hasAgentRunConfigSelection,
@@ -327,10 +326,6 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
 } from '@/agent/drivers/protocol-driver';
-import {
-  publishCodeCollabFileIndexFlock,
-  publishCodeCollabFileIndexSignalFlock,
-} from './code-collab/code-collab-flock-publish';
 import type { ModelInfo, SessionActiveInvocationContextResult } from '@lody/shared';
 import type {
   CloudNotificationsPort,
@@ -4179,18 +4174,6 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       workspaceWatchCoordinator: config.workspaceWatchCoordinator,
       publishFileIndex: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const pathCount = Object.keys(state.fileIndex).length;
-        const result = await publishCodeCollabFileIndexFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexFlockDocId(this.workspaceId, state.ownerSessionId),
-          fileIndex: state.fileIndex,
-          updatedAtMs: state.updatedAtMs,
-          reconcileRemote: state.reconcileRemote,
-          resetDiffGenerations: state.resetDiffGenerations,
-          bumpDiffPaths: state.bumpDiffPaths,
-        });
         state.signal?.throwIfAborted();
         if (state.persistAllChangesDiffStats) {
           try {
@@ -4203,33 +4186,6 @@ export class MessageHandler {
             );
           }
         }
-        this.logger.info(
-          `[code-collab-v2] file-index flock publish completed ownerSessionId=${
-            state.ownerSessionId
-          } paths=${pathCount} changed=${result.changed} reconcileRemote=${
-            state.reconcileRemote
-          } durationMs=${Date.now() - publishStartedAtMs}`
-        );
-        return result;
-      },
-      publishFileIndexSignal: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const result = await publishCodeCollabFileIndexSignalFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexSignalFlockDocId(
-            this.workspaceId,
-            state.ownerSessionId
-          ),
-          updatedAtMs: state.updatedAtMs,
-        });
-        this.logger.info(
-          `[code-collab-v2] file-index signal publish completed ownerSessionId=${
-            state.ownerSessionId
-          } revision=${result.revision} changed=${result.changed} durationMs=${
-            Date.now() - publishStartedAtMs
-          }`
-        );
       },
     });
     this.filePreviewService = new FilePreviewService({
@@ -9721,6 +9677,13 @@ export class MessageHandler {
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
+    if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      return {
+        ok: false,
+        code: 'method_unavailable',
+        error: 'method_unavailable',
+      };
+    }
     return await this.getTonboHold().withWork(
       `local-rpc:${request.method}:${uuidV4()}`,
       async () => {
@@ -9766,6 +9729,13 @@ export class MessageHandler {
     signal?: AbortSignal,
     deadlineAtMs?: number
   ): Promise<LocalMachineRpcResponse> {
+    if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      return {
+        ok: false,
+        code: 'method_unavailable',
+        error: 'method_unavailable',
+      };
+    }
     if (
       this.cleanedUp ||
       this.hostsEncryptedWorkspace?.() ||
@@ -10480,6 +10450,13 @@ export class MessageHandler {
       case 'machine/list-fork-conflicts': {
         throw new Error(`${request.method} requires an encrypted workspace RPC channel`);
       }
+      case 'code-collab/v3-context':
+      case 'code-collab/v3-query':
+      case 'code-collab/v3-read':
+      case 'code-collab/v3-diff':
+      case 'code-collab/v3-diff-read':
+      case 'code-collab/v3-save':
+        throw new Error('method_unavailable');
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);

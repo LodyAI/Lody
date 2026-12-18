@@ -4010,7 +4010,10 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_unknown_error',
 ]);
 
-export const ChatFailedCodeSchema = z.enum(['git_executable_not_found']);
+export const ChatFailedCodeSchema = z.enum([
+  'git_executable_not_found',
+  'antigravity_verification_required',
+]);
 
 export const ChatFailedMetaSchema = z.object({
   reason: ChatFailedReasonSchema,

@@ -29,6 +29,7 @@ import {
   useScheduledTaskSignature,
   type GoalChipCommandHandler,
   type ContextChipAction,
+  type ContextChipAutoDeliveryAction,
   type PrCiRun,
   type WorkspaceLocationKind,
 } from './session-info-chips';
@@ -97,6 +98,8 @@ export type SessionInfoBarProps = {
   prLinks?: SessionPullRequestLinksProps;
   /** Agent-driven PR/worktree actions shown inside the context stage. */
   contextActions?: readonly ContextChipAction[];
+  /** Auto delivery entry inside the context stage's right-side More menu. */
+  autoDeliveryAction?: ContextChipAutoDeliveryAction | null;
   /** Open the complete working-tree diff from the context diffstat. */
   onOpenAllChanges?: () => void;
   /** Related-Sessions chip (opener + Sessions/Tabs created here). A plain
@@ -106,10 +109,6 @@ export type SessionInfoBarProps = {
   /** Repositories of a multi-repository conversation: a plain cluster action
    *  with its own popover, placed before Related sessions; never staged. */
   projectMembers?: ReactNode;
-  /** The standing Auto delivery switch (`AutoDeliveryInfoBarSwitch`): a plain
-   *  cluster control after the preview actions, never staged and never in the
-   *  repository action menu. Pass it only when the switch applies. */
-  autoDelivery?: ReactNode;
   /** Open the session Browser panel. Renders a
    *  plain action chip in the cluster zone (no stage form). */
   onOpenBrowser?: () => void;
@@ -310,10 +309,10 @@ export function SessionInfoBar({
   onOpenHistoryPr,
   prLinks,
   contextActions,
+  autoDeliveryAction,
   onOpenAllChanges,
   relations,
   projectMembers,
-  autoDelivery,
   onOpenBrowser,
   onOpenIosSimulator,
   onOpenAndroidEmulator,
@@ -330,7 +329,13 @@ export function SessionInfoBar({
   const hasDiff = hasWorkspaceChanges(diffStat);
   const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
   const hasContext =
-    !!pr || hasPrLinks || !!projectName || !!branch || hasDiff || !!contextActions?.length;
+    !!pr ||
+    hasPrLinks ||
+    !!projectName ||
+    !!branch ||
+    hasDiff ||
+    !!contextActions?.length ||
+    !!autoDeliveryAction;
   const goalObjective = goal ? sanitizeGoalObjective(goal.objective) : '';
   const hasGoal = !!goal && !!goalObjective;
   const scheduleSignature = useScheduledTaskSignature(scheduledTasks);
@@ -357,6 +362,9 @@ export function SessionInfoBar({
     ? `${status.kind}:${'machineName' in status ? (status.machineName ?? '') : ''}`
     : null;
   const goalSignature = hasGoal && goal ? `${goal.status}:${goalObjective}` : null;
+  // Deliberately omits `autoDeliveryAction`: Auto delivery participates in
+  // `hasContext` so the bar mounts when it is the only context, but toggling
+  // Auto delivery must never steal stage focus from a staged Goal or Schedule.
   const contextSignature = hasContext
     ? [
         pr?.url ?? '',
@@ -414,7 +422,6 @@ export function SessionInfoBar({
     onOpenBrowser ||
     onOpenIosSimulator ||
     onOpenAndroidEmulator ||
-    autoDelivery ||
     ambientSync ||
     privateAccessStatus
   );
@@ -489,6 +496,7 @@ export function SessionInfoBar({
             onOpenHistoryPr={onOpenHistoryPr}
             prLinks={prLinks}
             actions={contextActions}
+            autoDelivery={autoDeliveryAction}
             onOpenAllChanges={onOpenAllChanges}
             diffStat={diffStat}
             prCiRuns={prCiRuns}
@@ -512,8 +520,7 @@ export function SessionInfoBar({
     !!relations ||
     !!onOpenBrowser ||
     !!onOpenIosSimulator ||
-    !!onOpenAndroidEmulator ||
-    !!autoDelivery;
+    !!onOpenAndroidEmulator;
 
   const surfaceStyleProps = stylex.props(
     styles.surface,
@@ -574,7 +581,6 @@ export function SessionInfoBar({
             onOpenBrowser ||
             onOpenIosSimulator ||
             onOpenAndroidEmulator ||
-            autoDelivery ||
             stagedKey) ? (
             <span aria-hidden="true" {...stylex.props(styles.divider)} />
           ) : null}
@@ -630,7 +636,6 @@ export function SessionInfoBar({
               onAction={(onOpenIosSimulator ?? onOpenAndroidEmulator)!}
             />
           ) : null}
-          {autoDelivery}
           {/* The divider is what marks the staged item as active (the stage
               icon has no highlight bg), so it must stay clearly visible —
               plain bg-border melts into the pill in light theme. */}

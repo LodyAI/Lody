@@ -21,6 +21,48 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Code Collab v3
+
+Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
+daemon advertises Browse and DiffList independently. `v3-query` pages directory
+entries, search hits and path checks. `v3-diff` pages current or retained Turn
+metadata. Both cap the complete request and response at 262,144 bytes each.
+Continuation and replay recheck access to the session and registered root.
+An expired Turn cannot substitute a comparison with current disk contents.
+
+Local Files and Diff use verified references, optional inline content and
+independently encoded blocks of up to 64 KiB. A completed range ends even if
+the file continues. An omitted inline range requests the first block.
+Local Save requires a working receipt store. Small edits use a single conditional
+write. Larger edits stage blocks under a save ID before committing. A lost reply
+is resolved by querying that ID. Conflicts return metadata and an optional read
+handle while the client keeps its draft.
+
+These requests do not start watches or publish FI or FIS. Turn settlement
+refreshes owner and member statistics with a conditional Meta write. The
+ordinary Streams read adapter is off by default. A connected Rust host can
+opt in with `LODY_CODE_COLLAB_V3_STREAMS_READ=1`. It requires an HTTPS grant
+verifier and successful registration of the current read-only capability
+snapshot. Older backends can still register the machine without v3.
+The host verifies each signed RPC locally and checks the target and parent
+Sessions. Concurrent reads share the backend decision for the same identity
+and Session. Authorization expires at the backend deadline, within two minutes.
+The response uses a secret shared by the broker with the requesting device
+and target host over HTTPS. AES-GCM binds the result to the exact signed
+request. The public Session-derived key only wraps requests, whose parameters
+remain observable to ordinary workspace stream readers.
+No revocation subscription is required. Known local revocation and archival
+still stop delivery immediately.
+
+An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
+in encrypted machine metadata. These hints select a protocol. The host verifies the signed
+request, current device and grants on every call. Browse and Files require machine
+owner access. Session read access covers retained turn diffs and current diffs on
+session-exclusive roots. Shared roots also require machine read access for
+current diffs. Each request and reply fits one frame, including the hex-encoded
+JSON envelope within 256 KiB. A continuation rechecks the caller, root and
+underlying comparison before returning blocks. Remote v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+
 ## Single-file CLI and Web preview
 
 After installing the workspace dependencies and initializing the ACP submodules,

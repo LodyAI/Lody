@@ -17,9 +17,10 @@ watching CI.
 
 Auto delivery is a per-Session automation setting, off by default. It is turned on
 mid-conversation, never at Session creation, from three places that share one
-setting: a standing Auto delivery switch on the Info Bar, the Session menu's
-automation settings, and the agent itself through `lody_automation configure` when the user
-asks for it in conversation. Turning it on chooses which steps Lody may request:
+setting: the Auto delivery entry inside the Info Bar's right-side More menu, the
+Session menu's automation settings, and the agent itself through
+`lody_automation configure` when the user asks for it in conversation. Turning it on
+chooses which steps Lody may request:
 fix CI, resolve conflicts, and merge after CI passes (all three on by default),
 with an optional merge method (`auto`, `squash`, `merge`, or `rebase`).
 The setting covers the Session's current open or draft pull/merge requests (or a
@@ -29,16 +30,21 @@ it was turned on belongs to earlier work, so Lody requests a new one instead. A 
 user turns delivery off or, after the merge, dismisses it; either clears it for
 every device.
 
-The Info Bar switch sits apart from repository actions such as Merge and never
-joins their menu. It appears when the Session's repository has a hosted remote whose
-pull or merge requests Lody observes (GitHub, or GitLab through the same contract)
-and the Session has uncommitted changes, unpushed commits, or an open or draft pull
-request. A purely local repository shows no switch. Once on, the switch stays visible
-until it is turned off. It can be turned on while the agent works, because requests
-wait for the Session to be idle. When the setting cannot change, as in an encrypted
-workspace or while the machine running the Session is unreachable, the switch stays
-visible, disabled, and states the reason. Creating a pull request does not turn Auto
-delivery on.
+The Info Bar never renders a standing Auto delivery switch in its cluster. Instead,
+Auto delivery lives inside the context stage's right-side More menu (shared with the
+primary repository action's dropdown, or as a compact standalone `⋯` trigger when no
+primary repository action is shown). It appears for every repository with a hosted
+remote whose pull or merge requests Lody observes (GitHub, or GitLab through the same
+contract), including before a pull request or local changes exist and while the agent
+works (because delivery requests wait for the Session to be idle). Repositories on
+other Git hosts and purely local repositories show no Auto delivery entry. Opening
+Auto delivery when no open or draft pull request is linked detects the gap in the
+dialog: when local or branch changes exist, the dialog guides creating a PR/MR or
+creating one and starting delivery; when no changes exist yet, it explains that a
+PR/MR or changes are needed first. When the setting cannot change, as in an encrypted
+workspace or while the machine running the Session is unreachable, the menu entry
+stays visible, disabled, and states the reason. Creating a pull request does not turn
+Auto delivery on.
 
 The local Host decides each step from provider-neutral PR/MR observations (GitHub
 via the PR poller, or other Git backends through the same normalized checkpoint
@@ -57,11 +63,13 @@ and delivery target stay its own.
 
 - No request is sent unless the user turned Auto delivery on for this Session;
   merge is requested only if the user chose it.
-- Lody requests each repair kind at most three times per enablement and a merge
-  at most once per head commit. Exhausted limits, a review or up-to-date branch
-  requirement, a closed or draft pull request, a request that pushed no new commit,
-  or a merge request that did not merge stop delivery with a visible reason in the
-  conversation and a mark on the conversation's sidebar row. A request that failed
+- Lody requests marking a draft pull request ready for review at most once per
+  enablement, each repair kind at most three times per enablement, and a merge at
+  most once per head commit. Exhausted limits, a review or up-to-date branch
+  requirement, a closed pull request, a draft pull request that stays a draft after
+  being asked to mark ready, a request that pushed no new commit, or a merge request
+  that did not merge stop delivery with a visible reason in the conversation and a
+  mark on the conversation's sidebar row. A request that failed
   or was cancelled stops delivery until the user turns it on again. A stop caused by
   the pull request's observed state ends only when a later observation changes that
   state, for example after a push or an approval; the limits above still apply.
@@ -88,10 +96,12 @@ and delivery target stay its own.
 - Implementation: `apps/cli/src/automations/policies/delivery.ts`,
   `apps/cli/src/automations/policies/session.ts`, the automation
   [README](../apps/cli/src/automations/README.md#built-in-session-behavior).
-- UI: `packages/components/src/components/sessions/session-auto-delivery.tsx`; the
-  switch's visibility and disabled reasons are
-  `resolveSessionInfoBarAutoDeliveryToggle` in `session-info-action-state.ts`,
-  covered by `packages/components/tests/session-info-action-state.test.ts`.
+- UI: `packages/components/src/components/sessions/session-auto-delivery.tsx`,
+  `session-info-chips.tsx`, and `pr-merge-button.tsx`; the right-side More menu
+  visibility and disabled reasons are `resolveSessionInfoBarAutoDeliveryAction` in
+  `session-info-action-state.ts`, covered by
+  `packages/components/tests/session-info-action-state.test.ts` and
+  `packages/components/tests/session-info-context-actions.test.tsx`.
 - Rationale: [decision note](../.agents/notes/proposed/feature/2026-11-16-session-auto-delivery.md).
 - Validation: synthetic ledger tests in `apps/cli/src/automations/automations.test.ts`
   cover the request sequence, limits, guard and request text, plus a property test that

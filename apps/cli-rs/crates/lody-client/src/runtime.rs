@@ -267,6 +267,7 @@ impl RuntimeRpcMethod {
             | Self::EnsureSession
             | Self::LoadOlderSession
             | Self::ReleaseReserve
+            | Self::ForgetPendingInput
             | Self::ItemDetail
             | Self::SessionLiveStatus
             | Self::CheckTurnQuota
@@ -296,14 +297,12 @@ impl RuntimeRpcMethod {
             | Self::SendTurn
             | Self::ManageMessageQueue
             | Self::RetryPendingInput
-            | Self::ForgetPendingInput
             | Self::CreateSession
             | Self::CreateTab
             | Self::ControlTurn
             | Self::RespondPermission
             | Self::SetCollaborationStopped
             | Self::ForkSession
-            | Self::EditSession
             | Self::GenerateSessionTitle
             | Self::SetParentConversation
             | Self::SetSessionOwner
@@ -316,6 +315,13 @@ impl RuntimeRpcMethod {
             | Self::ScheduleCommand
             | Self::StatusViewCommand => RuntimeRpcAccessClass::WorkspaceWrite,
 
+            Self::EditSession => {
+                if params.get("action").and_then(serde_json::Value::as_str) == Some("read") {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
             Self::LocalProjects => {
                 if matches!(
                     params.get("action").and_then(serde_json::Value::as_str),
@@ -1031,7 +1037,7 @@ impl LodyClientRuntime {
             }
             other => {
                 if self.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
-                    && !matches!(other, "sendTurn" | "manageMessageQueue")
+                    && !matches!(other, "sendTurn" | "manageMessageQueue" | "editSession")
                     && RuntimeRpcMethod::parse(other).is_some_and(|rpc| {
                         rpc.access_class(&normalized_params)
                             == RuntimeRpcAccessClass::WorkspaceWrite
@@ -1040,10 +1046,22 @@ impl LodyClientRuntime {
                     // Invariant 6: encrypted E2EE custody errors (`e2ee_upgrade_required` >
                     // `e2ee_device_revoked` > `e2ee_workspace_locked`) must never be downgraded
                     // to `workspace_read_only`.
-                    if let Some(ref ws) = effective_workspace
-                        && self.is_workspace_e2ee(ws)
-                    {
-                        crate::rpc::roost_access::check_encrypted_e2ee_write_gate(self, ws).await?;
+                    if let Some(ref ws) = effective_workspace {
+                        match self.e2ee_engine.workspace_security_mode(ws) {
+                            WorkspaceSecurityMode::Encrypted { .. } => {
+                                crate::rpc::roost_access::check_encrypted_e2ee_write_gate(self, ws)
+                                    .await?;
+                            }
+                            WorkspaceSecurityMode::Unknown
+                                if self.e2ee_engine.engine_mode_name() != "plaintext_stub" =>
+                            {
+                                return Err(PortError::new(
+                                    PortErrorKind::Forbidden,
+                                    "e2ee_workspace_locked",
+                                ));
+                            }
+                            WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {}
+                        }
                     }
                     return Err(PortError::new(
                         PortErrorKind::Forbidden,
@@ -1954,6 +1972,18 @@ mod tests {
         assert_eq!(
             RuntimeRpcMethod::RestoreSessions.access_class(&json!({})),
             RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::ForgetPendingInput.access_class(&json!({})),
+            RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::EditSession.access_class(&json!({ "action": "read" })),
+            RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::EditSession.access_class(&json!({ "action": "send" })),
+            RuntimeRpcAccessClass::WorkspaceWrite
         );
         assert_eq!(
             RuntimeRpcMethod::PromptShortcuts.access_class(&json!({ "action": "save" })),

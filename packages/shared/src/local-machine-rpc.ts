@@ -12,6 +12,23 @@ import {
   CodeCollabReadBlobResponseSchema,
 } from './code-collab-diff';
 import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+  CodeCollabV3ContextRequestSchema,
+  CodeCollabV3ContextResponseSchema,
+  CodeCollabV3DiffReadRequestSchema,
+  CodeCollabV3DiffReadResponseSchema,
+  CodeCollabV3DiffRequestSchema,
+  CodeCollabV3DiffResponseSchema,
+  CodeCollabV3QueryRequestSchema,
+  CodeCollabV3QueryResponseSchema,
+  CodeCollabV3ReadRequestSchema,
+  CodeCollabV3ReadResponseSchema,
+  CodeCollabV3SaveRequestSchema,
+  CodeCollabV3SaveResponseSchema,
+  isCodeCollabV3Method,
+  measureCodeCollabV3MessageBytes,
+} from './code-collab-v3';
+import {
   AndroidEmulatorCommandSchema,
   AndroidEmulatorRequestSchema,
   AndroidEmulatorResponseSchema,
@@ -834,6 +851,30 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: CodeCollabV2CheckPathsRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-context'),
+    params: CodeCollabV3ContextRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-query'),
+    params: CodeCollabV3QueryRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-read'),
+    params: CodeCollabV3ReadRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-diff'),
+    params: CodeCollabV3DiffRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-diff-read'),
+    params: CodeCollabV3DiffReadRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-save'),
+    params: CodeCollabV3SaveRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('code-collab/lsp-definition'),
     params: z
       .object({
@@ -1195,6 +1236,12 @@ export const LocalMachineRpcResultSchema = z.union([
   CodeCollabV2CheckPathsOkSchema,
   CodeCollabV2LspUnsupportedSchema,
   CodeCollabV2ErrorSchema,
+  CodeCollabV3ContextResponseSchema,
+  CodeCollabV3QueryResponseSchema,
+  CodeCollabV3ReadResponseSchema,
+  CodeCollabV3DiffResponseSchema,
+  CodeCollabV3DiffReadResponseSchema,
+  CodeCollabV3SaveResponseSchema,
   FilePreviewV3ResponseSchema,
   LocalFileResolutionSchema,
   SessionCancelResponseSchema,
@@ -1358,3 +1405,4 @@ export function safeParseLocalMachineRpcProxyRequest(
 }
 
 export { FilePreviewV3ErrorSchema } from './file-preview';
+export { CODE_COLLAB_V3_MAX_MESSAGE_BYTES, isCodeCollabV3Method, measureCodeCollabV3MessageBytes };

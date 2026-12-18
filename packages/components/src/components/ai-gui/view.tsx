@@ -5792,6 +5792,7 @@ const ChatFailedNoticeView = ({
 
   const reasonMessage = getReasonMessage(meta?.reason);
   const installUrl = diagnosticCopy?.installUrl;
+  const hideAuthenticationPanel = meta?.code === 'antigravity_verification_required';
   const reasonActionMessage =
     meta?.reason === 'acp_billing_exhausted'
       ? t(
@@ -5943,7 +5944,10 @@ const ChatFailedNoticeView = ({
       <div role="alert" {...stylex.props(viewStyles.noticeAlert)}>
         {noticeRow}
       </div>
-      {meta?.reason === 'acp_auth_required' && sessionMeta && canAuthenticateSessionAgent ? (
+      {meta?.reason === 'acp_auth_required' &&
+      !hideAuthenticationPanel &&
+      sessionMeta &&
+      canAuthenticateSessionAgent ? (
         <AcpAuthenticationPanel
           machineId={sessionMeta.machineId}
           configId={sessionMeta.agentConfigId}

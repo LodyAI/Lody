@@ -400,7 +400,11 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
     if !matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }) {
         return Ok(());
     }
-    let role_policy = runtime.role_policy();
+    let role_policy = if runtime.read_only_offline() {
+        WorkspaceRolePolicy::ReadOnlyRole
+    } else {
+        runtime.role_policy()
+    };
     let e2ee_state = match e2ee.state_v2(ws).await {
         Ok(Some(state)) => Some(state),
         Ok(None) => {
@@ -433,6 +437,79 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
     evaluate_roost_write_admission(&security_mode, e2ee_state.as_ref(), role_policy, None)
 }
 
+/// Pre-gate for write RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so production
+/// `LoroE2eeRuntimeEngine::open_inbound_bytes` errors never leak unnormalized ahead of canonical
+/// `e2ee_upgrade_required` / `e2ee_device_revoked` / `e2ee_workspace_locked` / `workspace_read_only`.
+pub(crate) async fn check_workspace_e2ee_write_pregate(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> PortResult<()> {
+    match runtime.e2ee_engine().workspace_security_mode(ws) {
+        WorkspaceSecurityMode::Unknown => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_workspace_locked",
+        )),
+        WorkspaceSecurityMode::Encrypted { .. } => {
+            check_encrypted_e2ee_write_gate(runtime, ws).await
+        }
+        WorkspaceSecurityMode::Plaintext => Ok(()),
+    }
+}
+
+/// Pre-gate for read RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so canonical
+/// E2EE custody codes (`e2ee_upgrade_required` / `e2ee_device_revoked` / `e2ee_workspace_locked`)
+/// are returned instead of raw `open_inbound_bytes` errors (while still allowing unlocked
+/// `SealingHeld` / guest readers).
+pub(crate) async fn check_workspace_e2ee_read_pregate(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> PortResult<()> {
+    let e2ee = runtime.e2ee_engine();
+    match e2ee.workspace_security_mode(ws) {
+        WorkspaceSecurityMode::Unknown => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_workspace_locked",
+        )),
+        WorkspaceSecurityMode::Plaintext => Ok(()),
+        WorkspaceSecurityMode::Encrypted { .. } => match e2ee.state_v2(ws).await {
+            Ok(Some(state)) => match state {
+                E2eeStateV2::UpgradeRequired { .. } => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_upgrade_required",
+                )),
+                E2eeStateV2::PendingWipe { .. } | E2eeStateV2::Wiped { .. } => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_device_revoked",
+                )),
+                E2eeStateV2::Locked { .. }
+                | E2eeStateV2::AwaitingApproval { .. }
+                | E2eeStateV2::AwaitingKeys { .. }
+                | E2eeStateV2::LocalDataIncompatible { .. }
+                | E2eeStateV2::Plaintext { .. } => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_workspace_locked",
+                )),
+                E2eeStateV2::SealingHeld { .. } | E2eeStateV2::Unlocked { .. } => Ok(()),
+            },
+            Ok(None) => {
+                if let Err(err) = e2ee.open_inbound_bytes(ws, &[]).await
+                    && err.kind != PortErrorKind::InvalidInput
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        classify_e2ee_error_reason(&err),
+                    ));
+                }
+                Ok(())
+            }
+            Err(err) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                classify_e2ee_error_reason(&err),
+            )),
+        },
+    }
+}
+
 /// Single fail-closed write admission gate for all Roost session mutations.
 ///
 /// Checks E2EE custody state first (guaranteeing `e2ee_upgrade_required` is never downgraded to
@@ -453,6 +530,18 @@ pub(crate) async fn assert_roost_write_allowed(
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "e2ee_workspace_locked",
+        ));
+    }
+
+    let effective_role = if runtime.read_only_offline() {
+        WorkspaceRolePolicy::ReadOnlyRole
+    } else {
+        runtime.role_policy()
+    };
+    if effective_role == WorkspaceRolePolicy::ReadOnlyRole {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "workspace_read_only",
         ));
     }
 
@@ -511,7 +600,7 @@ pub(crate) async fn assert_roost_write_allowed(
     evaluate_roost_write_admission(
         &security_mode,
         None,
-        runtime.role_policy(),
+        effective_role,
         Some(resolved_machine_fields.as_ref().unwrap_or(&empty_fields)),
     )
 }
@@ -879,6 +968,7 @@ mod tests {
 
         use crate::e2ee::PlaintextStubE2eeEngine;
         use crate::host_bridge::ClientHostBridge;
+        use crate::port::{ClientStartConfig, LodyClientPort};
 
         struct TestBackend(ServerProfile);
 
@@ -979,11 +1069,26 @@ mod tests {
         let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
         let runtime = LodyClientRuntime::new(
             repo_client,
-            Arc::new(TestBackend(profile)),
+            Arc::new(TestBackend(profile.clone())),
             Arc::new(TestBridge),
             Arc::clone(&e2ee) as Arc<dyn crate::e2ee::ClientE2eeEngine>,
             Arc::new(VirtualClock::new(1_000)),
         );
+
+        let dir = std::env::temp_dir().join(format!(
+            "lody-roost-access-gate-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile.clone(),
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start online runtime");
 
         let ws = WorkspaceId("ws-access".to_string());
         let meta_fields = BTreeMap::from([
@@ -1028,5 +1133,23 @@ mod tests {
         assert_roost_write_allowed(&runtime, &ws, &meta_fields, Some(&v5_rows))
             .await
             .expect("v5 plaintext machine should be allowed");
+
+        // 5. read_only_offline mode -> workspace_read_only even before pre-v5 roost_input_unsupported
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: true,
+            })
+            .await
+            .expect("restart runtime in read_only_offline mode");
+        let err = assert_roost_write_allowed(&runtime, &ws, &meta_fields, Some(&v4_rows))
+            .await
+            .expect_err("read_only_offline must fail before capability check");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert_eq!(err.message, "workspace_read_only");
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

@@ -11,8 +11,11 @@ import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import {
   DesktopPermissionModeButton,
   DesktopRunConfigMenu,
+  type DesktopRunConfigMenuProps,
 } from '@/components/sessions/desktop-run-config-menu';
+import { isPermissionModePinnedByRole } from '@/lib/composer-agent-roles';
 import {
+  applyScheduleAgentEdit,
   reconcileScheduleAgentRunRef,
   seedScheduleAgentRunRef,
 } from './schedule-agent-defaults';
@@ -31,6 +34,7 @@ export function ScheduleAgentControls({
   agentConfigs,
   value,
   onChange,
+  agentRoles,
   disabledReason,
 }: {
   machine: (MachineMeta & MachineLegacyMetaFields) | undefined;
@@ -38,11 +42,16 @@ export function ScheduleAgentControls({
   agentConfigs: readonly AgentConfigMeta[];
   value: AgentRunRef | null;
   onChange: (next: AgentRunRef) => void;
+  /** Roles bound to `machine`; shown above Agent just like the new-chat composer. */
+  agentRoles?: DesktopRunConfigMenuProps['agentRoles'];
   /** Read-only schedule, or no machine chosen yet. */
   disabledReason?: string;
 }) {
   const { t } = useTranslation();
   const selected = agentConfigs.find((config) => config.id === value?.agentConfigId);
+  const selectedRole = agentRoles?.selectedRoleId
+    ? (agentRoles.items.find((item) => item.role.id === agentRoles.selectedRoleId)?.role ?? null)
+    : null;
   const optionValues = value
     ? normalizeLegacyScheduleAgent(
         value,
@@ -63,8 +72,21 @@ export function ScheduleAgentControls({
         }
       : undefined
   );
+  const rolePinsPermissionMode = isPermissionModePinnedByRole(selectedRole, {
+    modeOptions: options.modeOptions,
+    selectedModeId: value?.modeId ?? null,
+    configOptionSelectors: options.configOptionSelectors,
+    configOptionValues: optionValues,
+  });
+  const commitEdit = (next: AgentRunRef) => {
+    const nextOptionValues = normalizeLegacyScheduleAgent(
+      next,
+      machine?.acpCapabilities?.[getAcpCapabilityCacheKey(next.agentConfigId)]?.configOptions
+    ).configOptionValues;
+    onChange(applyScheduleAgentEdit(next, selectedRole, machine?.id, nextOptionValues));
+  };
   const patch = (next: Partial<AgentRunRef>) => {
-    if (value) onChange({ ...value, ...next });
+    if (value) commitEdit({ ...value, ...next });
   };
   const patchOption = (configId: string, optionValue: AcpConfigOptionValue) => {
     if (!value) return;
@@ -75,7 +97,7 @@ export function ScheduleAgentControls({
     const isModelOption = options.configOptionSelectors.some(
       (selector) => selector.configId === configId && selector.category === 'model'
     );
-    onChange(isModelOption ? reconcileScheduleAgentRunRef(next, selected, machine) : next);
+    commitEdit(isModelOption ? reconcileScheduleAgentRunRef(next, selected, machine) : next);
   };
   const editable = !disabledReason;
 
@@ -90,6 +112,7 @@ export function ScheduleAgentControls({
         showAgentNameInTrigger
         emptyAgentLabel={t('agentRunConfig.chooseAgent', 'Choose agent')}
         disabledReason={disabledReason}
+        agentRoles={agentRoles}
         onAgentConfigChange={
           editable
             ? (selection) => {
@@ -106,7 +129,9 @@ export function ScheduleAgentControls({
           editable
             ? (modelId) => {
                 if (value)
-                  onChange(reconcileScheduleAgentRunRef({ ...value, modelId }, selected, machine));
+                  commitEdit(
+                    reconcileScheduleAgentRunRef({ ...value, modelId }, selected, machine)
+                  );
               }
             : undefined
         }
@@ -116,7 +141,7 @@ export function ScheduleAgentControls({
         modeOptions={options.modeOptions}
         selectedModeId={value?.modeId ?? null}
       />
-      {selected ? (
+      {selected && !rolePinsPermissionMode ? (
         <DesktopPermissionModeButton
           modeOptions={options.modeOptions}
           selectedModeId={value?.modeId ?? null}

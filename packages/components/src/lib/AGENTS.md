@@ -64,12 +64,14 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 ## File Preview and Code Collab
 
-- Remote file surfaces read the owning session's file-index Flock. Local Electron
-  initial trees and All Changes first use local `code-collab/get-file-index`
-  Machine RPC without awaiting Flock, then subscribe to local Flock events.
-  Delayed/failed subscriptions never block IPC or fall back to cloud. Stale join
-  events converge with CLI asynchronous snapshot reconciliation. Machine RPC
-  also provides exact content, save, LSP and diffs.
+- [Ordinary Streams v3](../../../loro-streams-rpc/README.md#code-collab-v3-reads) requires authenticated machine ownership. Only confirmed initial absence permits fallback.
+
+- Electron negotiates local Browse and DiffList independently. Each v3 surface
+  skips FI and watches. Only explicit incompatibility permits legacy fallback.
+  Failed handshakes block indexing and cloud fallback.
+- Prefer on-demand queries and Diff manifests together over FI and `init-directory`.
+  Legacy readers subscribe to owner FI. Local `get-file-index` seeds before
+  subscription without waiting for joins.
 - `openFile` uses File Preview v3 without watching, recomputing All Changes or publishing Flocks.
   Only active viewers pass `previewSignal` for paid ranges. Electron verifies disk machine
   identity and reads via IPC independently of daemon/index readiness. Unknown targets

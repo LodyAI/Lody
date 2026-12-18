@@ -10,7 +10,8 @@ import { MachineAgentError } from '@/lib/machine-agent-control';
 import type { Autonomy } from './catalog';
 import { capabilityModels, useDeviceCapabilities } from './device-capabilities';
 import { useActiveDevice } from './machines';
-import { getHarness, harness, useHarness, type Scope } from './store';
+import { useSorbetState } from './sorbet';
+import { harness, useHarness, type Scope } from './store';
 
 /** The harness keys that map onto a real Sorbet session setting. */
 export type SessionDefaultKey = 'mainModel' | 'effort' | 'autonomy';
@@ -182,6 +183,7 @@ export interface SessionDefaults {
 
 export function useSessionDefaults(scope: Scope): SessionDefaults {
   const state = useHarness();
+  const sorbetState = useSorbetState();
   const { device, devices } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
@@ -190,6 +192,12 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
   const [saving, setSaving] = useState(0);
   const [writeFailure, setWriteFailure] = useState<SessionDefaultsWriteFailureReport | null>(null);
+  // Frame-0 optimistic overrides keyed by `${machineId}:${key}` with a monotonic
+  // sequence token so overlapping writes never clear a newer click's selection.
+  const writeSeq = useRef(0);
+  const [optimisticWrites, setOptimisticWrites] = useState<
+    Record<string, { value: string; token: number }>
+  >({});
   /** The write a failed device still owes, so "Try again" reaches only the devices that missed it. */
   const missedWrite = useRef<{
     targets: AgentConfigMeta[];
@@ -226,6 +234,10 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
     return PERMISSION_MODE_AUTONOMY[current];
   };
   const deviceValue = (machineId: string | undefined, key: SessionDefaultKey) => {
+    if (machineId) {
+      const pending = optimisticWrites[`${machineId}:${key}`];
+      if (pending !== undefined) return pending.value;
+    }
     const config = machineId ? configs.get(machineId as MachineId) : undefined;
     const fallbackModel = machineId === device?.id ? currentDeviceModel : undefined;
     const stored = readSessionDefault(config?.sessionDefaults, key, ids, fallbackModel);
@@ -259,6 +271,15 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
 
   const write = useCallback(
     async (targets: AgentConfigMeta[], key: SessionDefaultKey, value: string) => {
+      const token = ++writeSeq.current;
+      const entryKeys = targets.map((config) => `${config.machineId}:${key}`);
+      setOptimisticWrites((prev) => {
+        const next = { ...prev };
+        for (const entryKey of entryKeys) {
+          next[entryKey] = { value, token };
+        }
+        return next;
+      });
       setSaving((count) => count + 1);
       setWriteFailure(null);
       missedWrite.current = null;
@@ -307,6 +328,17 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
           })),
         });
       } finally {
+        setOptimisticWrites((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const entryKey of entryKeys) {
+            if (next[entryKey]?.token === token) {
+              delete next[entryKey];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
         setSaving((count) => count - 1);
       }
     },
@@ -325,7 +357,7 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
         const providerPrefix =
           key === 'mainModel' && value.includes('/') ? value.split('/')[0] : '';
         const isLocalCustomModel = Boolean(
-          providerPrefix && getHarness().customs.some((custom) => custom.id === providerPrefix)
+          providerPrefix && sorbetState.customs.some((custom) => custom.id === providerPrefix)
         );
         const targets = [...configs.values()].filter((config) => {
           if (!isLocalCustomModel || config.machineId === device?.id) return true;
@@ -339,7 +371,7 @@ export function useSessionDefaults(scope: Scope): SessionDefaults {
       }
       if (deviceConfig) await write([deviceConfig], key, value);
     },
-    [configs, device?.id, deviceConfig, machines, scope, write]
+    [configs, device?.id, deviceConfig, machines, scope, sorbetState.customs, write]
   );
 
   const reset = useCallback(

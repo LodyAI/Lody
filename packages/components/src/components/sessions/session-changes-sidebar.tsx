@@ -1,8 +1,9 @@
 import * as AccordionPrimitive from '@radix-ui/react-accordion';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, RefreshCw } from 'lucide-react';
 import { useId, useMemo, useState, type ComponentType, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { Button } from '@lody/ui/button';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
@@ -56,6 +57,11 @@ export type SessionChangesSidebarProps = {
   changeFilePaths: string[];
   initialViewMode?: ChangesViewMode;
   onOpenChangesDiff: (focusFilePath: string, filePaths: string[]) => void;
+  hasMoreChanges?: boolean;
+  loadingMoreChanges?: boolean;
+  incompleteChanges?: boolean;
+  onLoadMoreChanges?: () => void;
+  onRefreshChanges?: () => void;
 };
 
 const styles = stylex.create({
@@ -300,6 +306,37 @@ const styles = stylex.create({
     lineHeight: '20px',
     textAlign: 'center',
   },
+  refreshButton: {
+    display: 'inline-flex',
+    width: '22px',
+    height: '22px',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 'var(--radius-sm)',
+    color: {
+      default: 'hsl(var(--muted-foreground))',
+      ':hover': 'hsl(var(--foreground))',
+    },
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--hover))',
+    },
+  },
+  refreshIcon: { width: '12px', height: '12px' },
+  pagingFooter: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[1.5],
+    paddingBlock: space[2],
+    paddingInline: space[3],
+  },
+  incompleteNote: {
+    color: 'hsl(var(--muted-foreground))',
+    fontSize: '11px',
+    lineHeight: '16px',
+    textAlign: 'center',
+  },
 });
 
 function getParentPath(filePath: string): string {
@@ -316,6 +353,11 @@ export function SessionChangesSidebar({
   changeFilePaths,
   initialViewMode = 'types',
   onOpenChangesDiff,
+  hasMoreChanges = false,
+  loadingMoreChanges = false,
+  incompleteChanges = false,
+  onLoadMoreChanges,
+  onRefreshChanges,
 }: SessionChangesSidebarProps) {
   const { t } = useTranslation();
   const scopeId = useId();
@@ -498,16 +540,31 @@ export function SessionChangesSidebar({
         <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
         {statusMessage === null && (
           <span {...stylex.props(styles.totals)}>
-            <span {...stylex.props(styles.subdued)}>{totals.count}</span>
-            <AggregateStats
-              add={totals.add}
-              del={totals.del}
-              statsUnavailableLabel={
-                totals.statsUnavailable ? diffStatsUnavailableLabel : undefined
-              }
-            />
+            <span {...stylex.props(styles.subdued)}>
+              {hasMoreChanges ? `${totals.count}+` : totals.count}
+            </span>
+            {!incompleteChanges ? (
+              <AggregateStats
+                add={totals.add}
+                del={totals.del}
+                statsUnavailableLabel={
+                  totals.statsUnavailable ? diffStatsUnavailableLabel : undefined
+                }
+              />
+            ) : null}
           </span>
         )}
+        {onRefreshChanges ? (
+          <button
+            type="button"
+            aria-label={t('common.refresh', 'Refresh')}
+            title={t('common.refresh', 'Refresh')}
+            onClick={onRefreshChanges}
+            {...stylex.props(styles.refreshButton)}
+          >
+            <RefreshCw {...stylex.props(styles.refreshIcon)} />
+          </button>
+        ) : null}
         <div {...stylex.props(styles.viewSwitch)}>
           <SegmentButton active={viewMode === 'types'} onClick={() => setViewMode('types')}>
             {t('sessions.changes.view.types', 'Types')}
@@ -519,6 +576,28 @@ export function SessionChangesSidebar({
       </div>
       <ScrollArea className={stylex.props(styles.scrollContent).className}>
         {renderBody()}
+        {statusMessage === null && (hasMoreChanges || incompleteChanges) ? (
+          <div {...stylex.props(styles.pagingFooter)}>
+            {hasMoreChanges && onLoadMoreChanges ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={loadingMoreChanges}
+                onClick={onLoadMoreChanges}
+              >
+                {loadingMoreChanges
+                  ? t('common.loading', 'Loading…')
+                  : t('localProjects.add.loadMore', 'Load more')}
+              </Button>
+            ) : null}
+            {incompleteChanges && !hasMoreChanges ? (
+              <span {...stylex.props(styles.incompleteNote)}>
+                {t('sessions.worktree.files.truncated', 'Session file list was truncated.')}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
       </ScrollArea>
     </FocusScope>
   );

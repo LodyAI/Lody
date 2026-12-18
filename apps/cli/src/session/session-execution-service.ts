@@ -1,7 +1,6 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
 import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
-import { classifyCapacityFailure } from './acp-error-classification';
 import {
   providerBindingFingerprint,
   supportsNativeCompact,
@@ -176,6 +175,7 @@ import {
   resolveBaseBranchPreference,
   resolvePendingAgentSwitchHandover,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
   normalizeSessionInputBlocks,
@@ -218,7 +218,9 @@ import {
 } from '../agent/managed-profile';
 import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
+  classifyCapacityFailure,
   extractCapacityResetAt,
+  getACPErrorFailureCode,
   getACPErrorUserMessage,
   isAcpForkError,
   isAcpResumeError,
@@ -4689,14 +4691,14 @@ export class SessionExecutionService {
     // physical availability there would name a number that was not the reason.
     if (
       result.effectiveAvailableCommitBytes !== undefined &&
-      result.commitThresholdBytes !== undefined
+      result.commitRefusalFloorBytes !== undefined
     ) {
       return (
         'The machine has run out of committable memory: ' +
         `${mb(result.availableCommitBytes ?? 0)} below the commit limit plus ` +
-        `${mb(result.commitGrowthBytes ?? 0)} the page file can still grow, against a safety ` +
-        `margin of ${mb(result.commitThresholdBytes)}. The turn was not started; close some ` +
-        'programs, or raise the page file maximum, and retry.'
+        `${mb(result.commitGrowthBytes ?? 0)} the page file can still grow, under the ` +
+        `${mb(result.commitRefusalFloorBytes)} minimum. The turn was not started; close some ` +
+        'programs, or let Windows manage the page file size (or raise its maximum), and retry.'
       );
     }
 
@@ -5012,13 +5014,16 @@ export class SessionExecutionService {
     const tryRecordChatFailure = async (
       reason: ChatFailedReason,
       message: string,
+      code?: ChatFailedCode,
       meta?: { resetAt?: string; resetAtEpochSeconds?: number }
     ) => {
       try {
-        if (meta === undefined) {
+        if (code === undefined && meta === undefined) {
           await this.deps.recordChatFailure(sessionDoc, reason, message);
+        } else if (meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code);
         } else {
-          await this.deps.recordChatFailure(sessionDoc, reason, message, undefined, meta);
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code, meta);
         }
       } catch (noticeError) {
         this.deps.logger.warn(
@@ -5050,6 +5055,7 @@ export class SessionExecutionService {
         await tryRecordChatFailure(
           failureReason,
           recordedMessage,
+          getACPErrorFailureCode(error),
           resetAt ? { resetAt } : undefined
         );
 
@@ -5304,6 +5310,7 @@ export class SessionExecutionService {
     const { sessionId, session, sessionDoc, turnId, project } = ctx;
     const isTurnCancelled = ctx.isTurnCancelled ?? (() => false);
     const githubProject = resolveProjectGitHubRepo(project);
+    const hasObservableRemote = Boolean(resolveProjectRemoteRepo(project));
     const stopIfTurnCancelled = async (stage: string): Promise<boolean> => {
       if (!isTurnCancelled() && !ctx.abortSignal?.aborted) {
         return false;
@@ -5364,7 +5371,9 @@ export class SessionExecutionService {
       if (await stopIfTurnCancelled('PR detection')) {
         return;
       }
+    }
 
+    if (hasObservableRemote) {
       // No post-turn PR-poll hook: the reconciler's activity rule
       // (`lastMessageAt` within 10 min → high lane) already keeps this
       // session on the fast refresh cadence after a turn ends

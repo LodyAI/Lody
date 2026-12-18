@@ -5,7 +5,6 @@ import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { ScheduledMessageEditor } from './scheduled-message-editor';
-import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -22,6 +21,7 @@ import { v4 as uuid } from 'uuid';
 import { AlertTriangle, MessageSquare, Play, Square, Trash2 } from 'lucide-react';
 import {
   DEFAULT_SCHEDULE_DESTINATION,
+  formatAgentRoleLabel,
   getDeviceTimeZone,
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
@@ -32,10 +32,9 @@ import {
   type SessionId,
   type SessionMeta,
   type AgentConfigId,
-  type MachineId,
-  type MachineViewMeta,
-  type McpServerId,
   type AgentConfigMeta,
+  type MachineId,
+  type McpServerId,
   type ProjectRef,
   type ScheduleDestination,
   type ScheduleDocument,
@@ -65,7 +64,6 @@ import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines'
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
 import {
-  buildCloudMachineDisplayInfo,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
   canUserRunScheduleOnMachine,
@@ -107,18 +105,15 @@ import { buildScheduleMcpMenu, getMissingScheduleMcpIds } from './schedule-mcp-m
 import { AttachmentAddMenu } from '@/components/chat/attachment-add-menu';
 import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
-import {
-  pickScheduleAgent,
-  reconcileScheduleAgentRunRef,
-  seedScheduleAgentRunRef,
-} from './schedule-agent-defaults';
+import { useScheduleAgentState } from './use-schedule-agent-state';
+import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
   type BoundSessionLocalSnapshot,
   type BoundSessionRunCheckResult,
 } from './schedule-run-check';
-import { readChatLandingDefaults } from '@/lib/chat-landing-defaults';
 
 const styles = stylex.create({
   loadingMessage: { padding: '20px' },
@@ -813,6 +808,17 @@ function SupportedSchedulesWorkspace({
     () => new Map([...sessions, ...archivedSessions].map((meta) => [meta.id as string, meta])),
     [sessions, archivedSessions]
   );
+  const { roles: workspaceAgentRoles } = useWorkspaceAgentRoles();
+  const rolesById = useMemo(
+    () => new Map(workspaceAgentRoles.map((role) => [role.id as string, role])),
+    [workspaceAgentRoles]
+  );
+  const roleLabelForRow = (item: ScheduleRegistryRow): string | undefined => {
+    const liveRole = item.agentRoleId ? rolesById.get(item.agentRoleId) : undefined;
+    if (liveRole) return formatAgentRoleLabel(liveRole);
+    if (item.agentRoleSnapshot) return formatAgentRoleLabel(item.agentRoleSnapshot);
+    return undefined;
+  };
   const chatFor = (item: ScheduleRegistryRow): ScheduleRowContext['chat'] => {
     const id =
       item.destination.kind === 'existing_session'
@@ -836,6 +842,7 @@ function SupportedSchedulesWorkspace({
     owner: members.find((member) => member.userId === item.ownerId)?.name ?? item.ownerId,
     machine: machines.get(item.machineId as never)?.name ?? item.machineId,
     timeZone: machines.get(item.machineId as never)?.timeZone,
+    role: roleLabelForRow(item),
     agent: agents.find((a) => a.id === item.agentConfigId)?.name ?? item.agentConfigId,
     project: !item.projectKey
       ? null
@@ -1195,14 +1202,6 @@ function ScheduleEditor({
     runtime ? { workspaceId: runtime.workspaceId } : 'skip'
   ) as { repoFullName?: string; fullName?: string }[] | null | undefined;
   const { openSettings } = useOpenSettings();
-  const [agent, setAgent] = useState<AgentRunRef | null>(
-    document
-      ? {
-          ...document.definition.agent,
-          agentConfigId: document.definition.agent.agentConfigId as AgentConfigId,
-        }
-      : null
-  );
   const [project, setProject] = useState<ProjectRef | null>(document?.definition.project ?? null);
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[] | undefined>(
     document?.definition.mcpServerIds
@@ -1218,115 +1217,36 @@ function ScheduleEditor({
     activationId: uuid(),
     activityId: uuid(),
   }));
-  const selected = agents.find((config) => config.id === agent?.agentConfigId);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
-  const machineOptions = useMemo(
-    () =>
-      [...machines.values()]
-        .filter(
-          (entry) =>
-            canUserRunScheduleOnMachine({
-              machine: entry,
-              userId: user?.id,
-              cloudMachinesById,
-              isE2eeWorkspace,
-            }) &&
-            canMachineRunSchedules({
-              machine: entry,
-              workspaceId: runtime?.workspaceId,
-              cloudMachinesById,
-            }) &&
-            agents.some((config) => config.machineId === entry.id)
-        )
-        .map((entry) => {
-          const cloudMachine = cloudMachinesById.get(entry.id);
-          return {
-            value: entry.id as MachineId,
-            label: entry.name,
-            cloud: cloudMachine
-              ? buildCloudMachineDisplayInfo({
-                  cloudMachine,
-                  isRealOnline: realOnlineMachineIds.has(entry.id),
-                  isWaking: wakingCloudMachineIds.has(entry.id),
-                })
-              : null,
-          };
-        }),
-    [
-      agents,
-      cloudMachinesById,
-      isE2eeWorkspace,
-      machines,
-      realOnlineMachineIds,
-      user?.id,
-      wakingCloudMachineIds,
-    ]
-  );
-  const [pickedMachineId, setPickedMachineId] = useState<MachineId | null>(null);
-  const machineId =
-    (selected?.machineId as MachineId | undefined) ??
-    pickedMachineId ??
-    (machineOptions.length === 1 ? machineOptions[0]!.value : null);
-  const machine = machineId ? machines.get(machineId) : undefined;
-  const machineAgents = useMemo(
-    () =>
-      agents
-        .filter((config) => config.machineId === machineId)
-        .sort((left, right) => left.name.localeCompare(right.name)),
-    [agents, machineId]
-  );
-  const ownedMachines = useMemo(
-    () =>
-      new Map(
-        [...machines].filter(
-          ([, entry]) =>
-            canUserRunScheduleOnMachine({
-              machine: entry,
-              userId: user?.id,
-              cloudMachinesById,
-              isE2eeWorkspace,
-            }) &&
-            canMachineRunSchedules({
-              machine: entry,
-              workspaceId: runtime?.workspaceId,
-              cloudMachinesById,
-            })
-        )
-      ),
-    [cloudMachinesById, isE2eeWorkspace, machines, user?.id]
-  );
-  const seedAgentOn = (machineMeta: MachineViewMeta, preferredAgentId?: string | null) => {
-    const config = pickScheduleAgent({
-      landing: { agentId: preferredAgentId, machineId: machineMeta.id },
-      agents,
-      machines: new Map([[machineMeta.id, machineMeta]]),
-    });
-    setAgent(config ? seedScheduleAgentRunRef(config, machineMeta) : null);
-  };
-  const chooseMachine = (next: MachineId) => {
-    if (next === machineId) return;
-    setPickedMachineId(next);
-    // A local project belongs to one machine; an Agent too, so the new machine
-    // gets the Agent the chat landing would pick there, already configured.
-    if (project?.kind === 'local') setProject(null);
-    const nextMachine = machines.get(next);
-    if (nextMachine) seedAgentOn(nextMachine, agent?.agentConfigId);
-    else setAgent(null);
-  };
-  // A new schedule opens as the chat landing last left things: its machine and
-  // Agent with that Agent's remembered model, options and permission. Seeded
-  // once, after the catalogs arrive (they can load after the editor mounts).
-  const [seeded, setSeeded] = useState(!!document);
-  useEffect(() => {
-    if (seeded || agent || !user?.id || ownedMachines.size === 0 || agents.length === 0) return;
-    setSeeded(true);
-    const config = pickScheduleAgent({
-      landing: readChatLandingDefaults(runtime?.workspaceId),
-      agents,
-      machines: ownedMachines,
-    });
-    if (config) setAgent(seedScheduleAgentRunRef(config, machines.get(config.machineId)));
-  }, [agent, agents, machines, ownedMachines, runtime?.workspaceId, seeded, user?.id]);
+  const {
+    agent,
+    setAgent,
+    selected,
+    machineId,
+    machine,
+    machineOptions,
+    machineAgents,
+    missingSavedRoleName,
+    chooseMachine,
+    adoptExistingSessionAgent,
+    prepareAgentForSave,
+    agentRoles,
+    roleEditorDialogProps,
+  } = useScheduleAgentState({
+    document,
+    agents,
+    machines,
+    userId: user?.id,
+    workspaceId: runtime?.workspaceId,
+    isE2eeWorkspace,
+    cloudMachinesById,
+    realOnlineMachineIds,
+    wakingCloudMachineIds,
+    disabled: !!disabledReason,
+    onMachineChange: () => {
+      if (project?.kind === 'local') setProject(null);
+    },
+  });
 
   // Chats runs may be appended to. Only the person's own, unarchived chats:
   // the daemon refuses any other owner, so offering them would only produce a
@@ -1365,7 +1285,7 @@ function ScheduleEditor({
       const meta = sessions.find((entry) => entry.id === next.sessionId);
       // Follow the chat's Agent; the person still picks the permission mode.
       if (meta?.agentConfigId && meta.agentConfigId !== agent?.agentConfigId)
-        setAgent({ agentConfigId: meta.agentConfigId as AgentConfigId });
+        adoptExistingSessionAgent(meta.agentConfigId as AgentConfigId);
     }
     if (next.kind !== 'new_session') setProject(null);
   };
@@ -1511,7 +1431,8 @@ function ScheduleEditor({
         });
       }
       const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-      const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
+      const savedAgent = prepareAgentForSave();
+      if (!savedAgent) return;
       const now = getServerNow();
       const targetEnabled = document?.definition.enabled ?? true;
       const didSyncAlarm = !isEncrypted
@@ -1617,164 +1538,174 @@ function ScheduleEditor({
       ? describeSession(destinationMeta)
       : null;
   const note =
-    missingMcpIds.length > 0
+    missingSavedRoleName !== null
       ? t(
-          'schedules.mcp.removedHint',
-          'Some selected MCP servers were removed from this workspace. Uncheck them to clean up.'
+          'schedules.agentRole.removedHint',
+          'The Agent Role “{{name}}” is no longer available on this machine. Saved settings remain in effect until you pick another Role or change the Agent.',
+          { name: missingSavedRoleName }
         )
-      : destination.kind !== 'new_session'
-        ? undefined
-        : project?.kind === 'local' && !project.useWorktree
-          ? t(
-              'schedules.originalDirectory',
-              'Runs share the original directory. Work from other Agents may overlap here.'
-            )
-          : !project
+      : missingMcpIds.length > 0
+        ? t(
+            'schedules.mcp.removedHint',
+            'Some selected MCP servers were removed from this workspace. Uncheck them to clean up.'
+          )
+        : destination.kind !== 'new_session'
+          ? undefined
+          : project?.kind === 'local' && !project.useWorktree
             ? t(
-                'schedules.chatOnlyHelp',
-                'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+                'schedules.originalDirectory',
+                'Runs share the original directory. Work from other Agents may overlap here.'
               )
-            : undefined;
+            : !project
+              ? t(
+                  'schedules.chatOnlyHelp',
+                  'Without a project each run is a plain chat with the Agent — no repository is checked out.'
+                )
+              : undefined;
   return (
-    <ScheduleMentionForm
-      mentionSource={
-        mentionProject?.kind === 'github'
-          ? {
-              kind: 'github',
-              repoFullName: mentionProject.repoFullName,
-              issuePrEnabled:
-                repos === undefined ||
-                Boolean(resolveLinkedWorkspaceGitHubRepo(mentionProject.repoFullName, repos)),
-            }
-          : mentionProject?.kind === 'local' && machineId && runtime
+    <>
+      <ScheduleMentionForm
+        mentionSource={
+          mentionProject?.kind === 'github'
             ? {
-                kind: 'local',
-                machineId,
-                workspaceId: runtime.workspaceId,
-                localProjectId: mentionProject.localProjectId,
-                githubRepoFullName: resolveLinkedWorkspaceGitHubRepo(
-                  mentionProject.githubRepoFullName,
-                  repos
-                )?.fullName,
+                kind: 'github',
+                repoFullName: mentionProject.repoFullName,
+                issuePrEnabled:
+                  repos === undefined ||
+                  Boolean(resolveLinkedWorkspaceGitHubRepo(mentionProject.repoFullName, repos)),
+              }
+            : mentionProject?.kind === 'local' && machineId && runtime
+              ? {
+                  kind: 'local',
+                  machineId,
+                  workspaceId: runtime.workspaceId,
+                  localProjectId: mentionProject.localProjectId,
+                  githubRepoFullName: resolveLinkedWorkspaceGitHubRepo(
+                    mentionProject.githubRepoFullName,
+                    repos
+                  )?.fullName,
+                }
+              : undefined
+        }
+        skillAgent={
+          selected?.cliType && selected.agentType
+            ? {
+                magpieGatewayUrl: selected.magpieGatewayUrl,
+                cliType: selected.cliType,
+                agentType: selected.agentType,
+                machineId: selected.machineId,
               }
             : undefined
-      }
-      skillAgent={
-        selected?.cliType && selected.agentType
-          ? {
-              magpieGatewayUrl: selected.magpieGatewayUrl,
-              cliType: selected.cliType,
-              agentType: selected.agentType,
-              machineId: selected.machineId,
-            }
-          : undefined
-      }
-      stickyFooter
-      targetIsCloudMachine={Boolean(machineId && cloudMachinesById.has(machineId))}
-      onCancel={onCancel}
-      initial={initial}
-      saving={saving}
-      error={error}
-      issues={issues}
-      autoFocus={!document}
-      timeZone={machine?.timeZone ?? getDeviceTimeZone()}
-      clockName={machine?.name}
-      contextNote={note}
-      onSave={(value) => void save(value)}
-      agentBar={({ revealMissing }) => (
-        <>
-          <AttachmentAddMenu
-            isMobile={mobile}
-            isLanding
-            menuSide="bottom"
-            disabled={!!disabledReason}
-            mcp={mcpMenu}
-          />
-          <FieldIssueMark messages={issuesFor('mcp', revealMissing)} />
-          <ScheduleAgentControls
-            machine={machine}
-            agentConfigs={machineAgents}
-            value={agent}
-            onChange={setAgent}
-            disabledReason={
-              disabledReason ??
-              (machine
-                ? undefined
-                : t('chat.machineSelector.selectFirst', 'Select a machine first'))
-            }
-          />
-          <FieldIssueMark messages={issuesFor('agent', revealMissing)} />
-        </>
-      )}
-      contextBar={({ revealMissing }) => (
-        <>
-          <DesktopMachineMenu
-            value={machineId}
-            options={machineOptions}
-            selectedLabel={machine?.name}
-            onChange={chooseMachine}
-            disabled={!!disabledReason}
-          />
-          <FieldIssueMark messages={issuesFor('machine', revealMissing)} />
-          {machine && !machineSupportsSchedulesProtocol(machine) ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => openSettings('machines', { machineId: machine.id })}
-            >
-              {t('schedules.openMachineSettings', 'Open machine settings')}
-            </Button>
-          ) : null}
-          {destination.kind === 'new_session' ? (
-            <>
-              <ProjectRefSelector
-                triggerVariant="chip"
-                value={project}
-                onChange={setProject}
-                localProjects={[...local.projects.values()]
-                  .filter((entry) => entry.machineId === machineId)
-                  .map((entry) => ({
-                    key: entry.key,
-                    machineId: entry.machineId,
-                    localProjectId: entry.project.id,
-                    name: entry.project.name,
-                    rootPath: entry.project.rootPath,
-                  }))}
-                repositories={(repos ?? []).flatMap((r) =>
-                  r.repoFullName || r.fullName
-                    ? [{ fullName: (r.repoFullName ?? r.fullName)! }]
-                    : []
-                )}
-                onAddLocalProject={() =>
-                  openSettings('projects', { machineId: machineId ?? undefined })
-                }
-                onConnectGitRepo={() => openSettings('github')}
-              />
-            </>
-          ) : null}
-          {project?.kind === 'local' && destination.kind === 'new_session' ? (
-            <WorktreeCheckboxPill
-              checked={project.useWorktree === true}
+        }
+        stickyFooter
+        targetIsCloudMachine={Boolean(machineId && cloudMachinesById.has(machineId))}
+        onCancel={onCancel}
+        initial={initial}
+        saving={saving}
+        error={error}
+        issues={issues}
+        autoFocus={!document}
+        timeZone={machine?.timeZone ?? getDeviceTimeZone()}
+        clockName={machine?.name}
+        contextNote={note}
+        onSave={(value) => void save(value)}
+        agentBar={({ revealMissing }) => (
+          <>
+            <AttachmentAddMenu
+              isMobile={mobile}
+              isLanding
+              menuSide="bottom"
               disabled={!!disabledReason}
-              onCheckedChange={(checked) => setProject({ ...project, useWorktree: checked })}
+              mcp={mcpMenu}
             />
-          ) : null}
-        </>
-      )}
-      destination={({ revealMissing }) => (
-        <ScheduleDestinationRows
-          value={destination}
-          onChange={chooseDestination}
-          sessions={pickableSessions}
-          ownSession={ownSession}
-          pickedSession={pickedSession}
-          onOpenSession={onOpenSession}
-          issues={issuesFor('destination', revealMissing)}
-          disabled={!!disabledReason}
-        />
-      )}
-    />
+            <FieldIssueMark messages={issuesFor('mcp', revealMissing)} />
+            <ScheduleAgentControls
+              machine={machine}
+              agentConfigs={machineAgents}
+              value={agent}
+              onChange={setAgent}
+              agentRoles={agentRoles}
+              disabledReason={
+                disabledReason ??
+                (machine
+                  ? undefined
+                  : t('chat.machineSelector.selectFirst', 'Select a machine first'))
+              }
+            />
+            <FieldIssueMark messages={issuesFor('agent', revealMissing)} />
+          </>
+        )}
+        contextBar={({ revealMissing }) => (
+          <>
+            <DesktopMachineMenu
+              value={machineId}
+              options={machineOptions}
+              selectedLabel={machine?.name}
+              onChange={chooseMachine}
+              disabled={!!disabledReason}
+            />
+            <FieldIssueMark messages={issuesFor('machine', revealMissing)} />
+            {machine && !machineSupportsSchedulesProtocol(machine) ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() => openSettings('machines', { machineId: machine.id })}
+              >
+                {t('schedules.openMachineSettings', 'Open machine settings')}
+              </Button>
+            ) : null}
+            {destination.kind === 'new_session' ? (
+              <>
+                <ProjectRefSelector
+                  triggerVariant="chip"
+                  value={project}
+                  onChange={setProject}
+                  localProjects={[...local.projects.values()]
+                    .filter((entry) => entry.machineId === machineId)
+                    .map((entry) => ({
+                      key: entry.key,
+                      machineId: entry.machineId,
+                      localProjectId: entry.project.id,
+                      name: entry.project.name,
+                      rootPath: entry.project.rootPath,
+                    }))}
+                  repositories={(repos ?? []).flatMap((r) =>
+                    r.repoFullName || r.fullName
+                      ? [{ fullName: (r.repoFullName ?? r.fullName)! }]
+                      : []
+                  )}
+                  onAddLocalProject={() =>
+                    openSettings('projects', { machineId: machineId ?? undefined })
+                  }
+                  onConnectGitRepo={() => openSettings('github')}
+                />
+              </>
+            ) : null}
+            {project?.kind === 'local' && destination.kind === 'new_session' ? (
+              <WorktreeCheckboxPill
+                checked={project.useWorktree === true}
+                disabled={!!disabledReason}
+                onCheckedChange={(checked) => setProject({ ...project, useWorktree: checked })}
+              />
+            ) : null}
+          </>
+        )}
+        destination={({ revealMissing }) => (
+          <ScheduleDestinationRows
+            value={destination}
+            onChange={chooseDestination}
+            sessions={pickableSessions}
+            ownSession={ownSession}
+            pickedSession={pickedSession}
+            onOpenSession={onOpenSession}
+            issues={issuesFor('destination', revealMissing)}
+            disabled={!!disabledReason}
+          />
+        )}
+      />
+      <AgentRoleEditorDialog {...roleEditorDialogProps} source="schedule_editor" />
+    </>
   );
 }
 

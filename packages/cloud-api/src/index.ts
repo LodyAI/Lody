@@ -1164,12 +1164,15 @@ export type CloudApi = {
     >;
   };
   machines: {
-    /** Account-member directory of grants only; this never grants machine execution. */
+    /** Session grants and optional registered read capabilities. Never grants execution. */
     listSessionAccess: Query<
       { workspaceId: string },
       Array<{
         machineId: string;
         readSharedSessionIds: string[];
+        readonly codeCollabV3StreamsContext?:
+          | import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext
+          | null;
         memberReadSharedSessions?: Array<{ sessionId: string; userId: string }>;
         canManage: boolean;
       }>

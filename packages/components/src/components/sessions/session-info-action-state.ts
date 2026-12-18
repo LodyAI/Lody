@@ -1,7 +1,9 @@
 import type {
+  GitHostKind,
+  PrStatus,
+  SessionAutoDeliveryState,
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
-  PrStatus,
 } from '@lody/shared';
 
 export type SessionInfoBarGitHubActionId =
@@ -142,56 +144,59 @@ export function resolveSessionInfoBarGitHubActionIds({
   return actions;
 }
 
-/** Why the Auto delivery switch is shown but cannot be changed. */
+/** Why the Auto delivery action is shown in the More menu but cannot be changed. */
 export type SessionInfoBarAutoDeliveryDisabledReason =
   /** Encrypted workspaces run no PR poller, so the Host rejects the setting. */
   | 'encrypted-workspace'
   /** The machine that owns the Session's automation settings cannot be reached. */
   | 'machine-unreachable';
 
-export type SessionInfoBarAutoDeliveryToggle = {
-  checked: boolean;
-  disabledReason: SessionInfoBarAutoDeliveryDisabledReason | null;
-};
+export type SessionInfoBarAutoDeliveryState =
+  | { available: true; active: boolean }
+  | {
+      available: false;
+      active: boolean;
+      disabledReason: SessionInfoBarAutoDeliveryDisabledReason;
+    };
 
 /**
- * The Info Bar's standing Auto delivery switch, separate from the repository
- * action menu. Unlike those agent-driven actions it stays available while the
- * agent works: the Host queues each delivery request until the Session and its
- * Tabs are idle (`specs/session-auto-delivery.md`). Returns `null` to hide it.
+ * Resolves the Auto delivery entry inside the context stage's right-side More
+ * menu. Owns three invariants in one place:
+ * 1. Shown only for GitHub/GitLab repositories (even before a PR/MR or local
+ *    changes exist and while the agent works); omitted for other hosts or local repos.
+ * 2. When the owning machine is unreachable, non-merged synced `SessionMeta.autoDelivery`
+ *    is the fallback evidence that Auto delivery is currently on.
+ * 3. `encrypted-workspace` takes precedence over `machine-unreachable` because
+ *    encrypted workspaces always lack PR-poller automation settings.
  */
-export function resolveSessionInfoBarAutoDeliveryToggle({
-  hasObservableRemote,
-  workspaceDirty,
-  workspaceUnpushed,
-  hasExistingPr,
-  prStatus,
-  autoDeliveryOn,
+export function resolveSessionInfoBarAutoDeliveryAction({
+  canShowRemoteActions,
+  gitHostProvider,
+  continuationAutoDeliver,
+  autoDeliveryStatusState,
   isEncryptedWorkspace,
-  automationSettingsAvailable,
+  settingsUnavailable,
 }: {
-  /** A hosted remote whose PRs/MRs Lody observes (GitHub, or GitLab through the same contract). */
-  hasObservableRemote: boolean;
-  workspaceDirty: boolean;
-  workspaceUnpushed: boolean;
-  hasExistingPr: boolean;
-  prStatus?: PrStatus | null;
-  autoDeliveryOn: boolean;
+  canShowRemoteActions: boolean;
+  gitHostProvider: GitHostKind | 'other' | null | undefined;
+  /** `null` while settings have not loaded or the owning machine is unreachable. */
+  continuationAutoDeliver: boolean | null;
+  autoDeliveryStatusState: SessionAutoDeliveryState | null;
   isEncryptedWorkspace: boolean;
-  /** The Session's automation settings were read from the machine that owns them. */
-  automationSettingsAvailable: boolean;
-}): SessionInfoBarAutoDeliveryToggle | null {
-  if (!hasObservableRemote) return null;
-  const hasOpenPr = hasExistingPr && prStatus !== 'merged' && prStatus !== 'closed';
-  // Once on, the switch stays visible so it can be turned off after the
-  // work it covers has been published.
-  if (!autoDeliveryOn && !workspaceDirty && !workspaceUnpushed && !hasOpenPr) return null;
-  return {
-    checked: autoDeliveryOn,
-    disabledReason: isEncryptedWorkspace
-      ? 'encrypted-workspace'
-      : automationSettingsAvailable
-        ? null
-        : 'machine-unreachable',
-  };
+  settingsUnavailable: boolean;
+}): SessionInfoBarAutoDeliveryState | null {
+  if (!canShowRemoteActions || (gitHostProvider !== 'github' && gitHostProvider !== 'gitlab')) {
+    return null;
+  }
+  const active =
+    continuationAutoDeliver !== null
+      ? continuationAutoDeliver
+      : autoDeliveryStatusState !== null && autoDeliveryStatusState !== 'merged';
+  if (isEncryptedWorkspace) {
+    return { available: false, active, disabledReason: 'encrypted-workspace' };
+  }
+  if (continuationAutoDeliver === null || settingsUnavailable) {
+    return { available: false, active, disabledReason: 'machine-unreachable' };
+  }
+  return { available: true, active };
 }

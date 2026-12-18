@@ -195,6 +195,9 @@ export const DEFAULT_AGENT_ROLE_EMOJI = '🪼';
 export const getAgentRoleEmoji = (role: Pick<AgentRole, 'emoji'>): string =>
   role.emoji || DEFAULT_AGENT_ROLE_EMOJI;
 
+export const formatAgentRoleLabel = (role: Pick<AgentRole, 'emoji' | 'name'>): string =>
+  `${getAgentRoleEmoji(role)} ${role.name}`.trim();
+
 /**
  * Keep an emoji to one short, whitespace-free glyph.
  *
@@ -564,6 +567,15 @@ export const withAgentRoleTargets = (
   };
 };
 
+declare const BOUND_AGENT_ROLE_BRAND: unique symbol;
+
+/**
+ * An `AgentRole` whose inline `machineId`, `agentConfigId`, `runConfig`, and
+ * `alias` are guaranteed to belong to the resolved target machine via
+ * `bindAgentRoleTarget`. Structurally assignable to `AgentRole`.
+ */
+export type BoundAgentRole = AgentRole & { readonly [BOUND_AGENT_ROLE_BRAND]: true };
+
 /**
  * The Role as one machine runs it: that target's machine, Agent Config, run
  * config and alias in the inline fields. Execution and provenance read only
@@ -572,16 +584,16 @@ export const withAgentRoleTargets = (
 export const bindAgentRoleTarget = (
   role: AgentRole,
   machineId: MachineId
-): AgentRole | undefined => {
+): BoundAgentRole | undefined => {
   // Already inline: the same object, so memoized consumers see no change.
-  if (role.machineId === machineId) return role;
+  if (role.machineId === machineId) return role as BoundAgentRole;
   const targets = getAgentRoleTargets(role);
   const target = targets.find((candidate) => candidate.machineId === machineId);
   if (!target) return undefined;
   return withAgentRoleTargets(role, [
     target,
     ...targets.filter((candidate) => candidate.machineId !== machineId),
-  ]);
+  ]) as BoundAgentRole;
 };
 
 /**

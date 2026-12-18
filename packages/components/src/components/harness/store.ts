@@ -1,12 +1,11 @@
 /*
- * Harness state: paired devices, provider credentials, the shared profile and
- * per-device overrides. A tiny external store persisted to localStorage, read
- * with `useSyncExternalStore`, so every panel stays in sync without a context.
+ * Harness local preferences: active machine selection, shared profile defaults,
+ * per-device overrides, and onboarding step progress. Persisted to localStorage
+ * and read via `useSyncExternalStore`.
  *
- * Config model: the profile applies to every device. A device can override any
- * key; the effective config is `{ ...profile, ...overrides[device] }`.
- * Credentials and endpoints belong to the machine's agent and are a live view,
- * written by `applyRemote`, never persisted.
+ * Remote Sorbet state (credentials, custom endpoints, models, auth catalog,
+ * Host settings) belongs exclusively to TanStack Query (`queries/sorbet.ts`)
+ * and Machine Flock mirrors — never stored or persisted here.
  */
 import { useSyncExternalStore } from 'react';
 
@@ -56,12 +55,19 @@ export interface CustomProvider {
   models: EndpointModel[];
 }
 
-/**
- * What the last machine read produced. `credentials` and `customs` belong to
- * Sorbet on the machine: they arrive over RPC and are written here by
- * `applyRemote`, never persisted — reload re-reads, it does not replay.
- */
+/** Lifecycle of the machine-wide `sorbet/host-settings-get` read. */
 export type HostSettingsStatus = 'idle' | 'loading' | 'ready' | 'error' | 'unsupported';
+
+/** Lifecycle of the machine's Sorbet store read (RPC or read-only mirror). */
+export type HarnessRemoteStatus =
+  | 'loading'
+  | 'ready'
+  | 'error'
+  | 'unsupported'
+  | 'unreachable'
+  | 'mirrored'
+  | 'no-agent'
+  | 'no-runtime';
 
 export interface HarnessState {
   version: 1;
@@ -71,46 +77,6 @@ export interface HarnessState {
    * them — pairing surfaces a real machine rather than minting a fake row.
    */
   activeDevice: string | null;
-  authenticationMethods: import('./catalog').AuthenticationMethod[];
-  authenticationStatus: 'loading' | 'ready' | 'error' | 'unsupported';
-  credentials: Record<string, Credential>;
-  customs: CustomProvider[];
-  models: SorbetModel[];
-  /**
-   * Sorbet's machine-wide Host settings, read with `sorbet/host-settings-get`.
-   * Machine-scoped, so it does not follow the profile/device split the drawn
-   * toggles pretend to have; `null` until the machine answers.
-   */
-  hostSettings: import('@lody/shared/local-machine-rpc').SorbetHostSettings | null;
-  /**
-   * `unreachable` is the one that is not about the machine at all: it speaks
-   * the store protocols, but only to a client on that machine, and this
-   * workspace offers no encrypted plane to ask it from. See `storeUnreachable`.
-   *
-   * `mirrored` is the read-only answer to the same situation: the machine's
-   * daemon published what it read from its Sorbet store into its Machine Flock,
-   * which this client can read, but nothing here can be written back. The lists
-   * are the machine's own descriptors and `mirroredAt` says how old that read is.
-   */
-  status:
-    | 'loading'
-    | 'ready'
-    | 'error'
-    | 'unsupported'
-    | 'unreachable'
-    | 'mirrored'
-    | 'no-agent'
-    | 'no-runtime';
-  /** When the machine last read its Sorbet store; null unless `status` is `mirrored`. */
-  mirroredAt: number | null;
-  /** Whether the machine spoke `sorbet/host-settings-*` on the last probe. */
-  hostSettingsSupported: boolean;
-  /** Lifecycle of the machine-wide `sorbet/host-settings-get` read. */
-  hostSettingsStatus: HostSettingsStatus;
-  /** Whether the machine advertises `harnessFeedback` support (Host settings v2+). */
-  harnessFeedbackSupported: boolean;
-  /** Whether the machine's Host-settings updates may null a field to clear it (v3+). */
-  hostSettingsClearSupported: boolean;
   profile: HarnessConfig;
   /**
    * Profile keys someone set through "Profile · all devices". Only these mark
@@ -142,18 +108,6 @@ const DEFAULT_PROFILE: HarnessConfig = {
 const initial = (): HarnessState => ({
   version: 1,
   activeDevice: null,
-  authenticationMethods: [],
-  authenticationStatus: 'loading',
-  credentials: {},
-  customs: [],
-  models: [],
-  hostSettings: null,
-  hostSettingsSupported: false,
-  hostSettingsStatus: 'unsupported',
-  harnessFeedbackSupported: false,
-  hostSettingsClearSupported: false,
-  mirroredAt: null,
-  status: 'loading',
   profile: DEFAULT_PROFILE,
   overrides: {},
   setupDone: false,
@@ -163,16 +117,6 @@ const initial = (): HarnessState => ({
 let state: HarnessState = initial();
 let hydrated = false;
 const listeners = new Set<() => void>();
-const targetClearListeners = new Set<() => void>();
-
-export function onHarnessTargetClear(listener: () => void): () => void {
-  targetClearListeners.add(listener);
-  return () => targetClearListeners.delete(listener);
-}
-
-function notifyTargetClear() {
-  targetClearListeners.forEach((listener) => listener());
-}
 
 function hydrate() {
   if (hydrated || typeof window === 'undefined') return;
@@ -180,9 +124,7 @@ function hydrate() {
   try {
     const raw = window.localStorage.getItem(KEY);
     if (!raw) return;
-    const parsed = JSON.parse(raw) as HarnessState;
-    // Credentials and endpoints live on the machine; what was stored is the
-    // drawn profile, so remote-owned fields always start empty.
+    const parsed = JSON.parse(raw) as Partial<HarnessState>;
     if (parsed.version === 1) {
       const migratedDeviceSetup =
         parsed.deviceSetup ??
@@ -191,20 +133,13 @@ function hydrate() {
           : undefined);
       state = {
         ...initial(),
-        ...parsed,
+        activeDevice: parsed.activeDevice ?? null,
+        profile: parsed.profile ? { ...DEFAULT_PROFILE, ...parsed.profile } : DEFAULT_PROFILE,
+        ...(parsed.profileKeys ? { profileKeys: parsed.profileKeys } : {}),
+        overrides: parsed.overrides ?? {},
         ...(migratedDeviceSetup ? { deviceSetup: migratedDeviceSetup } : {}),
-        authenticationMethods: [],
-        authenticationStatus: 'loading',
-        credentials: {},
-        customs: [],
-        models: [],
-        hostSettings: null,
-        hostSettingsSupported: false,
-        hostSettingsStatus: 'unsupported',
-        harnessFeedbackSupported: false,
-        hostSettingsClearSupported: false,
-        mirroredAt: null,
-        status: 'loading',
+        setupDone: parsed.setupDone ?? false,
+        setupStep: parsed.setupStep ?? 0,
       };
     }
   } catch {}
@@ -213,23 +148,7 @@ function hydrate() {
 function commit(next: HarnessState) {
   state = next;
   try {
-    // Only what the surface owns is persisted; machine-owned lists are a view.
-    const {
-      authenticationMethods: _authenticationMethods,
-      authenticationStatus: _authenticationStatus,
-      credentials: _credentials,
-      customs: _customs,
-      models: _models,
-      hostSettings: _hostSettings,
-      hostSettingsSupported: _hostSettingsSupported,
-      hostSettingsStatus: _hostSettingsStatus,
-      harnessFeedbackSupported: _harnessFeedbackSupported,
-      hostSettingsClearSupported: _hostSettingsClearSupported,
-      mirroredAt: _mirroredAt,
-      status: _status,
-      ...persisted
-    } = next;
-    window.localStorage.setItem(KEY, JSON.stringify(persisted));
+    window.localStorage.setItem(KEY, JSON.stringify(next));
   } catch {}
   listeners.forEach((listener) => listener());
 }
@@ -248,25 +167,26 @@ export function useHarness(): HarnessState {
   );
 }
 
-/** Current state, for event handlers. */
+/** Current local preference state, for event handlers and tests. */
 export const getHarness = () => state;
 
 /**
  * An empty list from a store this client could not reach says nothing about the
  * machine: no claim of "no connections", and no write.
  */
-export const storeUnreadable = (s: Pick<HarnessState, 'status'>): boolean =>
+export const storeUnreadable = (s: { status: HarnessRemoteStatus }): boolean =>
   s.status === 'unsupported' || s.status === 'unreachable';
 
 /** The machine's store read through its own mirror rows: readable, never writable. */
-export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean => s.status === 'mirrored';
+export const storeMirrored = (s: { status: HarnessRemoteStatus }): boolean =>
+  s.status === 'mirrored';
 
 /**
  * Whether the store's write controls must be drawn disabled. A mirrored view is
  * the machine's last read, not a channel back to it, so every write — sign-in
  * included — happens on the machine that owns the store.
  */
-export const storeLocked = (s: Pick<HarnessState, 'status'>): boolean => s.status !== 'ready';
+export const storeLocked = (s: { status: HarnessRemoteStatus }): boolean => s.status !== 'ready';
 
 /* ── derived ───────────────────────────────────────────────────────────── */
 
@@ -293,7 +213,7 @@ export function deviceSetupStep(s: HarnessState, device: string | null): number 
 }
 
 /** The selected machine's reported model pool; absent models are never invented. */
-export function availableModels(s: HarnessState) {
+export function availableModels(s: { models: readonly SorbetModel[] }) {
   if (s.models.length > 0) {
     return s.models.map((model) => ({
       id: model.selector,
@@ -322,94 +242,41 @@ export function modelSelectorUsesProvider(
   );
 }
 
-/**
- * A model pick stays valid while its provider is still in the machine's last
- * read — the Models page's real pool comes from the capability probe, which
- * only exists because a provider signed in. Unknown ids clear; the page shows
- * the list with nothing selected rather than a pick it cannot name. Explicit
- * profile picks survive that read because another device may still serve the
- * model; deleting the Provider drops them through `forgetProviderModels`.
- */
-function reconcileModels(s: HarnessState): HarnessState {
-  if (s.status !== 'ready' && s.status !== 'mirrored') return s;
-  const valid = new Set(availableModels(s).map((model) => model.id));
-  const profile = { ...s.profile };
-  if (!s.profileKeys?.includes('mainModel') && profile.mainModel && !valid.has(profile.mainModel))
-    profile.mainModel = '';
-  if (!s.profileKeys?.includes('subModel') && profile.subModel && !valid.has(profile.subModel))
-    profile.subModel = '';
-  return { ...s, profile };
-}
-
 /* ── actions ───────────────────────────────────────────────────────────── */
 
 export const harness = {
-  applyAuthentication(
-    authenticationMethods: HarnessState['authenticationMethods'],
-    authenticationStatus: HarnessState['authenticationStatus']
-  ) {
-    commit({ ...state, authenticationMethods, authenticationStatus });
-  },
-  /**
-   * The machine's answer to a credentials/providers read. Reconciliation keeps
-   * the model picks pointing at providers that still exist. Only a `mirrored`
-   * patch keeps a mirror stamp; every other status is a live answer or no answer,
-   * and neither may be aged by an earlier row.
-   */
-  applyRemote(
-    patch: Pick<HarnessState, 'credentials' | 'customs' | 'models' | 'status'> &
-      Partial<Pick<HarnessState, 'mirroredAt'>>
-  ) {
-    commit(
-      reconcileModels({
-        ...state,
-        mirroredAt: patch.status === 'mirrored' ? (patch.mirroredAt ?? null) : null,
-        ...patch,
-      })
-    );
-  },
-
-  /**
-   * The machine's Host settings, applied separately from the credentials
-   * read: it depends on the host-settings capability, not the providers one.
-   */
-  applyHostSettings(
-    hostSettings: HarnessState['hostSettings'],
-    supported: boolean,
-    options?: {
-      status?: HostSettingsStatus;
-      feedbackSupported?: boolean;
-      clearSupported?: boolean;
-    }
-  ) {
-    commit({
-      ...state,
-      hostSettings,
-      hostSettingsSupported: supported,
-      hostSettingsStatus: options?.status ?? (supported ? 'ready' : 'unsupported'),
-      harnessFeedbackSupported:
-        options?.feedbackSupported ?? (supported && hostSettings?.harnessFeedback !== undefined),
-      hostSettingsClearSupported: options?.clearSupported ?? false,
-    });
-  },
-
   select(device: string) {
     if (state.activeDevice === device) return;
-    notifyTargetClear();
     commit({
       ...state,
       activeDevice: device,
-      authenticationMethods: [],
-      authenticationStatus: 'loading',
-      credentials: {},
-      customs: [],
-      models: [],
-      status: 'loading',
-      mirroredAt: null,
-      hostSettings: null,
-      hostSettingsSupported: false,
-      hostSettingsStatus: 'loading',
-      harnessFeedbackSupported: false,
+    });
+  },
+
+  /**
+   * Clears implicit (non-`profileKeys`) model picks when the selected machine's
+   * latest verified model pool no longer contains them. Explicit profile picks
+   * survive because another device may still serve them; deleting a Provider
+   * drops them via `forgetProviderModels`.
+   */
+  reconcileProfileModels(validModelIds: readonly string[]) {
+    const valid = new Set(validModelIds);
+    const clearMain =
+      !state.profileKeys?.includes('mainModel') &&
+      Boolean(state.profile.mainModel) &&
+      !valid.has(state.profile.mainModel);
+    const clearSub =
+      !state.profileKeys?.includes('subModel') &&
+      Boolean(state.profile.subModel) &&
+      !valid.has(state.profile.subModel);
+    if (!clearMain && !clearSub) return;
+    commit({
+      ...state,
+      profile: {
+        ...state.profile,
+        ...(clearMain ? { mainModel: '' } : {}),
+        ...(clearSub ? { subModel: '' } : {}),
+      },
     });
   },
 
@@ -522,7 +389,6 @@ export const harness = {
   },
 
   reset() {
-    notifyTargetClear();
     commit(initial());
   },
 };

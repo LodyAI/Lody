@@ -1098,10 +1098,7 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
         // reader shares the exact same WorkspaceFileSearchCache and generation lookup.
         const writerService = new CodeCollabV2Service({
           resolveWorkspace,
-          publishFileIndex: async () => ({
-            changed: true,
-            generations: { 'src/app.ts': 'epoch.42' },
-          }),
+          publishFileIndex: async () => {},
         });
         await writerService.refreshSharedState({ sessionId: SESSION_ID }, { forcePublish: true });
         const readerService = new CodeCollabV2Service({
@@ -1225,7 +1222,9 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
           });
           if (manifest?.status !== 'ok') throw new Error('Expected diff manifest.');
           const appEntry = manifest.entries.find((entry) => entry.path === 'src/app.ts');
-          expect(appEntry).toMatchObject({ status: 'ok', version: 'epoch.42' });
+          const generation = writerService.getPublishedDiffGeneration(SESSION_ID, 'src/app.ts');
+          expect(generation).toBeTruthy();
+          expect(appEntry).toMatchObject({ status: 'ok', version: generation });
           if (appEntry?.status !== 'ok' || !appEntry.base || !appEntry.head) {
             throw new Error('Expected base and head blob refs for src/app.ts.');
           }

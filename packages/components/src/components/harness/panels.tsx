@@ -82,20 +82,19 @@ import { parts } from './parts';
 import { panelStyles as ps } from './panels.styles';
 import { settingsStyles as page } from './settings.styles';
 import {
-  sorbet,
-  captureSorbetActions,
   supportsSorbetEndpointEdit,
   useHarnessMachine,
-  useSorbetTarget,
+  useSorbetActions,
   useSorbetManagementTarget,
+  useSorbetState,
+  useSorbetTarget,
+  type SorbetActions,
+  type SorbetState,
 } from './sorbet';
 import {
   storeLocked,
   storeMirrored,
   storeUnreadable,
-  useHarness,
-  getHarness,
-  type HarnessState,
   type Scope,
   type CustomProvider,
   type EndpointProtocol,
@@ -181,7 +180,7 @@ function formatLocalizedMirrorAge(mirroredAt: number, t: TFunction, nowMs = Date
  * was published from, and a machine's own read that this client can see but not
  * write back to.
  */
-function lockedReason(state: HarnessState, t: TFunction): string {
+function lockedReason(state: Pick<SorbetState, 'status'>, t: TFunction): string {
   return storeMirrored(state)
     ? t(
         'harness.providers.lockedMirrored',
@@ -401,7 +400,8 @@ export function ProvidersPanel() {
 
 function ProvidersContent() {
   const { t } = useTranslation();
-  const state = useHarness();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
   const [adding, setAdding] = useState(false);
   const bootstrap = useProviderBootstrap();
   const managementTarget = useSorbetManagementTarget();
@@ -443,7 +443,7 @@ function ProvidersContent() {
               size="sm"
               variant="secondary"
               onClick={() => {
-                void sorbet.refresh().catch(() => undefined);
+                void sorbetActions.refresh().catch(() => undefined);
               }}
             >
               <RefreshCw size={13} /> {t('common.retry', 'Retry')}
@@ -591,6 +591,7 @@ function SignInAction({
 }) {
   const { t } = useTranslation();
   const target = useSorbetTarget();
+  const sorbetActions = useSorbetActions();
   const bootstrap = useProviderBootstrap();
   const { machine } = useHarnessMachine();
   const setup = bootstrap?.setup;
@@ -673,8 +674,8 @@ function SignInAction({
         bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
       }
       onAutoStart={bootstrap?.consumeAuthentication}
-      onAuthenticated={sorbet.refresh}
-      onAuthenticatedWithoutCapabilities={sorbet.refresh}
+      onAuthenticated={sorbetActions.refresh}
+      onAuthenticatedWithoutCapabilities={sorbetActions.refresh}
     />
   );
 }
@@ -695,7 +696,8 @@ function providerSubtitle(provider: Provider, t: TFunction): string {
 }
 
 function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
-  const state = useHarness();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
   const { t } = useTranslation();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
@@ -763,7 +765,7 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
                 disabled={pending || locked}
                 onClick={() => {
                   setPending(true);
-                  sorbet.disconnect(provider.id).finally(() => {
+                  sorbetActions.disconnect(provider.id).finally(() => {
                     setPending(false);
                     setConfirmDisconnect(false);
                   });
@@ -837,7 +839,10 @@ const ENDPOINT_MODEL_PREVIEW = 12;
  */
 function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }) {
   const bootstrap = useProviderBootstrap();
-  const state = useHarness();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
+  const actionsRef = useRef(sorbetActions);
+  actionsRef.current = sorbetActions;
   const { t } = useTranslation();
   const credential = state.credentials[custom.id];
   const { machine } = useHarnessMachine();
@@ -859,12 +864,12 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const models = discovered.length ? discovered : custom.models;
   const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
 
-  const refresh = async (actions = captureSorbetActions()) => {
+  const refresh = async (actions: SorbetActions = actionsRef.current) => {
     setRefreshing(true);
     setError('');
     try {
       await actions.refresh(custom.id);
-      if (bootstrap?.setup?.status === 'failed' && captureSorbetActions() === actions) {
+      if (bootstrap?.setup?.status === 'failed' && actionsRef.current === actions) {
         await bootstrap.prepare(null, null);
       }
     } catch {
@@ -884,7 +889,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           hint={t('harness.endpoint.editHint')}
           onCancel={() => setEditing(false)}
           onSubmit={async (endpoint) => {
-            const actions = captureSorbetActions();
+            const actions = actionsRef.current;
             await actions.updateEndpoint(custom.id, endpoint);
             setEditing(false);
             void refresh(actions);
@@ -984,7 +989,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               disabled={deleting || locked}
               onClick={() => {
                 setDeleting(true);
-                void sorbet.deleteEndpoint(custom.id).finally(() => {
+                void sorbetActions.deleteEndpoint(custom.id).finally(() => {
                   setDeleting(false);
                   setConfirmDelete(false);
                 });
@@ -1070,6 +1075,9 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
   const bootstrap = useProviderBootstrap();
   const target = useSorbetManagementTarget();
+  const sorbetActions = useSorbetActions();
+  const actionsRef = useRef(sorbetActions);
+  actionsRef.current = sorbetActions;
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -1081,7 +1089,7 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
     'edit' | 'checking' | 'unknown' | 'checkFailed' | 'absent' | 'loading' | 'saved'
   >('edit');
   const operation = useRef<{
-    actions: ReturnType<typeof captureSorbetActions>;
+    actions: SorbetActions;
     providerId?: string;
     endpoint: {
       name: string;
@@ -1187,7 +1195,7 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
       onSubmit={async (endpoint) => {
         // Sorbet assigns the endpoint's id and can discover its models; the key
         // is the sign-in the row then offers on its own.
-        const actions = captureSorbetActions();
+        const actions = actionsRef.current;
         operation.current = { actions, endpoint };
         try {
           operation.current.providerId = await actions.createEndpoint(endpoint);
@@ -1558,7 +1566,7 @@ function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; load
 
 export function ModelsPanel({ scope }: { scope: Scope }) {
   const { t } = useTranslation();
-  const { status } = useHarness();
+  const { status } = useSorbetState();
   const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults(scope);
@@ -1578,10 +1586,8 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
   const childModelId = storedChild
     ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
     : '';
-  const [hostSaving, setHostSaving] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
   const setChildModel = (id: string | null) => {
-    setHostSaving(true);
     setHostError(null);
     const entry = id === null ? undefined : capabilities.models.find((model) => model.id === id);
     const patch =
@@ -1593,14 +1599,9 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
                 ? { providerId: entry.providerId, modelId: entry.modelId }
                 : { providerId: id, modelId: id },
           };
-    void host
-      .update(patch)
-      .catch(() => {
-        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
-      })
-      .finally(() => {
-        setHostSaving(false);
-      });
+    void host.update(patch).catch(() => {
+      setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+    });
   };
   const effortOption =
     capabilities.effortOption?.type === 'select' && capabilities.effortOption.options.length
@@ -1690,7 +1691,7 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
               placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
               clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
               clearDisabled={!host.clearSupported}
-              disabled={!host.supported || !host.settings || hostSaving}
+              disabled={!host.supported || !host.settings}
               onChange={setChildModel}
             />
           </Row>
@@ -1759,10 +1760,11 @@ function ModelSelect({
 }) {
   const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
+  const { authenticationMethods, customs } = useSorbetState();
   const fallbackGroupLabel = t('harness.nav.models', 'Models');
   const groups = useMemo(
     () =>
-      modelGroups(models, fallbackGroupLabel).map((group) => ({
+      modelGroups(models, fallbackGroupLabel, authenticationMethods, customs).map((group) => ({
         key: group.key,
         label: group.label,
         options: group.models.map((model) => ({
@@ -1772,7 +1774,7 @@ function ModelSelect({
           group,
         })),
       })),
-    [fallbackGroupLabel, models]
+    [authenticationMethods, customs, fallbackGroupLabel, models]
   );
   const mark = ({ group }: ModelOption, size: number) =>
     group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
@@ -1824,14 +1826,16 @@ const modelOptionSearchText = ({ group }: ModelOption) => [group.label, group.ve
  * the selector's prefix. Custom endpoints never join `providerRows`, so they
  * resolve from the harness store with their own name.
  */
-const modelProvider = (model: HarnessModel): Provider | undefined => {
+const modelProvider = (
+  model: HarnessModel,
+  authenticationMethods: AuthenticationMethod[],
+  customs: CustomProvider[]
+): Provider | undefined => {
   const owner = model.providerId ?? (model.id.includes('/') ? model.id.split('/')[0] : undefined);
   if (!owner) return undefined;
-  const row = providerRows(getHarness().authenticationMethods).find(
-    (provider) => provider.id === owner
-  );
+  const row = providerRows(authenticationMethods).find((provider) => provider.id === owner);
   if (row) return row;
-  const custom = getHarness().customs.find((endpoint) => endpoint.id === owner);
+  const custom = customs.find((endpoint) => endpoint.id === owner);
   return custom
     ? { ...providerAppearance(owner, custom.name), kind: 'custom' as const, methods: [] }
     : undefined;
@@ -1858,13 +1862,18 @@ interface ModelGroup {
 }
 
 /** The select's groups, in pool order: real group names first, catalogue providers, then the rest. */
-function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[] {
+function modelGroups(
+  models: HarnessModel[],
+  fallbackLabel: string,
+  authenticationMethods: AuthenticationMethod[],
+  customs: CustomProvider[]
+): ModelGroup[] {
   // Whether each provider's pool mixes vendors decides if the vendor earns a
   // sub-group of its own; counting first keeps single-vendor endpoints simple.
   const providerVendors = new Map<string, Set<string>>();
   for (const model of models) {
     if (model.group) continue;
-    const provider = modelProvider(model);
+    const provider = modelProvider(model, authenticationMethods, customs);
     const vendor = modelVendor(model);
     if (!provider || !vendor) continue;
     const vendors = providerVendors.get(provider.id) ?? new Set<string>();
@@ -1873,7 +1882,7 @@ function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[
   }
   const groups = new Map<string, ModelGroup>();
   for (const model of models) {
-    const provider = model.group ? undefined : modelProvider(model);
+    const provider = model.group ? undefined : modelProvider(model, authenticationMethods, customs);
     const vendor =
       provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
         ? modelVendor(model)
@@ -2153,16 +2162,14 @@ function AutonomyGlyph({ level, active }: { level: Autonomy; active: boolean }) 
 
 export function PermissionsPanel({ scope }: { scope: Scope }) {
   const { t } = useTranslation();
-  const { status } = useHarness();
+  const { status } = useSorbetState();
   const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults(scope);
   const host = useHostSettings();
-  const [hostSaving, setHostSaving] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
   const [addingDomain, setAddingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
-  const hostWriteInFlight = useRef(false);
   const machineName =
     machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
   const sandboxUnavailable =
@@ -2171,22 +2178,10 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
     !defaults.autonomyOffered.has('smart');
 
   const runHostUpdate = (patch: Parameters<typeof host.update>[0]) => {
-    // One patch at a time: a second click before the machine answers would race
-    // the first. Dropping it is what the disabled controls used to do, without
-    // flashing the whole panel disabled for the length of the write.
-    if (hostWriteInFlight.current) return;
-    hostWriteInFlight.current = true;
-    setHostSaving(true);
     setHostError(null);
-    void host
-      .update(patch)
-      .catch(() => {
-        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
-      })
-      .finally(() => {
-        hostWriteInFlight.current = false;
-        setHostSaving(false);
-      });
+    void host.update(patch).catch(() => {
+      setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+    });
   };
 
   const current = defaults.values.autonomy;
@@ -2335,7 +2330,7 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                 placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
                 clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
                 clearDisabled={!host.clearSupported}
-                disabled={!host.supported || !host.settings || hostSaving}
+                disabled={!host.supported || !host.settings}
                 onChange={setReviewerModel}
               />
             </Row>
@@ -2437,7 +2432,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                     <button
                       type="button"
                       {...stylex.props(ps.modelChipRemove)}
-                      disabled={hostSaving}
                       aria-label={t('harness.permissions.removeDomainAria', 'Remove {{domain}}', {
                         domain,
                       })}
@@ -2451,7 +2445,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                   <input
                     {...stylex.props(ps.modelInput)}
                     autoFocus
-                    disabled={hostSaving}
                     value={domainInput}
                     placeholder="api.example.com"
                     aria-label={allowedDomainsLabel}
@@ -2471,7 +2464,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                   <button
                     type="button"
                     {...stylex.props(ps.modelAdd)}
-                    disabled={hostSaving}
                     onClick={() => setAddingDomain(true)}
                   >
                     <Plus size={11} /> {t('harness.permissions.addDomain', 'Add domain')}

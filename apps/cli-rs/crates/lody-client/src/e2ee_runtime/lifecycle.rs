@@ -753,7 +753,114 @@ impl LoroE2eeRuntimeEngine {
         }))
     }
 
-    pub(super) async fn handle_lock(&self, workspace_id: &WorkspaceId) -> PortResult<Value> {
+    async fn emit_logout_locked_fallback(&self, ws: &WorkspaceId) {
+        self.emit_state_v2(crate::e2ee::E2eeStateV2::Locked {
+            workspace_id: ws.clone(),
+            genesis_hash: None,
+        });
+        self.emit_runtime_state_event(lody_mobile_projection::E2eeStateEvent {
+            workspace_id: ws.0.clone(),
+            state: lody_mobile_projection::E2eeWorkspaceStateKind::Locked,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some("logout".to_string()),
+            requires_recovery: None,
+        });
+    }
+
+    async fn logout_lock_and_purge_workspace(&self, ws: &WorkspaceId, rt: &Arc<E2eeRuntime>) {
+        drop(rt.lock().await);
+        self.mark_workspace_unlocked(ws, false);
+        // Unconditionally emit `E2eeState::Locked` first so `SessionSyncHub` always purges
+        // decrypted transcripts and resets `local_owner_hex` even when `refresh_and_emit_status`
+        // subsequently projects `UpgradeRequired` (which otherwise preserves decrypted cache) or
+        // returns an error.
+        self.emit_state(E2eeState::Locked {
+            workspace_id: ws.clone(),
+        });
+        if self.refresh_and_emit_status(ws).await.is_err() {
+            self.emit_logout_locked_fallback(ws).await;
+        }
+    }
+
+    pub(super) async fn handle_lock(
+        &self,
+        workspace_id: &WorkspaceId,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let is_logout = matches!(
+            payload.get("reason").and_then(Value::as_str).map(str::trim),
+            Some("logout" | "sign_out")
+        );
+        if is_logout {
+            // Clear recovery vault and lock + purge EVERY mounted encrypted workspace before
+            // propagating any `roost_writer_seed.bin` deletion I/O error. Single-workspace
+            // revocation / lock never deletes the installation seed for sibling workspaces.
+            *self.cached_recovery_vault.lock().await = None;
+            let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
+                .workspaces
+                .read()
+                .iter()
+                .filter_map(|(ws, slot)| match slot {
+                    WorkspaceE2eeSlot::Encrypted(s) => Some((ws.clone(), Arc::clone(&s.runtime))),
+                    WorkspaceE2eeSlot::Isolated | WorkspaceE2eeSlot::Plaintext { .. } => None,
+                })
+                .collect();
+            let target_is_encrypted = !workspace_id.0.trim().is_empty()
+                && matches!(
+                    self.workspace_security_mode(workspace_id),
+                    WorkspaceSecurityMode::Encrypted { .. }
+                );
+            for (ws, rt) in &mounted {
+                if !target_is_encrypted || ws != workspace_id {
+                    self.logout_lock_and_purge_workspace(ws, rt).await;
+                }
+            }
+            if !target_is_encrypted {
+                self.delete_roost_writer_seed()?;
+                return Ok(json!({
+                    "workspaceId": workspace_id.0,
+                    "locked": true,
+                }));
+            }
+            let (lock_res, state_res) =
+                match self.resolve_runtime_for_command(workspace_id, None).await {
+                    Ok(rt) => {
+                        let lock_res = rt
+                            .lock()
+                            .await
+                            .map_err(|e| self.handle_runtime_err(workspace_id, e));
+                        self.mark_workspace_unlocked(workspace_id, false);
+                        self.emit_state(E2eeState::Locked {
+                            workspace_id: workspace_id.clone(),
+                        });
+                        let state_res = self.refresh_and_emit_status(workspace_id).await;
+                        if state_res.is_err() {
+                            self.emit_logout_locked_fallback(workspace_id).await;
+                        }
+                        (lock_res, state_res)
+                    }
+                    Err(err) => {
+                        self.mark_workspace_unlocked(workspace_id, false);
+                        self.emit_state(E2eeState::Locked {
+                            workspace_id: workspace_id.clone(),
+                        });
+                        self.emit_logout_locked_fallback(workspace_id).await;
+                        (Err(err), Ok(Value::Null))
+                    }
+                };
+            let seed_res = self.delete_roost_writer_seed();
+            lock_res?;
+            seed_res?;
+            let state = state_res?;
+            return Ok(json!({
+                "workspaceId": workspace_id.0,
+                "locked": true,
+                "state": state,
+            }));
+        }
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
         rt.lock()
             .await
