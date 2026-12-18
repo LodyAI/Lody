@@ -78,6 +78,23 @@ so the user-facing failure card is no longer a dead end either.
   `automation.condition.failed` receipt with the frozen error, and a
   positional `ctx.exec` input fails at the first check with
   `AUTOMATION_CHECK_INPUT_INVALID` (`automations.test.ts`).
-- Limit: no live agent reproduction of the repair loop; supersession of the
-  failure wake is covered by the shared supersession contract, not a dedicated
-  test.
+- Limit at the time: no live agent reproduction of the repair loop; supersession
+  of the failure wake was covered by the shared supersession contract, not a
+  dedicated test.
+
+## Addendum (2026-12-18): admission rejected the failure wake it was built for
+
+The first live terminal failure showed the delivery above never started:
+`automation.wait.ready` admitted only `matched` waits, so the failure
+continuation — whose wait is in state `failed` — was refused as `wait_revoked`
+and dead-looped in `blocked` retries until manually cancelled. The synthetic
+coverage had stopped at receipt acceptance and never ran the real admission
+condition. The condition now accepts `failed` waits under the same receipt
+identity, supersession and foreign receipts still revoke, and the admission
+path is covered directly (`automations.test.ts`). The same incident exposed
+the user-facing half: `cancelWait` early-returned on `failed` waits, so the
+outcome card could never be dismissed, and the live-waits inventory kept
+failed waits forever regardless of their continuation. Cancel now retires a
+matched/failed wait to `cancelled` — the continuation belongs to the runtime
+owner's fencing path — and ended waits leave the inventory once their
+continuation settles.

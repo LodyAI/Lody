@@ -6,7 +6,7 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { OrchestrationConnection } from '../orchestration/platform/database';
 import { classifyCapacityFailure } from '@/session/acp-error-classification';
 import type { RateLimitsSnapshot } from 'acp-extension-core';
-import { retainsAutomationGrant } from './actions/authorization';
+import { evaluateAutomationCondition, retainsAutomationGrant } from './actions/authorization';
 import { deliveryRequest } from './actions/session-actions-legacy';
 import en from '../../../../locales/en.json';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -3782,6 +3782,83 @@ describe('Slot supersession and retirement', () => {
         )
       )
     );
+  });
+
+  it('admits a terminal failure continuation through the same wait-ready condition as a match', async () => {
+    const { ledger } = fixture();
+    const deps = {
+      ledger,
+      lody: undefined,
+      manager: undefined,
+      authority: undefined,
+      machineId: 'machine',
+      logger: undefined,
+    } as never as Parameters<typeof evaluateAutomationCondition>[0];
+    const admit = async (waitId: string, receiptId: string) =>
+      evaluateAutomationCondition(deps, { kind: 'automation.wait.ready', parameters: { waitId } }, {
+        id: receiptId,
+      } as never);
+    const { wait } = ledger.registerWait(
+      { program: '() => false', intervalMs: 1000 },
+      'session',
+      'user',
+      100
+    );
+    // A matched outcome admits its continuation.
+    const claimed = required(ledger.updateWait(wait.id, 'waiting', { state: 'checking' }, 100));
+    const matched = required(ledger.finishWait(claimed, { resumeText: 'done' }, 101));
+    const matchReceipt = required(matched.invocationId && ledger.receipt(matched.invocationId));
+    await expect(admit(wait.id, matchReceipt.id)).resolves.toMatchObject({ value: 'yes' });
+
+    // A failed outcome admits its own failure continuation; before the fix the
+    // 'matched'-only check rejected it as wait_revoked, dead-looping delivery.
+    const { wait: broken } = ledger.registerWait(
+      { program: '() => maybe', key: 'broken', intervalMs: 1000 },
+      'session',
+      'user',
+      102
+    );
+    ledger.updateWait(broken.id, 'waiting', { state: 'checking' }, 102);
+    const failed = required(ledger.failWait(broken, 'check error', 1, 103));
+    const failureReceipt = required(failed.invocationId && ledger.receipt(failed.invocationId));
+    expect(failureReceipt.event.type).toBe('automation.condition.failed');
+    await expect(admit(broken.id, failureReceipt.id)).resolves.toMatchObject({ value: 'yes' });
+
+    // Supersession and foreign receipts still revoke admission.
+    const { superseded } = ledger.registerWait(
+      { program: '() => repaired', key: 'broken', intervalMs: 1000 },
+      'session',
+      'user',
+      104
+    );
+    expect(superseded.map((old) => old.id)).toContain(broken.id);
+    await expect(admit(broken.id, failureReceipt.id)).resolves.toMatchObject({
+      value: 'no',
+      reason: 'wait_revoked',
+    });
+    await expect(admit(wait.id, failureReceipt.id)).resolves.toMatchObject({
+      value: 'no',
+      reason: 'wait_revoked',
+    });
+  });
+
+  it('cancelling a failed wait retires the outcome card and its continuation', async () => {
+    const { ledger } = fixture();
+    const { wait } = ledger.registerWait(
+      { program: '() => false', intervalMs: 1000 },
+      'session',
+      'user',
+      100
+    );
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking' }, 100);
+    const failed = required(ledger.failWait(wait, 'check error', 1, 101));
+    const receipt = required(failed.invocationId && ledger.receipt(failed.invocationId));
+    const cancelled = required(ledger.cancelWait(wait.id, 102));
+    expect(cancelled.state).toBe('cancelled');
+    expect(ledger.wait(wait.id)?.state).toBe('cancelled');
+    // The ledger only retires the wait; the in-flight continuation belongs to the
+    // runtime owner, which the cancel command fences and settles separately.
+    expect(ledger.receipt(receipt.id)?.state).not.toBe('cancelled');
   });
 
   it('fails fast on an invalid ctx.exec input instead of burning five retries', async () => {
