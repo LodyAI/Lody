@@ -9,6 +9,7 @@ import { CalendarClock } from 'lucide-react';
 import { v4 as uuid } from 'uuid';
 import {
   applyScheduleEditProposal,
+  formatAgentRoleLabel,
   scheduleEditProposalActivityId,
   applyScheduleRecurrence,
   defaultScheduleRecurrence,
@@ -630,7 +631,7 @@ export function ScheduleProposalNotice({
       t('schedules.agent', 'Agent'),
       target
         ? [
-            target.role ? `${target.role.emoji ?? ''} ${target.role.name}`.trim() : null,
+            target.role ? formatAgentRoleLabel(target.role) : null,
             target.agentConfig.name,
             machine?.name,
           ]

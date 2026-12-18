@@ -5,7 +5,6 @@ import {
   machineSupportsScheduleAgentRoleProtocol,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
-  scheduleAgentHasRole,
   type AgentConfigMeta,
   type MachineLegacyMetaFields,
   type MachineMeta,
@@ -153,8 +152,7 @@ export function collectScheduleSaveIssues(
     );
   if (
     !context.disabledReason &&
-    agent &&
-    scheduleAgentHasRole(agent) &&
+    agent?.agentRole &&
     machine &&
     machineSupportsSchedulesProtocol(machine) &&
     !machineSupportsScheduleAgentRoleProtocol(machine)

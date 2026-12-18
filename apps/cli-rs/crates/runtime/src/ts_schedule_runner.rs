@@ -7,8 +7,9 @@ use crate::ts_schedule_e2ee_auth::{
 };
 use crate::ts_schedule_params::{
     ResolvedScheduleAgentOverrides, ResolvedScheduleProjectMeta,
-    apply_agent_overrides_to_input_config, apply_resolved_project_to_meta,
-    authorize_and_resolve_github_project, is_github_schedule_project, mark_tonbo_hold_if_due_soon,
+    apply_agent_overrides_to_input_config, apply_agent_role_to_meta,
+    apply_resolved_project_to_meta, authorize_and_resolve_github_project, compose_schedule_prompt,
+    is_github_schedule_project, mark_tonbo_hold_if_due_soon,
     normalize_and_validate_schedule_agent_overrides, raw_definition_local_project_id,
     resolve_schedule_local_project_meta, resolve_schedule_mcp_server_ids,
 };
@@ -90,14 +91,6 @@ fn notification_label(raw: &str) -> String {
         format!("{prefix}…")
     } else {
         trimmed.to_string()
-    }
-}
-
-fn build_agent_prompt(prompt: &str, agent_prompt: &str) -> String {
-    match (agent_prompt.trim().is_empty(), prompt.trim().is_empty()) {
-        (true, _) => prompt.to_string(),
-        (false, true) => agent_prompt.to_string(),
-        (false, false) => format!("{agent_prompt}\n\n{prompt}"),
     }
 }
 
@@ -451,20 +444,15 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     let created_at = format_iso_utc_millis(now_ms);
     let source_ts = format_iso_utc_millis(planned_at);
     let scheduled_for_iso = format_iso_utc_millis(scheduled_for);
-    let def_agent = ts_sched
-        .raw_definition
-        .get("agent")
-        .and_then(Value::as_object);
-    let role_prompt_prefix = def_agent
-        .and_then(|agent| agent.get("rolePromptPrefix"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let prompt_with_role = match role_prompt_prefix {
-        Some(prefix) => format!("{prefix}\n\n{}", ts_sched.record.prompt_text),
-        None => ts_sched.record.prompt_text.clone(),
-    };
-    let effective_prompt = build_agent_prompt(&prompt_with_role, agent_prompt.unwrap_or_default());
+    let role_prompt_prefix = agent_overrides
+        .agent_role
+        .as_ref()
+        .and_then(|role| role.prompt_prefix.as_deref());
+    let effective_prompt = compose_schedule_prompt(
+        agent_prompt,
+        role_prompt_prefix,
+        &ts_sched.record.prompt_text,
+    );
     let source_text = format!(
         "Scheduled task: {}\nSchedule: {}\nScheduled for: {}",
         ts_sched.record.title, ts_sched.record.schedule_id, scheduled_for_iso
@@ -486,14 +474,7 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     });
     if let Some(meta_obj) = meta.as_object_mut() {
         apply_resolved_project_to_meta(meta_obj, project_meta);
-        if let Some(agent) = def_agent {
-            if let Some(role_id) = agent.get("agentRoleId").filter(|v| !v.is_null()) {
-                meta_obj.insert("agentRoleId".to_string(), role_id.clone());
-            }
-            if let Some(role_rev) = agent.get("agentRoleRevision").filter(|v| !v.is_null()) {
-                meta_obj.insert("agentRoleRevision".to_string(), role_rev.clone());
-            }
-        }
+        apply_agent_role_to_meta(meta_obj, agent_overrides);
     }
     let mut input_config = json!({
         "mcpServerIds": mcp_server_ids,
@@ -504,13 +485,6 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     });
     if let Some(cfg_obj) = input_config.as_object_mut() {
         apply_agent_overrides_to_input_config(cfg_obj, agent_overrides);
-        if let Some(agent) = def_agent {
-            for key in ["agentRoleId", "agentRoleRevision", "agentRoleSnapshot"] {
-                if let Some(val) = agent.get(key).filter(|v| !v.is_null()) {
-                    cfg_obj.insert(key.to_string(), val.clone());
-                }
-            }
-        }
     }
     let mut schedule_run = json!({
         "scheduleId": ts_sched.record.schedule_id,
@@ -1984,4 +1958,109 @@ pub(crate) async fn process_ts_active_run(
         now_ms.saturating_add(DISPATCHED_RECONCILE_INTERVAL_MS),
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ts_schedule_params::ResolvedScheduleAgentRole;
+    use lody_ports::{MachineId, ScheduleDestination, ScheduleRecord, ScheduleRetryPolicy, UserId};
+
+    #[test]
+    fn prepared_session_input_composes_agent_role_prompt_and_provenance() {
+        let snapshot = json!({
+            "id": "role-reviewer",
+            "revision": 4,
+            "name": "Reviewer",
+            "emoji": "🔍"
+        });
+        let ts_sched = TsExecutableSchedule {
+            record: ScheduleRecord {
+                schedule_id: "sched-1".to_string(),
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                session_id: None,
+                title: "Nightly review".to_string(),
+                author_user_id: UserId("u-owner".to_string()),
+                machine_id: MachineId("m-1".to_string()),
+                enabled: true,
+                activation_id: "act-1".to_string(),
+                active_from: 1_000,
+                rule: json!({ "kind": "manual" }),
+                misfire_policy: ScheduleMisfirePolicy::Skip,
+                overlap_policy: ScheduleOverlapPolicy::Skip,
+                destination: ScheduleDestination::NewSession,
+                retry_policy: ScheduleRetryPolicy::default(),
+                adapter_id: "agent-claude".to_string(),
+                prompt_text: "Check nightly build".to_string(),
+                definition_fingerprint: "fp-1".to_string(),
+                content_revision: 1,
+            },
+            raw_definition: json!({}),
+            message_payload: None,
+        };
+        let cfg = AgentConfigRecord {
+            id: "agent-claude".to_string(),
+            name: "Claude".to_string(),
+            cli_type: "builtin".to_string(),
+            agent_type: "claude".to_string(),
+            env: BTreeMap::new(),
+            custom_acp: None,
+            runtime_overrides: None,
+        };
+        let overrides = ResolvedScheduleAgentOverrides {
+            mode_id: Some("plan".to_string()),
+            model_id: Some("opus".to_string()),
+            config_option_values: None,
+            agent_role: Some(ResolvedScheduleAgentRole {
+                id: "role-reviewer".to_string(),
+                revision: Some(4),
+                snapshot: Some(snapshot.clone()),
+                prompt_prefix: Some("Review every diff for regressions.".to_string()),
+            }),
+        };
+
+        let prepared = build_prepared_session_input_json(PreparedSessionInputSpec {
+            ts_sched: &ts_sched,
+            local_uid: "u-owner",
+            machine_id: "m-1",
+            cfg: &cfg,
+            agent_prompt: Some("System agent instructions."),
+            agent_overrides: &overrides,
+            project_meta: None,
+            mcp_server_ids: vec![],
+            session_id: "sess-1",
+            user_turn_id: "turn-1",
+            source_entry_id: "src-1",
+            scheduled_for: 2_000,
+            planned_at: 2_000,
+            now_ms: 2_000,
+            e2ee_manual_run_key: None,
+            include_e2ee_schedule_run_fields: false,
+        });
+
+        assert_eq!(prepared["meta"]["agentRoleId"], json!("role-reviewer"));
+        assert_eq!(prepared["meta"]["agentRoleRevision"], json!(4));
+        assert_eq!(
+            prepared["userTurn"]["inputConfig"]["agentRoleId"],
+            json!("role-reviewer")
+        );
+        assert_eq!(
+            prepared["userTurn"]["inputConfig"]["agentRoleRevision"],
+            json!(4)
+        );
+        assert_eq!(
+            prepared["userTurn"]["inputConfig"]["agentRoleSnapshot"],
+            snapshot
+        );
+        assert_eq!(
+            prepared["userTurn"]["inputConfig"]["prompt"],
+            json!(
+                "System agent instructions.\n\nReview every diff for regressions.\n\nCheck nightly build"
+            )
+        );
+        assert_eq!(
+            prepared["userTurn"]["items"],
+            json!([{ "type": "text", "text": "Check nightly build" }])
+        );
+    }
 }

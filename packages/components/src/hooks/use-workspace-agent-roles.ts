@@ -1,6 +1,6 @@
 import { useWorkspaceClientPlugins } from '../plugins/client-host-provider';
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
 import {
   getAgentRoleTargets,
@@ -42,6 +42,7 @@ export type WorkspaceAgentRolesSnapshot = {
  */
 const noPluginSubscription = () => () => {};
 const zero = () => 0;
+const EMPTY_ONLINE_MACHINE_IDS_ATOM = atom<ReadonlySet<MachineId>>(new Set<MachineId>());
 function useWorkflowInstallations() {
   const host = useWorkspaceClientPlugins();
   const revision = useSyncExternalStore(
@@ -145,7 +146,12 @@ export function useAgentRoleAvailability(
   useMachineFlockAgentConfigsForMachineIds(roleMachineIds);
 
   const { machines } = useVisibleMachineMetas();
-  const onlineMachineIds = useAtomValue(presumedOnlineMachineIdsAtom);
+  const ignoreOfflineMachines = options?.ignoreOfflineMachines === true;
+  // Subscribe to a static atom when offline machines are allowed so presence
+  // heartbeats do not recompute Role availability for surfaces like schedules.
+  const onlineMachineIds = useAtomValue(
+    ignoreOfflineMachines ? EMPTY_ONLINE_MACHINE_IDS_ATOM : presumedOnlineMachineIdsAtom
+  );
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
 
@@ -189,21 +195,12 @@ export function useAgentRoleAvailability(
           .map(([id]) => id)
       ),
       authorizedMachineIds: new Set(machines.keys()),
-      onlineMachineIds: options?.ignoreOfflineMachines
-        ? new Set(machines.keys())
-        : onlineMachineIds,
+      onlineMachineIds: ignoreOfflineMachines ? new Set(machines.keys()) : onlineMachineIds,
       agentConfigMachineIds,
       loadedAgentConfigMachineIds: new Set(loadedMachineIds),
       runConfigCapability: createAgentRoleCapabilityResolver(agentConfigs, machines),
     };
-  }, [
-    agentConfigs,
-    loadedMachineIds,
-    machines,
-    onlineMachineIds,
-    options?.ignoreOfflineMachines,
-    workflow,
-  ]);
+  }, [agentConfigs, ignoreOfflineMachines, loadedMachineIds, machines, onlineMachineIds, workflow]);
 
   const resolve = useCallback(
     (role: AgentRole) => resolveAgentRoleAvailability(role, context),

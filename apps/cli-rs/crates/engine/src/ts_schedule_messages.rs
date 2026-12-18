@@ -410,20 +410,7 @@ impl EngineScheduleRepo {
         }
 
         verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
-        let has_agent_role = doc
-            .definition_obj
-            .get("agent")
-            .and_then(Value::as_object)
-            .is_some_and(schedule_agent_has_role);
-        let min_proto = if has_agent_role {
-            5
-        } else if doc.definition_obj.contains_key("mcpServerIds") {
-            4
-        } else if doc.message_payload.is_some() {
-            3
-        } else {
-            2
-        };
+        let min_proto = doc.required_protocol_version();
         self.verify_local_machine_target(workspace_id, author, &doc.machine_id, min_proto)?;
 
         let now_ms = self.now_pause_timestamp_ms(0);

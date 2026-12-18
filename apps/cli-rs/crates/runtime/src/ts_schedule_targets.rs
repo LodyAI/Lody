@@ -1,4 +1,5 @@
 use crate::DaemonRuntime;
+use crate::ts_schedule_params::compose_schedule_prompt;
 use crate::ts_schedule_sync_gate::{
     TsWorkspaceExecutionGate, is_ts_schedule_doc_synced, ts_schedule_author_matches,
 };
@@ -412,15 +413,8 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
     }
 
     let authored_prompt = msg_obj.get("prompt").and_then(Value::as_str).unwrap_or("");
-    let role_prefix = msg_obj
-        .get("rolePromptPrefix")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let composed_prompt = compose_scheduled_message_prompt(
-        agent_prompt.unwrap_or_default(),
-        role_prefix,
-        authored_prompt,
-    );
+    let role_prefix = msg_obj.get("rolePromptPrefix").and_then(Value::as_str);
+    let composed_prompt = compose_schedule_prompt(agent_prompt, role_prefix, authored_prompt);
 
     let Some(user_turn) = prepared.get_mut("userTurn").and_then(Value::as_object_mut) else {
         return Err("SESSION_UNAVAILABLE");
@@ -447,22 +441,6 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
         input_cfg.insert("mcpServerIds".to_string(), json!(ids));
     }
     Ok(())
-}
-
-fn compose_scheduled_message_prompt(
-    agent_prompt: &str,
-    role_prefix: &str,
-    authored_prompt: &str,
-) -> String {
-    let parts: Vec<&str> = [
-        agent_prompt.trim(),
-        role_prefix.trim(),
-        authored_prompt.trim(),
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect();
-    parts.join("\n\n")
 }
 
 /// Materializes a prepared turn into Meta and either the Loro or Roost history backend.

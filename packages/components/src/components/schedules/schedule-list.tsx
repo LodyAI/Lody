@@ -715,10 +715,10 @@ function ScheduleListRow({
             {entry.owner}
           </span>
           {context?.role ? (
-            <span {...stylex.props(styles.narrowOnly)}>
+            <>
               <span {...stylex.props(styles.separator)}>·</span>
               <span {...stylex.props(styles.summaryPart)}>{context.role}</span>
-            </span>
+            </>
           ) : null}
           {context?.chat ? (
             <span {...stylex.props(styles.narrowOnly)}>
@@ -727,12 +727,6 @@ function ScheduleListRow({
             </span>
           ) : null}
           <span {...stylex.props(styles.wideOnly)}>
-            {context?.role ? (
-              <>
-                <span {...stylex.props(styles.separator)}>·</span>
-                <span {...stylex.props(styles.summaryPart)}>{context.role}</span>
-              </>
-            ) : null}
             <span {...stylex.props(styles.separator)}>·</span>
             <span {...stylex.props(styles.summaryPart)}>{context?.agent ?? row.agentConfigId}</span>
             <span {...stylex.props(styles.separator)}>·</span>

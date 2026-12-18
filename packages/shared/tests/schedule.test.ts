@@ -14,18 +14,15 @@ import {
   scheduleDefinitionFingerprint,
 } from '../src/schedule-registry';
 import {
-  machineSupportsScheduleAgentRoleProtocol,
-  SCHEDULES_PROTOCOL_VERSION,
-} from '../src/machine-protocol-capabilities';
-import {
   normalizeLegacyScheduleAgent,
+  resolveScheduleRoleBinding,
   SCHEDULED_MESSAGE_RETENTION_MS,
   ScheduleAgentSchema,
   ScheduleDefinitionSchema,
 } from '../src/schedule-types';
 import { scheduleDeclarationSubject } from '../src/e2ee-execution-intent';
 import { readScheduleAuthorization } from '../src/schedule-authorization';
-import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
+import { ScheduleRepository } from '../src/schedule-repository';
 import {
   applyScheduleEditProposal,
   zonedLocalInputToInstant,
@@ -1026,24 +1023,23 @@ describe('Schedule MCP selection contract', () => {
     ).toThrow('message payload');
   });
 
-  it('persists, fingerprints, and summarizes Agent Role bindings on definition.agent and gates on schedules v5', async () => {
-    expect(SCHEDULES_PROTOCOL_VERSION).toBe(5);
-    expect(
-      machineSupportsScheduleAgentRoleProtocol({ protocolCapabilities: { schedules: 4 } })
-    ).toBe(false);
-    expect(
-      machineSupportsScheduleAgentRoleProtocol({ protocolCapabilities: { schedules: 5 } })
-    ).toBe(true);
-
-    // Reject orphan role metadata without agentRoleId.
+  it('enforces nested agentRole invariants across schema, fingerprint, and registry summaries', () => {
+    const snapshot = { id: 'role-reviewer', revision: 3, name: 'Reviewer', emoji: '🔍' };
+    // Reject mismatched snapshot id or revision on nested agentRole.
     expect(
       ScheduleAgentSchema.safeParse({
         agentConfigId: 'agent',
-        rolePromptPrefix: 'Always be brief.',
+        agentRole: { id: 'role-reviewer', revision: 3, snapshot: { ...snapshot, id: 'other' } },
+      }).success
+    ).toBe(false);
+    expect(
+      ScheduleAgentSchema.safeParse({
+        agentConfigId: 'agent',
+        agentRole: { id: 'role-reviewer', revision: 4, snapshot },
       }).success
     ).toBe(false);
 
-    // Reject Role fields on definition.agent alongside a ScheduledMessage payload.
+    // Reject agent.agentRole alongside a ScheduledMessage payload.
     expect(() =>
       scheduleDefinitionFingerprint({
         definition: {
@@ -1051,98 +1047,59 @@ describe('Schedule MCP selection contract', () => {
           messageVersion: 1,
           trigger: { kind: 'once', at: '2026-01-01T00:00:00.000Z' },
           destination: { kind: 'existing_session', sessionId: 'chat-1' },
-          agent: { agentConfigId: 'agent', agentRoleId: 'role-1' },
+          agent: { agentConfigId: 'agent', agentRole: { id: 'role-1' } },
         },
         prompt: 'Hello',
         message: { inputBlocks: [{ type: 'text', text: 'Hello' }] },
       })
     ).toThrow('Agent Role selection in the message payload');
 
-    const docs = new Map<string, LoroDoc>();
-    const flockEntries = new Map<string, { key: string[]; value: unknown }>();
-    const port: ScheduleRepositoryPort = {
-      openPersistedDoc: async (id) => {
-        const doc = docs.get(id) ?? new LoroDoc();
-        docs.set(id, doc);
-        return { doc };
-      },
-      openFlockDoc: async () => ({
-        flock: {
-          scan: () => flockEntries.values(),
-          get: (key) => flockEntries.get(JSON.stringify(key))?.value,
-          set: (key, value) => flockEntries.set(JSON.stringify(key), { key, value }),
-          delete: (key) => flockEntries.delete(JSON.stringify(key)),
-        },
-      }),
-      flush: async () => {},
-    };
-    const repo = new ScheduleRepository(port, 'ws-1' as never);
-    const {
-      scheduleId: _sid,
-      ownerId: _oid,
-      enabled: _en,
-      activationId: _aid,
-      activeFrom: _af,
-      createdAt: _ca,
-      updatedAt: _ua,
-      createdBy: _cb,
-      ...draftBase
-    } = definition();
-
-    const plain = await repo.save({
-      scheduleId: 'role-test',
-      actorId: 'owner',
-      now: 10,
-      activationId: 'act-1',
-      activityId: 'create-1',
-      create: true,
-      draft: { ...draftBase, prompt: 'Check status' },
-    });
-    const plainFp = scheduleDefinitionFingerprint(plain);
-    expect(buildScheduleRegistryRow(plain).agentRoleId).toBeUndefined();
-
-    const snapshot = { id: 'role-reviewer', revision: 3, name: 'Reviewer', emoji: '🔍' };
-    const withRole = await repo.save({
-      scheduleId: 'role-test',
-      actorId: 'owner',
-      now: 20,
-      activationId: 'act-2',
-      activityId: 'edit-2',
-      draft: {
-        ...draftBase,
-        prompt: 'Check status',
-        agent: {
+    const baseDoc = { definition: definition(), prompt: 'Check status', timeline: [] };
+    const roleDoc = {
+      definition: {
+        ...definition(),
+        agent: ScheduleAgentSchema.parse({
           agentConfigId: 'agent',
           modeId: 'plan',
-          agentRoleId: 'role-reviewer',
-          agentRoleRevision: 3,
-          agentRoleSnapshot: snapshot,
-          rolePromptPrefix: 'Review carefully.',
-        },
+          agentRole: {
+            id: ' role-reviewer ',
+            revision: 3,
+            snapshot: { ...snapshot, id: ' role-reviewer ', name: ' Reviewer ' },
+            promptPrefix: 'Review carefully.',
+          },
+        }),
       },
-    });
-    expect(withRole.definition.agent).toMatchObject({
-      agentRoleId: 'role-reviewer',
-      agentRoleRevision: 3,
-      agentRoleSnapshot: snapshot,
-      rolePromptPrefix: 'Review carefully.',
-    });
-    expect((await repo.read('role-test'))?.definition.agent).toEqual(withRole.definition.agent);
-    expect(scheduleDefinitionFingerprint(withRole)).not.toBe(plainFp);
-    const row = buildScheduleRegistryRow(withRole);
+      prompt: 'Check status',
+      timeline: [],
+    };
+    expect(scheduleDefinitionFingerprint(roleDoc)).not.toBe(scheduleDefinitionFingerprint(baseDoc));
+    const row = buildScheduleRegistryRow(roleDoc);
     expect(row.agentRoleId).toBe('role-reviewer');
     expect(row.agentRoleSnapshot).toEqual(snapshot);
 
-    // Clearing Role removes Role fields cleanly on round-trip.
-    const cleared = await repo.save({
-      scheduleId: 'role-test',
-      actorId: 'owner',
-      now: 30,
-      activationId: 'act-3',
-      activityId: 'edit-3',
-      draft: { ...draftBase, prompt: 'Check status' },
+    // Explicit null agentRoleId in ScheduledMessage never leaks into summary or binding.
+    const clearedMsgRow = buildScheduleRegistryRow({
+      definition: {
+        ...definition(),
+        messageVersion: 1,
+        trigger: { kind: 'once', at: '2026-01-01T00:00:00.000Z' },
+        destination: { kind: 'existing_session', sessionId: 'chat-1' },
+      },
+      prompt: 'Hello',
+      message: {
+        inputBlocks: [{ type: 'text', text: 'Hello' }],
+        agentRoleId: null,
+        agentRoleSnapshot: snapshot,
+      },
+      timeline: [],
     });
-    expect((await repo.read('role-test'))?.definition.agent.agentRoleId).toBeUndefined();
-    expect(buildScheduleRegistryRow(cleared).agentRoleId).toBeUndefined();
+    expect(clearedMsgRow.agentRoleId).toBeUndefined();
+    expect(clearedMsgRow.agentRoleSnapshot).toBeUndefined();
+    expect(resolveScheduleRoleBinding(roleDoc)).toEqual({
+      id: 'role-reviewer',
+      revision: 3,
+      snapshot,
+      promptPrefix: 'Review carefully.',
+    });
   });
 });

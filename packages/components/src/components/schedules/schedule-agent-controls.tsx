@@ -13,8 +13,7 @@ import {
   DesktopRunConfigMenu,
   type DesktopRunConfigMenuProps,
 } from '@/components/sessions/desktop-run-config-menu';
-import { doesAgentRolePinPermissionMode } from '@/lib/composer-agent-roles';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
+import { isPermissionModePinnedByRole } from '@/lib/composer-agent-roles';
 import {
   applyScheduleAgentEdit,
   reconcileScheduleAgentRunRef,
@@ -73,15 +72,12 @@ export function ScheduleAgentControls({
         }
       : undefined
   );
-  const permissionFace = resolvePermissionModeFace({
+  const rolePinsPermissionMode = isPermissionModePinnedByRole(selectedRole, {
     modeOptions: options.modeOptions,
     selectedModeId: value?.modeId ?? null,
     configOptionSelectors: options.configOptionSelectors,
     configOptionValues: optionValues,
   });
-  const rolePinsPermissionMode = Boolean(
-    selectedRole && doesAgentRolePinPermissionMode(selectedRole, permissionFace.source)
-  );
   const commitEdit = (next: AgentRunRef) => {
     const nextOptionValues = normalizeLegacyScheduleAgent(
       next,

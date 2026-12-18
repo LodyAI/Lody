@@ -1,13 +1,15 @@
 use crate::hub::{flock_key, map_v2_err, value_to_wire};
 use crate::schedules::ts_schedule_validation::{
-    is_valid_agent_role_snapshot, schedule_agent_has_role,
+    ParsedScheduleAgentRole, parse_agent_role_snapshot, parse_schedule_agent_role,
+    schedule_agent_has_role,
 };
 use crate::schedules::{
     EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, ParsedTsScheduleDoc, TsScheduleRegistryRow,
     json_as_i64, json_as_u64, json_values_canonically_equal, non_empty_str, parse_ts_registry_row,
     parse_ts_schedule_doc, parse_ts_scheduled_message_prompt, schedule_doc_room,
     schedule_registry_room, trimmed_non_empty_str, ts_definition_fingerprint,
-    ts_doc_matches_registry_row, verify_plaintext_ts_origin, write_canonical_json,
+    ts_doc_matches_registry_row, ts_required_protocol_version, verify_plaintext_ts_origin,
+    write_canonical_json,
 };
 use crate::session_read::read_session_meta_fields_map;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -184,6 +186,7 @@ struct ParsedScheduleDraft {
     overlap_policy: String,
     agent: Map<String, Value>,
     agent_config_id: String,
+    agent_role: Option<ParsedScheduleAgentRole>,
     project: Option<Value>,
     project_kind: Option<String>,
     project_key: Option<String>,
@@ -245,7 +248,7 @@ impl ParsedScheduleDraft {
                 ));
             }
         };
-        let (agent, agent_config_id) = Self::parse_agent(obj.get("agent"))?;
+        let (agent, agent_config_id, agent_role) = Self::parse_agent(obj.get("agent"))?;
         let (destination, destination_kind) = Self::parse_destination(obj.get("destination"))?;
         let ParsedProjectRef {
             value: project,
@@ -346,6 +349,7 @@ impl ParsedScheduleDraft {
             overlap_policy,
             agent,
             agent_config_id,
+            agent_role,
             project,
             project_kind,
             project_key,
@@ -547,7 +551,9 @@ impl ParsedScheduleDraft {
         }
     }
 
-    fn parse_agent(raw: Option<&Value>) -> PortResult<(Map<String, Value>, String)> {
+    fn parse_agent(
+        raw: Option<&Value>,
+    ) -> PortResult<(Map<String, Value>, String, Option<ParsedScheduleAgentRole>)> {
         let obj = raw.and_then(Value::as_object).ok_or_else(|| {
             PortError::new(PortErrorKind::InvalidInput, "draft.agent is required")
         })?;
@@ -556,13 +562,10 @@ impl ParsedScheduleDraft {
             &[
                 "memory",
                 "agentConfigId",
+                "agentRole",
                 "modeId",
                 "modelId",
                 "configOptionValues",
-                "agentRoleId",
-                "agentRoleRevision",
-                "agentRoleSnapshot",
-                "rolePromptPrefix",
             ],
             "agent",
         )?;
@@ -660,62 +663,15 @@ impl ParsedScheduleDraft {
             }
             normalized.insert("configOptionValues".to_string(), Value::Object(norm_opts));
         }
-        if let Some(role_id_val) = obj.get("agentRoleId") {
-            let role_id = trimmed_non_empty_str(Some(role_id_val))
-                .filter(|s| s.len() <= 128)
-                .ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "agent.agentRoleId must be a non-empty string <= 128 chars",
-                    )
-                })?;
-            normalized.insert(
-                "agentRoleId".to_string(),
-                Value::String(role_id.to_string()),
-            );
-        } else if obj.contains_key("agentRoleRevision")
-            || obj.contains_key("agentRoleSnapshot")
-            || obj.contains_key("rolePromptPrefix")
-        {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "Agent Role metadata requires agentRoleId",
-            ));
-        }
-        if let Some(rev_val) = obj.get("agentRoleRevision") {
-            let rev = json_as_u64(rev_val).ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "agent.agentRoleRevision must be a non-negative integer",
-                )
-            })?;
-            normalized.insert("agentRoleRevision".to_string(), json!(rev));
-        }
-        if let Some(snap_val) = obj.get("agentRoleSnapshot") {
-            if !is_valid_agent_role_snapshot(snap_val) {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "agent.agentRoleSnapshot is invalid",
-                ));
+        let agent_role = match obj.get("agentRole") {
+            None => None,
+            Some(role_val) => {
+                let parsed = parse_schedule_agent_role(role_val)?;
+                normalized.insert("agentRole".to_string(), parsed.to_json_value());
+                Some(parsed)
             }
-            normalized.insert("agentRoleSnapshot".to_string(), snap_val.clone());
-        }
-        if let Some(prefix_val) = obj.get("rolePromptPrefix") {
-            let prefix = prefix_val
-                .as_str()
-                .filter(|s| s.len() <= 32_768)
-                .ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "agent.rolePromptPrefix must be a string <= 32768 chars",
-                    )
-                })?;
-            normalized.insert(
-                "rolePromptPrefix".to_string(),
-                Value::String(prefix.to_string()),
-            );
-        }
-        Ok((normalized, agent_config_id))
+        };
+        Ok((normalized, agent_config_id, agent_role))
     }
 
     fn parse_project(
@@ -952,22 +908,26 @@ impl ParsedScheduleDraft {
             "agentConfigId".to_string(),
             Value::String(self.agent_config_id.clone()),
         );
-        let role_source = self
-            .message_payload
-            .as_ref()
-            .and_then(Value::as_object)
-            .unwrap_or(&self.agent);
-        if let Some(role_id) = trimmed_non_empty_str(role_source.get("agentRoleId")) {
-            row.insert(
-                "agentRoleId".to_string(),
-                Value::String(role_id.to_string()),
-            );
-        }
-        if let Some(snapshot) = role_source
-            .get("agentRoleSnapshot")
-            .filter(|v| v.is_object())
-        {
-            row.insert("agentRoleSnapshot".to_string(), snapshot.clone());
+        if let Some(msg_obj) = self.message_payload.as_ref().and_then(Value::as_object) {
+            if let Some(role_id) =
+                trimmed_non_empty_str(msg_obj.get("agentRoleId")).filter(|s| s.len() <= 128)
+            {
+                row.insert(
+                    "agentRoleId".to_string(),
+                    Value::String(role_id.to_string()),
+                );
+                if let Some(snap_val) = msg_obj.get("agentRoleSnapshot")
+                    && let Ok(parsed_snap) = parse_agent_role_snapshot(snap_val)
+                    && parsed_snap.id == role_id
+                {
+                    row.insert("agentRoleSnapshot".to_string(), parsed_snap.to_json_value());
+                }
+            }
+        } else if let Some(ref role) = self.agent_role {
+            row.insert("agentRoleId".to_string(), Value::String(role.id.clone()));
+            if let Some(ref snap) = role.snapshot {
+                row.insert("agentRoleSnapshot".to_string(), snap.to_json_value());
+            }
         }
         if let Some(kind) = &self.project_kind {
             row.insert("projectKind".to_string(), Value::String(kind.clone()));
@@ -1171,22 +1131,6 @@ fn is_valid_local_agent_entry(cfg: &Value, machine_id: &str, agent_config_id: &s
             .and_then(Value::as_str)
             .is_none_or(|id| id == agent_config_id)
         && non_empty_str(cfg.get("cliType")).is_some()
-}
-
-fn ts_required_protocol_version(
-    has_message: bool,
-    has_mcp_servers: bool,
-    has_agent_role: bool,
-) -> i64 {
-    if has_agent_role {
-        5
-    } else if has_mcp_servers {
-        4
-    } else if has_message {
-        3
-    } else {
-        2
-    }
 }
 
 impl EngineScheduleRepo {
@@ -2055,14 +1999,7 @@ impl EngineScheduleRepo {
         let Some(doc_updated_at) = is_incomplete_resume_doc_state(row, doc) else {
             return Ok(None);
         };
-        let min_proto = ts_required_protocol_version(
-            doc.message_payload.is_some(),
-            doc.definition_obj.contains_key("mcpServerIds"),
-            doc.definition_obj
-                .get("agent")
-                .and_then(Value::as_object)
-                .is_some_and(schedule_agent_has_role),
-        );
+        let min_proto = doc.required_protocol_version();
         self.verify_local_machine_target(workspace_id, author, &doc.machine_id, min_proto)?;
         verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
         self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
@@ -2147,14 +2084,7 @@ impl EngineScheduleRepo {
             ));
         }
 
-        let min_proto = ts_required_protocol_version(
-            doc.message_payload.is_some(),
-            doc.definition_obj.contains_key("mcpServerIds"),
-            doc.definition_obj
-                .get("agent")
-                .and_then(Value::as_object)
-                .is_some_and(schedule_agent_has_role),
-        );
+        let min_proto = doc.required_protocol_version();
         self.verify_local_machine_target(workspace_id, author, &doc.machine_id, min_proto)?;
 
         if let Some(prior) = doc.timeline.iter().find(|entry| entry.id == request_id) {

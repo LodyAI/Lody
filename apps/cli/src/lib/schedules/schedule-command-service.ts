@@ -3,6 +3,7 @@ import {
   DEFAULT_SCHEDULE_DESTINATION,
   applyScheduleRecurrence,
   canonicalScheduleJson,
+  extractScheduleAgentRunConfig,
   getDeviceTimeZone,
   getMachineRoomId,
   getMachineFlockDocId,
@@ -20,12 +21,12 @@ import {
   ScheduleRuntimeRowSchema,
   previewSchedule,
   readMachineFlockRowsFromFlock,
+  ScheduleAgentSchema,
   ScheduleCommandSchema,
   ScheduleDefinitionSchema,
   ScheduledMessageSchema,
   ScheduleTombstoneSchema,
   ScheduleTriggerSchema,
-  scheduleAgentHasRole,
   scheduleContentRevision,
   scheduleProposalRuleToRecurrence,
   scheduleProposalRuleToTrigger,
@@ -99,6 +100,7 @@ const saveMatchesCommittedReplay = (args: {
     ...draft,
     title: draft.title.trim(),
     trigger: ScheduleTriggerSchema.parse(draft.trigger),
+    agent: ScheduleAgentSchema.parse(draft.agent),
     ...(draft.mcpServerIds !== undefined
       ? { mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds.parse(draft.mcpServerIds) }
       : {}),
@@ -436,10 +438,8 @@ export async function executeScheduleCommand(
     throw new Error('Update the target machine CLI to configure MCP servers for schedules');
   const needsScheduleAgentRole =
     command.action === 'create' || command.action === 'edit'
-      ? scheduleAgentHasRole(command.draft.agent)
-      : existingDocument
-        ? scheduleAgentHasRole(existingDocument.definition.agent)
-        : false;
+      ? command.draft.agent.agentRole !== undefined
+      : existingDocument?.definition.agent.agentRole !== undefined;
   if (needsTarget && needsScheduleAgentRole && !machineSupportsScheduleAgentRoleProtocol(machine))
     throw new Error('Update the target machine CLI to use Agent Roles for schedules');
   const now = getServerNow();
@@ -499,12 +499,7 @@ export async function executeScheduleCommand(
         },
         dispatchConfig: {
           ...resolveTurnDispatchConfig({}),
-          ...(draft.agent.memory ? { memory: draft.agent.memory } : {}),
-          ...(draft.agent.modeId ? { modeId: draft.agent.modeId } : {}),
-          ...(draft.agent.modelId ? { modelId: draft.agent.modelId } : {}),
-          ...(draft.agent.configOptionValues
-            ? { configOptionValues: draft.agent.configOptionValues }
-            : {}),
+          ...extractScheduleAgentRunConfig(draft.agent),
           ...(draft.mcpServerIds !== undefined ? { mcpServerIds: draft.mcpServerIds } : {}),
         },
         skipMachineAvailabilityCheck: true,

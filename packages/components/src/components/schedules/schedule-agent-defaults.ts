@@ -7,6 +7,7 @@ import {
   isAcpThoughtLevelConfigOption,
   isBuiltinEffortConfigId,
   isSensitiveAcpConfigOptionId,
+  isSensitiveAgentRoleConfigOptionKey,
   normalizeLegacyScheduleAgent,
   resolveAcpConfigOptionsForModel,
   resolveDeclaredEffortSupport,
@@ -15,6 +16,7 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentRole,
+  type BoundAgentRole,
   type MachineViewMeta,
 } from '@lody/shared';
 import { isComposerAgentRoleApplied } from '@/lib/composer-agent-roles';
@@ -178,6 +180,77 @@ export function reconcileScheduleAgentRunRef(
 }
 
 /**
+ * Seed the permission control shown by the composer when unset:
+ * an advertised `_permission` option wins; otherwise the mode list; otherwise
+ * a `mode`-category option (how probed custom/registry agents publish it).
+ */
+function seedSchedulePermissionDefaults(
+  options: ReturnType<typeof buildAcpSelectorOptions>,
+  values: NonNullable<AgentRunRef['configOptionValues']>,
+  explicitModeId: string | undefined
+): string | undefined {
+  const fillFrom = (category: string) => {
+    for (const selector of options.configOptionSelectors) {
+      if (
+        selector.category === category &&
+        selector.configId !== 'interaction_mode' &&
+        values[selector.configId] === undefined
+      ) {
+        values[selector.configId] = selector.currentValue;
+      }
+    }
+  };
+  const hasPermissionOptions = options.configOptionSelectors.some(
+    (selector) => selector.category === '_permission'
+  );
+  if (hasPermissionOptions) fillFrom('_permission');
+  else if (options.modeOptions.length === 0 && !explicitModeId) fillFrom('mode');
+  // Credentials never belong in a schedule definition (its schema rejects them).
+  for (const id of Object.keys(values)) if (isSensitiveAcpConfigOptionId(id)) delete values[id];
+
+  if (explicitModeId) return explicitModeId;
+  return options.modeOptions.length > 0 ? (options.defaultModeId ?? undefined) : undefined;
+}
+
+/**
+ * Freeze a machine-bound Agent Role into a Schedule `AgentRunRef`.
+ * Single constructor shared by the schedule editor and proposal acceptance so
+ * Role provenance (`agentRole`), memory, and credential filtering never drift.
+ */
+export function freezeAgentRoleIntoRunRef(
+  role: BoundAgentRole,
+  overrides?: {
+    modeId?: string;
+    configOptionValues?: AgentRunRef['configOptionValues'];
+  }
+): AgentRunRef {
+  const rawValues = overrides?.configOptionValues ?? role.runConfig.configOptionValues;
+  const filteredEntries = Object.entries(rawValues ?? {}).filter(
+    ([id, value]) =>
+      value !== undefined && value !== null && !isSensitiveAgentRoleConfigOptionKey(id)
+  );
+  const configOptionValues = filteredEntries.length
+    ? Object.fromEntries(filteredEntries)
+    : undefined;
+  const modeId = overrides?.modeId ?? role.runConfig.modeId;
+  const revision = typeof role.revision === 'number' ? role.revision : 0;
+
+  return {
+    ...(role.runConfig.memory ? { memory: role.runConfig.memory } : {}),
+    agentConfigId: role.agentConfigId as AgentConfigId,
+    ...(modeId ? { modeId } : {}),
+    ...(role.runConfig.modelId ? { modelId: role.runConfig.modelId } : {}),
+    ...(configOptionValues ? { configOptionValues } : {}),
+    agentRole: {
+      id: role.id,
+      revision,
+      snapshot: snapshotAgentRole({ ...role, revision }),
+      ...(role.promptPrefix ? { promptPrefix: role.promptPrefix } : {}),
+    },
+  };
+}
+
+/**
  * The run configuration the chat landing would show for this Agent: its
  * remembered model, options and permission under the Provider's session
  * defaults (`readAgentStartDefaults`), falling back to the Agent's own defaults. A schedule starts from what the person already
@@ -221,32 +294,12 @@ export function seedScheduleAgentRunRef(
   });
   const values: NonNullable<AgentRunRef['configOptionValues']> = {};
   for (const [id, value] of Object.entries(cachedConfigOptionValues ?? {})) values[id] = value;
-  // Seed the permission shown by the composer:
-  // an advertised `_permission` option wins; otherwise the mode list; otherwise
-  // a `mode`-category option (how probed custom/registry agents publish it).
-  const fillFrom = (category: string) => {
-    for (const selector of options.configOptionSelectors)
-      if (
-        selector.category === category &&
-        selector.configId !== 'interaction_mode' &&
-        values[selector.configId] === undefined
-      )
-        values[selector.configId] = selector.currentValue;
-  };
-  const permissionOptions = options.configOptionSelectors.some(
-    (selector) => selector.category === '_permission'
-  );
-  if (permissionOptions) fillFrom('_permission');
-  else if (options.modeOptions.length === 0) fillFrom('mode');
-  // Credentials never belong in a schedule definition (its schema rejects them).
-  for (const id of Object.keys(values)) if (isSensitiveAcpConfigOptionId(id)) delete values[id];
 
-  const modeId =
+  const validCachedModeId =
     cached?.modeId && options.modeOptions.some((mode) => mode.value === cached.modeId)
       ? cached.modeId
-      : options.modeOptions.length > 0
-        ? (options.defaultModeId ?? undefined)
-        : undefined;
+      : undefined;
+  const modeId = seedSchedulePermissionDefaults(options, values, validCachedModeId);
   const modelId = cached?.modelId ?? undefined;
   return reconcileScheduleAgentRunRef(
     {
@@ -262,21 +315,8 @@ export function seedScheduleAgentRunRef(
 
 /** Drop Role provenance while preserving the Agent and every configured option. */
 export function stripScheduleAgentRole(agent: AgentRunRef): AgentRunRef {
-  if (
-    agent.agentRoleId === undefined &&
-    agent.agentRoleRevision === undefined &&
-    agent.agentRoleSnapshot === undefined &&
-    agent.rolePromptPrefix === undefined
-  ) {
-    return agent;
-  }
-  const {
-    agentRoleId: _roleId,
-    agentRoleRevision: _roleRevision,
-    agentRoleSnapshot: _roleSnapshot,
-    rolePromptPrefix: _rolePromptPrefix,
-    ...rest
-  } = agent;
+  if (!agent.agentRole) return agent;
+  const { agentRole: _, ...rest } = agent;
   return rest;
 }
 
@@ -288,13 +328,13 @@ export function stripScheduleAgentRole(agent: AgentRunRef): AgentRunRef {
  * so the permission button shows a concrete choice when the Role leaves it open.
  */
 export function buildScheduleAgentRunRefFromRole(
-  role: AgentRole,
+  role: BoundAgentRole,
   config: Pick<AgentConfigMeta, 'cliType' | 'agentType' | 'runtimeOverrides'>,
   machine: Pick<MachineViewMeta, 'acpCapabilities'> | null | undefined
 ): AgentRunRef {
   const values: NonNullable<AgentRunRef['configOptionValues']> = {};
   for (const [id, value] of Object.entries(role.runConfig.configOptionValues ?? {})) {
-    if (value !== undefined && !isSensitiveAcpConfigOptionId(id)) {
+    if (value !== undefined && value !== null && !isSensitiveAgentRoleConfigOptionKey(id)) {
       values[id] = value;
     }
   }
@@ -308,39 +348,11 @@ export function buildScheduleAgentRunRefFromRole(
     runtimeOverrides: config.runtimeOverrides,
     machine: machine ?? null,
   });
-  const fillFrom = (category: string) => {
-    for (const selector of options.configOptionSelectors) {
-      if (
-        selector.category === category &&
-        selector.configId !== 'interaction_mode' &&
-        values[selector.configId] === undefined
-      ) {
-        values[selector.configId] = selector.currentValue;
-      }
-    }
-  };
-  const hasPermissionOptions = options.configOptionSelectors.some(
-    (selector) => selector.category === '_permission'
-  );
-  if (hasPermissionOptions) fillFrom('_permission');
-  else if (options.modeOptions.length === 0 && !role.runConfig.modeId) fillFrom('mode');
-  for (const id of Object.keys(values)) if (isSensitiveAcpConfigOptionId(id)) delete values[id];
-
-  const modeId =
-    role.runConfig.modeId ??
-    (options.modeOptions.length > 0 ? (options.defaultModeId ?? undefined) : undefined);
-
-  return {
-    ...(role.runConfig.memory ? { memory: role.runConfig.memory } : {}),
-    agentConfigId: role.agentConfigId as AgentConfigId,
-    ...(modeId ? { modeId } : {}),
-    ...(role.runConfig.modelId ? { modelId: role.runConfig.modelId } : {}),
-    ...(Object.keys(values).length > 0 ? { configOptionValues: values } : {}),
-    agentRoleId: role.id,
-    agentRoleRevision: role.revision,
-    agentRoleSnapshot: snapshotAgentRole(role),
-    ...(role.promptPrefix ? { rolePromptPrefix: role.promptPrefix } : {}),
-  };
+  const modeId = seedSchedulePermissionDefaults(options, values, role.runConfig.modeId);
+  return freezeAgentRoleIntoRunRef(role, {
+    modeId,
+    configOptionValues: values,
+  });
 }
 
 /**
@@ -357,7 +369,7 @@ export function applyScheduleAgentEdit(
     AgentRunRef['configOptionValues'] extends Record<string, infer V> | undefined ? V : never
   >
 ): AgentRunRef {
-  if (!next.agentRoleId) return next;
+  if (!next.agentRole) return next;
   if (!activeRole || !machineId) return stripScheduleAgentRole(next);
   const stillMatches = isComposerAgentRoleApplied(activeRole, {
     agentSelection: { agentId: next.agentConfigId, machineId },

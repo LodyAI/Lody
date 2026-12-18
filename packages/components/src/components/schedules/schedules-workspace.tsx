@@ -5,14 +5,13 @@ import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { ScheduledMessageEditor } from './scheduled-message-editor';
-import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { markMobileBackNavigation } from '@/lib/mobile-back-navigation';
 import { useCommand } from '@/lib/commands';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { toast } from '@/lib/toast';
@@ -22,8 +21,7 @@ import { v4 as uuid } from 'uuid';
 import { AlertTriangle, MessageSquare, Play, Square, Trash2 } from 'lucide-react';
 import {
   DEFAULT_SCHEDULE_DESTINATION,
-  bindAgentRoleTarget,
-  getAgentRoleEmoji,
+  formatAgentRoleLabel,
   getDeviceTimeZone,
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
@@ -34,12 +32,9 @@ import {
   type SessionId,
   type SessionMeta,
   type AgentConfigId,
-  type AgentRole,
-  type AgentRoleId,
-  type MachineId,
-  type MachineViewMeta,
-  type McpServerId,
   type AgentConfigMeta,
+  type MachineId,
+  type McpServerId,
   type ProjectRef,
   type ScheduleDestination,
   type ScheduleDocument,
@@ -69,7 +64,6 @@ import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines'
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
 import {
-  buildCloudMachineDisplayInfo,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
   canUserRunScheduleOnMachine,
@@ -111,35 +105,15 @@ import { buildScheduleMcpMenu, getMissingScheduleMcpIds } from './schedule-mcp-m
 import { AttachmentAddMenu } from '@/components/chat/attachment-add-menu';
 import { ScheduleAgentControls } from './schedule-agent-controls';
 import { FieldIssueMark } from './schedule-field-issue-mark';
-import {
-  buildScheduleAgentRunRefFromRole,
-  pickScheduleAgent,
-  reconcileScheduleAgentRunRef,
-  seedScheduleAgentRunRef,
-  stripScheduleAgentRole,
-} from './schedule-agent-defaults';
-import {
-  useAgentRoleAvailability,
-  useWorkspaceAgentRoles,
-} from '@/hooks/use-workspace-agent-roles';
-import {
-  buildComposerAgentRoleItems,
-  resolvePendingAgentRoleSelection,
-} from '@/lib/composer-agent-roles';
-import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
-import {
-  AgentRoleEditorDialog,
-  openAgentRoleEditorForCreate,
-  openAgentRoleEditorForEdit,
-  type AgentRoleEditorState,
-} from '@/components/settings/agent-role-editor-dialog';
+import { useScheduleAgentState } from './use-schedule-agent-state';
+import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
 import {
   inspectBoundSessionBeforeRun,
   resolveScheduleBoundSessionTarget,
   type BoundSessionLocalSnapshot,
   type BoundSessionRunCheckResult,
 } from './schedule-run-check';
-import { readChatLandingDefaults } from '@/lib/chat-landing-defaults';
 
 const styles = stylex.create({
   loadingMessage: { padding: '20px' },
@@ -841,9 +815,8 @@ function SupportedSchedulesWorkspace({
   );
   const roleLabelForRow = (item: ScheduleRegistryRow): string | undefined => {
     const liveRole = item.agentRoleId ? rolesById.get(item.agentRoleId) : undefined;
-    if (liveRole) return `${getAgentRoleEmoji(liveRole)} ${liveRole.name}`.trim();
-    if (item.agentRoleSnapshot)
-      return `${getAgentRoleEmoji(item.agentRoleSnapshot)} ${item.agentRoleSnapshot.name}`.trim();
+    if (liveRole) return formatAgentRoleLabel(liveRole);
+    if (item.agentRoleSnapshot) return formatAgentRoleLabel(item.agentRoleSnapshot);
     return undefined;
   };
   const chatFor = (item: ScheduleRegistryRow): ScheduleRowContext['chat'] => {
@@ -1229,14 +1202,6 @@ function ScheduleEditor({
     runtime ? { workspaceId: runtime.workspaceId } : 'skip'
   ) as { repoFullName?: string; fullName?: string }[] | null | undefined;
   const { openSettings } = useOpenSettings();
-  const [agent, setAgent] = useState<AgentRunRef | null>(
-    document
-      ? {
-          ...document.definition.agent,
-          agentConfigId: document.definition.agent.agentConfigId as AgentConfigId,
-        }
-      : null
-  );
   const [project, setProject] = useState<ProjectRef | null>(document?.definition.project ?? null);
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[] | undefined>(
     document?.definition.mcpServerIds
@@ -1245,14 +1210,6 @@ function ScheduleEditor({
     document?.definition.destination ?? DEFAULT_SCHEDULE_DESTINATION
   );
   const mcpCatalog = useWorkspaceCatalog();
-  const { roles: workspaceAgentRoles, synced: agentRolesSynced } = useWorkspaceAgentRoles();
-  const { resolve: resolveAgentRoleAvailability } = useAgentRoleAvailability(workspaceAgentRoles, {
-    ignoreOfflineMachines: true,
-  });
-  const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
-  const [pendingAgentRoleSelection, setPendingAgentRoleSelection] = useState<AgentRoleId | null>(
-    null
-  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [identity] = useState(() => ({
@@ -1260,207 +1217,36 @@ function ScheduleEditor({
     activationId: uuid(),
     activityId: uuid(),
   }));
-  const selected = agents.find((config) => config.id === agent?.agentConfigId);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
-  const machineOptions = useMemo(
-    () =>
-      [...machines.values()]
-        .filter(
-          (entry) =>
-            canUserRunScheduleOnMachine({
-              machine: entry,
-              userId: user?.id,
-              cloudMachinesById,
-              isE2eeWorkspace,
-            }) &&
-            canMachineRunSchedules({
-              machine: entry,
-              workspaceId: runtime?.workspaceId,
-              cloudMachinesById,
-            }) &&
-            agents.some((config) => config.machineId === entry.id)
-        )
-        .map((entry) => {
-          const cloudMachine = cloudMachinesById.get(entry.id);
-          return {
-            value: entry.id as MachineId,
-            label: entry.name,
-            cloud: cloudMachine
-              ? buildCloudMachineDisplayInfo({
-                  cloudMachine,
-                  isRealOnline: realOnlineMachineIds.has(entry.id),
-                  isWaking: wakingCloudMachineIds.has(entry.id),
-                })
-              : null,
-          };
-        }),
-    [
-      agents,
-      cloudMachinesById,
-      isE2eeWorkspace,
-      machines,
-      realOnlineMachineIds,
-      user?.id,
-      wakingCloudMachineIds,
-    ]
-  );
-  const [pickedMachineId, setPickedMachineId] = useState<MachineId | null>(null);
-  const machineId =
-    (selected?.machineId as MachineId | undefined) ??
-    pickedMachineId ??
-    (machineOptions.length === 1 ? machineOptions[0]!.value : null);
-  const machine = machineId ? machines.get(machineId) : undefined;
-  const machineAgents = useMemo(
-    () =>
-      agents
-        .filter((config) => config.machineId === machineId)
-        .sort((left, right) => left.name.localeCompare(right.name)),
-    [agents, machineId]
-  );
-  const composerAgentRoleItems = useMemo(
-    () =>
-      buildComposerAgentRoleItems({
-        roles: workspaceAgentRoles,
-        machineId,
-        agentConfigs: machineAgents,
-        resolveAvailability: resolveAgentRoleAvailability,
-      }),
-    [machineAgents, machineId, resolveAgentRoleAvailability, workspaceAgentRoles]
-  );
-  const selectedRoleItem = useMemo(() => {
-    if (!agent?.agentRoleId) return null;
-    const item = composerAgentRoleItems.find((entry) => entry.role.id === agent.agentRoleId);
-    return item && item.role.agentConfigId === agent.agentConfigId ? item : null;
-  }, [agent?.agentConfigId, agent?.agentRoleId, composerAgentRoleItems]);
-  const missingSavedRoleName = useMemo(() => {
-    if (!agent?.agentRoleId || !agentRolesSynced || selectedRoleItem) return null;
-    return agent.agentRoleSnapshot?.name ?? agent.agentRoleId;
-  }, [agent?.agentRoleId, agent?.agentRoleSnapshot?.name, agentRolesSynced, selectedRoleItem]);
-  const handleAgentRoleSelect = useCallback(
-    (roleId: AgentRoleId | null) => {
-      if (roleId === null) {
-        setAgent((prev) => (prev ? stripScheduleAgentRole(prev) : prev));
-        return;
-      }
-      const item = composerAgentRoleItems.find((entry) => entry.role.id === roleId);
-      if (!item || item.availability.kind !== 'available' || !item.agentConfig) return;
-      setAgent(buildScheduleAgentRunRefFromRole(item.role, item.agentConfig, machine));
+  const {
+    agent,
+    setAgent,
+    selected,
+    machineId,
+    machine,
+    machineOptions,
+    machineAgents,
+    missingSavedRoleName,
+    chooseMachine,
+    adoptExistingSessionAgent,
+    prepareAgentForSave,
+    agentRoles,
+    roleEditorDialogProps,
+  } = useScheduleAgentState({
+    document,
+    agents,
+    machines,
+    userId: user?.id,
+    workspaceId: runtime?.workspaceId,
+    isE2eeWorkspace,
+    cloudMachinesById,
+    realOnlineMachineIds,
+    wakingCloudMachineIds,
+    disabled: !!disabledReason,
+    onMachineChange: () => {
+      if (project?.kind === 'local') setProject(null);
     },
-    [composerAgentRoleItems, machine]
-  );
-  const handleAgentRoleCreate = useCallback(() => {
-    setAgentRoleEditor(
-      openAgentRoleEditorForCreate(
-        buildAgentRoleFormValueFromRunConfig({
-          machineId,
-          agentConfigId: agent?.agentConfigId ?? null,
-          modeId: agent?.modeId ?? null,
-          modelId: agent?.modelId ?? null,
-          configOptionValues: agent?.configOptionValues,
-        })
-      )
-    );
-  }, [agent?.agentConfigId, agent?.configOptionValues, agent?.modeId, agent?.modelId, machineId]);
-  const handleAgentRoleEdit = useCallback(
-    (roleId: AgentRoleId) => {
-      const bound = composerAgentRoleItems.find((entry) => entry.role.id === roleId)?.role;
-      const role = workspaceAgentRoles.find((entry) => entry.id === roleId);
-      if (bound && role) setAgentRoleEditor(openAgentRoleEditorForEdit(role, bound.machineId));
-    },
-    [composerAgentRoleItems, workspaceAgentRoles]
-  );
-  const handleAgentRoleSaved = useCallback(
-    (role: AgentRole, { created }: { created: boolean }) => {
-      if (created || agent?.agentRoleId === role.id) setPendingAgentRoleSelection(role.id);
-    },
-    [agent?.agentRoleId]
-  );
-  useEffect(() => {
-    if (!pendingAgentRoleSelection) return;
-    const outcome = resolvePendingAgentRoleSelection({
-      roleId: pendingAgentRoleSelection,
-      items: composerAgentRoleItems,
-      isInCatalog: workspaceAgentRoles.some((role) => role.id === pendingAgentRoleSelection),
-    });
-    if (outcome === 'wait') return;
-    setPendingAgentRoleSelection(null);
-    if (outcome === 'select') handleAgentRoleSelect(pendingAgentRoleSelection);
-  }, [
-    composerAgentRoleItems,
-    handleAgentRoleSelect,
-    pendingAgentRoleSelection,
-    workspaceAgentRoles,
-  ]);
-  const ownedMachines = useMemo(
-    () =>
-      new Map(
-        [...machines].filter(
-          ([, entry]) =>
-            canUserRunScheduleOnMachine({
-              machine: entry,
-              userId: user?.id,
-              cloudMachinesById,
-              isE2eeWorkspace,
-            }) &&
-            canMachineRunSchedules({
-              machine: entry,
-              workspaceId: runtime?.workspaceId,
-              cloudMachinesById,
-            })
-        )
-      ),
-    [cloudMachinesById, isE2eeWorkspace, machines, user?.id]
-  );
-  const seedAgentOn = (machineMeta: MachineViewMeta, preferredAgentId?: string | null) => {
-    const config = pickScheduleAgent({
-      landing: { agentId: preferredAgentId, machineId: machineMeta.id },
-      agents,
-      machines: new Map([[machineMeta.id, machineMeta]]),
-    });
-    setAgent(config ? seedScheduleAgentRunRef(config, machineMeta) : null);
-  };
-  const chooseMachine = (next: MachineId) => {
-    if (next === machineId) return;
-    setPickedMachineId(next);
-    // A local project belongs to one machine; an Agent too. If a multi-machine
-    // Role is active and also has an available target on the next machine, bind
-    // that target; otherwise seed the Agent the chat landing would pick there.
-    if (project?.kind === 'local') setProject(null);
-    const nextMachine = machines.get(next);
-    if (nextMachine && agent?.agentRoleId) {
-      const liveRole = workspaceAgentRoles.find((entry) => entry.id === agent.agentRoleId);
-      const boundOnNext = liveRole ? bindAgentRoleTarget(liveRole, next) : undefined;
-      const nextRoleConfig = boundOnNext
-        ? agents.find(
-            (config) => config.id === boundOnNext.agentConfigId && config.machineId === next
-          )
-        : undefined;
-      if (
-        boundOnNext &&
-        nextRoleConfig &&
-        resolveAgentRoleAvailability(boundOnNext).kind === 'available'
-      ) {
-        setAgent(buildScheduleAgentRunRefFromRole(boundOnNext, nextRoleConfig, nextMachine));
-        return;
-      }
-    }
-    if (nextMachine) seedAgentOn(nextMachine, agent?.agentConfigId);
-    else setAgent(null);
-  };
-  // A new schedule opens as the chat landing last left things: its machine and
-  // Agent with that Agent's remembered model, options and permission. Seeded
-  // once, after the catalogs arrive (they can load after the editor mounts).
-  const [seeded, setSeeded] = useState(!!document);
-  useEffect(() => {
-    if (seeded || agent || !user?.id || ownedMachines.size === 0 || agents.length === 0) return;
-    setSeeded(true);
-    const config = pickScheduleAgent({
-      landing: readChatLandingDefaults(runtime?.workspaceId),
-      agents,
-      machines: ownedMachines,
-    });
-    if (config) setAgent(seedScheduleAgentRunRef(config, machines.get(config.machineId)));
-  }, [agent, agents, machines, ownedMachines, runtime?.workspaceId, seeded, user?.id]);
+  });
 
   // Chats runs may be appended to. Only the person's own, unarchived chats:
   // the daemon refuses any other owner, so offering them would only produce a
@@ -1499,7 +1285,7 @@ function ScheduleEditor({
       const meta = sessions.find((entry) => entry.id === next.sessionId);
       // Follow the chat's Agent; the person still picks the permission mode.
       if (meta?.agentConfigId && meta.agentConfigId !== agent?.agentConfigId)
-        setAgent({ agentConfigId: meta.agentConfigId as AgentConfigId });
+        adoptExistingSessionAgent(meta.agentConfigId as AgentConfigId);
     }
     if (next.kind !== 'new_session') setProject(null);
   };
@@ -1645,7 +1431,8 @@ function ScheduleEditor({
         });
       }
       const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-      const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
+      const savedAgent = prepareAgentForSave();
+      if (!savedAgent) return;
       const now = getServerNow();
       const targetEnabled = document?.definition.enabled ?? true;
       const didSyncAlarm = !isEncrypted
@@ -1837,18 +1624,7 @@ function ScheduleEditor({
               agentConfigs={machineAgents}
               value={agent}
               onChange={setAgent}
-              agentRoles={
-                machine
-                  ? {
-                      items: composerAgentRoleItems,
-                      selectedRoleId: selectedRoleItem?.role.id ?? null,
-                      onSelect: handleAgentRoleSelect,
-                      onCreate: disabledReason ? undefined : handleAgentRoleCreate,
-                      onEdit: disabledReason ? undefined : handleAgentRoleEdit,
-                      machine,
-                    }
-                  : undefined
-              }
+              agentRoles={agentRoles}
               disabledReason={
                 disabledReason ??
                 (machine
@@ -1928,14 +1704,7 @@ function ScheduleEditor({
           />
         )}
       />
-      <AgentRoleEditorDialog
-        editor={agentRoleEditor}
-        accessibleRoles={workspaceAgentRoles}
-        onChange={setAgentRoleEditor}
-        onClose={() => setAgentRoleEditor(null)}
-        onSaved={handleAgentRoleSaved}
-        source="schedule_editor"
-      />
+      <AgentRoleEditorDialog {...roleEditorDialogProps} source="schedule_editor" />
     </>
   );
 }

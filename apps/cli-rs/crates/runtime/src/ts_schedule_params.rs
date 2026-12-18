@@ -29,11 +29,38 @@ pub(crate) enum ResolvedScheduleProjectMeta {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedScheduleAgentRole {
+    pub id: String,
+    pub revision: Option<u64>,
+    pub snapshot: Option<Value>,
+    pub prompt_prefix: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedScheduleAgentOverrides {
     pub mode_id: Option<String>,
     pub model_id: Option<String>,
     pub config_option_values: Option<Map<String, Value>>,
+    pub agent_role: Option<ResolvedScheduleAgentRole>,
+}
+
+/// Composes the effective prompt in canonical order (`agentPrompt` -> `rolePromptPrefix` -> `prompt`),
+/// matching TS `prepareSessionInput` (`buildAgentPrompt` wrapping `composeRolePromptPrefix`).
+pub(crate) fn compose_schedule_prompt(
+    agent_prompt: Option<&str>,
+    role_prompt_prefix: Option<&str>,
+    prompt: &str,
+) -> String {
+    let parts: Vec<&str> = [
+        agent_prompt.map(str::trim).unwrap_or_default(),
+        role_prompt_prefix.map(str::trim).unwrap_or_default(),
+        prompt.trim(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    parts.join("\n\n")
 }
 
 pub(crate) fn raw_definition_local_project_id(raw_definition: &Value) -> Option<LocalProjectId> {
@@ -403,6 +430,106 @@ fn capability_options_for_model<'a>(capability: &'a Value, model_id: Option<&str
         .unwrap_or(&[])
 }
 
+fn parse_u64_strict(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    val.as_f64()
+        .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f <= (u64::MAX as f64))
+        .map(|f| f as u64)
+}
+
+fn parse_agent_role_override(
+    agent_obj: &Map<String, Value>,
+) -> Result<Option<ResolvedScheduleAgentRole>, &'static str> {
+    let Some(role_val) = agent_obj.get("agentRole") else {
+        return Ok(None);
+    };
+    let Some(obj) = role_val.as_object() else {
+        return Err("OWNER_OR_AGENT_UNAVAILABLE");
+    };
+    const ALLOWED_ROLE_KEYS: &[&str] = &["id", "revision", "snapshot", "promptPrefix"];
+    if !obj.keys().all(|k| ALLOWED_ROLE_KEYS.contains(&k.as_str()))
+        || obj.values().any(Value::is_null)
+    {
+        return Err("OWNER_OR_AGENT_UNAVAILABLE");
+    }
+    let Some(id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_owned)
+    else {
+        return Err("OWNER_OR_AGENT_UNAVAILABLE");
+    };
+    let revision = match obj.get("revision") {
+        None => None,
+        Some(v) => Some(parse_u64_strict(v).ok_or("OWNER_OR_AGENT_UNAVAILABLE")?),
+    };
+    let snapshot = match obj.get("snapshot") {
+        None => None,
+        Some(v) => {
+            let Some(snap_obj) = v.as_object() else {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            };
+            const ALLOWED_SNAP_KEYS: &[&str] = &["id", "revision", "name", "emoji"];
+            if !snap_obj
+                .keys()
+                .all(|k| ALLOWED_SNAP_KEYS.contains(&k.as_str()))
+            {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            }
+            let Some(snap_id) = snap_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            };
+            let Some(snap_rev) = snap_obj.get("revision").and_then(parse_u64_strict) else {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            };
+            let Some(snap_name) = snap_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            };
+            let Some(snap_emoji) = snap_obj
+                .get("emoji")
+                .and_then(Value::as_str)
+                .filter(|s| s.len() <= 64)
+            else {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            };
+            if snap_id != id || revision.is_some_and(|rev| snap_rev != rev) {
+                return Err("OWNER_OR_AGENT_UNAVAILABLE");
+            }
+            Some(json!({
+                "id": snap_id,
+                "revision": snap_rev,
+                "name": snap_name,
+                "emoji": snap_emoji,
+            }))
+        }
+    };
+    let prompt_prefix = match obj.get("promptPrefix") {
+        None => None,
+        Some(Value::String(s)) if s.len() <= 32_768 => Some(s.clone()),
+        _ => return Err("OWNER_OR_AGENT_UNAVAILABLE"),
+    };
+    Ok(Some(ResolvedScheduleAgentRole {
+        id,
+        revision,
+        snapshot,
+        prompt_prefix,
+    }))
+}
+
 /// Projects legacy stringified ACP booleans (`"true"`/`"false"`) at the Schedule-to-Session
 /// boundary without mutating the persisted definition, and validates `modeId`, `modelId`,
 /// and `configOptionValues` against cached `acpCapability` when advertised.
@@ -416,6 +543,7 @@ pub(crate) fn normalize_and_validate_schedule_agent_overrides(
     let Some(agent_obj) = raw_definition.get("agent").and_then(Value::as_object) else {
         return Err("OWNER_OR_AGENT_UNAVAILABLE");
     };
+    let agent_role = parse_agent_role_override(agent_obj)?;
     let mode_id = match agent_obj.get("modeId") {
         None => None,
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -564,7 +692,20 @@ pub(crate) fn normalize_and_validate_schedule_agent_overrides(
         mode_id,
         model_id,
         config_option_values: normalized_opts,
+        agent_role,
     })
+}
+
+pub(crate) fn apply_agent_role_to_meta(
+    meta_obj: &mut Map<String, Value>,
+    overrides: &ResolvedScheduleAgentOverrides,
+) {
+    if let Some(ref role) = overrides.agent_role {
+        meta_obj.insert("agentRoleId".to_string(), Value::String(role.id.clone()));
+        if let Some(rev) = role.revision {
+            meta_obj.insert("agentRoleRevision".to_string(), json!(rev));
+        }
+    }
 }
 
 pub(crate) fn apply_agent_overrides_to_input_config(
@@ -582,5 +723,14 @@ pub(crate) fn apply_agent_overrides_to_input_config(
             "configOptionValues".to_string(),
             Value::Object(opts.clone()),
         );
+    }
+    if let Some(ref role) = overrides.agent_role {
+        input_cfg.insert("agentRoleId".to_string(), Value::String(role.id.clone()));
+        if let Some(rev) = role.revision {
+            input_cfg.insert("agentRoleRevision".to_string(), json!(rev));
+        }
+        if let Some(ref snapshot) = role.snapshot {
+            input_cfg.insert("agentRoleSnapshot".to_string(), snapshot.clone());
+        }
     }
 }
