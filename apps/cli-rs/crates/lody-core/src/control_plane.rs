@@ -63,6 +63,12 @@ pub trait AuthAndAccessPort: Send + Sync {
     /// Returns the authenticated account user ID when signed in.
     async fn current_user_id(&self) -> PortResult<Option<UserId>>;
 
+    /// Returns a locally known or cached account user ID without issuing network I/O.
+    /// Defaults to `None` when the adapter does not maintain a local cache.
+    fn cached_user_id(&self) -> Option<UserId> {
+        None
+    }
+
     /// Reports whether a locally known login credential is present without issuing network I/O
     /// (`None` if the adapter does not track local credential presence).
     fn has_local_auth_credential(&self) -> Option<bool> {

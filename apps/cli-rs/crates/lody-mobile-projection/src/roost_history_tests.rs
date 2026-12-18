@@ -993,48 +993,111 @@ fn fail_closed_verification_flags_and_unsealed_foreign_state_rejection() {
         RoostTurnClassification::Invalid
     );
 
-    // 4. Unsealed foreign `state:*` on user turn MUST be rejected in encrypted mode
+    // 4. Unsealed foreign `state:*` on a SEALED user primary MUST be accepted in BOTH encrypted
+    //    and plaintext modes (matching TS `roost-node-session.ts:3752` & Rust `engine/roost.rs:2863`
+    //    where daemons write `state:*` with `seal: false`), while immutable encrypted user fields
+    //    and unsealed-primary foreign-state guards remain enforced.
     let user_intent = synthetic_v2_intent(E2EE_INTENT_KIND_MEMBER_INPUT, 8);
-    let turns = vec![
-        make_raw_turn(
-            primary_id,
-            &user_owner,
-            true,
-            true,
-            vec![],
-            json!({
-                "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-foreign-unsealed", "segmentId": "primary" },
-                "content": {
-                    "id": "u-foreign-unsealed",
-                    "role": "user",
-                    "status": "pending",
-                    "timestamp": "2026-12-18T00:00:00Z",
-                    "e2eeIntent": user_intent,
-                    "items": [{ "type": "text", "text": "hi" }]
-                }
-            }),
-        ),
-        make_raw_turn_full(
-            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeee03",
-            &foreign_owner,
-            false,
-            false,
-            false,
-            vec![],
-            json!({
-                "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-foreign-unsealed", "segmentId": format!("state:{primary_id}:{foreign_owner}:1") },
-                "content": {
-                    "format": "lody-message-state",
-                    "version": 1,
-                    "primaryTurnId": primary_id,
-                    "patches": [{ "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"failed\"" }]
-                }
-            }),
-        ),
-    ];
-    let projected = reconstruct_roost_entries_with_options(&turns, &enc_opts);
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0]["status"], "pending");
+    let sealed_primary = make_raw_turn(
+        primary_id,
+        &user_owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-foreign-unsealed", "segmentId": "primary" },
+            "content": {
+                "id": "u-foreign-unsealed",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-12-18T00:00:00Z",
+                "e2eeIntent": user_intent,
+                "items": [{ "type": "text", "text": "hi" }]
+            }
+        }),
+    );
+    let daemon_unsealed_state = make_raw_turn_full(
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeee03",
+        &foreign_owner,
+        false,
+        false,
+        false,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-foreign-unsealed", "segmentId": format!("state:{primary_id}:{foreign_owner}:1") },
+            "content": {
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": primary_id,
+                "patches": [
+                    { "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"handled\"" },
+                    { "kind": "set", "path": [{ "key": "read" }], "contentJson": "true" }
+                ]
+            }
+        }),
+    );
+    let turns = vec![sealed_primary.clone(), daemon_unsealed_state.clone()];
+    let projected_enc = reconstruct_roost_entries_with_options(&turns, &enc_opts);
+    assert_eq!(projected_enc.len(), 1);
+    assert_eq!(projected_enc[0]["status"], "handled");
+    assert_eq!(projected_enc[0]["read"], true);
+
+    let projected_plain =
+        reconstruct_roost_entries_with_options(&turns, &RoostProjectionOptions::default());
+    assert_eq!(projected_plain.len(), 1);
+    assert_eq!(projected_plain[0]["status"], "handled");
+    assert_eq!(projected_plain[0]["read"], true);
+
+    // 4b. Unsealed foreign `state:*` mutating immutable user items in encrypted mode is STILL rejected.
+    let mutating_unsealed_state = make_raw_turn_full(
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeee04",
+        &foreign_owner,
+        false,
+        false,
+        false,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-foreign-unsealed", "segmentId": format!("state:{primary_id}:{foreign_owner}:2") },
+            "content": {
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": primary_id,
+                "patches": [
+                    { "kind": "set", "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }], "contentJson": "\"tampered\"" }
+                ]
+            }
+        }),
+    );
+    let projected_tampered = reconstruct_roost_entries_with_options(
+        &[sealed_primary, mutating_unsealed_state],
+        &enc_opts,
+    );
+    assert_eq!(projected_tampered[0]["items"][0]["text"], "hi");
+
+    // 4c. Unsealed primary STILL enforces same_owner_only (foreign state rejected).
+    let unsealed_primary = make_raw_turn_full(
+        primary_id,
+        &user_owner,
+        false,
+        false,
+        false,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-foreign-unsealed", "segmentId": "primary" },
+            "content": {
+                "id": "u-foreign-unsealed",
+                "role": "user",
+                "status": "pending",
+                "timestamp": "2026-12-18T00:00:00Z",
+                "items": [{ "type": "text", "text": "hi" }]
+            }
+        }),
+    );
+    let projected_unsealed_primary = reconstruct_roost_entries_with_options(
+        &[unsealed_primary, daemon_unsealed_state],
+        &RoostProjectionOptions::default(),
+    );
+    assert_eq!(projected_unsealed_primary[0]["status"], "pending");
 }
 
 #[test]
@@ -1070,7 +1133,8 @@ fn proto_pollution_guard_allows_constructor_and_prototype_in_payloads_while_bloc
                 }
             }),
         ),
-        // Patch targeting "constructor" as a path key MUST still be rejected!
+        // Patches targeting "constructor" / "prototype" as path keys MUST succeed (matching TS
+        // `applyRoostStatePatch`), while patches targeting "__proto__" MUST still be rejected!
         make_raw_turn(
             "12121212121212121212121212121215",
             &daemon_owner,
@@ -1083,10 +1147,43 @@ fn proto_pollution_guard_allows_constructor_and_prototype_in_payloads_while_bloc
                     "format": "lody-message-state",
                     "version": 1,
                     "primaryTurnId": valid_id,
+                    "patches": [
+                        {
+                            "kind": "set",
+                            "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawInput" }, { "key": "constructor" }],
+                            "contentJson": "\"UpdatedClass\""
+                        },
+                        {
+                            "kind": "set",
+                            "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawInput" }, { "key": "prototype" }, { "key": "method" }],
+                            "contentJson": "\"exec\""
+                        },
+                        {
+                            "kind": "set",
+                            "path": [{ "key": "finished" }],
+                            "contentJson": "true"
+                        }
+                    ]
+                }
+            }),
+        ),
+        // Newer state patch targeting "__proto__" MUST be rejected so state:1 remains active.
+        make_raw_turn(
+            "12121212121212121212121212121216",
+            &daemon_owner,
+            true,
+            true,
+            vec![],
+            json!({
+                "lodyHistory": { "version": "1", "kind": "message", "businessId": "a-js", "segmentId": format!("state:{valid_id}:{daemon_owner}:2") },
+                "content": {
+                    "format": "lody-message-state",
+                    "version": 1,
+                    "primaryTurnId": valid_id,
                     "patches": [{
                         "kind": "set",
-                        "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawInput" }, { "key": "constructor" }],
-                        "contentJson": "\"Hijacked\""
+                        "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawInput" }, { "key": "__proto__" }],
+                        "contentJson": "\"Polluted\""
                     }]
                 }
             }),
@@ -1131,13 +1228,83 @@ fn proto_pollution_guard_allows_constructor_and_prototype_in_payloads_while_bloc
     );
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0]["id"], "a-js");
+    assert_eq!(projected[0]["finished"], true);
     assert_eq!(
         projected[0]["items"][0]["rawInput"]["constructor"],
-        "MyClass"
+        "UpdatedClass"
     );
     assert_eq!(
         projected[0]["items"][0]["rawInput"]["prototype"]["method"],
-        "run"
+        "exec"
+    );
+    assert!(
+        projected[0]["items"][0]["rawInput"]
+            .get("__proto__")
+            .is_none()
+    );
+
+    // Exact live Node 24 TS `createRoostMessageState` delta traversing `constructor` & `prototype`
+    // via `spliceText` alongside `finished: true` and `spliceArray` MUST apply cleanly!
+    let ts_pid = "0123456789abcdef0123456789abcdef";
+    let ts_primary = make_raw_turn(
+        ts_pid,
+        &daemon_owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "t1", "segmentId": "primary" },
+            "content": {
+                "id": "t1",
+                "role": "assistant",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "finished": false,
+                "items": [{
+                    "type": "tool_call",
+                    "toolCallId": "tc1",
+                    "rawOutput": { "constructor": "old", "prototype": "p1", "x": 1 }
+                }]
+            }
+        }),
+    );
+    let ts_state = make_raw_turn_full(
+        "0123456789abcdef0123456789abcde0",
+        &daemon_owner,
+        false,
+        false,
+        false,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "t1", "segmentId": format!("state:{ts_pid}:{daemon_owner}:1") },
+            "content": {
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": ts_pid,
+                "patches": [
+                    { "kind": "set", "path": [{ "key": "finished" }], "contentJson": "true" },
+                    { "kind": "spliceText", "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawOutput" }, { "key": "constructor" }], "index": 0, "delete": 3, "text": "new" },
+                    { "kind": "spliceText", "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawOutput" }, { "key": "prototype" }], "index": 1, "delete": 1, "text": "2" },
+                    { "kind": "spliceArray", "path": [{ "key": "items" }], "index": 1, "delete": 0, "valuesJson": "[{\"text\":\"All done!\",\"type\":\"text\"}]" }
+                ]
+            }
+        }),
+    );
+    let ts_projected = reconstruct_roost_entries_with_options(
+        &[ts_primary, ts_state],
+        &RoostProjectionOptions {
+            encrypted: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ts_projected.len(), 1);
+    assert_eq!(ts_projected[0]["finished"], true);
+    assert_eq!(
+        ts_projected[0]["items"][0]["rawOutput"],
+        json!({ "constructor": "new", "prototype": "p2", "x": 1 })
+    );
+    assert_eq!(
+        ts_projected[0]["items"][1],
+        json!({ "type": "text", "text": "All done!" })
     );
 }
 
@@ -2150,5 +2317,117 @@ fn normalize_history_entry_records_preserves_all_fields_merges_permissions_and_n
     assert!(
         tc_orphan.get("title").is_none(),
         "orphan permission_request must not fabricate title"
+    );
+}
+
+#[test]
+fn history_turn_record_permission_overlay_and_switch_mode_merge_parity() {
+    let daemon_owner = "a".repeat(64);
+    let peer_owner = "b".repeat(64);
+
+    // P1-7 Counterexample (A): Plaintext HistoryTurnRecord + sealed permission_response MUST
+    // overlay outcome AFTER normalize_history_entry_records expands `{turn_id}-assistant`.
+    let history_record_turn = make_raw_turn(
+        "77777777777777777777777777777701",
+        &daemon_owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyTurnId": "turn-1",
+            "userPrompt": "run",
+            "assistantBlocks": [{
+                "kind": "permission_request",
+                "request_id": "req-1",
+                "tool_call_id": "tc-1",
+                "options": [{ "optionId": "allow", "name": "Allow" }]
+            }]
+        }),
+    );
+    let perm_response_turn = make_raw_turn(
+        "77777777777777777777777777777702",
+        &peer_owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": {
+                "version": "1",
+                "kind": "permission_response",
+                "businessId": "req-1",
+                "segmentId": format!("response:{peer_owner}")
+            },
+            "content": {
+                "assistantBusinessId": "turn-1-assistant",
+                "outcome": { "outcome": "selected", "optionId": "allow" }
+            }
+        }),
+    );
+    let projected = reconstruct_roost_entries_with_options(
+        &[history_record_turn, perm_response_turn],
+        &RoostProjectionOptions::default(),
+    );
+    assert_eq!(projected.len(), 2);
+    assert_eq!(projected[1]["id"], "turn-1-assistant");
+    assert_eq!(
+        projected[1]["items"][0]["permissionRequest"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "allow" }),
+        "sealed permission_response must overlay onto normalized HistoryTurnRecord assistant entry"
+    );
+
+    // P1-7 Counterexample (B): switch_mode empty `pending.content: []` must NOT wipe existing
+    // plan review markdown, AND pre-existing `permissionRequest.outcome` must be preserved when
+    // a subsequent `permission_request` omits `outcome` (and must prevent overwriting content).
+    let switch_mode_records = normalize_history_entry_records(json!({
+        "lodyTurnId": "turn-sm",
+        "userPrompt": "plan",
+        "assistantBlocks": [
+            {
+                "kind": "tool_call",
+                "tool_call_id": "tc-sm-pending",
+                "tool_kind": "switch_mode",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "# Plan v1" } }]
+            },
+            {
+                "kind": "permission_request",
+                "request_id": "req-sm-pending",
+                "tool_call_id": "tc-sm-pending",
+                "content": [],
+                "options": [{ "optionId": "approve", "name": "Approve" }]
+            },
+            {
+                "kind": "tool_call",
+                "tool_call_id": "tc-sm-decided",
+                "tool_kind": "switch_mode",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "# Decided Plan" } }],
+                "permissionRequest": {
+                    "requestId": "req-sm-decided",
+                    "outcome": { "outcome": "selected", "optionId": "approve" }
+                }
+            },
+            {
+                "kind": "permission_request",
+                "request_id": "req-sm-decided",
+                "tool_call_id": "tc-sm-decided",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "# Should Not Overwrite" } }],
+                "options": [{ "optionId": "approve", "name": "Approve" }]
+            }
+        ]
+    }));
+    let sm_items = switch_mode_records[1]["items"].as_array().unwrap();
+    assert_eq!(
+        sm_items[0]["content"],
+        json!([{ "type": "content", "content": { "type": "text", "text": "# Plan v1" } }]),
+        "empty pending.content [] must not wipe switch_mode plan markdown"
+    );
+    assert_eq!(
+        sm_items[1]["permissionRequest"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "approve" }),
+        "pre-existing outcome must be preserved when subsequent permission_request omits outcome"
+    );
+    assert_eq!(
+        sm_items[1]["content"],
+        json!([{ "type": "content", "content": { "type": "text", "text": "# Decided Plan" } }]),
+        "already-decided switch_mode must not overwrite content"
     );
 }

@@ -1900,7 +1900,6 @@ pub fn permission_prompt_binding(item: &Value) -> PortResult<Value> {
             for key in [
                 "toolCallId",
                 "title",
-                "kind",
                 "content",
                 "locations",
                 "rawInput",
@@ -1910,6 +1909,20 @@ pub fn permission_prompt_binding(item: &Value) -> PortResult<Value> {
                 if let Some(v) = obj.get(key) {
                     prompt_input.insert(key.to_string(), v.clone());
                 }
+            }
+            // Extract tool kind matching `session_items.rs:1305` and `roost_history.rs:1793`:
+            // `toolKind` -> `tool_kind` -> `kind`, filtering out the discriminant tag
+            // `"permission_request"` while preserving invalid non-string values for fail-closed
+            // rejection in `canonicalize_permission_response_prompt`.
+            let is_usable_kind =
+                |v: &&Value| !v.is_null() && v.as_str() != Some("permission_request");
+            if let Some(k) = obj
+                .get("toolKind")
+                .filter(is_usable_kind)
+                .or_else(|| obj.get("tool_kind").filter(is_usable_kind))
+                .or_else(|| obj.get("kind").filter(is_usable_kind))
+            {
+                prompt_input.insert("kind".to_string(), k.clone());
             }
         }
         Some(_) => return Err(invalid_intent("e2ee_permission_prompt_missing")),

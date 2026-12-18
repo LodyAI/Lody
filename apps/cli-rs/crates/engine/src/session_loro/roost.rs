@@ -272,7 +272,7 @@ const MAX_PATCH_PATH_DEPTH: usize = 128;
 const MAX_PATCHES_PER_DELTA: usize = 4096;
 
 /// Iteratively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
-/// Legitimate `"constructor"` / `"prototype"` keys are allowed on payloads and blocked only on `PatchSegment::Key`.
+/// Legitimate `"constructor"` / `"prototype"` keys are allowed on both payloads and `PatchSegment::Key`.
 fn has_unsafe_proto_keys(value: &Value) -> bool {
     let mut stack = vec![value];
     while let Some(curr) = stack.pop() {
@@ -784,7 +784,7 @@ fn apply_state_patch_iterative(
     for seg in parents {
         curr = match (curr, seg) {
             (Value::Object(map), PatchSegment::Key(key)) => {
-                if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
+                if key == "__proto__" {
                     return Err("Roost state patch targets unsafe object key".to_string());
                 }
                 map.get_mut(key)
@@ -798,7 +798,7 @@ fn apply_state_patch_iterative(
     }
     match (curr, last) {
         (Value::Object(map), PatchSegment::Key(key)) => {
-            if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
+            if key == "__proto__" {
                 return Err("Roost state patch targets unsafe object key".to_string());
             }
             if matches!(patch, StatePatch::Remove { .. }) {

@@ -1642,26 +1642,51 @@ fn engine_roost_proto_guard_allows_constructor_and_prototype_payloads_while_bloc
         serde_json::from_str(r#"{"rawInput":{"__proto__":{"polluted":true}}}"#).expect("json");
     assert!(has_unsafe_proto_keys(&bad_payload));
 
-    // PatchSegment::Key must still reject "constructor", "prototype", and "__proto__"
-    let base = json!({ "items": [{ "rawInput": { "constructor": "Widget" } }] });
-    let patch_constructor = json!({
-        "format": "lody-message-state",
-        "version": 1,
-        "primaryTurnId": "0123456789abcdef0123456789abcdef",
-        "patches": [{
-            "kind": "set",
-            "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawInput" }, { "key": "constructor" }],
-            "contentJson": "\"Hijacked\""
+    // PatchSegment::Key allows "constructor" and "prototype" (round-trip parity with
+    // `build_roost_message_state_content` & TS `applyRoostStatePatch`) while rejecting "__proto__".
+    let pid = "0123456789abcdef0123456789abcdef";
+    let primary = json!({
+        "id": "t1",
+        "role": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "finished": false,
+        "items": [{
+            "type": "tool_call",
+            "toolCallId": "tc1",
+            "rawOutput": { "constructor": "old", "prototype": "p1", "x": 1 }
         }]
     });
-    assert!(
-        apply_roost_message_state(
-            &base,
-            "0123456789abcdef0123456789abcdef",
-            &patch_constructor
-        )
-        .is_err()
-    );
+    let next = json!({
+        "id": "t1",
+        "role": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "finished": true,
+        "items": [
+            {
+                "type": "tool_call",
+                "toolCallId": "tc1",
+                "rawOutput": { "constructor": "new", "prototype": "p2", "x": 1 }
+            },
+            { "type": "text", "text": "All done!" }
+        ]
+    });
+    let delta = build_roost_message_state_content(&primary, pid, Some("t1"), &next);
+    assert_eq!(delta["format"], "lody-message-state");
+    let reconstructed = apply_roost_message_state(&primary, pid, &delta)
+        .expect("round-trip delta touching constructor/prototype keys must succeed");
+    assert_eq!(reconstructed, next);
+
+    let patch_dunder_proto = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": pid,
+        "patches": [{
+            "kind": "set",
+            "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawOutput" }, { "key": "__proto__" }],
+            "contentJson": "\"Polluted\""
+        }]
+    });
+    assert!(apply_roost_message_state(&primary, pid, &patch_dunder_proto).is_err());
 }
 
 #[test]

@@ -57,6 +57,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
@@ -187,6 +188,7 @@ pub struct LoroE2eeRuntimeEngine {
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     pub(super) seed_lock: AsyncMutex<()>,
+    pub(super) logout_gen: AtomicU64,
     pub(super) last_bound_account_id: RwLock<Option<String>>,
     pub(super) pending_seed_delete_accounts: RwLock<BTreeSet<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
@@ -247,6 +249,7 @@ impl LoroE2eeRuntimeEngine {
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
             seed_lock: AsyncMutex::new(()),
+            logout_gen: AtomicU64::new(0),
             last_bound_account_id: RwLock::new(None),
             pending_seed_delete_accounts: RwLock::new(BTreeSet::new()),
             legacy_ts_data_dir: RwLock::new(None),
@@ -1484,6 +1487,9 @@ mod tests {
             async fn current_user_id(&self) -> PortResult<Option<UserId>> {
                 Ok(self.user.read().clone().map(UserId))
             }
+            fn cached_user_id(&self) -> Option<UserId> {
+                self.user.read().clone().map(UserId)
+            }
         }
         #[async_trait]
         impl StreamsTokenPort for StaticBackend {
@@ -1887,6 +1893,9 @@ mod tests {
             async fn current_user_id(&self) -> PortResult<Option<UserId>> {
                 Ok(self.user.read().clone().map(UserId))
             }
+            fn cached_user_id(&self) -> Option<UserId> {
+                self.user.read().clone().map(UserId)
+            }
         }
         #[async_trait]
         impl StreamsTokenPort for MutableUserBackend {
@@ -2146,7 +2155,7 @@ mod tests {
         );
         engine_cold.set_legacy_ts_data_dir(&dir_primary);
         assert!(engine_cold.last_bound_account_id.read().is_none());
-        engine_cold.refresh_bound_account_id().await;
+        engine_cold.refresh_bound_account_id();
         assert_eq!(
             engine_cold.last_bound_account_id.read().as_deref(),
             Some("acct-cold")
@@ -2167,5 +2176,432 @@ mod tests {
 
         drop(std::fs::remove_dir_all(&dir_primary));
         drop(std::fs::remove_dir_all(&dir_legacy));
+    }
+
+    #[tokio::test]
+    async fn hung_current_user_id_never_blocks_logout_unlock_or_signing_and_sign_member_turn_rejects_unsignable_inputs()
+     {
+        use crate::KekCustodyPort;
+        use crate::e2ee::ClientE2eeEngine;
+        use async_trait::async_trait;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ExecutionIntentSubject,
+            ExecutionIntentV2, IntentKind, ServerId, ServerProfile, StreamsTokenPort,
+            WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+        use loro_e2ee::MemE2eeStore;
+        use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+        use loro_e2ee::loro_e2ee_core::pq_sig::derive_device_p384_key;
+        use serde_json::json;
+        use sha2::Digest as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct GatedHangingBackend {
+            profile: ServerProfile,
+            cached: RwLock<Option<String>>,
+            current_user_calls: AtomicUsize,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            release_value: RwLock<Option<String>>,
+        }
+        #[async_trait]
+        impl AuthAndAccessPort for GatedHangingBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                self.current_user_calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(self.release_value.read().clone().map(UserId))
+            }
+            fn cached_user_id(&self) -> Option<UserId> {
+                self.cached.read().clone().map(UserId)
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for GatedHangingBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                _: &WorkspaceId,
+                _: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for GatedHangingBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.profile
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+
+        #[derive(Default)]
+        struct MemKek(parking_lot::Mutex<BTreeMap<(String, String), Vec<u8>>>);
+        #[async_trait]
+        impl KekCustodyPort for MemKek {
+            async fn load_kek(&self, ns: &str, id: &str) -> PortResult<Option<Vec<u8>>> {
+                Ok(self
+                    .0
+                    .lock()
+                    .get(&(ns.to_string(), id.to_string()))
+                    .cloned())
+            }
+            async fn store_kek(&self, ns: &str, id: &str, data: &[u8]) -> PortResult<()> {
+                self.0
+                    .lock()
+                    .insert((ns.to_string(), id.to_string()), data.to_vec());
+                Ok(())
+            }
+            async fn delete_kek(&self, ns: &str, id: &str) -> PortResult<()> {
+                self.0.lock().remove(&(ns.to_string(), id.to_string()));
+                Ok(())
+            }
+            async fn wrap_kek(&self, ns: &str, id: &str, pt: &[u8]) -> PortResult<Option<Vec<u8>>> {
+                let mut out = vec![0x5Au8];
+                out.extend_from_slice(pt);
+                self.0
+                    .lock()
+                    .insert((ns.to_string(), id.to_string()), out.clone());
+                Ok(Some(out))
+            }
+            async fn unwrap_kek(
+                &self,
+                ns: &str,
+                id: &str,
+                ct: &[u8],
+            ) -> PortResult<Option<Vec<u8>>> {
+                if self
+                    .0
+                    .lock()
+                    .get(&(ns.to_string(), id.to_string()))
+                    .map(Vec::as_slice)
+                    != Some(ct)
+                    || ct.first() != Some(&0x5Au8)
+                {
+                    return Err(PortError::new(PortErrorKind::Forbidden, "kek mismatch"));
+                }
+                Ok(Some(ct[1..].to_vec()))
+            }
+        }
+        struct FixedKekBridge(Arc<MemKek>);
+        #[async_trait]
+        impl ClientHostBridge for FixedKekBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+            fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+                Some(self.0.as_ref())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "lody-p1-3-hang-{}",
+            hex::encode(crate::util::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-hang".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let backend = Arc::new(GatedHangingBackend {
+            profile: profile.clone(),
+            cached: RwLock::new(Some("acct-hang".to_string())),
+            current_user_calls: AtomicUsize::new(0),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            release_value: RwLock::new(Some("acct-hang".to_string())),
+        });
+        let cloud = Arc::new(loro_e2ee::SimControlCloud::default());
+        let store = Arc::new(MemE2eeStore::default());
+        let kek = Arc::new(MemKek::default());
+        let ws = WorkspaceId("ws-p1-3-hang".to_string());
+
+        // Create a real encrypted workspace group in shared store.
+        let (repo_init, _srv_init) = spawn_test_repo_client(None);
+        let init_engine = LoroE2eeRuntimeEngine::new(
+            repo_init,
+            Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+            Arc::new(FixedKekBridge(Arc::clone(&kek))),
+            Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(1_000)),
+        )
+        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>);
+        let created = init_engine
+            .handle_create_group(
+                &ws,
+                &json!({
+                    "userId": "0123456789abcdefghjkmnpqrstvwxyz",
+                    "membershipId": hex::encode([0x66u8; 16]),
+                }),
+            )
+            .await
+            .expect("create encrypted group");
+        let genesis_hex = created["genesisHash"].as_str().unwrap().to_string();
+
+        // Pre-create an on-disk seed for acct-hang.
+        let seed_path = dir.join(intent::scoped_roost_writer_seed_filename(
+            ServerId::official_cloud().as_str(),
+            "acct-hang",
+        ));
+        std::fs::write(&seed_path, [0x99u8; 32]).unwrap();
+        assert!(seed_path.exists());
+
+        // Fresh engine simulating cold start while network current_user_id() would hang forever.
+        let (repo_live, _srv_live) = spawn_test_repo_client(None);
+        let engine = Arc::new(
+            LoroE2eeRuntimeEngine::new(
+                repo_live,
+                Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+                Arc::new(FixedKekBridge(kek)),
+                store,
+                Arc::new(VirtualClock::new(2_000)),
+            )
+            .with_blind_backend(cloud as Arc<dyn E2eeBackend>),
+        );
+        engine.set_legacy_ts_data_dir(&dir);
+        engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: genesis_hex.clone(),
+                },
+            )
+            .expect("pin ws");
+
+        // (b) handle_unlock and SIGN_MEMBER_TURN MUST complete immediately without ever calling
+        // current_user_id() (which would hang forever waiting on `release`!).
+        engine
+            .execute_e2ee_command(&ws, "unlock", json!({}))
+            .await
+            .expect("unlock must not block on hung current_user_id");
+        assert_eq!(
+            backend.current_user_calls.load(Ordering::SeqCst),
+            0,
+            "handle_unlock must never invoke current_user_id()"
+        );
+        assert_eq!(
+            engine.last_bound_account_id.read().as_deref(),
+            Some("acct-hang")
+        );
+
+        // Reset last_bound_account_id to verify sign_execution_intent also uses cached_user_id only.
+        *engine.last_bound_account_id.write() = None;
+        let valid_input = json!({
+            "cliType": "builtin",
+            "agentType": "claude",
+            "prompt": "hello offline",
+            "inputBlocks": [{ "type": "text", "text": "hello offline" }]
+        });
+        let signed = engine
+            .execute_s5_rpc(
+                SIGN_MEMBER_TURN,
+                json!({
+                    "workspaceId": ws.0,
+                    "targetMachineId": "m-1",
+                    "sessionId": "s-1",
+                    "messageId": "turn-1",
+                    "inputConfig": valid_input,
+                    // P1-4: untrusted derivedFrom / scheduleRun MUST NOT be forwarded into MemberMessage
+                    "derivedFrom": { "sessionId": "evil", "turnId": "t0" },
+                    "scheduleRun": { "scheduleId": "sch-evil", "runId": "r0" }
+                }),
+            )
+            .await
+            .expect("SIGN_MEMBER_TURN must complete without calling current_user_id");
+        assert_eq!(
+            backend.current_user_calls.load(Ordering::SeqCst),
+            0,
+            "sign_execution_intent must never invoke current_user_id()"
+        );
+        assert_eq!(
+            engine.last_bound_account_id.read().as_deref(),
+            Some("acct-hang")
+        );
+
+        // Verify signed intent digest equals turn_execution_content(&valid_input, None, None)
+        // (proving derivedFrom & scheduleRun were NOT signed into MemberMessage).
+        let intent_b64 = signed["e2eeIntent"].as_str().expect("e2eeIntent");
+        let decoded = ExecutionIntentV2::decode_base64url(intent_b64).expect("decode v2");
+        let expected_content =
+            lody_core::turn_execution_content(&valid_input, None, None).expect("content");
+        let expected_digest: [u8; 32] = sha2::Sha256::digest(expected_content.as_bytes()).into();
+        let custody = engine.unseal_workspace_custody(&ws).await.expect("custody");
+        let (head, length) = custody.checkpoint.expect("checkpoint");
+        let genesis = lody_core::GenesisHash::parse_lowercase_hex(&genesis_hex)
+            .unwrap()
+            .into_bytes();
+        let p384 = derive_device_p384_key(&custody.signature_seed(), &ProtocolProfile::LODY_V1);
+        let subj = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: "m-1".to_string(),
+            scope: "s-1".to_string(),
+            message_id: "turn-1".to_string(),
+            content_digest: expected_digest,
+            ledger_position: length.saturating_sub(1),
+            ledger_head: head,
+        };
+        subj.verify_signature(p384.public_key(), &decoded.signature)
+            .expect("MemberMessage must ignore untrusted derivedFrom/scheduleRun");
+
+        // P1-4 Counterexample B: SIGN_MEMBER_TURN MUST reject non-signable inputs (e.g. empty
+        // text + image with width: 0, or >8 images) instead of signing raw unnormalized inputConfig.
+        for bad_input in [
+            json!({
+                "cliType": "builtin",
+                "agentType": "claude",
+                "prompt": "",
+                "inputBlocks": [{
+                    "type": "image",
+                    "imageId": "img-bad",
+                    "mimeType": "image/png",
+                    "sizeBytes": 128,
+                    "width": 0,
+                    "height": 0
+                }]
+            }),
+            json!({
+                "cliType": "builtin",
+                "agentType": "claude",
+                "prompt": "",
+                "inputBlocks": (0..9).map(|i| json!({
+                    "type": "image",
+                    "imageId": format!("img-{i}"),
+                    "mimeType": "image/png",
+                    "sizeBytes": 128
+                })).collect::<Vec<_>>()
+            }),
+        ] {
+            let err = engine
+                .execute_s5_rpc(
+                    SIGN_MEMBER_TURN,
+                    json!({
+                        "workspaceId": ws.0,
+                        "targetMachineId": "m-1",
+                        "sessionId": "s-1",
+                        "messageId": "turn-bad",
+                        "inputConfig": bad_input,
+                    }),
+                )
+                .await
+                .expect_err("non-signable member input must be rejected before signing");
+            assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        }
+
+        // (a) Spawn concurrent ROOST_WRITER_SEED that hangs inside current_user_id().await.
+        // Logout MUST complete immediately (Step 1 lock/purge -> Step 2 seed_lock -> Step 3
+        // delete seed -> Step 4 emit Locked) WITHOUT waiting on `release`, AND when the hung
+        // ROOST_WRITER_SEED later resumes it MUST see `logout_gen` bumped and NOT recreate seed!
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_ran);
+        engine.attach_pre_logout_hook(Arc::new(move || {
+            hook_flag.store(true, Ordering::SeqCst);
+        }));
+        let locked_emitted = Arc::new(AtomicBool::new(false));
+        let locked_flag = Arc::clone(&locked_emitted);
+        *engine.event_sink.write() = Some(Arc::new(move |ev| {
+            if matches!(ev, E2eeState::Locked { .. }) {
+                locked_flag.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        let engine_for_seed = Arc::clone(&engine);
+        let seed_task = tokio::spawn(async move {
+            engine_for_seed
+                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .await
+        });
+        // Deterministically wait until ROOST_WRITER_SEED is suspended inside current_user_id().
+        entered.notified().await;
+        assert_eq!(backend.current_user_calls.load(Ordering::SeqCst), 1);
+
+        // Logout runs while ROOST_WRITER_SEED is STILL hung in current_user_id().
+        engine
+            .execute_e2ee_command(&ws, "lock", json!({ "reason": "logout" }))
+            .await
+            .expect("logout must complete immediately while ROOST_WRITER_SEED is hung on network");
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "Step 1 pre_logout_hook ran"
+        );
+        assert!(!seed_path.exists(), "Step 3 deleted on-disk seed");
+        assert!(
+            locked_emitted.load(Ordering::SeqCst),
+            "Step 4 emitted Locked"
+        );
+        assert_eq!(
+            backend.current_user_calls.load(Ordering::SeqCst),
+            1,
+            "logout must never invoke current_user_id()"
+        );
+        assert!(engine.last_bound_account_id.read().is_none());
+
+        // Now resume the hung ROOST_WRITER_SEED; it must detect logout_gen change and refuse
+        // to recreate the deleted seed or re-populate last_bound_account_id.
+        release.notify_one();
+        let seed_err = seed_task
+            .await
+            .expect("join seed task")
+            .expect_err("resumed ROOST_WRITER_SEED after logout must fail closed");
+        assert_eq!(seed_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(seed_err.message, "e2ee_workspace_locked");
+        assert!(
+            !seed_path.exists(),
+            "stale ROOST_WRITER_SEED resuming after logout must NEVER recreate deleted seed"
+        );
+        assert!(
+            engine.last_bound_account_id.read().is_none(),
+            "stale ROOST_WRITER_SEED resuming after logout must NEVER re-populate last_bound_account_id"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

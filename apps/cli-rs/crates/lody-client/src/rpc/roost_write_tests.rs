@@ -872,6 +872,10 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
                     "fileName": "a.txt",
                     "mimeType": "text/plain",
                     "sizeBytes": 0,
+                    "sha256": "abc",
+                    "textPreview": false,
+                    "transport": "r2",
+                    "uploadedAt": 1_700_000_000,
                     "machineId": null,
                     "sourcePath": null
                 }
@@ -940,4 +944,147 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     let (ops_bom, _, _, _) =
         plan_mq_mutation(&params_bom, &extras, &dirty_mq, 1_000, &dirty_root).expect("bom save");
     assert_eq!(ops_bom[1]["value"]["agentRoleId"], Value::Null);
+
+    // P1-4: plan_mq_mutation(Save) MUST enforce combined 8-image / 8-file / 16-total caps across
+    // retained + newly added attachments AND reject invalid newly added attachments.
+    let make_img = |id: &str| {
+        json!({
+            "type": "image",
+            "imageId": id,
+            "mimeType": "image/png",
+            "sizeBytes": 128
+        })
+    };
+    let make_file = |id: &str| {
+        json!({
+            "type": "file",
+            "fileId": id,
+            "fileName": format!("{id}.txt"),
+            "mimeType": "text/plain",
+            "sizeBytes": 64,
+            "sha256": "abc",
+            "textPreview": true,
+            "transport": "r2",
+            "uploadedAt": 1_700_000_000
+        })
+    };
+    let retained_5_imgs: Vec<Value> = (0..5).map(|i| make_img(&format!("ret-img-{i}"))).collect();
+    let cap_mq = vec![json!({
+        "id": "q-cap",
+        "task": "cap task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "cap task",
+            "inputBlocks": retained_5_imgs
+        }
+    })];
+    let cap_root = json!({ "mq": cap_mq });
+    let retained_ids_5: Vec<String> = (0..5).map(|i| format!("original:{i}")).collect();
+    let save_extras_5: SaveExtras =
+        serde_json::from_value(json!({ "retainedIds": retained_ids_5 })).expect("parse SaveExtras");
+
+    // 5 retained + 4 added = 9 images -> MUST fail with attachment_limit!
+    let add_4_imgs: Vec<Value> = (0..4).map(|i| make_img(&format!("add-img-{i}"))).collect();
+    let params_9_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-cap",
+        "userId": "u-1",
+        "text": "too many images",
+        "attachmentBlocks": add_4_imgs
+    }))
+    .expect("parse 9 imgs");
+    let err_9_imgs = plan_mq_mutation(&params_9_imgs, &save_extras_5, &cap_mq, 1_000, &cap_root)
+        .expect_err("5 retained + 4 added = 9 images must be rejected");
+    assert_eq!(err_9_imgs.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_9_imgs.message, "attachment_limit");
+
+    // 5 retained + 3 added = 8 images -> MUST succeed!
+    let add_3_imgs: Vec<Value> = (0..3).map(|i| make_img(&format!("add-img-{i}"))).collect();
+    let params_8_imgs: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-cap",
+        "userId": "u-1",
+        "text": "exact cap images",
+        "attachmentBlocks": add_3_imgs
+    }))
+    .expect("parse 8 imgs");
+    let (ops_8_imgs, _, _, _) =
+        plan_mq_mutation(&params_8_imgs, &save_extras_5, &cap_mq, 1_000, &cap_root)
+            .expect("5 retained + 3 added = 8 images must succeed");
+    assert_eq!(
+        ops_8_imgs[1]["value"]["inputBlocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count(),
+        8
+    );
+
+    // 5 retained files + 4 added files = 9 files -> MUST fail with attachment_limit!
+    let retained_5_files: Vec<Value> = (0..5)
+        .map(|i| make_file(&format!("ret-file-{i}")))
+        .collect();
+    let file_cap_mq = vec![json!({
+        "id": "q-fcap",
+        "task": "file cap",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "file cap",
+            "inputBlocks": retained_5_files
+        }
+    })];
+    let file_cap_root = json!({ "mq": file_cap_mq });
+    let add_4_files: Vec<Value> = (0..4)
+        .map(|i| make_file(&format!("add-file-{i}")))
+        .collect();
+    let params_9_files: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-fcap",
+        "userId": "u-1",
+        "text": "too many files",
+        "attachmentBlocks": add_4_files
+    }))
+    .expect("parse 9 files");
+    let err_9_files = plan_mq_mutation(
+        &params_9_files,
+        &save_extras_5,
+        &file_cap_mq,
+        1_000,
+        &file_cap_root,
+    )
+    .expect_err("5 retained + 4 added = 9 files must be rejected");
+    assert_eq!(err_9_files.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_9_files.message, "attachment_limit");
+
+    // Counterexample A via plan_mq_mutation(Save): newly added image with width: 0 MUST fail!
+    let params_bad_width: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-cap",
+        "userId": "u-1",
+        "text": "Look at screenshot",
+        "attachmentBlocks": [{
+            "type": "image",
+            "imageId": "img-w0",
+            "mimeType": "image/png",
+            "sizeBytes": 128,
+            "width": 0,
+            "height": 0
+        }]
+    }))
+    .expect("parse bad width");
+    let err_bad_width = plan_mq_mutation(&params_bad_width, &extras, &cap_mq, 1_000, &cap_root)
+        .expect_err("width: 0 image must be rejected on Save");
+    assert_eq!(err_bad_width.kind, PortErrorKind::InvalidInput);
+    assert_eq!(err_bad_width.message, "invalid_attachment");
 }

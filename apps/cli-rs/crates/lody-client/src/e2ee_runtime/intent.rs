@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 /// Internal engine method: sign a member turn. Never routed from product RPC names,
 /// which must start with `e2ee` and be S5-listed to reach the engine.
@@ -133,7 +134,7 @@ impl LoroE2eeRuntimeEngine {
         let custody = self.unseal_workspace_custody(ws).await?;
         let needs_account_bind = self.last_bound_account_id.read().is_none();
         if needs_account_bind {
-            self.refresh_bound_account_id().await;
+            self.refresh_bound_account_id();
         }
         let genesis =
             lody_core::GenesisHash::parse_lowercase_hex(&custody.genesis_hash)?.into_bytes();
@@ -232,11 +233,11 @@ impl LoroE2eeRuntimeEngine {
 
     async fn internal_sign_turn(&self, params: &Value) -> PortResult<Value> {
         let ws = self.encrypted_workspace(params)?;
-        let content = lody_core::turn_execution_content(
-            &params["inputConfig"],
-            params.get("derivedFrom"),
-            params.get("scheduleRun"),
-        )?;
+        let input_config = &params["inputConfig"];
+        if !lody_core::is_member_signable_input(input_config) {
+            return Err(invalid("e2ee_member_input_unsignable"));
+        }
+        let content = lody_core::turn_execution_content(input_config, None, None)?;
         let intent = self
             .sign_execution_intent(
                 &ws,
@@ -289,16 +290,12 @@ impl LoroE2eeRuntimeEngine {
         dirs
     }
 
-    /// Best-effort cache of the currently authenticated account ID so a cold-started session
+    /// Best-effort non-blocking cache of the locally known account ID so a cold-started session
     /// that unlocks or signs without invoking `ROOST_WRITER_SEED` still knows which scoped
     /// writer seed to delete if the host clears auth tokens before `e2ee.lock(logout)`.
-    pub(super) async fn refresh_bound_account_id(&self) {
-        if let Ok(Some(uid)) = self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await
-        {
+    /// Strictly synchronous: never triggers network I/O or JWT exchange on offline-capable paths.
+    pub(super) fn refresh_bound_account_id(&self) {
+        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
             if !trimmed.is_empty() {
                 *self.last_bound_account_id.write() = Some(trimmed.to_string());
@@ -338,9 +335,7 @@ impl LoroE2eeRuntimeEngine {
             Ok(Some(uid)) => {
                 let trimmed = uid.0.trim();
                 if !trimmed.is_empty() {
-                    let account_id = trimmed.to_string();
-                    *self.last_bound_account_id.write() = Some(account_id.clone());
-                    return Ok(account_id);
+                    return Ok(trimmed.to_string());
                 }
             }
             Err(err) => {
@@ -357,22 +352,30 @@ impl LoroE2eeRuntimeEngine {
                 "roost_writer_seed_unavailable: authenticated remote context missing account_id",
             ));
         }
-        let anon = ANONYMOUS_ACCOUNT_SCOPE.to_string();
-        *self.last_bound_account_id.write() = Some(anon.clone());
-        Ok(anon)
+        Ok(ANONYMOUS_ACCOUNT_SCOPE.to_string())
     }
 
     /// One Ed25519 Roost writer seed per `(serverId, accountId)`, created atomically on first use
     /// inside the client's scoped data directory under the async `seed_lock` fence.
+    /// Account resolution runs strictly OUTSIDE `seed_lock` and is fenced against `logout_gen`
+    /// so a slow/hung network lookup never blocks logout or recreates a deleted seed.
     async fn roost_writer_seed_b64(&self) -> PortResult<String> {
-        let _guard = self.seed_lock.lock().await;
         let dir = self.seed_data_dir().ok_or_else(|| {
             PortError::new(
                 PortErrorKind::Unavailable,
                 "roost_writer_seed_unavailable: client data dir is not bound",
             )
         })?;
+        let logout_gen = self.logout_gen.load(Ordering::Acquire);
         let account_id = self.resolve_seed_account_scope().await?;
+        let _guard = self.seed_lock.lock().await;
+        if self.logout_gen.load(Ordering::Acquire) != logout_gen {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_workspace_locked",
+            ));
+        }
+        *self.last_bound_account_id.write() = Some(account_id.clone());
         let server_id = self.control_backend.profile().server_id.as_str();
         let filename = scoped_roost_writer_seed_filename(server_id, &account_id);
         load_or_create_seed(&dir.join(filename)).map(|seed| STANDARD.encode(seed))
@@ -380,20 +383,16 @@ impl LoroE2eeRuntimeEngine {
 
     /// Removes candidate per-`(serverId, accountId)` Roost writer seed files, legacy
     /// `roost_writer_seed.bin`, and any `roost_writer_seed*.tmp` files while the caller
-    /// holds `self.seed_lock`. Ignores `NotFound`, sweeps all configured data dirs without
-    /// short-circuiting, surfaces the first real I/O error, and retains failed account IDs
-    /// (plus `last_bound_account_id`) on `Err` so subsequent retries converge deterministically.
-    pub(super) async fn delete_roost_writer_seeds_under_lock(
+    /// holds `self.seed_lock`. Strictly non-blocking (uses only local/cached identity, never
+    /// network I/O), ignores `NotFound`, sweeps all configured data dirs without short-circuiting,
+    /// surfaces the first real I/O error, and retains failed account IDs (plus
+    /// `last_bound_account_id`) on `Err` so subsequent retries converge deterministically.
+    pub(super) fn delete_roost_writer_seeds_under_lock(
         &self,
         payload_account_id: Option<&str>,
     ) -> PortResult<()> {
         let mut candidate_accounts = BTreeSet::new();
-        if let Ok(Some(uid)) = self
-            .control_backend
-            .auth_and_access()
-            .current_user_id()
-            .await
-        {
+        if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
             if !trimmed.is_empty() {
                 candidate_accounts.insert(trimmed.to_string());
@@ -451,8 +450,9 @@ impl LoroE2eeRuntimeEngine {
     /// Removes the bound account's Ed25519 Roost writer seed and any stale temp files
     /// under `self.seed_lock`. Ignores `NotFound`.
     pub async fn delete_roost_writer_seed(&self) -> PortResult<()> {
+        self.logout_gen.fetch_add(1, Ordering::AcqRel);
         let _guard = self.seed_lock.lock().await;
-        self.delete_roost_writer_seeds_under_lock(None).await
+        self.delete_roost_writer_seeds_under_lock(None)
     }
 }
 

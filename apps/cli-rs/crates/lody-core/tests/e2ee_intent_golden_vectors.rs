@@ -215,3 +215,81 @@ fn is_js_whitespace_matches_exact_25_ecmascript_scalars_across_all_unicode() {
         "U+FEFF BOM MUST be treated as JS whitespace"
     );
 }
+
+#[test]
+fn standalone_permission_request_prompt_binding_extracts_tool_kind_and_never_signs_tag() {
+    use serde_json::json;
+
+    // P1-6 Counterexample (A): standalone permission_request carrying `kind: "permission_request"`
+    // and `toolKind: "execute"` MUST bind `"kind": "execute"`, matching TS `tool_call` digest.
+    let standalone_camel = json!({
+        "type": "permission_request",
+        "kind": "permission_request",
+        "toolKind": "execute",
+        "toolCallId": "tc-1",
+        "title": "Run",
+        "options": [{ "optionId": "allow", "name": "Allow" }]
+    });
+    let canonical_tool_call = json!({
+        "type": "tool_call",
+        "kind": "execute",
+        "toolCallId": "tc-1",
+        "title": "Run",
+        "permissionRequest": {
+            "requestId": "req-1",
+            "options": [{ "optionId": "allow", "name": "Allow" }]
+        }
+    });
+    let outcome = json!({ "outcome": "selected", "optionId": "allow" });
+    let bind_camel = permission_prompt_binding(&standalone_camel).expect("camel toolKind binding");
+    let bind_tc = permission_prompt_binding(&canonical_tool_call).expect("tool_call binding");
+    assert_eq!(bind_camel["kind"], json!("execute"));
+    assert_eq!(bind_camel, bind_tc);
+    // Exact canonical output verified against live Node 24 TS `packages/shared/src/e2ee-execution-intent.ts`:
+    let expected_ts_content = r#"{"outcome":{"optionId":"allow","outcome":"selected"},"prompt":{"kind":"execute","options":[{"name":"Allow","optionId":"allow"}],"title":"Run","toolCallId":"tc-1"},"v":1}"#;
+    assert_eq!(
+        permission_response_content(&outcome, &bind_camel).unwrap(),
+        expected_ts_content
+    );
+    assert_eq!(
+        permission_response_content(&outcome, &bind_tc).unwrap(),
+        expected_ts_content
+    );
+
+    // `tool_kind` fallback when `toolKind` is absent
+    let standalone_snake = json!({
+        "type": "permission_request",
+        "kind": "permission_request",
+        "tool_kind": "edit",
+        "toolCallId": "tc-2",
+        "title": "Edit",
+        "options": [{ "optionId": "allow", "name": "Allow" }]
+    });
+    let bind_snake = permission_prompt_binding(&standalone_snake).expect("snake tool_kind binding");
+    assert_eq!(bind_snake["kind"], json!("edit"));
+
+    // Discriminant tag `"kind": "permission_request"` alone MUST be omitted (never signed!)
+    let standalone_tag_only = json!({
+        "type": "permission_request",
+        "kind": "permission_request",
+        "toolCallId": "tc-3",
+        "title": "Ask",
+        "options": [{ "optionId": "allow", "name": "Allow" }]
+    });
+    let bind_tag_only =
+        permission_prompt_binding(&standalone_tag_only).expect("tag-only binding omits kind");
+    assert!(
+        bind_tag_only.get("kind").is_none(),
+        "tag value 'permission_request' must never be signed as tool kind"
+    );
+
+    // Malformed non-string `toolKind` MUST still fail closed!
+    let standalone_bad_kind = json!({
+        "type": "permission_request",
+        "kind": "permission_request",
+        "toolKind": 123,
+        "toolCallId": "tc-4",
+        "options": [{ "optionId": "allow", "name": "Allow" }]
+    });
+    assert!(permission_prompt_binding(&standalone_bad_kind).is_err());
+}

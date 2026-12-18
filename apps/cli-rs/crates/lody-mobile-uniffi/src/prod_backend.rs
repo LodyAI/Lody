@@ -348,6 +348,25 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
             .await?;
         Ok(parse_jwt_sub(&resolved).map(UserId))
     }
+
+    fn cached_user_id(&self) -> Option<UserId> {
+        if let Some(ref uid) = self.inner.fallback_user_id {
+            let trimmed = uid.0.trim();
+            if !trimmed.is_empty() {
+                return Some(UserId(trimmed.to_string()));
+            }
+        }
+        if let Some(sub) = self.inner.jwt_broker.cached_jwt_sub() {
+            return Some(UserId(sub));
+        }
+        if let Ok(guard) = self.inner.cached.read()
+            && let Some((Some(tok), _)) = guard.as_ref()
+            && let Some(sub) = parse_jwt_sub(tok)
+        {
+            return Some(UserId(sub));
+        }
+        None
+    }
 }
 
 #[async_trait]

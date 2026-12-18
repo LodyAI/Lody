@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::symlink_metadata;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub(super) const LEGACY_PHASE: &str = "local-data-incompatible";
 pub(super) const LEGACY_REASON: &str = "local_data_incompatible";
@@ -791,14 +792,11 @@ impl LoroE2eeRuntimeEngine {
             Some("logout" | "sign_out")
         );
         if is_logout {
-            // Step 1: Acquire the async seed lifecycle fence so concurrent `ROOST_WRITER_SEED`
-            // cannot recreate the writer seed mid-logout.
-            let _seed_guard = self.seed_lock.lock().await;
-
-            // Step 2: Clear recovery vault, lock all mounted encrypted runtimes, mark every
+            // Step 1: Immediately bump `logout_gen` and execute lock/purge BEFORE waiting on
+            // `seed_lock`: clear recovery vault, lock all mounted encrypted runtimes, mark every
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
-            // session observers + purging decrypted caches & `local_owner_hex`) strictly
-            // BEFORE deleting seeds or emitting state events.
+            // session observers + purging decrypted caches & `local_owner_hex`).
+            self.logout_gen.fetch_add(1, Ordering::AcqRel);
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -849,15 +847,18 @@ impl LoroE2eeRuntimeEngine {
                 hook();
             }
 
-            // Step 3: Collect candidate accounts (current `current_user_id()`, cached
-            // `last_bound_account_id`, retained `pending_seed_delete_accounts`, and
+            // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
+            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // `logout_gen` on entry).
+            let _seed_guard = self.seed_lock.lock().await;
+
+            // Step 3: Collect candidate accounts strictly from non-blocking local/cached identity
+            // (`cached_user_id()`, `last_bound_account_id`, `pending_seed_delete_accounts`, and
             // `payload["accountId"]`) and remove all scoped seed files, legacy
-            // `roost_writer_seed.bin`, and `roost_writer_seed*.tmp` strictly BEFORE
-            // broadcasting any Locked state event. Never deletes E2EE custody.
+            // `roost_writer_seed.bin`, and `roost_writer_seed*.tmp` strictly BEFORE broadcasting
+            // any Locked state event. Never deletes E2EE custody.
             let payload_account = payload.get("accountId").and_then(Value::as_str);
-            let seed_res = self
-                .delete_roost_writer_seeds_under_lock(payload_account)
-                .await;
+            let seed_res = self.delete_roost_writer_seeds_under_lock(payload_account);
 
             // Step 4: Only after Step 3 completes, broadcast `E2eeState::Locked`,
             // `E2eeStateV2::Locked`, and `E2eeStateEvent` for all mounted encrypted workspaces.
@@ -867,6 +868,7 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
             if !target_is_encrypted {
+                drop(_seed_guard);
                 if let Some(err) = first_lock_err.or(seed_res.err()) {
                     return Err(err);
                 }
@@ -885,6 +887,7 @@ impl LoroE2eeRuntimeEngine {
                 self.emit_logout_locked_fallback(workspace_id).await;
                 Ok(Value::Null)
             };
+            drop(_seed_guard);
             if let Some(err) = first_lock_err.or(target_lock_err).or(seed_res.err()) {
                 return Err(err);
             }
@@ -933,7 +936,7 @@ impl LoroE2eeRuntimeEngine {
                     ))?;
                 }
                 self.finish_workspace_unlock(workspace_id).await?;
-                self.refresh_bound_account_id().await;
+                self.refresh_bound_account_id();
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,

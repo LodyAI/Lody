@@ -194,8 +194,8 @@ fn parse_response_segment_id(segment_id: &str) -> Option<&str> {
 }
 
 /// Iteratively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
-/// Legitimate data keys `"constructor"` / `"prototype"` are allowed on payloads and only
-/// blocked on state-patch traversal segments (`PatchSegment::Key`).
+/// Legitimate data keys `"constructor"` / `"prototype"` are allowed on both payloads and
+/// state-patch traversal segments (`PatchSegment::Key`), matching TS `applyRoostStatePatch`.
 fn has_unsafe_proto_keys(value: &Value) -> bool {
     let mut stack = vec![value];
     while let Some(curr) = stack.pop() {
@@ -587,7 +587,7 @@ fn apply_state_patch_iterative(
     for seg in parents {
         curr = match (curr, seg) {
             (Value::Object(map), PatchSegment::Key(key)) => {
-                if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
+                if key == "__proto__" {
                     return Err(());
                 }
                 map.get_mut(key).ok_or(())?
@@ -598,7 +598,7 @@ fn apply_state_patch_iterative(
     }
     match (curr, last) {
         (Value::Object(map), PatchSegment::Key(key)) => {
-            if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
+            if key == "__proto__" {
                 return Err(());
             }
             if matches!(patch, StatePatch::Remove { .. }) {
@@ -1380,7 +1380,6 @@ fn overlay_permission_responses(entry: &mut Value, responses: &HashMap<(String, 
 struct StateTurnCandidate {
     turn_id: String,
     owner_hex: String,
-    sealed: bool,
     content: Value,
 }
 
@@ -1408,7 +1407,7 @@ fn apply_latest_valid_state<'a>(
     let same_owner_only = requires_same_owner_states(primary, expected_role, opts.encrypted);
     for state in states_newest_first {
         let is_primary_owner = state.owner_hex == primary.owner_hex;
-        if (same_owner_only || !state.sealed) && !is_primary_owner {
+        if same_owner_only && !is_primary_owner {
             continue;
         }
         if has_unsafe_proto_keys(&state.content) {
@@ -1801,7 +1800,10 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         .get("status")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
-                    let content = block.get("content").filter(|v| !v.is_null()).cloned();
+                    let content = block
+                        .get("content")
+                        .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                        .cloned();
                     let locations = block
                         .get("locations")
                         .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
@@ -1892,6 +1894,15 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                     && let Some(k) = pending.kind
                 {
                     tc_obj.insert("kind".to_string(), json!(k));
+                }
+                if pr.get("outcome").is_none_or(Value::is_null)
+                    && let Some(existing_outcome) = tc_obj
+                        .get("permissionRequest")
+                        .and_then(|existing_pr| existing_pr.get("outcome"))
+                        .filter(|v| !v.is_null())
+                        .cloned()
+                {
+                    pr.insert("outcome".to_string(), existing_outcome);
                 }
                 let effective_kind = tc_obj.get("kind").and_then(Value::as_str);
                 let is_pending_switch_mode = effective_kind == Some("switch_mode")
@@ -2169,7 +2180,6 @@ pub fn reconstruct_roost_entries_detailed_with_options(
                             .push(StateTurnCandidate {
                                 turn_id: turn.turn_id.clone(),
                                 owner_hex: turn.owner_hex.clone(),
-                                sealed: turn.sealed,
                                 content,
                             });
                     }
@@ -2197,7 +2207,6 @@ pub fn reconstruct_roost_entries_detailed_with_options(
             .filter(|r| matches!(*r, "user" | "assistant" | "system"));
         let (mut projected, latest_state_turn_id) =
             apply_latest_valid_state(primary, primary_role, opts, states.iter().rev());
-        overlay_permission_responses(&mut projected, &permission_responses);
         normalize_roost_session_entry(
             &primary.primary_entry,
             primary
@@ -2206,7 +2215,8 @@ pub fn reconstruct_roost_entries_detailed_with_options(
                 .flatten(),
             &mut projected,
         );
-        for normalized in normalize_history_entry_records(projected) {
+        for mut normalized in normalize_history_entry_records(projected) {
+            overlay_permission_responses(&mut normalized, &permission_responses);
             out.push(ProjectedRoostEntry {
                 primary_turn_id: primary.turn_id.to_ascii_lowercase(),
                 primary_owner_hex: primary.owner_hex.to_ascii_lowercase(),

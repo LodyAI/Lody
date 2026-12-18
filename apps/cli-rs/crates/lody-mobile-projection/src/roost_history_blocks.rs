@@ -325,7 +325,7 @@ fn is_valid_session_text_block_l1(obj: &Map<String, Value>) -> bool {
     true
 }
 
-fn is_valid_session_image_block_l1(obj: &Map<String, Value>) -> bool {
+pub(crate) fn is_valid_session_image_block_l1(obj: &Map<String, Value>) -> bool {
     const ALLOWED: [&str; 12] = [
         "type",
         "imageId",
@@ -438,7 +438,7 @@ fn is_valid_session_image_block_l1(obj: &Map<String, Value>) -> bool {
     true
 }
 
-fn is_valid_session_file_block_l1(obj: &Map<String, Value>) -> bool {
+pub(crate) fn is_valid_session_file_block_l1(obj: &Map<String, Value>) -> bool {
     const ALLOWED: [&str; 13] = [
         "type",
         "fileId",
