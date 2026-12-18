@@ -27,7 +27,10 @@ import type { AutoDeliverMergeMethod, AutoDeliverOptions } from '@lody/shared/au
 import { cn } from '@lody/views/lib/cn';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
-import type { SessionInfoBarAutoDeliveryToggle } from './session-info-action-state';
+import type {
+  SessionInfoBarAutoDeliveryDisabledReason,
+  SessionInfoBarAutoDeliveryToggle,
+} from './session-info-action-state';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import {
@@ -369,9 +372,29 @@ export function AutoDeliveryDialog({
   );
 }
 
+export function formatAutoDeliveryDisabledReason(
+  reason: SessionInfoBarAutoDeliveryDisabledReason | null | undefined,
+  t: TFunction
+): string | undefined {
+  switch (reason) {
+    case 'encrypted-workspace':
+      return t(
+        'sessions.autoDelivery.encryptedUnavailable',
+        'Encrypted workspaces do not observe pull requests yet.'
+      );
+    case 'machine-unreachable':
+      return t(
+        'sessions.autoDelivery.machineUnreachable',
+        'Connect to the machine running this conversation to change Auto delivery.'
+      );
+    case null:
+    case undefined:
+      return undefined;
+  }
+}
+
 /**
- * The Info Bar's standing Auto delivery switch. It never joins the repository
- * action menu or takes the stage. Shown but unavailable, it stays visible and
+ * The Info Bar's Auto delivery control: an inline Switch whose tooltip
  * says why in its tooltip and accessible description.
  */
 export function AutoDeliveryInfoBarSwitch({
@@ -387,18 +410,7 @@ export function AutoDeliveryInfoBarSwitch({
 }) {
   const { t } = useTranslation();
   const label = t('sessions.autoDelivery.title', 'Auto delivery');
-  const reason =
-    disabledReason === 'encrypted-workspace'
-      ? t(
-          'sessions.autoDelivery.encryptedUnavailable',
-          'Encrypted workspaces do not observe pull requests yet.'
-        )
-      : disabledReason === 'machine-unreachable'
-        ? t(
-            'sessions.autoDelivery.machineUnreachable',
-            'Connect to the machine running this conversation to change Auto delivery.'
-          )
-        : null;
+  const reason = formatAutoDeliveryDisabledReason(disabledReason, t);
   const hint =
     reason ??
     t(

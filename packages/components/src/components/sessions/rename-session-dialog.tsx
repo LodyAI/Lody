@@ -6,12 +6,7 @@ import { Loader2, Sparkles } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
-import {
-  getSessionRoomId,
-  machineSupportsSessionTitleRegeneration,
-  type SessionGenerateTitleErrorCode,
-  type SessionId,
-} from '@lody/shared';
+import { getSessionRoomId, type SessionId } from '@lody/shared';
 import { Dialog } from '@/ui/dialog';
 import { Button } from '@lody/ui/button';
 import { Textarea } from '@lody/ui/textarea';
@@ -22,6 +17,11 @@ import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
+import {
+  normalizeSessionTitle,
+  resolveSessionAiTitleAction,
+  type SessionAiTitleAction,
+} from '@/lib/session-ai-title';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 
@@ -116,11 +116,8 @@ const styles = stylex.create({
 });
 
 const MAX_VISIBLE_TITLE_LINES = 4;
-const MAX_TITLE_LENGTH = 200;
 
-const normalizePlainTextTitle = (value: string) => {
-  return value.replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_TITLE_LENGTH);
-};
+const normalizePlainTextTitle = normalizeSessionTitle;
 
 const resizeTitleTextarea = (textarea: HTMLTextAreaElement) => {
   const computed = window.getComputedStyle(textarea);
@@ -148,15 +145,7 @@ export type RenameSessionDialogTarget = {
   initialTitle: string;
 };
 
-export type RenameSessionAiTitleAction =
-  | {
-      status: 'available';
-      onGenerate: (sessionId: SessionId) => Promise<string>;
-    }
-  | {
-      status: 'unavailable';
-      reason: string;
-    };
+export type RenameSessionAiTitleAction = SessionAiTitleAction;
 
 export type RenameSessionDialogProps = {
   target: RenameSessionDialogTarget | null;
@@ -389,33 +378,6 @@ export function RenameSessionDialogView({
   );
 }
 
-export const formatGenerateTitleError = (
-  code: SessionGenerateTitleErrorCode,
-  t: ReturnType<typeof useTranslation>['t']
-): string => {
-  switch (code) {
-    case 'UNSUPPORTED':
-      return t(
-        'sidebar.renameChat.aiUnavailableUpdate',
-        'Update Lody on this machine to generate titles.'
-      );
-    case 'SESSION_ARCHIVED':
-    case 'SESSION_NOT_FOUND':
-    case 'MACHINE_ACCESS_DENIED':
-    case 'PROVIDER_UNAVAILABLE':
-      return t(
-        'sidebar.renameChat.aiUnavailable',
-        'AI title generation is unavailable for this chat.'
-      );
-    case 'EMPTY_HISTORY':
-    case 'TIMEOUT':
-    case 'CANCELLED':
-    case 'GENERATION_FAILED':
-    case 'INTERNAL_ERROR':
-      return t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.');
-  }
-};
-
 function OpenRenameSessionDialog({
   target,
   onClose,
@@ -430,53 +392,15 @@ function OpenRenameSessionDialog({
   const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(target.sessionId)));
   const machineMeta = useAtomValue(getMachineMetaByIdAtomFamily(sessionMeta?.machineId));
   const machineOnlineStatus = useMachineOnlineStatus(sessionMeta?.machineId);
-  const machineId = sessionMeta?.machineId;
-  const requestedByUserId = runtime?.accountId ?? sessionMeta?.userId;
-
-  let aiTitleAction: RenameSessionAiTitleAction | undefined;
-  if (runtime) {
-    if (!machineId || !requestedByUserId || sessionMeta?.isArchived) {
-      aiTitleAction = {
-        status: 'unavailable',
-        reason: t(
-          'sidebar.renameChat.aiUnavailable',
-          'AI title generation is unavailable for this chat.'
-        ),
-      };
-    } else if (machineOnlineStatus === 'offline') {
-      aiTitleAction = {
-        status: 'unavailable',
-        reason: t('sidebar.renameChat.aiUnavailableOffline', 'Machine is offline.'),
-      };
-    } else if (machineMeta && !machineSupportsSessionTitleRegeneration(machineMeta)) {
-      aiTitleAction = {
-        status: 'unavailable',
-        reason: t(
-          'sidebar.renameChat.aiUnavailableUpdate',
-          'Update Lody on this machine to generate titles.'
-        ),
-      };
-    } else {
-      aiTitleAction = {
-        status: 'available',
-        onGenerate: async (sessionId) => {
-          const response = await runtime.requestSessionGenerateTitle(machineId, {
-            sessionId,
-            requestedByUserId,
-          });
-          if (!response) {
-            throw new Error(
-              t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.')
-            );
-          }
-          if (!response.success) {
-            throw new Error(formatGenerateTitleError(response.error.code, t));
-          }
-          return response.title;
-        },
-      };
-    }
-  }
+  const aiTitleAction = resolveSessionAiTitleAction({
+    runtime,
+    machineId: sessionMeta?.machineId,
+    machineMeta,
+    machineOnlineStatus,
+    fallbackUserId: sessionMeta?.userId,
+    isArchived: sessionMeta?.isArchived,
+    t,
+  });
 
   return (
     <RenameSessionDialogView

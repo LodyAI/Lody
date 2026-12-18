@@ -83,6 +83,7 @@ Read parent rules and linked context.
 - Rendering changes mostly belong in `../ai-gui/view.tsx`; conversation `VList`
   is vertical-only; wide content owns its scroller.
 - Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
+- All quota surfaces (`SessionUsagePopover`, `AgentQuotaHoverCard`, Harness/Slash Hub rows) report unified `% used` copy, bar/ring fill, and `QuotaTone` thresholds via `lib/session-usage.ts`, never mixed remaining/left phrasing.
 
 ## [Run config and Agent Roles](../../../../../.agents/docs/sessions-run-config.md)
 

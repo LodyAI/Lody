@@ -1,6 +1,7 @@
-import { hasBlockingOverlay } from './blocking-overlay';
+import { hasBlockingOverlay, MODAL_ANCESTOR_SELECTOR } from './blocking-overlay';
 import { isPreviewFocusCaptured } from './commands/preview-focus-capture';
 import { isImeComposingNativeKeyboardEvent } from './ime';
+import { COMPOSER_FOCUS_SELECTOR } from './menu-focus';
 
 export type SlashTriggerChar = '/' | '、';
 
@@ -247,15 +248,7 @@ const EDITABLE_ANCESTOR_SELECTOR = [
   '.ProseMirror',
   '[data-today-node]',
   '[data-lody-composer-input]',
-  '[data-keyboard-nav="composer"]',
-].join(', ');
-
-const MODAL_ANCESTOR_SELECTOR = [
-  '[role="dialog"]',
-  '[role="alertdialog"]',
-  '[aria-modal="true"]',
-  '[data-lody-dialog-content]',
-  '[cmdk-root]',
+  COMPOSER_FOCUS_SELECTOR,
 ].join(', ');
 
 function isEditableTarget(node: EventTarget | Element | null): boolean {

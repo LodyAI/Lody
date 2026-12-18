@@ -347,6 +347,26 @@ export function isCloudMachineWakeable(
   return machine?.lifecycleState === 'ready';
 }
 
+export function canWakeCloudMachineDisplayState(
+  displayState: CloudMachineDisplayState,
+  lifecycleState?: CloudMachineLifecycleState
+): boolean {
+  if (lifecycleState !== undefined && lifecycleState !== 'ready') return false;
+  return displayState === 'asleep' || displayState === 'stopping';
+}
+
+export function canSleepCloudMachineDisplayState(
+  displayState: CloudMachineDisplayState,
+  lifecycleState?: CloudMachineLifecycleState
+): boolean {
+  if (lifecycleState !== undefined && lifecycleState !== 'ready') return false;
+  return displayState === 'awake' || displayState === 'waking';
+}
+
+export function canManageCloudMachinePower(workspaceRole: string | null | undefined): boolean {
+  return workspaceRole === 'owner' || workspaceRole === 'admin';
+}
+
 export function isWorkspaceServicePrincipalForWorkspace(
   ownerUserId: string | null | undefined,
   workspaceId: string | null | undefined

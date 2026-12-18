@@ -1,3 +1,6 @@
+export const MODAL_ANCESTOR_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-lody-dialog-content], [cmdk-root]';
+
 export const MODAL_OVERLAY_SELECTOR =
   '[role="dialog"][data-state="open"], [role="dialog"][data-open], ' +
   '[role="alertdialog"][data-state="open"], [role="alertdialog"][data-open], ' +

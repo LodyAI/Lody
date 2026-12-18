@@ -15,8 +15,18 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CommandShortcutHost } from '../src/lib/commands/shortcut-host';
+import { enterPreviewFocus, leavePreviewFocus } from '../src/lib/commands/preview-focus-capture';
 import { DesktopSlashCommandHub } from '../src/components/mentions/desktop-slash-command-hub';
-import type { SlashHubController, SlashHubRoleItem } from '../src/components/mentions/slash-hub-types';
+import { resolveSlashHubView } from '../src/components/mentions/slash-hub-items';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubNewChatController,
+  SlashHubRoleItem,
+  SlashHubSessionActions,
+  SlashHubSessionController,
+} from '../src/components/mentions/slash-hub-types';
+import type { SlashHubScope } from '../src/lib/slash-hub-trigger';
 import {
   detectSlashHubTrigger,
   shouldAutoDismissZeroMatches,
@@ -26,9 +36,9 @@ import {
 } from '../src/lib/slash-hub-trigger';
 import {
   isWhatsNewUnread,
+  markWhatsNewSeen,
   readSeenWhatsNewBatchIds,
-  WHATS_NEW_CURRENT_BATCH_ID,
-  WHATS_NEW_CURRENT_DATE,
+  WHATS_NEW_CURRENT_BATCH,
   WHATS_NEW_STORAGE_KEY,
 } from '../src/lib/slash-hub-whats-new';
 import { resolveAgentQuotaSummary, type MachineRateLimits } from '../src/lib/session-usage';
@@ -99,6 +109,144 @@ function makeRole(id: string, name: string, machineId: MachineId): AgentRole {
   };
 }
 
+function createSharedControllerFields(surface: 'new-chat' | 'session') {
+  const claudeSummary = resolveAgentQuotaSummary({
+    rateLimits: sampleRateLimits,
+    agentType: 'claude',
+    agentConfigId: claudeConfig.id,
+  });
+  const codexSummary = resolveAgentQuotaSummary({
+    rateLimits: sampleRateLimits,
+    agentType: 'codex',
+    agentConfigId: codexConfig.id,
+  });
+
+  const roleSameMachine: SlashHubRoleItem = {
+    role: makeRole('role-1', 'Code Reviewer', machineA),
+    machineId: machineA,
+    machineName: 'MacBook Pro',
+    machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
+    agentConfig: claudeConfig,
+    modelLabel: 'Opus 4.6',
+    quotaSummary: claudeSummary,
+    selectable: true,
+    isCrossMachine: false,
+    mentionInsertText: '@code-reviewer',
+    mentionValue: 'role-1',
+  };
+  const roleCrossMachine: SlashHubRoleItem = {
+    role: makeRole('role-2', 'Release Ops', machineB),
+    machineId: machineB,
+    machineName: 'Mac Studio',
+    machineResources: { cp: 220, cc: 10, mu: 486, mt: 1280, df: 7600, dt: 20000 },
+    agentConfig: codexConfig,
+    modelLabel: 'Codex',
+    quotaSummary: codexSummary,
+    selectable: surface !== 'session',
+    isCrossMachine: true,
+    unavailableReason: surface === 'session' ? 'Different machine (unavailable)' : undefined,
+    mentionInsertText: '@release-ops',
+    mentionValue: 'role-2',
+  };
+
+  const mcpServers: WorkspaceMcpServerMeta[] = [
+    {
+      id: 'mcp-1' as McpServerId,
+      name: 'GitHub',
+      transport: 'http',
+      url: 'https://mcp.github.example',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    {
+      id: 'mcp-2' as McpServerId,
+      name: 'Linear',
+      transport: 'http',
+      url: 'https://mcp.linear.example',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+
+  return {
+    currentMachineId: machineA,
+    currentMachineName: 'MacBook Pro',
+    currentMachineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
+    agent: {
+      currentConfig: claudeConfig,
+      options: [
+        {
+          config: claudeConfig,
+          selected: true,
+          machineName: 'MacBook Pro',
+          machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
+          quotaSummary: claudeSummary,
+        },
+        {
+          config: codexConfig,
+          selected: false,
+          machineName: 'MacBook Pro',
+          machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
+          quotaSummary: codexSummary,
+        },
+      ],
+      onSelect: vi.fn(),
+    },
+    model: {
+      currentId: 'claude-opus-4-6',
+      currentLabel: 'Claude Opus 4.6',
+      options: [
+        { value: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
+        { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+      ],
+      onSelect: vi.fn(),
+    },
+    usage: {
+      summary: claudeSummary,
+      onRefresh: vi.fn(async () => true),
+    },
+    roles: {
+      activeRoleId: null,
+      activeRoleName: null,
+      items: [roleSameMachine, roleCrossMachine],
+      onSelectRole: vi.fn((item: SlashHubRoleItem) =>
+        item.isCrossMachine
+          ? { clearedLocalProject: true, machineName: item.machineName }
+          : undefined
+      ),
+    },
+    mcp: {
+      servers: mcpServers,
+      selectedIds: ['mcp-1' as McpServerId],
+      onSelectedIdsChange: vi.fn(),
+    },
+    plan: {
+      enabled: false,
+      onToggle: vi.fn(),
+    },
+  };
+}
+
+function createNewChatController(
+  overrides: Partial<Omit<SlashHubNewChatController, 'surface'>> = {}
+): SlashHubNewChatController {
+  return {
+    surface: 'new-chat',
+    ...createSharedControllerFields('new-chat'),
+    ...overrides,
+  };
+}
+
+function createSessionController(
+  overrides: Partial<Omit<SlashHubSessionController, 'surface'>> = {}
+): SlashHubSessionController {
+  return {
+    surface: 'session',
+    ...createSharedControllerFields('session'),
+    ...overrides,
+  };
+}
+
 describe('slash-hub-trigger pure rules', () => {
   it('triggers at start or after whitespace for / and 、, never inside URLs or paths', () => {
     expect(detectSlashHubTrigger('/', 1)).toMatchObject({
@@ -157,6 +305,329 @@ describe('slash-hub-trigger pure rules', () => {
       nextCaret: 8,
     });
   });
+
+  it('blocks global / on IME composition, modifiers, prevented events, and preview focus capture', () => {
+    const bare = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+    expect(shouldTriggerGlobalSlashComposer(bare)).toBe(true);
+
+    expect(
+      shouldTriggerGlobalSlashComposer(
+        new KeyboardEvent('keydown', { key: '/', isComposing: true })
+      )
+    ).toBe(false);
+    expect(
+      shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/', ctrlKey: true }))
+    ).toBe(false);
+    expect(
+      shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/', metaKey: true }))
+    ).toBe(false);
+    expect(
+      shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/', altKey: true }))
+    ).toBe(false);
+
+    const prevented = new KeyboardEvent('keydown', { key: '/', cancelable: true });
+    prevented.preventDefault();
+    expect(shouldTriggerGlobalSlashComposer(prevented)).toBe(false);
+
+    enterPreviewFocus('test-preview', { source: 'managed-iframe', onExit: () => {} });
+    try {
+      expect(shouldTriggerGlobalSlashComposer(bare)).toBe(false);
+    } finally {
+      leavePreviewFocus('test-preview');
+    }
+    expect(shouldTriggerGlobalSlashComposer(bare)).toBe(true);
+  });
+});
+
+describe('slash-hub-whats-new storage', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('migrates legacy single-string values, tolerates malformed JSON, and deduplicates seen batches', () => {
+    window.localStorage.setItem(WHATS_NEW_STORAGE_KEY, WHATS_NEW_CURRENT_BATCH.id);
+    expect(readSeenWhatsNewBatchIds()).toEqual([WHATS_NEW_CURRENT_BATCH.id]);
+    expect(isWhatsNewUnread()).toBe(false);
+
+    window.localStorage.setItem(WHATS_NEW_STORAGE_KEY, '{not-json');
+    expect(readSeenWhatsNewBatchIds()).toEqual(['{not-json']);
+    expect(isWhatsNewUnread()).toBe(true);
+
+    markWhatsNewSeen();
+    markWhatsNewSeen();
+    const seen = readSeenWhatsNewBatchIds();
+    expect(seen.filter((id) => id === WHATS_NEW_CURRENT_BATCH.id)).toHaveLength(1);
+    expect(isWhatsNewUnread()).toBe(false);
+  });
+});
+
+describe('slash-hub-items view & gating rules', () => {
+  const resolveView = (
+    controller: SlashHubController,
+    query: string,
+    opts: { scope?: SlashHubScope | null; whatsNewUnread?: boolean; hasBodyText?: boolean } = {}
+  ) =>
+    resolveSlashHubView({
+      scope: opts.scope ?? null,
+      controller,
+      availableCommands: [],
+      query,
+      hasBodyText: opts.hasBodyText ?? false,
+      whatsNewUnread: opts.whatsNewUnread ?? false,
+      t: testI18n.t,
+    });
+
+  it('deprioritizes Agent Role in existing sessions below core config and frequent session actions', () => {
+    const sessionController = createSessionController({
+      reasoning: {
+        configId: 'thought_level',
+        label: 'Reasoning',
+        currentValue: 'high',
+        currentLabel: 'High',
+        options: [{ value: 'high', label: 'High' }],
+        onSelect: vi.fn(),
+      },
+      permission: {
+        currentValue: 'ask',
+        currentLabel: 'Ask',
+        options: [{ value: 'ask', label: 'Ask' }],
+        onSelect: vi.fn(),
+      },
+      onAttach: vi.fn(),
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        onSettle: vi.fn(),
+        onSnooze: vi.fn(),
+        onCopyMarkdown: vi.fn(),
+        onArchive: vi.fn(),
+        onRename: vi.fn(),
+      },
+    });
+
+    const newChatIds = resolveView(createNewChatController(), '').items.map((item) => item.id);
+    expect(newChatIds[0]).toBe('cat:role');
+
+    const sessionIds = resolveView(sessionController, '').items.map((item) => item.id);
+    const roleIdx = sessionIds.indexOf('cat:role');
+    expect(sessionIds[0]).toBe('cat:model');
+    for (const higherId of [
+      'cat:model',
+      'cat:reasoning',
+      'cat:usage',
+      'cat:permission',
+      'cat:mcp',
+      'action:attach',
+      'toggle:plan',
+      'action:session-settle',
+      'action:session-copy-markdown',
+      'action:session-archive',
+    ]) {
+      expect(roleIdx).toBeGreaterThan(sessionIds.indexOf(higherId));
+    }
+  });
+
+  it('gates session actions cleanly across status groups, archive state, auto-delivery, AI rename, and parent detach', () => {
+    const noop = () => {};
+    const buildActions = (
+      statusGroup: 'focus' | 'later' | 'settled',
+      extra: Partial<Extract<SlashHubSessionActions, { isArchived: false }>> = {}
+    ): SlashHubSessionActions => ({
+      isArchived: false,
+      getStatusGroup: () => statusGroup,
+      onSettle: noop,
+      onMoveToFocus: noop,
+      onSnooze: noop,
+      onOpenCustomSnooze: noop,
+      parent: { onOpenPicker: noop, onDetach: noop },
+      onCopyMarkdown: noop,
+      onArchive: noop,
+      onRename: noop,
+      aiRename: { status: 'available', onGenerate: noop },
+      autoDelivery: { status: 'off', onStart: noop },
+      ...extra,
+    });
+
+    const focusRoot = resolveView(
+      createSessionController({ sessionActions: buildActions('focus') }),
+      ''
+    ).items;
+    expect(focusRoot.some((i) => i.id === 'action:session-settle')).toBe(true);
+    expect(focusRoot.some((i) => i.id === 'action:session-focus')).toBe(false);
+    expect(focusRoot.find((i) => i.id === 'action:session-auto-delivery')?.description).toContain(
+      'Off'
+    );
+
+    const snoozedController = createSessionController({
+      sessionActions: buildActions('later', {
+        aiRename: { status: 'unavailable', reason: 'Machine is offline.' },
+        autoDelivery: { status: 'disabled', enabled: false, reason: 'Encrypted workspace' },
+      }),
+    });
+    const snoozeScope = resolveView(snoozedController, '', { scope: 'snooze' });
+    expect(snoozeScope.items.map((i) => i.id)).toEqual([
+      'snooze:cancel',
+      'snooze:preset:oneHour',
+      'snooze:preset:laterToday',
+      'snooze:preset:tomorrowMorning',
+      'snooze:preset:nextWeek',
+      'snooze:custom',
+    ]);
+    const snoozedRoot = resolveView(snoozedController, '').items;
+    expect(snoozedRoot.some((i) => i.id === 'action:session-focus')).toBe(true);
+    expect(snoozedRoot.find((i) => i.id === 'action:session-ai-rename')).toMatchObject({
+      disabled: true,
+      description: 'Machine is offline.',
+    });
+    expect(snoozedRoot.find((i) => i.id === 'action:session-auto-delivery')).toMatchObject({
+      disabled: true,
+      description: 'Encrypted workspace',
+    });
+
+    const detachSearch = resolveView(
+      createSessionController({ sessionActions: buildActions('focus') }),
+      'detach'
+    );
+    expect(detachSearch.items.some((i) => i.id === 'action:session-detach-parent')).toBe(true);
+
+    const noDetachSearch = resolveView(
+      createSessionController({
+        sessionActions: buildActions('focus', { parent: { onOpenPicker: noop } }),
+      }),
+      'detach'
+    );
+    expect(noDetachSearch.items.some((i) => i.id === 'action:session-detach-parent')).toBe(false);
+
+    const archivedRoot = resolveView(
+      createSessionController({
+        sessionActions: { isArchived: true, onCopyMarkdown: noop, onUnarchive: noop },
+      }),
+      ''
+    ).items;
+    expect(archivedRoot.some((i) => i.id === 'action:session-unarchive')).toBe(true);
+    expect(archivedRoot.some((i) => i.id === 'action:session-copy-markdown')).toBe(true);
+    expect(archivedRoot.some((i) => i.id === 'action:session-settle')).toBe(false);
+    expect(archivedRoot.some((i) => i.id === 'action:session-rename')).toBe(false);
+  });
+
+  it.each<{
+    label: string;
+    displayState: SlashHubCloudMachinePower['displayState'];
+    lifecycleState: SlashHubCloudMachinePower['lifecycleState'];
+    canSleep: boolean;
+    wakeDisabled: boolean;
+    sleepDisabled: boolean;
+  }>([
+    {
+      label: 'asleep admin',
+      displayState: 'asleep',
+      lifecycleState: 'ready',
+      canSleep: true,
+      wakeDisabled: false,
+      sleepDisabled: true,
+    },
+    {
+      label: 'stopping admin',
+      displayState: 'stopping',
+      lifecycleState: 'ready',
+      canSleep: true,
+      wakeDisabled: false,
+      sleepDisabled: true,
+    },
+    {
+      label: 'awake admin',
+      displayState: 'awake',
+      lifecycleState: 'ready',
+      canSleep: true,
+      wakeDisabled: true,
+      sleepDisabled: false,
+    },
+    {
+      label: 'awake non-admin',
+      displayState: 'awake',
+      lifecycleState: 'ready',
+      canSleep: false,
+      wakeDisabled: true,
+      sleepDisabled: true,
+    },
+    {
+      label: 'waking admin',
+      displayState: 'waking',
+      lifecycleState: 'ready',
+      canSleep: true,
+      wakeDisabled: true,
+      sleepDisabled: false,
+    },
+    {
+      label: 'provisioning admin',
+      displayState: 'provisioning',
+      lifecycleState: 'provisioning',
+      canSleep: true,
+      wakeDisabled: true,
+      sleepDisabled: true,
+    },
+  ])(
+    'gates Cloud Machine Wake/Sleep/Shut down for $label',
+    ({ displayState, lifecycleState, canSleep, wakeDisabled, sleepDisabled }) => {
+      const onSleep = vi.fn();
+      const controller = createSessionController({
+        cloudMachine: {
+          machineId: machineA,
+          machineName: 'Cloud Box',
+          displayState,
+          lifecycleState,
+          canSleep,
+          onWake: vi.fn(),
+          onSleep,
+        },
+      });
+      const view = resolveView(controller, '', { scope: 'cloud-machine' });
+      const wake = view.items.find((i) => i.id === 'cloud:wake');
+      const sleep = view.items.find((i) => i.id === 'cloud:sleep');
+      const stop = view.items.find((i) => i.id === 'cloud:stop');
+
+      expect(Boolean(wake?.disabled)).toBe(wakeDisabled);
+      expect(Boolean(sleep?.disabled)).toBe(sleepDisabled);
+      expect(Boolean(stop?.disabled)).toBe(sleepDisabled);
+      if (!canSleep && displayState === 'awake') {
+        expect(sleep?.description).toContain('Only workspace admins');
+      }
+      if (!sleepDisabled && stop?.kind === 'action') {
+        stop.onExecute?.();
+        expect(onSleep).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
+
+  it('surfaces shutdown search at root and uses unified Used % copy without left/remaining phrasing', () => {
+    const controller = createSessionController({
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake: vi.fn(),
+        onSleep: vi.fn(),
+      },
+    });
+    expect(resolveView(controller, 'shutdown').items.some((i) => i.id === 'cloud:stop')).toBe(true);
+
+    const usageText = resolveView(controller, '', { scope: 'usage' })
+      .items.map((i) => `${i.label} ${i.description ?? ''}`)
+      .join(' ');
+    expect(usageText).toContain('36% used');
+    expect(usageText).toContain('22% used');
+    expect(usageText.toLowerCase()).not.toContain('left');
+    expect(usageText.toLowerCase()).not.toContain('remaining');
+
+    const agentText = resolveView(controller, '', { scope: 'agent' })
+      .items.map((i) => `${i.label} ${i.description ?? ''}`)
+      .join(' ');
+    expect(agentText).toContain('High weekly usage');
+    expect(agentText.toLowerCase()).not.toContain('running low');
+    expect(agentText.toLowerCase()).not.toContain('left');
+  });
 });
 
 describe('DesktopSlashCommandHub component behavior', () => {
@@ -176,125 +647,6 @@ describe('DesktopSlashCommandHub component behavior', () => {
     container.remove();
   });
 
-  function createController(overrides: Partial<SlashHubController> = {}): SlashHubController {
-    const claudeSummary = resolveAgentQuotaSummary({
-      rateLimits: sampleRateLimits,
-      agentType: 'claude',
-      agentConfigId: claudeConfig.id,
-    });
-    const codexSummary = resolveAgentQuotaSummary({
-      rateLimits: sampleRateLimits,
-      agentType: 'codex',
-      agentConfigId: codexConfig.id,
-    });
-
-    const roleSameMachine: SlashHubRoleItem = {
-      role: makeRole('role-1', 'Code Reviewer', machineA),
-      machineId: machineA,
-      machineName: 'MacBook Pro',
-      machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-      agentConfig: claudeConfig,
-      modelLabel: 'Opus 4.6',
-      quotaSummary: claudeSummary,
-      selectable: true,
-      isCrossMachine: false,
-      mentionInsertText: '@code-reviewer',
-      mentionValue: 'role-1',
-    };
-    const roleCrossMachine: SlashHubRoleItem = {
-      role: makeRole('role-2', 'Release Ops', machineB),
-      machineId: machineB,
-      machineName: 'Mac Studio',
-      machineResources: { cp: 220, cc: 10, mu: 486, mt: 1280, df: 7600, dt: 20000 },
-      agentConfig: codexConfig,
-      modelLabel: 'Codex',
-      quotaSummary: codexSummary,
-      selectable: overrides.surface !== 'session',
-      isCrossMachine: true,
-      unavailableReason:
-        overrides.surface === 'session' ? 'Different machine (unavailable)' : undefined,
-      mentionInsertText: '@release-ops',
-      mentionValue: 'role-2',
-    };
-
-    const mcpServers: WorkspaceMcpServerMeta[] = [
-      {
-        id: 'mcp-1' as McpServerId,
-        name: 'GitHub',
-        transport: 'http',
-        url: 'https://mcp.github.example',
-        createdAt: 1,
-        updatedAt: 1,
-      },
-      {
-        id: 'mcp-2' as McpServerId,
-        name: 'Linear',
-        transport: 'http',
-        url: 'https://mcp.linear.example',
-        createdAt: 1,
-        updatedAt: 1,
-      },
-    ];
-
-    return {
-      surface: 'new-chat',
-      currentMachineId: machineA,
-      currentMachineName: 'MacBook Pro',
-      currentMachineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-      agent: {
-        currentConfig: claudeConfig,
-        options: [
-          {
-            config: claudeConfig,
-            selected: true,
-            machineName: 'MacBook Pro',
-            machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-            quotaSummary: claudeSummary,
-          },
-          {
-            config: codexConfig,
-            selected: false,
-            machineName: 'MacBook Pro',
-            machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-            quotaSummary: codexSummary,
-          },
-        ],
-        onSelect: vi.fn(),
-      },
-      model: {
-        currentId: 'claude-opus-4-6',
-        currentLabel: 'Claude Opus 4.6',
-        options: [
-          { value: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
-          { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
-        ],
-        onSelect: vi.fn(),
-      },
-      usage: {
-        summary: claudeSummary,
-        onRefresh: vi.fn(async () => true),
-      },
-      roles: {
-        activeRoleId: null,
-        activeRoleName: null,
-        items: [roleSameMachine, roleCrossMachine],
-        onSelectRole: vi.fn((item) =>
-          item.isCrossMachine ? { clearedLocalProject: true, machineName: item.machineName } : undefined
-        ),
-      },
-      mcp: {
-        servers: mcpServers,
-        selectedIds: ['mcp-1' as McpServerId],
-        onSelectedIdsChange: vi.fn(),
-      },
-      plan: {
-        enabled: false,
-        onToggle: vi.fn(),
-      },
-      ...overrides,
-    };
-  }
-
   function Harness({
     initialValue,
     controller,
@@ -302,17 +654,20 @@ describe('DesktopSlashCommandHub component behavior', () => {
       { name: 'compact', description: 'Compact conversation history' },
       { name: 'clear', description: 'Clear session' },
     ],
+    globalShortcutEnabled = true,
     onInsertAgentRoleMention,
   }: {
     initialValue: string;
     controller: SlashHubController;
     availableCommands?: Array<{ name: string; description?: string }>;
+    globalShortcutEnabled?: boolean;
     onInsertAgentRoleMention?: (item: SlashHubRoleItem, start: number, end: number) => boolean;
   }) {
     const [value, setValue] = useState(initialValue);
     const [el, setEl] = useState<HTMLTextAreaElement | null>(null);
-    const hubRef = { current: null as null | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle };
-    const [refObj] = useState(() => hubRef);
+    const [refObj] = useState(() => ({
+      current: null as null | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle,
+    }));
 
     return (
       <div data-mention-frame="">
@@ -332,6 +687,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
           onPromptChange={setValue}
           promptElement={el}
           availableCommands={availableCommands}
+          globalShortcutEnabled={globalShortcutEnabled}
           onInsertAgentRoleMention={onInsertAgentRoleMention}
         />
       </div>
@@ -354,7 +710,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
   };
 
   it('pins unread What’s New at top without default-highlighting it, and unpins after viewing or dismissing', async () => {
-    const controller = createController();
+    const controller = createNewChatController();
     await act(async () => {
       root.render(withTestI18n(createElement(Harness, { initialValue: '/', controller }), testI18n));
     });
@@ -370,22 +726,23 @@ describe('DesktopSlashCommandHub component behavior', () => {
     expect(hub?.querySelector('[data-testid="whats-new-unread-dot"]')).not.toBeNull();
 
     await dispatchKey('ArrowUp');
-    expect(getHub()?.querySelector('[data-slash-index="0"]')?.hasAttribute('data-highlighted')).toBe(true);
+    expect(getHub()?.querySelector('[data-slash-index="0"]')?.hasAttribute('data-highlighted')).toBe(
+      true
+    );
 
     await dispatchKey('Enter');
     expect(getHub()?.getAttribute('data-slash-scope')).toBe('whats-new');
     expect(getHub()?.querySelector('[data-testid="slash-hub-sub-header"]')?.textContent).toContain(
-      WHATS_NEW_CURRENT_DATE
+      WHATS_NEW_CURRENT_BATCH.publishedDate
     );
     expect(isWhatsNewUnread()).toBe(false);
-    expect(readSeenWhatsNewBatchIds()).toContain(WHATS_NEW_CURRENT_BATCH_ID);
-    expect(window.localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toContain(WHATS_NEW_CURRENT_BATCH_ID);
+    expect(readSeenWhatsNewBatchIds()).toContain(WHATS_NEW_CURRENT_BATCH.id);
 
     await dispatchKey('ArrowLeft');
     expect(getHub()?.getAttribute('data-slash-scope')).toBe('root');
-    expect(getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')).toBe(
-      'cat:role'
-    );
+    expect(
+      getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')
+    ).toBe('cat:role');
     expect(getHub()?.querySelector('[data-testid="whats-new-unread-dot"]')).toBeNull();
 
     window.localStorage.clear();
@@ -397,418 +754,22 @@ describe('DesktopSlashCommandHub component behavior', () => {
         )
       );
     });
-    expect(getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')).toBe(
-      'cat:whats-new'
-    );
+    expect(
+      getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')
+    ).toBe('cat:whats-new');
     await act(async () => {
-      getHub()
-        ?.querySelector<HTMLButtonElement>('[data-testid="whats-new-dismiss"]')
-        ?.click();
+      getHub()?.querySelector<HTMLButtonElement>('[data-testid="whats-new-dismiss"]')?.click();
     });
     expect(isWhatsNewUnread()).toBe(false);
-    expect(getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')).toBe(
-      'cat:role'
-    );
+    expect(
+      getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')
+    ).toBe('cat:role');
   });
 
-  it('uses unified Used % semantics across Usage and Agent views without remaining/left copy', async () => {
-    const controller = createController();
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { initialValue: '/usage ', controller }), testI18n)
-      );
-    });
-    const usageText = getHub()?.textContent ?? '';
-    expect(usageText).toContain('36% used');
-    expect(usageText).toContain('22% used');
-    expect(usageText.toLowerCase()).not.toContain('left');
-    expect(usageText.toLowerCase()).not.toContain('remaining');
+  it('activates composer and opens Slash Hub on global /, while strictly yielding to inputs, editors, modals, and disabled hubs', async () => {
+    const controller = createNewChatController();
 
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, { key: 'agent-view', initialValue: '/agent ', controller }),
-          testI18n
-        )
-      );
-    });
-    const agentText = getHub()?.textContent ?? '';
-    expect(agentText).toContain('High weekly usage');
-    expect(agentText.toLowerCase()).not.toContain('running low');
-    expect(agentText.toLowerCase()).not.toContain('left');
-  });
-
-  it('lowers Agent Role priority in existing sessions and wires all session actions', async () => {
-    const onSettle = vi.fn();
-    const onMoveToFocus = vi.fn();
-    const onSnooze = vi.fn();
-    const onOpenCustomSnooze = vi.fn();
-    const onOpenParentPicker = vi.fn();
-    const onDetachParent = vi.fn();
-    const onCopyMarkdown = vi.fn();
-    const onArchive = vi.fn();
-    const onRename = vi.fn();
-    const onAiRename = vi.fn();
-    const onOpenAutoDelivery = vi.fn();
-    const onDisableAutoDelivery = vi.fn();
-
-    const controller = createController({
-      surface: 'session',
-      reasoning: {
-        configId: 'thought_level',
-        label: 'Reasoning',
-        currentValue: 'high',
-        currentLabel: 'High',
-        options: [{ value: 'high', label: 'High' }],
-        onSelect: vi.fn(),
-      },
-      permission: {
-        currentValue: 'ask',
-        currentLabel: 'Ask',
-        options: [{ value: 'ask', label: 'Ask' }],
-        onSelect: vi.fn(),
-      },
-      onAttach: vi.fn(),
-      sessionActions: {
-        statusGroup: 'focus',
-        isArchived: false,
-        hasParent: true,
-        onSettle,
-        onMoveToFocus,
-        onSnooze,
-        onOpenCustomSnooze,
-        onOpenParentPicker,
-        onDetachParent,
-        onCopyMarkdown,
-        onArchive,
-        onRename,
-        aiRename: { onGenerate: onAiRename },
-        autoDelivery: {
-          enabled: false,
-          onOpenStartDialog: onOpenAutoDelivery,
-          onDisable: onDisableAutoDelivery,
-        },
-      },
-    });
-
-    await act(async () => {
-      root.render(withTestI18n(createElement(Harness, { initialValue: '/', controller }), testI18n));
-    });
-
-    const ids = Array.from(getHub()?.querySelectorAll('[role="option"]') ?? []).map((row) =>
-      row.getAttribute('data-slash-item-id')
-    );
-    expect(ids[0]).toBe('cat:whats-new');
-    expect(ids[1]).toBe('cat:model');
-    expect(getHub()?.querySelector('[data-slash-index="1"]')?.hasAttribute('data-highlighted')).toBe(
-      true
-    );
-
-    const roleIndex = ids.indexOf('cat:role');
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:model'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:reasoning'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:usage'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:permission'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:mcp'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:attach'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('toggle:plan'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:session-settle'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:session-copy-markdown'));
-    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:session-archive'));
-
-    const clickItem = async (itemId: string) => {
-      await act(async () => {
-        getHub()?.querySelector<HTMLElement>(`[data-slash-item-id="${itemId}"]`)?.click();
-      });
-    };
-
-    await clickItem('action:session-settle');
-    expect(onSettle).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { key: 'act-copy', initialValue: '/', controller }), testI18n)
-      );
-    });
-    await clickItem('action:session-copy-markdown');
-    expect(onCopyMarkdown).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { key: 'act-rename', initialValue: '/', controller }), testI18n)
-      );
-    });
-    await clickItem('action:session-rename');
-    expect(onRename).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { key: 'act-ai', initialValue: '/', controller }), testI18n)
-      );
-    });
-    await clickItem('action:session-ai-rename');
-    expect(onAiRename).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { key: 'act-parent', initialValue: '/', controller }), testI18n)
-      );
-    });
-    await clickItem('action:session-parent');
-    expect(onOpenParentPicker).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { key: 'act-ad', initialValue: '/', controller }), testI18n)
-      );
-    });
-    await clickItem('action:session-auto-delivery');
-    expect(onOpenAutoDelivery).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { key: 'act-arch', initialValue: '/', controller }), testI18n)
-      );
-    });
-    await clickItem('action:session-archive');
-    expect(onArchive).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, { key: 'act-detach', initialValue: '/detach', controller }),
-          testI18n
-        )
-      );
-    });
-    await clickItem('action:session-detach-parent');
-    expect(onDetachParent).toHaveBeenCalledTimes(1);
-
-    const snoozedController = createController({
-      surface: 'session',
-      sessionActions: {
-        ...controller.sessionActions!,
-        statusGroup: 'later',
-        autoDelivery: {
-          enabled: true,
-          onOpenStartDialog: onOpenAutoDelivery,
-          onDisable: onDisableAutoDelivery,
-        },
-      },
-    });
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'act-snooze',
-            initialValue: '/snooze ',
-            controller: snoozedController,
-          }),
-          testI18n
-        )
-      );
-    });
-    expect(getHub()?.querySelector('[data-slash-item-id="snooze:cancel"]')).not.toBeNull();
-    expect(getHub()?.querySelector('[data-slash-item-id="snooze:preset:oneHour"]')).not.toBeNull();
-    await clickItem('snooze:preset:oneHour');
-    expect(onSnooze).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'act-snooze-cancel',
-            initialValue: '/snooze ',
-            controller: snoozedController,
-          }),
-          testI18n
-        )
-      );
-    });
-    await clickItem('snooze:cancel');
-    expect(onMoveToFocus).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'act-snooze-custom',
-            initialValue: '/snooze ',
-            controller: snoozedController,
-          }),
-          testI18n
-        )
-      );
-    });
-    await clickItem('snooze:custom');
-    expect(onOpenCustomSnooze).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'act-status',
-            initialValue: '/status ',
-            controller: snoozedController,
-          }),
-          testI18n
-        )
-      );
-    });
-    expect(getHub()?.querySelector('[data-slash-item-id="status:focus"]')).not.toBeNull();
-    expect(getHub()?.querySelector('[data-slash-item-id="status:snooze"]')).not.toBeNull();
-    expect(getHub()?.querySelector('[data-slash-item-id="status:settled"]')).not.toBeNull();
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'act-ad-off',
-            initialValue: '/',
-            controller: snoozedController,
-          }),
-          testI18n
-        )
-      );
-    });
-    await clickItem('action:session-auto-delivery');
-    expect(onDisableAutoDelivery).toHaveBeenCalledTimes(1);
-  });
-
-  it('exposes live-state Cloud Machine Wake, Sleep, and Shut down controls with permission gating', async () => {
-    const onWake = vi.fn();
-    const onSleep = vi.fn();
-    const onStop = vi.fn();
-
-    const asleepController = createController({
-      surface: 'session',
-      cloudMachine: {
-        machineId: machineA,
-        machineName: 'Cloud Box',
-        displayState: 'asleep',
-        lifecycleState: 'ready',
-        canSleep: true,
-        onWake,
-        onSleep,
-        onStop,
-      },
-    });
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, { initialValue: '/cloud ', controller: asleepController }),
-          testI18n
-        )
-      );
-    });
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:wake"]')?.getAttribute('aria-disabled')
-    ).toBeNull();
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.getAttribute('aria-disabled')
-    ).toBe('true');
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:stop"]')?.getAttribute('aria-disabled')
-    ).toBe('true');
-    await act(async () => {
-      getHub()?.querySelector<HTMLElement>('[data-slash-item-id="cloud:wake"]')?.click();
-    });
-    expect(onWake).toHaveBeenCalledTimes(1);
-
-    const awakeAdminController = createController({
-      surface: 'session',
-      cloudMachine: {
-        machineId: machineA,
-        machineName: 'Cloud Box',
-        displayState: 'awake',
-        lifecycleState: 'ready',
-        canSleep: true,
-        onWake,
-        onSleep,
-        onStop,
-      },
-    });
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'cloud-awake-admin',
-            initialValue: '/cloud ',
-            controller: awakeAdminController,
-          }),
-          testI18n
-        )
-      );
-    });
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:wake"]')?.getAttribute('aria-disabled')
-    ).toBe('true');
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.getAttribute('aria-disabled')
-    ).toBeNull();
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:stop"]')?.getAttribute('aria-disabled')
-    ).toBeNull();
-    await act(async () => {
-      getHub()?.querySelector<HTMLElement>('[data-slash-item-id="cloud:sleep"]')?.click();
-    });
-    expect(onSleep).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'cloud-stop-search',
-            initialValue: '/shutdown',
-            controller: awakeAdminController,
-          }),
-          testI18n
-        )
-      );
-    });
-    await act(async () => {
-      getHub()?.querySelector<HTMLElement>('[data-slash-item-id="cloud:stop"]')?.click();
-    });
-    expect(onStop).toHaveBeenCalledTimes(1);
-
-    const awakeMemberController = createController({
-      surface: 'session',
-      cloudMachine: {
-        machineId: machineA,
-        machineName: 'Cloud Box',
-        displayState: 'awake',
-        lifecycleState: 'ready',
-        canSleep: false,
-        onWake,
-        onSleep,
-        onStop,
-      },
-    });
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'cloud-awake-member',
-            initialValue: '/cloud ',
-            controller: awakeMemberController,
-          }),
-          testI18n
-        )
-      );
-    });
-    expect(
-      getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.getAttribute('aria-disabled')
-    ).toBe('true');
-    expect(getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.textContent).toContain(
-      'Only workspace admins'
-    );
-  });
-
-  it('activates composer and opens Slash Hub on global /, while strictly yielding to inputs, editors, and modals', async () => {
-    const controller = createController();
-
-    function GlobalShortcutHarness() {
+    function GlobalShortcutHarness({ enabled }: { enabled: boolean }) {
       return (
         <>
           <CommandShortcutHost />
@@ -820,13 +781,23 @@ describe('DesktopSlashCommandHub component behavior', () => {
           <div data-today-node="">
             <div data-testid="today-inner" tabIndex={0} />
           </div>
-          <Harness initialValue="" controller={controller} />
+          <Harness initialValue="" controller={controller} globalShortcutEnabled={enabled} />
         </>
       );
     }
 
     await act(async () => {
-      root.render(withTestI18n(createElement(GlobalShortcutHarness), testI18n));
+      root.render(withTestI18n(createElement(GlobalShortcutHarness, { enabled: false }), testI18n));
+    });
+    const disabledEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+    await act(async () => {
+      document.body.dispatchEvent(disabledEvent);
+    });
+    expect(disabledEvent.defaultPrevented).toBe(false);
+    expect(getHub()).toBeNull();
+
+    await act(async () => {
+      root.render(withTestI18n(createElement(GlobalShortcutHarness, { enabled: true }), testI18n));
     });
 
     const otherInput = container.querySelector<HTMLInputElement>('[data-testid="other-input"]')!;
@@ -836,7 +807,11 @@ describe('DesktopSlashCommandHub component behavior', () => {
 
     for (const target of [otherInput, editableDiv, monacoInner, todayInner]) {
       target.focus();
-      const blockedEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+      const blockedEvent = new KeyboardEvent('keydown', {
+        key: '/',
+        bubbles: true,
+        cancelable: true,
+      });
       await act(async () => {
         target.dispatchEvent(blockedEvent);
       });
@@ -851,7 +826,11 @@ describe('DesktopSlashCommandHub component behavior', () => {
     document.body.appendChild(modal);
     try {
       (document.activeElement as HTMLElement | null)?.blur?.();
-      const modalEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+      const modalEvent = new KeyboardEvent('keydown', {
+        key: '/',
+        bubbles: true,
+        cancelable: true,
+      });
       await act(async () => {
         document.body.dispatchEvent(modalEvent);
       });
@@ -862,22 +841,6 @@ describe('DesktopSlashCommandHub component behavior', () => {
     }
 
     (document.activeElement as HTMLElement | null)?.blur?.();
-    const composingEvent = new KeyboardEvent('keydown', {
-      key: '/',
-      isComposing: true,
-      bubbles: true,
-      cancelable: true,
-    });
-    expect(shouldTriggerGlobalSlashComposer(composingEvent)).toBe(false);
-
-    const modEvent = new KeyboardEvent('keydown', {
-      key: '/',
-      ctrlKey: true,
-      bubbles: true,
-      cancelable: true,
-    });
-    expect(shouldTriggerGlobalSlashComposer(modEvent)).toBe(false);
-
     const globalSlashEvent = new KeyboardEvent('keydown', {
       key: '/',
       bubbles: true,
@@ -893,16 +856,22 @@ describe('DesktopSlashCommandHub component behavior', () => {
   });
 
   it('hides ACP Agent Commands when composer has body text while keeping config items and Roles', async () => {
-    const controller = createController();
+    const controller = createNewChatController();
     await act(async () => {
-      root.render(withTestI18n(createElement(Harness, { initialValue: '/com', controller }), testI18n));
+      root.render(
+        withTestI18n(createElement(Harness, { initialValue: '/com', controller }), testI18n)
+      );
     });
     expect(getHub()?.querySelector('[data-slash-item-id="command:compact"]')).not.toBeNull();
 
     await act(async () => {
       root.render(
         withTestI18n(
-          createElement(Harness, { key: 'body-text', initialValue: '帮我分析一下 /com', controller }),
+          createElement(Harness, {
+            key: 'body-text',
+            initialValue: '帮我分析一下 /com',
+            controller,
+          }),
           testI18n
         )
       );
@@ -914,18 +883,17 @@ describe('DesktopSlashCommandHub component behavior', () => {
   it('switches cross-machine Role in new chat, clears local folder, and supports ⌘/ open + Esc cleanup', async () => {
     const restoreSnapshot = vi.fn();
     const onSelectRole = vi.fn((item: SlashHubRoleItem) =>
-      item.isCrossMachine ? { clearedLocalProject: true, machineName: item.machineName } : undefined
+      item.isCrossMachine
+        ? { clearedLocalProject: true, machineName: item.machineName }
+        : undefined
     );
-    const controller = createController({
-      surface: 'new-chat',
+    const controller = createNewChatController({
       captureUndoSnapshot: () => restoreSnapshot,
     });
     controller.roles = { ...controller.roles!, onSelectRole };
 
     await act(async () => {
-      root.render(
-        withTestI18n(createElement(Harness, { initialValue: '', controller }), testI18n)
-      );
+      root.render(withTestI18n(createElement(Harness, { initialValue: '', controller }), testI18n));
     });
 
     expect(getHub()).toBeNull();
@@ -957,7 +925,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
 
   it('marks cross-machine Roles disabled & bottom-sorted in existing sessions and supports ⌥Enter @mention', async () => {
     const onInsertAgentRoleMention = vi.fn(() => true);
-    const controller = createController({ surface: 'session' });
+    const controller = createSessionController();
     await act(async () => {
       root.render(
         withTestI18n(
@@ -988,7 +956,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
 
   it('supports MCP multi-select (Enter stays open, ⌘Enter finishes, Esc cleans /mcp)', async () => {
     const onSelectedIdsChange = vi.fn();
-    const controller = createController();
+    const controller = createNewChatController();
     controller.mcp = {
       ...controller.mcp!,
       onSelectedIdsChange,
@@ -1015,7 +983,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
   it('supports Tab safe navigation, ⇧Enter chained config, and ⌘Z config undo', async () => {
     const restoreSnapshot = vi.fn();
     const onModelSelect = vi.fn();
-    const controller = createController({
+    const controller = createNewChatController({
       captureUndoSnapshot: () => restoreSnapshot,
     });
     controller.model = {

@@ -8,11 +8,10 @@ import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import {
   FIVE_HOUR_WINDOW_SECONDS,
   SEVEN_DAY_WINDOW_SECONDS,
-  formatAgentRateLimitWindowLabel,
+  buildAgentQuotaDisplayWindows,
   formatRateLimitWindowDurationLabel,
   type AgentQuotaSummary,
   type QuotaTone,
-  type QuotaWindowSummary,
 } from '@/lib/session-usage';
 
 const RING_RADIUS = 5;
@@ -292,36 +291,7 @@ export function AgentQuotaHoverCard({
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
 
-  const meters: Array<{ key: string; label: string; window: QuotaWindowSummary }> = [];
-  if (summary.fiveHour) {
-    meters.push({
-      key: 'five-hour',
-      label: summary.isGemini
-        ? t('sessions.usage.fiveHourGemini', '5-hour Gemini')
-        : t('sessions.usage.fiveHourLimit', '5-hour limit'),
-      window: summary.fiveHour,
-    });
-  }
-  if (summary.weekly) {
-    meters.push({
-      key: 'weekly',
-      label: summary.isGemini
-        ? t('sessions.usage.weeklyGemini', 'Weekly Gemini')
-        : t('sessions.usage.weeklyLimit', 'Weekly limit'),
-      window: summary.weekly,
-    });
-  }
-  if (meters.length === 0) {
-    for (let index = 0; index < summary.windows.length; index += 1) {
-      const window = summary.windows[index]!;
-      const durationLabel = formatRateLimitWindowDurationLabel(window.windowDurationSeconds, t);
-      meters.push({
-        key: `window-${window.windowDurationSeconds ?? 'unknown'}-${index}`,
-        label: formatAgentRateLimitWindowLabel(window, durationLabel, t),
-        window,
-      });
-    }
-  }
+  const meters = buildAgentQuotaDisplayWindows(summary, t);
 
   const planLabel = summary.planName || (summary.isGemini ? 'Gemini' : null);
   const showFooter = Boolean(machineName || machineResources);

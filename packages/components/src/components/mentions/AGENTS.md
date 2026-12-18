@@ -145,3 +145,13 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
   List all readable Roles; disabled rows follow
   available matches with a reason below the name. Only available Roles can be
   selected, hydrated from text, or expanded before send; never fall back.
+
+## [Slash Command Hub](../../../../../.agents/docs/ui-mentions.md#desktop-slash-command-hub)
+
+- Unread `What's New` (`WHATS_NEW_CURRENT_BATCH`) pins at index `0` but must never be
+  the default highlighted item; viewing or dismissing records the batch ID in
+  `localStorage` and unpins it.
+- On `surface: 'session'`, `cat:role` stays below core config controls and frequent
+  session actions; active session status is evaluated fresh via `getStatusGroup()` on open.
+- Option labels keep `fontWeight: 400` and semantic `@lody/ui` tokens; readable
+  descriptions meet WCAG 2.1 AA (`colors.secondaryLabel` or higher, never `tertiaryLabel`).

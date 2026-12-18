@@ -420,14 +420,14 @@ const styles = stylex.create({
 });
 
 function renderItemIcon(item: SlashHubMenuItem): React.ReactNode {
-  if (item.iconEmoji) {
+  if (item.kind === 'role' && item.iconEmoji) {
     return (
       <span {...stylex.props(styles.emoji)} aria-hidden="true">
         {item.iconEmoji}
       </span>
     );
   }
-  if (item.agentOption) {
+  if (item.kind === 'agent') {
     const { config } = item.agentOption;
     return (
       <AgentIcon
@@ -823,10 +823,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         promptShortcutSource,
         hasBodyText: triggerMatch?.hasBodyText ?? false,
         whatsNewUnread,
-        onNavigateScope: enterScope,
-        onRefreshUsage: () => {
-          void controller.usage?.onRefresh?.();
-        },
         t,
       }),
     [
@@ -834,7 +830,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
       controller,
       effectiveQuery,
       effectiveScope,
-      enterScope,
       promptShortcutSource,
       t,
       triggerMatch?.hasBodyText,
@@ -927,7 +922,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     ) => {
       if (!triggerMatch || item.disabled) return;
 
-      if (options?.altMention && item.kind === 'role' && item.roleItem) {
+      if (options?.altMention && item.kind === 'role') {
         if (onInsertAgentRoleMention?.(item.roleItem, triggerMatch.triggerIndex, triggerMatch.replaceEnd)) {
           setActiveScope(null);
           setOpenedViaShortcut(false);
@@ -935,19 +930,19 @@ export const DesktopSlashCommandHub = React.forwardRef<
         }
       }
 
-      if (item.kind === 'scope' && item.targetScope) {
-        enterScope(item.targetScope);
+      if (item.kind === 'scope') {
+        if (item.targetScope) enterScope(item.targetScope);
         return;
       }
 
       if (item.kind === 'whats-new-entry') {
-        if (item.whatsNewEntry?.ctaScope) {
-          enterScope(item.whatsNewEntry.ctaScope);
+        if (item.entry.ctaScope) {
+          enterScope(item.entry.ctaScope);
         }
         return;
       }
 
-      if (item.kind === 'command' && item.commandSummary) {
+      if (item.kind === 'command') {
         const token = item.commandSummary.name.replace(/^\/+/, '');
         setActiveScope(null);
         setOpenedViaShortcut(false);
@@ -964,7 +959,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      if (item.kind === 'prompt' && item.promptCandidate) {
+      if (item.kind === 'prompt') {
         const candidate = item.promptCandidate;
         if (candidate.onPrepare) {
           const controllerAbort = new AbortController();
@@ -1003,9 +998,17 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      const undoFn = item.isConfigMutation ? controller.captureUndoSnapshot?.() : undefined;
+      const isConfigMutation = Boolean(item.isConfigMutation);
+      const keepOpenOnEnter =
+        item.kind === 'action' ||
+        item.kind === 'option' ||
+        item.kind === 'mcp-server' ||
+        item.kind === 'mcp-preset'
+          ? Boolean(item.keepOpenOnEnter)
+          : false;
+      const undoFn = isConfigMutation ? controller.captureUndoSnapshot?.() : undefined;
 
-      if (item.kind === 'role' && item.roleItem) {
+      if (item.kind === 'role') {
         const result = controller.roles?.onSelectRole(item.roleItem);
         if (result?.clearedLocalProject) {
           toast.info(
@@ -1023,7 +1026,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         item.onExecute?.();
       }
 
-      if (item.keepOpenOnEnter && !options?.finishMcp && !options?.keepInRoot) {
+      if (keepOpenOnEnter && !options?.finishMcp && !options?.keepInRoot) {
         if (effectiveScope === 'mcp') {
           const { nextValue, nextCaret } = replaceSlashTriggerSpan(
             promptValue,
@@ -1041,7 +1044,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return;
       }
 
-      if (options?.keepInRoot && item.isConfigMutation) {
+      if (options?.keepInRoot && isConfigMutation) {
         const { nextValue, nextCaret } = replaceSlashTriggerSpan(
           promptValue,
           triggerMatch.triggerIndex,
@@ -1301,7 +1304,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         }
 
         if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-          if (highlightedItem.isConfigMutation) {
+          if ('isConfigMutation' in highlightedItem && highlightedItem.isConfigMutation) {
             event.preventDefault();
             executeItem(highlightedItem, { keepInRoot: true });
             return true;
@@ -1450,7 +1453,9 @@ export const DesktopSlashCommandHub = React.forwardRef<
       };
 
   const hoverAgentOption =
-    effectiveScope === 'agent' && highlightedItem?.agentOption?.quotaSummary?.windows.length
+    effectiveScope === 'agent' &&
+    highlightedItem?.kind === 'agent' &&
+    highlightedItem.agentOption.quotaSummary?.windows.length
       ? highlightedItem.agentOption
       : null;
 
@@ -1515,17 +1520,20 @@ export const DesktopSlashCommandHub = React.forwardRef<
                 const isHighlighted = index === highlightedIndex && !item.disabled;
                 const isMachineWithResources =
                   item.kind === 'machine' &&
-                  item.machineOption?.online &&
+                  item.machineOption.online &&
                   item.machineOption.resources != null;
                 const isRoleExpanded =
                   item.kind === 'role' &&
                   isHighlighted &&
-                  item.roleItem?.selectable &&
+                  item.roleItem.selectable &&
                   item.roleItem.machineResources != null;
                 const isTwoLine = isMachineWithResources || isRoleExpanded;
+                const hasChevron =
+                  (item.kind === 'scope' && !item.disabled && Boolean(item.targetScope)) ||
+                  (item.kind === 'whats-new-entry' && Boolean(item.entry.ctaScope));
 
                 const roleFiveHourSuffix =
-                  isRoleExpanded && item.roleItem?.quotaSummary?.fiveHour
+                  isRoleExpanded && item.roleItem.quotaSummary?.fiveHour
                     ? `· ${t('sessions.usage.fiveHourShort', '5h')} ${Math.round(
                         item.roleItem.quotaSummary.fiveHour.usedPercent
                       )}%`
@@ -1556,14 +1564,14 @@ export const DesktopSlashCommandHub = React.forwardRef<
                       ) : null}
                     </span>
                     <span {...stylex.props(styles.end, isHighlighted && styles.endHi)}>
-                      {item.unreadDot ? (
+                      {item.kind === 'scope' && item.unreadDot ? (
                         <span
                           {...stylex.props(styles.dotAccent)}
                           data-testid="whats-new-unread-dot"
                           aria-hidden="true"
                         />
                       ) : null}
-                      {item.dismissibleWhatsNew ? (
+                      {item.kind === 'scope' && item.dismissibleWhatsNew ? (
                         <button
                           type="button"
                           data-testid="whats-new-dismiss"
@@ -1598,7 +1606,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
                           ) : null}
                         </span>
                       ) : null}
-                      {item.hasChevron ? (
+                      {hasChevron ? (
                         <span {...stylex.props(styles.chev, isHighlighted && styles.chevHi)}>
                           <ChevronRight size={13} strokeWidth={1.8} aria-hidden="true" />
                         </span>
@@ -1631,13 +1639,13 @@ export const DesktopSlashCommandHub = React.forwardRef<
                     {isTwoLine ? (
                       <>
                         <div {...stylex.props(styles.rowTop)}>{rowContent}</div>
-                        {isMachineWithResources && item.machineOption?.resources ? (
+                        {isMachineWithResources && item.machineOption.resources ? (
                           <MachineMicroBars
                             resources={item.machineOption.resources}
                             highlighted={isHighlighted}
                           />
                         ) : null}
-                        {isRoleExpanded && item.roleItem?.machineResources ? (
+                        {isRoleExpanded && item.roleItem.machineResources ? (
                           <MachineMicroBars
                             resources={item.roleItem.machineResources}
                             highlighted={isHighlighted}

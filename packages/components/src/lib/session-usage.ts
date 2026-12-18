@@ -368,3 +368,49 @@ export function resolveAgentConfigQuotaSummary({
     modelId,
   });
 }
+
+export type AgentQuotaDisplayWindow = {
+  key: string;
+  label: string;
+  searchToken: string;
+  window: QuotaWindowSummary;
+};
+
+export function buildAgentQuotaDisplayWindows(
+  summary: AgentQuotaSummary,
+  t: TFunction
+): AgentQuotaDisplayWindow[] {
+  const rows: AgentQuotaDisplayWindow[] = [];
+  if (summary.fiveHour) {
+    rows.push({
+      key: 'five-hour',
+      label: summary.isGemini
+        ? t('sessions.usage.fiveHourGemini', '5-hour Gemini')
+        : t('sessions.usage.fiveHourLimit', '5-hour limit'),
+      searchToken: '5h',
+      window: summary.fiveHour,
+    });
+  }
+  if (summary.weekly) {
+    rows.push({
+      key: 'weekly',
+      label: summary.isGemini
+        ? t('sessions.usage.weeklyGemini', 'Weekly Gemini')
+        : t('sessions.usage.weeklyLimit', 'Weekly limit'),
+      searchToken: 'weekly',
+      window: summary.weekly,
+    });
+  }
+  if (rows.length === 0) {
+    summary.windows.forEach((window, index) => {
+      const durationLabel = formatRateLimitWindowDurationLabel(window.windowDurationSeconds, t);
+      rows.push({
+        key: `window-${window.windowDurationSeconds ?? 'unknown'}-${index}`,
+        label: formatAgentRateLimitWindowLabel(window, durationLabel, t),
+        searchToken: durationLabel,
+        window,
+      });
+    });
+  }
+  return rows;
+}
