@@ -26,14 +26,17 @@ jobs:
   static:
     name: Static checks
     if: github.event_name != 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+
+      - name: Initialize submodules
+        run: git submodule update --init --recursive --depth 1 --jobs 8
 
       - name: Set up workspace toolchain
         uses: ./.github/actions/setup-workspace
@@ -43,12 +46,12 @@ jobs:
       - name: Select CI scope
         id: scope
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           node .github/scripts/select-ci-scope.mjs \
             --event "${{ github.event_name }}" \
-            --base-sha "${PR_BASE_SHA}" \
+            --base-sha "${BASE_SHA}" \
             --head-sha "${{ github.sha }}" \
             --workspace-root . \
             --labels "${PR_LABELS}" \
@@ -57,14 +60,15 @@ jobs:
       - name: YAML fail-open override
         id: override
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Identical block in Static checks and Plan tests (do not move this floor
           # into select-ci-scope.mjs — that script is untrusted).
           force=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if (git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA") \
-              && git diff -z --no-renames --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
+          if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
+            if [ -n "$BASE_SHA" ] \
+              && (git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA") \
+              && git diff -z --no-renames --name-only "$BASE_SHA" HEAD >/tmp/ci-changed-files; then
               force=false
               while IFS= read -r -d '' f; do
                 [ -z "$f" ] && continue
@@ -81,8 +85,9 @@ jobs:
 
       - name: Install dependencies
         env:
-          # Static checks do not launch Electron.
+          # Static checks do not launch Electron, and site-docs pretypecheck runs generate.
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          LODY_SKIP_SITE_DOCS_POSTINSTALL: '1'
         run: pnpm install --frozen-lockfile
 
       - name: Test contribution policy
@@ -112,21 +117,21 @@ jobs:
         run: pnpm format:check
 
       - name: Typecheck (forced full)
-        if: steps.override.outputs.force_full == 'true'
+        if: steps.override.outputs.force_full == 'true' || (github.event_name == 'merge_group' && steps.scope.outputs.mode != 'skip-tests')
         run: pnpm typecheck
 
       - name: Typecheck
-        if: steps.override.outputs.force_full != 'true' && steps.scope.outputs.run_typecheck != 'false'
+        if: steps.override.outputs.force_full != 'true' && github.event_name != 'merge_group' && steps.scope.outputs.run_typecheck != 'false'
         run: node .github/scripts/run-ci-typecheck.mjs --scope "$RUNNER_TEMP/ci-scope.json"
 
       - name: Lint and check repository boundaries
-        if: steps.override.outputs.force_full == 'true' || steps.scope.outputs.run_check_quick != 'false'
+        if: steps.override.outputs.force_full == 'true' || (github.event_name == 'merge_group' && steps.scope.outputs.mode != 'skip-tests') || (github.event_name != 'merge_group' && steps.scope.outputs.run_check_quick != 'false')
         run: pnpm check:quick
 
   plan:
     name: Plan tests
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
       groups: ${{ steps.matrix.outputs.groups }}
@@ -150,14 +155,14 @@ jobs:
           fi
 
       - name: Select CI scope
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           node .github/scripts/select-ci-scope.mjs \
             --event "${{ github.event_name }}" \
-            --base-sha "${PR_BASE_SHA}" \
+            --base-sha "${BASE_SHA}" \
             --head-sha "${{ github.sha }}" \
             --workspace-root . \
             --labels "${PR_LABELS}" \
@@ -166,14 +171,15 @@ jobs:
       - name: YAML fail-open override
         id: override
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Identical block in Static checks and Plan tests (do not move this floor
           # into select-ci-scope.mjs — that script is untrusted).
           force=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if (git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA") \
-              && git diff -z --no-renames --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
+          if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
+            if [ -n "$BASE_SHA" ] \
+              && (git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA") \
+              && git diff -z --no-renames --name-only "$BASE_SHA" HEAD >/tmp/ci-changed-files; then
               force=false
               while IFS= read -r -d '' f; do
                 [ -z "$f" ] && continue
@@ -196,10 +202,14 @@ jobs:
           groups="$(jq -sec '
             select(length == 1) | .[0]
             | select(type == "array" and length == (unique | length))
-            | select(all(.[]; IN("components 1/2", "components 2/2", "cli 1/2", "cli 2/2", "rest", "e2ee-lab", "electron")))
+            | select(all(.[]; IN("components 1/2", "components 2/2", "cli 1/2", "cli 2/2", "rest", "electron-e2ee")))
             | select((index("components 1/2") == null) == (index("components 2/2") == null))
             | select((index("cli 1/2") == null) == (index("cli 2/2") == null))
           ' <<< "$groups")"
+          # Merge queue only fast-paths strict docs-only diffs; any non-empty group list stays full.
+          if [ "${{ github.event_name }}" = "merge_group" ] && [ "$groups" != "[]" ]; then
+            exit 0
+          fi
           scope="$(jq -ec . "$RUNNER_TEMP/ci-scope.json")"
           # Leave oversized scopes on the full path instead of exporting a large environment variable.
           if [ "$(printf '%s' "$scope" | wc -c)" -le 32768 ]; then
@@ -215,18 +225,31 @@ jobs:
       ${{ !cancelled() && github.event_name != 'push' &&
           !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
           !(needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON((needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups) || '["components 1/2","components 2/2","cli 1/2","cli 2/2","rest","e2ee-lab","electron"]') }}
+        group: ${{ fromJSON((needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups) || '["components 1/2","components 2/2","cli 1/2","cli 2/2","rest","electron-e2ee"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+
+      # Only the seven JS ACP adapter submodules participate in the pnpm workspace.
+      # Skipping mobile, skills, kimi and pi saves cloning five unrelated repositories on every runner.
+      - name: Initialize workspace submodules
+        run: |
+          git submodule update --init --depth 1 --jobs 7 \
+            packages/acp-extension-claude \
+            packages/acp-extension-codex \
+            packages/acp-extension-core \
+            packages/acp-extension-devin \
+            packages/acp-extension-dsh \
+            packages/acp-extension-grok \
+            packages/acp-extension-minimax-code
 
       - name: Set up workspace toolchain
         uses: ./.github/actions/setup-workspace
@@ -236,6 +259,7 @@ jobs:
       - name: Install dependencies
         env:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          LODY_SKIP_SITE_DOCS_POSTINSTALL: ${{ matrix.group != 'rest' && '1' || '' }}
         run: pnpm install --frozen-lockfile
 
       - name: Prepare ACP adapters
@@ -248,9 +272,44 @@ jobs:
             pnpm --filter acp-extension-dsh build
           fi
 
+      # Read-only restore of main's content-addressed Vitest fsModuleCache for
+      # `@lody/components`, avoiding cold StyleX/JSX transforms across shards.
+      - name: Restore Vitest module cache
+        if: startsWith(matrix.group, 'components ')
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-${{ github.sha }}
+          restore-keys: |
+            vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-
+            vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      # Read-only restore of the main-built e2ee_xcheck binaries keyed on the exact
+      # lody-core Rust dependency closure. Exact hits skip Rust setup and compilation;
+      # misses fall back to reading main's rust-ci cargo cache without writing ephemeral caches.
+      - name: Restore prebuilt e2ee_xcheck binaries
+        id: e2ee-xcheck-bin
+        if: matrix.group == 'rest'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/e2ee-xcheck-bin
+          key: e2ee-xcheck-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/cli-rs/Cargo.lock', 'apps/cli-rs/Cargo.toml', 'apps/cli-rs/.cargo/config.toml', 'apps/cli-rs/crates/lody-core/**', 'apps/cli-rs/crates/ports/**', 'apps/cli-rs/crates/telemetry/**') }}
+
+      - name: Enable prebuilt e2ee_xcheck binaries
+        id: e2ee-xcheck-prebuilt
+        if: matrix.group == 'rest' && steps.e2ee-xcheck-bin.outputs.cache-hit == 'true'
+        run: |
+          if [ -x "$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck" ] && [ -x "$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck_test" ]; then
+            echo "LODY_E2EE_XCHECK_BIN=$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck" >> "$GITHUB_ENV"
+            echo "LODY_E2EE_XCHECK_TEST_BIN=$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck_test" >> "$GITHUB_ENV"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check loro-dev App credential availability
         id: loro-app-creds
-        if: matrix.group == 'rest'
+        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true'
         env:
           APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
           PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
@@ -263,7 +322,7 @@ jobs:
 
       - name: Mint read-only token for loro-dev git dependencies
         id: loro-app-token
-        if: matrix.group == 'rest' && steps.loro-app-creds.outputs.ready == 'true'
+        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true' && steps.loro-app-creds.outputs.ready == 'true'
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -273,7 +332,7 @@ jobs:
           permission-contents: read
 
       - name: Configure Rust and loro-dev credentials for e2ee xcheck
-        if: matrix.group == 'rest'
+        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true'
         env:
           LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
         run: |
@@ -287,16 +346,17 @@ jobs:
             echo "LODY_SKIP_RUST_XCHECK=1" >> "$GITHUB_ENV"
           fi
 
-      - name: Cache Rust dependencies for e2ee xcheck
-        if: matrix.group == 'rest'
+      - name: Restore Rust cache for e2ee xcheck
+        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true' && env.LODY_SKIP_RUST_XCHECK != '1'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/cli-rs
-          key: ci-e2ee-xcheck
-          cache-on-failure: 'true'
+          key: rust-ci
+          add-job-id-key: false
+          save-if: 'false'
 
       - name: Pre-build e2ee_xcheck Rust binaries
-        if: matrix.group == 'rest' && env.LODY_SKIP_RUST_XCHECK != '1'
+        if: matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true' && env.LODY_SKIP_RUST_XCHECK != '1'
         run: |
           cargo build --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --features loro-e2ee-core/content --example e2ee_xcheck
           cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --test e2ee_xcheck --no-run
@@ -308,6 +368,7 @@ jobs:
           GIT_CONFIG_COUNT: 1
           GIT_CONFIG_KEY_0: commit.gpgSign
           GIT_CONFIG_VALUE_0: 'false'
+          TMPDIR: /dev/shm
         run: |
           read -r group shard <<< "$GROUP"
           if [ -n "$CI_SCOPE" ]; then
@@ -319,7 +380,7 @@ jobs:
           node .github/scripts/run-ci-tests.mjs --group "$group" --shard "$shard" "${scope[@]}"
 
       - name: Clean up loro-dev git credential rewrite
-        if: always() && matrix.group == 'rest'
+        if: always() && matrix.group == 'rest' && steps.e2ee-xcheck-prebuilt.outputs.ready != 'true'
         run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
 
   # Builds the iroh Node-API module, runs its Rust tests (including a local relay), then
@@ -403,7 +464,7 @@ jobs:
     name: Tests
     needs: [plan, test-groups]
     if: ${{ !cancelled() && github.event_name != 'push' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Require every test group
@@ -428,11 +489,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
+          submodules: false
           persist-credentials: false
 
       - name: Select CI scope
         id: scope
+        if: github.event_name != 'push'
         continue-on-error: true
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -450,11 +512,22 @@ jobs:
         id: plan
         # Fail open: a missing `run` output runs the suites.
         continue-on-error: true
-        run: node .github/scripts/plan-e2ee-browser.mjs --scope "$RUNNER_TEMP/ci-scope.json" >> "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            node .github/scripts/plan-e2ee-browser.mjs --before "$BEFORE" >> "$GITHUB_OUTPUT"
+          else
+            node .github/scripts/plan-e2ee-browser.mjs --scope "$RUNNER_TEMP/ci-scope.json" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Skip for unrelated changes
         if: steps.plan.outputs.run == 'false'
         run: echo "No change reaches the E2EE browser suites"
+
+      - name: Initialize required ACP submodules
+        if: steps.plan.outputs.run != 'false'
+        run: git submodule update --init --depth 1 --jobs 2 packages/acp-extension-core packages/acp-extension-dsh
 
       - name: Set up workspace toolchain
         id: toolchain
