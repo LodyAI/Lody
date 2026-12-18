@@ -39,6 +39,7 @@ import {
   useContext,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -147,6 +148,7 @@ import { BotTriggerReceiptRow } from './bot-trigger-receipt-row';
 import { ConnectorBrandLogo } from './connector-brand-logo';
 
 const CONVERSATION_OVERSCAN = 800;
+const SCROLL_EDGE_THRESHOLD_PX = 8;
 const EMPTY_GALLERY_ENTRIES: readonly SessionImageGalleryEntry[] = [];
 const CONVERSATION_VIEWPORT_STYLE: CSSProperties = {
   paddingTop: 'calc(var(--conversation-top-inset, 0px) + 1.5rem)',
@@ -1649,6 +1651,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
 
     const listRef = useRef<ConversationListHandle>(null);
     const scrollRootRef = useRef<HTMLDivElement>(null);
+    const scrollElementRef = useRef<HTMLDivElement | null>(null);
+    const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
+    const [isSticky, setIsSticky] = useState(true);
+    const isStickyRef = useRef(true);
     const [isScrolledFromTop, setIsScrolledFromTop] = useState(false);
     const [hasContentBelow, setHasContentBelow] = useState(false);
     const isAtBottomRef = useRef(true);
@@ -1870,20 +1876,51 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
         scrollToBottom,
         scrollToMessage,
         scrollToBlock,
-        anchorMessage: scrollToMessage,
+        anchorMessage: scrollToBottom,
         isAtBottom: () => isAtBottomRef.current,
       }),
       [scrollToBlock, scrollToBottom, scrollToMessage]
     );
 
-    const handleAtBottomChange = useCallback((atBottom: boolean) => {
+    const syncBottomState = useCallback((stickyOverride?: boolean) => {
+      const sticky = stickyOverride ?? isStickyRef.current;
+      isStickyRef.current = sticky;
+      if (sticky) {
+        isAtBottomRef.current = true;
+        setHasContentBelow(false);
+        return;
+      }
+      const el = scrollElementRef.current;
+      let distance: number | null = null;
+      if (el && el.clientHeight > 0) {
+        distance = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+      } else {
+        const handle = listRef.current;
+        if (handle && handle.viewportSize > 0) {
+          distance = Math.max(0, handle.scrollSize - handle.viewportSize - handle.scrollOffset);
+        }
+      }
+      if (distance === null) return;
+      const atBottom = distance <= SCROLL_EDGE_THRESHOLD_PX;
       isAtBottomRef.current = atBottom;
       setHasContentBelow(!atBottom);
     }, []);
 
+    const handleAtBottomChange = useCallback(
+      (atBottom: boolean) => {
+        isStickyRef.current = atBottom;
+        setIsSticky(atBottom);
+        syncBottomState(atBottom);
+      },
+      [syncBottomState]
+    );
+
     const handleScroll = useCallback(
       (offset: number) => {
-        setIsScrolledFromTop(offset > 8);
+        setIsScrolledFromTop(offset > SCROLL_EDGE_THRESHOLD_PX);
+        if (!isStickyRef.current) {
+          syncBottomState(false);
+        }
         const handle = listRef.current;
         if (handle && onVisibleTurnRangeChange && virtualRows.length > 0) {
           const contentStart = Math.max(0, offset - handle.contentOffset);
@@ -1902,13 +1939,65 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
           }
         }
       },
-      [onVisibleTurnRangeChange, virtualRows]
+      [onVisibleTurnRangeChange, syncBottomState, virtualRows]
     );
 
-    const handleStateChange = useCallback((_state: ConversationScrollerState) => {}, []);
+    const handleStateChange = useCallback(
+      (state: ConversationScrollerState) => {
+        scrollElementRef.current = state.scrollElement;
+        setScrollElement(state.scrollElement);
+        isStickyRef.current = state.isSticky;
+        setIsSticky(state.isSticky);
+        syncBottomState(state.isSticky);
+      },
+      [syncBottomState]
+    );
 
     const hasOnlyEmptyItem = items.length === 1 && items[0]?.type === 'empty';
-    if ((!items.length || hasOnlyEmptyItem) && !localUserMessages?.length) {
+    const isEmptyStream = (!items.length || hasOnlyEmptyItem) && !localUserMessages?.length;
+
+    useLayoutEffect(() => {
+      if (isEmptyStream) {
+        scrollElementRef.current = null;
+        setScrollElement(null);
+        isStickyRef.current = true;
+        setIsSticky(true);
+        isAtBottomRef.current = true;
+        setHasContentBelow(false);
+        setIsScrolledFromTop(false);
+        return;
+      }
+      if (!isSticky && isVisible) {
+        syncBottomState(false);
+      }
+    }, [
+      activeCoordinatorStatus,
+      conversationFontSize,
+      effectiveTrailingContent,
+      isEmptyStream,
+      isSticky,
+      isVisible,
+      scrollerSessionId,
+      syncBottomState,
+      virtualRows,
+    ]);
+
+    useEffect(() => {
+      if (isEmptyStream || isSticky || !isVisible || !scrollElement) return;
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(() => {
+        syncBottomState(false);
+      });
+      observer.observe(scrollElement);
+      for (const child of scrollElement.children) {
+        observer.observe(child);
+      }
+      return () => {
+        observer.disconnect();
+      };
+    }, [isEmptyStream, isSticky, isVisible, scrollElement, syncBottomState]);
+
+    if (isEmptyStream) {
       return (
         <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
           <ContainerQueryProvider
@@ -2072,6 +2161,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
               {...withClassName(stylex.props(styles.streamRoot, xstyle), className)}
             >
               <EngineConversationScroller
+                key={scrollerSessionId}
                 sessionId={scrollerSessionId}
                 rows={rowElements}
                 rowMeta={engineRowMeta}

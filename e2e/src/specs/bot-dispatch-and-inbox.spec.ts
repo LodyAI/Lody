@@ -238,6 +238,9 @@ test(
     ).toBeVisible();
     await expect(desktop.page.getByText(THOUGHT_SECRET)).toHaveCount(0);
     await expect(desktop.page.getByText('lody_bot_send_message')).toHaveCount(0);
+    await expect(
+      desktop.page.getByRole('button', { name: 'Scroll to latest message', exact: true })
+    ).toHaveCount(0);
 
     const firstDetail = await openGlobalInboxDecisionDetail(desktop.page, FIRST_BUBBLE_TEXT);
     await firstDetail.locator('[data-coordinator-action-id="opt-canary"]').click();
@@ -255,6 +258,9 @@ test(
         .filter({ hasText: SECOND_BUBBLE_TEXT })
         .first()
     ).toBeVisible({ timeout: 20_000 });
+    await expect(
+      desktop.page.getByRole('button', { name: 'Scroll to latest message', exact: true })
+    ).toHaveCount(0);
 
     const secondDetail = await openGlobalInboxDecisionDetail(desktop.page, SECOND_BUBBLE_TEXT);
     await secondDetail.locator('[data-coordinator-card-dismiss]').click();
