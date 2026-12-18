@@ -2644,7 +2644,6 @@ dependencies = [
  "loro-e2ee",
  "loro-e2ee-core",
  "loro-repo-client",
- "loro-repo-engine",
  "parking_lot",
  "percent-encoding",
  "serde",

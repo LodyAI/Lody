@@ -1293,7 +1293,12 @@ pub(crate) async fn should_queue_roost_send_turn(
     let doc_had_pending = current_doc
         .get("history")
         .and_then(Value::as_array)
-        .is_some_and(|hist| hist.iter().any(history_entry_in_flight));
+        .is_some_and(|hist| {
+            hist.iter().any(|entry| {
+                entry.get("id").and_then(Value::as_str) != Some(turn_id)
+                    && history_entry_in_flight(entry)
+            })
+        });
     let paused_queue = current_doc
         .get("meta")
         .and_then(|m| m.get("queuePaused"))
@@ -1301,7 +1306,10 @@ pub(crate) async fn should_queue_roost_send_turn(
         == Some(true);
     let roost_busy = reconstruct_roost_entries_with_options(effective_roost, roost_opts)
         .iter()
-        .any(history_entry_in_flight);
+        .any(|entry| {
+            entry.get("id").and_then(Value::as_str) != Some(turn_id)
+                && history_entry_in_flight(entry)
+        });
     Ok(queue_had_items_ahead || doc_had_pending || paused_queue || roost_busy)
 }
 
