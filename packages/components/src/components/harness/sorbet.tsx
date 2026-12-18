@@ -134,6 +134,8 @@ export interface SorbetActions {
   deleteEndpoint: (providerId: string) => Promise<void>;
   /** Rediscovers models — every dynamic Provider, or just `providerId` — then re-reads. */
   refresh: (providerId?: string) => Promise<void>;
+  /** Re-reads local store and auth catalog queries without running network discovery or a second capability probe. */
+  syncStore: () => Promise<void>;
   /**
    * Merges a Host-settings patch on the machine (`sorbet/host-settings-update`)
    * with serialized optimistic updates. No `configId`: machine-wide.
@@ -175,6 +177,7 @@ const noopActions: SorbetActions = {
   reloadMethods: unavailable,
   deleteEndpoint: unavailable,
   refresh: async () => {},
+  syncStore: async () => {},
   updateHostSettings: unavailable,
 };
 
@@ -837,6 +840,13 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
             });
           }
         },
+        syncStore: async () => {
+          if (machineId) {
+            await queryClient.invalidateQueries({
+              queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
+            });
+          }
+        },
         updateHostSettings: (patch) => hostClearRef.current.updateHostSettings(patch),
       };
     }
@@ -979,6 +989,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         if (refreshed && publishedTargetRef.current) {
           await reprobe().catch(() => {});
         }
+      },
+      syncStore: async () => {
+        await invalidateStoreAndCatalog();
       },
       updateHostSettings: (patch) => hostClearRef.current.updateHostSettings(patch),
     };

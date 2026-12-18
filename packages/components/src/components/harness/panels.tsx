@@ -447,7 +447,7 @@ function ProvidersContent() {
               size="sm"
               variant="secondary"
               onClick={() => {
-                void sorbetActions.refresh().catch(() => undefined);
+                void sorbetActions.syncStore().catch(() => undefined);
               }}
             >
               <RefreshCw size={13} /> {t('common.retry', 'Retry')}
@@ -678,8 +678,8 @@ function SignInAction({
         bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
       }
       onAutoStart={bootstrap?.consumeAuthentication}
-      onAuthenticated={sorbetActions.refresh}
-      onAuthenticatedWithoutCapabilities={sorbetActions.refresh}
+      onAuthenticated={sorbetActions.syncStore}
+      onAuthenticatedWithoutCapabilities={() => sorbetActions.refresh(provider.id)}
     />
   );
 }
@@ -2139,9 +2139,13 @@ function ExternalPluginsSection() {
       {plugins.status === 'loading' ? (
         <SkeletonRows
           count={2}
-          label={t('harness.plugins.scanningExternal', 'Scanning Sorbet and Pi plugins on {{device}}…', {
-            device: machineName,
-          })}
+          label={t(
+            'harness.plugins.scanningExternal',
+            'Scanning Sorbet and Pi plugins on {{device}}…',
+            {
+              device: machineName,
+            }
+          )}
         />
       ) : !plugins.supported ? (
         <NoticeBanner tone="neutral">
@@ -2289,9 +2293,7 @@ function ExternalPluginsSection() {
                               key={`${entry.entryId}-${diagnostic.code}-${index}`}
                               {...stylex.props(
                                 ps.plugDiagRow,
-                                diagnostic.severity === 'error'
-                                  ? ps.plugDiagError
-                                  : ps.plugDiagWarn
+                                diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
                               )}
                             >
                               <span {...stylex.props(ps.plugDiagCode)}>
