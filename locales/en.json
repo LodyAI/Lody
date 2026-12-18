@@ -6586,6 +6586,8 @@
   "sessions.messageAuthor.fast": "Fast mode: {{value}}",
   "sessions.messageAuthor.plan": "Plan mode: {{value}}",
   "sessions.messageAuthor.source": "Open source conversation",
+  "sessions.messageAuthor.externalMessage": "External message",
+  "sessions.messageAuthor.externalDefaultDetails": "View external message details",
   "sessions.messageAuthor.fromExternal": "From {{source}}",
   "sessions.messageAuthor.externalDetails": "View external source: {{source}}",
   "sessions.messageAuthor.externalArtifact": "Artifact: {{artifact}}",

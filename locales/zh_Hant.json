@@ -6583,6 +6583,8 @@
   "sessions.messageAuthor.fast": "快速模式：{{value}}",
   "sessions.messageAuthor.plan": "規劃模式：{{value}}",
   "sessions.messageAuthor.source": "開啟來源對話",
+  "sessions.messageAuthor.externalMessage": "外部訊息",
+  "sessions.messageAuthor.externalDefaultDetails": "檢視外部訊息詳情",
   "sessions.messageAuthor.fromExternal": "來自 {{source}}",
   "sessions.messageAuthor.externalDetails": "檢視外部來源：{{source}}",
   "sessions.messageAuthor.externalArtifact": "製品：{{artifact}}",

@@ -6351,6 +6351,8 @@
   "sessions.messageAuthor.fast": "高速モード：{{value}}",
   "sessions.messageAuthor.plan": "プランモード：{{value}}",
   "sessions.messageAuthor.source": "元の会話を開く",
+  "sessions.messageAuthor.externalMessage": "外部メッセージ",
+  "sessions.messageAuthor.externalDefaultDetails": "外部メッセージの詳細を表示",
   "sessions.messageAuthor.fromExternal": "{{source}} より",
   "sessions.messageAuthor.externalDetails": "外部ソースを表示: {{source}}",
   "sessions.messageAuthor.externalArtifact": "成果物: {{artifact}}",

@@ -6585,6 +6585,8 @@
   "sessions.messageAuthor.fast": "快速模式：{{value}}",
   "sessions.messageAuthor.plan": "规划模式：{{value}}",
   "sessions.messageAuthor.source": "打开来源会话",
+  "sessions.messageAuthor.externalMessage": "外部消息",
+  "sessions.messageAuthor.externalDefaultDetails": "查看外部消息详情",
   "sessions.messageAuthor.fromExternal": "来自 {{source}}",
   "sessions.messageAuthor.externalDetails": "查看外部来源：{{source}}",
   "sessions.messageAuthor.externalArtifact": "制品：{{artifact}}",
