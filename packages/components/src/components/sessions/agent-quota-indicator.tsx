@@ -4,15 +4,12 @@ import { useTranslation } from 'react-i18next';
 import { getServerNow, type LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import {
-  FIVE_HOUR_WINDOW_SECONDS,
-  SEVEN_DAY_WINDOW_SECONDS,
-  formatAgentRateLimitWindowLabel,
-  formatRateLimitWindowDurationLabel,
+  buildAgentQuotaDisplayWindows,
   type AgentQuotaSummary,
   type QuotaTone,
-  type QuotaWindowSummary,
 } from '@/lib/session-usage';
 
 const RING_RADIUS = 5;
@@ -81,7 +78,7 @@ const styles = stylex.create({
   cardPlan: {
     fontSize: '11px',
     lineHeight: '20px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     flexShrink: 0,
     whiteSpace: 'nowrap',
   },
@@ -122,7 +119,7 @@ const styles = stylex.create({
   fill: {
     height: '100%',
     borderRadius: '999px',
-    backgroundColor: colors.tertiaryLabel,
+    backgroundColor: colors.secondaryLabel,
   },
   fillWarning: {
     backgroundColor: colors.warning,
@@ -134,7 +131,7 @@ const styles = stylex.create({
   reset: {
     fontSize: '10.5px',
     lineHeight: '15px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
   },
   cardFoot: {
     paddingTop: '8px',
@@ -147,7 +144,7 @@ const styles = stylex.create({
     gap: space[2],
     fontSize: '11px',
     lineHeight: '16px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
   cardFootMachine: {
@@ -252,18 +249,11 @@ export function AgentWeeklyQuotaChip({
 }
 
 export function formatCompactCpuRamText(resources: LodyMachinePresenceResources): string {
-  const cpuCores = Math.max(1, Math.round(resources.cc));
-  const cpuPct = Math.round(
-    Math.min(100, Math.max(0, (Math.max(0, resources.cp) / (cpuCores * 100)) * 100))
-  );
-  const ramPct =
-    resources.mt > 0
-      ? Math.round(Math.min(100, Math.max(0, (resources.mu / resources.mt) * 100)))
-      : 0;
-  return `CPU ${cpuPct}% · RAM ${ramPct}%`;
+  const { cpuPct, memPct } = summarizeMachineResources(resources);
+  return `CPU ${cpuPct}% · RAM ${memPct}%`;
 }
 
-function formatResetCountdown(epochSeconds: number, language: string): string {
+export function formatQuotaResetRelativeTime(epochSeconds: number, language: string): string {
   const locale = getDateFnsLocale(language);
   const time = formatDistance(new Date(epochSeconds * 1_000), new Date(getServerNow()), {
     addSuffix: true,
@@ -292,36 +282,7 @@ export function AgentQuotaHoverCard({
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
 
-  const meters: Array<{ key: string; label: string; window: QuotaWindowSummary }> = [];
-  if (summary.fiveHour) {
-    meters.push({
-      key: 'five-hour',
-      label: summary.isGemini
-        ? t('sessions.usage.fiveHourGemini', '5-hour Gemini')
-        : t('sessions.usage.fiveHourLimit', '5-hour limit'),
-      window: summary.fiveHour,
-    });
-  }
-  if (summary.weekly) {
-    meters.push({
-      key: 'weekly',
-      label: summary.isGemini
-        ? t('sessions.usage.weeklyGemini', 'Weekly Gemini')
-        : t('sessions.usage.weeklyLimit', 'Weekly limit'),
-      window: summary.weekly,
-    });
-  }
-  if (meters.length === 0) {
-    for (let index = 0; index < summary.windows.length; index += 1) {
-      const window = summary.windows[index]!;
-      const durationLabel = formatRateLimitWindowDurationLabel(window.windowDurationSeconds, t);
-      meters.push({
-        key: `window-${window.windowDurationSeconds ?? 'unknown'}-${index}`,
-        label: formatAgentRateLimitWindowLabel(window, durationLabel, t),
-        window,
-      });
-    }
-  }
+  const meters = buildAgentQuotaDisplayWindows(summary, t);
 
   const planLabel = summary.planName || (summary.isGemini ? 'Gemini' : null);
   const showFooter = Boolean(machineName || machineResources);
@@ -364,7 +325,7 @@ export function AgentQuotaHoverCard({
             {window.resetsAtEpochSeconds ? (
               <div {...stylex.props(styles.reset)}>
                 {t('machines.rateLimits.resetsAt', 'Resets {{time}}', {
-                  time: formatResetCountdown(window.resetsAtEpochSeconds, language),
+                  time: formatQuotaResetRelativeTime(window.resetsAtEpochSeconds, language),
                 })}
               </div>
             ) : null}
@@ -384,41 +345,4 @@ export function AgentQuotaHoverCard({
       ) : null}
     </div>
   );
-}
-
-export function formatUsageSummaryLine(
-  summary: AgentQuotaSummary | null,
-  t: ReturnType<typeof useTranslation>['t']
-): string | null {
-  if (!summary) return null;
-  const parts: string[] = [];
-  if (summary.fiveHour) {
-    parts.push(
-      t('slashHub.usage.fiveHourShort', '5-hour {{percent}}% used', {
-        percent: Math.round(summary.fiveHour.usedPercent),
-      })
-    );
-  }
-  if (summary.weekly) {
-    parts.push(
-      t('slashHub.usage.weeklyShort', 'Weekly {{percent}}% used', {
-        percent: Math.round(summary.weekly.usedPercent),
-      })
-    );
-  }
-  if (parts.length === 0 && summary.windows[0]) {
-    const first = summary.windows[0];
-    const duration =
-      first.windowDurationSeconds === FIVE_HOUR_WINDOW_SECONDS
-        ? t('sessions.usage.fiveHourShort', '5h')
-        : first.windowDurationSeconds === SEVEN_DAY_WINDOW_SECONDS
-          ? t('sessions.usage.weekly', 'Weekly')
-          : formatRateLimitWindowDurationLabel(first.windowDurationSeconds, t);
-    parts.push(
-      `${duration} ${t('sessions.usage.usedPercent', '{{percent}}% used', {
-        percent: Math.round(first.usedPercent),
-      })}`
-    );
-  }
-  return parts.length > 0 ? parts.join(' · ') : null;
 }

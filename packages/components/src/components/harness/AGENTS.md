@@ -19,7 +19,9 @@ Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also ap
   its own.
 - The device switcher in the pane header is the surface's only machine selection
   (`harness.select`, keyed by `MachineId`). The Sorbet bridge, the Providers rows and
-  the scoped pages all read that selection; never add a second machine picker.
+  every configuration page (Models, Plugins, Permissions, Support) read and write
+  that selected device directly; never add a second machine picker or an "All
+  devices" scope switcher.
 - Sorbet access follows advertised versions: local capabilities serve the local
   daemon; remote access uses the encrypted `Remote` capabilities or
   `sorbetRemoteRpc` with the operation's ordinary capability. Unsupported access
@@ -31,8 +33,8 @@ Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also ap
   the selected machine, read and written over Machine RPC through TanStack Query
   (`queries/sorbet.ts`, [rationale](../../../../../.agents/notes/implemented/architecture/2026-12-18-tanstack-query-machine-rpc.md)).
   Model, effort and autonomy are the Sorbet Provider's `sessionDefaults`; the local
-  harness store (`lody-harness-v1`) keeps only local UI preferences (selection,
-  profile defaults/overrides and setup progress), never remote RPC snapshots. Every
+  harness store (`lody-harness-v1`) keeps only local UI preferences (selection and
+  per-device setup progress), never remote RPC snapshots. Every
   visible control must either change what a conversation runs with or be disabled
   and labelled as unsupported; never add one that only writes local state. See
   [session defaults](../settings/README.md#session-defaults).

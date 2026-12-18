@@ -1,7 +1,6 @@
 /*
- * The harness after setup: an overview plus one page per area. Editing scope
- * is explicit — the shared profile, or the device selected in the navigation —
- * so multi-device inheritance is something you can see, not guess.
+ * The harness after setup: one page per area, all scoped to the device
+ * selected in the pane header's device switcher.
  *
  * The settings pane owns the page title and the close affordance; this surface
  * lives in the pane's body and keeps its own navigation, so the device the
@@ -49,19 +48,15 @@ import {
   Row,
   Spinner,
   Switch,
-  Segmented,
   SelectionIndicator,
   StatusDot,
   soft,
   useSlidingSelection,
 } from './primitives';
 import { parts } from './parts';
-import { useSessionDefaults } from './session-defaults';
 import { useHarnessMachine } from './sorbet';
 import { harness } from './store';
 import { settingsStyles } from './settings.styles';
-
-import type { Scope } from './store';
 
 export type HarnessPage =
   | 'devices'
@@ -76,9 +71,6 @@ export interface NavItem {
   label: string;
   icon: LucideIcon;
 }
-
-/** Pages whose values differ per device (Models, Plugins MCP defaults, Permissions). */
-const SCOPED = new Set(['models', 'plugins', 'permissions']);
 
 /**
  * The pairing/empty and setup states a harness page can be in. `settings` is
@@ -103,8 +95,6 @@ export function Settings({
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const { device, devices } = useActiveDevice();
-  const [scopeKind, setScopeKind] = useState<'profile' | 'device'>('profile');
-  const scope: Scope = scopeKind === 'device' && device ? { device: device.id } : 'profile';
   const tabs = useSlidingSelection(page);
 
   const navItems: NavItem[] = [
@@ -155,33 +145,6 @@ export function Settings({
           </NoticeBanner>
         ) : null}
 
-        {SCOPED.has(page) && device && stage === 'settings' ? (
-          <div {...stylex.props(settingsStyles.scope)}>
-            <div {...stylex.props(settingsStyles.scopeInner)}>
-              <span {...stylex.props(settingsStyles.scopeLabel)}>
-                {t('harness.scope.editing', 'Editing')}
-              </span>
-              <Segmented
-                size="sm"
-                label={t('harness.scope.ariaLabel', 'Editing scope')}
-                value={scopeKind}
-                onChange={setScopeKind}
-                options={[
-                  { id: 'profile', label: t('harness.scope.allDevices', 'All devices') },
-                  {
-                    id: 'device',
-                    label: (
-                      <>
-                        <DeviceGlyph kind={device.kind} size={13} /> {device.name}
-                      </>
-                    ),
-                  },
-                ]}
-              />
-            </div>
-          </div>
-        ) : null}
-
         <motion.div
           key={page}
           initial={reducedMotion ? false : { opacity: 0, y: 4 }}
@@ -210,7 +173,7 @@ export function Settings({
                 'Default models and reasoning depth new conversations start with.'
               )}
             >
-              <ModelsPanel scope={scope} />
+              <ModelsPanel />
             </Section>
           ) : page === 'plugins' ? (
             <Section
@@ -220,7 +183,7 @@ export function Settings({
                 'MCP servers and built-in capabilities new conversations start with.'
               )}
             >
-              <PluginsPanel scope={scope} />
+              <PluginsPanel />
             </Section>
           ) : page === 'support' ? (
             <SupportPanel key={device?.id} />
@@ -232,7 +195,7 @@ export function Settings({
                 'How much Lody Agent can do on its own, and the boundaries of its sandbox.'
               )}
             >
-              <PermissionsPanel scope={scope} />
+              <PermissionsPanel />
             </Section>
           ) : null}
         </motion.div>
@@ -365,16 +328,12 @@ function NavRows({
 
 function Devices() {
   const { t } = useTranslation();
-  const defaults = useSessionDefaults('profile');
   const { devices, machines, activeDevice, select, isLoading } = useHarnessDevices();
 
   return (
     <Section
       title={t('harness.nav.devices', 'Devices')}
-      hint={t(
-        'harness.devices.hint',
-        'Every machine running Lody Agent in this workspace. Each inherits your defaults unless overridden.'
-      )}
+      hint={t('harness.devices.hint', 'Every machine running Lody Agent in this workspace.')}
     >
       <div {...stylex.props(settingsStyles.devices)}>
         <AnimatePresence initial={false}>
@@ -393,7 +352,6 @@ function Devices() {
               device={device}
               machine={machines.get(device.id as MachineId)}
               active={device.id === activeDevice}
-              overrides={defaults.overridesFor(device.id)}
               onSelect={() => select(device.id as MachineId)}
             />
           ))}
@@ -407,13 +365,11 @@ function DeviceCard({
   device,
   machine,
   active,
-  overrides,
   onSelect,
 }: {
   device: Device;
   machine: MachineViewMeta | undefined;
   active: boolean;
-  overrides: number;
   onSelect: () => void;
 }) {
   const { t } = useTranslation();
@@ -455,16 +411,6 @@ function DeviceCard({
         ? t('harness.devices.offline', 'Offline')
         : t('harness.devices.unknown', 'Status unknown');
 
-  const configSummary = overrides
-    ? overrides > 1
-      ? t('harness.devices.configOverridesMany', 'Default + {{count}} overrides', {
-          count: overrides,
-        })
-      : t('harness.devices.configOverridesOne', 'Default + {{count}} override', {
-          count: overrides,
-        })
-    : t('harness.devices.configProfile', 'Default profile');
-
   const rename = async (name: string) => {
     setEditing(false);
     const trimmed = name.trim();
@@ -485,7 +431,7 @@ function DeviceCard({
     setPending(true);
     try {
       await actions.deleteMachine(machine!);
-      // The row disappears with the doc; drop its overrides and selection.
+      // The row disappears with the doc; drop its setup progress and selection.
       harness.forgetDevice(device.id);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -590,12 +536,6 @@ function DeviceCard({
           <dd {...stylex.props(settingsStyles.deviceFactValue)}>
             {device.version ? `v${device.version}` : '—'}
           </dd>
-        </div>
-        <div {...stylex.props(settingsStyles.deviceFact)}>
-          <dt {...stylex.props(settingsStyles.deviceFactLabel)}>
-            {t('harness.devices.config', 'Configuration')}
-          </dt>
-          <dd {...stylex.props(settingsStyles.deviceFactValue)}>{configSummary}</dd>
         </div>
       </dl>
       {error ? <p {...stylex.props(settingsStyles.deviceFootText)}>{error}</p> : null}

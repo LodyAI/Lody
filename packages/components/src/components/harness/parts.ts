@@ -10,7 +10,7 @@ const hxBreathe = stylex.keyframes({
  * What every harness view draws, ported rule for rule from the design source
  * (`~/dev/ui/app/features/harness/harness.css`): the panel column, a card of
  * ruled rows, a provider record, a tag, a dot, a provider's mark, the segmented
- * track, the override pill and the inline empty state.
+ * track and the inline empty state.
  *
  * Two of the source sheet's mechanisms do not survive the move to StyleX, and
  * the difference is stated here rather than hidden:
@@ -214,29 +214,6 @@ export const parts = stylex.create({
     borderRadius: '7px',
     backgroundColor: hx.sunken,
     boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
-  },
-
-  /** A value this device sets differently from the profile, and its reset. */
-  override: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: '6px',
-    height: '19px',
-    padding: '0 3px 0 7px',
-    borderRadius: '999px',
-    fontSize: '11px',
-    fontWeight: 520,
-    color: hx.accent,
-    backgroundColor: hx.accentSoft,
-  },
-  overrideReset: {
-    height: '15px',
-    padding: '0 6px',
-    borderRadius: '999px',
-    fontSize: '10.5px',
-    color: hx.accent,
-    backgroundColor: hx.panel,
-    boxShadow: `0 0 0 1px color-mix(in srgb, ${hx.accent} 30%, transparent)`,
   },
 
   /** A standing fact about the thing beside it. */

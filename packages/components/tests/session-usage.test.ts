@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { CODEX_SPARK_LIMIT_ID, getRateLimitEntryKey, type AgentConfigId } from '@lody/shared';
 
 import {
+  buildAgentQuotaDisplayWindows,
   canShowSubscriptionRateLimits,
   formatRateLimitWindowShortLabel,
+  formatUsageSummaryLine,
   getAgentRateLimitWindows,
   getContextWindowUsageData,
   getQuotaUsedTone,
@@ -274,5 +276,21 @@ describe('session usage', () => {
     });
     expect(weeklyOnlySummary?.fiveHour).toBeNull();
     expect(weeklyOnlySummary?.weekly).toMatchObject({ usedPercent: 92, tone: 'critical' });
+
+    const passthroughT = ((_key: string, defaultOrOpts?: string | Record<string, unknown>, maybeOpts?: Record<string, unknown>) => {
+      const template = typeof defaultOrOpts === 'string' ? defaultOrOpts : _key;
+      const opts = typeof defaultOrOpts === 'object' ? defaultOrOpts : maybeOpts;
+      return template.replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts?.[k] ?? ''));
+    }) as unknown as import('i18next').TFunction;
+
+    expect(buildAgentQuotaDisplayWindows(weeklyOnlySummary!, passthroughT).map((w) => w.key)).toEqual([
+      'weekly',
+    ]);
+    expect(buildAgentQuotaDisplayWindows(geminiSummary!, passthroughT).map((w) => w.label)).toEqual([
+      '5-hour Gemini',
+      'Weekly Gemini',
+    ]);
+    expect(formatUsageSummaryLine(codexSummary, passthroughT)).toBe('5-hour 72% used · Weekly 86% used');
+    expect(formatUsageSummaryLine(weeklyOnlySummary, passthroughT)).toBe('Weekly 92% used');
   });
 });

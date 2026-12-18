@@ -59,11 +59,19 @@ import {
   resolveAgentQuotaSummary,
 } from '@/lib/session-usage';
 import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
   buildSlashHubAgentOptions,
   buildSlashHubRoleItems,
   buildSlashHubRunConfigParts,
 } from '@/components/mentions/slash-hub-controller-helpers';
-import type { SlashHubController } from '@/components/mentions/slash-hub-types';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
@@ -899,6 +907,8 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  slashHubSessionActions?: SlashHubSessionActions;
+  slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -923,6 +933,8 @@ export type SessionChatInputAreaHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   setInputText: (text: string) => void;
   focusInput: () => void;
+  canOpenSlashHub: () => boolean;
+  openSlashHub: () => boolean;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -1018,6 +1030,8 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      slashHubSessionActions,
+      slashHubCloudMachine,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -1378,6 +1392,9 @@ export const SessionChatInputArea = memo(
         if (!arePersistedMentionRangesEqual(getSessionMentionRanges(session.id), next)) {
           setSessionMentionRanges(session.id, next);
           setDraftMentionRevision((revision) => revision + 1);
+        }
+        if (next.length === 0) {
+          setPersistedMentionRanges((current) => (current.length === 0 ? current : []));
         }
       },
       [session.id, submissionPending]
@@ -2410,6 +2427,8 @@ export const SessionChatInputArea = memo(
         focusInput: () => {
           textareaRef.current?.focus();
         },
+        canOpenSlashHub: () => canOpenDesktopSlashHubForElement(textareaRef.current),
+        openSlashHub: () => openDesktopSlashHubForElement(textareaRef.current),
         addCommentReference,
         toggleCommentReference,
         addVisualAnnotationReference,
@@ -3610,12 +3629,15 @@ export const SessionChatInputArea = memo(
           },
         },
         mcp,
+        sessionActions: slashHubSessionActions,
+        cloudMachine: slashHubCloudMachine,
         onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
-        onSchedule:
+        schedule:
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
-            ? scheduled.openPicker
+            ? scheduled.disabledReason
+              ? { status: 'unavailable', reason: scheduled.disabledReason }
+              : { status: 'available', onRun: scheduled.openPicker }
             : undefined,
-        scheduleDisabledReason: scheduled.disabledReason,
         captureUndoSnapshot,
       };
     }, [
@@ -3655,6 +3677,8 @@ export const SessionChatInputArea = memo(
       session.machineId,
       sessionMachineMetaMap,
       sessionOnlineMachineResources,
+      slashHubCloudMachine,
+      slashHubSessionActions,
       submissionPending,
       t,
     ]);

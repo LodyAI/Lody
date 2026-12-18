@@ -28,6 +28,7 @@ import {
 } from '@lody/shared';
 import type { AutoDeliverMergeMethod, AutoDeliverOptions } from '@lody/shared/automations';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
+import type { SessionInfoBarAutoDeliveryDisabledReason } from './session-info-action-state';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeRadius } from '../../style/theme-scale.stylex';
 import {
@@ -593,6 +594,27 @@ function AutoDeliveryDialogBody(props: AutoDeliveryDialogBodyProps) {
       </Dialog.Footer>
     </Dialog.Content>
   );
+}
+
+export function formatAutoDeliveryDisabledReason(
+  reason: SessionInfoBarAutoDeliveryDisabledReason | null | undefined,
+  t: TFunction
+): string | undefined {
+  switch (reason) {
+    case 'encrypted-workspace':
+      return t(
+        'sessions.autoDelivery.encryptedUnavailable',
+        'Encrypted workspaces do not observe pull requests yet.'
+      );
+    case 'machine-unreachable':
+      return t(
+        'sessions.autoDelivery.machineUnreachable',
+        'Connect to the machine running this conversation to change Auto delivery.'
+      );
+    case null:
+    case undefined:
+      return undefined;
+  }
 }
 
 /** Opened from the Info Bar More menu: checks PR linkage, edits options, or turns off an active delivery. */

@@ -174,6 +174,10 @@ import {
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
+  buildSlashHubCloudMachinePower,
+  useCloudMachinePowerActions,
+} from '@/hooks/use-cloud-machine-power';
+import {
   buildDesktopMachineOptions,
   buildMobileProjectMachines,
   formatCloudMachineDisplayStateLabel,
@@ -578,6 +582,10 @@ import {
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
+import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
 import {
   buildMachineAgentQuotaSummaryText,
   buildSlashHubAgentOptions,
@@ -1630,6 +1638,19 @@ function WorkspaceChatLanding({
       el.focus();
     },
   });
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => canOpenDesktopSlashHubForElement(promptTextareaRef.current),
+      run: () => {
+        openDesktopSlashHubForElement(promptTextareaRef.current);
+      },
+    },
+    !isMobile && !isEmbedded
+  );
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
   const firePaywallShownOnce = useFireOncePerKey();
@@ -5200,6 +5221,33 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const cloudMachinePowerActions = useCloudMachinePowerActions();
+  const slashHubCloudMachine = useMemo(
+    () =>
+      buildSlashHubCloudMachinePower({
+        machineId: desktopSelectedMachineId,
+        machineName: desktopSelectedMachineLabel,
+        cloudMachine: desktopSelectedCloudMachine,
+        isRealOnline: desktopSelectedMachineId
+          ? realOnlineMachineIds.has(desktopSelectedMachineId)
+          : false,
+        isWaking: desktopSelectedMachineId
+          ? wakingCloudMachineIds.has(desktopSelectedMachineId)
+          : false,
+        workspaceRole,
+        powerActions: cloudMachinePowerActions,
+      }),
+    [
+      cloudMachinePowerActions,
+      desktopSelectedCloudMachine,
+      desktopSelectedMachineId,
+      desktopSelectedMachineLabel,
+      realOnlineMachineIds,
+      wakingCloudMachineIds,
+      workspaceRole,
+    ]
+  );
+
   const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
     if (isMobile) return undefined;
 
@@ -5401,6 +5449,7 @@ function WorkspaceChatLanding({
       currentMachineResources: desktopSelectedMachineId
         ? (onlineMachineResources.get(desktopSelectedMachineId) ?? null)
         : null,
+      cloudMachine: slashHubCloudMachine,
       machines: {
         options: machineOptions,
         onSelect: handleMachineChange,
@@ -5540,6 +5589,7 @@ function WorkspaceChatLanding({
     setSelectedAgent,
     setSelectedModeId,
     setSelectedModelName,
+    slashHubCloudMachine,
     submitting,
     t,
     updateLandingRunConfigDraft,

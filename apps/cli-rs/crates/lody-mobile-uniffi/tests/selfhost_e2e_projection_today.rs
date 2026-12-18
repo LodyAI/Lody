@@ -1178,24 +1178,42 @@ fn check_bug1_status_view(
     )
     .map_err(|e| format!("move pinned s2 before s1 failed: {e}"))?;
 
+    // `statusViewCommand` returns after the local commit and uploads in the background,
+    // and the pin and its order key arrive in two commits (`setPinned`, then `move`):
+    // poll the peer until both have arrived instead of reading after a single sync.
     let s2_doc = format!("session-{s2}");
-    let meta_snap = rt.block_on(async {
-        drop(
+    let s2_field = |fields: &std::collections::BTreeMap<String, _>, key: &str| {
+        fields
+            .get(key)
+            .and_then(|v| wire_to_json(&WireValue(Clone::clone(v))))
+    };
+    let mut s2_fields = Default::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let meta_snap = rt.block_on(async {
+            drop(
+                peer_ns
+                    .sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+                    .await,
+            );
             peer_ns
-                .sync_rooms(vec![RoomKey::meta()], Some("default"), true)
-                .await,
-        );
-        peer_ns
-            .meta()
-            .read(ReadMode::LocalOnly)
-            .await
-            .map_err(|e| format!("read meta s2: {e}"))
-    })?;
-    let s2_fields = meta_snap
-        .docs
-        .get(&s2_doc)
-        .map(|d| d.meta.clone())
-        .unwrap_or_default();
+                .meta()
+                .read(ReadMode::LocalOnly)
+                .await
+                .map_err(|e| format!("read meta s2: {e}"))
+        })?;
+        s2_fields = meta_snap
+            .docs
+            .get(&s2_doc)
+            .map(|d| d.meta.clone())
+            .unwrap_or_default();
+        if s2_field(&s2_fields, "isPinned") == Some(json!(true))
+            && s2_field(&s2_fields, "pinOrderKey").is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
     if s2_fields
         .get("isPinned")
         .and_then(|v| wire_to_json(&WireValue(v.clone())))
@@ -1291,6 +1309,7 @@ fn check_bug1_status_view(
     .map_err(|e| format!("settle s2 failed: {e}"))?;
 
     let mut cat_settled = Value::Null;
+    let settle_started = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let cat = read_catalog(events);
@@ -1323,7 +1342,12 @@ fn check_bug1_status_view(
         .is_some_and(|arr| arr.iter().any(|r| r["id"] == s2));
     if !in_settled {
         sub_errors.push(format!(
-            "settled session {s2} missing from statusView.mine.settled: {}",
+            "settled session {s2} missing from statusView.mine.settled after {:?}; session row {}; statusView.mine {}",
+            settle_started.elapsed(),
+            cat_settled["sessions"]
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["id"] == s2))
+                .unwrap_or(&Value::Null),
             cat_settled["statusView"]["mine"]
         ));
     }

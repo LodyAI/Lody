@@ -459,9 +459,8 @@ describe('an unreadable machine store', () => {
     expect(add?.hasAttribute('disabled')).toBe(true);
   });
 
-  it('drops an explicit profile model pick when the endpoint that served it is removed', async () => {
+  it('deletes a custom endpoint through the machine provider RPC', async () => {
     getDefaultStore().set(localMachineIdAtom, machineId);
-    harness.setProfileDefault('mainModel', 'gateway/meridian');
     const deleted: string[] = [];
     getDefaultStore().set(activeWorkspaceRuntimeAtom, {
       ...runtime,
@@ -480,13 +479,10 @@ describe('an unreadable machine store', () => {
     await renderAction('delete', (actions) => actions.deleteEndpoint('gateway'));
 
     expect(deleted).toEqual(['gateway']);
-    expect(getHarness().profile.mainModel).toBe('');
-    expect(getHarness().profileKeys ?? []).not.toContain('mainModel');
   });
 
-  it('keeps an explicit profile model pick when the Provider is only disconnected', async () => {
+  it('disconnects a provider through the machine credentials RPC', async () => {
     getDefaultStore().set(localMachineIdAtom, machineId);
-    harness.setProfileDefault('mainModel', 'anthropic/claude-sonnet');
     const loggedOut: string[] = [];
     getDefaultStore().set(activeWorkspaceRuntimeAtom, {
       ...runtime,
@@ -505,14 +501,12 @@ describe('an unreadable machine store', () => {
     await renderAction('disconnect', (actions) => actions.disconnect('anthropic'));
 
     expect(loggedOut).toEqual(['anthropic']);
-    expect(getHarness().profile.mainModel).toBe('anthropic/claude-sonnet');
-    expect(getHarness().profileKeys).toContain('mainModel');
   });
 
   it('does not ask for a provider before a model list it could not read', async () => {
     await render(
       <SorbetBridge>
-        <ModelsPanel scope="profile" />
+        <ModelsPanel />
       </SorbetBridge>
     );
 
@@ -1762,7 +1756,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           <Provider store={store}>
             <SorbetBridge>
               <SorbetProbe out={observed} />
-              <PermissionsPanel scope="profile" />
+              <PermissionsPanel />
             </SorbetBridge>
           </Provider>
         </QueryClientProvider>
@@ -2058,7 +2052,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           <Provider store={store}>
             <SorbetBridge>
               <SorbetProbe out={observed} />
-              <PermissionsPanel scope="profile" />
+              <PermissionsPanel />
             </SorbetBridge>
           </Provider>
         </QueryClientProvider>
@@ -2155,7 +2149,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           <Provider store={store}>
             <SorbetBridge>
               <SorbetProbe out={observed} />
-              <PermissionsPanel scope="profile" />
+              <PermissionsPanel />
             </SorbetBridge>
           </Provider>
         </QueryClientProvider>
@@ -2223,7 +2217,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           <Provider store={store}>
             <SorbetBridge>
               <SorbetProbe out={observed} />
-              <PermissionsPanel scope="profile" />
+              <PermissionsPanel />
             </SorbetBridge>
           </Provider>
         </QueryClientProvider>

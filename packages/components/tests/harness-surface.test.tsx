@@ -277,7 +277,11 @@ vi.mock('../src/components/harness/machines', async (importOriginal) => ({
     isLoading: false,
   }),
 }));
-const mcp = vi.hoisted(() => ({ servers: [] as WorkspaceMcpServerMeta[] }));
+const mcp = vi.hoisted(() => ({
+  servers: [] as WorkspaceMcpServerMeta[],
+  machineDefaults: new Map<string, Set<string>>(),
+  lastMachineId: null as string | null,
+}));
 vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalog: () => ({ servers: mcp.servers, synced: true }),
   useWorkspaceMcpCatalogActions: () => ({
@@ -286,6 +290,34 @@ vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
     },
     remove: async () => {},
   }),
+}));
+vi.mock('../src/hooks/use-scoped-mcp-defaults', () => ({
+  useScopedMcpDefaults: (servers: readonly WorkspaceMcpServerMeta[], machineId: string | null) => {
+    mcp.lastMachineId = machineId;
+    const key = machineId ?? '__workspace__';
+    const current = mcp.machineDefaults.get(key);
+    const effective =
+      current !== undefined
+        ? [...current]
+        : servers.filter((server) => server.enabledByDefault === true).map((server) => server.id);
+    const effectiveSet = new Set(effective);
+    return {
+      machine: machineId ? deviceRows.rows.find((row) => row.id === machineId) : undefined,
+      status: 'ready' as const,
+      management: { kind: 'manage' as const },
+      canManage: true,
+      saving: false,
+      effectiveDefaultIds: effective,
+      isDefaultEnabled: (id: string) => effectiveSet.has(id),
+      setServerDefault: async (server: WorkspaceMcpServerMeta, enabled: boolean) => {
+        const next = new Set(effectiveSet);
+        if (enabled) next.add(server.id);
+        else next.delete(server.id);
+        mcp.machineDefaults.set(key, next);
+      },
+      syncMachineDefaultForServer: async () => {},
+    };
+  },
 }));
 
 const lodyAgent = (machineId: string): AgentConfigMeta =>
@@ -358,7 +390,7 @@ describe('harness models page', () => {
 
   const render = () =>
     act(async () => {
-      root.render(<ModelsPanel scope="profile" />);
+      root.render(<ModelsPanel />);
     });
 
   it('draws the Models page from the probe, not the catalogue', async () => {
@@ -464,7 +496,7 @@ describe('harness models page', () => {
     expect(defaultsOn('machine-a')?.configOptionValues).toEqual({ model: 'gateway/kimi-k2' });
   });
 
-  it('makes the picked model and effort what new conversations start with on every device', async () => {
+  it('makes the picked model and effort what new conversations start with on the selected device only', async () => {
     withCapabilities({
       status: 'ready',
       capability: sorbetEntry({}),
@@ -518,15 +550,14 @@ describe('harness models page', () => {
       ).click();
     });
 
-    for (const machineId of ['machine-a', 'machine-b']) {
-      expect(defaultsOn(machineId)).toEqual({
-        configOptionValues: { model: 'gateway/meridian-2' },
-        modelConfigOptionValues: {
-          'gateway/meridian-2': { thought_level: 'high' },
-        },
-      });
-    }
-    expect(new Set(reprobed)).toEqual(new Set(['machine-a', 'machine-b']));
+    expect(defaultsOn('machine-a')).toEqual({
+      configOptionValues: { model: 'gateway/meridian-2' },
+      modelConfigOptionValues: {
+        'gateway/meridian-2': { thought_level: 'high' },
+      },
+    });
+    expect(defaultsOn('machine-b')).toBeUndefined();
+    expect(reprobed).toEqual(['machine-a', 'machine-a']);
   });
 
   it('disables the subagent model picker on machines without host settings', async () => {
@@ -909,6 +940,8 @@ describe('harness permissions and plugins pages', () => {
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
     agentStore.refused.clear();
+    mcp.machineDefaults.clear();
+    mcp.lastMachineId = null;
     deviceRows.rows.length = 1;
     capabilities.current = {
       status: 'ready',
@@ -948,9 +981,9 @@ describe('harness permissions and plugins pages', () => {
       el.textContent?.includes(title)
     ) as HTMLButtonElement;
 
-  it('sets one device to full access without touching the others', async () => {
+  it('sets the selected device to full access without touching the others', async () => {
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
     expect(card('Full access').disabled).toBe(false);
@@ -978,7 +1011,7 @@ describe('harness permissions and plugins pages', () => {
     agentStore.refused.set('machine-a', 'unavailable');
     try {
       await act(async () => {
-        root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+        root.render(<PermissionsPanel />);
       });
       expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
 
@@ -1001,36 +1034,22 @@ describe('harness permissions and plugins pages', () => {
     }
   });
 
-  it('names the device and the reason when a profile write misses one machine', async () => {
-    deviceRows.rows.push({
-      id: 'machine-b',
-      name: 'Travel Mac',
-      kind: 'laptop',
-      status: 'offline',
-      os: 'macOS',
-      host: 'Travel.local',
-      version: '0.76.0',
-    });
-    agentStore.refused.set('machine-b', 'unavailable');
+  it('names the selected device and the reason when a write fails and retries it', async () => {
+    agentStore.refused.set('machine-a', 'unavailable');
     await act(async () => {
-      root.render(<PermissionsPanel scope="profile" />);
+      root.render(<PermissionsPanel />);
     });
 
     await act(async () => {
       card('Full access').click();
     });
 
-    // The machine that answered keeps the setting; the notice names the one that did
-    // not and why, instead of a device count the reader cannot act on.
-    expect(defaultsOn('machine-a')).toEqual({
-      configOptionValues: { permission_mode: 'agent-full-access' },
-    });
+    expect(defaultsOn('machine-a')).toBeUndefined();
     expect(defaultsOn('machine-b')).toBeUndefined();
-    expect(container.textContent).toContain('Saved everywhere except Travel Mac.');
+    expect(container.textContent).toContain('Could not save this setting on MyMac.');
     expect(container.textContent).toContain('The machine did not answer.');
-    expect(reprobed).toEqual(['machine-a']);
+    expect(reprobed).toEqual([]);
 
-    // Retry reaches the device that missed it, not the one that already saved.
     agentStore.refused.clear();
     const retry = [...container.querySelectorAll('button')].find(
       (button) => button.textContent === 'Retry'
@@ -1038,11 +1057,12 @@ describe('harness permissions and plugins pages', () => {
     await act(async () => {
       retry.click();
     });
-    expect(defaultsOn('machine-b')).toEqual({
+    expect(defaultsOn('machine-a')).toEqual({
       configOptionValues: { permission_mode: 'agent-full-access' },
     });
-    expect(reprobed).toEqual(['machine-a', 'machine-b']);
-    expect(container.textContent).not.toContain('Saved everywhere except');
+    expect(defaultsOn('machine-b')).toBeUndefined();
+    expect(reprobed).toEqual(['machine-a']);
+    expect(container.textContent).not.toContain('Could not save this setting on MyMac.');
   });
 
   it('still reads the internal full-access name runtimes before the rename stored', async () => {
@@ -1055,7 +1075,7 @@ describe('harness permissions and plugins pages', () => {
       ...configs().slice(1),
     ]);
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
   });
@@ -1079,7 +1099,7 @@ describe('harness permissions and plugins pages', () => {
       }),
     };
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Automatic review').disabled).toBe(true);
     expect(card('Full access').disabled).toBe(false);
@@ -1090,7 +1110,7 @@ describe('harness permissions and plugins pages', () => {
 
   it('does not show the sandbox-unavailable notice when all modes are offered or under an ask-only ceiling', async () => {
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(container.textContent).not.toContain('Sandbox unavailable');
 
@@ -1109,7 +1129,7 @@ describe('harness permissions and plugins pages', () => {
       }),
     };
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Automatic review').disabled).toBe(true);
     expect(card('Full access').disabled).toBe(true);
@@ -1117,7 +1137,7 @@ describe('harness permissions and plugins pages', () => {
     expect(container.textContent).toContain('Not offered by this device’s agent.');
   });
 
-  it('attaches a workspace MCP server to new conversations by default', async () => {
+  it('attaches a workspace MCP server to new conversations on the selected device', async () => {
     mcp.servers = [
       {
         id: 'github' as WorkspaceMcpServerMeta['id'],
@@ -1132,13 +1152,26 @@ describe('harness permissions and plugins pages', () => {
     await act(async () => {
       root.render(<PluginsPanel />);
     });
+    expect(mcp.lastMachineId).toBe('machine-a');
+    expect(container.textContent).toContain('Attached to new conversations · MyMac');
     expect(container.textContent).toContain('Issues and pull requests');
     expect(container.textContent).not.toContain('Repo map');
 
     await act(async () => {
       (container.querySelector('[aria-label="Attach GitHub by default"]') as HTMLElement).click();
     });
-    expect(mcp.servers[0]?.enabledByDefault).toBe(true);
+    expect(mcp.machineDefaults.get('machine-a')?.has('github')).toBe(true);
+    expect(mcp.servers[0]?.enabledByDefault).toBe(false);
+  });
+
+  it('does not render an All devices scope switcher on models, plugins, or permissions tabs', async () => {
+    for (const page of ['models', 'plugins', 'permissions'] as const) {
+      await act(async () => {
+        root.render(<Settings stage="settings" page={page} onPage={() => {}} />);
+      });
+      expect(container.textContent).not.toContain('All devices');
+      expect(container.querySelector('[aria-label="Editing scope"]')).toBeNull();
+    }
   });
 
   it('localizes the Settings navigation and Providers surface in Chinese without leaking Sorbet codenames', async () => {
@@ -1164,9 +1197,7 @@ describe('harness permissions and plugins pages', () => {
     });
 
     await act(async () => {
-      root.render(
-        <Settings stage="settings" page="providers" onPage={() => {}} onPair={() => {}} />
-      );
+      root.render(<Settings stage="settings" page="providers" onPage={() => {}} />);
     });
 
     const text = container.textContent ?? '';
@@ -1213,6 +1244,8 @@ describe('harness permissions and plugins pages', () => {
       modelsTab?.click();
     });
     expect(dialog?.textContent).toContain('主模型');
+    expect(dialog?.textContent).not.toContain('所有设备');
+    expect(dialog?.textContent).not.toContain('作用范围');
     expect(window.localStorage.getItem('lody-harness-v1')).toBeNull();
 
     const configureButton = Array.from(dialog?.querySelectorAll('button') ?? []).find(
@@ -1248,7 +1281,7 @@ describe('harness permissions and plugins pages', () => {
     );
 
     await act(async () => {
-      root.render(<PermissionsPanel scope="profile" />);
+      root.render(<PermissionsPanel />);
     });
 
     const text = container.textContent ?? '';
