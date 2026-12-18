@@ -28,7 +28,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         reply: [
           "It's the alphabetical split. `src/billing/*.integration.test.ts` sorts right into the second quartile of your file list, so shard 2 gets almost every heavy Postgres test while the other shards run unit specs.",
           '',
-          'Two quick ways to break that cluster up without rewriting tests:',
+          'Looking closely, a few things stand out ways to break that cluster up without rewriting tests:',
           '1. Split unit and integration into separate matrix jobs so Vitest shards each pool evenly.',
           '2. Or feed Vitest a timing-balanced file list from your JUnit XML artifacts using LPT bin packing.',
           '',
@@ -85,7 +85,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Samir Patel',
         user: "Won't PR branches miss the cache if we key the JUnit timings on `github.ref_name`?",
         reply: [
-          'Yes — PR branches would fall back to cold weights every time. Key the cache on `junit-timings-${{ github.sha }}` with `restore-keys: junit-timings-` on `main` only, and read with `restore-keys: junit-timings-` on pull requests so PRs inherit the latest `main` timings without poisoning the cache.',
+          'Correct, PR branches would fall back to cold weights every time. Key the cache on `junit-timings-${{ github.sha }}` with `restore-keys: junit-timings-` on `main` only, and read with `restore-keys: junit-timings-` on pull requests so PRs inherit the latest `main` timings without poisoning the cache.',
         ].join('\n'),
       },
       {
@@ -144,7 +144,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "That's way cleaner. What if the archive is actually rejected (`Invalid`), should we automatically fetch `notarytool log` before failing the CI step?",
         reply: [
-          'Definitely — otherwise you have to SSH in or dig out the submission UUID manually. Add a branch on `Invalid` before `exit 1`:',
+          'Definitely, otherwise you have to SSH in or dig out the submission UUID manually. Add a branch on `Invalid` before `exit 1`:',
           '',
           '```bash',
           'if [ "$status" = "Invalid" ]; then',
@@ -201,7 +201,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           'RUN corepack enable',
           'COPY . .',
           'RUN pnpm install --frozen-lockfile',
-          'RUN pnpm --filter relay-web build',
+          'RUN pnpm --filter @relay/web build',
           '```',
           '',
           '```yaml',
@@ -216,18 +216,18 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           "You've got both issues there:",
           '',
           '1. `COPY . .` copies every modified `.tsx` file before `pnpm install`, busting the install layer on every commit.',
-          '2. `mode=min` drops intermediate `builder` layers if you have a runtime stage below it — switch to `mode=max` and add a BuildKit cache mount for the pnpm store.',
+          '2. `mode=min` drops intermediate `builder` layers if you have a runtime stage below it, switch to `mode=max` and add a BuildKit cache mount for the pnpm store.',
           '',
           '```dockerfile',
           'FROM node:22-slim AS builder',
           'WORKDIR /app',
           'RUN corepack enable',
           'COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./',
-          'COPY apps/web/package.json apps/web/package.json',
+          'COPY src/package.json src/package.json',
           'RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \\',
           '    pnpm install --frozen-lockfile',
           'COPY . .',
-          'RUN pnpm --filter relay-web build',
+          'RUN pnpm --filter @relay/web build',
           '```',
           '',
           'And set `cache-to: type=gha,mode=max` in the workflow.',
@@ -258,7 +258,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Pinned `10.20.0` and the lockfile error went away. Cache hits are working on `amd64`, didn't realize `mode=min` was throwing away the builder layers.",
         reply: [
-          'Yeah, `mode=min` catches a lot of multi-stage builds off guard because it looks like `cache-to` succeeded in the logs. Watch the GitHub Actions 10 GB cache cap if you publish multiple tags — adding `scope=web-${{ matrix.arch }}` prevents `amd64` and `arm64` from evicting each other.',
+          'Yeah, `mode=min` catches a lot of multi-stage builds off guard because it looks like `cache-to` succeeded in the logs. Watch the GitHub Actions 10 GB cache cap if you publish multiple tags, adding `scope=web-${{ matrix.arch }}` prevents `amd64` and `arm64` from evicting each other.',
         ].join('\n'),
       },
       {
@@ -274,7 +274,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Yep, it was QEMU. I'll split the matrix into native `ubuntu-latest` + `ubuntu-24.04-arm` and merge manifests at the end with `docker buildx imagetools create`.",
         reply: [
-          'Sounds right — pushing per-arch images by digest (`push-by-digest: true`) and stitching them in a tiny `merge` job avoids both QEMU and duplicate `pnpm install` work.',
+          'Sounds right, pushing per-arch images by digest (`push-by-digest: true`) and stitching them in a tiny `merge` job avoids both QEMU and duplicate `pnpm install` work.',
         ].join('\n'),
       },
     ],
@@ -291,7 +291,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
         user: [
-          'Staging deploy job has been sitting on `scripts/migrate.ts` for 6 minutes at `043_webhook_endpoints_backoff.sql`. RDS CPU is near 0% — any quick query to see what is blocking the `ALTER TABLE`?',
+          'Staging deploy job has been sitting on `scripts/migrate.ts` for 6 minutes at `043_webhook_endpoints_backoff.sql`. RDS CPU is near 0%, any quick query to see what is blocking the `ALTER TABLE`?',
         ].join('\n'),
         reply: [
           'Run this against staging Postgres to list any `waiting` DDL queries and the PID holding the conflicting lock:',
@@ -335,7 +335,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           'steps:',
           '  - uses: aws-actions/configure-aws-credentials@v4',
           '    with:',
-          '      role-to-assume: arn:aws:iam::123456789012:role/relay-gha-deploy-prod',
+          '      role-to-assume: arn:aws:iam::482910374615:role/relay-gha-deploy-prod',
           '      aws-region: us-east-1',
           '```',
           '',
@@ -388,7 +388,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Samir Patel',
         user: 'cool, run typecheck and billing tests quick so I can force-push',
         reply: [
-          '`pnpm --filter relay-api typecheck` passed and `pnpm vitest run src/billing` is green (22/22). Good to `git push --force-with-lease`.',
+          '`pnpm --filter @relay/api typecheck` passed and `pnpm vitest run src/billing` is green (22/22). Good to `git push --force-with-lease`.',
         ].join('\n'),
       },
     ],
@@ -443,7 +443,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: 'preStop sleep 5s enough?',
         reply: [
-          'Usually `5s` is borderline on EKS with AWS LBC target deregistration + `kube-proxy` sync — `10s` is much safer if you can afford the extra 5 seconds per pod during rolling updates. Just keep `sleep` + graceful drain strictly under `terminationGracePeriodSeconds` (e.g., `10s` sleep + `25s` drain inside `45s` grace).',
+          'Usually `5s` is borderline on EKS with AWS LBC target deregistration + `kube-proxy` sync, `10s` is much safer if you can afford the extra 5 seconds per pod during rolling updates. Just keep `sleep` + graceful drain strictly under `terminationGracePeriodSeconds` (e.g., `10s` sleep + `25s` drain inside `45s` grace).',
         ].join('\n'),
       },
       {
@@ -451,7 +451,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Makes sense. Also check if `maxUnavailable: 0` with `maxSurge: 25%` helps during rollouts so we don't shrink capacity while old pods sleep.",
         reply: [
-          'Yes — `maxUnavailable: 0` and `maxSurge: 25%` spins up replacement pods before terminating old ones, so total healthy targets stay at or above 100% throughout the deploy.',
+          'Indeed, `maxUnavailable: 0` and `maxSurge: 25%` spins up replacement pods before terminating old ones, so total healthy targets stay at or above 100% throughout the deploy.',
         ].join('\n'),
       },
     ],
@@ -469,7 +469,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Samir Patel',
         user: 'Devs hate digging through 4 levels of GitHub Actions logs to find which Playwright spec failed and download `trace.zip`. Can we upload traces only on failure and post a single updatable PR comment with the failed test titles and run link?',
         reply: [
-          'Yes — configure `trace: "retain-on-failure"` in `playwright.config.ts` and use `actions/upload-artifact@v4` with `if: failure()`, then upsert a sticky PR comment using a hidden HTML marker (`<!-- playwright-summary -->`):',
+          'Yep, configure `trace: "retain-on-failure"` in `playwright.config.ts` and use `actions/upload-artifact@v4` with `if: failure()`, then upsert a sticky PR comment using a hidden HTML marker (`<!-- playwright-summary -->`):',
           '',
           '```yaml',
           '- name: Upload Playwright traces',
@@ -477,7 +477,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           '  uses: actions/upload-artifact@v4',
           '  with:',
           '    name: playwright-traces-${{ github.run_attempt }}',
-          '    path: apps/web/test-results/',
+          '    path: src/test-results/',
           '    retention-days: 7',
           '```',
           '',
@@ -534,10 +534,10 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           "Refused to create a worker from 'blob:https://staging.relay.io/9c4f1e20-...' because it violates the following Content Security Policy directive: \"script-src 'self'\". Note that 'worker-src' was not explicitly set, so 'script-src' is used as a fallback.",
           '```',
           '',
-          "We definitely don't want `blob:` in `script-src` — can we allow it just for workers?",
+          "We definitely don't want `blob:` in `script-src`, can we allow it just for workers?",
         ].join('\n'),
         reply: [
-          "Yes — browsers check `worker-src` first and only fall back to `script-src` when `worker-src` is omitted. Add `worker-src 'self' blob:;` in `deploy/nginx/relay-web.conf` while keeping `script-src 'self';` strict:",
+          "Yeah, browsers check `worker-src` first and only fall back to `script-src` when `worker-src` is omitted. Add `worker-src 'self' blob:;` in `deploy/nginx/relay-web.conf` while keeping `script-src 'self';` strict:",
           '',
           '```nginx',
           'add_header Content-Security-Policy "',
@@ -560,7 +560,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Hannah Cho',
         user: "Updated `deploy/nginx/relay-web.conf` and noticed `curl -I /assets/index-B9x2kQ.js` doesn't even return the CSP header, whereas `/` does. Does `location /assets/` override it?",
         reply: [
-          'Yes — that\'s a classic nginx gotcha. `add_header` only inherits from `server` into a `location` block if that `location` defines zero `add_header` directives of its own. Because `location /assets/` sets `add_header Cache-Control "public, max-age=31536000, immutable";`, nginx silently drops every `add_header` from the `server` block.',
+          'Yes, that\'s a classic nginx gotcha. `add_header` only inherits from `server` into a `location` block if that `location` defines zero `add_header` directives of its own. Because `location /assets/` sets `add_header Cache-Control "public, max-age=31536000, immutable";`, nginx silently drops every `add_header` from the `server` block.',
           '',
           'Extract the security headers into `deploy/nginx/snippets/security-headers.conf` and `include` it inside both `location /` and `location /assets/`.',
         ].join('\n'),
@@ -570,7 +570,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Hannah Cho',
         user: 'Extracted the snippet and tested staging, both `/` and `/assets/*` emit the CSP + Cache-Control headers now, and the Vite worker loads with zero console errors.',
         reply: [
-          'Nice. Good catch checking `/assets/*` — Vite module worker chunks fetched from `/assets/` need the same response headers if anything inspects them or hits `Report-Only`.',
+          'Nice. Good catch checking `/assets/*`, Vite module worker chunks fetched from `/assets/` need the same response headers if anything inspects them or hits `Report-Only`.',
         ].join('\n'),
       },
     ],
@@ -638,7 +638,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: 'try alpine 3.21 instead?',
         reply: [
-          "Careful with Alpine — `relay-api` pulls in `argon2` and `sharp`. If prebuilt musl binaries aren't cached or your `node:22-alpine` builder lacks `vips-dev`, `argon2`/`sharp` can fail at runtime or force slow source builds. `node:22-bookworm-slim` already gets you down from 1.38 GB to ~240 MB with glibc compatibility intact.",
+          "Careful with Alpine, `relay-api` pulls in `argon2` and `sharp`. If prebuilt musl binaries aren't cached or your `node:22-alpine` builder lacks `vips-dev`, `argon2`/`sharp` can fail at runtime or force slow source builds. `node:22-bookworm-slim` already gets you down from 1.38 GB to ~240 MB with glibc compatibility intact.",
         ].join('\n'),
       },
       {
@@ -697,7 +697,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Samir Patel',
         user: "Don't forget our repo rule requires at least 1 approving review before `gh pr merge --auto` can land. Should the workflow run `gh pr review --approve` too?",
         reply: [
-          'Yes — add `gh pr review --approve "$PR_URL"` right before `gh pr merge --auto --squash "$PR_URL"` with `pull-requests: write` and `contents: write`, and make sure GitHub repo settings allow GitHub Actions to approve pull requests (or keep human review required for `runtime-patches` and only auto-approve `tooling` patches).',
+          'Correct, add `gh pr review --approve "$PR_URL"` right before `gh pr merge --auto --squash "$PR_URL"` with `pull-requests: write` and `contents: write`, and make sure GitHub repo settings allow GitHub Actions to approve pull requests (or keep human review required for `runtime-patches` and only auto-approve `tooling` patches).',
         ].join('\n'),
       },
     ],
@@ -741,7 +741,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: 'Notice relay_webhook_dlq_total doesn\'t exist yet — right now our BullMQ exporter only exposes `relay_queue_jobs{state="failed"}` gauge. Is `delta(relay_queue_jobs{state="failed"}[15m]) > 25` safe, or will manual DLQ purges break it?',
+        user: 'Notice relay_webhook_dlq_total doesn\'t exist yet, right now our BullMQ exporter only exposes `relay_queue_jobs{state="failed"}` gauge. Is `delta(relay_queue_jobs{state="failed"}[15m]) > 25` safe, or will manual DLQ purges break it?',
         reply: [
           "`delta()` goes negative on manual purges and misses spikes if you clean up jobs during the window. Better to increment a monotonic Prometheus counter (`relay_webhook_dlq_total`) inside the worker's `failed` event listener when `attemptsMade >= maxAttempts`, or export `relay_queue_oldest_waiting_seconds` from `job.timestamp` directly.",
         ].join('\n'),
@@ -751,7 +751,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Alright, I'll add the `relay_webhook_dlq_total` counter in the worker metrics hook and route `severity: warn` to `#ops-webhooks` instead of PagerDuty.",
         reply: [
-          'Good split — page only on sustained consumer lag (`WebhookConsumerLagHigh`), and send per-tenant DLQ growth to `#ops-webhooks` so one broken customer endpoint does not wake someone up at 3am.',
+          'Good split, page only on sustained consumer lag (`WebhookConsumerLagHigh`), and send per-tenant DLQ growth to `#ops-webhooks` so one broken customer endpoint does not wake someone up at 3am.',
         ].join('\n'),
       },
     ],
@@ -805,7 +805,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           '# 1. Roll back API Helm release to previous known-good revision',
           'helm rollback relay-api -n prod --wait --timeout 5m',
           '# 2. Revert web deployment if schema/UI mismatch',
-          'vercel rollback --yes || helm rollback relay-web -n prod --wait',
+          'helm rollback relay-web -n prod --wait',
           '# 3. Check pod readiness and 5xx rate',
           'kubectl rollout status deploy/relay-api -n prod',
           '```',
@@ -832,7 +832,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           '```',
         ].join('\n'),
         reply: [
-          'Two quick fixes in `.devcontainer/docker-compose.yml` and `devcontainer.json`:',
+          'Found a couple of problems fixes in `.devcontainer/docker-compose.yml` and `devcontainer.json`:',
           '',
           '1. Remap the host-exposed Postgres port to `54329:5432` (internal container network still uses `postgres:5432`, so `DATABASE_URL` inside the devcontainer does not change).',
           '2. Mount `node_modules` and `.pnpm-store` as named Docker volumes instead of macOS VirtioFS bind mounts so file-heavy installs and Vitest resolution stay inside Linux ext4.',
@@ -854,7 +854,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: "one thing, if `node_modules` lives in a Docker volume, won't VS Code / Cursor on the macOS host complain about missing TypeScript types?",
+        user: "before we merge, if `node_modules` lives in a Docker volume, won't VS Code / Cursor on the macOS host complain about missing TypeScript types?",
         reply: [
           "The VS Code Remote-Containers extension runs `tsserver` *inside* the container, so it sees the volume fine. If someone occasionally opens the repo outside the container on macOS, they just need one local `pnpm install` (or keep using the container's workspace terminal).",
         ].join('\n'),
@@ -864,7 +864,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Samir Patel',
         user: 'Tested on a fresh M3 MacBook with Homebrew Postgres running on 5432, container booted on 54329 and `pnpm test` ran at normal speed. Thanks!',
         reply: [
-          "Glad that cleared it up — update `.env.example` with a quick note about `54329` for host-side `psql` / TablePlus connections and you're set.",
+          "Glad that cleared it up, update `.env.example` with a quick note about `54329` for host-side `psql` / TablePlus connections and you're set.",
         ].join('\n'),
       },
     ],
@@ -892,7 +892,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           '```',
         ].join('\n'),
         reply: [
-          'First confirm no active `Apply` workflow is still running in GitHub Actions for `staging/vpc` — cancelling a GHA runner leaves the DynamoDB lock item behind because SIGKILL skips Terraform cleanup.',
+          'First confirm no active `Apply` workflow is still running in GitHub Actions for `staging/vpc`, cancelling a GHA runner leaves the DynamoDB lock item behind because SIGKILL skips Terraform cleanup.',
           '',
           'Once confirmed idle, clear that specific lock ID:',
           '',
@@ -908,7 +908,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           'Unlocked and re-ran `terraform plan`. Now it wants to destroy and recreate an inline security group rule because someone bumped the AWS provider to v5 and refactored to `aws_vpc_security_group_ingress_rule`:',
           '',
           '```text',
-          '  # module.vpc.aws_security_group.api_ecs will be updated in-place',
+          '  # module.vpc.aws_security_group.api_eks will be updated in-place',
           '  ~ ingress { ... } -> []',
           '  + module.vpc.aws_vpc_security_group_ingress_rule.api_https will be created',
           '```',
@@ -916,7 +916,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           "Won't applying that briefly drop staging traffic between the delete and create?",
         ].join('\n'),
         reply: [
-          'Yes — removing the inline `ingress` block deletes the rule first, then creates the standalone `aws_vpc_security_group_ingress_rule` resource, causing a brief outage on port 443.',
+          'Indeed, removing the inline `ingress` block deletes the rule first, then creates the standalone `aws_vpc_security_group_ingress_rule` resource, causing a brief outage on port 443.',
           '',
           'Import the existing rule first or stage it in two applies:',
           '1. Keep the inline `ingress` block, run `terraform import` (or a `import {}` block) for `aws_vpc_security_group_ingress_rule.api_https` using its `sgr-...` ID from AWS.',
@@ -933,7 +933,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           '```hcl',
           'import {',
           '  to = module.vpc.aws_vpc_security_group_ingress_rule.api_https',
-          '  id = "sgr-0a1b2c3d4e5f67890"',
+          '  id = "sgr-0f8c4a21b93e7d104"',
           '}',
           '```',
         ].join('\n'),
@@ -941,13 +941,13 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: 'Tried importing `sgr-0a1b...` and `plan` says `1 to import, 0 to destroy`, wait, why did it still show `~ ingress` changing on `aws_security_group.api_ecs`?',
+        user: 'Tried importing `sgr-0a1b...` and `plan` says `1 to import, 0 to destroy`, wait, why did it still show `~ ingress` changing on `aws_security_group.api_eks`?',
         reply: [
-          'Because the inline `ingress` block was removed from HCL in the same plan, Terraform schedules an `UpdateSecurityGroup` call on `aws_security_group.api_ecs` to revoke the inline rule — and on AWS, inline and standalone rules share the same underlying `sgr-` rule ID.',
+          'Because the inline `ingress` block was removed from HCL in the same plan, Terraform schedules an `UpdateSecurityGroup` call on `aws_security_group.api_eks` to revoke the inline rule, and on AWS, inline and standalone rules share the same underlying `sgr-` rule ID.',
           '',
           'Do the transition in two applies so AWS never revokes the rule:',
-          '1. Keep `lifecycle { ignore_changes = [ingress] }` on `aws_security_group.api_ecs` while applying the `import {}` block for `aws_vpc_security_group_ingress_rule.api_https`.',
-          '2. Once `api_https` is in state, remove `ingress` and `ignore_changes` from `aws_security_group.api_ecs` (or set `revoke_rules_on_delete = false` if recreating).',
+          '1. Keep `lifecycle { ignore_changes = [ingress] }` on `aws_security_group.api_eks` while applying the `import {}` block for `aws_vpc_security_group_ingress_rule.api_https`.',
+          '2. Once `api_https` is in state, remove `ingress` and `ignore_changes` from `aws_security_group.api_eks` (or set `revoke_rules_on_delete = false` if recreating).',
         ].join('\n'),
       },
       {
@@ -963,7 +963,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Staging plan applied with zero dropped health checks. I'll open a separate PR for prod after lunch.",
         reply: [
-          'Nice — also consider adding `lifecycle { prevent_destroy = true }` on your prod NAT gateways and VPC while you have the module open.',
+          'Nice, also consider adding `lifecycle { prevent_destroy = true }` on your prod NAT gateways and VPC while you have the module open.',
         ].join('\n'),
       },
     ],
@@ -1003,9 +1003,9 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: "quick check: our Fastify app sits behind Cloudflare AND an AWS ALB. If I read `req.ip` without care, won't it just see the ALB's private VPC IP and rate-limit everyone together?",
+        user: "quick question: our Fastify app sits behind Cloudflare AND an AWS ALB. If I read `req.ip` without care, won't it just see the ALB's private VPC IP and rate-limit everyone together?",
         reply: [
-          'Yes — if `trustProxy` trusts every hop or reads the wrong header, you either bucket everyone under the ALB IP or let callers spoof `X-Forwarded-For`. Only trust `CF-Connecting-IP` when the request comes from our VPC CIDR / Cloudflare origin-pull mTLS, or configure Fastify `trustProxy` with the exact VPC CIDR (`10.20.0.0/16`) and extract `CF-Connecting-IP` explicitly after verifying the Cloudflare Origin Pull client cert.',
+          'Yep, if `trustProxy` trusts every hop or reads the wrong header, you either bucket everyone under the ALB IP or let callers spoof `X-Forwarded-For`. Only trust `CF-Connecting-IP` when the request comes from our VPC CIDR / Cloudflare origin-pull mTLS, or configure Fastify `trustProxy` with the exact VPC CIDR (`10.20.0.0/16`) and extract `CF-Connecting-IP` explicitly after verifying the Cloudflare Origin Pull client cert.',
         ].join('\n'),
       },
     ],
@@ -1022,7 +1022,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Our `relay-export-worker` EKS pods (`resources.limits.memory: 2Gi`) keep hitting `CrashLoopBackOff` with `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` whenever two PDF exports run concurrently. V8 heap snapshots look under 600 MB, so why's the pod cgroup hitting 2 Gi?",
         reply: [
-          'Two things stack up inside a `2Gi` EKS pod cgroup:',
+          'Mainly two areas to fix stack up inside a `2Gi` EKS pod cgroup:',
           '',
           '1. **Chromium child processes**: Headless Chromium spawns separate renderer + GPU/utility processes per tab, each eating 250–450 MB of native/off-heap RSS that never shows up in V8 heap snapshots.',
           '2. **Node default heap + `/dev/shm` tmpfs**: Without `--max-old-space-size`, Node 22 lets V8 grow close to ~1.4–1.5 GB before aggressive GC, and any `emptyDir: { medium: Memory }` volume mounted at `/dev/shm` counts directly against the pod’s `2Gi` cgroup memory limit.',
@@ -1079,7 +1079,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         reply: [
           'Existing authenticated TCP connections in Postgres stay alive until they close or reconnect, at which point the revoked username fails with `28P01` (`password authentication failed`). The bigger risk is when Vault Agent writes new creds to `/vault/secrets/db.env` at `max_ttl`, and a freshly opened pool connection (after an idle timeout or network blip) still reads the cached startup credentials from `process.env.DATABASE_URL`.',
           '',
-          'Two things keep that seamless:',
+          'A couple of issues here keep that seamless:',
           '1. Set `max_lifetime` on your pool (e.g., `1800` seconds / 30 minutes) shorter than `default_ttl` so connections recycle cleanly instead of sitting open past revocation.',
           '2. Have the pool factory read fresh credentials from `/vault/secrets/db-creds.json` on new connection creation (or reload on `SIGHUP`/file watch via Vault Agent `template.exec`) rather than baking `DATABASE_URL` once at boot.',
         ].join('\n'),

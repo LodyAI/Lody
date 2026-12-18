@@ -14,12 +14,12 @@ export const BATCH_1_SESSIONS: DemoSessionSpec[] = [
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: "When I'm typing a thread reply and hit Cmd+K then Escape in Safari, focus disappears to `document.body` instead of going back to the composer. Also Tab leaks out to the sidebar behind the palette.",
-        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/threads/ReplyComposer.tsx\`. Two things are happening together:
+        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/threads/ReplyComposer.tsx\`. There are a pair of bugs are happening together:
 
 1. The Radix dialog closes synchronously on \`Escape\`, and Safari drops focus to \`body\` before the composer ref tries to reclaim it.
 2. \`CommandPalette\` has an \`onKeyDownCapture\` handler that calls \`e.stopPropagation()\` on \`Tab\` to cycle filter pills, which bypasses the dialog focus trap.
 
-Before I wire up focus restoration — does \`CommandPalette\` need to restore cursor selection offset too, or just focus the textarea?`,
+Before I wire up focus restoration, does \`CommandPalette\` need to restore cursor selection offset too, or just focus the textarea?`,
       },
       {
         authorId: 'local:hannah-cho',
@@ -31,7 +31,7 @@ Before I wire up focus restoration — does \`CommandPalette\` need to restore c
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'still broken on safari',
-        reply: `Aha — WebKit fires the dialog's \`onCloseAutoFocus\` before Radix finishes unmounting the portal backdrop, so our \`requestAnimationFrame\` callback was racing with Radix's own focus fallback.
+        reply: `Aha, WebKit fires the dialog's \`onCloseAutoFocus\` before Radix finishes unmounting the portal backdrop, so our \`requestAnimationFrame\` callback was racing with Radix's own focus fallback.
 
 \`\`\`diff
 - <Dialog.Content onOpenAutoFocus={captureFocus}>
@@ -62,7 +62,7 @@ Received: <textarea data-testid="reply-composer" />`,
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Ran \`pnpm exec playwright test e2e/command-palette.spec.ts --project=webkit\` — 6/6 passed (Escape caret restore, Tab wrap, and "Assign Thread" modal handoff).`,
+        reply: `Ran \`pnpm exec playwright test e2e/command-palette.spec.ts --project=webkit\`, 6/6 passed (Escape caret restore, Tab wrap, and "Assign Thread" modal handoff).`,
       },
     ],
   },
@@ -98,7 +98,7 @@ In a 150-row DevTools trace, commit time during fast wheel scrolling dropped fro
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: "scrolling is smooth now, but whenever a background thread updates via SSE while I'm scrolled down looking at yesterday's inbox, my scroll position jumps up by one row",
-        reply: `In \`ThreadList.tsx\`, \`useVirtualizer\` was using array index keys instead of thread IDs, and \`inboxStore\` re-sorted the \`Today\` group in place whenever \`updatedAt\` changed — shifting every index below it.
+        reply: `In \`ThreadList.tsx\`, \`useVirtualizer\` was using array index keys instead of thread IDs, and \`inboxStore\` re-sorted the \`Today\` group in place whenever \`updatedAt\` changed, shifting every index below it.
 
 Added \`getItemKey: (i) => items[i].key\` and enabled \`shouldAdjustScrollPositionOnItemSizeChange\`, plus pinned a \`"New activity above"\` pill when \`scrollOffset > 120\` instead of shifting rows above the viewport.`,
       },
@@ -118,7 +118,7 @@ Added \`getItemKey: (i) => items[i].key\` and enabled \`shouldAdjustScrollPositi
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Ran \`pnpm vitest run src/features/inbox/ThreadList.test.tsx\` — 11 passed, including the \`scrollTop\` invariance check during live SSE events.`,
+        reply: `Ran \`pnpm vitest run src/features/inbox/ThreadList.test.tsx\`, 11 passed, including the \`scrollTop\` invariance check during live SSE events.`,
       },
     ],
   },
@@ -139,7 +139,7 @@ ReplyComposer: 1.8ms
   MentionPopover: 29.4ms (props changed: filters, onSelect)
     TeammateRow x48: 0.5ms each
   ToolbarFormatting: 4.1ms (context changed: ComposerContext)`,
-        reply: `Two clear culprits in that trace:
+        reply: `Looking closely, a few things stand out culprits in that trace:
 
 1. \`ComposerContext.Provider\` in \`src/components/composer/ComposerContext.tsx\` passes an inline \`{ draft, setDraft, attachments }\` object, so every keystroke re-renders \`ToolbarFormatting\` even though it only reads \`formatSelection\`.
 2. \`MentionPopover\` filters all 48 teammates synchronously on every keystroke instead of deferring the query.
@@ -156,7 +156,7 @@ Want me to split the context into actions vs state, or switch \`MentionPopover\`
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'also, now pressing Enter while typing fast selects the old highlighted teammate from before `useDeferredValue` caught up',
-        reply: `Right — \`activeIndex\` was reset inside a \`useEffect\` tied to \`filteredTeammates\`, leaving a 1-frame window where Enter acted on stale results. Reset \`activeIndex\` synchronously during render when \`deferredQuery !== query\` (and block Enter commit until \`query === deferredQuery\`).`,
+        reply: `Right, \`activeIndex\` was reset inside a \`useEffect\` tied to \`filteredTeammates\`, leaving a 1-frame window where Enter acted on stale results. Reset \`activeIndex\` synchronously during render when \`deferredQuery !== query\` (and block Enter commit until \`query === deferredQuery\`).`,
       },
       {
         authorId: 'local:hannah-cho',
@@ -182,7 +182,7 @@ Want me to split the context into actions vs state, or switch \`MentionPopover\`
 ChunkLoadError: Failed to fetch dynamically imported module: https://app.relay.io/assets/BillingSettings-Dk8a91f.js
   at Lazy (<anonymous>)
   at RouteErrorBoundary (src/app/RouteErrorBoundary.tsx:18:9)`,
-        reply: `Checked \`src/main.tsx\` and \`src/app/RouteErrorBoundary.tsx\` — there's no \`vite:preloadError\` handler wired up anywhere yet, and \`RouteErrorBoundary\` treats dynamic import failures like generic 500s.
+        reply: `Checked \`src/main.tsx\` and \`src/app/RouteErrorBoundary.tsx\`, there's no \`vite:preloadError\` handler wired up anywhere yet, and \`RouteErrorBoundary\` treats dynamic import failures like generic 500s.
 
 When a new build invalidates old hashed chunk URLs on the CDN, Vite emits \`window.addEventListener('vite:preloadError', ...)\` before the lazy import rejects. I can add a guarded reload there.`,
       },
@@ -203,13 +203,13 @@ window.addEventListener('vite:preloadError', (event) => {
 });
 \`\`\`
 
-If a second failure happens within 15s (offline or broken CDN), it lets \`RouteErrorBoundary\` show the \`"Update available — Reload page"\` fallback card instead of looping.`,
+If a second failure happens within 15s (offline or broken CDN), it lets \`RouteErrorBoundary\` show the \`"Update available, Reload page"\` fallback card instead of looping.`,
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: "what if they've got an unsaved thread draft when it triggers?",
-        reply: `Right — updated \`chunkReloadGuard.ts\` to skip auto-reload when \`hasDirtyDrafts()\` returns true and instead fire a persistent toast (\`"A new version of Relay is ready — click to reload"\`) so we don't wipe unsent text. Added unit tests in \`src/lib/chunkReloadGuard.test.ts\` (5/5 passed).`,
+        reply: `Right, updated \`chunkReloadGuard.ts\` to skip auto-reload when \`hasDirtyDrafts()\` returns true and instead fire a persistent toast (\`"A new version of Relay is ready, click to reload"\`) so we don't wipe unsent text. Added unit tests in \`src/lib/chunkReloadGuard.test.ts\` (5/5 passed).`,
       },
     ],
   },
@@ -244,14 +244,14 @@ Switched the root container to \`min-h-screen\` with \`sticky bottom-0\` on the 
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'one thing, now when the iOS software keyboard opens, `h-dvh` jumps awkwardly while scrolling messages',
+        user: 'also, now when the iOS software keyboard opens, `h-dvh` jumps awkwardly while scrolling messages',
         reply: `Removed \`h-dvh\` from the inner scroll area and locked the outer shell with \`h-dvh overflow-hidden\` plus \`overscroll-behavior-y: contain\` on the message list, so the page body doesn't rubber-band behind the keyboard.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'verified on physical iphone + simulator, looks clean now. commit-ready?',
-        reply: `Ran \`pnpm --filter relay-web typecheck\` and \`pnpm exec playwright test e2e/thread-mobile-layout.spec.ts\` — 4/4 passed across 390x844 and desktop viewports.`,
+        reply: `Ran \`pnpm --filter @relay/web typecheck\` and \`pnpm exec playwright test e2e/thread-mobile-layout.spec.ts\`, 4/4 passed across 390x844 and desktop viewports.`,
       },
     ],
   },
@@ -268,7 +268,7 @@ Switched the root container to \`min-h-screen\` with \`sticky bottom-0\` on the 
         user: "We're adding a JSON payload inspector for outbound webhooks in Settings. Any token pairing recs that match our existing Slate/Zinc UI without looking like a generic VS Code theme?",
         reply: `Stick to 4 semantic syntax roles instead of a full rainbow palette so dense JSON stays scannable:
 
-- **Keys**: \`--syntax-key\` (\`zinc-700\` light / \`zinc-300\` dark) — high legibility, low visual noise
+- **Keys**: \`--syntax-key\` (\`zinc-700\` light / \`zinc-300\` dark), high legibility, low visual noise
 - **Strings**: \`--syntax-string\` (\`emerald-700\` light / \`emerald-300\` dark)
 - **Numbers / Booleans**: \`--syntax-primitive\` (\`amber-700\` light / \`amber-300\` dark)
 - **Punctuation / Null**: \`--syntax-muted\` (\`zinc-400\` light / \`zinc-500\` dark)
@@ -410,7 +410,7 @@ Want me to add the v4 \`@layer base { *, ::before, ::after { border-color: var(-
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: 'build and run visual smoke tests',
-        reply: `\`pnpm --filter relay-web build\` exited 0 with zero CSS warnings, and \`pnpm exec playwright test e2e/theme-borders.spec.ts\` passed (8/8 across light and dark mode).`,
+        reply: `\`pnpm --filter @relay/web build\` exited 0 with zero CSS warnings, and \`pnpm exec playwright test e2e/theme-borders.spec.ts\` passed (8/8 across light and dark mode).`,
       },
     ],
   },
@@ -437,7 +437,7 @@ We should drop the hardcoded \`timeZone: 'UTC'\` on display formatting so both \
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: "won't labels go stale if someone leaves the inbox tab open past local midnight?",
-        reply: `Yes — \`todayKey\` was computed once on mount, so an open tab wouldn't roll "Today" over to "Yesterday" at 00:00. Added a \`useMidnightTick()\` hook that schedules a single \`setTimeout\` to the next local \`00:00:00\` (clamped on \`visibilitychange\` in case the laptop slept) so \`ThreadTimestamp\` and \`ThreadList\` headers flip together cleanly.`,
+        reply: `Yep, \`todayKey\` was computed once on mount, so an open tab wouldn't roll "Today" over to "Yesterday" at 00:00. Added a \`useMidnightTick()\` hook that schedules a single \`setTimeout\` to the next local \`00:00:00\` (clamped on \`visibilitychange\` in case the laptop slept) so \`ThreadTimestamp\` and \`ThreadList\` headers flip together cleanly.`,
       },
       {
         authorId: 'local:hannah-cho',
@@ -501,7 +501,7 @@ Quick question: when pressing \`ArrowDown\` on the last option, should it wrap b
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Added keyboard navigation specs in \`src/features/inbox/FilterCombobox.test.tsx\` — 9/9 passed.`,
+        reply: `Added keyboard navigation specs in \`src/features/inbox/FilterCombobox.test.tsx\`, 9/9 passed.`,
       },
     ],
   },
@@ -547,7 +547,7 @@ Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast 
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: 'run `threads-bulk-archive.spec.ts` with `--repeat-each=10` to make sure',
-        reply: `Ran \`pnpm exec playwright test e2e/threads-bulk-archive.spec.ts --repeat-each=10\` — 10/10 failed on run 4? Wait: 9 passed, 1 failed with:
+        reply: `Ran \`pnpm exec playwright test e2e/threads-bulk-archive.spec.ts --repeat-each=10\`, 9 passed, 1 failed on run 4 with:
 
 \`Expected status 200, received 409\` on a rapid double-selection test because the previous optimistic mutation was still in flight.`,
       },
@@ -555,7 +555,7 @@ Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast 
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: 'wait for the initial list load badge to settle before clicking, then re-run',
-        reply: `Added \`await expect(page.getByTestId('inbox-syncing')).toBeHidden()\` before bulk-selecting in \`e2e/threads-bulk-archive.spec.ts\`, then re-ran \`--repeat-each=10\` — 10/10 passed, plus \`saved-views.spec.ts\` and \`routing-rules.spec.ts\` passed.`,
+        reply: `Added \`await expect(page.getByTestId('inbox-syncing')).toBeHidden()\` before bulk-selecting in \`e2e/threads-bulk-archive.spec.ts\`, then re-ran \`--repeat-each=10\`, 10/10 passed, plus \`saved-views.spec.ts\` and \`routing-rules.spec.ts\` passed.`,
       },
     ],
   },
@@ -664,7 +664,7 @@ How should we persist drafts per thread without bloating localStorage?`,
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Ran \`pnpm vitest run src/components/threads/useReplyDraft.test.ts\` — 8/8 passed (LRU eviction at 26th thread, workspace isolation, and clear-on-send).`,
+        reply: `Ran \`pnpm vitest run src/components/threads/useReplyDraft.test.ts\`, 8/8 passed (LRU eviction at 26th thread, workspace isolation, and clear-on-send).`,
       },
     ],
   },
@@ -682,13 +682,13 @@ How should we persist drafts per thread without bloating localStorage?`,
         user: 'Found `moment` + `moment-timezone` still in the bundle solely for `src/features/analytics/DateRangePicker.tsx`. Can we swap those helpers to native `Date` + `Intl.DateTimeFormat` without shifting our `Last 7 days` / `Month to date` boundaries?',
         reply: `Replaced the 4 \`moment\` calls in \`DateRangePicker.tsx\` with pure UTC-day helpers in \`src/lib/dateRange.ts\` and \`Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone })\` for the button label.
 
-Ran \`pnpm --filter relay-web build\` — total client JS bundle dropped by 67.4 KB gzipped once \`moment\` fell out of the graph.`,
+Ran \`pnpm --filter @relay/web build\`, total client JS bundle dropped by 67.4 KB gzipped once \`moment\` fell out of the graph.`,
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: "check `package.json` and lockfile, plus make sure DST boundaries don't make `Last 7 days` return 6 or 8 days",
-        reply: `Removed \`moment\` and \`moment-timezone\` from \`apps/web/package.json\` and used \`Date.UTC(y, m, d - 6)\` arithmetic for day offsets so DST transitions never shift range lengths. \`pnpm vitest run src/lib/dateRange.test.ts\` passed (10/10, including spring-forward and fall-back dates).`,
+        reply: `Removed \`moment\` and \`moment-timezone\` from \`src/package.json\` and used \`Date.UTC(y, m, d - 6)\` arithmetic for day offsets so DST transitions never shift range lengths. \`pnpm vitest run src/lib/dateRange.test.ts\` passed (10/10, including spring-forward and fall-back dates).`,
       },
     ],
   },
@@ -724,7 +724,7 @@ Added \`pointer-events-none\` on \`TooltipContent\` and bumped default \`sideOff
         user: `Production is falling back to system fonts because Vite inlined our Inter woff2 as a \`data:\` URL and our CSP blocks it:
 
 Refused to load the font 'data:font/woff2;base64,d09GMgAB...' because it violates the following Content Security Policy directive: "font-src 'self' https://fonts.relay.io".`,
-        reply: `In \`vite.config.ts\`, \`build.assetsInlineLimit\` defaults to 4096 bytes — or a subsetted font/icon-font under that limit gets base64-inlined into CSS as \`data:font/woff2\`.
+        reply: `In \`vite.config.ts\`, \`build.assetsInlineLimit\` defaults to 4096 bytes, or a subsetted font/icon-font under that limit gets base64-inlined into CSS as \`data:font/woff2\`.
 
 We can pass a function to \`assetsInlineLimit\` that always returns \`false\` for \`.woff2\` / \`.woff\` files so Vite emits them as real hashed files under \`/assets/\` served from \`'self'\`.`,
       },
@@ -742,7 +742,7 @@ build: {
 }
 \`\`\`
 
-Verified \`pnpm --filter relay-web build\` emits \`dist/assets/InterVariable-*.woff2\` with zero \`data:font/\` references in the compiled CSS.`,
+Verified \`pnpm --filter @relay/web build\` emits \`dist/assets/InterVariable-*.woff2\` with zero \`data:font/\` references in the compiled CSS.`,
       },
     ],
   },

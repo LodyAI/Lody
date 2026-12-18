@@ -112,7 +112,7 @@ SqliteError: database is locked
     at upsertDeliveryBatch (src/storage/event-cache.ts:68:19)
     at Database.transaction (node_modules/better-sqlite3/lib/methods/transaction.js:65:24)
 \`\`\``,
-        reply: `\`db.transaction(fn)\` in \`better-sqlite3\` issues a deferred \`BEGIN\` by default. When two connections both start with a read and then try to upgrade to a write lock inside the same transaction, SQLite can't wait on \`busy_timeout\` because that would deadlock—it returns \`SQLITE_BUSY\` right away.
+        reply: `\`db.transaction(fn)\` in \`better-sqlite3\` issues a deferred \`BEGIN\` by default. When two connections both start with a read and then try to upgrade to a write lock inside the same transaction, SQLite can't wait on \`busy_timeout\` because that would deadlock, it returns \`SQLITE_BUSY\` right away.
 
 Switching the write wrapper to \`BEGIN IMMEDIATE\` acquires the reserved write lock up front so the second writer sleeps up to \`5000ms\`.`,
       },
@@ -164,7 +164,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_invoices_dunning_due
   WHERE status = 'past_due' AND dunning_attempts < 4;
 \`\`\`
 
-Two caveats: \`CONCURRENTLY\` requires running outside a transaction block, and the query's \`WHERE\` clause has to include \`status = 'past_due' AND dunning_attempts < 4\` verbatim for the planner to pick this partial index.`,
+Found a couple of problems: \`CONCURRENTLY\` requires running outside a transaction block, and the query's \`WHERE\` clause has to include \`status = 'past_due' AND dunning_attempts < 4\` verbatim for the planner to pick this partial index.`,
       },
     ],
   },
@@ -202,7 +202,7 @@ return { 1, math.floor(refilled - 1), 0 }
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: "what happens if Redis restarts and wipes the script cache (`NOSCRIPT`), or if Redis is briefly unreachable? we can't drop customer event ingestion during a 5s Redis blip",
-        reply: `Good point—I handled both in \`evalTokenBucket()\`:
+        reply: `Good point, I handled both in \`evalTokenBucket()\`:
 - On \`NOSCRIPT\`, it reloads the script with \`EVAL\` once and retries.
 - On connection/timeout errors (\`ECONNREFUSED\`, \`ETIMEDOUT\`, or >40ms command timeout), it fails open and lets the batch through instead of returning 500s.`,
       },
@@ -210,7 +210,7 @@ return { 1, math.floor(refilled - 1), 0 }
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'add a `rate_limit_redis_fallback_total` counter when it fails open and run the rate-limit tests',
-        reply: `Added \`rate_limit_redis_fallback_total\` in \`src/metrics/http.ts\` and wired it into the \`catch\` block in \`src/middleware/rate-limit.ts\`. Ran \`pnpm vitest run src/middleware/__tests__/rate-limit.test.ts\` — all 11 tests pass, including concurrent burst enforcement and \`NOSCRIPT\` recovery.`,
+        reply: `Added \`rate_limit_redis_fallback_total\` in \`src/metrics/http.ts\` and wired it into the \`catch\` block in \`src/middleware/rate-limit.ts\`. Ran \`pnpm vitest run src/middleware/__tests__/rate-limit.test.ts\`, all 11 tests pass, including concurrent burst enforcement and \`NOSCRIPT\` recovery.`,
       },
     ],
   },
@@ -235,7 +235,7 @@ return { 1, math.floor(refilled - 1), 0 }
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: "From `relay-web`'s side, we never want to parse the cursor string. Just confirming: if `items.length === limit` on the exact last page, `nextCursor` will be `null` instead of making us fire an empty extra request?",
-        reply: `Yes—fetching \`limit + 1\` handles that exact-multiple boundary cleanly. When \`rows.length <= limit\`, \`nextCursor\` is \`null\`; when \`rows.length === limit + 1\`, we slice to \`limit\` and encode \`items[limit - 1]\`.`,
+        reply: `Yeah, fetching \`limit + 1\` handles that exact-multiple boundary cleanly. When \`rows.length <= limit\`, \`nextCursor\` is \`null\`; when \`rows.length === limit + 1\`, we slice to \`limit\` and encode \`items[limit - 1]\`.`,
       },
       {
         authorId: 'local:ben-okafor',
@@ -293,7 +293,7 @@ Since \`id\` is a ULID/UUID primary key, the pair is unique and Postgres satisfi
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: `\`pnpm vitest run src/auth/__tests__/auth.test.ts\` prints all 11 tests passing and then just sits there for ~10s before forcing an exit. Any idea which open handle is keeping the worker alive?`,
-        reply: `Two things in \`src/auth/__tests__/auth.test.ts\`:
+        reply: `Mainly two areas to fix in \`src/auth/__tests__/auth.test.ts\`:
 1. The token-expiry test calls \`vi.useFakeTimers()\` inline without restoring \`vi.useRealTimers()\` in \`afterEach\`.
 2. \`createJwksClient()\` starts a 5-minute \`setInterval\` background refresh timer, and the test never calls \`jwks.close()\` on teardown, so Node's event loop waits on the active interval.
 
@@ -303,7 +303,7 @@ Add an \`afterEach\` calling \`vi.useRealTimers()\` and \`await jwks?.close()\`.
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'put those both in afterEach, want to verify it exits cleanly now?',
-        reply: `Ran \`pnpm vitest run src/auth/__tests__/auth.test.ts\` — all 11 tests pass and the worker exits immediately in 310ms with no dangling handles.`,
+        reply: `Ran \`pnpm vitest run src/auth/__tests__/auth.test.ts\`, all 11 tests pass and the worker exits immediately in 310ms with no dangling handles.`,
       },
     ],
   },
@@ -325,7 +325,7 @@ SqliteError: no such column: billing
     at searchLocalDocs (src/search/fts.ts:34:21)
 Query: org-billing-prod
 \`\`\``,
-        reply: `Two things are happening in \`src/search/fts.ts\`:
+        reply: `A couple of issues here are happening in \`src/search/fts.ts\`:
 1. Unquoted \`org-billing-prod\` is parsed by FTS5's query syntax as \`org - billing - prod\` (the \`-\` column filter operator), which is why SQLite looks for a column named \`billing\`.
 2. Even when quoted, the default \`unicode61\` tokenizer treats \`-\` as a separator, splitting slugs into three separate tokens.
 
@@ -335,7 +335,7 @@ Wrapping user search terms in double quotes fixes the syntax error immediately, 
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: "if we change `tokenize` on the FTS5 table definition, existing local `.sqlite` caches won't update automatically, right?",
-        reply: `Correct—FTS5 \`CREATE VIRTUAL TABLE\` options aren't altered in place. We need a schema migration that bumps \`PRAGMA user_version\`, drops and recreates \`docs_fts\` with \`tokenize = "unicode61 tokenchars '-_'"\`, and runs \`INSERT INTO docs_fts(docs_fts) VALUES('rebuild')\`.`,
+        reply: `Correct, FTS5 \`CREATE VIRTUAL TABLE\` options aren't altered in place. We need a schema migration that bumps \`PRAGMA user_version\`, drops and recreates \`docs_fts\` with \`tokenize = "unicode61 tokenchars '-_'"\`, and runs \`INSERT INTO docs_fts(docs_fts) VALUES('rebuild')\`.`,
       },
       {
         authorId: 'local:samir-patel',
@@ -371,13 +371,13 @@ Error: write CONNECTION_CLOSED rds-staging.internal:6432
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
         user: 'bumped `idle_timeout` to 120 and `prepared statement already exists` is actually firing more often now',
-        reply: `Wait—look at the error again: \`prepared statement "s1" already exists\` is classic PgBouncer \`pool_mode = transaction\`. In transaction pooling, PgBouncer hands different Postgres backend connections to the client on each transaction, so named prepared statements registered on one backend collide or disappear on the next.`,
+        reply: `Look at the error again: \`prepared statement "s1" already exists\` is classic PgBouncer \`pool_mode = transaction\`. In transaction pooling, PgBouncer hands different Postgres backend connections to the client on each transaction, so named prepared statements registered on one backend collide or disappear on the next.`,
       },
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: "don't flip PgBouncer to `session` mode, we need transaction pooling for our pod count. Doesn't `postgres.js` have a `prepare: false` option?",
-        reply: `Yes—keeping \`pool_mode = transaction\` in PgBouncer and setting \`prepare: false\` in \`src/db/client.ts\` stops \`postgres.js\` from naming and caching prepared statements across pooled transactions.`,
+        reply: `Yes, keeping \`pool_mode = transaction\` in PgBouncer and setting \`prepare: false\` in \`src/db/client.ts\` stops \`postgres.js\` from naming and caching prepared statements across pooled transactions.`,
       },
       {
         authorId: 'local:owen-kowalski',
@@ -449,7 +449,7 @@ Error: write CONNECTION_CLOSED rds-staging.internal:6432
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: "actually, if an admin upgrades their plan via Stripe, stale-while-revalidate can't hide the new seat limit for 60 seconds",
-        reply: `Right—the plan-update path has to invalidate eagerly. Should we broadcast an invalidation over Redis Pub/Sub to clear in-memory caches too, or are we only storing entitlements in Redis?`,
+        reply: `Right, the plan-update path has to invalidate eagerly. Should we broadcast an invalidation over Redis Pub/Sub to clear in-memory caches too, or are we only storing entitlements in Redis?`,
       },
       {
         authorId: 'local:ben-okafor',
@@ -461,7 +461,7 @@ Error: write CONNECTION_CLOSED rds-staging.internal:6432
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'check the entitlement cache tests',
-        reply: `Ran \`pnpm vitest run src/cache/__tests__/entitlements.test.ts\` — 13/13 passed, covering concurrent intra-pod collapse, stale serve during soft expiry, and post-commit invalidation.`,
+        reply: `Ran \`pnpm vitest run src/cache/__tests__/entitlements.test.ts\`, 13/13 passed, covering concurrent intra-pod collapse, stale serve during soft expiry, and post-commit invalidation.`,
       },
     ],
   },
@@ -476,7 +476,7 @@ Error: write CONNECTION_CLOSED rds-staging.internal:6432
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: "We're rolling out metered event overage billing next quarter. Ingestion runs around 2k events/sec, Stripe meters get flushed hourly, and finance needs an audit trail for adjustments and retries. How should we structure the ledger in Postgres?",
-        reply: `Keep the raw ingest path completely off Postgres—aggregate per-workspace counters in Redis/ClickHouse into 1-hour buckets, then write immutable rows into a Postgres \`usage_ledger_entries\` table:
+        reply: `Keep the raw ingest path completely off Postgres, aggregate per-workspace counters in Redis/ClickHouse into 1-hour buckets, then write immutable rows into a Postgres \`usage_ledger_entries\` table:
 
 - **Append-only entries**: \`(id, org_id, metric, bucket_hour, delta, entry_type, idempotency_key, created_at)\` where \`entry_type\` is \`'usage' | 'adjustment' | 'void'\`. Never \`UPDATE\` historical rows; fix mistakes with a compensating entry.
 - **Hourly Stripe flush**: sums uncommitted ledger rows per \`(org_id, bucket_hour)\` and posts to Stripe Billing Meters using \`identifier = "\${orgId}:\${bucketHour}"\` so retries are idempotent on Stripe's side too.`,
@@ -485,7 +485,7 @@ Error: write CONNECTION_CLOSED rds-staging.internal:6432
         authorId: 'local:rachel-morales',
         authorName: 'Rachel Morales',
         user: "Before we scope the whole system, what's the smallest version we can ship for our Q2 design partners without painting ourselves into a corner for finance audits later?",
-        reply: `Ship the append-only \`usage_ledger_entries\` table and the hourly Stripe meter flush worker first. We can defer automated credit-note reversals, self-serve overage email alerts, and real-time billing dashboards to phase 2—keeping the ledger append-only from day one means finance gets the exact audit trail later with zero schema rewrite.`,
+        reply: `Ship the append-only \`usage_ledger_entries\` table and the hourly Stripe meter flush worker first. We can defer automated credit-note reversals, self-serve overage email alerts, and real-time billing dashboards to phase 2, keeping the ledger append-only from day one means finance gets the exact audit trail later with zero schema rewrite.`,
       },
       {
         authorId: 'local:ben-okafor',
@@ -594,7 +594,7 @@ When an existing key arrives with a different \`request_hash\`, should we return
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
         user: "In `src/jobs/ingest-stage-db.ts`, we set `PRAGMA cache_size = 65536` thinking that was 64 MB, and the worker RSS ballooned on our 4 GB containers. Isn't negative KiB what we wanted?",
-        reply: `Yes—positive \`cache_size\` is **pages** (with a 4 KB page size, \`65536\` is ~256 MB per connection), while negative is **KiB**:
+        reply: `Correct, positive \`cache_size\` is **pages** (with a 4 KB page size, \`65536\` is ~256 MB per connection), while negative is **KiB**:
 
 \`\`\`sql
 PRAGMA cache_size = -65536; -- 64 MiB
@@ -643,7 +643,7 @@ Since it's line-delimited JSON, \`jq\` streams each line directly without needin
 
 \`\`\`
 HTTP/1.1 429 Too Many Requests
-Retry-After: <HTTP-date>
+Retry-After: 45
 
 TimeoutNaNWarning: NaN is not a number. Timeout duration was set to 1.
     at meterFlushLoop (src/billing/meter-flush.ts:91:11)
@@ -678,7 +678,7 @@ Process 4131 waits for ShareLock on transaction 991821; blocked by process 4128.
 CONTEXT: while updating tuple (14,9) in relation "orgs"
     at acceptWorkspaceInvite (src/services/invites.ts:74:5)
 \`\`\``,
-        reply: `Let's check \`src/services/invites.ts\`—\`acceptWorkspaceInvite\` runs \`SELECT ... FROM org_members WHERE org_id = $1 FOR UPDATE\`, which locks multiple member rows while counting seats. Removing \`FOR UPDATE\` from the count query and computing seats from \`orgs.seats_used\` should clear the contention.`,
+        reply: `Let's check \`src/services/invites.ts\`, \`acceptWorkspaceInvite\` runs \`SELECT ... FROM org_members WHERE org_id = $1 FOR UPDATE\`, which locks multiple member rows while counting seats. Removing \`FOR UPDATE\` from the count query and computing seats from \`orgs.seats_used\` should clear the contention.`,
       },
       {
         authorId: 'local:ben-okafor',
@@ -694,7 +694,7 @@ If both transactions always lock the parent \`orgs\` row first via \`SELECT id F
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'if we lock the `orgs` row first in `acceptWorkspaceInvite`, does that block normal `GET /v2/invites` reads?',
-        reply: `No—plain \`SELECT\`s in Postgres MVCC never block on \`FOR UPDATE\` row locks. Only writers touching that specific \`orgs\` row wait briefly while an invite acceptance or seat sync commits. I've reordered the lock in \`src/services/invites.ts\`.`,
+        reply: `No, plain \`SELECT\`s in Postgres MVCC never block on \`FOR UPDATE\` row locks. Only writers touching that specific \`orgs\` row wait briefly while an invite acceptance or seat sync commits. I've reordered the lock in \`src/services/invites.ts\`.`,
       },
       {
         authorId: 'local:ben-okafor',
@@ -706,7 +706,7 @@ If both transactions always lock the parent \`orgs\` row first via \`SELECT id F
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'run the concurrency test 20 times in a loop',
-        reply: `Ran \`for i in {1..20}; do pnpm vitest run src/services/__tests__/invites-concurrency.test.ts || break; done\` — all 20 runs passed with 0 deadlocks and exact \`seats_used\` counts.`,
+        reply: `Ran \`for i in {1..20}; do pnpm vitest run src/services/__tests__/invites-concurrency.test.ts || break; done\`, all 20 runs passed with 0 deadlocks and exact \`seats_used\` counts.`,
       },
       {
         authorId: 'local:ben-okafor',
@@ -746,7 +746,7 @@ If both transactions always lock the parent \`orgs\` row first via \`SELECT id F
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'run the error-handler tests',
-        reply: `Ran \`pnpm vitest run src/http/__tests__/errors.test.ts\` — 16/16 passing, including \`23505\` mapping and secret masking checks.`,
+        reply: `Ran \`pnpm vitest run src/http/__tests__/errors.test.ts\`, 16/16 passing, including \`23505\` mapping and secret masking checks.`,
       },
     ],
   },

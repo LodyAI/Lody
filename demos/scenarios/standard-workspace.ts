@@ -91,12 +91,12 @@ pnpm --filter @relay/web test src/api/auth.test.ts
 - [ ] check if refreshAccessToken deduplicates concurrent calls
 - [ ] ping Ben about \`invoice.paid\` arriving before \`customer.subscription.updated\` (#415)
 ## Misc
-- safari Cmd+K focus still feels slightly jumpy when a toast is open, look at it after v2.4`,
+- safari Cmd+K Escape stopped returning focus to the composer after the portal refactor, need to fix before v2.4`,
     },
     {
       dateOffsetDays: -2,
       markdown: `## Sidebar perf
-- [x] traced the 120-session scroll stutter — presence selector was returning a new Set on every tick
+- [x] traced the 120-session scroll stutter, presence selector was returning a new Set on every tick
 - [x] memoized row selectors + stopped remounting date headers on scroll
 - [ ] check markdown table lag on that huge billing export thread (Samir said it freezes for half a second)
 - [ ] review Owen's PR #409 (SIGTERM socket cleanup)`,
@@ -104,9 +104,9 @@ pnpm --filter @relay/web test src/api/auth.test.ts
     {
       dateOffsetDays: -3,
       markdown: `## Mobile sync + deep links
-- [x] paired with Tessa on \`OfflineQueue.swift\` — \`reachabilityChanged\` was racing the final ACK and flipping the pill back to \`Retrying\`
-- [x] added \`syncEpoch\` guard + deep link unit tests for encoded workspace slugs
-- [ ] still seeing a tiny 8-12dp clip on Pixel 9 gesture nav bar when keyboard animates, Tessa is testing \`WindowInsetsAnimationCompat\`
+- [ ] Tessa is still debugging \`OfflineQueue.swift\` (pill gets stuck on \`Retrying\` after toggling airplane mode off on iOS 18)
+- [x] added deep link unit tests for encoded workspace slugs
+- [ ] check TestFlight push badge count drift when notifications are cleared from lock screen
 - [ ] check if HEIC share sheet conversion needs a size cap for 48MP photos`,
     },
     {
@@ -114,13 +114,13 @@ pnpm --filter @relay/web test src/api/auth.test.ts
       markdown: `## SQLite / API cleanup
 - [x] checked why local WAL file hit ~40MB during big imports -> bumped \`wal_autocheckpoint=1000\` + passive checkpoint after batch writes
 - [x] added weak ETag on workspace catalog endpoint so background polling returns 304
-- [ ] check why eu pgbouncer dropped idle conns overnight — ask Ben?
+- [ ] check why eu pgbouncer dropped idle conns overnight, ask Ben?
 \`\`\`sql
 PRAGMA journal_mode = WAL;
 PRAGMA wal_autocheckpoint = 1000;
 PRAGMA busy_timeout = 5000;
 \`\`\`
-- [ ] clean up stale \`relay-staging-old\` KV namespace`,
+- [ ] clean up stale \`relay:staging:old:*\` Redis key prefix`,
     },
     {
       dateOffsetDays: -5,
@@ -128,7 +128,7 @@ PRAGMA busy_timeout = 5000;
 - long design chat with Tessa and Ben on moving machine online status off \`lastSeen\` DB writes to ephemeral heartbeats
   - 30s heartbeat / 90s TTL seems fine, main thing is not showing "offline" when our own websocket is reconnecting
 - [x] ran Samir's 200-turn load script locally, no \`SQLITE_BUSY\` errors after the busy_timeout bump
-- [ ] look at Q4 onboarding drop-off sheet Rachel shared (folder picker step is still rough on macOS)`,
+- [ ] look at Q4 onboarding drop-off sheet Rachel shared (OAuth invite redirect step still drops query params in Safari)`,
     },
     {
       dateOffsetDays: -6,
@@ -136,7 +136,7 @@ PRAGMA busy_timeout = 5000;
 - [x] cut milestone list with Rachel: auth refresh fix, stripe webhook dedupe, sidebar scroll perf, mobile offline pill
 - [x] got \`gpu-build-01\` and \`mac-studio-ci\` hooked up with Owen
 - [ ] push inline diff hunk folding to stretch goal if auth takes longer than expected
-- [ ] check windows named pipe timeout report from support ticket #1842`,
+- [ ] check Safari WebSocket reconnect timeout report from support ticket #1842`,
     },
   ];
 }
@@ -358,9 +358,9 @@ public final class OfflineQueueState {
               { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
             ],
             onAllowReply:
-              'Ran `pnpm test src/api/auth.test.ts` — 14 passed, 0 failed:\n\n- `coalesces concurrent refreshAccessToken calls`\n- `clears inflight promise after a 503 rejection`\n- `evicts cached token inside the 30s expiry leeway`',
+              'Ran `pnpm test src/api/auth.test.ts`, 14 passed, 0 failed:\n\n- `coalesces concurrent refreshAccessToken calls`\n- `clears inflight promise after a 503 rejection`\n- `evicts cached token inside the 30s expiry leeway`',
             onRejectReply:
-              'Skipped running tests — you can run `pnpm test` locally whenever you are ready.',
+              'Skipped running tests, you can run `pnpm test` locally whenever you are ready.',
           },
         },
         {
@@ -419,7 +419,7 @@ export async function refreshAccessToken(refreshToken: string): Promise<SessionT
           turn: 1,
           action: {
             type: 'reply',
-            text: 'Looked through `src/api/auth.ts` — there are two things causing the 401 logout loop:\n\n1. `refreshAccessToken()` doesn’t deduplicate concurrent calls, so parallel 401 retries race on the same rotating refresh token.\n2. `getCachedToken()` returns tokens right up to `expiresAtMs` with no leeway.\n\nWant me to patch `src/api/auth.ts` directly, or run the test suite first?',
+            text: 'Looked through `src/api/auth.ts`, there are two things causing the 401 logout loop:\n\n1. `refreshAccessToken()` doesn’t deduplicate concurrent calls, so parallel 401 retries race on the same rotating refresh token.\n2. `getCachedToken()` returns tokens right up to `expiresAtMs` with no leeway.\n\nWant me to patch `src/api/auth.ts` directly, or run the test suite first?',
           },
         },
         {
@@ -490,7 +490,7 @@ export async function refreshAccessToken(refreshToken: string): Promise<SessionT
       ],
       fallback: {
         type: 'reply',
-        text: 'Got it — workspace looks clean. Say `fix` to patch `src/api/auth.ts` or `test` to trigger a test run.',
+        text: 'Got it, workspace looks clean. Say `fix` to patch `src/api/auth.ts` or `test` to trigger a test run.',
       },
     },
     {
@@ -544,7 +544,7 @@ export async function handleBillingWebhook(
       ],
       fallback: {
         type: 'reply',
-        text: 'Checked `relay-api` — billing routes compile cleanly.',
+        text: 'Checked `relay-api`, billing routes compile cleanly.',
       },
     },
     {
@@ -576,7 +576,7 @@ export async function handleBillingWebhook(
           turn: 1,
           action: {
             type: 'reply',
-            text: 'Checked `Sources/Sync/OfflineQueue.swift` — adding a monotonic `syncEpoch` prevents late `reachabilityChanged` callbacks from clobbering `.synced`.',
+            text: 'Checked `Sources/Sync/OfflineQueue.swift`, adding a monotonic `syncEpoch` prevents late `reachabilityChanged` callbacks from clobbering `.synced`.',
           },
         },
       ],
@@ -595,7 +595,7 @@ export async function handleBillingWebhook(
           turn: 1,
           action: {
             type: 'reply',
-            text: 'Looked at the last 10 CI runs — shard 2 is taking ~2m longer because the integration suites landed together. I can rebalance the shard weights.',
+            text: 'Looked at the last 10 CI runs, shard 2 is taking ~2m longer because the integration suites landed together. I can rebalance the shard weights.',
           },
         },
       ],
@@ -621,7 +621,7 @@ export async function handleBillingWebhook(
           authorName: 'Hannah Cho',
           user: "Users are getting randomly logged out right when their token expires if 3 dashboard widgets fire at once. Can you grep for refreshAccessToken and see if we're racing on the refresh call?",
           reply:
-            'Found it in `src/api/auth.ts`. Two things are happening together:\n\n1. `refreshAccessToken()` has no single-flight guard, so 3 parallel 401 retries all hit `POST /api/auth/refresh` with the same rotating refresh token. The first succeeds and revokes the old token; the other two get `401 invalid_grant` and wipe local auth.\n2. `getCachedToken()` returns `cachedToken` without checking `expiresAtMs`, so callers keep sending tokens that are 2 seconds from expiring.\n\nIf we keep a module-scoped `inflightRefresh` promise (cleared in `.finally()`) and add a 30s leeway in `getCachedToken()`, both go away.',
+            'Found it in `src/api/auth.ts`. A couple of issues here are happening together:\n\n1. `refreshAccessToken()` has no single-flight guard, so 3 parallel 401 retries all hit `POST /api/auth/refresh` with the same rotating refresh token. The first succeeds and revokes the old token; the other two get `401 invalid_grant` and wipe local auth.\n2. `getCachedToken()` returns `cachedToken` without checking `expiresAtMs`, so callers keep sending tokens that are 2 seconds from expiring.\n\nIf we keep a module-scoped `inflightRefresh` promise (cleared in `.finally()`) and add a 30s leeway in `getCachedToken()`, both go away.',
         },
         {
           authorId: 'local:ben-okafor',
@@ -729,7 +729,7 @@ export async function handleBillingWebhook(
           authorId: 'local:ben-okafor',
           authorName: 'Ben Okafor',
           user: "Agreed, let's keep the in-memory guard in the route test helper and wire the Postgres table in a follow-up migration.",
-          reply: 'Sounds good — the route signature is already ready for a backing store swap.',
+          reply: 'Sounds good, the route signature is already ready for a backing store swap.',
         },
       ],
     },

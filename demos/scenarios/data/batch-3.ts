@@ -12,7 +12,7 @@ export const BATCH_3_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: `Hitting a Swift 6 strict concurrency warning in \`SyncEngine.swift\` after adding the new actor — \`DraftStore.swift\` won't build:
+        user: `Hitting a Swift 6 strict concurrency warning in \`SyncEngine.swift\` after adding the new actor, \`DraftStore.swift\` won't build:
 
 \`\`\`
 Sources/Sync/DraftStore.swift:48:19: error: sending 'self.pendingDrafts' risks causing data races
@@ -41,7 +41,7 @@ How should we isolate \`DraftStore\` cleanly without sprinkling \`@unchecked Sen
           '}',
           '```',
           '',
-          'Wait — if `ThreadDraft` holds an `AttributedString`, make sure you convert it to plain Markdown `String` inside the snapshot so the payload stays `Sendable`.',
+          'Wait, if `ThreadDraft` holds an `AttributedString`, make sure you convert it to plain Markdown `String` inside the snapshot so the payload stays `Sendable`.',
         ].join('\n'),
       },
       {
@@ -249,7 +249,7 @@ URL: \`https://app.relay.io/w/eng-infra/t/thr_9912?comment=msg_441&from=email\``
           'Check two things in `RelayApp.entitlements` and the registration call:',
           '',
           '1. Debug builds signed with a Development profile use `api.sandbox.push.apple.com`, whereas TestFlight uses production `api.push.apple.com`. If `relay-ios` sends the token to `relay-api` without an `environment: "sandbox" | "production"` field, the backend pushes to the production endpoint and APNs rejects the sandbox token with `BadDeviceToken`.',
-          '2. In `PushRegistrationService.swift`, inspect `aps-environment` from the embedded provisioning profile (or `#if DEBUG` as a fallback only for local Xcode runs) and include `apnsEnv` in `POST /v1/devices/push-token`.',
+          '2. In `PushRegistrationService.swift`, inspect `aps-environment` from the embedded provisioning profile (or `#if DEBUG` as a fallback only for local Xcode runs) and include `apnsEnv` in `POST /v2/devices/push-token`.',
           '',
           '```swift',
           '#if DEBUG',
@@ -259,7 +259,7 @@ URL: \`https://app.relay.io/w/eng-infra/t/thr_9912?comment=msg_441&from=email\``
           '#endif',
           '```',
           '',
-          'Note that `Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"` is true for TestFlight builds too, which still talk to **production** APNs — so don’t use the receipt check to pick sandbox APNs.',
+          'Note that `Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"` is true for TestFlight builds too, which still talk to **production** APNs, so don’t use the receipt check to pick sandbox APNs.',
         ].join('\n'),
       },
     ],
@@ -292,7 +292,7 @@ URL: \`https://app.relay.io/w/eng-infra/t/thr_9912?comment=msg_441&from=email\``
           '.scrollPosition(id: $scrolledMessageId, anchor: .top)',
           '```',
           '',
-          'Also check whether `withAnimation` wraps the sync array update — removing implicit animation on remote background appends prevents `LazyVStack` from re-estimating offscreen row heights mid-scroll.',
+          'Also check whether `withAnimation` wraps the sync array update, removing implicit animation on remote background appends prevents `LazyVStack` from re-estimating offscreen row heights mid-scroll.',
         ].join('\n'),
       },
       {
@@ -329,7 +329,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
 }
 \`\`\``,
         reply: [
-          'Two complementary fixes in `src/workers/push-dispatcher.ts`:',
+          'There are a pair of bugs fixes in `src/workers/push-dispatcher.ts`:',
           '',
           '1. Set `apns-collapse-id` to `thread:${threadId}` so APNs replaces unviewed banners on the lock screen for the same thread.',
           '2. Buffer `reply.created` notifications in a short 2.5-second Redis debounce window keyed by `push:debounce:${userId}:${threadId}` before dispatching, while letting `mention.created` bypass the debounce immediately.',
@@ -396,7 +396,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
         authorName: 'Tessa Lindqvist',
         user: 'can we skip the retry if the user deletes their pending message locally?',
         reply: [
-          'Yes — check `outboxStore.exists(mutation.id)` right before firing the request and again before writing the ACK. If the user cancels/deletes a queued draft locally while offline, delete the row directly from `OfflineOutbox` instead of sending a `POST` followed by a `DELETE`.',
+          'Indeed, check `outboxStore.exists(mutation.id)` right before firing the request and again before writing the ACK. If the user cancels/deletes a queued draft locally while offline, delete the row directly from `OfflineOutbox` instead of sending a `POST` followed by a `DELETE`.',
         ].join('\n'),
       },
       {
@@ -432,7 +432,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
         authorName: 'Tessa Lindqvist',
         user: 'Also, when `relay-ios` receives a background push while suspended, can the notification extension update the widget snapshot too?',
         reply: [
-          'Yes — both `UNNotificationServiceExtension` and the main app share the `group.com.io.relay.ios` container, and `WidgetCenter.shared.reloadAllTimelines()` is safe to call from the extension as long as you write the snapshot file atomically with `.atomic` before calling `reloadTimelines`.',
+          'Yep, both `UNNotificationServiceExtension` and the main app share the `group.com.io.relay.ios` container, and `WidgetCenter.shared.reloadAllTimelines()` is safe to call from the extension as long as you write the snapshot file atomically with `.atomic` before calling `reloadTimelines`.',
         ].join('\n'),
       },
     ],
@@ -563,7 +563,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
         authorName: 'Tessa Lindqvist',
         user: 'Also noticed `RelaySyncCore` framework is linked into `RelayNotificationService`, is pulling in the whole sync module costing us memory at extension launch?',
         reply: [
-          'Yes — linking `RelaySyncCore` drags in SQLite/GRDB and SwiftUI dependencies just to call `ChaChaPoly.open`. Extract the ~140-line `PushDecryptor` + `KeychainPushKeyStore` into a tiny `RelayCryptoLite` target with zero UI/DB dependencies.',
+          'Yeah, linking `RelaySyncCore` drags in SQLite/GRDB and SwiftUI dependencies just to call `ChaChaPoly.open`. Extract the ~140-line `PushDecryptor` + `KeychainPushKeyStore` into a tiny `RelayCryptoLite` target with zero UI/DB dependencies.',
         ].join('\n'),
       },
       {
@@ -571,7 +571,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
         authorName: 'Tessa Lindqvist',
         user: 'Split `RelayCryptoLite` out. Peak memory dropped to 11.4 MB on a 4K PNG attachment! Wait, what if `contentHandler` fires while `serviceExtensionTimeWillExpire()` is called concurrently?',
         reply: [
-          'Guard `contentHandler` with an `OSAllocatedUnfairLock<Bool>` (`hasDelivered`) so whichever path runs first—normal completion or `serviceExtensionTimeWillExpire()`—calls `contentHandler` once and cancels the in-flight download task.',
+          'Guard `contentHandler` with an `OSAllocatedUnfairLock<Bool>` (`hasDelivered`) so whichever path runs first, normal completion or `serviceExtensionTimeWillExpire()`, calls `contentHandler` once and cancels the in-flight download task.',
         ].join('\n'),
       },
       {
@@ -631,7 +631,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: `When iOS terminates \`relay-ios\` in the background and later wakes \`handleEventsForBackgroundURLSession\`, queued mutations that were scheduled in \`BackgroundUploadSession\` complete out of order—sometimes creating an attachment or comment edit before the parent thread exists on \`relay-api\`.`,
+        user: `When iOS terminates \`relay-ios\` in the background and later wakes \`handleEventsForBackgroundURLSession\`, queued mutations that were scheduled in \`BackgroundUploadSession\` complete out of order, sometimes creating an attachment or comment edit before the parent thread exists on \`relay-api\`.`,
         reply: [
           '`URLSessionConfiguration.background` schedules independent HTTP tasks in parallel across `httpMaximumConnectionsPerHost`, so if you enqueue `create_thread` and `add_comment` together, the smaller `add_comment` request can hit the server first.',
           '',
@@ -718,7 +718,7 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
         authorName: 'Ben Okafor',
         user: 'Wait: what if `Unregistered` includes a `timestamp` in the APNs 410 JSON body, and the user actually re-registered that exact same token 5 seconds earlier?',
         reply: [
-          'Good point — APNs includes `timestamp` (epoch milliseconds) on `410 Unregistered`. Compare `device.tokenUpdatedAt` against the APNs `timestamp` and only disable the row if `apnsError.timestamp >= device.tokenUpdatedAt.getTime()`, so a stale failure from an earlier job can’t wipe a fresh registration.',
+          'Good point, APNs includes `timestamp` (epoch milliseconds) on `410 Unregistered`. Compare `device.tokenUpdatedAt` against the APNs `timestamp` and only disable the row if `apnsError.timestamp >= device.tokenUpdatedAt.getTime()`, so a stale failure from an earlier job can’t wipe a fresh registration.',
         ].join('\n'),
       },
       {
@@ -833,7 +833,7 @@ Sources/Sync/SyncSocketActor.swift:84:32: error: actor-isolated property 'lastEv
 Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' parameter risks causing data races between code in the current task and concurrent execution of the closure
 \`\`\``,
         reply: [
-          'Wrap `task.receive` in an `AsyncThrowingStream<URLSessionWebSocketTask.Message, Error>` inside a `nonisolated` helper (or use `await task.receive()` directly inside a `while !Task.isCancelled` loop on the actor!). Since iOS 15+, `URLSessionWebSocketTask.receive()` has an `async throws` overload — no completion closure needed:',
+          'Wrap `task.receive` in an `AsyncThrowingStream<URLSessionWebSocketTask.Message, Error>` inside a `nonisolated` helper (or use `await task.receive()` directly inside a `while !Task.isCancelled` loop on the actor!). Since iOS 15+, `URLSessionWebSocketTask.receive()` has an `async throws` overload, no completion closure needed:',
           '',
           '```swift',
           'private func runReceiveLoop(task: URLSessionWebSocketTask, generation: UInt64) async {',
@@ -861,7 +861,7 @@ Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' 
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'one thing, if we buffer incoming WebSocket events while the HTTP catch-up is running, couldn’t `receiveLoop` stall?',
+        user: 'btw, if we buffer incoming WebSocket events while the HTTP catch-up is running, couldn’t `receiveLoop` stall?',
         reply: [
           'Keep `runReceiveLoop` pumping into a small bounded `[SyncEvent]` staging array on the actor while `isCatchingUp` is true (capping at 500 frames; if exceeded, discard the buffer and re-run HTTP delta after the current fetch finishes). Once HTTP catch-up advances `lastEventSeq`, drain all buffered frames with `seq > lastEventSeq` in order.',
         ].join('\n'),
@@ -932,7 +932,7 @@ Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' 
         authorName: 'Tessa Lindqvist',
         user: 'nvm, stale derivedData after switching branches, wiped ~/Library/Developer/Xcode/DerivedData and it booted fine',
         reply:
-          'Good to know — stale module caches in `DerivedData` after branch switches can hang simulator launch before `main` logs anything.',
+          'Good to know, stale module caches in `DerivedData` after branch switches can hang simulator launch before `main` logs anything.',
       },
     ],
   },
@@ -997,7 +997,7 @@ Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' 
         authorName: 'Samir Patel',
         user: 'Once `Combine` is out of `RelaySyncEngine`, can we also delete the `XCTestExpectation` 500ms sleep hack in `SyncEngineTests` that CI kept flaking on?',
         reply: [
-          'Yes — replaced the `XCTestExpectation` timeout workaround in `Tests/SyncTests/SyncEngineTests.swift` with deterministic `AsyncStream` iteration (`var it = engine.statusUpdates().makeAsyncIterator()`), asserting exact state transitions `.idle -> .syncing -> .idle`.',
+          'Yes, replaced the `XCTestExpectation` timeout workaround in `Tests/SyncTests/SyncEngineTests.swift` with deterministic `AsyncStream` iteration (`var it = engine.statusUpdates().makeAsyncIterator()`), asserting exact state transitions `.idle -> .syncing -> .idle`.',
         ].join('\n'),
       },
       {

@@ -55,7 +55,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         reply: [
           'Renamed `WorkspaceSidebarProps` to `SidebarProps` across `src/components/sidebar/Sidebar.tsx`, `AppShell.tsx`, `Sidebar.stories.tsx`, and the sidebar test fixtures.',
           '',
-          '`pnpm --filter relay-web typecheck` passed cleanly.',
+          '`pnpm --filter @relay/web typecheck` passed cleanly.',
         ].join('\n'),
       },
       {
@@ -170,9 +170,9 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         user: "Thanks Ben. Put an owner and Friday target date on each action item so we can review it in tomorrow's ops sync.",
         reply: [
           'Updated the action items table:',
-          '- **Chunked retention delete (5k rows/tx + 2s `lock_timeout`)** — Owner: Ben Okafor — Due: Friday',
-          '- **Alert when `delivery_attempts` oldest row exceeds 14d + 4h** — Owner: Owen Kowalski — Due: Friday',
-          '- **Switch `delivery_attempts` to daily range partitions (Q4)** — Owner: Ben Okafor — Due: Q4 planning',
+          '- **Chunked retention delete (5k rows/tx + 2s `lock_timeout`)**, Owner: Ben Okafor, Due: Friday',
+          '- **Alert when `delivery_attempts` oldest row exceeds 14d + 4h**, Owner: Owen Kowalski, Due: Friday',
+          '- **Switch `delivery_attempts` to daily range partitions (Q4)**, Owner: Ben Okafor, Due: Q4 planning',
         ].join('\n'),
       },
     ],
@@ -199,7 +199,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Hannah Cho',
         user: "make sure useFeatureFlag tests don't still reference those keys",
         reply:
-          'Updated `featureFlags.test.ts` to drop the retired v2.1 keys and verified `pnpm --filter relay-web test` and `typecheck` pass.',
+          'Updated `featureFlags.test.ts` to drop the retired v2.1 keys and verified `pnpm --filter @relay/web test` and `typecheck` pass.',
       },
     ],
   },
@@ -228,7 +228,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Ben Okafor',
         user: "actually, does `extractClientIp` still trust `X-RateLimit-Bypass` from our old k6 load test script? Make sure that header isn't honored outside local/test.",
         reply: [
-          "Checked `src/middleware/rateLimiters.ts` — `X-RateLimit-Bypass` was gated on `config.env !== 'production'`, which would still leave staging open.",
+          "Checked `src/middleware/rateLimiters.ts`, `X-RateLimit-Bypass` was gated on `config.env !== 'production'`, which would still leave staging open.",
           '',
           "Restricted the bypass check strictly to `config.env === 'test'` and added a unit test confirming `X-RateLimit-Bypass` is ignored in both `staging` and `production`.",
         ].join('\n'),
@@ -423,9 +423,9 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: "one thing, what if iOS launches the app in the background right after an OS reboot before the user unlocks the phone? Won't `AfterFirstUnlock` return `errSecInteractionNotAllowed`?",
+        user: "what if iOS launches the app in the background right after an OS reboot before the user unlocks the phone? Won't `AfterFirstUnlock` return `errSecInteractionNotAllowed`?",
         reply: [
-          'Yes — between device reboot and first unlock, Keychain returns `errSecInteractionNotAllowed` (`-25308`).',
+          'Yeah, between device reboot and first unlock, Keychain returns `errSecInteractionNotAllowed` (`-25308`).',
           '',
           'Handled `-25308` explicitly in `AuthSessionManager`: instead of treating it as a missing token and clearing session state, it defers refresh until `UIApplication.protectedDataDidBecomeAvailableNotification` fires.',
         ].join('\n'),
@@ -468,7 +468,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-093',
-    title: 'trim stale feature flags',
+    title: 'update privacy policy footer link and support email in relay-web',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -476,14 +476,11 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
     createdAtOffsetHours: 279,
     turns: [
       {
-        authorId: 'local:hannah-cho',
-        authorName: 'Hannah Cho',
-        user: 'These four flags in `relay-web` have been at 100% for over a month: `enable_new_audit_table`, `sidebar_v2`, `compact_rule_cards`, and `fast_search_bar`. Remove the flag keys from `flags.ts`, inline the enabled branches, and delete the legacy components they were guarding.',
-        reply: [
-          'Removed all four flag definitions from `src/config/flags.ts` and deleted the dead legacy branches across `AuditLogPage.tsx`, `AppSidebar.tsx`, `RuleListCard.tsx`, and `CommandSearch.tsx` (along with `LegacyAuditTable.tsx` and its unused snapshot test).',
-          '',
-          '`pnpm --filter relay-web typecheck` and unit tests passed.',
-        ].join('\n'),
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'Legal moved the privacy policy to https://relay.io/legal/privacy and wants the footer mailto updated to support@relay.io. Can you swap both across relay-web?',
+        reply:
+          'Updated the footer link in `src/components/AppFooter.tsx` and the help modal in `src/components/SupportDialog.tsx` to point to `https://relay.io/legal/privacy` and `support@relay.io`.',
       },
     ],
   },
@@ -527,7 +524,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "Our deploy workflow runs `pnpm --filter relay-api migrate`, which applies SQL files immediately without showing what's pending. Add `--dry-run` and `--json` flags to `scripts/migrate.ts` so CI can post the pending migration list on PRs.",
+        user: "Our deploy workflow runs `pnpm --filter @relay/api migrate`, which applies SQL files immediately without showing what's pending. Add `--dry-run` and `--json` flags to `scripts/migrate.ts` so CI can post the pending migration list on PRs.",
         reply: [
           'Added `--dry-run` and `--json` to `scripts/migrate.ts`.',
           '',
@@ -537,9 +534,9 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: 'quick check: in `--dry-run` mode, should it exit 0 or non-zero when pending migrations exist? CI needs a way to check drift without failing the PR comment step.',
+        user: 'fyi, in `--dry-run` mode, should it exit 0 or non-zero when pending migrations exist? CI needs a way to check drift without failing the PR comment step.',
         reply:
-          'Left `--dry-run` exiting `0` when pending migrations exist (so the PR comment step succeeds), only exiting `1` on checksum mismatches — and added an explicit `--fail-on-pending` flag for pre-deploy gates.',
+          'Left `--dry-run` exiting `0` when pending migrations exist (so the PR comment step succeeds), only exiting `1` on checksum mismatches, and added an explicit `--fail-on-pending` flag for pre-deploy gates.',
       },
     ],
   },
@@ -643,13 +640,13 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: 'Did you preserve the `position ASC` ordering inside `rule_conditions`? Rule evaluation depends on condition order.',
         reply:
-          'Yes — added `ORDER BY rule_id, position ASC` to the batched `rule_conditions` query and verified condition ordering in `rules.test.ts`.',
+          'Yes, added `ORDER BY rule_id, position ASC` to the batched `rule_conditions` query and verified condition ordering in `rules.test.ts`.',
       },
     ],
   },
   {
     key: 'hist-099',
-    title: 'persist unsent iOS reply drafts locally when the app is force-quit mid-compose',
+    title: 'add haptic feedback on swipe-to-archive in iOS thread list',
     agentId: 'demo-claude',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -659,40 +656,15 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: "Users lose long reply drafts on `relay-ios` if they swipe-kill the app or iOS evicts it while they're checking another app. Save unsent text locally per `threadId` in `ComposerViewModel.swift`.",
-        reply: [
-          'Added `DraftStore` backed by JSON files under `Application Support/Drafts/<threadId>.json` and wired `ComposerViewModel` to flush on `scenePhase == .background`.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: "Swipe-killing straight from the app switcher sometimes skips `.background` long enough that async disk writes don't finish. Debounce saves while typing too.",
-        reply: [
-          'Added a 400ms debounced save task on `draftText` changes using atomic writes (`Data.write(to:options:.atomic)`), while keeping the immediate flush when `scenePhase` leaves `.active`.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: "Also cap draft retention; we shouldn't leave abandoned drafts sitting on disk for months.",
+        user: 'Swipe-to-archive in InboxListView feels a bit dead right now. Can we add a subtle sensory feedback tick when the archive action triggers on iOS 17+?',
         reply:
-          'Added a startup sweep in `DraftStore` that prunes draft files older than 14 days and removes empty/whitespace-only drafts immediately.',
-      },
-      {
-        authorId: 'local:hannah-cho',
-        authorName: 'Hannah Cho',
-        user: 'On web we keep the draft if a user navigates away or archives the thread, and only wipe it after a confirmed send. Does iOS match that?',
-        reply: [
-          'Confirmed — `DraftStore.clear(threadId:)` only runs after `sendReply()` succeeds, not on back-navigation or thread archive, matching `relay-web`.',
-        ].join('\n'),
+          'Added `.sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: archivedTrigger)` on `InboxListView.swift` and bumped `archivedTrigger` inside the swipe-action closure so it fires once per archived row.',
       },
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'tested force-quit on device, draft came right back',
-        reply:
-          'Awesome, added `DraftStoreTests.swift` covering debounce, atomic reload, and 14-day cleanup.',
+        user: 'nice, tested on my phone and it feels way snappier',
+        reply: 'Glad it feels right! Left the undo toast silent so it does not double-buzz.',
       },
     ],
   },
