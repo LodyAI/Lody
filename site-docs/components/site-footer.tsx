@@ -101,12 +101,21 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
   return (
     <footer className="underwater-footer site-footer">
       <div className="underwater-footer__inner">
-        <p className="underwater-footer__rights">{t.rights}</p>
+        <div>
+          <SiteAnchor className="site-footer__brand" href={localizeSitePath('/', locale)}>
+            Lody
+          </SiteAnchor>
+          <p className="underwater-footer__rights">{t.rights}</p>
+        </div>
         <nav className="underwater-footer__links" aria-label={t.footerNav}>
-          <SiteAnchor href="/login">{t.webApp}</SiteAnchor>
-          <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
-          <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
-          <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
+          <span>
+            <SiteAnchor href="/login">{t.webApp}</SiteAnchor>
+            <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
+          </span>
+          <span>
+            <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
+            <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
+          </span>
           <span className="site-footer__community">
             <SiteAnchor
               className="site-footer__social"

@@ -27,6 +27,7 @@ import {
 } from './landing-platform-download';
 import { LandingDownloads } from './landing-hero-download';
 import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interactions';
+import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { canUseRichEffects } from '@site/lib/site-effects';
 import { WaterControls } from './landing-water';
 import { LightRibbon } from './landing-ribbon';
@@ -38,8 +39,7 @@ import { SiteNav } from './site-nav';
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
 function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
-  // The inlined CSS picks the saved theme before hydration. Hidden lazy pictures
-  // stay unfetched, while the visible one gets priority even on a narrow phone.
+  // Only the saved theme gets priority before hydration.
   const sizes =
     '(min-width: 1340px) 1116px, (min-width: 1024px) calc(85vw - 18px), calc(92vw - 18px)';
   return (
@@ -447,8 +447,43 @@ function Community({ locale }: { locale: SiteLocale }) {
 export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
+  const home = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const root = home.current;
+    const { connection } = navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string };
+    };
+    if (!root || connection?.saveData || connection?.effectiveType?.includes('2g')) return;
+
+    // Hidden tabs never approach the viewport. Fetch their posters, not their videos.
+    const light = document.documentElement.classList.contains('light');
+    const theme = light ? 'light' : 'dark';
+    for (const image of root.querySelectorAll<HTMLImageElement>(
+      `#workflow img[data-theme="${theme}"]`
+    )) {
+      image.loading = 'eager';
+    }
+
+    // Keep native picture selection so phones only warm the matching phone image.
+    return scheduleAfterLoadIdle(() => {
+      const other = light ? 'dark' : 'light';
+      for (const image of root.querySelectorAll<HTMLImageElement>(
+        `picture[data-theme="${other}"] > img, img[data-theme="${other}"]`
+      )) {
+        image.fetchPriority = 'low';
+        image.loading = 'eager';
+        void image.decode().catch(() => {});
+      }
+      if (matchMedia('(min-width: 1024px)').matches) {
+        const handset = new Image();
+        handset.fetchPriority = 'low';
+        handset.src = `/landing/handset-${language}${light ? '' : '-light'}.webp`;
+      }
+    });
+  }, [language]);
+
   return (
-    <div className="site-frame landing-home" data-locale={locale}>
+    <div ref={home} className="site-frame landing-home" data-locale={locale}>
       <SiteAnchor className="landing-skip" href="#main-content">
         {t.skipToContent}
       </SiteAnchor>

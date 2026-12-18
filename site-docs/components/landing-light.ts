@@ -17,7 +17,7 @@ uniform vec2 pixelSize;
 out vec4 color;
 uniform sampler2D ripples;
 uniform float rays;
-uniform float focus;
+const float focus = .332;
 
 // Sample a continuous slope field. Reuse it at different scales and speeds
 // so the fine ripples can move independently of the underlying swell.
@@ -27,14 +27,16 @@ vec2 slopes(vec2 p, float lod) {
 
 void main() {
   float y = uv.y;
-  float t = time * .44;
+  // Let the shafts travel faster without making fine highlights flicker.
+  float beamTime = time * .94;
+  float t = time * .62;
   float ray = (uv.x - focus + .15*y) / (1. + 1.2*y);
   float sun = exp2(-48.*ray*ray);
   float blue = exp2(-23.*(uv.x-.87)*(uv.x-.87));
 
   // Project two scales of occlusion away from the light source.
-  vec2 broad = slopes(vec2(62.*ray, 22.) + vec2(t*.98, t*.51), 0.);
-  vec2 narrow = slopes(vec2(290.*ray, 38.) - vec2(t*1.6, t*.67), 0.);
+  vec2 broad = slopes(vec2(62.*ray, 22.) + vec2(beamTime*.98, beamTime*.51), 0.);
+  vec2 narrow = slopes(vec2(290.*ray, 38.) - vec2(beamTime*1.6, beamTime*.67), 0.);
   float beam = smoothstep(-.24, .3, broad.x + .59*narrow.x + .22*narrow.y);
   vec3 c = vec3(.008, .048, .105)*exp2(-2.6*y);
   c += (vec3(.020, .13, .256) + vec3(.029, .109, .223)*blue)*exp2(-5.*y);
@@ -164,12 +166,10 @@ export function mountLight(host: HTMLElement) {
   gl.useProgram(program);
   const time = gl.getUniformLocation(program, 'time');
   const pixelSize = gl.getUniformLocation(program, 'pixelSize');
-  const focusUniform = gl.getUniformLocation(program, 'focus');
   const raysUniform = gl.getUniformLocation(program, 'rays');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   const visible = new Set<Element>();
   let speed = slider.valueAsNumber;
-  let focus = Number(slider.dataset.focus);
   let frame = 0;
   let previous = 0;
   let seconds = 0;
@@ -177,7 +177,7 @@ export function mountLight(host: HTMLElement) {
 
   const render = (now: number) => {
     frame = speed > 0 ? requestAnimationFrame(render) : 0;
-    if (previous && !resize && now - previous < 1000 / 30 - 1) return;
+    if (speed > 0 && previous && !resize && now - previous < 1000 / 30 - 1) return;
     if (resize) {
       const { clientWidth: w, clientHeight: h } = host;
       const ratio = Math.min(window.devicePixelRatio, 1.5, Math.sqrt(850_000 / (w * h)));
@@ -190,11 +190,10 @@ export function mountLight(host: HTMLElement) {
     if (previous) seconds += (speed * Math.min(50, now - previous)) / 1000;
     previous = now;
     gl.uniform1f(time, seconds);
-    gl.uniform1f(focusUniform, focus);
     gl.uniform1f(raysUniform, Number(toggle.checked));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (visible.has(scene))
-      mini?.drawImage(
+    if (mini && visible.has(scene)) {
+      mini.drawImage(
         canvas,
         0,
         0,
@@ -205,6 +204,8 @@ export function mountLight(host: HTMLElement) {
         scene.width,
         scene.height
       );
+      if (!scene.parentElement!.hasAttribute('data-live')) scene.parentElement!.dataset.live = '';
+    }
     if (!canvas.parentElement) {
       host.append(canvas);
       canvas.dataset.ready = '';
@@ -219,8 +220,8 @@ export function mountLight(host: HTMLElement) {
   };
   const onInput = () => {
     speed = slider.valueAsNumber;
-    focus = Number(slider.dataset.focus);
-    sync();
+    // Keep the clock running during a drag. Only a paused scene needs a new frame.
+    if (!frame) sync();
   };
   const view = new IntersectionObserver((entries) => {
     for (const entry of entries) {
@@ -243,6 +244,7 @@ export function mountLight(host: HTMLElement) {
   function dispose() {
     cancelAnimationFrame(frame);
     hero?.removeEventListener('waterchange', onInput);
+    scene?.parentElement?.removeAttribute('data-live');
     mini?.clearRect(0, 0, scene!.width, scene!.height);
     view.disconnect();
     size.disconnect();

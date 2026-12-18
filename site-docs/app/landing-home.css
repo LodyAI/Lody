@@ -15,8 +15,8 @@
   justify-content: space-between;
   gap: 0.75rem 1.5rem;
   margin: 0 auto;
-  padding-top: 1rem;
-  border-top: 1px solid hsl(var(--landing-border) / 0.28);
+  padding-block: 20px;
+  border-top: 1px solid hsl(var(--landing-ink) / 0.12);
 }
 
 .underwater-footer__rights {
@@ -56,7 +56,60 @@
   text-underline-offset: 3px;
 }
 
+@media (min-width: 769px) {
+  .underwater-footer {
+    background: #000;
+    padding-block: clamp(44px, 5vw, 72px)
+      calc(clamp(44px, 5vw, 72px) + env(safe-area-inset-bottom, 0px));
+    --landing-ink-muted: 220 9% 75%;
+  }
+
+  .underwater-footer__inner {
+    align-items: flex-start;
+    border: 0;
+    padding: 0;
+  }
+
+  .site-footer__brand {
+    display: inline-block;
+    margin-bottom: 12px;
+    color: #fff;
+    font-size: 21px;
+    font-weight: 650;
+    letter-spacing: -0.04em;
+    text-decoration: none;
+  }
+
+  .underwater-footer__links {
+    align-items: flex-start;
+    column-gap: clamp(48px, 8vw, 112px);
+  }
+
+  .underwater-footer__links > span {
+    display: grid;
+    justify-items: start;
+    gap: 14px;
+    line-height: 1.5;
+  }
+
+  .underwater-footer__links a:hover {
+    color: white;
+  }
+
+  .landing-close {
+    position: relative;
+  }
+}
+
 @media (max-width: 768px) {
+  .site-footer__brand {
+    display: none;
+  }
+
+  .underwater-footer__links > span:not(.site-footer__community) {
+    display: contents;
+  }
+
   .site-footer__community {
     flex-basis: 100%;
   }
@@ -1268,9 +1321,9 @@ html.light .landing-home {
   --closing-fill: 215 95% 58%;
 }
 
-/* Anchor the light to the page edge so it continues behind the footer. */
-.landing-home::before,
-.landing-home::after {
+/* Anchor the glow above the desktop footer and behind the transparent mobile footer. */
+.landing-close::before,
+.landing-close::after {
   content: '';
   position: absolute;
   z-index: -1;
@@ -1279,7 +1332,7 @@ html.light .landing-home {
   height: calc(var(--closing-height) * 1.28);
 }
 
-.landing-home::before {
+.landing-close::before {
   /* A broad pool of light below the page edge instead of distinct cones. */
   background:
     radial-gradient(ellipse 32% 19% at 47% 108%, hsl(var(--closing-key) / 0.42), transparent),
@@ -1289,7 +1342,7 @@ html.light .landing-home {
 }
 
 /* A little of the header grain breaks up banding in the darkest transitions. */
-.landing-home::after {
+.landing-close::after {
   background: var(--landing-grain);
   mask-image: linear-gradient(transparent, #000 54%);
   opacity: 0.023;
@@ -1308,7 +1361,7 @@ html.light .landing-home {
     --closing-height: clamp(560px, 82svh, 820px);
   }
 
-  .landing-home::before {
+  .landing-close::before {
     inset-inline: -18%;
   }
 }
@@ -1324,11 +1377,6 @@ html.light .landing-home {
   filter: drop-shadow(0 4px 18px #3897bb40);
   width: clamp(54px, 6.5vw, 68px);
   margin: 0 auto 20px;
-}
-
-.site-frame .underwater-footer__inner {
-  border-top-color: hsl(var(--landing-ink) / 0.12);
-  padding-block: 20px;
 }
 
 @media (max-width: 900px) {

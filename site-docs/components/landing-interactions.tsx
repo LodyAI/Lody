@@ -158,7 +158,6 @@ export function FeatureExplorer({
   copy: LandingCopy['workflow'];
 }) {
   const { title, previous, next } = copy;
-  const list = useRef<HTMLUListElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const [accordion, setAccordion] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -178,35 +177,6 @@ export function FeatureExplorer({
     narrow.addEventListener('change', sync);
     return () => narrow.removeEventListener('change', sync);
   }, []);
-
-  // Hidden lazy images otherwise start fetching only when their row opens.
-  useEffect(() => {
-    const { connection } = navigator as Navigator & {
-      connection?: { saveData?: boolean; effectiveType?: string };
-    };
-    if (
-      !accordion ||
-      !list.current ||
-      !window.IntersectionObserver ||
-      connection?.saveData ||
-      connection?.effectiveType?.includes('2g')
-    )
-      return;
-    const theme = light ? 'light' : 'dark';
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const poster = entry.target.querySelector<HTMLImageElement>(`img[data-theme="${theme}"]`);
-          if (poster) poster.loading = 'eager';
-          observer.unobserve(entry.target);
-        }
-      },
-      { rootMargin: '300px 0px' }
-    );
-    for (const row of list.current.children) observer.observe(row);
-    return () => observer.disconnect();
-  }, [accordion, light, language]);
 
   useEffect(() => {
     if (active && !dialog.current?.open) dialog.current?.showModal();
@@ -272,7 +242,6 @@ export function FeatureExplorer({
     <section className="landing-tools" id="workflow" aria-labelledby="workflow-title">
       <h2 id="workflow-title">{title}</h2>
       <ul
-        ref={list}
         id="workflow-list"
         aria-labelledby="workflow-title"
         style={{ gridTemplateRows: 'repeat(' + tools.length + ',auto)' }}

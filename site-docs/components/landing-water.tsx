@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { canUseRichEffects } from '@site/lib/site-effects';
+import { WaterPoster } from './landing-ribbon';
 import grid from './landing-working-grid.json';
 
 // The positions and two layer timings come from the same Storybook render as the workspace.
@@ -79,9 +80,6 @@ function RunningSessions() {
 
 export function WaterControls({ language }: { language: 'en' | 'zh' | 'zh-hant' }) {
   const [speed, setSpeed] = useState(1);
-  // Match the poster's light at 1× and retain the full sweep from 0× to 2×.
-  const light = speed * (0.2 + 0.4 * speed);
-  const focus = 0.11 + 0.37 * light;
   const [rays, setRays] = useState(true);
   const en = language === 'en';
   const label = en ? 'Ripple speed' : language === 'zh' ? '波纹速度' : '波紋速度';
@@ -90,16 +88,15 @@ export function WaterControls({ language }: { language: 'en' | 'zh' | 'zh-hant' 
   useEffect(() => {
     const hero = ref.current?.closest<HTMLElement>('.landing-hero');
     if (!hero) return;
-    hero.style.setProperty('--water-focus', focus * 100 + '%');
-    hero.style.setProperty('--water-strength', String(0.62 + 0.15 * light));
     hero.style.setProperty('--water-rays', String(Number(rays)));
     hero.dispatchEvent(new Event('waterchange'));
-  }, [focus, light, rays]);
+  }, [speed, rays]);
   return (
     <>
       <RunningSessions />
       <div className="landing-water" ref={ref}>
         <div className="landing-water__scene" aria-hidden="true">
+          <WaterPoster hero />
           <canvas width="940" height="236" />
         </div>
         <div className="landing-water__controls">
@@ -114,7 +111,6 @@ export function WaterControls({ language }: { language: 'en' | 'zh' | 'zh-hant' 
           </label>
           <input
             id="water-speed"
-            data-focus={focus}
             type="range"
             min="0"
             max="2"

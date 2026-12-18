@@ -5,8 +5,8 @@ import { canUseRichEffects } from '@site/lib/site-effects';
 // On touch screens only the homepage loops. Animate the poster without WebGL.
 function moveWater(host: HTMLElement, hero = false) {
   const surface = host.querySelector('picture');
-  const reflection = host.querySelector<HTMLElement>('.landing-hero__reflection');
   const controls = hero ? host.closest('.landing-hero') : null;
+  const scene = controls?.querySelector<HTMLElement>('.landing-water__scene');
   const speed = controls?.querySelector<HTMLInputElement>('#water-speed');
   const light = host.querySelector<HTMLElement>('.site-water-glint');
   if (!surface || !host.animate) return;
@@ -27,7 +27,7 @@ function moveWater(host: HTMLElement, hero = false) {
   const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
   if (hero && !touch) return;
   const once = touch && !hero;
-  let visible = false;
+  const visible = new Set<Element>();
   let played = false;
   let animations: Animation[] = [];
   function stop() {
@@ -38,16 +38,18 @@ function moveWater(host: HTMLElement, hero = false) {
     if (speed) for (const animation of animations) animation.playbackRate = speed.valueAsNumber;
   }
   function sync() {
-    if (!visible || document.hidden || motion.matches) {
+    if (!visible.size || document.hidden || motion.matches) {
       stop();
       return;
     }
     if (animations.length || (once && played)) return;
     played = true;
-    const duration = hero ? 10800 : once ? 6200 : 16000;
+    const duration = hero ? 6000 : once ? 6200 : 16000;
     const options = { duration, iterations: once ? 1 : Infinity, easing: 'ease-in-out' };
-    animations = [
-      surface!.animate(
+    const preview = scene?.querySelector('picture');
+    const surfaces = preview ? [surface!, preview] : [surface!];
+    animations = surfaces.map((picture) =>
+      picture.animate(
         hero
           ? [
               { transform: 'scale(1.06, 1.04)', easing: 'ease-in-out' },
@@ -60,19 +62,24 @@ function moveWater(host: HTMLElement, hero = false) {
               { transform: 'scale(1.085,1.12) translate(-1.6%,-1.1%)' },
               { transform: 'scale(1)' },
             ],
-        hero ? { ...options, easing: 'linear' } : options
-      ),
-    ];
-    if (reflection && cores > 4 && (!deviceMemory || deviceMemory > 4))
-      animations.push(
-        reflection.animate(
-          [
-            { transform: 'scale(1.12) translate(-4%, -4%)', opacity: 0.1 },
-            { transform: 'scale(1.22, 1.09) translate(6%, 0)', opacity: 0.32 },
-          ],
-          { ...options, duration: 3800, direction: 'alternate' }
-        )
-      );
+        hero ? { ...options, delay: -500, easing: 'linear' } : options
+      )
+    );
+    if (controls && cores > 4 && (!deviceMemory || deviceMemory > 4)) {
+      for (const reflection of controls.querySelectorAll<HTMLElement>(
+        '.landing-hero__reflection'
+      )) {
+        animations.push(
+          reflection.animate(
+            [
+              { transform: 'scale(1.12) translate(-4%, -4%)', opacity: 0.1 },
+              { transform: 'scale(1.22, 1.09) translate(6%, 0)', opacity: 0.32 },
+            ],
+            { ...options, duration: 2100, delay: -550, direction: 'alternate' }
+          )
+        );
+      }
+    }
     updateSpeed();
     if (light)
       animations.push(
@@ -87,11 +94,15 @@ function moveWater(host: HTMLElement, hero = false) {
       );
     if (!touch) for (const animation of animations) animation.startTime = 0;
   }
-  const observer = new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) visible.add(entry.target);
+      else visible.delete(entry.target);
+    }
     sync();
   });
   observer.observe(host);
+  if (scene) observer.observe(scene);
   controls?.addEventListener('waterchange', updateSpeed);
   document.addEventListener('visibilitychange', sync);
   motion.addEventListener('change', sync);
@@ -132,6 +143,14 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
 
   return (
     <span ref={ribbon} className="landing-ribbon" aria-hidden="true">
+      <WaterPoster hero={hero} />
+    </span>
+  );
+}
+
+export function WaterPoster({ hero }: { hero: boolean }) {
+  return (
+    <>
       <picture>
         {hero && <source media="(max-width: 768px)" srcSet="/landing/ripples.webp" />}
         <source type="image/avif" srcSet="/landing/current.avif" />
@@ -146,6 +165,6 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
         />
       </picture>
       <span className={hero ? 'landing-hero__reflection' : 'site-water-glint'} />
-    </span>
+    </>
   );
 }
