@@ -21,7 +21,7 @@ content-type: application/problem+json
 {"title":"Unauthorized","status":401,"code":"invalid_audience"}
 
 Decoded claims:
-{"iss":"https://auth.relay.dev","sub":"svc:sync","aud":["relay-api","relay-worker"],"exp":1766084400}
+{"iss":"https://auth.relay.io","sub":"svc:sync","aud":["relay-api","relay-worker"],"exp":1766084400}
 \`\`\``,
         reply: `\`src/auth/verify.ts\` is doing a strict string check (\`claims.aud !== 'relay-api'\`), which fails whenever \`aud\` comes back as a string array.
 
@@ -51,7 +51,7 @@ Updated \`assertServiceClaims\` and added an array-\`aud\` case to \`src/auth/__
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: `Stripe webhooks on staging keep failing signature verification and I can't tell if it's middleware ordering or a stale webhook secret:
+        user: `Stripe webhooks on staging keep failing signature verification and I can't tell if it's Fastify's JSON parser or a stale webhook secret:
 
 \`\`\`
 StripeSignatureVerificationError: No signatures found matching the expected signature for payload.
@@ -59,28 +59,37 @@ Are you passing the raw request body you received from Stripe?
     at Object.verifyHeader (node_modules/stripe/cjs/Webhooks.js:118:13)
     at verifyStripeWebhook (src/routes/webhooks/stripe.ts:29:28)
 \`\`\``,
-        reply: `It's middleware ordering in \`src/app.ts\`. \`app.use(express.json())\` is registered on line 19 before \`app.use('/webhooks', webhooksRouter)\` on line 34, so \`req.body\` is already parsed into an object by the time the Stripe route runs.
+        reply: `Fastify's built-in \`application/json\` parser consumes the stream and replaces \`request.body\` with a parsed object before the route handler runs, so \`JSON.stringify(request.body)\` doesn't match Stripe's exact bytes.
+
+Register an encapsulated \`addContentTypeParser\` inside \`src/routes/webhooks/index.ts\` so only the webhook plugin receives the raw \`Buffer\`:
 
 \`\`\`diff
---- a/src/app.ts
-+++ b/src/app.ts
-@@ -16,6 +16,9 @@ export function createApp() {
-   const app = express();
-   app.use(requestId());
+--- a/src/routes/webhooks/index.ts
++++ b/src/routes/webhooks/index.ts
+@@ -1,6 +1,14 @@
+ import type { FastifyPluginAsync } from 'fastify';
+ import { stripeWebhookRoute } from './stripe.js';
+ 
+ export const webhooksPlugin: FastifyPluginAsync = async (fastify) => {
++  fastify.addContentTypeParser(
++    'application/json',
++    { parseAs: 'buffer' },
++    (_req, body, done) => {
++      done(null, body);
++    },
++  );
 +
-+  // Mount before express.json() so Stripe HMAC checks see untouched bytes.
-+  app.use('/webhooks', webhooksRouter);
-   app.use(express.json({ limit: '1mb' }));
--  app.use('/webhooks', webhooksRouter);
+   await fastify.register(stripeWebhookRoute);
+ };
 \`\`\`
 
-I also added \`express.raw({ type: 'application/json', limit: '512kb' })\` directly on \`POST /stripe\` in \`src/routes/webhooks/stripe.ts\`. Want me to run the webhook suite?`,
+Then pass \`request.body as Buffer\` straight to \`stripe.webhooks.constructEvent()\` in \`src/routes/webhooks/stripe.ts\`. Want me to run the webhook suite?`,
       },
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
         user: 'run the webhook tests',
-        reply: `Ran \`pnpm vitest run src/routes/webhooks\`. One test in \`stripe.test.ts\` failed at first because its helper sent \`JSON.stringify(payload)\` without setting \`content-type: application/json\`, so \`express.raw\` left \`req.body\` as \`{}\`. Fixed the test header and all 8 tests pass now.`,
+        reply: `Ran \`pnpm vitest run src/routes/webhooks\`. One test in \`stripe.test.ts\` failed with \`415 Unsupported Media Type\` because its \`app.inject()\` helper passed a stringified payload without setting \`content-type: application/json\`, so the scoped \`addContentTypeParser\` didn't match. Added the header in the test helper and all 8 tests pass now.`,
       },
     ],
   },
@@ -249,7 +258,7 @@ Since \`id\` is a ULID/UUID primary key, the pair is unique and Postgres satisfi
   },
   {
     key: 'hist-027',
-    title: 'Revoke refresh token family on reuse in OAuth callback',
+    title: 'revoke refresh token family on reuse in OAuth callback',
     agentId: 'demo-claude',
     repoId: 'relay-api',
     mode: 'fast',
@@ -274,7 +283,7 @@ Since \`id\` is a ULID/UUID primary key, the pair is unique and Postgres satisfi
   },
   {
     key: 'hist-028',
-    title: 'stripe invoice.paid dupes',
+    title: 'why is vitest hanging on auth.test.ts',
     agentId: 'demo-codex',
     repoId: 'relay-api',
     mode: 'fast',
@@ -283,47 +292,24 @@ Since \`id\` is a ULID/UUID primary key, the pair is unique and Postgres satisfi
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: `A customer got billed/provisioned twice on renewal even though \`stripe_events\` has a \`PRIMARY KEY (event_id)\`. Pulled these two lines from prod logs 80ms apart:
+        user: `\`pnpm vitest run src/auth/__tests__/auth.test.ts\` prints all 11 tests passing and then just sits there for ~10s before forcing an exit. Any idea which open handle is keeping the worker alive?`,
+        reply: `Two things in \`src/auth/__tests__/auth.test.ts\`:
+1. The token-expiry test calls \`vi.useFakeTimers()\` inline without restoring \`vi.useRealTimers()\` in \`afterEach\`.
+2. \`createJwksClient()\` starts a 5-minute \`setInterval\` background refresh timer, and the test never calls \`jwks.close()\` on teardown, so Node's event loop waits on the active interval.
 
-\`\`\`
-[billing] provisioned seats org=org_01J9X4M2 qty=25 event=evt_3QX8a12eZvKYlo2C01
-[billing] provisioned seats org=org_01J9X4M2 qty=25 event=evt_3QX8a12eZvKYlo2C09
-\`\`\``,
-        reply: `Look at \`src/routes/webhooks/stripe.ts\`—my first guess is \`INSERT INTO stripe_events ... ON CONFLICT (event_id) DO NOTHING\` isn't checking \`RETURNING event_id\`, so duplicate deliveries fall through into \`provisionSeats()\`. Let me check the handler.`,
+Add an \`afterEach\` calling \`vi.useRealTimers()\` and \`await jwks?.close()\`.`,
       },
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: 'no, we already check `RETURNING event_id`. look closer at the two IDs—those are different `evt_` IDs',
-        reply: `You're right, those are two distinct Stripe events. Looking at \`src/billing/webhook-handlers.ts\`, both \`checkout.session.completed\` and \`invoice.paid\` call \`provisionSeats(orgId, subscriptionId, qty)\`, and Stripe emits both for the same invoice when a checkout session finishes.
-
-We shouldn't rely on \`stripe_events.event_id\` alone to prevent double provisioning.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'makes sense. how should we dedupe across event types without dropping genuine seat changes on the next renewal?',
-        reply: `Key provisioning claims on the Stripe \`invoice.id\` (e.g., \`billing_provision_claims(stripe_invoice_id PRIMARY KEY, event_id, applied_at)\`) inside the same Postgres transaction that updates \`subscriptions.seat_limit\`.
-
-That way \`checkout.session.completed\` and \`invoice.paid\` for \`in_1QX...\` race safely on the primary key and only one applies, while next month's \`in_1QY...\` gets a new invoice ID.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'what if an old `invoice.paid` arrives out of order after `customer.subscription.updated` already lowered seats?',
-        reply: `Added \`last_stripe_event_created\` (unix seconds) on \`subscriptions\`. \`provisionSeats()\` checks \`WHERE id = $1 AND (last_stripe_event_created IS NULL OR last_stripe_event_created <= $2)\` so stale events still record in \`stripe_events\` for audit but don't overwrite newer subscription state.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'run the billing suite',
-        reply: `Ran \`pnpm vitest run src/billing\`. One out-of-order test failed initially because both synthetic events shared the same second timestamp and my first check used \`<\` instead of \`<=\` plus \`last_stripe_event_id\` tie-breaking. Fixed that condition and all 22 tests pass.`,
+        user: 'put those both in afterEach, want to verify it exits cleanly now?',
+        reply: `Ran \`pnpm vitest run src/auth/__tests__/auth.test.ts\` — all 11 tests pass and the worker exits immediately in 310ms with no dangling handles.`,
       },
     ],
   },
   {
     key: 'hist-029',
-    title: 'Fix SQLite FTS5 tokenizer for hyphenated slug ids',
+    title: 'fix SQLite FTS5 tokenizer for hyphenated slug ids',
     agentId: 'demo-kimi',
     repoId: 'relay-api',
     mode: 'fast',
@@ -376,46 +362,46 @@ Wrapping user search terms in double quotes fixes the syntax error immediately, 
 PostgresError: prepared statement "s1" already exists
     at ErrorResponse (node_modules/postgres/cjs/src/connection.js:788:26)
 
-Error: Connection terminated unexpectedly
-    at Socket.<anonymous> (node_modules/pg/lib/client.js:132:73)
+Error: write CONNECTION_CLOSED rds-staging.internal:6432
+    at Socket.closed (node_modules/postgres/cjs/src/connection.js:461:19)
 \`\`\``,
-        reply: `Those two look connected to pool lifetimes. Let's bump \`idleTimeoutMillis\` in \`src/db/pool.ts\` up to \`120_000\` and check if \`pgbouncer.ini\` has \`server_idle_timeout\` set too aggressively.`,
+        reply: `Those two look connected to pool lifetimes in \`postgres.js\`. Let's bump \`idle_timeout\` in \`src/db/client.ts\` up to \`120\` and check if \`pgbouncer.ini\` has \`server_idle_timeout\` set too aggressively.`,
       },
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: 'bumped `idleTimeoutMillis` to 120s and `prepared statement already exists` is actually firing more often now',
+        user: 'bumped `idle_timeout` to 120 and `prepared statement already exists` is actually firing more often now',
         reply: `Wait—look at the error again: \`prepared statement "s1" already exists\` is classic PgBouncer \`pool_mode = transaction\`. In transaction pooling, PgBouncer hands different Postgres backend connections to the client on each transaction, so named prepared statements registered on one backend collide or disappear on the next.`,
       },
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "don't flip PgBouncer to `session` mode—we need transaction pooling for our pod count. Doesn't our `postgres` / Drizzle client have a `prepare: false` option?",
-        reply: `Yes—keeping \`pool_mode = transaction\` in PgBouncer and setting \`prepare: false\` in \`src/db/client.ts\` stops the driver from naming and caching prepared statements across pooled transactions.`,
+        user: "don't flip PgBouncer to `session` mode, we need transaction pooling for our pod count. Doesn't `postgres.js` have a `prepare: false` option?",
+        reply: `Yes—keeping \`pool_mode = transaction\` in PgBouncer and setting \`prepare: false\` in \`src/db/client.ts\` stops \`postgres.js\` from naming and caching prepared statements across pooled transactions.`,
       },
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: 'reverted the `idleTimeoutMillis` bump and set `prepare: false`. The prepared statement errors are gone, but we still see `Connection terminated unexpectedly` after ~60s of quiet traffic',
-        reply: `Check \`client_idle_timeout\` in \`pgbouncer.ini\` vs \`idleTimeoutMillis\` in Node. If PgBouncer's \`client_idle_timeout\` is \`60\` and Node's pool keeps idle connections for \`90s\` (or default \`10s\` disabled), PgBouncer closes the socket while Node still thinks it's warm and hands it to the next query.`,
+        user: 'reverted the `idle_timeout` bump and set `prepare: false`. The prepared statement errors are gone, but we still see `CONNECTION_CLOSED` after ~60s of quiet traffic',
+        reply: `Check \`client_idle_timeout\` in \`pgbouncer.ini\` vs \`idle_timeout\` in \`postgres.js\`. If PgBouncer's \`client_idle_timeout\` is \`60\` and \`postgres.js\` keeps idle connections open longer (or \`idle_timeout: 0\`), PgBouncer closes the socket while \`postgres.js\` still thinks it's warm and hands it to the next query.`,
       },
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: "yep, `client_idle_timeout = 60` in pgbouncer.ini. so set Node's `idleTimeoutMillis` under 60s?",
-        reply: `Set \`idleTimeoutMillis: 30_000\` (safely below PgBouncer's 60s) along with \`keepAlive: true\` and \`keepAliveInitialDelayMillis: 10_000\` so Node retires idle sockets cleanly before PgBouncer or the NLB drops them.`,
+        user: 'yep, `client_idle_timeout = 60` in pgbouncer.ini. so set `postgres.js` `idle_timeout` under 60s?',
+        reply: `Set \`idle_timeout: 20\` (safely below PgBouncer's 60s) and \`max_lifetime: 60 * 30\` in \`src/db/client.ts\` so \`postgres.js\` retires idle sockets cleanly before PgBouncer or the NLB drops them.`,
       },
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: 'deployed to staging and ran the 5-minute soak script — zero drops so far',
+        user: 'deployed to staging and ran the 5-minute soak script, zero drops so far',
         reply: `Good to hear. Keep an eye on \`db_pool_checkout_errors_total\` after the next prod deploy, and don't re-enable \`prepare: true\` unless we upgrade PgBouncer and turn on \`max_prepared_statements\`.`,
       },
     ],
   },
   {
     key: 'hist-031',
-    title: 'Propagate W3C traceparent headers through billing worker HTTP client',
+    title: 'propagate W3C traceparent headers through billing worker HTTP client',
     agentId: 'demo-gemini',
     repoId: 'relay-api',
     mode: 'fast',
@@ -432,7 +418,7 @@ Error: Connection terminated unexpectedly
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "make sure `traceparent` and `baggage` aren't forwarded to customer webhook URLs—that helper shouldn't leak internal trace IDs outside `.relay.internal`",
+        user: "make sure `traceparent` and `baggage` aren't forwarded to customer webhook URLs, that helper shouldn't leak internal trace IDs outside `.relay.internal`",
         reply: `Added a hostname allowlist check in \`src/lib/internal-http.ts\`: \`traceparent\` and \`baggage\` headers are only attached when \`url.hostname.endsWith('.relay.internal')\` or matches \`INTERNAL_SERVICE_HOSTS\`. Customer webhook delivery keeps using the separate \`deliverWebhookFetch()\` client with no trace headers.`,
       },
     ],
@@ -462,13 +448,13 @@ Error: Connection terminated unexpectedly
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "wait, if an admin upgrades their plan via Stripe, stale-while-revalidate can't hide the new seat limit for 60 seconds",
+        user: "actually, if an admin upgrades their plan via Stripe, stale-while-revalidate can't hide the new seat limit for 60 seconds",
         reply: `Right—the plan-update path has to invalidate eagerly. Should we broadcast an invalidation over Redis Pub/Sub to clear in-memory caches too, or are we only storing entitlements in Redis?`,
       },
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: 'Redis only—no local L1 cache. just `DEL` the key after the Postgres commit',
+        user: 'Redis only, no local L1 cache. just `DEL` the key after the Postgres commit',
         reply: `Added \`await redis.del(\`entitlements:\${orgId}\`)\` in an \`afterCommit\` callback inside \`src/billing/update-plan.ts\` so it never runs before the DB transaction commits or leaves stale pre-commit data in Redis.`,
       },
       {
@@ -481,7 +467,7 @@ Error: Connection terminated unexpectedly
   },
   {
     key: 'hist-033',
-    title: 'Design usage metering ledger and monthly invoice reconciliation job',
+    title: 'design usage metering ledger and monthly invoice reconciliation job',
     agentId: 'demo-claude',
     mode: 'fast',
     createdAtOffsetHours: 99,
@@ -555,14 +541,14 @@ When an existing key arrives with a different \`request_hash\`, should we return
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'Please use `422`—`relay-web` maps `409` on `POST /v2/orgs` straight to the "Organization slug is already taken" inline form error.',
+        user: 'Please use `422`, `relay-web` maps `409` on `POST /v2/orgs` straight to the "Organization slug is already taken" inline form error.',
         reply: `Set the mismatch error to \`422\` with \`code: 'idempotency_payload_mismatch'\` so \`relay-web\`'s slug-conflict handler isn't triggered. Also verified that \`key_in_flight\` (concurrent duplicate while the first request is still running) returns \`409\` with \`Retry-After: 1\`, and all 10 tests in \`idempotency.test.ts\` pass.`,
       },
     ],
   },
   {
     key: 'hist-035',
-    title: 'Replace shared HMAC secret with per-service JWTs on RPC',
+    title: 'replace shared HMAC secret with per-service JWTs on RPC',
     agentId: 'demo-codex',
     repoId: 'relay-api',
     mode: 'fast',
@@ -579,7 +565,7 @@ When an existing key arrives with a different \`request_hash\`, should we return
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: "we'll need a zero-downtime cutover—can receivers accept both HMAC and JWT behind a flag until all pods roll?",
+        user: "we'll need a zero-downtime cutover, can receivers accept both HMAC and JWT behind a flag until all pods roll?",
         reply: `Added dual-mode verification in \`internalAuthMiddleware()\`: it checks \`Authorization: Bearer\` first and falls back to \`X-Relay-Signature\` only when \`ALLOW_LEGACY_INTERNAL_HMAC=true\`, incrementing \`internal_auth_mode_total{mode="jwt|hmac"}\` so we can confirm HMAC traffic hits zero before flipping the flag off.`,
       },
       {
@@ -622,7 +608,7 @@ Updated \`src/jobs/ingest-stage-db.ts\` to \`-65536\` and left \`mmap_size\` uns
   },
   {
     key: 'hist-037',
-    title: 'Replace OFFSET pagination with keyset scan on 80M-row audit_events table',
+    title: 'quick jq filter for audit log jsonl export',
     agentId: 'demo-codex',
     repoId: 'relay-api',
     mode: 'fast',
@@ -631,52 +617,14 @@ Updated \`src/jobs/ingest-stage-db.ts\` to \`-65536\` and left \`mmap_size\` uns
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: `Deep pages on \`GET /v2/audit-events\` are timing out in prod. Here's the \`EXPLAIN (ANALYZE, BUFFERS)\` on an 80M-row snapshot:
+        user: `Need a quick \`jq\` one-liner on \`audit-events.jsonl\` to dump \`created_at\`, \`actor.email\`, and \`target_id\` as TSV only for \`member.role_updated\` events (some system rows omit \`actor.email\`).`,
+        reply: `Use \`select\` with \`// "-"\` fallback and \`@tsv\`:
 
+\`\`\`bash
+jq -r 'select(.action == "member.role_updated") | [.created_at, (.actor.email // "-"), .target_id] | @tsv' audit-events.jsonl
 \`\`\`
-Limit  (cost=19842.10..19941.25 rows=50 width=204) (actual time=1812.441..1814.102 rows=50 loops=1)
-  Buffers: shared hit=1920 read=18420
-  ->  Sort  (cost=19792.10..20210.44 rows=167336 width=204) (actual time=1804.112..1811.883 rows=20050 loops=1)
-        Sort Key: created_at DESC, id DESC
-        Sort Method: top-N heapsort  Memory: 5124kB
-        ->  Index Scan using idx_audit_org_id on audit_events  (cost=0.57..14102.88 rows=167336 width=204)
-              Index Cond: (org_id = 'org_01J8K9...'::text)
-Planning Time: 0.388 ms
-Execution Time: 1814.310 ms
-\`\`\``,
-        reply: `\`OFFSET 20000\` plus sorting 167k matching rows in memory is why it's reading 18k pages. Switched \`src/routes/audit-events.ts\` to keyset cursor pagination and added \`CREATE INDEX idx_audit_org_created ON audit_events (org_id, created_at DESC)\`.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: `Tested the new query on the snapshot and it's still doing a heapsort—why didn't it use an index-only order scan?
 
-\`\`\`
-Limit  (cost=18402.00..18451.12 rows=50 width=204) (actual time=1490.210..1491.004 rows=50 loops=1)
-  ->  Sort  (cost=18352.00..18770.34 rows=167336 width=204)
-        Sort Key: created_at DESC, id DESC
-        Sort Method: top-N heapsort  Memory: 5124kB
-        ->  Index Scan using idx_audit_org_created on audit_events
-\`\`\``,
-        reply: `The index only covered \`(org_id, created_at DESC)\`, so Postgres still had to sort to break ties on \`id DESC\`. Recreating the index as \`(org_id, created_at DESC, id DESC)\` and filtering with tuple comparison \`(created_at, id) < ($2, $3)\` lets the \`Limit\` read straight off the B-tree.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'updated the migration with `(org_id, created_at DESC, id DESC)` and CI failed: `ERROR: CREATE INDEX CONCURRENTLY cannot run inside a transaction block`',
-        reply: `Our migration runner wraps files in \`BEGIN ... COMMIT\` unless \`-- no-transaction\` is at the top of the file. Added \`-- no-transaction\` to \`migrations/042_audit_keyset_idx.sql\` and replaced the earlier index with \`DROP INDEX CONCURRENTLY IF EXISTS idx_audit_org_created\`.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: "ran it on staging—execution time dropped to ~4ms! wait, `GET /v2/audit-events` still runs a separate `SELECT COUNT(*)` for `totalCount`, isn't that going to keep scanning 167k rows?",
-        reply: `Yes, exact \`COUNT(*)\` will still scan every matching row for that org. We can either drop \`totalCount\` in favor of \`hasMore\` (\`limit + 1\`) or cap counting at \`1001\` with a subquery.`,
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'drop `totalCount`, `relay-web` only uses `nextCursor` now anyway',
-        reply: `Removed the \`COUNT(*)\` query from \`src/routes/audit-events.ts\`, switched to \`limit + 1\` \`nextCursor\` detection, and updated the route response schema and tests (12/12 passing).`,
+Since it's line-delimited JSON, \`jq\` streams each line directly without needing \`-s\`.`,
       },
     ],
   },
@@ -691,11 +639,11 @@ Limit  (cost=18402.00..18451.12 rows=50 width=204) (actual time=1490.210..1491.0
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: `Our Stripe usage-flush worker got rate-limited and hammered the API in a tight loop because \`Retry-After\` parsed to \`NaN\`:
+        user: `Our Stripe usage-flush worker got rate-limited and hammered the API in a tight loop because an upstream sent an HTTP-date \`Retry-After\` header instead of integer seconds and \`parseRetryAfterMs()\` returned \`NaN\`:
 
 \`\`\`
 HTTP/1.1 429 Too Many Requests
-Retry-After: Fri, 18 Dec 2026 18:14:22 GMT
+Retry-After: <HTTP-date>
 
 TimeoutNaNWarning: NaN is not a number. Timeout duration was set to 1.
     at meterFlushLoop (src/billing/meter-flush.ts:91:11)
@@ -712,7 +660,7 @@ TimeoutNaNWarning: NaN is not a number. Timeout duration was set to 1.
   },
   {
     key: 'hist-039',
-    title: 'Fix Postgres deadlock during concurrent workspace seat sync and invite',
+    title: 'fix Postgres deadlock during concurrent workspace seat sync and invite',
     agentId: 'demo-devin',
     repoId: 'relay-api',
     mode: 'fast',
@@ -785,7 +733,7 @@ If both transactions always lock the parent \`orgs\` row first via \`SELECT id F
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "don't swallow Postgres `23505` unique violations as generic 500s—map known constraints like `orgs_slug_key` to 409s",
+        user: "don't swallow Postgres `23505` unique violations as generic 500s, map known constraints like `orgs_slug_key` to 409s",
         reply: `Added a constraint map for \`23505\` (\`orgs_slug_key\` -> \`409 slug_already_exists\`, \`api_keys_prefix_key\` -> \`409\`) and \`23503\` -> \`400 invalid_reference\`. Unmapped SQLSTATE errors log internally with \`requestId\` and return a generic redacted 500.`,
       },
       {

@@ -13,8 +13,8 @@ export const BATCH_1_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "When I'm typing a ticket reply and hit Cmd+K then Escape in Safari, focus disappears to `document.body` instead of going back to the composer. Also Tab leaks out to the sidebar behind the palette.",
-        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/tickets/ReplyComposer.tsx\`. Two things are happening together:
+        user: "When I'm typing a thread reply and hit Cmd+K then Escape in Safari, focus disappears to `document.body` instead of going back to the composer. Also Tab leaks out to the sidebar behind the palette.",
+        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/threads/ReplyComposer.tsx\`. Two things are happening together:
 
 1. The Radix dialog closes synchronously on \`Escape\`, and Safari drops focus to \`body\` before the composer ref tries to reclaim it.
 2. \`CommandPalette\` has an \`onKeyDownCapture\` handler that calls \`e.stopPropagation()\` on \`Tab\` to cycle filter pills, which bypasses the dialog focus trap.
@@ -49,7 +49,7 @@ Patched that in \`CommandPalette.tsx\`. Can you retry Escape in Safari?`,
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: `Escape works now, wait no — running "Assign Ticket" from Cmd+K opens the assignee modal and then yanks focus back to the composer right after:
+        user: `Escape works now, wait no, running "Assign Thread" from Cmd+K opens the assignee modal and then yanks focus back to the composer right after:
 
 FAIL e2e/command-palette.spec.ts > Cmd+K > keeps focus inside secondary modal
 Error: expect(locator).toBeFocused() failed
@@ -62,13 +62,13 @@ Received: <textarea data-testid="reply-composer" />`,
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Ran \`pnpm exec playwright test e2e/command-palette.spec.ts --project=webkit\` — 6/6 passed (Escape caret restore, Tab wrap, and "Assign Ticket" modal handoff).`,
+        reply: `Ran \`pnpm exec playwright test e2e/command-palette.spec.ts --project=webkit\` — 6/6 passed (Escape caret restore, Tab wrap, and "Assign Thread" modal handoff).`,
       },
     ],
   },
   {
     key: 'hist-002',
-    title: 'Investigate virtualized ticket list scroll jump during live SSE stream',
+    title: 'Investigate virtualized thread list scroll jump during live SSE stream',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -78,47 +78,47 @@ Received: <textarea data-testid="reply-composer" />`,
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "getting a weird scroll jump when the ticket table streams in, can you grep for virtualizer? Also feels janky when we've got ~150 tickets loaded.",
-        reply: `Found \`useVirtualizer\` in \`src/features/inbox/TicketList.tsx\`. Two issues jump out right away:
+        user: "getting a weird scroll jump when the thread list streams in, can you grep for virtualizer? Also feels janky when we've got ~150 threads loaded.",
+        reply: `Found \`useVirtualizer\` in \`src/features/inbox/ThreadList.tsx\`. Two issues jump out right away:
 
-- \`useTicketRowState(id)\` in \`src/stores/inboxSelectors.ts\` allocates a fresh \`{ unread, assignee, slaStatus }\` object on every SSE event, so \`React.memo\` on \`TicketRow\` never bails out.
-- \`groupTicketsByDay()\` runs unmemoized inside render and recreates \`Intl.DateTimeFormat\` per row on every scroll tick.
+- \`useThreadRowState(id)\` in \`src/stores/inboxSelectors.ts\` allocates a fresh \`{ unread, assignee, status }\` object on every SSE event, so \`React.memo\` on \`ThreadRow\` never bails out.
+- \`groupThreadsByDay()\` runs unmemoized inside render and recreates \`Intl.DateTimeFormat\` per row on every scroll tick.
 
-Should I profile a 150-ticket scroll trace first or go ahead and split the selector?`,
+Should I profile a 150-thread scroll trace first or go ahead and split the selector?`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'fix the selector and grouping first, then check the scroll trace',
-        reply: `Switched \`useTicketRowState\` to shallow-compared primitives and hoisted a module-level \`DateTimeFormat\` plus memoized flat items array (\`header\` + \`ticket\` rows).
+        reply: `Switched \`useThreadRowState\` to shallow-compared primitives and hoisted a module-level \`DateTimeFormat\` plus memoized flat items array (\`header\` + \`thread\` rows).
 
 In a 150-row DevTools trace, commit time during fast wheel scrolling dropped from ~22ms per frame down to ~3.4ms.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "scrolling is smooth now, but whenever a background ticket updates via SSE while I'm scrolled down looking at yesterday's queue, my scroll position jumps up by one row",
-        reply: `In \`TicketList.tsx\`, \`useVirtualizer\` was using array index keys instead of ticket IDs, and \`inboxStore\` re-sorted the \`Today\` group in place whenever \`updatedAt\` changed — shifting every index below it.
+        user: "scrolling is smooth now, but whenever a background thread updates via SSE while I'm scrolled down looking at yesterday's inbox, my scroll position jumps up by one row",
+        reply: `In \`ThreadList.tsx\`, \`useVirtualizer\` was using array index keys instead of thread IDs, and \`inboxStore\` re-sorted the \`Today\` group in place whenever \`updatedAt\` changed — shifting every index below it.
 
 Added \`getItemKey: (i) => items[i].key\` and enabled \`shouldAdjustScrollPositionOnItemSizeChange\`, plus pinned a \`"New activity above"\` pill when \`scrollOffset > 120\` instead of shifting rows above the viewport.`,
       },
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "Wait — on the SSE stream side, `ticket.updated` fires for silent SLA metadata ticks too, not just customer replies. Shouldn't the list only bump tickets on `lastCustomerReplyAt`?",
-        reply: `Yes, \`inboxStore.ts\` was sorting on \`ticket.updatedAt\`. Changed the sort key to \`ticket.lastActivityAt\` (ignoring background SLA heartbeat ticks) so silent metric updates don't reorder the queue at all.`,
+        user: "actually, on the SSE stream side, `thread.updated` fires for silent metadata ticks too, not just new replies. Shouldn't the list only bump threads on `lastReplyAt`?",
+        reply: `Yes, \`inboxStore.ts\` was sorting on \`thread.updatedAt\`. Changed the sort key to \`thread.lastActivityAt\` (ignoring background metadata heartbeat ticks) so silent metric updates don't reorder the inbox at all.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'nope, now pinned urgent tickets at the top get pushed down when new tickets stream in',
-        reply: `\`pinnedIds\` were folded into the same sorted array before slicing. Split \`pinnedItems\` into a dedicated sticky section above the virtualized body in \`TicketList.tsx\` so live updates only insert into the unpinned feed.`,
+        user: 'nope, now pinned threads at the top get pushed down when new threads stream in',
+        reply: `\`pinnedIds\` were folded into the same sorted array before slicing. Split \`pinnedItems\` into a dedicated sticky section above the virtualized body in \`ThreadList.tsx\` so live updates only insert into the unpinned feed.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Ran \`pnpm vitest run src/features/inbox/TicketList.test.tsx\` — 11 passed, including the \`scrollTop\` invariance check during live SSE events.`,
+        reply: `Ran \`pnpm vitest run src/features/inbox/ThreadList.test.tsx\` — 11 passed, including the \`scrollTop\` invariance check during live SSE events.`,
       },
     ],
   },
@@ -133,7 +133,7 @@ Added \`getItemKey: (i) => items[i].key\` and enabled \`shouldAdjustScrollPositi
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: `After bumping to React 19, typing in the ticket composer stutters when the @mention menu is mounted. Pasted the React Profiler output for a single keystroke:
+        user: `After bumping to React 19, typing in the thread composer stutters when the @mention menu is mounted. Pasted the React Profiler output for a single keystroke:
 
 ReplyComposer: 1.8ms
   MentionPopover: 29.4ms (props changed: filters, onSelect)
@@ -155,7 +155,7 @@ Want me to split the context into actions vs state, or switch \`MentionPopover\`
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'wait, now pressing Enter while typing fast selects the old highlighted teammate from before `useDeferredValue` caught up',
+        user: 'also, now pressing Enter while typing fast selects the old highlighted teammate from before `useDeferredValue` caught up',
         reply: `Right — \`activeIndex\` was reset inside a \`useEffect\` tied to \`filteredTeammates\`, leaving a 1-frame window where Enter acted on stale results. Reset \`activeIndex\` synchronously during render when \`deferredQuery !== query\` (and block Enter commit until \`query === deferredQuery\`).`,
       },
       {
@@ -208,7 +208,7 @@ If a second failure happens within 15s (offline or broken CDN), it lets \`RouteE
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: "what if they've got an unsaved ticket draft when it triggers?",
+        user: "what if they've got an unsaved thread draft when it triggers?",
         reply: `Right — updated \`chunkReloadGuard.ts\` to skip auto-reload when \`hasDirtyDrafts()\` returns true and instead fire a persistent toast (\`"A new version of Relay is ready — click to reload"\`) so we don't wipe unsent text. Added unit tests in \`src/lib/chunkReloadGuard.test.ts\` (5/5 passed).`,
       },
     ],
@@ -224,8 +224,8 @@ If a second failure happens within 15s (offline or broken CDN), it lets \`RouteE
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "The reply bar at the bottom of `/tickets/:id` gets chopped off under Safari's bottom URL bar on iPhone. Can you check `TicketDetailLayout.tsx`?",
-        reply: `In \`src/features/tickets/TicketDetailLayout.tsx\`, the outer shell uses \`h-screen\` (\`height: 100vh\`). On mobile Safari, \`100vh\` equals the large viewport height with the toolbar collapsed, pushing the sticky footer below the visible fold when the URL bar is expanded.
+        user: "The reply bar at the bottom of `/threads/:id` gets chopped off under Safari's bottom URL bar on iPhone. Can you check `ThreadDetailLayout.tsx`?",
+        reply: `In \`src/features/threads/ThreadDetailLayout.tsx\`, the outer shell uses \`h-screen\` (\`height: 100vh\`). On mobile Safari, \`100vh\` equals the large viewport height with the toolbar collapsed, pushing the sticky footer below the visible fold when the URL bar is expanded.
 
 Switched the root container to \`min-h-screen\` with \`sticky bottom-0\` on the composer wrapper.`,
       },
@@ -233,25 +233,25 @@ Switched the root container to \`min-h-screen\` with \`sticky bottom-0\` on the 
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'nope that broke mobile safari height, try dvh instead',
-        reply: `Switched \`TicketDetailLayout.tsx\` from \`min-h-screen\` to \`h-dvh\` (\`100dvh\`, with \`h-screen\` fallback right before it for older browsers) so the flex column shrinks dynamically as the Safari chrome expands/collapses.`,
+        reply: `Switched \`ThreadDetailLayout.tsx\` from \`min-h-screen\` to \`h-dvh\` (\`100dvh\`, with \`h-screen\` fallback right before it for older browsers) so the flex column shrinks dynamically as the Safari chrome expands/collapses.`,
       },
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Checked the staging URL inside our `relay-ios` WKWebView share sheet too — the send button sits right on top of the home indicator bar on iPhone 16.',
-        reply: `Added \`pb-[max(0.75rem,env(safe-area-inset-bottom))]\` to the composer footer in \`TicketDetailLayout.tsx\` and set \`viewport-fit=cover\` in \`index.html\` so both standalone Safari and the \`relay-ios\` WKWebView clear the home indicator.`,
+        user: 'Checked the staging URL inside our `relay-ios` WKWebView share sheet too, the send button sits right on top of the home indicator bar on iPhone 16.',
+        reply: `Added \`pb-[max(0.75rem,env(safe-area-inset-bottom))]\` to the composer footer in \`ThreadDetailLayout.tsx\` and set \`viewport-fit=cover\` in \`index.html\` so both standalone Safari and the \`relay-ios\` WKWebView clear the home indicator.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'wait, now when the iOS software keyboard opens, `h-dvh` jumps awkwardly while scrolling messages',
+        user: 'one thing, now when the iOS software keyboard opens, `h-dvh` jumps awkwardly while scrolling messages',
         reply: `Removed \`h-dvh\` from the inner scroll area and locked the outer shell with \`h-dvh overflow-hidden\` plus \`overscroll-behavior-y: contain\` on the message list, so the page body doesn't rubber-band behind the keyboard.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'verified on physical iphone + simulator, looks clean now. commit-ready?',
-        reply: `Ran \`pnpm --filter relay-web typecheck\` and \`pnpm exec playwright test e2e/ticket-mobile-layout.spec.ts\` — 4/4 passed across 390x844 and desktop viewports.`,
+        reply: `Ran \`pnpm --filter relay-web typecheck\` and \`pnpm exec playwright test e2e/thread-mobile-layout.spec.ts\` — 4/4 passed across 390x844 and desktop viewports.`,
       },
     ],
   },
@@ -294,7 +294,7 @@ Set \`font-variant-ligatures: none\` on the \`<pre>\` block so \`=>\` or \`!=\` 
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "Design QA flagged the line numbers in our SLA template diff view — they're barely readable in dark mode (`#3f3f46` on `#18181b`). Can you check our token file and bump them to pass WCAG AA?",
+        user: "Design QA flagged the line numbers in our thread revision diff view, they're barely readable in dark mode (`#3f3f46` on `#18181b`). Can you check our token file and bump them to pass WCAG AA?",
         reply: `Checked \`src/styles/tokens.css\`: \`--diff-gutter-fg\` in \`[data-theme="dark"]\` is \`#3f3f46\` against \`#18181b\`, which is only ~1.9:1 contrast.
 
 Bumped \`--diff-gutter-fg\` to \`#8e8e9a\` (5.4:1 on \`#18181b\`, 4.7:1 on the added-line green tint \`#14291e\`), and updated \`--diff-gutter-border\` to \`#2e2e36\`.`,
@@ -309,7 +309,7 @@ Bumped \`--diff-gutter-fg\` to \`#8e8e9a\` (5.4:1 on \`#18181b\`, 4.7:1 on the a
   },
   {
     key: 'hist-008',
-    title: 'Design review for multi-column SLA escalation rules settings layout',
+    title: 'Design review for multi-column inbox routing rules settings layout',
     agentId: 'demo-gemini',
     mode: 'fast',
     createdAtOffsetHours: 23,
@@ -317,16 +317,16 @@ Bumped \`--diff-gutter-fg\` to \`#8e8e9a\` (5.4:1 on \`#18181b\`, 4.7:1 on the a
       {
         authorId: 'local:rachel-morales',
         authorName: 'Rachel Morales',
-        user: "Before Hannah builds the SLA escalation editor, we're debating a 560px slide-over drawer vs a dedicated `/settings/sla/:id` page. Each rule has 2-3 condition rows, a breach timer, and a Slack/PagerDuty target list. Which fits better?",
-        reply: `Go with a dedicated \`/settings/sla/:id\` page (or a wide 880px modal) rather than a 560px slide-over drawer.
+        user: "Before Hannah builds the inbox routing rule editor, we're debating a 560px slide-over drawer vs a dedicated `/settings/rules/:id` page. Each rule has 2-3 condition rows, a quiet-hours window, and a Slack/webhook target list. Which fits better?",
+        reply: `Go with a dedicated \`/settings/rules/:id\` page (or a wide 880px modal) rather than a 560px slide-over drawer.
 
-Once a condition row has \`Field\` + \`Operator\` + \`Value\` + \`Remove\`, 560px forces each condition to wrap onto two lines, and nested Slack channel pickers clip awkwardly near the right edge. A full settings subpage also gives you room for a live \`"Preview matching tickets"\` count column on the right and shareable deep links from audit logs.`,
+Once a condition row has \`Field\` + \`Operator\` + \`Value\` + \`Remove\`, 560px forces each condition to wrap onto two lines, and nested Slack channel pickers clip awkwardly near the right edge. A full settings subpage also gives you room for a live \`"Preview matching threads"\` count column on the right and shareable deep links from audit logs.`,
       },
     ],
   },
   {
     key: 'hist-009',
-    title: 'Debounce inbox search input without stale results',
+    title: 'debounce inbox search input without stale results',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -335,8 +335,8 @@ Once a condition row has \`Field\` + \`Operator\` + \`Value\` + \`Remove\`, 560p
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'When I type fast in the inbox search bar and then backspace, an older slower response sometimes arrives late and overwrites the newer search results. Can you look at `src/features/inbox/useTicketSearch.ts`?',
-        reply: `\`useTicketSearch.ts\` debounces the query string by 200ms with \`setTimeout\`, but the \`fetchTickets(query)\` call inside \`useEffect\` has no \`AbortController\` and doesn't ignore out-of-order responses.
+        user: 'When I type fast in the inbox search bar and then backspace, an older slower response sometimes arrives late and overwrites the newer search results. Can you look at `src/features/inbox/useThreadSearch.ts`?',
+        reply: `\`useThreadSearch.ts\` debounces the query string by 200ms with \`setTimeout\`, but the \`fetchThreads(query)\` call inside \`useEffect\` has no \`AbortController\` and doesn't ignore out-of-order responses.
 
 If \`"billing"\` takes 400ms and \`""\` (cleared) takes 40ms, \`"billing"\` resolves last and stomps on the reset list.`,
       },
@@ -344,8 +344,8 @@ If \`"billing"\` takes 400ms and \`""\` (cleared) takes 40ms, \`"billing"\` reso
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'wire up AbortController and skip debounce when clearing to empty string',
-        reply: `Updated \`src/features/inbox/useTicketSearch.ts\`:
-- Passes \`controller.signal\` into \`fetchTickets(query, { signal })\` and calls \`controller.abort()\` in the effect cleanup.
+        reply: `Updated \`src/features/inbox/useThreadSearch.ts\`:
+- Passes \`controller.signal\` into \`fetchThreads(query, { signal })\` and calls \`controller.abort()\` in the effect cleanup.
 - Bypasses the 180ms debounce when \`query.trim() === ''\` so clicking Clear resets immediately.
 - Keeps a monotonic \`requestSeq\` check before calling \`setResults\` as a second guard.`,
       },
@@ -353,7 +353,7 @@ If \`"billing"\` takes 400ms and \`""\` (cleared) takes 40ms, \`"billing"\` reso
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Added a fake-timer test in \`src/features/inbox/useTicketSearch.test.ts\` where the first query resolves after the second; \`pnpm vitest run src/features/inbox/useTicketSearch.test.ts\` passed (7/7).`,
+        reply: `Added a fake-timer test in \`src/features/inbox/useThreadSearch.test.ts\` where the first query resolves after the second; \`pnpm vitest run src/features/inbox/useThreadSearch.test.ts\` passed (7/7).`,
       },
     ],
   },
@@ -403,7 +403,7 @@ Want me to add the v4 \`@layer base { *, ::before, ::after { border-color: var(-
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: 'what about `<input>` focus rings and `divide-y`?',
+        user: 'what about <input> focus rings and divide-y?',
         reply: `Included \`divide-x\` / \`divide-y\` children in the same \`@layer base\` rule (\`--border-subtle\`) and verified \`ring-offset-background\` on inputs in \`src/styles/app.css\`.`,
       },
       {
@@ -416,7 +416,7 @@ Want me to add the v4 \`@layer base { *, ::before, ::after { border-color: var(-
   },
   {
     key: 'hist-011',
-    title: 'Fix hydration mismatch on localized relative timestamps in SSR shell',
+    title: 'fix timezone midnight rollover bug in ThreadTimestamp',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -425,38 +425,31 @@ Want me to add the v4 \`@layer base { *, ::before, ::after { border-color: var(-
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: `Can you grep where we format relative timestamps? Seeing hydration warnings on \`/tickets\`:
+        user: `Users in US timezones are seeing threads in the inbox grouped under "Yesterday" right after 4pm PT, and \`ThreadTimestamp.tsx\` flips to tomorrow's date before local midnight. Can you check how we're calling \`Intl.DateTimeFormat\`?`,
+        reply: `Found the mismatch in \`src/components/ThreadTimestamp.tsx\` and \`src/features/inbox/ThreadList.tsx\`:
 
-Hydration failed because the server rendered HTML didn't match the client.
-  - Server: "2 hours ago" (UTC)
-  - Client: "2h ago"
-  at RelativeTime (src/components/RelativeTime.tsx:24:11)`,
-        reply: `Found \`src/components/RelativeTime.tsx\`. The server renders in UTC with \`Date.now()\` during SSR, while the client runs \`formatDistanceToNow()\` in the browser's locale/clock a few hundred milliseconds later — triggering a mismatch right at minute boundaries (and between server/client locale defaults).
+1. \`ThreadTimestamp.tsx\` formats the label with \`new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone: 'UTC' })\`, while the relative bucket helper checks \`isSameDay(date, new Date())\` in local time.
+2. After midnight UTC (4pm PT / 5pm PDT), the formatted UTC date jumps ahead by a day even though the thread is still in today's local \`ThreadList\` section.
 
-We can render the deterministic ISO/short UTC date on initial pass, then switch to the live relative string after mount in \`useEffect\`, keeping the exact UTC timestamp in the \`title\` attribute.`,
+We should drop the hardcoded \`timeZone: 'UTC'\` on display formatting so both \`ThreadTimestamp\` and \`ThreadList\` use the browser's resolved local timezone (while still accepting an optional \`timeZone\` prop for deterministic tests).`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user:
-          "won't switching in useEffect cause a visible flash of `" +
-          '2026-12-18' +
-          '` -> `' +
-          '4m ago' +
-          '` on every ticket row?',
-        reply: `Fair — if we pass \`renderedAtMs\` from the SSR request payload into \`<TimeProvider nowMs={...}>\` and pin \`locale\` from the request header, server and client compute the exact same relative string on first render. We only tick live updates after the first 30s interval fires.`,
+        user: "won't labels go stale if someone leaves the inbox tab open past local midnight?",
+        reply: `Yes — \`todayKey\` was computed once on mount, so an open tab wouldn't roll "Today" over to "Yesterday" at 00:00. Added a \`useMidnightTick()\` hook that schedules a single \`setTimeout\` to the next local \`00:00:00\` (clamped on \`visibilitychange\` in case the laptop slept) so \`ThreadTimestamp\` and \`ThreadList\` headers flip together cleanly.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'nice, wire that up and add a test for the SSR/client clock skew case',
-        reply: `Added \`TimeProvider\` in \`src/components/RelativeTime.tsx\` with an explicit \`initialNowMs\` prop from the SSR loader and deterministic \`en-US\` / user-locale matching. Added a Vitest SSR \`renderToString\` + \`hydrateRoot\` test in \`src/components/RelativeTime.test.tsx\` (5/5 passed, zero console warnings).`,
+        user: 'nice, wire that up and add a test for the PT evening rollover and DST',
+        reply: `Updated \`src/components/ThreadTimestamp.tsx\` to use a shared \`Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone })\` helper aligned with local calendar day keys, and wired \`useMidnightTick()\`. Added fake-timer tests in \`src/components/ThreadTimestamp.test.tsx\` covering \`America/Los_Angeles\` 17:00 UTC rollover, 23:59 -> 00:00 midnight tick, and DST transition (6/6 passed).`,
       },
     ],
   },
   {
     key: 'hist-012',
-    title: 'sticky table header z-index overlap',
+    title: 'add tooltip to copy thread link button',
     agentId: 'demo-kimi',
     repoId: 'relay-web',
     mode: 'fast',
@@ -465,16 +458,20 @@ We can render the deterministic ISO/short UTC date on initial pass, then switch 
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'Why does the `TicketTable` sticky `<thead>` paint on top of the row-action dropdown menu when scrolled down, even though the dropdown has `z-50`?',
-        reply: `In \`src/features/inbox/TicketTable.tsx\`, each \`<tbody>\` row has \`transform: translateY(...)\` for virtualization, which creates a new stacking context per row. That traps the row's \`z-50\` dropdown inside its own row stacking context, so the sibling \`<thead>\` (\`position: sticky; z-10\`) paints above it.
-
-Render the row-action \`DropdownMenu.Portal\` into \`document.body\` (outside the virtualized \`<tbody>\`) so its \`z-50\` competes in the root stacking context instead of inside the transformed row.`,
+        user: 'can you add a "Copy thread link" tooltip to the link icon button in the thread header? right now hovering it shows nothing',
+        reply: `Wrapped the copy link icon button in \`src/features/threads/ThreadHeader.tsx\` with our \`<Tooltip content="Copy thread link" side="bottom">\`.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'make it switch to Copied after clicking too',
+        reply: `Updated \`ThreadHeader.tsx\` so clicking swaps the tooltip text to \`"Copied"\` for 1.5s after \`navigator.clipboard.writeText\` resolves, then resets to \`"Copy thread link"\`.`,
       },
     ],
   },
   {
     key: 'hist-013',
-    title: 'Add arrow-key nav to inbox filter combobox',
+    title: 'add arrow-key nav to inbox filter combobox',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -483,7 +480,7 @@ Render the row-action \`DropdownMenu.Portal\` into \`document.body\` (outside th
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "Keyboard users can't ArrowDown through the inbox filter combobox (`Status`, `Priority`, `Assignee`) — focus stays trapped in the filter search input. Check `src/features/inbox/FilterCombobox.tsx`.",
+        user: "Keyboard users can't ArrowDown through the inbox filter combobox (`Status`, `Priority`, `Assignee`), focus stays trapped in the filter search input. Check `src/features/inbox/FilterCombobox.tsx`.",
         reply: `In \`FilterCombobox.tsx\`, the \`<input>\` captures focus while options live in a separate \`<ul>\`, and there's no \`onKeyDown\` handler for \`ArrowDown\` / \`ArrowUp\` / \`Enter\` or \`aria-activedescendant\`.
 
 Quick question: when pressing \`ArrowDown\` on the last option, should it wrap back to the first option or stop at the bottom?`,
@@ -519,17 +516,17 @@ Quick question: when pressing \`ArrowDown\` on the last option, should it wrap b
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: `\`tickets-bulk-close.spec.ts\` keeps timing out in CI ~1 out of 5 runs:
+        user: `\`threads-bulk-archive.spec.ts\` keeps timing out in CI ~1 out of 5 runs:
 
-1) [chromium] › e2e/tickets-bulk-close.spec.ts:34:5 › closes selected tickets
+1) [chromium] › e2e/threads-bulk-archive.spec.ts:34:5 › archives selected threads
   Test timeout of 30000ms exceeded.
   Error: page.waitForResponse: Test ended.
-    at e2e/tickets-bulk-close.spec.ts:41:16`,
-        reply: `Looked at \`e2e/tickets-bulk-close.spec.ts\` around line 38:
+    at e2e/threads-bulk-archive.spec.ts:41:16`,
+        reply: `Looked at \`e2e/threads-bulk-archive.spec.ts\` around line 38:
 
 \`\`\`ts
-await page.getByRole('button', { name: 'Close selected' }).click();
-await page.waitForResponse((res) => res.url().includes('/api/tickets/bulk') && res.status() === 200);
+await page.getByRole('button', { name: 'Archive selected' }).click();
+await page.waitForResponse((res) => res.url().includes('/api/threads/bulk') && res.status() === 200);
 \`\`\`
 
 Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast API responses in CI resolve before Playwright starts listening. Registering \`const responsePromise = page.waitForResponse(...)\` before \`click()\` and bumping the action timeout should fix it.`,
@@ -538,19 +535,19 @@ Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast 
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: "don't bump the timeout, just fix the listener race and check if any other specs in `e2e/` do the same thing",
-        reply: `Kept the default 30s timeout and moved \`waitForResponse\` ahead of \`click()\` with \`Promise.all([page.waitForResponse(...), click()])\`. Grepped \`e2e/\` for \`waitForResponse\` and found two more instances with the same race in \`e2e/saved-views.spec.ts\` and \`e2e/sla-rules.spec.ts\`.`,
+        reply: `Kept the default 30s timeout and moved \`waitForResponse\` ahead of \`click()\` with \`Promise.all([page.waitForResponse(...), click()])\`. Grepped \`e2e/\` for \`waitForResponse\` and found two more instances with the same race in \`e2e/saved-views.spec.ts\` and \`e2e/routing-rules.spec.ts\`.`,
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: 'patch those two as well',
-        reply: `Updated \`e2e/saved-views.spec.ts\` and \`e2e/sla-rules.spec.ts\` to register \`waitForResponse\` before clicking.`,
+        reply: `Updated \`e2e/saved-views.spec.ts\` and \`e2e/routing-rules.spec.ts\` to register \`waitForResponse\` before clicking.`,
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: 'run `tickets-bulk-close.spec.ts` with `--repeat-each=10` to make sure',
-        reply: `Ran \`pnpm exec playwright test e2e/tickets-bulk-close.spec.ts --repeat-each=10\` — 10/10 failed on run 4? Wait: 9 passed, 1 failed with:
+        user: 'run `threads-bulk-archive.spec.ts` with `--repeat-each=10` to make sure',
+        reply: `Ran \`pnpm exec playwright test e2e/threads-bulk-archive.spec.ts --repeat-each=10\` — 10/10 failed on run 4? Wait: 9 passed, 1 failed with:
 
 \`Expected status 200, received 409\` on a rapid double-selection test because the previous optimistic mutation was still in flight.`,
       },
@@ -558,13 +555,13 @@ Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast 
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: 'wait for the initial list load badge to settle before clicking, then re-run',
-        reply: `Added \`await expect(page.getByTestId('inbox-syncing')).toBeHidden()\` before bulk-selecting in \`e2e/tickets-bulk-close.spec.ts\`, then re-ran \`--repeat-each=10\` — 10/10 passed, plus \`saved-views.spec.ts\` and \`sla-rules.spec.ts\` passed.`,
+        reply: `Added \`await expect(page.getByTestId('inbox-syncing')).toBeHidden()\` before bulk-selecting in \`e2e/threads-bulk-archive.spec.ts\`, then re-ran \`--repeat-each=10\` — 10/10 passed, plus \`saved-views.spec.ts\` and \`routing-rules.spec.ts\` passed.`,
       },
     ],
   },
   {
     key: 'hist-015',
-    title: 'Add optimistic pin toggle to ticket sidebar',
+    title: 'add optimistic pin toggle to thread sidebar',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -573,16 +570,16 @@ Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast 
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "Pinning a ticket in `TicketSidebar.tsx` waits ~300ms for the API response before moving the item, so it feels sluggish. Let's make it optimistic with rollback if the request fails.",
-        reply: `Added optimistic state in \`src/features/inbox/usePinTicket.ts\` using TanStack Query's \`onMutate\` / \`onError\` rollback:
-- Immediately flips \`isPinned\` in the cached ticket list and cancels any in-flight \`['tickets']\` refetch so stale polling doesn't overwrite it.
-- Restores the previous snapshot and shows an error toast if \`PATCH /api/tickets/:id/pin\` rejects.`,
+        user: "Pinning a thread in `ThreadSidebar.tsx` waits ~300ms for the API response before moving the item, so it feels sluggish. Let's make it optimistic with rollback if the request fails.",
+        reply: `Added optimistic state in \`src/features/inbox/usePinThread.ts\` using TanStack Query's \`onMutate\` / \`onError\` rollback:
+- Immediately flips \`isPinned\` in the cached thread list and cancels any in-flight \`['threads']\` refetch so stale polling doesn't overwrite it.
+- Restores the previous snapshot and shows an error toast if \`PATCH /api/threads/:id/pin\` rejects.`,
       },
       {
         authorId: 'local:rachel-morales',
         authorName: 'Rachel Morales',
-        user: 'Quick product check before we merge: if Hannah pins a ticket, does it pin just for her or for the whole workspace?',
-        reply: `Right now \`PATCH /api/tickets/:id/pin\` writes \`pinnedByUser\` scoped to the current user's sidebar preferences, not a shared workspace pin, so teammates' queues won't reorder unexpectedly.`,
+        user: 'Quick product check before we merge: if Hannah pins a thread, does it pin just for her or for the whole workspace?',
+        reply: `Right now \`PATCH /api/threads/:id/pin\` writes \`pinnedByUser\` scoped to the current user's sidebar preferences, not a shared workspace pin, so teammates' inboxes won't reorder unexpectedly.`,
       },
     ],
   },
@@ -629,7 +626,7 @@ Also cleared \`bannerTimer\` on \`source.onopen\` and reset the heartbeat deadli
   },
   {
     key: 'hist-017',
-    title: 'Preserve unsaved reply composer drafts across workspace route changes',
+    title: 'preserve unsaved reply composer drafts across workspace route changes',
     agentId: 'demo-claude',
     repoId: 'relay-web',
     mode: 'fast',
@@ -638,36 +635,36 @@ Also cleared \`bannerTimer\` on \`source.onopen\` and reset the heartbeat deadli
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: `If an agent starts typing a reply on \`/tickets/418\`, clicks Settings to grab a macro, and comes back, the draft is gone. Here's how \`useReplyDraft\` currently works:
+        user: `If a teammate starts typing a reply on \`/threads/418\`, clicks Settings to check notification prefs, and comes back, the draft is gone. Here's how \`useReplyDraft\` currently works:
 
 \`\`\`ts
-export function useReplyDraft(ticketId: string) {
+export function useReplyDraft(threadId: string) {
   const [text, setText] = useState('');
-  useEffect(() => { setText(''); }, [ticketId]);
+  useEffect(() => { setText(''); }, [threadId]);
   return [text, setText] as const;
 }
 \`\`\`
 
-How should we persist drafts per ticket without bloating localStorage?`,
-        reply: `Keep a bounded LRU map (e.g. last 25 ticket IDs) in \`sessionStorage\` under \`relay:reply-drafts\` (or \`localStorage\` if you want drafts to survive tab close), keyed by \`ticketId\`. Write on a 250ms debounce and delete the entry inside the submit success handler so sent replies don't reappear.`,
+How should we persist drafts per thread without bloating localStorage?`,
+        reply: `Keep a bounded LRU map (e.g. last 25 thread IDs) in \`sessionStorage\` under \`relay:reply-drafts\` (or \`localStorage\` if you want drafts to survive tab close), keyed by \`threadId\`. Write on a 250ms debounce and delete the entry inside the submit success handler so sent replies don't reappear.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "use `localStorage` so an accidental tab close doesn't lose a long customer reply, and cap at 25 entries",
-        reply: `Implemented the 25-entry LRU draft store in \`src/components/tickets/useReplyDraft.ts\` backed by \`localStorage\`, reading the initial draft synchronously in \`useState(() => readDraft(ticketId))\` and syncing when \`ticketId\` changes.`,
+        user: "use `localStorage` so an accidental tab close doesn't lose a long reply, and cap at 25 entries",
+        reply: `Implemented the 25-entry LRU draft store in \`src/components/threads/useReplyDraft.ts\` backed by \`localStorage\`, reading the initial draft synchronously in \`useState(() => readDraft(threadId))\` and syncing when \`threadId\` changes.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: "what if they switch between two workspaces? we don't want ticket #12 in workspace A showing up in workspace B",
-        reply: `Keyed each entry by \`\${workspaceId}:\${ticketId}\` instead of \`ticketId\` alone, and ignored \`QuotaExceededError\` in \`try/catch\` if storage is full.`,
+        user: "what if they switch between two workspaces? we don't want thread #12 in workspace A showing up in workspace B",
+        reply: `Keyed each entry by \`\${workspaceId}:\${threadId}\` instead of \`threadId\` alone, and ignored \`QuotaExceededError\` in \`try/catch\` if storage is full.`,
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: 'run tests',
-        reply: `Ran \`pnpm vitest run src/components/tickets/useReplyDraft.test.ts\` — 8/8 passed (LRU eviction at 26th ticket, workspace isolation, and clear-on-send).`,
+        reply: `Ran \`pnpm vitest run src/components/threads/useReplyDraft.test.ts\` — 8/8 passed (LRU eviction at 26th thread, workspace isolation, and clear-on-send).`,
       },
     ],
   },
@@ -697,7 +694,7 @@ Ran \`pnpm --filter relay-web build\` — total client JS bundle dropped by 67.4
   },
   {
     key: 'hist-019',
-    title: 'Fix tooltip flicker inside scrollable drawer',
+    title: 'fix tooltip flicker inside scrollable drawer',
     agentId: 'demo-codex',
     repoId: 'relay-web',
     mode: 'fast',
@@ -706,7 +703,7 @@ Ran \`pnpm --filter relay-web build\` — total client JS bundle dropped by 67.4
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'The SLA badge tooltip inside `CustomerDrawer.tsx` strobes on/off rapidly if my cursor sits near the bottom edge of the badge.',
+        user: 'The status badge tooltip inside `ThreadDrawer.tsx` strobes on/off rapidly if my cursor sits near the bottom edge of the badge.',
         reply: `In \`src/components/ui/Tooltip.tsx\`, \`TooltipContent\` didn't have \`pointer-events-none\`, and \`sideOffset\` was \`2px\`. When the tooltip flipped above/below inside the scrollable drawer, it overlapped the cursor, stole hover from the trigger, closed itself, and repeated.
 
 Added \`pointer-events-none\` on \`TooltipContent\` and bumped default \`sideOffset\` to \`6\`.`,
@@ -734,7 +731,7 @@ We can pass a function to \`assetsInlineLimit\` that always returns \`false\` fo
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: "Definitely don't add `data:` to `font-src` in nginx — keeping fonts as separate files from `'self'` is way better for CDN caching too.",
+        user: "Definitely don't add `data:` to `font-src` in nginx, keeping fonts as separate files from `'self'` is way better for CDN caching too.",
         reply: `Updated \`vite.config.ts\` with:
 
 \`\`\`ts

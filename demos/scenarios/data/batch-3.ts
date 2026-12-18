@@ -12,7 +12,7 @@ export const BATCH_3_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: `Flipped \`SWIFT_STRICT_CONCURRENCY = complete\` on \`RelayApp\` in Xcode 16 and \`DraftStore.swift\` won't build anymore:
+        user: `Hitting a Swift 6 strict concurrency warning in \`SyncEngine.swift\` after adding the new actor — \`DraftStore.swift\` won't build:
 
 \`\`\`
 Sources/Sync/DraftStore.swift:48:19: error: sending 'self.pendingDrafts' risks causing data races
@@ -190,7 +190,7 @@ Here's the incoming URL and our AASA snippet:
 {
   "applinks": {
     "details": [{
-      "appIDs": ["9K4M2X8P1Q.com.relayhq.ios"],
+      "appIDs": ["9K4M2X8P1Q.com.io.relay.ios"],
       "components": [
         { "/": "/w/*/t/*", "?": { "comment": "?*" } },
         { "/": "/w/*/t/*" }
@@ -199,7 +199,7 @@ Here's the incoming URL and our AASA snippet:
   }
 }
 \`\`\`
-URL: \`https://app.relay.example/w/eng-infra/t/thr_9912?comment=msg_441&from=email\``,
+URL: \`https://app.relay.io/w/eng-infra/t/thr_9912?comment=msg_441&from=email\``,
         reply: [
           'On cold launch, `RelayApp.swift` stores `pendingDeepLink` as `URLComponents(url: url, resolvingAgainstBaseURL: false)?.path` in `@SceneStorage`, which strips `queryItems` before `ThreadDetailView` mounts.',
           '',
@@ -209,7 +209,7 @@ URL: \`https://app.relay.example/w/eng-infra/t/thr_9912?comment=msg_441&from=ema
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'Wait — on `relay-web` we actually support both `?comment=msg_441` and `#comment-msg_441` anchors in notification emails. Should iOS parse the fragment fallback too so older emails don’t break?',
+        user: 'actually, on `relay-web` we actually support both `?comment=msg_441` and `#comment-msg_441` anchors in notification emails. Should iOS parse the fragment fallback too so older emails don’t break?',
         reply: [
           'Yes, parsing the fragment keeps older notification links working with zero server change:',
           '',
@@ -325,8 +325,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
   "userId": "usr_0192",
   "threadId": "thr_4481",
   "eventType": "reply.created",
-  "collapseKey": null,
-  "createdAt": "2026-12-12T14:22:08.412Z"
+  "collapseKey": null
 }
 \`\`\``,
         reply: [
@@ -356,7 +355,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: 'Don’t forget `jobId: debounceKey` in BullMQ — if `flush-thread-push` stays in `completed` state, can the next burst 10 minutes later fail to enqueue?',
+        user: 'Don’t forget `jobId: debounceKey` in BullMQ, if `flush-thread-push` stays in `completed` state, can the next burst 10 minutes later fail to enqueue?',
         reply: [
           'Right, BullMQ deduplicates against retained completed jobs unless `removeOnComplete: true` is set (or the `jobId` includes a time bucket). Set `removeOnComplete: true, removeOnFail: 100` on `flush-thread-push` and delete `debounceKey` at the start of the worker handler before reading Postgres.',
         ].join('\n'),
@@ -365,7 +364,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
   },
   {
     key: 'hist-047',
-    title: 'Retry offline outbox mutations with exponential backoff after 503 errors',
+    title: 'retry offline outbox mutations with exponential backoff after 503 errors',
     agentId: 'demo-codex',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -403,7 +402,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Added unit tests with a fake clock in `OutboxBackoffTests.swift` — all 9 passing. Ready to wrap up.',
+        user: 'Added unit tests with a fake clock in `OutboxBackoffTests.swift`, all 9 passing. Ready to wrap up.',
         reply: [
           'Looks clean. One final check: cap `attemptCount` at 8 retries (~15 minutes total span) before moving the row to `.needsManualRetry` so a broken payload doesn’t burn battery indefinitely in the background.',
         ].join('\n'),
@@ -425,7 +424,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
         reply: [
           '`InboxRepository.markAllRead()` updates the main app’s SQLite file, but never writes the updated summary to the shared App Group container or notifies `WidgetCenter`.',
           '',
-          'Write a compact `WidgetInboxSnapshot` JSON into `FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.relayhq.ios")` whenever unread counts change, and call `WidgetCenter.shared.reloadTimelines(ofKind: "RelayInboxWidget")` debounced to at most once every 2 seconds.',
+          'Write a compact `WidgetInboxSnapshot` JSON into `FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.io.relay.ios")` whenever unread counts change, and call `WidgetCenter.shared.reloadTimelines(ofKind: "RelayInboxWidget")` debounced to at most once every 2 seconds.',
         ].join('\n'),
       },
       {
@@ -433,14 +432,14 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
         authorName: 'Tessa Lindqvist',
         user: 'Also, when `relay-ios` receives a background push while suspended, can the notification extension update the widget snapshot too?',
         reply: [
-          'Yes — both `UNNotificationServiceExtension` and the main app share the `group.com.relayhq.ios` container, and `WidgetCenter.shared.reloadAllTimelines()` is safe to call from the extension as long as you write the snapshot file atomically with `.atomic` before calling `reloadTimelines`.',
+          'Yes — both `UNNotificationServiceExtension` and the main app share the `group.com.io.relay.ios` container, and `WidgetCenter.shared.reloadAllTimelines()` is safe to call from the extension as long as you write the snapshot file atomically with `.atomic` before calling `reloadTimelines`.',
         ].join('\n'),
       },
     ],
   },
   {
     key: 'hist-049',
-    title: 'Compare SwiftData vs raw GRDB SQLite for offline thread full-text search',
+    title: 'compare SwiftData vs raw GRDB SQLite for offline thread full-text search',
     agentId: 'demo-gemini',
     mode: 'fast',
     createdAtOffsetHours: 147,
@@ -504,8 +503,8 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
           'You can trigger it in LLDB during an Xcode debug run:',
           '',
           '```lldb',
-          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.relayhq.ios.bg-sync"]',
-          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"com.relayhq.ios.bg-sync"]',
+          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.io.relay.ios.bg-sync"]',
+          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"com.io.relay.ios.bg-sync"]',
           '```',
           '',
           'Added a unit test in `BackgroundSyncTests.swift` that injects a cancelled `Task` and asserts `syncCursor` remains untouched when `AuthSession` is empty.',
@@ -514,7 +513,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Ran the LLDB expiration check locally — task sets `setTaskCompleted(success: false)` within 50ms and no leftover DB files get created.',
+        user: 'Ran the LLDB expiration check locally, task sets `setTaskCompleted(success: false)` within 50ms and no leftover DB files get created.',
         reply: [
           'Clean. Watch out for one detail in `BackgroundSyncTask.scheduleNext()`: only schedule the next `BGAppRefreshTaskRequest` when `AuthSession.isAuthenticated` is true, otherwise sign-out leaves no work scheduled anyway.',
         ].join('\n'),
@@ -523,7 +522,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
   },
   {
     key: 'hist-051',
-    title: 'Fix UNNotificationServiceExtension 24MB memory crash when decrypting rich push',
+    title: 'fix UNNotificationServiceExtension 24MB memory crash when decrypting rich push',
     agentId: 'demo-claude',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -562,7 +561,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Also noticed `RelaySyncCore` framework is linked into `RelayNotificationService` — is pulling in the whole sync module costing us memory at extension launch?',
+        user: 'Also noticed `RelaySyncCore` framework is linked into `RelayNotificationService`, is pulling in the whole sync module costing us memory at extension launch?',
         reply: [
           'Yes — linking `RelaySyncCore` drags in SQLite/GRDB and SwiftUI dependencies just to call `ChaChaPoly.open`. Extract the ~140-line `PushDecryptor` + `KeychainPushKeyStore` into a tiny `RelayCryptoLite` target with zero UI/DB dependencies.',
         ].join('\n'),
@@ -570,7 +569,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Split `RelayCryptoLite` out. Peak memory dropped to 11.4 MB on a 4K PNG attachment! Wait — what if `contentHandler` fires while `serviceExtensionTimeWillExpire()` is called concurrently?',
+        user: 'Split `RelayCryptoLite` out. Peak memory dropped to 11.4 MB on a 4K PNG attachment! Wait, what if `contentHandler` fires while `serviceExtensionTimeWillExpire()` is called concurrently?',
         reply: [
           'Guard `contentHandler` with an `OSAllocatedUnfairLock<Bool>` (`hasDelivered`) so whichever path runs first—normal completion or `serviceExtensionTimeWillExpire()`—calls `contentHandler` once and cancels the in-flight download task.',
         ].join('\n'),
@@ -586,7 +585,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Tested the updated `NotificationService` on an iPhone 13 mini with a 4K PNG and an encrypted 512-byte body — banner rendered with the thumbnail and zero Jetsam kills.',
+        user: 'Tested the updated `NotificationService` on an iPhone 13 mini with a 4K PNG and an encrypted 512-byte body, banner rendered with the thumbnail and zero Jetsam kills.',
         reply: [
           'Great. Make sure `RelayNotificationService.entitlements` keeps `com.apple.developer.usernotifications.communication` only if you plan to use `INSendMessageIntent` avatars; otherwise drop unused entitlements before TestFlight submission.',
         ].join('\n'),
@@ -623,7 +622,7 @@ Last frame: CryptoKit.ChaChaPoly.open(_:using:) + 112
   },
   {
     key: 'hist-053',
-    title: 'Preserve offline queue ordering across background URLSession relaunches',
+    title: 'preserve offline queue ordering across background URLSession relaunches',
     agentId: 'demo-claude',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -657,7 +656,7 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Wait — if `create_thread` creates a server ID `thr_real_99` and the queued `add_comment` row still references `local_thr_12`, how does the chained task rewrite the endpoint URL?',
+        user: 'also, if `create_thread` creates a server ID `thr_real_99` and the queued `add_comment` row still references `local_thr_12`, how does the chained task rewrite the endpoint URL?',
         reply: [
           'Record a `local_to_server_ids(local_id TEXT PRIMARY KEY, server_id TEXT NOT NULL)` mapping when `create_thread` succeeds, and resolve placeholders inside `OutboxRequestBuilder.buildRequest(for:)` right before calling `session.uploadTask(with:fromFile:)` rather than pre-baking the URL at enqueue time.',
         ].join('\n'),
@@ -665,7 +664,7 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Updated `OutboxRequestBuilder` and added `seq` ordering. What about `urlSessionDidFinishEvents(forBackgroundURLSession:)` — should we invoke the saved system completion handler only after the chained task is created or immediately?',
+        user: 'Updated `OutboxRequestBuilder` and added `seq` ordering. What about `urlSessionDidFinishEvents(forBackgroundURLSession:)`, should we invoke the saved system completion handler only after the chained task is created or immediately?',
         reply: [
           'Call `backgroundCompletionHandler()` only after the outbox DB commit and any follow-up `task.resume()` have completed on the delegate queue; otherwise iOS can suspend the app before the next upload task is handed to `nsurlsessiond`.',
         ].join('\n'),
@@ -733,7 +732,7 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: 'drop the legacy v1 path — telemetry shows zero 1.4.x clients in the last 30 days',
+        user: 'drop the legacy v1 path, telemetry shows zero 1.4.x clients in the last 30 days',
         reply: [
           'Removed `/v1/push/register` from `src/routes/devices.ts`, kept `/v2/devices/push-token` with required `apnsEnv: "sandbox" | "production"`, and ran `pnpm vitest run src/push src/routes/devices.test.ts` (14 passed).',
         ].join('\n'),
@@ -742,7 +741,7 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
   },
   {
     key: 'hist-055',
-    title: 'Fix VoiceOver focus reset on inline reaction chips',
+    title: 'fix VoiceOver focus reset on inline reaction chips',
     agentId: 'demo-gemini',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -769,7 +768,7 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Tested with VoiceOver on an iPhone 15 — adding from the picker lands on the new chip and toggling keeps focus put.',
+        user: 'Tested with VoiceOver on an iPhone 15, adding from the picker lands on the new chip and toggling keeps focus put.',
         reply: [
           'Sounds good. Also confirm the `"+ Add reaction"` button has an explicit `.accessibilityLabel("Add reaction")` so VoiceOver doesn’t read `"plus face smiling"` from the SF Symbol.',
         ].join('\n'),
@@ -786,22 +785,22 @@ XCTAssertEqual failed: ("["edit_thread", "create_thread"]") is not equal to ("["
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: `Our iOS PR checks on GitHub Actions macOS runners take ~19 minutes mostly because Swift Package dependencies and Xcode simulator booting happen cold on every run. Should we move PR test runs to Xcode Cloud or keep GitHub Actions with our Mac mini runner?`,
+        user: `Our iOS PR checks on GitHub Actions macOS runners take ~19 minutes mostly because Swift Package dependencies and Xcode simulator booting happen cold on every run. Should we move PR test runs to Xcode Cloud or keep GitHub Actions with our \`mac-studio-ci\` runner?`,
         reply: [
-          'Keep PR unit/UI tests on the self-hosted Mac mini runner (or GitHub Actions with derived data + SPM cache) and reserve Xcode Cloud only for TestFlight archive/notarization if you want Apple-managed signing.',
+          'Keep PR unit/UI tests on the self-hosted `mac-studio-ci` runner (or GitHub Actions with derived data + SPM cache) and reserve Xcode Cloud only for TestFlight archive/notarization if you want Apple-managed signing.',
           '',
           'Main tradeoffs for `relay-ios`:',
-          '- **Local Mac mini runner**: warm `DerivedData` + pre-booted iPhone 16 simulator cuts `xcodebuild test` down to ~4-5 minutes, and gives you full control over mock `relay-api` containers and SwiftLint/SwiftFormat checks in one GitHub status check.',
+          '- **Local `mac-studio-ci` runner**: warm `DerivedData` + pre-booted iPhone 16 simulator cuts `xcodebuild test` down to ~4-5 minutes, and gives you full control over mock `relay-api` containers and SwiftLint/SwiftFormat checks in one GitHub status check.',
           '- **Xcode Cloud**: zero signing maintenance for TestFlight distribution, but cold-builds SPM dependencies more often, makes spinning up a local mock HTTP server awkward, and splits CI logs out of GitHub PR checks.',
           '',
-          'If you want the quickest win first, pin `xcrun simctl boot "iPhone 16"` as a persistent launchd service on the Mac mini and pass `-clonedSourcePackagesDirPath .build/SourcePackages` so GitHub Actions/local runners stop re-fetching packages every PR.',
+          'If you want the quickest win first, pin `xcrun simctl boot "iPhone 16"` as a persistent launchd service on `mac-studio-ci` and pass `-clonedSourcePackagesDirPath .build/SourcePackages` so GitHub Actions/local runners stop re-fetching packages every PR.',
         ].join('\n'),
       },
     ],
   },
   {
     key: 'hist-057',
-    title: 'Handle NSURLSessionWebSocketTask reconnects without duplicating sync cursors',
+    title: 'handle NSURLSessionWebSocketTask reconnects without duplicating sync cursors',
     agentId: 'demo-kimi',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -862,7 +861,7 @@ Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' 
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Wait — if we buffer incoming WebSocket events while the HTTP catch-up is running, couldn’t `receiveLoop` stall?',
+        user: 'one thing, if we buffer incoming WebSocket events while the HTTP catch-up is running, couldn’t `receiveLoop` stall?',
         reply: [
           'Keep `runReceiveLoop` pumping into a small bounded `[SyncEvent]` staging array on the actor while `isCatchingUp` is true (capping at 500 frames; if exceeded, discard the buffer and re-run HTTP delta after the current fetch finishes). Once HTTP catch-up advances `lastEventSeq`, drain all buffered frames with `seq > lastEventSeq` in order.',
         ].join('\n'),
@@ -878,7 +877,7 @@ Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' 
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Tested the generation guard + gap catch-up with `MockWebSocketTransport` in `SyncSocketTests.swift` — all 11 tests pass.',
+        user: 'Tested the generation guard + gap catch-up with `MockWebSocketTransport` in `SyncSocketTests.swift`, all 11 tests pass.',
         reply: [
           'Confirmed: duplicate frames, out-of-order stale-generation callbacks, and gap recovery during reconnect are all covered.',
         ].join('\n'),
@@ -915,51 +914,25 @@ Sources/Sync/SyncSocketActor.swift:81:15: error: passing closure as a 'sending' 
   },
   {
     key: 'hist-059',
-    title: 'Support silent background push content-available throttling',
+    title: 'ios simulator stuck on splash screen',
     agentId: 'demo-codex',
-    repoId: 'relay-api',
+    repoId: 'relay-ios',
     mode: 'fast',
     createdAtOffsetHours: 177,
     turns: [
       {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: `We added silent \`content-available: 1\` pushes to pre-warm \`relay-ios\` caches on thread updates, and APNs started returning 429s on high-volume channels:
-
-\`\`\`json
-{
-  "status": 429,
-  "headers": {
-    "apns-id": "7D9A1E32-4B01-8F10-A112-8840F900C21B"
-  },
-  "body": {
-    "reason": "TooManyRequests"
-  }
-}
-\`\`\`
-
-How should we throttle silent background pushes per device?`,
-        reply: [
-          'Apple enforces strict undisclosed budgets on `apns-push-type: background` (`apns-priority: 5`, `content-available: 1`) — sending more than ~2-3 silent wakes per hour per device gets throttled by APNs and iOS `dasd` drops delivery anyway.',
-          '',
-          'Add a per-device Redis token bucket in `src/push/silent-budget.ts` allowing at most **1 silent push per 15 minutes** per `deviceId` (with `apns-collapse-id: silent-sync:${userId}`), and skip silent pushes entirely for devices seen active on WebSocket within the last 60 seconds.',
-        ].join('\n'),
+        authorId: 'local:tessa-lindqvist',
+        authorName: 'Tessa Lindqvist',
+        user: 'relay-ios hangs on the splash screen in the iPhone 16 simulator right after pulling main, nothing in the Xcode console',
+        reply:
+          'Check whether `RelayApp.swift` is blocking launch on a SQLite migration or `.task`, or reset the simulator state with `xcrun simctl erase` and rebuild.',
       },
       {
-        authorId: 'local:rachel-morales',
-        authorName: 'Rachel Morales',
-        user: 'Should we ship this throttling behind a flag for 1.8, or hold silent background sync out of 1.8 completely until we have delivery metrics?',
-        reply: [
-          'Ship the throttling code behind a server-side `PUSH_SILENT_SYNC_ENABLED` flag (default `false` in production, `true` in staging and internal dogfood workspaces). That keeps 1.8 safe from APNs 429 storms while letting the team verify real background wake rates on TestFlight first.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'Wired `PUSH_SILENT_SYNC_ENABLED` and the 15-minute Redis bucket in `src/push/silent-budget.ts` plus unit tests in `silent-budget.test.ts`. Anything else on headers?',
-        reply: [
-          'Double-check `apns-expiration` is set to `Math.floor(Date.now() / 1000) + 1800` (30 minutes) on silent pushes so stale cache-warm hints don’t queue up overnight while a phone is powered off.',
-        ].join('\n'),
+        authorId: 'local:tessa-lindqvist',
+        authorName: 'Tessa Lindqvist',
+        user: 'nvm, stale derivedData after switching branches, wiped ~/Library/Developer/Xcode/DerivedData and it booted fine',
+        reply:
+          'Good to know — stale module caches in `DerivedData` after branch switches can hang simulator launch before `main` logs anything.',
       },
     ],
   },
@@ -991,7 +964,7 @@ How should we throttle silent background pushes per device?`,
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Ran `SyncEngineTests` and `testEmitsSyncingBeforeIdle` hung indefinitely on the simulator — looks like `await statusChannel.send(.syncing)` suspends when a caller starts syncing before any UI observer iterates `statusChannel`.',
+        user: 'Ran `SyncEngineTests` and `testEmitsSyncingBeforeIdle` hung indefinitely on the simulator, looks like `await statusChannel.send(.syncing)` suspends when a caller starts syncing before any UI observer iterates `statusChannel`.',
         reply: [
           '`AsyncChannel.send(_:)` has backpressure rendezvous semantics: it suspends the producer until a consumer calls `next()`. That’s dangerous for status broadcasting because background sync shouldn’t stall waiting on a view observer.',
           '',
@@ -1014,7 +987,7 @@ How should we throttle silent background pushes per device?`,
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: 'Nice — yielding `currentStatus` immediately on subscription also replaces the old `CurrentValueSubject` behavior cleanly.',
+        user: 'Nice, yielding `currentStatus` immediately on subscription also replaces the old `CurrentValueSubject` behavior cleanly.',
         reply: [
           'Exactly, every new SwiftUI task gets the current `SyncStatus` on its first `await` and cleans up its continuation automatically when the `.task` modifier cancels on view disappear.',
         ].join('\n'),

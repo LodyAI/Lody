@@ -69,7 +69,7 @@ function buildWeeklyTodayEntries(): DemoTodayEntry[] {
     {
       dateOffsetDays: 0,
       markdown: `## Tasks
-- [x] patch \`src/api/auth.ts\` single-flight refresh lock (#418)
+- [ ] finish \`src/api/auth.ts\` single-flight refresh lock (#418)
 - [ ] double-check Stripe webhook idempotency PR with Ben before 5pm cut
   - still not sure if 7d TTL on \`webhook_events\` is enough for weekend retries, ask Ben
 - [ ] test Tessa's iOS build 412 on physical iPhone (flight mode -> wifi toggle)
@@ -86,11 +86,9 @@ pnpm --filter @relay/web test src/api/auth.test.ts
     {
       dateOffsetDays: -1,
       markdown: `## Auth 401 loop notes
-- finally caught the logout bug in staging — 3 dashboard widgets all fire right as the JWT expires
-- gateway logs showed 3 \`POST /api/auth/refresh\` calls in 12ms with the exact same refresh token
-  - first one rotates the family, next two 401 and wipe localStorage
-- [x] wired up single-flight promise + 30s leeway in \`getCachedToken()\`
-- [ ] write a regression test for 503 -> retry -> 200
+- support escalated random logouts on staging when 3 dashboard widgets load right around token expiry
+- haven't reproduced locally yet, need to pull gateway logs with Ben tomorrow morning
+- [ ] check if refreshAccessToken deduplicates concurrent calls
 - [ ] ping Ben about \`invoice.paid\` arriving before \`customer.subscription.updated\` (#415)
 ## Misc
 - safari Cmd+K focus still feels slightly jumpy when a toast is open, look at it after v2.4`,
@@ -245,7 +243,7 @@ export function SearchBar({
       type="search"
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      placeholder="Search threads, repos, or notes..."
+      placeholder="Search threads, customers, or notes..."
     />
   );
 }
@@ -269,7 +267,7 @@ export function SearchBar({
       type="search"
       value={value}
       onChange={(e) => onChange(e.target.value)}
-      placeholder="Search threads, repos, or notes... (Cmd+K)"
+      placeholder="Search threads, customers, or notes... (Cmd+K)"
     />
   );
 }
@@ -679,7 +677,7 @@ export async function refreshAccessToken(refreshToken: string): Promise<SessionT
         {
           authorId: 'local:hannah-cho',
           authorName: 'Hannah Cho',
-          user: 'Wait — if the first refresh fails with a transient 503, does the next caller retry cleanly or stick on the rejected promise?',
+          user: 'if the first refresh fails with a transient 503, does the next caller retry cleanly or stick on the rejected promise?',
           reply:
             'It retries cleanly. Because `inflightRefresh = null` runs inside `.finally()`, it resets as soon as the promise settles (fulfilled or rejected), so the next caller starts a fresh `/api/auth/refresh` request.',
         },

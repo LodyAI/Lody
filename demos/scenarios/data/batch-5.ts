@@ -41,7 +41,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-082',
-    title: 'Fix sticky table header overlap in relay-web billing ledger',
+    title: 'rename WorkspaceSidebarProps to SidebarProps across relay-web',
     agentId: 'demo-codex',
     repoId: 'relay-web',
     mode: 'fast',
@@ -51,42 +51,25 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'On the billing ledger page in `relay-web`, the sticky `<thead>` sits above the workspace switcher dropdown when you scroll down a few rows. Looks like a z-index clash in `BillingLedgerTable.tsx` — can you check?',
+        user: 'Rename `WorkspaceSidebarProps` to `SidebarProps` across `relay-web` so the component type matches `Sidebar.tsx`.',
         reply: [
-          'In `src/pages/billing/BillingLedgerTable.tsx`, the sticky header uses `z-20`, which ties with `HeaderWorkspaceMenu` (`z-20`) and wins on DOM order because the main scroll container paints later.',
+          'Renamed `WorkspaceSidebarProps` to `SidebarProps` across `src/components/sidebar/Sidebar.tsx`, `AppShell.tsx`, `Sidebar.stories.tsx`, and the sidebar test fixtures.',
           '',
-          'Lowered the table header to `z-10` and moved the row-action popover into a portal so it clears the sticky row boundary.',
+          '`pnpm --filter relay-web typecheck` passed cleanly.',
         ].join('\n'),
       },
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'wait, check firefox too',
-        reply: [
-          'Tested in Firefox — `position: sticky` on `<th>` dropped its background fill during horizontal scroll because `overflow-x: auto` was on an inner wrapper while `border-collapse: collapse` left transparent cell borders.',
-          '',
-          'Switched the table to `border-separate border-spacing-0` and applied `bg-surface` directly on each `<th>` so scrolled columns stay opaque.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:hannah-cho',
-        authorName: 'Hannah Cho',
-        user: "Nice, didn't realize `border-collapse` broke sticky backgrounds in Gecko. Did the bottom row border double up anywhere?",
+        user: 'check if any barrel export still aliases the old name',
         reply:
-          'Moved borders to `border-b` only on `<th>` and `<td>`, so row dividers stay 1px everywhere with no double lines.',
-      },
-      {
-        authorId: 'local:hannah-cho',
-        authorName: 'Hannah Cho',
-        user: 'looks good, squash and merge',
-        reply:
-          'Squashed onto `main` as `fix(billing): lower sticky ledger z-index and use border-separate`.',
+          'Checked `src/components/sidebar/index.ts` and searched the rest of `relay-web`; no remaining references or aliases to `WorkspaceSidebarProps`.',
       },
     ],
   },
   {
     key: 'hist-083',
-    title: 'bump node 22 -> 24 in api ci',
+    title: 'bump node 20 -> 22 in api ci',
     agentId: 'demo-devin',
     repoId: 'relay-api',
     mode: 'fast',
@@ -97,20 +80,20 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: [
-          "Tried bumping `.github/workflows/api-ci.yml` to Node 24 and the test container failed right away on native addons. Here's the tail of the job log:",
+          "Tried bumping `.github/workflows/api-ci.yml` to Node 22 and the test container failed right away on native addons. Here's the tail of the job log:",
           '',
           '```',
           'Error: The module "/app/node_modules/argon2/lib/binding/napi-v3/argon2.node"',
-          'was compiled against a different Node.js version using NODE_MODULE_VERSION 127.',
-          'This version of Node.js requires NODE_MODULE_VERSION 137.',
+          'was compiled against a different Node.js version using NODE_MODULE_VERSION 115.',
+          'This version of Node.js requires NODE_MODULE_VERSION 127.',
           '```',
           '',
           "Why didn't `pnpm install --frozen-lockfile` rebuild it?",
         ].join('\n'),
         reply: [
-          'The CI cache key in `.github/workflows/api-ci.yml` only hashes `pnpm-lock.yaml`, not the Node major version, so the job restored cached `node_modules` built under Node 22.',
+          'The CI cache key in `.github/workflows/api-ci.yml` only hashes `pnpm-lock.yaml`, not the Node major version, so the job restored cached `node_modules` built under Node 20.',
           '',
-          'I can add `${{ matrix.node-version }}` (or `node-24`) to the cache key and update `Dockerfile.api` base image to `node:24-slim` at the same time.',
+          'I can add `${{ matrix.node-version }}` (or `node-22`) to the cache key and update `Dockerfile.api` base image to `node:22-slim` at the same time.',
         ].join('\n'),
       },
       {
@@ -118,16 +101,16 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Samir Patel',
         user: "Yeah, include the OS arch in the cache key too so arm64 runners don't collide with x64.",
         reply: [
-          "Updated `.github/workflows/api-ci.yml` cache key to `pnpm-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('pnpm-lock.yaml') }}` and bumped `Dockerfile.api` + `.nvmrc` to `24.11.0`.",
+          "Updated `.github/workflows/api-ci.yml` cache key to `pnpm-${{ runner.os }}-${{ runner.arch }}-node22-${{ hashFiles('pnpm-lock.yaml') }}` and bumped `Dockerfile.api` + `.nvmrc` to `22.14.0`.",
           '',
-          'Full `relay-api` integration suite passed on the fresh Node 24 cache.',
+          'Full `relay-api` integration suite passed on the fresh Node 22 cache.',
         ].join('\n'),
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
         user: 'ship it',
-        reply: 'Merged PR #418 and verified the `main` build went green on Node 24.',
+        reply: 'Merged PR #372 and verified the `main` build went green on Node 22.',
       },
     ],
   },
@@ -172,7 +155,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "I pulled the pg_stat_activity snapshot — the delete was trying to sweep ~1.8M rows in a single transaction because Monday's job had silently skipped after a deploy restart. Also `lock_timeout` wasn't set on the cron connection.",
+        user: "I pulled the pg_stat_activity snapshot: the delete was trying to sweep ~1.8M rows in a single transaction because Monday's job had silently skipped after a deploy restart. Also `lock_timeout` wasn't set on the cron connection.",
         reply: [
           'Added that context to the analysis section:',
           '- Monday’s skipped run left ~1.8M expired rows queued for Tuesday’s sweep.',
@@ -196,65 +179,27 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-085',
-    title: 'Swift 6 strict concurrency warnings in PushNotificationService',
+    title: 'clean up unused feature flags from v2.1 rollout',
     agentId: 'demo-claude',
-    repoId: 'relay-ios',
+    repoId: 'relay-web',
     mode: 'fast',
     isArchived: true,
     createdAtOffsetHours: 255,
     turns: [
       {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: [
-          "Flipped `SWIFT_STRICT_CONCURRENCY = complete` in `relay-ios` and `PushNotificationService.swift` lit up. Here's what Xcode is complaining about:",
-          '',
-          '```',
-          "PushNotificationService.swift:44:12: warning: capture of 'self' with non-sendable type 'PushNotificationService' in a `@Sendable` closure",
-          "PushNotificationService.swift:71:9: warning: call to main actor-isolated instance method 'handleDeepLink(_:)' in a synchronous nonisolated context",
-          '```',
-          '',
-          'Can you clean this up without breaking Xcode 16 archive builds?',
-        ].join('\n'),
+        authorId: 'local:rachel-morales',
+        authorName: 'Rachel Morales',
+        user: 'We shipped v2.1 three weeks ago and all the rollout gates are at 100%. Can you remove `v21_inline_ack_bar`, `v21_thread_mute_presets`, and `v21_webhook_payload_search` from `relay-web` and drop the old fallback UI?',
         reply: [
-          'In `PushNotificationService.swift`, the class holds mutable `pendingToken` and `registeredTopics` properties without actor isolation, and `userNotificationCenter(_:didReceive:withCompletionHandler:)` runs nonisolated.',
-          '',
-          'I can mark `PushNotificationService` `@MainActor` and wrap the `UNUserNotificationCenterDelegate` callbacks in `Task { @MainActor in ... }` before invoking `completionHandler()`.',
+          'Removed those three flag keys from `src/lib/featureFlags.ts`, inlined the enabled v2.1 branches in `ThreadActionBar.tsx`, `MutePopover.tsx`, and `WebhookLogFilters.tsx`, and deleted `LegacyWebhookFilterBar.tsx`.',
         ].join('\n'),
       },
       {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: "no, that breaks background silent pushes when the app's suspended — keep token sync off MainActor",
-        reply: [
-          'Fair point — silent push registration and APNs token sync shouldn’t hop onto the main actor.',
-          '',
-          'Moved `pendingToken` and `registeredTopics` into a dedicated `actor PushTokenStore`, kept `PushNotificationService` `final class ...: Sendable`, and only dispatched `handleDeepLink(_:)` via `await MainActor.run { ... }` when a user taps a notification.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: "Wait, `UNNotificationResponse` isn't `Sendable` in the iOS 18 SDK yet, so passing it into `MainActor.run` is still going to warn, right?",
-        reply: [
-          'Right — `UNNotificationResponse` triggers a sending warning across actor boundaries.',
-          '',
-          'Extracted the plain `String` thread ID and action identifier synchronously inside the delegate method before hopping to `@MainActor`, so only `Sendable` strings cross the boundary.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: 'What about `completionHandler`? If we call it inside the `Task`, Swift complains about capturing a non-Sendable closure.',
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "make sure useFeatureFlag tests don't still reference those keys",
         reply:
-          'Used `nonisolated(unsafe) let finish = completionHandler`? Better yet, `UNUserNotificationCenter`’s async delegate signature (`didReceive response: UNNotificationResponse`) doesn’t take a completion handler at all—switched to the `async` delegate method and the closure capture warning disappeared completely.',
-      },
-      {
-        authorId: 'local:tessa-lindqvist',
-        authorName: 'Tessa Lindqvist',
-        user: "nice, build's green now",
-        reply:
-          'All zero warnings under `SWIFT_STRICT_CONCURRENCY = complete`. Committed to `tessa/ios-strict-concurrency`.',
+          'Updated `featureFlags.test.ts` to drop the retired v2.1 keys and verified `pnpm --filter relay-web test` and `typecheck` pass.',
       },
     ],
   },
@@ -270,7 +215,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: "We don't have per-email throttling on `POST /v1/auth/reset-password` yet — only a coarse global IP limit. Let's add a sliding window in Redis keyed by both client IP (5/15m) and normalized email hash (3/15m), returning `429` with `Retry-After`.",
+        user: "We don't have per-email throttling on `POST /v1/auth/reset-password` yet, only a coarse global IP limit. Let's add a sliding window in Redis keyed by both client IP (5/15m) and normalized email hash (3/15m), returning `429` with `Retry-After`.",
         reply: [
           'Added `resetPasswordLimiter` in `src/middleware/rateLimiters.ts` using our existing Redis Lua sliding-window helper:',
           '- IP bucket: 5 requests per 15 minutes',
@@ -281,7 +226,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: "Wait — does `extractClientIp` still trust `X-RateLimit-Bypass` from our old k6 load test script? Make sure that header isn't honored outside local/test.",
+        user: "actually, does `extractClientIp` still trust `X-RateLimit-Bypass` from our old k6 load test script? Make sure that header isn't honored outside local/test.",
         reply: [
           "Checked `src/middleware/rateLimiters.ts` — `X-RateLimit-Bypass` was gated on `config.env !== 'production'`, which would still leave staging open.",
           '',
@@ -313,7 +258,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: "Actually, don't introduce a `v1_prev` key name — customers parse `v1=` into a list like Stripe does. Emit `t=...,v1=<sig1>,v1=<sig2>` instead.",
+        user: "Actually, don't introduce a `v1_prev` key name; customers parse `v1=` into a list like Stripe does. Emit `t=...,v1=<sig1>,v1=<sig2>` instead.",
         reply: [
           'Switched the spec to repeated `v1=` pairs (`t=...,v1=<new>,v1=<old>`). That keeps existing receiver split-and-filter parsers compatible without a breaking SDK bump.',
         ].join('\n'),
@@ -363,7 +308,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-089',
-    title: 'Investigate flaky Playwright auth fixture on CI shard 3',
+    title: 'investigate flaky Playwright auth fixture on CI shard 3',
     agentId: 'demo-codex',
     repoId: 'relay-web',
     mode: 'fast',
@@ -401,14 +346,14 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: "wait, within a single shard we still run 4 Playwright workers in parallel. Won't worker 0 and worker 2 collide if they both mutate the same shard org?",
+        user: "also, within a single shard we still run 4 Playwright workers in parallel. Won't worker 0 and worker 2 collide if they both mutate the same shard org?",
         reply:
           "Yes, if any spec mutates org-level settings. Switched the fixture from `globalSetup` to a worker-scoped Playwright fixture (`{ scope: 'worker' }`) keyed by `testInfo.parallelIndex`, so each worker gets its own isolated workspace and `storageState` file.",
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: 'Does `globalTeardown` still clean up if a worker crashes mid-test?',
+        user: 'Does globalTeardown still clean up if a worker crashes mid-test?',
         reply:
           'Added a `playwright-e2e-` prefix on test slugs and swept rows older than 2 hours in `globalTeardown` so crashed runs don’t accumulate stale orgs.',
       },
@@ -458,7 +403,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-091',
-    title: 'Migrate relay-ios keychain wrapper away from deprecated Security kSecAttr',
+    title: 'migrate relay-ios keychain wrapper away from deprecated Security kSecAttr',
     agentId: 'demo-claude',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -478,7 +423,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: "Wait — what if iOS launches the app in the background right after an OS reboot before the user unlocks the phone? Won't `AfterFirstUnlock` return `errSecInteractionNotAllowed`?",
+        user: "one thing, what if iOS launches the app in the background right after an OS reboot before the user unlocks the phone? Won't `AfterFirstUnlock` return `errSecInteractionNotAllowed`?",
         reply: [
           'Yes — between device reboot and first unlock, Keychain returns `errSecInteractionNotAllowed` (`-25308`).',
           '',
@@ -496,66 +441,28 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-092',
-    title: 'Deadlock on bulk workspace member CSV import under concurrent invites',
+    title: 'test if gzip level 9 helps bundle size',
     agentId: 'demo-codex',
-    repoId: 'relay-api',
+    repoId: 'relay-web',
     mode: 'fast',
     isArchived: true,
     createdAtOffsetHours: 276,
     turns: [
       {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: [
-          'Got two Postgres deadlocks in prod this morning when a customer ran a 300-row CSV member import while another admin sent individual invites:',
-          '',
-          '```',
-          'ERROR: deadlock detected (40P01)',
-          'DETAIL: Process 18422 waits for ShareLock on transaction 9941203; blocked by process 18419.',
-          'Process 18419 waits for ShareLock on transaction 9941198; blocked by process 18422.',
-          'CONTEXT: while inserting index tuple (14,22) in relation "workspace_members_email_uq"',
-          '```',
-          '',
-          'Take a look at `bulkImportMembers` and `inviteSingleMember` in `src/services/members.ts`.',
-        ].join('\n'),
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'Our main JS chunk in `relay-web` crept up to 312 kB raw. Can you check how much switching gzip to level 9 in our static build shaves off?',
         reply: [
-          'In `src/services/members.ts`, `bulkImportMembers` inserts CSV rows in file order, while `inviteSingleMember` locks overlapping `(workspace_id, email)` keys in arbitrary order when two requests overlap.',
+          'Precompressing `dist/assets/index-*.js` at gzip level 9 only drops it ~3.8 kB compared to level 6 (96.1 kB vs 99.9 kB).',
           '',
-          'Sorting the normalized email list lexicographically before `INSERT ... ON CONFLICT DO NOTHING` gives every bulk import a deterministic row lock order.',
+          'More importantly, our Cloudflare edge already serves `content-encoding: br` (Brotli) to browsers at ~81 kB regardless of origin gzip level.',
         ].join('\n'),
       },
       {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'Sorting emails helps between two bulk imports, but look closer at lines 88-104: `bulkImportMembers` updates `workspaces.seat_count` at the end of the transaction, whereas `inviteSingleMember` selects `workspaces FOR UPDATE` at the start.',
-        reply: [
-          'Missed that lock inversion — `bulkImportMembers` acquired locks on `workspace_members` first and `workspaces` last, while `inviteSingleMember` did the reverse (`workspaces` first, then `workspace_members`).',
-          '',
-          'Moved `SELECT id FROM workspaces WHERE id = $1 FOR UPDATE` to the first statement inside `bulkImportMembers` so both code paths lock `workspaces` -> `workspace_members` in the same order.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: "Wait, won't `FOR UPDATE` on `workspaces` serialize unrelated workspace metadata edits like renaming the org?",
-        reply:
-          "Good point — switched both member mutations to `FOR NO KEY UPDATE`? Actually `workspaces` has a separate `seat_quotas` row (`workspace_quotas`), or even simpler: `pg_advisory_xact_lock(hashtext('members:' || workspace_id::text))` serializes only membership mutations for that workspace without blocking org profile updates.",
-      },
-      {
-        authorId: 'local:owen-kowalski',
-        authorName: 'Owen Kowalski',
-        user: 'Careful with `hashtext` collisions across workspaces — `pg_advisory_xact_lock(1, hashtext(...))` or locking the `workspace_quotas` row is cleaner and stays plain SQL.',
-        reply: [
-          'Agreed, locking `workspace_quotas` (`SELECT seat_limit FROM workspace_quotas WHERE workspace_id = $1 FOR UPDATE`) avoids hash collisions altogether and keeps org profile updates unblocked.',
-          '',
-          'Updated both `bulkImportMembers` and `inviteSingleMember` to acquire the `workspace_quotas` row lock first, then insert sorted `(workspace_id, email)` pairs.',
-        ].join('\n'),
-      },
-      {
-        authorId: 'local:ben-okafor',
-        authorName: 'Ben Okafor',
-        user: 'looks solid, threw 20 concurrent imports + invites at local pg and zero 40P01s',
-        reply: 'Added the concurrency regression test to `members.integration.test.ts` and merged.',
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'oh right, cf handles brotli already. closing this',
+        reply: 'Sounds good. Left `vite.config.ts` untouched without extra precompression.',
       },
     ],
   },
@@ -610,7 +517,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-095',
-    title: 'Add dry-run mode and JSON diff output to relay-api schema migration CLI',
+    title: 'add dry-run mode and JSON diff output to relay-api schema migration CLI',
     agentId: 'demo-codex',
     repoId: 'relay-api',
     mode: 'fast',
@@ -630,7 +537,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:ben-okafor',
         authorName: 'Ben Okafor',
-        user: 'Wait — in `--dry-run` mode, should it exit 0 or non-zero when pending migrations exist? CI needs a way to check drift without failing the PR comment step.',
+        user: 'quick check: in `--dry-run` mode, should it exit 0 or non-zero when pending migrations exist? CI needs a way to check drift without failing the PR comment step.',
         reply:
           'Left `--dry-run` exiting `0` when pending migrations exist (so the PR comment step succeeds), only exiting `1` on checksum mismatches — and added an explicit `--fail-on-pending` flag for pre-deploy gates.',
       },
@@ -662,21 +569,41 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-097',
-    title: 'fix dark mode toast contrast',
+    title: 'generate csv export for enterprise seat audit',
     agentId: 'demo-claude',
-    repoId: 'relay-web',
+    repoId: 'relay-api',
     mode: 'fast',
     isArchived: true,
     createdAtOffsetHours: 291,
     turns: [
       {
-        authorId: 'local:hannah-cho',
-        authorName: 'Hannah Cho',
-        user: 'Warning and error toasts in dark mode blend into `#14161a` cards because `--toast-border` and `--toast-desc` are too dim. Bump their contrast tokens in `tokens.css` so they hit AA.',
+        authorId: 'local:rachel-morales',
+        authorName: 'Rachel Morales',
+        user: "Finance needs a one-off CSV for Q3 renewals listing each enterprise workspace's `workspace_id`, `org_name`, `contracted_seats`, and `active_members_30d`. Write a read-only SQL query for the reporting replica.",
         reply: [
-          'Updated `--toast-border` (`#23262d` -> `#383d47`) and `--toast-desc` (`#7c828d` -> `#a7adb8`) in `src/styles/tokens.css`, plus added a 1px inset highlight on dark error toasts.',
+          "Here is a read-only Postgres query for the replica (run with `\\copy (...) to 'enterprise-seat-audit.csv' csv header`):",
           '',
-          'Both warning and error body text now measure above 5.2:1 against the toast surface.',
+          '```sql',
+          'SELECT',
+          '  w.id AS workspace_id,',
+          '  w.name AS org_name,',
+          '  bs.seat_limit AS contracted_seats,',
+          "  COUNT(DISTINCT wm.user_id) FILTER (WHERE wm.last_seen_at >= now() - interval '30 days') AS active_members_30d",
+          'FROM workspaces w',
+          'JOIN billing_subscriptions bs ON bs.workspace_id = w.id',
+          'LEFT JOIN workspace_members wm ON wm.workspace_id = w.id',
+          "WHERE bs.plan_tier = 'enterprise'",
+          'GROUP BY w.id, w.name, bs.seat_limit',
+          'ORDER BY w.name ASC;',
+          '```',
+        ].join('\n'),
+      },
+      {
+        authorId: 'local:ben-okafor',
+        authorName: 'Ben Okafor',
+        user: "exclude suspended workspaces and internal `relay.io` test orgs so finance doesn't double-count them",
+        reply: [
+          "Added `w.status = 'active'` and filtered out any workspace whose owner email ends in `@relay.io` (`AND NOT EXISTS (SELECT 1 FROM workspace_members owm JOIN users u ON u.id = owm.user_id WHERE owm.workspace_id = w.id AND owm.role = 'owner' AND u.email ILIKE '%@relay.io')`).",
         ].join('\n'),
       },
     ],
@@ -722,7 +649,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
   },
   {
     key: 'hist-099',
-    title: 'Persist unsent iOS reply drafts locally when the app is force-quit mid-compose',
+    title: 'persist unsent iOS reply drafts locally when the app is force-quit mid-compose',
     agentId: 'demo-claude',
     repoId: 'relay-ios',
     mode: 'fast',
@@ -748,7 +675,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:tessa-lindqvist',
         authorName: 'Tessa Lindqvist',
-        user: "Also cap draft retention — we shouldn't leave abandoned drafts sitting on disk for months.",
+        user: "Also cap draft retention; we shouldn't leave abandoned drafts sitting on disk for months.",
         reply:
           'Added a startup sweep in `DraftStore` that prunes draft files older than 14 days and removes empty/whitespace-only drafts immediately.',
       },
@@ -792,7 +719,7 @@ export const BATCH_5_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:rachel-morales',
         authorName: 'Rachel Morales',
-        user: 'Too heavy on k8s internals in the failure block — keep it focused on data modeling, backpressure, and operational observability.',
+        user: 'Too heavy on k8s internals in the failure block; keep it focused on data modeling, backpressure, and operational observability.',
         reply: [
           'Replaced the k8s pod eviction prompt with two concrete failure probes: how they prevent one slow customer endpoint from starving other tenants (per-tenant concurrency / fair queuing), and which metrics/logs they’d want on day one to debug stuck deliveries.',
         ].join('\n'),
