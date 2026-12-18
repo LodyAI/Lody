@@ -152,6 +152,7 @@ vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
 import {
   SessionChatInputArea,
   clearSessionChatInputDrafts,
+  evictSessionChatInputMemoryDraftsForTest,
   setSessionChatInputTextDraft,
   type SessionChatInputAreaHandle,
   type SessionChatInputAreaProps,
@@ -1204,6 +1205,74 @@ describe('SessionChatInputArea submission feedback', () => {
         '[data-mention-kind="agent_role"][data-mention-value="stable-role-id"]'
       )
     ).not.toBeNull();
+    localStorage.removeItem(key);
+  });
+
+  it('persists plain composer text across a cold reload and retires it only after acceptance', async () => {
+    const workspace = 'plain-draft-restart-workspace';
+    const sessionId = `plain-draft-restart-${++nextSession}`;
+    getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
+    const key = conversationQuoteDraftKey(workspace, sessionId);
+
+    const firstInput = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async () => true,
+    });
+    await act(async () => {
+      firstInput.edit('先让审核员对照实际尺寸检查一轮，不要直接合并');
+    });
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '先让审核员对照实际尺寸检查一轮，不要直接合并' })
+    );
+
+    await act(async () => root?.unmount());
+    root = null;
+    container?.remove();
+    container = null;
+    evictSessionChatInputMemoryDraftsForTest(sessionId as SessionId);
+
+    const submitted: SessionInputBlock[][] = [];
+    const reloadedInput = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async (blocks) => {
+        submitted.push(blocks);
+        return true;
+      },
+    });
+    expect(reloadedInput.value).toBe('先让审核员对照实际尺寸检查一轮，不要直接合并');
+
+    await submit('button');
+    expect(submitted).toEqual([
+      [{ type: 'text', text: '先让审核员对照实际尺寸检查一轮，不要直接合并' }],
+    ]);
+    expect(reloadedInput.value).toBe('');
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it('hydrates a persisted composer draft when workspaceId resolves after initial mount instead of wiping it', async () => {
+    const workspace = 'delayed-workspace-id';
+    const sessionId = `delayed-draft-${++nextSession}`;
+    const key = conversationQuoteDraftKey(workspace, sessionId);
+    localStorage.setItem(key, JSON.stringify({ text: '等真机同步恢复后再发一版验证' }));
+    getDefaultStore().set(currentWorkspaceIdAtom, null);
+
+    const textarea = await renderComposer({
+      sessionId,
+      overrides: { initialInputText: undefined },
+      onSendMessage: async () => true,
+    });
+    expect(textarea.value).toBe('');
+    expect(localStorage.getItem(key)).not.toBeNull();
+
+    await act(async () => {
+      getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
+    });
+    expect(textarea.value).toBe('等真机同步恢复后再发一版验证');
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '等真机同步恢复后再发一版验证' })
+    );
     localStorage.removeItem(key);
   });
 

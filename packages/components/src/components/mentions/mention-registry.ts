@@ -34,6 +34,10 @@ import {
   type AgentRoleMentionItem,
 } from '@/components/mentions/mention-agent-role-source';
 import {
+  selectBotMentionCandidates,
+  type BotMentionItem,
+} from '@/components/mentions/mention-bot-source';
+import {
   formatAttachmentMentionToken,
   selectAttachmentMentionCandidates,
   type ComposerAttachmentMentionItem,
@@ -61,7 +65,8 @@ export type MentionCategoryId =
   | 'command'
   | 'prompt_shortcut'
   | 'session'
-  | 'agent_role';
+  | 'agent_role'
+  | 'bot';
 
 export type MentionIcon =
   | 'attachment'
@@ -73,7 +78,8 @@ export type MentionIcon =
   | 'command'
   | 'prompt_shortcut'
   | 'session'
-  | 'agent_role';
+  | 'agent_role'
+  | 'bot';
 
 export type MentionCategoryStatus = 'ready' | 'loading' | 'error' | 'disabled';
 
@@ -682,6 +688,51 @@ export function buildAgentRoleCandidates(
   );
 }
 
+export function buildBotCandidates(
+  items: readonly BotMentionItem[],
+  term: string,
+  labels: {
+    personalAssistantHint: (ownerName: string) => string;
+    teamBotHint: (ownerName?: string) => string;
+    myBotHint: string;
+    requiresApproval: string;
+    directChatAvailable: string;
+    ownerRowLabel: string;
+    botNameRowLabel: string;
+  },
+  limit?: number
+): MentionCandidate[] {
+  return selectBotMentionCandidates(items, term, limit).map((item) => {
+    const hint = item.isColleaguePrimary
+      ? labels.personalAssistantHint(item.ownerName ?? item.label)
+      : item.isSharedSpecialist
+        ? labels.teamBotHint(item.ownerName)
+        : labels.myBotHint;
+    const rows: Array<{ label: string; value: string }> = [];
+    if (item.ownerName) {
+      rows.push({ label: labels.ownerRowLabel, value: item.ownerName });
+    }
+    if (item.isColleaguePrimary && item.bot.name && item.bot.name !== item.label) {
+      rows.push({ label: labels.botNameRowLabel, value: item.bot.name });
+    }
+    return {
+      value: item.value,
+      label: item.slug,
+      insertText: `${MENTION_TRIGGER}${item.slug}`,
+      kind: 'bot',
+      icon: 'bot',
+      title: item.label,
+      hint,
+      detail: {
+        title: item.label,
+        meta: [item.isColleaguePrimary ? labels.requiresApproval : labels.directChatAvailable],
+        ...(item.bot.description ? { description: item.bot.description } : {}),
+        ...(rows.length > 0 ? { rows } : {}),
+      },
+    };
+  });
+}
+
 export function toCommandCandidate(
   command: AcpCommandSummary,
   slashRank?: SlashMatchRank
@@ -768,6 +819,9 @@ export type MentionCategorySources = {
   agentRole?: SourceState & {
     items: readonly AgentRoleMentionItem[];
   };
+  bot?: SourceState & {
+    items: readonly BotMentionItem[];
+  };
 };
 
 export type MentionSourceKey = keyof MentionCategorySources;
@@ -778,7 +832,7 @@ export type MentionSourceKey = keyof MentionCategorySources;
  */
 export function useMentionCategories(sources: MentionCategorySources): MentionCategory[] {
   const { t } = useTranslation();
-  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } =
+  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole, bot } =
     sources;
 
   // Partitioned once: the cache holds both types, and re-splitting it inside
@@ -927,6 +981,39 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
       });
     }
 
+    if (bot?.enabled) {
+      categories.push({
+        id: 'bot',
+        namespace: 'bot',
+        label: t('mention.category.bot.label', 'Bots'),
+        icon: 'bot',
+        ...sourceCategoryFields('bot', bot),
+        getCandidates: (term, limit) =>
+          buildBotCandidates(
+            bot.items,
+            term,
+            {
+              personalAssistantHint: (ownerName) =>
+                t('mention.bot.personalAssistantHint', '{{name}}’s Bot · Approval required', {
+                  name: ownerName,
+                }),
+              teamBotHint: (ownerName) =>
+                ownerName
+                  ? t('mention.bot.teamBotByOwnerHint', 'Team Bot · by {{name}}', {
+                      name: ownerName,
+                    })
+                  : t('mention.bot.teamBotHint', 'Team Bot'),
+              myBotHint: t('mention.bot.myBotHint', 'My Bot'),
+              requiresApproval: t('mention.bot.requiresApproval', 'Requires owner approval'),
+              directChatAvailable: t('mention.bot.directChatAvailable', 'Team shared'),
+              ownerRowLabel: t('mention.bot.ownerLabel', 'Owner'),
+              botNameRowLabel: t('mention.bot.botNameLabel', 'Assistant'),
+            },
+            limit
+          ),
+      });
+    }
+
     if (promptShortcut?.enabled) {
       categories.push({
         id: 'prompt_shortcut',
@@ -955,6 +1042,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
   }, [
     attachment,
     agentRole,
+    bot,
     command,
     promptShortcut,
     file,

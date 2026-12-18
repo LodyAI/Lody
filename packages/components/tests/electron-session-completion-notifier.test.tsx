@@ -17,9 +17,12 @@ vi.mock('../src/atoms', () => ({
   userAtom: atom<{ id: string } | null>({ id: 'user-1' }),
 }));
 
+const navigateMock = vi.fn();
+
 vi.mock('@tanstack/react-router', () => ({
   useRouter: () => ({
-    navigate: vi.fn(),
+    navigate: navigateMock,
+    state: { location: { pathname: '/ws-1/sessions/other' } },
   }),
 }));
 
@@ -98,6 +101,7 @@ describe('ElectronSessionCompletionNotifier', () => {
     installWindowIpc();
     showSessionCompletionNotification.mockClear();
     onSessionCompletionNotificationClick.mockClear();
+    navigateMock.mockClear();
     unsubscribeClick.mockClear();
     hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 
@@ -233,5 +237,34 @@ describe('ElectronSessionCompletionNotifier', () => {
     });
 
     expect(showSessionCompletionNotification).not.toHaveBeenCalled();
+  });
+
+  it('routes OS notification clicks for a Bot session directly to /bots/$botId', async () => {
+    const botSession = createSession('bot-session-1', { type: 'idle' }, {
+      bot: { version: 1, botId: 'bot_primary_1' },
+    } as Partial<SessionMeta>);
+    mockedUseVisibleSessionMetas.mockReturnValue({
+      sessions: [botSession],
+      allActiveSessions: [botSession],
+      visibleMachineIds: new Set(),
+      visibleLocalProjectKeys: new Set(),
+      isLoading: false,
+    });
+
+    await renderComponent();
+
+    const clickListener = onSessionCompletionNotificationClick.mock.calls[0]?.[0] as
+      | ((payload: { sessionId: string; workspaceSlug?: string }) => void)
+      | undefined;
+    expect(clickListener).toBeTypeOf('function');
+
+    act(() => {
+      clickListener?.({ sessionId: 'bot-session-1', workspaceSlug: 'ws-1' });
+    });
+
+    expect(navigateMock).toHaveBeenCalledWith({
+      to: '/$workspaceName/bots/$botId',
+      params: { workspaceName: 'ws-1', botId: 'bot_primary_1' },
+    });
   });
 });

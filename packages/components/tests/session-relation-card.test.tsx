@@ -607,9 +607,9 @@ describe('Session relation cards', () => {
     await act(async () => sentToggle.click());
     expect(sentToggle.getAttribute('aria-expanded')).toBe('true');
     expect(sentToggle.textContent).toContain('Collapse · 6 sent messages');
-    expect(container.querySelector('[data-operation-reply-card="succeeded"]')?.textContent).toContain(
-      'Finished reviewing the follow-up task.'
-    );
+    expect(
+      container.querySelector('[data-operation-reply-card="succeeded"]')?.textContent
+    ).toContain('Finished reviewing the follow-up task.');
 
     await act(async () =>
       root.render(
@@ -655,9 +655,9 @@ describe('Session relation cards', () => {
     );
     expect(container.querySelectorAll('[data-created-session-list]')).toHaveLength(1);
     expect(container.querySelectorAll('[data-sent-message-list]')).toHaveLength(1);
-    expect(
-      container.querySelector('[data-sent-message-list] [role="status"]')?.textContent
-    ).toBe('Sent');
+    expect(container.querySelector('[data-sent-message-list] [role="status"]')?.textContent).toBe(
+      'Sent'
+    );
   });
 
   it('keeps legacy failure summaries outside grouped successful creations', async () => {

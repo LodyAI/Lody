@@ -10,10 +10,14 @@ import {
   normalizePermissionModeId,
   readMessageAuthor,
   type AgentSwitchedMeta,
+  type BotProfile,
   type SessionLocalAttachment,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
-import type { AgentRoleProposalMeta } from '@lody/shared';
+import { BotCollabRequestCard } from '@/components/bot/bot-collab-request-card';
+import { BotMessageBody } from '@/components/bot/bot-message-body';
+import type { AgentRoleProposalMeta, BotCollabRequestNoticeMeta } from '@lody/shared';
 import {
   ExternalMessageAuthorIdentity,
   formatExternalAuthorOrigin,
@@ -519,6 +523,14 @@ const TRANSITION_COLORS = {
 } as const;
 
 const viewStyles = stylex.create({
+  userBubbleReactionAnchor: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
+    width: 'fit-content',
+    minWidth: 0,
+    maxWidth: '100%',
+  },
   userActionTransition: {
     transitionProperty: 'opacity',
     transitionDuration: '150ms',
@@ -2072,7 +2084,7 @@ export const SessionChatActionContext = createContext<{
   forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
 const ForkDraftSourceContext = createContext<string | undefined>(undefined);
-const SessionImagePreviewContext = createContext<{
+export const SessionImagePreviewContext = createContext<{
   openImagePreview: (imageKey: string) => void;
 } | null>(null);
 
@@ -2460,7 +2472,6 @@ const ChatItem = memo(function ChatItem({
   emptyState?: React.ReactNode;
 }) {
   if (item.type === 'message') {
-    // Skip empty agent messages entirely so the padding wrapper doesn't cause visual jitter
     const msg = item.message;
     if (msg.role === 'assistant' && !msg.items.length && !(msg.plan && msg.plan.length > 0)) {
       return null;
@@ -2609,7 +2620,6 @@ type AssistantTurnRowsCacheEntry = {
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
 
-// Exported for tests only (chat-virtual-rows-identity.test.ts).
 export const buildChatVirtualRows = ({
   items,
   lastAssistantMessageId,
@@ -3546,6 +3556,8 @@ export const SessionChatStreamView = forwardRef<
     );
     const shouldShowAgentActivityRow =
       shouldShowAgentActivity && liveGroupHeaderRowKey === null && liveStatusRowKey === null;
+    const hasActivityRow = Boolean(shouldShowAgentActivityRow && agentActivityLabel);
+    const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
     const leadingRowCount = leadingContent == null ? 0 : 1;
 
     /**
@@ -3610,16 +3622,10 @@ export const SessionChatStreamView = forwardRef<
     const engineRowMeta = useMemo(() => {
       const meta = virtualRows.map(engineRowOf);
       if (leadingContent != null) meta.unshift(LEADING_ENGINE_ROW);
-      if (shouldShowAgentActivityRow && agentActivityLabel) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
+      if (hasActivityRow) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
       if (trailingContent != null) meta.push(TRAILING_ENGINE_ROW);
       return meta;
-    }, [
-      agentActivityLabel,
-      leadingContent,
-      shouldShowAgentActivityRow,
-      trailingContent,
-      virtualRows,
-    ]);
+    }, [trailingContent, hasActivityRow, leadingContent, virtualRows]);
 
     /**
      * A sent message waiting for its row. The send path learns the turn id
@@ -4661,14 +4667,14 @@ export const SessionChatStreamView = forwardRef<
           </MessageSelectionRow>
         );
       }),
-      shouldShowAgentActivityRow && agentActivityLabel ? (
+      hasActivityRow ? (
         <div
           key={AGENT_ACTIVITY_ROW_KEY}
           {...stylex.props(viewStyles.shrink0Pt1)}
           data-agent-activity-row-spacer=""
         >
           <AgentActivityRow
-            label={agentActivityLabel}
+            label={agentActivityLabel!}
             tone={agentActivityTone}
             shimmer={agentActivityShimmer}
             message={liveAgentActivityMessage}
@@ -4736,7 +4742,7 @@ export const SessionChatStreamView = forwardRef<
                     />
                   </NativeSelectionRowsContext.Provider>
                   {/* Top fade into the bg-background canvas above (desktop only),
-                hinting that the conversation continues past the top edge. */}
+                          hinting that the conversation continues past the top edge. */}
                   {!isMobile && isScrolledFromTop ? (
                     <div {...stylex.props(viewStyles.topFade)} />
                   ) : null}
@@ -4799,7 +4805,7 @@ export const SessionChatStreamView = forwardRef<
                     </div>
                   ) : null}
                   {/* Bottom fade into the same canvas over the last 40px above the
-                info bar (desktop only): more conversation below. */}
+                          info bar (desktop only): more conversation below. */}
                   {!isMobile && hasContentBelow ? (
                     <div
                       data-conversation-bottom-fade=""
@@ -4807,11 +4813,11 @@ export const SessionChatStreamView = forwardRef<
                     />
                   ) : null}
                   {/* Round outline. Its visual layer portals to the full-page overlay
-                when supplied, so composer growth cannot move its centre. It is
-                never a Virtua row or a child of the viewport: sticky scroll
-                takes the content element from that div's `firstElementChild`.
-                Touch has no hover, so mobile is excluded rather than shipped
-                without its preview card. */}
+                          when supplied, so composer growth cannot move its centre. It is
+                          never a Virtua row or a child of the viewport: sticky scroll
+                          takes the content element from that div's `firstElementChild`.
+                          Touch has no hover, so mobile is excluded rather than shipped
+                          without its preview card. */}
                   {isMobile || !showOutlineRail ? null : (
                     <ConversationOutlineRail
                       entries={outlineEntries}
@@ -4824,7 +4830,7 @@ export const SessionChatStreamView = forwardRef<
                   )}
                   {showScrollToLatest && !isSticky && (
                     /* Full-bleed overlay; ConversationColumn carries the shared
-                 horizontal gutter so the button lines up with the composer. */
+                           horizontal gutter so the button lines up with the composer. */
                     <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
                       <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
                         <Button
@@ -4839,7 +4845,7 @@ export const SessionChatStreamView = forwardRef<
                           onClick={scrollToBottom}
                           aria-label={t('sessions.scrollToLatest')}
                         >
-                          {agentActivityLabel && agentActivityShimmer ? (
+                          {isScrollToLatestWorking ? (
                             <Spinner
                               {...stylex.props(
                                 scrollToLatestStyles.icon,
@@ -4851,9 +4857,7 @@ export const SessionChatStreamView = forwardRef<
                           <ArrowDown
                             {...stylex.props(
                               scrollToLatestStyles.icon,
-                              !!agentActivityLabel &&
-                                agentActivityShimmer &&
-                                scrollToLatestStyles.workingArrow
+                              isScrollToLatestWorking && scrollToLatestStyles.workingArrow
                             )}
                             aria-hidden="true"
                           />
@@ -4970,6 +4974,25 @@ const SystemMessageRowView = ({
   sessionId: SessionId;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   capacityRetry?: CapacityRetryControl;
+}) => (
+  <SystemMessageRowContent
+    message={message}
+    sessionId={sessionId}
+    onNavigateSession={onNavigateSession}
+    capacityRetry={capacityRetry}
+  />
+);
+
+const SystemMessageRowContent = ({
+  message,
+  sessionId,
+  onNavigateSession,
+  capacityRetry,
+}: {
+  message: SessionHistoryParsed;
+  sessionId: SessionId;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+  capacityRetry?: CapacityRetryControl;
 }) => {
   const progressGroup = getOperationProgressGroup(message);
   if (progressGroup) {
@@ -5019,6 +5042,11 @@ const SystemMessageRowView = ({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+          />
+        ) : item.type === 'system_notice' && item.name === 'bot_collab_request' && item.meta ? (
+          <BotCollabRequestCard
+            key={`collab-request-${itemIndex}`}
+            meta={item.meta as BotCollabRequestNoticeMeta}
           />
         ) : item.type === 'system_notice' ? (
           <SystemNoticeView
@@ -5445,7 +5473,7 @@ function InlineNoticeDividerRow({
   );
 }
 
-const SystemNoticeView = ({
+export const SystemNoticeView = ({
   notice,
   entryId,
   sessionId,
@@ -5620,11 +5648,18 @@ const QuotaResetCountdown = ({ resetAtMs }: { resetAtMs: number }) => {
   return (
     <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
       {resetAtMs <= nowMs
-        ? t('sessions.systemNotices.chatFailed.quotaResetElapsed', 'Quota reset time has passed — you can retry now.')
-        : t('sessions.systemNotices.chatFailed.quotaResetsAt', 'Resets at {{time}} (in {{countdown}})', {
-            time: clock,
-            countdown,
-          })}
+        ? t(
+            'sessions.systemNotices.chatFailed.quotaResetElapsed',
+            'Quota reset time has passed — you can retry now.'
+          )
+        : t(
+            'sessions.systemNotices.chatFailed.quotaResetsAt',
+            'Resets at {{time}} (in {{countdown}})',
+            {
+              time: clock,
+              countdown,
+            }
+          )}
     </span>
   );
 };
@@ -6335,12 +6370,23 @@ function getDefaultOpenWorktreeScriptStepIndexes(
 const selectSourceSessionTitle = (session: SessionMeta | null | undefined): string | null =>
   session?.title?.trim() || null;
 
+function useSourceSessionBotProfile(sourceSessionId: SessionId | null): BotProfile | null {
+  const sourceMeta = useAtomValue(
+    sessionMetaAtomFamily(sourceSessionId ? getSessionRoomId(sourceSessionId) : '')
+  );
+  return useBotProfileForSession(sourceMeta, sourceSessionId);
+}
+
 const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   sourceSessionId,
+  displayNameOverride,
+  showSeparator = true,
   isMobile,
   onNavigate,
 }: {
   sourceSessionId: SessionId;
+  displayNameOverride?: string | null;
+  showSeparator?: boolean;
   isMobile: boolean;
   onNavigate: (target: SessionNavigationTarget) => void;
 }) {
@@ -6355,14 +6401,17 @@ const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({
   );
   const sourceTitle = useAtomValue(titleAtom);
   const openSourceLabel = t('sessions.messageAuthor.source', 'Open source conversation');
-  const displayLabel = sourceTitle ?? openSourceLabel;
-  const accessibleLabel = sourceTitle ? `${openSourceLabel}: ${sourceTitle}` : openSourceLabel;
+  const resolvedName = displayNameOverride?.trim() || sourceTitle;
+  const displayLabel = resolvedName ?? openSourceLabel;
+  const accessibleLabel = resolvedName ? `${openSourceLabel}: ${resolvedName}` : openSourceLabel;
 
   return (
     <>
-      <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
-        ·
-      </span>
+      {showSeparator ? (
+        <span {...stylex.props(conversationSurface.metadataSeparator)} aria-hidden="true">
+          ·
+        </span>
+      ) : null}
       <button
         type="button"
         {...stylex.props(
@@ -6404,10 +6453,19 @@ export function UserMessageAuthorSlot({
   const sessionLinkNavigate = useSessionLinkNavigator();
   const navigateSourceSession = onNavigateSession ?? sessionLinkNavigate ?? undefined;
   const parsedAuthor = readMessageAuthor(author);
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   return (
     <div {...stylex.props(conversationSurface.author)}>
       {parsedAuthor?.kind === 'agent' ? (
-        <MessageAuthorIdentity author={parsedAuthor} onNavigateSession={navigateSourceSession} />
+        <MessageAuthorIdentity
+          author={parsedAuthor}
+          botProfile={sourceBotProfile}
+          onNavigateSession={navigateSourceSession}
+        />
       ) : parsedAuthor?.kind === 'external' ? (
         <ExternalMessageAuthorIdentity author={parsedAuthor} />
       ) : isHumanOrLegacyMessageAuthor(author) ? (
@@ -6440,9 +6498,35 @@ export function UserMessageMetadataAuthor({
     parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId && parsedAuthor.sessionId !== sessionId
       ? (parsedAuthor.sessionId as SessionId)
       : null;
+  const agentSourceSessionId =
+    parsedAuthor?.kind === 'agent' && parsedAuthor.sessionId
+      ? (parsedAuthor.sessionId as SessionId)
+      : null;
+  const sourceBotProfile = useSourceSessionBotProfile(agentSourceSessionId);
   const senderDisplayName = resolveSenderDisplayName(user);
 
   if (parsedAuthor?.kind === 'agent') {
+    if (sourceBotProfile) {
+      if (sourceSessionId && navigateSourceSession) {
+        return (
+          <MessageAuthorSourceLink
+            sourceSessionId={sourceSessionId}
+            displayNameOverride={sourceBotProfile.name}
+            showSeparator={false}
+            isMobile={isMobile}
+            onNavigate={navigateSourceSession}
+          />
+        );
+      }
+      return (
+        <span
+          {...stylex.props(conversationSurface.metadataSenderName)}
+          title={sourceBotProfile.name}
+        >
+          {sourceBotProfile.name}
+        </span>
+      );
+    }
     const agentLabel = parsedAuthor.role?.name ?? parsedAuthor.name;
     return (
       <>
@@ -6847,8 +6931,6 @@ const UserMessageRowView = ({
             </div>
           </div>
         </div>
-        {/* While editing, the row's own actions (edit/pin/copy) would compete with
-            the editor's Cancel / Save & resend — hide them until it closes. */}
         {(hasTextContent || copyContext) && !isEditing ? (
           <div
             {...stylex.props(
@@ -8966,11 +9048,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
     </>
   );
 
-  // Progress prose keeps its reading gap even inside expanded work. Only
-  // individual activity details share the compact tool-row pitch.
   const turnSiblingGap = conversationSurface.proseRow;
-  /* Surfaces need more separation than prose, whose leading already supplies
-     part of the visual gap. Keep both gaps in the conversation token group. */
   const cardSiblingGap = conversationSurface.surfaceRow;
   const verticalClass = (() => {
     switch (content.kind) {
@@ -9194,11 +9272,13 @@ export const UserChatBubble = ({
    * so they must stay visible above the editor instead of silently disappearing.
    */
   variant = 'full',
+  reactionBadge,
 }: {
   message: Pick<SessionHistoryParsed, 'id' | 'items'>;
   sessionId: SessionId;
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
+  reactionBadge?: ReactNode;
 }) => {
   const stableItems = useSelectionStableValue(message.items);
   message = { ...message, items: stableItems };
@@ -9424,10 +9504,23 @@ export const UserChatBubble = ({
     );
   }
 
+  const allGroups = [...attachmentGroups, ...textGroups];
+  const lastGroupIndex = allGroups.length - 1;
+
   return (
     <div {...stylex.props(conversationSurface.attachments)} data-text-selectable>
-      {attachmentGroups.map(renderGroup)}
-      {textGroups.map(renderGroup)}
+      {allGroups.map((group, index) => {
+        const rendered = renderGroup(group);
+        if (!reactionBadge || index !== lastGroupIndex) {
+          return rendered;
+        }
+        return (
+          <div key={group.key} {...stylex.props(viewStyles.userBubbleReactionAnchor)}>
+            {rendered}
+            {reactionBadge}
+          </div>
+        );
+      })}
       {inlinePreviewImageEntry ? (
         <ImagePreviewDialog
           open
@@ -9581,7 +9674,20 @@ const renderAssistantContent = (
         </PluginTool>
       );
     case 'available_commands':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
+    case 'bot_message':
+      return (
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={messageId}
+          itemIndex={itemIndex}
+          size={conversationFontSize}
+          onFilePathClick={options?.onFilePathClick}
+        />
+      );
     // A warning/failure the stream folded back onto its emitting turn. Only the
     // agent's own notices arrive here; `buildChatStreamItems` leaves every other
     // kind on its own system row, where `SystemMessageItems` renders it.
@@ -9687,7 +9793,7 @@ function useImageBlobUrls(
   return blobUrls;
 }
 
-const ImagePreviewDialog = ({
+export const ImagePreviewDialog = ({
   open,
   onOpenChange,
   activeImageKey,
@@ -10600,7 +10706,19 @@ const renderUserContent = (
         </div>
       );
     case 'available_commands':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
+    case 'bot_message':
+      return (
+        <BotMessageBody
+          content={content}
+          sessionId={sessionId}
+          messageId={options.messageId}
+          itemIndex={options.itemIndex}
+          size={options.conversationFontSize}
+        />
+      );
     default:
       return null;
   }

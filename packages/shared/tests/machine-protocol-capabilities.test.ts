@@ -4,7 +4,11 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   MACHINE_PROTOCOL_CAPABILITIES,
   MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
+  MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  MEMORY_REPOS_PROTOCOL_VERSION,
+  machineSupportsFreshMemoryRead,
   machineSupportsManagedCloudSchedules,
+  machineSupportsMemoryRepos,
   machineSupportsSchedulesProtocol,
   negotiatedAcpCapabilitiesRefreshForce,
   negotiatedAcpModelOptionsRead,
@@ -134,5 +138,26 @@ describe('managed cloud schedules protocol capability', () => {
     expect(machineSupportsSchedulesProtocol(preUpgradeDaemon)).toBe(true);
     expect(machineSupportsManagedCloudSchedules(preUpgradeDaemon)).toBe(false);
     expect(machineSupportsManagedCloudSchedules(undefined)).toBe(false);
+  });
+});
+
+describe('memory repo protocol capability', () => {
+  it('advertises memoryProviders v5 while keeping fresh-read gating at v4', () => {
+    expect(MEMORY_PROVIDERS_PROTOCOL_VERSION).toBe(5);
+    expect(MEMORY_REPOS_PROTOCOL_VERSION).toBe(5);
+    expect(
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES[MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]
+    ).toBe(5);
+    expect(machineSupportsFreshMemoryRead({ protocolCapabilities: { memoryProviders: 3 } })).toBe(
+      false
+    );
+    expect(machineSupportsFreshMemoryRead({ protocolCapabilities: { memoryProviders: 4 } })).toBe(
+      true
+    );
+    expect(machineSupportsMemoryRepos({ protocolCapabilities: { memoryProviders: 4 } })).toBe(
+      false
+    );
+    expect(machineSupportsMemoryRepos({ protocolCapabilities: { memoryProviders: 5 } })).toBe(true);
+    expect(machineSupportsMemoryRepos(undefined)).toBe(false);
   });
 });

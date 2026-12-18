@@ -42,6 +42,10 @@ export interface SessionConfig {
   magpieGatewayUrl?: string;
   project?: ProjectRef;
   projectRun?: import('@lody/shared').SessionProjectRun;
+  /** Optional client system prompt appended over ACP on every session establishment. */
+  systemPrompt?: string;
+  /** Controls Bot MCP tool exposure (`true` for full interactive chat, `'trigger'` for lean headless triggers). */
+  exposeBotTools?: import('@/mcp/lody-mcp-http-protocol').BotToolsExposure;
   /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,

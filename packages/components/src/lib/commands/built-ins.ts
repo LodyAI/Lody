@@ -64,6 +64,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Navigation',
   },
   {
+    id: 'inbox.toggle',
+    titleKey: 'commands.inbox.toggle',
+    title: 'Toggle Inbox',
+    category: 'Navigation',
+  },
+  {
     id: 'session.archiveCurrent',
     titleKey: 'commands.session.archiveCurrent',
     title: 'Archive Current Chat',

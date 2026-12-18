@@ -28,6 +28,7 @@ import {
 import {
   CLOUD_PLATFORM_CAPABILITIES,
   accountPairingErrorCode,
+  createCapabilitySet,
   createStore,
   type PlatformProvider,
   type MutableStore,
@@ -93,6 +94,11 @@ function toWorkspaceSummary(
   };
 }
 
+/** Cloud capabilities before a private cloud composition opts into managed Lody Memory storage. */
+const DEFAULT_CLOUD_PLATFORM_CAPABILITIES = createCapabilitySet(
+  CLOUD_PLATFORM_CAPABILITIES.list().filter((capability) => capability !== 'cloudMemory')
+);
+
 /**
  * Cloud assembly for the shared frontend platform contract. Better Auth and
  * Convex remain behind this component in Phase 0; Phase 1 moves this file to
@@ -102,10 +108,12 @@ export function CloudPlatformProvider({
   children,
   createE2eeRuntime,
   prepareE2eeCreation,
+  enableCloudMemory = false,
 }: {
   children: ReactNode;
   createE2eeRuntime?: E2eeRuntimeFactory;
   prepareE2eeCreation?: PlatformE2eeWorkspaces['prepareCreation'];
+  enableCloudMemory?: boolean;
 }) {
   const electron = isElectronRenderer();
   const cloudClient = useCloudPlatformClient();
@@ -685,7 +693,9 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
-      capabilities: CLOUD_PLATFORM_CAPABILITIES,
+      capabilities: enableCloudMemory
+        ? CLOUD_PLATFORM_CAPABILITIES
+        : DEFAULT_CLOUD_PLATFORM_CAPABILITIES,
       cloudApi: cloudPlatformApi,
       sync: {
         mode: localAgentSyncMode,
@@ -693,6 +703,7 @@ export function CloudPlatformProvider({
     }),
     [
       e2eeWorkspaces,
+      enableCloudMemory,
       sessionAccess,
       localAgentSyncMode,
       readOrganization,

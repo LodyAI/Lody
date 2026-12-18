@@ -432,6 +432,22 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+/**
+ * POC opt-in for Bot mode inside experimental developer settings. Defaults to
+ * enabled so enabling Lody Agent immediately surfaces the Bot entry, while
+ * allowing the user to toggle Bot mode off independently.
+ */
+export const botModeBetaEnabledAtom = atomWithStorage<boolean>(
+  'lody-bot-mode-beta-enabled',
+  true,
+  undefined,
+  { getOnInit: true }
+);
+
+export const botModeFeatureEnabledAtom = atom(
+  (get) => get(lodyAgentFeatureEnabledAtom) && get(botModeBetaEnabledAtom)
+);
+
 export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
 
 export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
@@ -440,7 +456,6 @@ export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
   undefined,
   { getOnInit: true }
 );
-
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-internal-extensions-beta-enabled',
   false,

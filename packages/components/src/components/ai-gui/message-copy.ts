@@ -97,11 +97,20 @@ export const shouldCollapseAssistantMessageItem = ({
 const getCopyableItemText = (content: MessageContent): string =>
   content.type === 'text' ? content.text : content.type === 'proposed_plan' ? content.markdown : '';
 
-export const getTextContentFromMessageItems = (items: MessageContent[]): string =>
-  items
+export const getTextContentFromMessageItems = (items: MessageContent[]): string => {
+  const coordinatorBodies = items
+    .filter(
+      (item): item is Extract<MessageContent, { type: 'bot_message' }> =>
+        item.type === 'bot_message'
+    )
+    .map((item) => item.body.trim())
+    .filter((text) => text.length > 0);
+  if (coordinatorBodies.length > 0) return coordinatorBodies.join('\n\n');
+  return items
     .map(getCopyableItemText)
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
+};
 
 export function extractTurnAttachmentMentionItems(
   items: readonly MessageContent[]
@@ -223,7 +232,11 @@ export function getMessageQuoteEditDraft(
         (s) => s.kind === 'message_quote'
       );
       if (quoteSpans.length > 0) {
-        for (let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length; i < attachmentMentions.length; i += 1) {
+        for (
+          let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length;
+          i < attachmentMentions.length;
+          i += 1
+        ) {
           const current = attachmentMentions[i]!;
           const localStart = current.start - baseOffset;
           let delta = 0;
@@ -260,7 +273,7 @@ export function getMessageQuoteEditDraft(
  * the user wants when they copy, and a skill or session mention expands to a
  * path or a `lody://session/` link that remains meaningful pasted elsewhere.
  */
-const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role']);
+const COPY_AS_LABEL_SPAN_KINDS: ReadonlySet<MessageTextSpanKind> = new Set(['agent_role', 'bot']);
 
 /**
  * Replace those regions with their label, so the copied text reads like the

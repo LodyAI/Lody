@@ -14,10 +14,7 @@ import { CreatedSessionOperationCard } from './created-session-operation-card';
 
 export type OperationProgressGroupKind = 'create' | 'chat';
 
-type Card = Omit<
-  ComponentProps<typeof CreatedSessionOperationCard>,
-  'onNavigateSession' | 'kind'
->;
+type Card = Omit<ComponentProps<typeof CreatedSessionOperationCard>, 'onNavigateSession' | 'kind'>;
 
 export type OperationProgressGroup = {
   kind: OperationProgressGroupKind;
@@ -135,7 +132,9 @@ export function CreatedSessionList({
   return (
     <div
       {...stylex.props(taskStyles.panel)}
-      {...(kind === 'chat' ? { 'data-sent-message-list': '' } : { 'data-created-session-list': '' })}
+      {...(kind === 'chat'
+        ? { 'data-sent-message-list': '' }
+        : { 'data-created-session-list': '' })}
     >
       {overflowing ? (
         <div {...stylex.props(styles.header)}>

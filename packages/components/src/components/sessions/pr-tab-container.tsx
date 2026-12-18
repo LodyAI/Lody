@@ -5,26 +5,19 @@ import { useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { toast } from '@/lib/toast';
 import { useTranslation } from 'react-i18next';
-import type {
-  GitHostKind,
-  GitHubMergeMethod,
-  GitHubReviewThread,
-  MachineId,
-} from '@lody/shared';
+import type { GitHostKind, GitHubMergeMethod, GitHubReviewThread, MachineId } from '@lody/shared';
 
 import { getPersonalGitHubAuthorizationUrl } from '@/components/settings/github-personal-authorization';
 import { openExternalUrl } from '@/lib/native-browser';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
-import { getDurationSinceMs, getPerformanceNowMs } from '@/lib/posthog-analytics';
 import {
-  isGitHubOperationTokenConnectionLostError,
-  isGitHubUnauthorizedTokenError,
-} from '@/lib/github-token';
-import {
-  ReadyForReviewStillDraftError,
-  useGitHubPrDetails,
-  type UseGitHubPrDetailsResult,
-} from '@/hooks/use-github-pr-details';
+  runPullRequestDeleteBranchAction,
+  runPullRequestMarkReadyAction,
+  runPullRequestMergeAction,
+  runPullRequestSetStateAction,
+} from '@/lib/github-pr-actions';
+import { isGitHubOperationTokenConnectionLostError } from '@/lib/github-token';
+import { useGitHubPrDetails, type UseGitHubPrDetailsResult } from '@/hooks/use-github-pr-details';
 import { useGitHubPrDiff, type UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
 import { useGitLabMrDetails, type UseGitLabMrDetailsResult } from '@/hooks/use-gitlab-mr-details';
 import { useGitLabMrDiff } from '@/hooks/use-gitlab-mr-diff';
@@ -32,16 +25,7 @@ import type { PrCommitSelection } from '@/lib/github-pr-diff';
 import { PrTabView, type PrTabViewData, type PrTabViewState } from './pr-tab-view';
 import { resolveConflictsActionAtomFamily } from './session-pr-agent-action';
 import {
-  capturePrMergeFailed,
-  capturePrMergeRequested,
-  capturePrMergeSucceeded,
-  classifyMergeError,
-  resolveCiAnalyticsStatus,
-  resolvePrAnalyticsStatus,
-} from './diff-pr-analytics';
-import {
   notifyPrAutoMergeOutcome,
-  notifyPrMergeError,
   setPreferredPrMergeMethod,
   usePreferredPrMergeMethod,
 } from './pr-merge-method';
@@ -66,13 +50,7 @@ export interface PrTabContainerProps {
   actionSessionId: string | null;
 }
 
-const NOT_AUTHENTICATED_ERROR_MESSAGE = 'Not authenticated. Please sign in.';
 const ALL_CHANGES_SELECTION: PrCommitSelection = { type: 'all' };
-
-function isRecoverableReadyForReviewAuthError(error: unknown): boolean {
-  if (isGitHubUnauthorizedTokenError(error)) return true;
-  return error instanceof Error && error.message === NOT_AUTHENTICATED_ERROR_MESSAGE;
-}
 
 function useScopedChangeSelection(
   scopeKey: string
@@ -134,7 +112,6 @@ function PrTabShell(props: PrTabShellProps) {
   const { t } = useTranslation();
   const postHog = usePostHog();
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const isGitLab = provider === 'gitlab';
   const githubDetails = props.provider === 'github' ? props.details : null;
   const gitlabDetails = props.provider === 'gitlab' ? props.details : null;
 
@@ -186,50 +163,17 @@ function PrTabShell(props: PrTabShellProps) {
 
   const handleMerge = useCallback(
     async (method: GitHubMergeMethod) => {
-      const pr = data?.pullRequest ?? null;
-      capturePrMergeRequested(postHog, analyticsBase, {
-        mergeMethod: method,
-        prStatus: resolvePrAnalyticsStatus(pr),
-        ciStatus: resolveCiAnalyticsStatus(data?.checkRuns),
+      await runPullRequestMergeAction({
+        provider,
+        prNumber,
+        method,
+        details: { data, mergePullRequest },
+        postHog,
+        analyticsBase,
+        t,
       });
-      const startedAt = getPerformanceNowMs();
-      try {
-        const result = await mergePullRequest(method);
-        if (result === 'enqueued') {
-          toast.success(t('sessions.prTab.mergeEnqueued', 'Added to the merge queue'));
-          return;
-        }
-        if (!result) {
-          if (isGitLab && method === 'rebase') {
-            toast.info(t('sessions.prTab.rebaseScheduled', 'Rebase scheduled on GitLab'));
-          }
-          return;
-        }
-        capturePrMergeSucceeded(postHog, analyticsBase, {
-          mergeMethod: method,
-          durationMs: getDurationSinceMs(startedAt),
-        });
-      } catch (err) {
-        capturePrMergeFailed(postHog, analyticsBase, {
-          mergeMethod: method,
-          errorKind: classifyMergeError(err, pr),
-          durationMs: getDurationSinceMs(startedAt),
-        });
-        if (!isGitLab && isGitHubOperationTokenConnectionLostError(err)) return;
-        notifyPrMergeError(provider, prNumber, err, t);
-      }
     },
-    [
-      analyticsBase,
-      data?.checkRuns,
-      data?.pullRequest,
-      isGitLab,
-      mergePullRequest,
-      postHog,
-      prNumber,
-      provider,
-      t,
-    ]
+    [analyticsBase, data, mergePullRequest, postHog, prNumber, provider, t]
   );
 
   const enableAutoMerge = githubDetails?.enableAutoMerge;
@@ -285,63 +229,21 @@ function PrTabShell(props: PrTabShellProps) {
 
   const handleSetState = useCallback(
     async (nextState: 'open' | 'closed') => {
-      try {
-        await setPullRequestState(nextState);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        toast.error(
-          nextState === 'closed'
-            ? isGitLab
-              ? t('sessions.prTab.closeErrorGitLab', 'Failed to close merge request')
-              : t('sessions.prTab.closeError', 'Failed to close pull request')
-            : isGitLab
-              ? t('sessions.prTab.reopenErrorGitLab', 'Failed to reopen merge request')
-              : t('sessions.prTab.reopenError', 'Failed to reopen pull request'),
-          { description: message }
-        );
-      }
+      await runPullRequestSetStateAction({ provider, nextState, setPullRequestState, t });
     },
-    [isGitLab, setPullRequestState, t]
+    [provider, setPullRequestState, t]
   );
 
   const handleMarkReadyForReview = useCallback(async () => {
-    try {
-      await markReadyForReview();
-    } catch (err) {
-      let errorForToast: unknown = err;
-      if (!isGitLab && isRecoverableReadyForReviewAuthError(err)) {
-        try {
-          await refresh();
-          await markReadyForReview();
-          return;
-        } catch (retryErr) {
-          errorForToast = retryErr;
-        }
-      }
-      const message =
-        errorForToast instanceof ReadyForReviewStillDraftError
-          ? t(
-              'sessions.prTab.readyForReviewStillDraft',
-              'GitHub is still reporting this pull request as a draft. Try again in a moment.'
-            )
-          : errorForToast instanceof Error
-            ? errorForToast.message
-            : String(errorForToast);
-      toast.error(t('sessions.prTab.readyForReviewError', 'Failed to mark as ready for review'), {
-        description: message,
-      });
-    }
-  }, [isGitLab, markReadyForReview, refresh, t]);
+    await runPullRequestMarkReadyAction({
+      provider,
+      details: { markReadyForReview, refresh },
+      t,
+    });
+  }, [markReadyForReview, provider, refresh, t]);
 
   const handleDeleteBranch = useCallback(async () => {
-    try {
-      await deleteBranch();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      toast.error(t('sessions.prTab.deleteBranchError', 'Failed to delete branch'), {
-        description: message,
-      });
-    }
+    await runPullRequestDeleteBranchAction({ deleteBranch, t });
   }, [deleteBranch, t]);
 
   const handlePostComment = useCallback(

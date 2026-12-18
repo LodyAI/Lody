@@ -169,6 +169,9 @@ let localStorageCacheKeyPrefixes: readonly string[] | undefined;
 const getLocalStorageCacheKeyPrefixes = (): readonly string[] => {
   localStorageCacheKeyPrefixes ??= [
     'lody:scheduledMessageDraft:',
+    'lody:coordinatorReadBubbles:v1:',
+    'lody:coordinatorReplyDraft:v1:',
+    'lody:coordinatorThreadDraft:v1:',
     // Per-session `genui` render-failure fingerprints (`genui-diagnostics.ts`).
     'lody:genui-diagnostics:v1:',
     // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).

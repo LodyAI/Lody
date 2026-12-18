@@ -9,6 +9,8 @@
 export const PLATFORM_CAPABILITIES = [
   /** Multi-device sync over Loro Streams. */
   'cloudSync',
+  /** Managed cloud-backed Lody Memory storage and sync. */
+  'cloudMemory',
   /** Account UI: login, logout, profile, device pairing. */
   'cloudAccount',
   /** Workspace switcher / creation / management UI. */

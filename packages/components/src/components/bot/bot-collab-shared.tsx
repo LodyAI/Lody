@@ -1,0 +1,275 @@
+import * as stylex from '@stylexjs/stylex';
+import {
+  canManageWorkspaceBot,
+  type BotCollabRequestAction,
+  type BotCollabRequestDoc,
+  type BotCollabRequestStatus,
+  type LocalSessionControlRequest,
+  type LocalSessionControlResponse,
+  type SessionBotRequestsResponse,
+  type WorkspaceBot,
+  type WorkspaceId,
+} from '@lody/shared';
+import { Spinner } from '@lody/ui/spinner';
+import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import type { TFunction } from 'i18next';
+import { useAtomValue } from 'jotai';
+import { AlertCircle, CheckCircle2, Clock, XCircle } from 'lucide-react';
+import { useCallback, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
+import { toast } from '@/lib/toast';
+import { writeWorkspaceBotCollabRequest } from '@/lib/workspace-catalog-write';
+import { botSurface } from './bot-surface';
+
+export type RequesterVisibleCollabStatus = Exclude<BotCollabRequestStatus, 'draft_ready'>;
+
+const styles = stylex.create({
+  statusBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: space[2],
+    borderRadius: radius.full,
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    fontWeight: 600,
+    flexShrink: 0,
+  },
+});
+
+export function isOwnPrimaryBotSession(
+  bot: WorkspaceBot | null | undefined,
+  sessionId: string | null | undefined,
+  currentUserId: string | null | undefined
+): boolean {
+  return Boolean(
+    bot &&
+    bot.kind === 'primary' &&
+    sessionId &&
+    sessionId === bot.activeSessionId &&
+    currentUserId &&
+    canManageWorkspaceBot(bot, currentUserId)
+  );
+}
+
+export async function sendBotSessionControl<
+  TResponseType extends LocalSessionControlResponse['type'],
+>(
+  request: LocalSessionControlRequest,
+  responseType: TResponseType
+): Promise<
+  | { ok: true; response: Extract<LocalSessionControlResponse, { type: TResponseType }> }
+  | { ok: false; error?: string }
+> {
+  try {
+    const res = await sendLocalSessionControl(request);
+    if (!res.ok) return { ok: false, error: res.error };
+    const response = Array.isArray(res.responses)
+      ? res.responses.find(
+          (item): item is Extract<LocalSessionControlResponse, { type: TResponseType }> =>
+            item.type === responseType
+        )
+      : undefined;
+    if (!response) return { ok: false };
+    return { ok: true, response };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function sendBotCollabRequestAction(args: {
+  bot: Pick<WorkspaceBot, 'machineId' | 'activeSessionId'>;
+  workspaceId: WorkspaceId;
+  action: BotCollabRequestAction;
+  t: TFunction;
+}): Promise<SessionBotRequestsResponse | null> {
+  const { bot, workspaceId, action, t } = args;
+  const result = await sendBotSessionControl(
+    {
+      type: 'session/bot-requests',
+      machineId: bot.machineId,
+      workspaceId,
+      sessionId: bot.activeSessionId,
+      action,
+    },
+    'session/bot-requests_response'
+  );
+  if (!result.ok) {
+    toast.error(t('bot.collab.actionFailed', 'Action failed'), {
+      description: result.error,
+    });
+    return null;
+  }
+  if (!result.response.ok) {
+    toast.error(t('bot.collab.actionFailed', 'Action failed'), {
+      description: result.response.error,
+    });
+    return null;
+  }
+  return result.response;
+}
+
+export async function cancelBotCollabRequest(
+  runtime: WorkspaceRuntime,
+  request: BotCollabRequestDoc,
+  t: TFunction
+): Promise<boolean> {
+  if (request.status !== 'pending') return false;
+  try {
+    const now = Date.now();
+    await writeWorkspaceBotCollabRequest(runtime, {
+      ...request,
+      status: 'cancelled',
+      completedAt: now,
+      updatedAt: now,
+    });
+    return true;
+  } catch (error) {
+    toast.error(
+      t('bot.collab.cancelFailed', 'Failed to cancel request'),
+      error instanceof Error ? { description: error.message } : undefined
+    );
+    return false;
+  }
+}
+
+export function useCancelBotCollabRequest(): {
+  cancelRequest: (request: BotCollabRequestDoc) => Promise<boolean>;
+  cancellingId: string | null;
+  canCancel: boolean;
+} {
+  const { t } = useTranslation();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const cancellingIdRef = useRef<string | null>(null);
+
+  const cancelRequest = useCallback(
+    async (request: BotCollabRequestDoc): Promise<boolean> => {
+      if (!runtime || request.status !== 'pending' || cancellingIdRef.current === request.id) {
+        return false;
+      }
+      cancellingIdRef.current = request.id;
+      setCancellingId(request.id);
+      try {
+        return await cancelBotCollabRequest(runtime, request, t);
+      } finally {
+        if (cancellingIdRef.current === request.id) {
+          cancellingIdRef.current = null;
+        }
+        setCancellingId((prev) => (prev === request.id ? null : prev));
+      }
+    },
+    [runtime, t]
+  );
+
+  return { cancelRequest, cancellingId, canCancel: Boolean(runtime) };
+}
+
+export function BotCollabStatusBadge({ status }: { status: RequesterVisibleCollabStatus }) {
+  const { t } = useTranslation();
+  switch (status) {
+    case 'pending':
+      return (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneWarning)}>
+          <Clock size={11} aria-hidden="true" />
+          {t('bot.collab.statusPending', 'Waiting for approval')}
+        </span>
+      );
+    case 'running':
+      return (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneAccent)}>
+          <Spinner size="small" />
+          {t('bot.collab.statusRunning', 'Approved · Processing')}
+        </span>
+      );
+    case 'completed':
+      return (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneSuccess)}>
+          <CheckCircle2 size={11} aria-hidden="true" />
+          {t('bot.collab.statusCompleted', 'Replied')}
+        </span>
+      );
+    case 'rejected':
+      return (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneDanger)}>
+          <XCircle size={11} aria-hidden="true" />
+          {t('bot.collab.statusRejected', 'Declined')}
+        </span>
+      );
+    case 'failed':
+      return (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneDanger)}>
+          <AlertCircle size={11} aria-hidden="true" />
+          {t('bot.collab.statusFailed', 'Failed')}
+        </span>
+      );
+    case 'cancelled':
+      return (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneMuted)}>
+          {t('bot.collab.statusCancelled', 'Cancelled')}
+        </span>
+      );
+  }
+}
+
+export function formatCollabOutcomeCopy(args: {
+  status: RequesterVisibleCollabStatus;
+  isIncoming: boolean;
+  targetName: string;
+  replyText?: string | null;
+  rejectionReason?: string | null;
+  errorText?: string | null;
+  includeDefaults?: boolean;
+  t: TFunction;
+}): string | null {
+  const {
+    status,
+    isIncoming,
+    targetName,
+    replyText,
+    rejectionReason,
+    errorText,
+    includeDefaults = true,
+    t,
+  } = args;
+  if (status === 'completed') {
+    if (!replyText) return null;
+    return isIncoming
+      ? `${t('bot.collab.sentReplyLabel', 'Reply sent on your behalf')}: ${replyText}`
+      : replyText;
+  }
+  if (status === 'rejected') {
+    if (isIncoming) {
+      return rejectionReason
+        ? t('bot.collab.incomingRejectedWithReason', 'You declined: {{reason}}', {
+            reason: rejectionReason,
+          })
+        : t('bot.collab.incomingRejectedDefault', 'You declined this request.');
+    }
+    return rejectionReason
+      ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
+          name: targetName,
+          reason: rejectionReason,
+        })
+      : t(
+          'bot.collab.rejectedDefault',
+          '{{name}} declined this request. Their assistant did not run or read any private data.',
+          { name: targetName }
+        );
+  }
+  if (status === 'failed') {
+    return (
+      errorText ||
+      (includeDefaults
+        ? t('bot.collab.failedDefault', 'The request could not be completed.')
+        : null)
+    );
+  }
+  if (status === 'cancelled' && includeDefaults) {
+    return t('bot.collab.cancelledDefault', 'You cancelled this request before approval.');
+  }
+  return null;
+}

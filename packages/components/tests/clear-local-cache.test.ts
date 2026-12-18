@@ -262,6 +262,9 @@ describe('maybeClearLodyCacheOnBoot', () => {
     localStorage.setItem('lody:githubBranchesCache', '{}');
     localStorage.setItem('lody:usageDayDetails', '{}');
     localStorage.setItem('lody:auth-bootstrap', '{}');
+    localStorage.setItem('lody:coordinatorReadBubbles:v1:s1', '["a:b"]');
+    localStorage.setItem('lody:coordinatorReplyDraft:v1:ws1:s1', '{}');
+    localStorage.setItem('lody:coordinatorThreadDraft:v1:ws1:s1:r1', '{}');
     markCacheClearPending();
 
     await maybeClearLodyCacheOnBoot();
@@ -273,6 +276,9 @@ describe('maybeClearLodyCacheOnBoot', () => {
     expect(localStorage.getItem('lody:githubBranchesCache')).toBeNull();
     expect(localStorage.getItem('lody:usageDayDetails')).toBeNull();
     expect(localStorage.getItem('lody:auth-bootstrap')).toBeNull();
+    expect(localStorage.getItem('lody:coordinatorReadBubbles:v1:s1')).toBeNull();
+    expect(localStorage.getItem('lody:coordinatorReplyDraft:v1:ws1:s1')).toBeNull();
+    expect(localStorage.getItem('lody:coordinatorThreadDraft:v1:ws1:s1:r1')).toBeNull();
     // The user stays signed in and keeps preferences.
     expect(localStorage.getItem('lody_auth_token')).toBe('token');
     expect(localStorage.getItem('lody:idePreference')).toBe('"vscode"');

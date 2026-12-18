@@ -14,6 +14,7 @@ export type {
   AbsolutePath,
   AgentConfigId,
   AgentRoleId,
+  BotId,
   BindingId,
   ClientId,
   MachineId,
@@ -30,6 +31,9 @@ export * from './acp-model-capabilities';
 export * from './acp-model-config-options';
 export * from './pi-provider-migration';
 export * from './message-quote';
+export * from './bot-threads';
+export * from './bot-actions';
+export * from './bot-work-items';
 export * from './message-text-spans';
 export * from './deepseek-harness';
 export * from './acp-run-config';
@@ -111,6 +115,11 @@ export * from './streams-crdt-factory';
 export * from './streams-transport-diagnostics';
 export * from './machine-monitor';
 export * from './machine-protocol-capabilities';
+export * from './bot-session';
+export * from './bot-connectors';
+export * from './bot-triggers';
+export * from './bot-requests';
+export * from './bot-watchdog';
 export * from './pi-extensions';
 export * from './repo-doc-meta';
 export * from './session-input';
@@ -158,6 +167,7 @@ export * from './mcp-readiness';
 export * from './official-mcp-catalog';
 export * from './agent-role';
 export * from './agent-role-proposal';
+export * from './workspace-bot';
 export * from './workspace-flock';
 export * from './pinned-sections';
 export * from './status-view';
@@ -232,6 +242,7 @@ export * from './ios-simulator';
 export * from './session-acp-identity';
 
 export * from './memory-provider';
+export * from './memory-repo';
 export * from './message-author';
 
 export * from './magpie-import';

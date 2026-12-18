@@ -1,5 +1,22 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
+import {
+  isBotSession,
+  isMissingHistoryUserTurn,
+  mergeThreadRootsScalar,
+  readSessionBotContextKind,
+  readSessionBotId,
+  resolveProjectFromSessionMeta,
+  verifyWorkspaceBotOwnership,
+  type MemoryBinding,
+} from '@lody/shared';
+import {
+  assertBotSessionExecutionAccess,
+  readWorkspaceBotByIdFromRepo,
+  readWorkspaceBotForSession,
+  resolveBotSessionBootstrap,
+  resolveEffectiveTurnMemoryBinding,
+  type MemoryBootstrapReader,
+} from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import {
   providerBindingFingerprint,
@@ -943,6 +960,7 @@ export type SessionExecutionServiceDeps = {
     sessionFork: boolean;
     acknowledgedSteer: boolean;
     sessionTitle?: boolean;
+    systemPrompt?: boolean;
     rateLimits?: LodyRateLimitsCapability;
     goalActions?: SessionGoalAction[];
     modelReasoningEfforts?: Record<string, string[]>;
@@ -968,6 +986,7 @@ export type SessionExecutionServiceDeps = {
   }) => Promise<string | undefined>;
   /** Evict idle sessions if system memory is under pressure */
   evictForMemoryPressure: (excludeSessionId?: SessionId) => Promise<MemoryPressureEvictionResult>;
+  readMemoryBootstrap?: MemoryBootstrapReader;
 };
 
 const shouldRedactEnvKey = (key: string): boolean => /token|secret|password|passwd|key/i.test(key);
@@ -3400,6 +3419,35 @@ export class SessionExecutionService {
     } finally {
       span.end({ outcome });
     }
+  }
+
+  private async readEffectiveSessionMemory(
+    workspaceId: WorkspaceId,
+    meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
+    explicitMemory: MemoryBinding | undefined
+  ): Promise<MemoryBinding | undefined> {
+    const isBot = isBotSession(meta);
+    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
+    if (!isBot || (!isCollabRequest && explicitMemory !== undefined)) {
+      return resolveEffectiveTurnMemoryBinding({
+        isBot,
+        isCollabRequest: false,
+        explicitMemory,
+        defaultMemory: undefined,
+      });
+    }
+    const botId = readSessionBotId(meta);
+    const bot = botId
+      ? await readWorkspaceBotByIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, botId)
+      : await readWorkspaceBotForSession(this.deps.workspaceDocument.repo, workspaceId, meta);
+    const defaultMemory =
+      bot && verifyWorkspaceBotOwnership(bot, workspaceId) ? bot.memory : undefined;
+    return resolveEffectiveTurnMemoryBinding({
+      isBot: true,
+      isCollabRequest,
+      explicitMemory,
+      defaultMemory,
+    });
   }
 
   /**
@@ -6077,6 +6125,10 @@ export class SessionExecutionService {
                       return;
                     }
                   }
+                  const batchThreadRoots = mergeThreadRootsScalar(
+                    undefined,
+                    members.map((member) => member.originThreadId)
+                  );
                   await backend.applyHistoryAction({
                     kind: 'upsert-turn',
                     beforeTurnId: batchBeforeTurnId,
@@ -6086,6 +6138,7 @@ export class SessionExecutionService {
                       author: { v: 1, kind: 'system' },
                       userId: batch.userId,
                       timestamp: batchTimestamp,
+                      ...(batchThreadRoots ? { threadRoots: batchThreadRoots } : {}),
                       finished: true,
                       fileDiff: [],
                       items: [
@@ -8138,8 +8191,24 @@ export class SessionExecutionService {
       // and for an existing session worktree: the user's current branch is
       // part of the workspace state being resumed.
       const restoreBranch = project?.branch?.trim() || meta?.baseBranch?.trim() || undefined;
+      const restoreIsCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
+      const restoreBotBootstrap = yield* self.tryPromise(() =>
+        resolveBotSessionBootstrap(self.deps.workspaceDocument.repo, message.workspaceId, meta, {
+          readMemoryBootstrap: self.deps.readMemoryBootstrap,
+          requesterUserId: userId,
+          explicitMemory: acpSessionConfig.memory,
+        })
+      );
+      const restoreMemory = resolveEffectiveTurnMemoryBinding({
+        isBot: isBotSession(meta),
+        isCollabRequest: restoreIsCollabRequest,
+        explicitMemory: acpSessionConfig.memory,
+        defaultMemory: restoreBotBootstrap.defaultMemory,
+      });
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
+        systemPrompt: restoreBotBootstrap.systemPrompt,
+        exposeBotTools: restoreBotBootstrap.exposeBotTools,
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
@@ -8150,8 +8219,10 @@ export class SessionExecutionService {
         agentType: acpSessionConfig.agentType,
         modelId: acpSessionConfig.modelId,
         configOptionValues: acpSessionConfig.configOptionValues,
-        memory: acpSessionConfig.memory,
-        mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
+        memory: restoreMemory,
+        mcpServerIds: restoreIsCollabRequest
+          ? []
+          : (acpSessionConfig.mcpServerIds ?? [...restoreBotBootstrap.defaultMcpServerIds]),
         customAcp: restoreTarget.customAcp,
         runtimeOverrides: restoreTarget.runtimeOverrides,
         magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
@@ -8877,6 +8948,31 @@ export class SessionExecutionService {
             });
           });
           if (authorizedIds) authorized = { ids: authorizedIds, meta: scopedMeta };
+          const botAccessMeta =
+            scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
+          const botAccessFailure = yield* self
+            .tryPromise(() =>
+              assertBotSessionExecutionAccess(
+                self.deps.workspaceDocument.repo,
+                message.workspaceId,
+                botAccessMeta,
+                userId
+              )
+            )
+            .pipe(
+              Effect.as<string | null>(null),
+              Effect.catch((error) => Effect.succeed(formatErrorMessage(error)))
+            );
+          if (botAccessFailure) {
+            self.deps.logger.warn(`[${sessionId}] ${botAccessFailure}`);
+            return yield* self.recordKnownChatFailureAndHaltEffect({
+              sessionId,
+              sessionDoc,
+              userTurnId: executionUserTurnId,
+              reason: 'machine_access_denied',
+              message: botAccessFailure,
+            });
+          }
           yield* self.tryPromise(() => self.acquireParentAdmission(ctx.runtime, sessionDoc));
           const memoryPressureResult = yield* self.tryPromise(() =>
             self.evictForTurnStart(sessionId)
@@ -8926,10 +9022,20 @@ export class SessionExecutionService {
                 currentMeta?.pendingAgentSwitchHandover ||
                 resolvePendingAgentSwitchHandover(currentMeta)
               );
+              const mountedMemory = mounted.getMemoryBinding?.() ?? null;
+              const effectiveMemory = yield* self.tryPromise(() =>
+                self.readEffectiveSessionMemory(
+                  message.workspaceId,
+                  currentMeta,
+                  acpSessionConfig.memory
+                )
+              );
+              const memoryChanged =
+                (mountedMemory?.providerId ?? null) !== (effectiveMemory?.providerId ?? null) ||
+                (mountedMemory?.memoryId ?? null) !== (effectiveMemory?.memoryId ?? null);
               const nonIdentityReconfigure = Boolean(
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
-                JSON.stringify(mounted.getMemoryBinding?.() ?? null) !==
-                  JSON.stringify(acpSessionConfig.memory ?? null) ||
+                memoryChanged ||
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ))
@@ -9205,16 +9311,44 @@ export class SessionExecutionService {
       fromFeedbackPostId,
     };
     this.deps.logger.debug(`[${sessionId}] session/create summary`, configForLog);
+    await assertBotSessionExecutionAccess(
+      this.deps.workspaceDocument.repo,
+      workspaceId,
+      existingMeta,
+      message.userId
+    );
+    const createIsCollabRequest = readSessionBotContextKind(existingMeta) === 'collab_request';
+    const createBotBootstrap = await resolveBotSessionBootstrap(
+      this.deps.workspaceDocument.repo,
+      workspaceId,
+      existingMeta,
+      {
+        readMemoryBootstrap: this.deps.readMemoryBootstrap,
+        requesterUserId: message.userId,
+        explicitMemory: acpSessionConfig.memory,
+      }
+    );
+    const createAgentConfigId = acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId;
+    const createMemory = resolveEffectiveTurnMemoryBinding({
+      isBot: isBotSession(existingMeta),
+      isCollabRequest: createIsCollabRequest,
+      explicitMemory: acpSessionConfig.memory,
+      defaultMemory: createBotBootstrap.defaultMemory,
+    });
     const sessionConfig: SessionConfig = {
       sessionId,
       workspaceId,
+      systemPrompt: createBotBootstrap.systemPrompt,
+      exposeBotTools: createBotBootstrap.exposeBotTools,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,
       configOptionValues: acpSessionConfig.configOptionValues,
-      memory: acpSessionConfig.memory,
-      mcpServerIds: acpSessionConfig.mcpServerIds ?? [],
-      agentConfigId: acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId,
+      memory: createMemory,
+      mcpServerIds: createIsCollabRequest
+        ? []
+        : (acpSessionConfig.mcpServerIds ?? [...createBotBootstrap.defaultMcpServerIds]),
+      agentConfigId: createAgentConfigId,
       customAcp: acpSessionConfig.customAcp,
       runtimeOverrides: acpSessionConfig.runtimeOverrides,
       magpieGatewayUrl: acpSessionConfig.magpieGatewayUrl,
@@ -10271,6 +10405,7 @@ export class SessionExecutionService {
         capabilities.goalActions,
         {
           sessionTitle: capabilities.sessionTitle,
+          systemPrompt: capabilities.systemPrompt,
           rateLimits: capabilities.rateLimits,
           modelCapabilities: capabilities.modelCapabilities,
         }
@@ -10832,6 +10967,7 @@ export class SessionExecutionService {
         sessionFork,
         acknowledgedSteer,
         sessionTitle,
+        systemPrompt,
         rateLimits,
         goalActions,
         modelReasoningEfforts,
@@ -10918,6 +11054,7 @@ export class SessionExecutionService {
         {
           signal: options.signal,
           sessionTitle,
+          systemPrompt,
           rateLimits,
           modelCapabilities,
           authMethods: advertisedAuthMethods,

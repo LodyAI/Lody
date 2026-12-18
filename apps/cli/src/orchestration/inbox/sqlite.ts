@@ -2,11 +2,12 @@ import { getLogger } from '@/utils/logger';
 import {
   LODY_MAX_CHAIN_DEPTH,
   LodyOperationCompletionSchema,
+  LodyOperationIdSchema,
   type LodyOperationCompletion,
   type StoredLodyOperation,
 } from '@lody/shared';
 import type Database from 'better-sqlite3';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { OrchestrationConnection } from '../platform/database';
 import {
@@ -53,14 +54,34 @@ const MemberRow = z.object({
     'session_chat_many',
   ]),
   source_turn_id: z.string().nullable(),
+  frozen_config_json: z.string().nullable().optional(),
   created_at: z.string().nullable(),
   completed_at: z.string().nullable(),
   chain_depth: z.number(),
   completion_json: z.string(),
 });
 
+const hashDirectTurnSeed = (seed: string): string =>
+  `direct-turn-${createHash('sha256').update(seed).digest('hex').slice(0, 32)}`;
+
 /** Uses the Operation connection; completion is indexed in its existing transaction. */
+const normalizeDirectTurnOperationId = (raw: string): string => {
+  if (!raw.startsWith('direct-turn:')) return raw;
+  const rest = raw.slice('direct-turn:'.length);
+  const sep = rest.indexOf(':');
+  return sep > 0
+    ? buildDirectChildCompletionOperationId(rest.slice(0, sep), rest.slice(sep + 1))
+    : hashDirectTurnSeed(raw);
+};
+
+export const buildDirectChildCompletionOperationId = (
+  targetSessionId: string,
+  settledTurnId: string
+): string => hashDirectTurnSeed(`${targetSessionId}\0${settledTurnId}`);
+
 export class InboxSqlite {
+  private operationsTablePresent = false;
+
   constructor(
     private readonly db: Database.Database,
     private readonly now: () => string = () => new Date().toISOString(),
@@ -200,16 +221,26 @@ export class InboxSqlite {
     }).immediate();
   }
 
-  /** Persist the receipt and idle wake intent in the same Operation completion transaction. */
-  indexCompletion(operation: StoredLodyOperation): void {
-    if (!operation.completion || !operation.finishedAt) throw new Error('Missing completion');
+  private insertInboxCompletion(args: {
+    scope: InboxScope;
+    operationId: string;
+    operationKind: StoredLodyOperation['kind'];
+    sourceTurnId?: string;
+    createdAt: string;
+    completedAt: string;
+    chainDepth: number;
+    completion: LodyOperationCompletion;
+    inputConfig?: InboxInput['config'];
+    recordNonWakeable: boolean;
+  }): boolean {
     if (
       this.db
         .prepare('SELECT 1 FROM inbox_results WHERE session_id=? AND operation_id=?')
-        .get(operation.requesterSessionId, operation.operationId)
+        .get(args.scope.sessionId, args.operationId)
     )
-      return;
-    const receipt = operationInboxCompletion(operation.completion);
+      return false;
+    const receipt = operationInboxCompletion(args.completion);
+    if (!receipt && !args.recordNonWakeable) return false;
     const { value } = this.db
       .prepare(
         "UPDATE orchestration_meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) WHERE key='inbox_sequence' RETURNING CAST(value AS INTEGER) AS value"
@@ -220,29 +251,69 @@ export class InboxSqlite {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
       .run(
         value,
-        operation.workspaceId,
-        operation.requesterSessionId,
-        operation.requesterUserId,
-        operation.operationId,
-        operation.kind,
-        operation.frozenContinuationConfig.sourceTurnId ?? null,
-        operation.createdAt,
-        operation.finishedAt,
-        operation.initiatorChainDepth,
-        JSON.stringify(receipt ?? operation.completion),
+        args.scope.workspaceId,
+        args.scope.sessionId,
+        args.scope.userId,
+        args.operationId,
+        args.operationKind,
+        args.sourceTurnId ?? null,
+        args.createdAt,
+        args.completedAt,
+        args.chainDepth,
+        JSON.stringify(receipt ?? args.completion),
         receipt ? 0 : 1,
         receipt ? null : this.now()
       );
-    if (!receipt) return;
-    this.requestAutomatic(
-      {
+    if (receipt) {
+      this.requestAutomatic(args.scope, args.inputConfig ?? {}, `completion:${value}`);
+    }
+    return true;
+  }
+  /** Persist the receipt and idle wake intent in the same Operation completion transaction. */
+  indexCompletion(operation: StoredLodyOperation): void {
+    if (!operation.completion || !operation.finishedAt) throw new Error('Missing completion');
+    this.insertInboxCompletion({
+      scope: {
         workspaceId: operation.workspaceId,
         sessionId: operation.requesterSessionId,
         userId: operation.requesterUserId,
       },
-      operation.frozenContinuationConfig.inputConfig ?? {},
-      `completion:${value}`
-    );
+      operationId: operation.operationId,
+      operationKind: operation.kind,
+      sourceTurnId: operation.frozenContinuationConfig.sourceTurnId,
+      createdAt: operation.createdAt,
+      completedAt: operation.finishedAt,
+      chainDepth: operation.initiatorChainDepth,
+      completion: operation.completion,
+      inputConfig: operation.frozenContinuationConfig.inputConfig,
+      recordNonWakeable: true,
+    });
+  }
+  /** Persist a direct child turn completion receipt for a coordinator conversation. */
+  indexDirectCompletion(args: {
+    workspaceId: string;
+    sessionId: string;
+    userId: string;
+    operationId: string;
+    sourceTurnId?: string;
+    createdAt: string;
+    completedAt: string;
+    completion: StoredLodyOperation['completion'];
+    inputConfig?: InboxInput['config'];
+  }): boolean {
+    if (!args.completion) return false;
+    return this.insertInboxCompletion({
+      scope: { workspaceId: args.workspaceId, sessionId: args.sessionId, userId: args.userId },
+      operationId: LodyOperationIdSchema.parse(args.operationId),
+      operationKind: 'session_chat',
+      sourceTurnId: args.sourceTurnId,
+      createdAt: args.createdAt,
+      completedAt: args.completedAt,
+      chainDepth: 0,
+      completion: args.completion,
+      inputConfig: args.inputConfig,
+      recordNonWakeable: false,
+    });
   }
   private requestAutomatic(
     scope: InboxScope,
@@ -395,6 +466,25 @@ export class InboxSqlite {
           'INSERT INTO inbox_modes VALUES(?,?,2) ON CONFLICT(workspace_id) DO UPDATE SET owner=excluded.owner'
         )
         .run(workspaceId, owner);
+      const legacyDirectRows = this.db
+        .prepare(
+          "SELECT sequence, session_id, operation_id FROM inbox_results WHERE workspace_id=? AND operation_id LIKE 'direct-turn:%'"
+        )
+        .all(workspaceId) as Array<{ sequence: number; session_id: string; operation_id: string }>;
+      for (const row of legacyDirectRows) {
+        const normalized = normalizeDirectTurnOperationId(row.operation_id);
+        const duplicate = this.db
+          .prepare('SELECT 1 FROM inbox_results WHERE session_id=? AND operation_id=?')
+          .get(row.session_id, normalized);
+        if (duplicate) {
+          this.db.prepare('DELETE FROM inbox_members WHERE sequence=?').run(row.sequence);
+          this.db.prepare('DELETE FROM inbox_results WHERE sequence=?').run(row.sequence);
+        } else {
+          this.db
+            .prepare('UPDATE inbox_results SET operation_id=? WHERE sequence=?')
+            .run(normalized, row.sequence);
+        }
+      }
       const uncertain = this.db
         .prepare(
           "SELECT * FROM inbox_batches WHERE workspace_id=? AND owner<>? AND state IN ('submitting','submitted')"
@@ -968,27 +1058,77 @@ export class InboxSqlite {
         .get(s.workspaceId, s.sessionId, s.userId) as { value: number }
     ).value;
   }
+  private hasOperationsTable(): boolean {
+    if (this.operationsTablePresent) return true;
+    const exists = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='operations'").get()
+    );
+    if (exists) this.operationsTablePresent = true;
+    return exists;
+  }
   private available(s: InboxScope, watermark: number, automatic: boolean): InboxMember[] {
+    const joinOps = this.hasOperationsTable();
     return this.db
       .prepare(
-        `SELECT sequence,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND sequence<=? AND consumed=0 AND claim IS NULL ${automatic ? 'AND automatic_eligible=1' : ''} ORDER BY sequence`
+        joinOps
+          ? `SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,o.frozen_config_json,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r LEFT JOIN operations o ON o.requester_session_id=r.session_id AND o.operation_id=r.operation_id WHERE r.workspace_id=? AND r.session_id=? AND r.user_id=? AND r.sequence<=? AND r.consumed=0 AND r.claim IS NULL ${automatic ? 'AND r.automatic_eligible=1' : ''} ORDER BY r.sequence`
+          : `SELECT sequence,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND sequence<=? AND consumed=0 AND claim IS NULL ${automatic ? 'AND automatic_eligible=1' : ''} ORDER BY sequence`
       )
       .all(s.workspaceId, s.sessionId, s.userId, watermark)
       .map((row) => this.decodeMember(row));
   }
   private decodeMember(row: unknown): InboxMember {
     const r = MemberRow.parse(row);
+    const completion = LodyOperationCompletionSchema.parse(
+      JSON.parse(r.completion_json)
+    ) as LodyOperationCompletion;
+    const normalizedOperationId = normalizeDirectTurnOperationId(r.operation_id);
+    let originThreadId: string | undefined;
+    if (r.frozen_config_json) {
+      try {
+        const parsed = JSON.parse(r.frozen_config_json) as { originThreadId?: unknown };
+        if (typeof parsed.originThreadId === 'string' && parsed.originThreadId.trim().length > 0) {
+          originThreadId = parsed.originThreadId.trim();
+        }
+      } catch {}
+    } else if (normalizedOperationId.startsWith('direct-turn-') && this.hasOperationsTable()) {
+      const firstTargetId =
+        completion.type === 'result' ? completion.value.items[0]?.target?.sessionId : undefined;
+      const targetSessionId = typeof firstTargetId === 'string' ? firstTargetId : '';
+      if (targetSessionId) {
+        try {
+          const priorOp = this.db
+            .prepare(
+              `SELECT o.frozen_config_json FROM operations o
+               JOIN inbox_results ir ON ir.sequence = ?
+               WHERE o.requester_session_id = ir.session_id AND o.items_json LIKE ?
+               ORDER BY o.created_at DESC LIMIT 1`
+            )
+            .get(r.sequence, `%"sessionId":${JSON.stringify(targetSessionId)}%`) as
+            | { frozen_config_json: string }
+            | undefined;
+          if (priorOp?.frozen_config_json) {
+            const parsed = JSON.parse(priorOp.frozen_config_json) as { originThreadId?: unknown };
+            if (
+              typeof parsed.originThreadId === 'string' &&
+              parsed.originThreadId.trim().length > 0
+            ) {
+              originThreadId = parsed.originThreadId.trim();
+            }
+          }
+        } catch {}
+      }
+    }
     return {
       sequence: r.sequence,
-      operationId: r.operation_id,
+      operationId: normalizedOperationId,
       operationKind: r.operation_kind,
       ...(r.created_at ? { createdAt: r.created_at } : {}),
       ...(r.completed_at ? { completedAt: r.completed_at } : {}),
       ...(r.source_turn_id ? { sourceTurnId: r.source_turn_id } : {}),
+      ...(originThreadId ? { originThreadId } : {}),
       chainDepth: r.chain_depth,
-      completion: LodyOperationCompletionSchema.parse(
-        JSON.parse(r.completion_json)
-      ) as LodyOperationCompletion,
+      completion,
     };
   }
   /** Automatic continuations refused by the chain cap whose Session has not been told yet. */
@@ -1197,9 +1337,12 @@ export class InboxSqlite {
       .map((row) => this.decodeBatch(row));
   }
   members(batch: InboxBatch, after = 0, limit = 50): InboxMember[] {
+    const joinOps = this.hasOperationsTable();
     return this.db
       .prepare(
-        'SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r JOIN inbox_members m USING(sequence) WHERE m.batch_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?'
+        joinOps
+          ? 'SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,o.frozen_config_json,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r JOIN inbox_members m USING(sequence) LEFT JOIN operations o ON o.requester_session_id=r.session_id AND o.operation_id=r.operation_id WHERE m.batch_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?'
+          : 'SELECT r.sequence,r.operation_id,r.operation_kind,r.source_turn_id,r.created_at,r.completed_at,r.chain_depth,r.completion_json FROM inbox_results r JOIN inbox_members m USING(sequence) WHERE m.batch_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?'
       )
       .all(batch.batchId, after, limit)
       .map((row) => this.decodeMember(row));

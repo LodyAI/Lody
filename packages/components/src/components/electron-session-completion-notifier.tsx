@@ -3,7 +3,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
 import { lodyPresenceSyncStateAtom } from '@/atoms/presence';
 import { createTerminalNotificationConsumer } from '@/lib/terminal-notification-consumer';
-import { getServerNow } from '@lody/shared';
+import { getServerNow, readSessionBotId } from '@lody/shared';
 import { WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { useContext, useEffect, useRef } from 'react';
 import { useRouter } from '@tanstack/react-router';
@@ -82,8 +82,18 @@ export function ElectronSessionCompletionNotifier() {
           !session
         )
           return;
-        const route = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
-        if (isAppForeground() && router.state.location.pathname === route) return;
+        const sessionRoute = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
+        const botId = readSessionBotId(session);
+        const botRoute = botId
+          ? `/${encodeURIComponent(latest.workspaceSlug ?? '')}/bots/${encodeURIComponent(botId)}`
+          : null;
+        if (
+          isAppForeground() &&
+          (router.state.location.pathname === sessionRoute ||
+            (botRoute !== null && router.state.location.pathname === botRoute))
+        ) {
+          return;
+        }
         await getIpcServices()?.notifications.showSessionCompletion({
           sessionId,
           workspaceSlug: latest.workspaceSlug ?? undefined,
@@ -131,6 +141,19 @@ export function ElectronSessionCompletionNotifier() {
           ? payload.workspaceSlug.trim()
           : workspaceSlug;
       if (!isNonEmptyString(targetWorkspaceSlug)) {
+        return;
+      }
+
+      const matchedSession = latestRef.current.allActiveSessions.find((s) => s.id === sessionId);
+      const botId = matchedSession ? readSessionBotId(matchedSession) : null;
+      if (botId) {
+        void router.navigate({
+          to: '/$workspaceName/bots/$botId',
+          params: {
+            workspaceName: targetWorkspaceSlug,
+            botId,
+          },
+        });
         return;
       }
 

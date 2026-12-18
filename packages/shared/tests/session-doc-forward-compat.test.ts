@@ -1,12 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
+  formatBotTriggerWakePrompt,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
+  parseBotTriggerWakePrompt,
   type WorkspaceId,
 } from '../src';
 import { sessionDocSchema } from '../src/session-doc-schemas';
@@ -29,6 +31,21 @@ import type { SessionId } from '../src/ids';
 
 const sessionId = 'session-forward-compat' as SessionId;
 
+const disposables: Array<{ dispose(): void }> = [];
+const track = <T extends { dispose(): void }>(item: T): T => {
+  disposables.push(item);
+  return item;
+};
+afterEach(() => {
+  while (disposables.length > 0) disposables.pop()!.dispose();
+});
+
+function cloneSnapshot(doc: LoroDoc): LoroDoc {
+  const peer = new LoroDoc();
+  peer.import(doc.export({ mode: 'snapshot' }));
+  return peer;
+}
+
 /** A future build's schema: today's schema plus one undeclared root container. */
 const futureDocSchema = schema({
   ...sessionDocSchema.definition,
@@ -40,7 +57,7 @@ const futureDocSchema = schema({
 
 function createFutureDocSnapshot(): Uint8Array {
   const doc = new Loro();
-  const mirror = new Mirror({ doc, schema: futureDocSchema });
+  const mirror = track(new Mirror({ doc, schema: futureDocSchema }));
   mirror.setState((state) => ({
     ...state,
     session: { id: sessionId },
@@ -51,10 +68,12 @@ function createFutureDocSnapshot(): Uint8Array {
 }
 
 function createSessionMirror(doc: Loro) {
-  return createProductionSessionMirror({
-    doc,
-    initialState: { session: { id: sessionId }, history: [] },
-  });
+  return track(
+    createProductionSessionMirror({
+      doc,
+      initialState: { session: { id: sessionId }, history: [] },
+    })
+  );
 }
 
 // Synthetic future peer: raw Loro writes model a type this reader was built
@@ -161,7 +180,7 @@ describe('session doc forward compatibility', () => {
 
     const newerDoc = new Loro();
     newerDoc.import(snapshot);
-    const newerMirror = new Mirror({ doc: newerDoc, schema: futureDocSchema });
+    const newerMirror = track(new Mirror({ doc: newerDoc, schema: futureDocSchema }));
 
     olderMirror.setState({ externalHistoryCursor: { importedTurnHashes: ['older-client'] } });
     newerMirror.setState((state) => {
@@ -196,13 +215,14 @@ it('preserves a newer cancellation policy when a pre-policy client edits control
     draft.cancelRequest = { id: 'cancel-1', turnId: 'turn-1', pauseInbox: false };
   });
 
-  const older = new LoroDoc();
-  older.import(newer.export({ mode: 'snapshot' }));
-  const oldMirror = new Mirror({
-    doc: older,
-    schema: prePolicyDocSchema,
-    ignoreUnknownProperties: true,
-  });
+  const older = cloneSnapshot(newer);
+  const oldMirror = track(
+    new Mirror({
+      doc: older,
+      schema: prePolicyDocSchema,
+      ignoreUnknownProperties: true,
+    })
+  );
   oldMirror.setState((state) => ({
     ...state,
     externalHistoryCursor: { importedTurnHashes: ['legacy-write'] },
@@ -213,7 +233,6 @@ it('preserves a newer cancellation policy when a pre-policy client edits control
     turnId: 'turn-1',
     pauseInbox: false,
   });
-  oldMirror.dispose();
   current.dispose();
 });
 
@@ -229,13 +248,14 @@ it('preserves a terminal projection when a pre-notification client edits the ses
     createdAt: 100,
   };
   current.setState({ notification });
-  const older = new Loro();
-  older.import(newer.export({ mode: 'snapshot' }));
-  const oldMirror = new Mirror({
-    doc: older,
-    schema: schema(oldDefinition),
-    ignoreUnknownProperties: true,
-  });
+  const older = cloneSnapshot(newer);
+  const oldMirror = track(
+    new Mirror({
+      doc: older,
+      schema: schema(oldDefinition),
+      ignoreUnknownProperties: true,
+    })
+  );
   oldMirror.setState((state) => ({
     ...state,
     externalHistoryCursor: { importedTurnHashes: ['legacy-write'] },
@@ -243,8 +263,6 @@ it('preserves a terminal projection when a pre-notification client edits the ses
   newer.import(older.export({ mode: 'update', from: newer.version() }));
   expect(current.getState().notification).toEqual(notification);
   expect(current.getState().externalHistoryCursor?.importedTurnHashes).toEqual(['legacy-write']);
-  oldMirror.dispose();
-  current.dispose();
 });
 
 describe('Session room ids', () => {
@@ -260,10 +278,12 @@ describe('Session room ids', () => {
 describe('createSessionControlPlaneMirror', () => {
   const controlPlaneSessionId = 'session-control-plane-mirror' as SessionId;
   const createMirror = () =>
-    createSessionControlPlaneMirror({
-      doc: new LoroDoc(),
-      initialState: { session: { id: controlPlaneSessionId } },
-    });
+    track(
+      createSessionControlPlaneMirror({
+        doc: new LoroDoc(),
+        initialState: { session: { id: controlPlaneSessionId } },
+      })
+    );
   const queueItem = (task: string): MessageQueueItem =>
     ({
       task,
@@ -289,7 +309,102 @@ describe('createSessionControlPlaneMirror', () => {
     const remaining = mirror.getState().mq ?? [];
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.task).toBe('second');
-    mirror.dispose();
+  });
+
+  it('round-trips coordinator workItems across control-plane snapshots without hydrating history', () => {
+    const sourceDoc = new LoroDoc();
+    const fullMirror = createSessionMirror(sourceDoc);
+    fullMirror.setState((draft) => ({
+      ...draft,
+      history: [
+        {
+          id: 'heavy-turn-1',
+          role: 'user',
+          timestamp: '2026-11-24T00:00:00.000Z',
+          items: [{ type: 'text', text: 'large conversation body' }],
+        },
+      ],
+      workItems: {
+        'child-impl-1': {
+          id: 'child-impl-1',
+          title: 'ACP submodule auth sync',
+          mode: 'direct',
+          externalRefs: [
+            {
+              kind: 'linear_issue',
+              label: 'ENG-204',
+              uri: 'https://linear.app/lody/issue/ENG-204',
+            },
+          ],
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_005_000,
+        },
+      },
+    }));
+
+    const controlMirror = track(
+      createSessionControlPlaneMirror({
+        doc: cloneSnapshot(sourceDoc),
+        initialState: { session: { id: sessionId } },
+      })
+    );
+
+    expect((controlMirror.getState() as Record<string, unknown>).history).toBeUndefined();
+    expect(controlMirror.getState().workItems).toMatchObject({
+      'child-impl-1': {
+        id: 'child-impl-1',
+        title: 'ACP submodule auth sync',
+        mode: 'direct',
+        externalRefs: [
+          {
+            kind: 'linear_issue',
+            label: 'ENG-204',
+            uri: 'https://linear.app/lody/issue/ENG-204',
+          },
+        ],
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_005_000,
+      },
+    });
+  });
+
+  it('round-trips coordinator trigger wake envelopes', () => {
+    const prompt = formatBotTriggerWakePrompt({
+      triggerId: 'trg_gh_1',
+      pluginId: 'github',
+      title: 'GitHub · LodyAI/Lody',
+      summary: 'LodyAI/Lody · issue.opened',
+      policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      instruction: 'Summarize new issues concisely.',
+      events: [
+        {
+          dedupKey: 'github:LodyAI/Lody:issue.opened:42',
+          eventKind: 'issue.opened',
+          occurredAt: 1_700_000_020_000,
+          actor: 'alice',
+          title: 'Fix coordinator header spacing',
+          url: 'https://github.com/LodyAI/Lody/issues/42',
+          externalRefLabel: '#42',
+        },
+      ],
+    });
+    const header = parseBotTriggerWakePrompt(prompt);
+    expect(header).toMatchObject({
+      v: 1,
+      triggerId: 'trg_gh_1',
+      pluginId: 'github',
+      title: 'GitHub · LodyAI/Lody',
+      policyMode: 'summarize_and_notify',
+      eventCount: 1,
+      events: [
+        {
+          eventKind: 'issue.opened',
+          title: 'Fix coordinator header spacing',
+          label: '#42',
+        },
+      ],
+    });
+    expect(prompt).toContain('trigger.grant_delegate');
   });
 
   it('bounds editable tails at agent_switched notices', () => {

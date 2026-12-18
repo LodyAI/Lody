@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowLeft, Check, ChevronRight, RefreshCw, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, Plus, RefreshCw, X } from 'lucide-react';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
@@ -12,6 +12,7 @@ import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
+  LODY_MEMORY_PROVIDER_ID,
   MemoryCreateInputSchema,
   type MachineId,
   type MemoryAssociation,
@@ -375,6 +376,10 @@ export function MemoryProviderDialog({
   agentConfigs,
   initialProviderId,
   entry,
+  onCreateLodyMemory,
+  lodyMemoryDisabled = false,
+  lodyMemoryUnsupported = false,
+  lodyMemoryActive = false,
   onClose,
   onRefresh,
   save,
@@ -385,6 +390,10 @@ export function MemoryProviderDialog({
   agentConfigs: readonly MemoryAgentConfigSummary[];
   initialProviderId?: string;
   entry?: MemoryAssociation;
+  onCreateLodyMemory?: () => void;
+  lodyMemoryDisabled?: boolean;
+  lodyMemoryUnsupported?: boolean;
+  lodyMemoryActive?: boolean;
   onClose: () => void;
   onRefresh: () => void;
   save: (entry: MemoryAssociation, edit: boolean) => Promise<void>;
@@ -398,11 +407,13 @@ export function MemoryProviderDialog({
   );
   const [paneBusy, setPaneBusy] = useState(false);
 
+  const isEditing = Boolean(entry);
+  const isLodySelected =
+    Boolean(onCreateLodyMemory) && !isEditing && selectedId === LODY_MEMORY_PROVIDER_ID;
   const selected =
     controllers.find((controller) => controller.provider.id === selectedId) ?? controllers[0];
-  if (!selected) return null;
+  if (!selected && !isLodySelected) return null;
 
-  const isEditing = Boolean(entry);
   const showPicker = !isNarrow || mobileView === 'picker';
   const showForm = !isNarrow || mobileView === 'form';
   const canGoBack = isNarrow && !isEditing && mobileView === 'form';
@@ -462,8 +473,55 @@ export function MemoryProviderDialog({
                 </div>
               )}
               <nav role="listbox" {...stylex.props(styles.railList)}>
+                {onCreateLodyMemory ? (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isLodySelected}
+                    disabled={(isEditing || paneBusy) && !isLodySelected}
+                    onClick={() => selectProvider(LODY_MEMORY_PROVIDER_ID)}
+                    {...stylex.props(
+                      surface.listRow,
+                      isLodySelected && surface.listRowSelected,
+                      styles.railItem,
+                      isNarrow && styles.railItemNarrow,
+                      (isEditing || paneBusy) && !isLodySelected && styles.railItemDisabled
+                    )}
+                  >
+                    <span {...stylex.props(styles.railIcon)} aria-hidden="true">
+                      <MemoryProviderLogo
+                        providerId={LODY_MEMORY_PROVIDER_ID}
+                        brandColor
+                        decorative
+                      />
+                    </span>
+                    <span {...stylex.props(styles.railText)}>
+                      <span {...stylex.props(styles.railNameRow)}>
+                        <span {...stylex.props(styles.railName)}>
+                          {t('settings.memory.lodyMemory.title', 'Lody Memory')}
+                        </span>
+                        {lodyMemoryActive ? (
+                          <span
+                            aria-hidden="true"
+                            {...stylex.props(catalog.statusDot, catalog.statusDotOnline)}
+                          />
+                        ) : null}
+                      </span>
+                      <span {...stylex.props(styles.railMeta)}>
+                        {t('settings.memory.lodyMemory.builtIn', 'Built-in')}
+                      </span>
+                    </span>
+                    {isLodySelected && !isNarrow ? (
+                      <Check aria-hidden="true" {...stylex.props(styles.railCheck)} />
+                    ) : null}
+                    {isNarrow ? (
+                      <ChevronRight aria-hidden="true" {...stylex.props(styles.railChevron)} />
+                    ) : null}
+                  </button>
+                ) : null}
                 {controllers.map((controller) => {
-                  const isSelected = controller.provider.id === selected.provider.id;
+                  const isSelected =
+                    !isLodySelected && controller.provider.id === selected?.provider.id;
                   const unavailable = (isEditing || paneBusy) && !isSelected;
                   const active =
                     controller.provider.scope === 'global'
@@ -520,25 +578,141 @@ export function MemoryProviderDialog({
           ) : null}
 
           {showForm ? (
-            <MemoryProviderPane
-              key={`${selected.provider.id}:${entry?.memoryId ?? 'new'}`}
-              machineId={machineId}
-              controller={selected}
-              entries={associations.filter((item) => item.providerId === selected.provider.id)}
-              agentConfigs={agentConfigs}
-              entry={entry}
-              isNarrow={isNarrow}
-              canGoBack={canGoBack}
-              onBack={() => setMobileView('picker')}
-              onClose={onClose}
-              onRefresh={onRefresh}
-              onBusyChange={setPaneBusy}
-              save={save}
-            />
+            isLodySelected && onCreateLodyMemory ? (
+              <LodyMemoryDialogPane
+                machineId={machineId}
+                disabled={lodyMemoryDisabled}
+                unsupported={lodyMemoryUnsupported}
+                isNarrow={isNarrow}
+                canGoBack={canGoBack}
+                onBack={() => setMobileView('picker')}
+                onClose={onClose}
+                onCreate={onCreateLodyMemory}
+              />
+            ) : selected ? (
+              <MemoryProviderPane
+                key={`${selected.provider.id}:${entry?.memoryId ?? 'new'}`}
+                machineId={machineId}
+                controller={selected}
+                entries={associations.filter((item) => item.providerId === selected.provider.id)}
+                agentConfigs={agentConfigs}
+                entry={entry}
+                isNarrow={isNarrow}
+                canGoBack={canGoBack}
+                onBack={() => setMobileView('picker')}
+                onClose={onClose}
+                onRefresh={onRefresh}
+                onBusyChange={setPaneBusy}
+                save={save}
+              />
+            ) : null
           ) : null}
         </div>
       </Dialog.Content>
     </Dialog.Root>
+  );
+}
+
+function LodyMemoryDialogPane({
+  machineId,
+  disabled,
+  unsupported,
+  isNarrow,
+  canGoBack,
+  onBack,
+  onClose,
+  onCreate,
+}: {
+  machineId: MachineId;
+  disabled: boolean;
+  unsupported: boolean;
+  isNarrow: boolean;
+  canGoBack: boolean;
+  onBack: () => void;
+  onClose: () => void;
+  onCreate: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <section {...stylex.props(styles.pane, isNarrow && styles.paneNarrow)}>
+      <header {...stylex.props(styles.header, isNarrow && styles.headerNarrow)}>
+        <div {...stylex.props(styles.headerMain)}>
+          {isNarrow ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="medium"
+              icon
+              onClick={() => (canGoBack ? onBack() : onClose())}
+              aria-label={canGoBack ? t('settings.memory.dialog.back') : t('common.close')}
+            >
+              <ArrowLeft {...stylex.props(styles.glyphFill)} />
+            </Button>
+          ) : null}
+          <span {...stylex.props(styles.headerGlyph)} aria-hidden="true">
+            <MemoryProviderLogo providerId={LODY_MEMORY_PROVIDER_ID} brandColor decorative />
+          </span>
+          <div {...stylex.props(styles.headerText)}>
+            <div {...stylex.props(styles.titleRow)}>
+              <h2 {...stylex.props(styles.title)}>
+                {t('settings.memory.lodyMemory.title', 'Lody Memory')}
+              </h2>
+              <Badge>{t('settings.memory.lodyMemory.builtIn', 'Built-in')}</Badge>
+            </div>
+            <p {...stylex.props(styles.subtitle)}>
+              {t(
+                'settings.memory.lodyMemory.about',
+                'Markdown-backed memory repositories managed directly inside Lody for Bots.'
+              )}
+            </p>
+          </div>
+        </div>
+        {!isNarrow ? (
+          <div {...stylex.props(styles.headerActions)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              icon
+              aria-label={t('common.close')}
+              onClick={onClose}
+            >
+              <X {...stylex.props(styles.glyphFill)} />
+            </Button>
+          </div>
+        ) : null}
+      </header>
+      <div {...stylex.props(styles.body, isNarrow && styles.bodyNarrow)}>
+        <div {...stylex.props(styles.statusBox)}>
+          {disabled ? (
+            <>
+              <span {...stylex.props(catalog.meta)}>
+                {unsupported
+                  ? t(
+                      'settings.memory.lodyMemory.unsupported',
+                      'Update this machine’s Lody agent to create or browse Lody Memory repositories.'
+                    )
+                  : t('settings.memory.offline')}
+              </span>
+              <MachineSettingsLink machineId={machineId} />
+            </>
+          ) : null}
+          <Button
+            type="button"
+            size="small"
+            variant="primary"
+            disabled={disabled}
+            onClick={() => {
+              onClose();
+              onCreate();
+            }}
+          >
+            <Plus {...stylex.props(catalog.icon)} />
+            {t('settings.memory.lodyMemory.createRepository', 'Create repository')}
+          </Button>
+        </div>
+      </div>
+    </section>
   );
 }
 

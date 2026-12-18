@@ -59,7 +59,9 @@ export class MachineRuntime {
     // Sorbet's credential/Provider stores and machine Git host stores are the
     // owner's: every method, read or write, needs the verified signer context.
     if (
-      (request.method.startsWith('sorbet/') || request.method === 'machine/git-host-control') &&
+      (request.method.startsWith('sorbet/') ||
+        request.method === 'machine/git-host-control' ||
+        request.method === 'machine/memory-repo') &&
       !context
     )
       throw new Error('e2ee_feature_unavailable');
@@ -521,6 +523,28 @@ export class MachineRuntime {
       throw new Error('e2ee_feature_unavailable');
     const handler = this.requireHandler();
     return await handler.handleLocalMachineRpc(message, signal);
+  }
+
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
+  ): void {
+    this.handler?.setBotTriggers(service);
+  }
+
+  setBotCollabRequests(
+    service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
+  ): void {
+    this.handler?.setBotCollabRequests(service);
+  }
+
+  enqueueSessionCheck(sessionId: SessionId): void {
+    this.handler?.enqueueSessionCheck(sessionId);
+  }
+
+  readBotStoreDiagnostics(sessionId: SessionId) {
+    const handler = this.handler;
+    if (!handler) return { cursors: [], operations: [] };
+    return handler.readBotStoreDiagnostics(sessionId);
   }
 
   async dispatchRemoteMachineRpcProxy(

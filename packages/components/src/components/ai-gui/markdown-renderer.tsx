@@ -82,6 +82,7 @@ import {
   parseAppActionLinkHref,
   parseSessionLinkHref,
   useAppActionLinkNavigator,
+  useExternalLinkHandler,
   useSessionLinkNavigator,
   useTodayLinkNavigator,
 } from './session-link-context';
@@ -664,6 +665,7 @@ function MarkdownExternalLink({
   ...rest
 }: MarkdownExternalLinkProps) {
   const prHandler = usePrLinkInterceptor(href);
+  const handleExternalLink = useExternalLinkHandler();
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
   const store = useStore();
@@ -686,11 +688,18 @@ function MarkdownExternalLink({
         navigateSession({ sessionId: session.sessionId as SessionId, workspaceId });
         return;
       }
+      if (handleExternalLink && href) {
+        const label = markdownLinkText(children).trim() || undefined;
+        if (handleExternalLink(href, label)) {
+          event.preventDefault();
+          return;
+        }
+      }
       if (readonly || !prHandler) return;
       event.preventDefault();
       prHandler();
     },
-    [href, navigateSession, onClick, prHandler, readonly, store]
+    [children, handleExternalLink, href, navigateSession, onClick, prHandler, readonly, store]
   );
   return (
     <a {...rest} href={href} target="_blank" rel={ensureLinkRel(rel)} onClick={handleClick}>

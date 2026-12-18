@@ -146,6 +146,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
+  'openedByBotId',
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',
@@ -477,6 +478,15 @@ export const allActiveSessionsAtom = createSessionListAtom(
   sessionMetaEqual
 );
 
+/**
+ * Every visible session, archived ones included. Project mode numbers a
+ * coordinator's tasks over this list so accepted (archived) tasks keep theirs.
+ */
+export const allSessionsIncludingArchivedAtom = createSessionListAtom(
+  () => true,
+  (_roomId, session) => session,
+  sessionMetaEqual
+);
 function createChildSessionsAtomFamily(
   relationship: 'contained' | 'opened',
   match: (session: SessionMeta, ownerId: SessionId, owner: SessionMeta | undefined) => boolean,

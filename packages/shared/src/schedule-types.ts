@@ -13,6 +13,7 @@ import type { ProjectRef } from './project';
 import { classifyPermissionModeFace, type AcpConfigOptionSummary } from './ai';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { isAcpFastModeConfigId } from './acp-run-config';
+import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 
 export const SCHEDULE_PROMPT_MAX_BYTES = 32 * 1024;
@@ -28,10 +29,6 @@ export const SCHEDULED_MESSAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const SCHEDULE_MISFIRE_GRACE_MS = 2 * 60 * 1000;
 export const SCHEDULE_RETRY_DELAYS_MS = [30_000, 120_000, 600_000, 1_800_000] as const;
 
-const instant = z
-  .string()
-  .datetime({ offset: true })
-  .transform((value) => new Date(value).toISOString());
 const identifier = z
   .string()
   .min(1)
@@ -39,26 +36,7 @@ const identifier = z
   .regex(/^[a-zA-Z0-9_-]+$/);
 const timestamp = z.number().int().nonnegative().max(8_640_000_000_000_000);
 
-export const ScheduleTriggerSchema = z.discriminatedUnion('kind', [
-  /** Never planned by the clock; only "Run now" creates a run. */
-  z.object({ kind: z.literal('manual') }).strict(),
-  z.object({ kind: z.literal('once'), at: instant }).strict(),
-  z
-    .object({
-      kind: z.literal('interval'),
-      everyMs: z.number().int().min(60_000),
-      anchorAt: instant,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('cron'),
-      expression: z.string().trim().min(1).max(256),
-      timeZone: z.string().min(1).max(100),
-    })
-    .strict(),
-]);
-export type ScheduleTrigger = z.infer<typeof ScheduleTriggerSchema>;
+export { ScheduleTriggerSchema, type ScheduleTrigger };
 
 /**
  * Where each run's prompt goes.

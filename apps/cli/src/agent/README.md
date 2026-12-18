@@ -604,6 +604,48 @@ be a security boundary. Naming refs after user text needs a source provably isol
 prompt, and no such source exists at session-ready: the ACP title has not arrived yet, and the
 isolated generator's own fallback is the raw prompt.
 
+### Client system prompts (Bot conversations)
+
+Bot conversations (`SessionMeta.bot: { version: 1 }`) always send a client system
+prompt; ordinary non-Bot sessions do not mount Lody Memory.
+`AgentClient` receives it as the `systemPrompt` option and puts the unstable ACP field
+`systemPrompt: { mode: 'append', content: [{ type: 'text', text }] }` on every
+`session/new`, `session/load`, `session/resume` and `session/fork`, including
+edit-and-resend replacements, because adapters persist it only on some paths. Append
+keeps the provider's own instructions, tools and permissions. `resolveBotSystemPrompt`
+in [`bot/bot-system-prompt.ts`](../bot/bot-system-prompt.ts) assembles a layered prompt
+from Identity (configured `name`, falling back to `DEFAULT_BOT_NAME`), Soul (`SOUL.md`
+truncated to `MEMORY_SOUL_MAX_BYTES`, falling back to `buildDefaultSoulMarkdown` with
+`DEFAULT_BOT_SOUL_TONE`), optional Bot Scope & Capabilities, optional Mounted Memory
+(`MEMORY.md` bounded and escaped inside `<memory_context untrusted_data="true">` as
+reference data), and the context-specific runtime protocol —
+[`bot-system-prompt.md`](../bot/bot-system-prompt.md) for interactive `chat`,
+[`bot-trigger-system-prompt.md`](../bot/bot-trigger-system-prompt.md) for `trigger`,
+[`bot-collab-request-system-prompt.md`](../bot/bot-collab-request-system-prompt.md)
+for `collab_request`, and [`bot-channel-system-prompt.md`](../bot/bot-channel-system-prompt.md)
+for `channel`. When a Bot mounts Lody Memory, Mounted Memory includes one sentence of
+owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-only
+for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
+frozen for the lifetime of the resident ACP session to preserve prompt caching.
+
+Support is read from `initialize`: an object at
+`agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.
+Without it, startup fails with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` before any session
+exists; the prompt is never moved into a user message the way a Role's `promptPrefix`
+is. Probes and real session starts record the result as `systemPrompt` on the
+capability entry, and the renderer offers only configurations whose entry says `true`
+on a machine advertising the `botSessions` protocol capability. Entries written
+before this field have no value and count as unsupported until the configuration starts
+a conversation or is refreshed. A marker version this build does not know fails with
+`[BOT_SESSION_UNSUPPORTED]` instead of running without the prompt.
+
+Adapter source at the pinned submodule commits (2026-11-12) advertises the capability
+for Claude (append and override), Codex (append only), DeepSeek Harness, Pi, and Kimi
+when its session runtime is bound. The Grok and Devin proxies forward the upstream
+CLI's capabilities, and the Lody Agent (Sorbet) ships outside this repository, so for
+them only the runtime probe decides. Rationale and scope:
+[project coordinator note](../../../../.agents/notes/proposed/feature/2026-11-11-project-coordinator-mode.md).
+
 ### Local project identity
 
 For local project sessions, `SessionManager` supplies a resolver for the original

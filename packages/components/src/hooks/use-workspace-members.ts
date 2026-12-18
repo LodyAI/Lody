@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
-import { usePlatform } from '@lody/platform/react';
+import { useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { PlatformContext } from '@lody/platform/react';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { preloadAvatarBlobUrl, resolveAvatarBlobUrl } from '@/lib/avatar-cache';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -22,17 +22,26 @@ export type WorkspaceMember = {
   image?: string | null;
 };
 
+const noopUseAuthClient = () => null;
+
 /** Directory labels are optional metadata, never membership or grant authority. */
 export function useWorkspaceMembers() {
-  const platform = usePlatform();
+  const platform = useContext(PlatformContext);
   const scope = useResolvedWorkspaceScope();
   const accountId = useWorkspaceLocalAccountId();
   const { t } = useTranslation();
-  const authClient = useAuthClient();
-  const { data: activeOrganization, isPending } = authClient.useActiveOrganization();
+  const useAuthClientIfMounted = platform ? useAuthClient : noopUseAuthClient;
+  const authClient = useAuthClientIfMounted();
+  const activeOrgState = authClient?.useActiveOrganization();
+  const activeOrganization = activeOrgState?.data;
+  const isPending = activeOrgState?.isPending ?? false;
   const enabled =
-    platform.capabilities.has('teamSharing') && scope.enabled && !!accountId && !!scope.workspaceId;
-  const query = platform.cloudApi?.useOptionalAuthenticatedQuery?.(
+    Boolean(platform?.capabilities.has('teamSharing')) &&
+    scope.enabled &&
+    !!accountId &&
+    !!scope.workspaceId;
+  const cloudApi = platform?.cloudApi;
+  const query = cloudApi?.useOptionalAuthenticatedQuery?.(
     cloudOperations.workspaceMembers.list,
     enabled ? { workspaceId: scope.workspaceId!, accountId: accountId! } : 'skip'
   );
@@ -42,16 +51,15 @@ export function useWorkspaceMembers() {
   );
   useEffect(() => {
     if (!scopeKey || query?.data === undefined) return;
-    writeRetainedWorkspaceMembers(platform.cloudApi, scopeKey, query.data);
-  }, [platform.cloudApi, query?.data, scopeKey]);
+    writeRetainedWorkspaceMembers(cloudApi, scopeKey, query.data);
+  }, [cloudApi, query?.data, scopeKey]);
   const subscribeRetained = useCallback(
-    (onChange: () => void) =>
-      subscribeRetainedWorkspaceMembers(platform.cloudApi, scopeKey, onChange),
-    [platform.cloudApi, scopeKey]
+    (onChange: () => void) => subscribeRetainedWorkspaceMembers(cloudApi, scopeKey, onChange),
+    [cloudApi, scopeKey]
   );
   const getRetainedSnapshot = useCallback(
-    () => readRetainedWorkspaceMembers(platform.cloudApi, scopeKey),
-    [platform.cloudApi, scopeKey]
+    () => readRetainedWorkspaceMembers(cloudApi, scopeKey),
+    [cloudApi, scopeKey]
   );
   const retainedRows = useSyncExternalStore(
     subscribeRetained,
@@ -92,11 +100,11 @@ export function useWorkspaceMembers() {
       isMultiMember: members.length > 1,
       isLoading: live
         ? enabled && rows === undefined && !error
-        : !!isPending || activeOrganization?.members === undefined,
+        : Boolean(authClient) && (!!isPending || activeOrganization?.members === undefined),
       error: !!error,
       retry,
     };
-  }, [rows, live, error, retry, enabled, activeOrganization, isPending, t]);
+  }, [rows, live, error, retry, enabled, activeOrganization, authClient, isPending, t]);
 
   useEffect(() => {
     for (const member of result.members) {

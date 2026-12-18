@@ -122,6 +122,7 @@ const TRACKED_MENTION_KINDS = [
   'session',
   'command',
   'agent_role',
+  'bot',
 ] as const;
 
 export type SessionMentionCounts = {
@@ -135,6 +136,7 @@ export type SessionMentionCounts = {
   mention_session_count: number;
   mention_command_count: number;
   mention_agent_role_count: number;
+  mention_bot_count: number;
 };
 
 export function countSessionMentions(items: SessionHistoryInput['items']): SessionMentionCounts {
@@ -168,6 +170,7 @@ export function countSessionMentions(items: SessionHistoryInput['items']): Sessi
     mention_session_count: counts.session,
     mention_command_count: counts.command,
     mention_agent_role_count: counts.agent_role,
+    mention_bot_count: counts.bot,
   };
 }
 
