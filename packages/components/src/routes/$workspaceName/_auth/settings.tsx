@@ -2,8 +2,9 @@ import { readGitHubInstallError } from '@/lib/github-installation-recovery';
 import { useCallback, useEffect, useMemo } from 'react';
 import { Outlet, createFileRoute, useLocation, useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
-import { useSetAtom } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
 import {
+  lodyAgentFeatureEnabledAtom,
   settingsPluginTargetAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
@@ -149,6 +150,7 @@ export function SettingsLayoutComponent() {
   // anyway (deep link, Electron "About" menu, an old bookmark), open the modal at the
   // URL's tab and redirect the URL back to where settings was opened from (or chat) so
   // the workspace stays visible behind the dialog instead of a blank settings page.
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const setSettingsModalOpen = useSetAtom(settingsDialogOpenAtom);
   const setPluginTarget = useSetAtom(settingsPluginTargetAtom);
   const setSettingsModalTab = useSetAtom(settingsActiveTabAtom);
@@ -164,7 +166,11 @@ export function SettingsLayoutComponent() {
           }
         : null
     );
-    setSettingsModalTab(activeTabId ?? SETTINGS_DEFAULT_TAB);
+    const resolvedTabId =
+      activeTabId === 'lody-agent' && !lodyAgentEnabled
+        ? 'agents'
+        : (activeTabId ?? SETTINGS_DEFAULT_TAB);
+    setSettingsModalTab(resolvedTabId);
     setSettingsContext({
       machineId:
         typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null,
@@ -204,6 +210,7 @@ export function SettingsLayoutComponent() {
   }, [
     isMobile,
     activeTabId,
+    lodyAgentEnabled,
     settingsFrom,
     navigate,
     workspaceName,
