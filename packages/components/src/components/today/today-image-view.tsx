@@ -1,16 +1,25 @@
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
+import { Download, Maximize2, MoreHorizontal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { todayImageDisplayBox, type MachineId, type TodayImageRef } from '@lody/shared';
+import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
+import { Menu } from '@lody/ui/menu';
+import { Popover } from '@lody/ui/popover';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
+import { runTouchImagePreviewAction } from '@/lib/image-preview-export';
+import { toast } from '@/lib/toast';
 import { ZoomableImageViewer } from '../shared/zoomable-image-viewer';
 import {
   isTodayImageElsewhere,
   peekTodayImage,
+  pickTodayImageFiles,
   resolveTodayImage,
+  todayImageFileName,
   type TodayImageEnvironment,
   todayThumbHashDataUrl,
 } from './today-image-assets';
@@ -20,7 +29,8 @@ import {
  * fits the column, caps at 480 px with a fade and "Expand", loads near the
  * viewport into a reserved box, opens the one zoom viewer, and resizes by its
  * width from slim bars on its left and right edges (aspect locked), written
- * once on release; see `TodayImageHandle`.
+ * once on release, and carries a small toolbar at its top-right (view original,
+ * download, alt text, and a menu to replace, copy, reset width or remove).
  */
 
 const LOAD_MARGIN = '800px 0px';
@@ -128,6 +138,40 @@ const styles = stylex.create({
     outlineStyle: 'solid',
     outlineColor: colors.accent,
   },
+  /**
+   * The toolbar: on hover, on keyboard focus inside the image, while one of its
+   * popups is open, or after a tap on touch screens. Absolutely placed inside the
+   * right resize bar, so showing it moves nothing; it hides while resizing.
+   */
+  toolbar: {
+    position: 'absolute',
+    top: space[2],
+    right: 26,
+    display: 'flex',
+    alignItems: 'center',
+    gap: 1,
+    padding: 2,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.raisedBackground,
+    boxShadow: '0 1px 4px hsl(0 0% 0% / 0.16)',
+    opacity: {
+      default: 0,
+      ':is([data-today-image]:hover *)': 1,
+      ':is([data-today-image]:focus-within *)': 1,
+      ':is([data-toolbar-open] *)': 1,
+      ':is([data-resizing] *)': 0,
+    },
+    pointerEvents: { default: 'auto', ':is([data-resizing] *)': 'none' },
+    transitionProperty: 'opacity',
+    transitionDuration: '120ms',
+  },
+  altLabel: { fontSize: text.captionSize, fontWeight: 500, paddingInline: 2 },
+  altPanel: { display: 'flex', flexDirection: 'column', gap: space[2], width: 280 },
+  altForm: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  altActions: { display: 'flex', justifyContent: 'flex-end', gap: space[1] },
   /** The width while resizing, centred near the top of the picture. */
   hint: {
     position: 'absolute',
@@ -152,8 +196,15 @@ export function TodayImageView(props: {
   env: TodayImageEnvironment | null;
   /** A new display width, or `undefined` for the natural width. Absent on read-only surfaces. */
   onResize?: (displayWidth: number | undefined) => void;
+  /** New alt text (empty removes it); one undo step. */
+  onAltChange?: (alt: string) => void;
+  /** A picked file to put in place of the picture on the same node. */
+  onReplace?: (file: File) => void;
+  onRemove?: () => void;
+  /** Touch layout: a tap shows the toolbar instead of opening the viewer. */
+  touch?: boolean;
 }) {
-  const { image, env, onResize } = props;
+  const { image, env, onResize, onAltChange, onReplace, onRemove, touch = false } = props;
   const { t } = useTranslation();
   const wrapRef = useRef<HTMLDivElement>(null);
   const [available, setAvailable] = useState<number>(0);
@@ -163,6 +214,10 @@ export function TodayImageView(props: {
   /** The width being dragged or stepped to; nothing is written until it settles. */
   const [draft, setDraft] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [altOpen, setAltOpen] = useState(false);
+  const [altDraft, setAltDraft] = useState('');
+  const [touchActive, setTouchActive] = useState(false);
   const elsewhere = env ? isTodayImageElsewhere(env, image) : false;
   const [url, setUrl] = useState<string | null>(() => (env ? peekTodayImage(env, image) : null));
   const [failed, setFailed] = useState(false);
@@ -302,6 +357,198 @@ export function TodayImageView(props: {
     }
   };
 
+  useEffect(() => {
+    if (!touchActive) return;
+    const ownerDocument = wrapRef.current?.ownerDocument ?? document;
+    const dismiss = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) setTouchActive(false);
+    };
+    ownerDocument.addEventListener('pointerdown', dismiss, true);
+    return () => ownerDocument.removeEventListener('pointerdown', dismiss, true);
+  }, [touchActive]);
+
+  /** The original bytes as a named file, from the same cache the picture uses. */
+  const originalFile = async () => {
+    const src = url ?? (env ? await resolveTodayImage(env, image) : null);
+    if (!src) throw new Error('Image unavailable');
+    const blob = await (await fetch(src)).blob();
+    return { src, file: new File([blob], todayImageFileName(image), { type: image.mime }) };
+  };
+  const exportOriginal = async (action: 'save' | 'copy') => {
+    try {
+      const { src, file } = await originalFile();
+      const outcome = await runTouchImagePreviewAction(action, src, file);
+      if (outcome.kind === 'copied') toast.success(t('common.copied', 'Copied'));
+      else if (outcome.kind === 'copy-failed' || outcome.kind === 'save-failed')
+        toast.error(
+          action === 'copy'
+            ? t('today.image.copyFailed', 'Could not copy the image')
+            : t('today.image.downloadFailed', 'Could not download the image')
+        );
+    } catch {
+      toast.error(
+        action === 'copy'
+          ? t('today.image.copyFailed', 'Could not copy the image')
+          : t('today.image.downloadFailed', 'Could not download the image')
+      );
+    }
+  };
+  const editable = Boolean(onAltChange || onReplace || onRemove || onResize);
+  const viewable = Boolean(url) && !elsewhere && !failed;
+  const toolbarOpen = menuOpen || altOpen || (touch && touchActive);
+  // Popups portal out of the image, but React still bubbles their keys through the row.
+  const keepKeys = (event: React.KeyboardEvent) => event.stopPropagation();
+  const toolbar =
+    (editable || viewable) && (!touch || touchActive) ? (
+      <div
+        {...stylex.props(styles.toolbar)}
+        data-today-image-toolbar=""
+        role="toolbar"
+        aria-label={t('today.image.toolbar', 'Image actions')}
+      >
+        {viewable ? (
+          <Button
+            variant="ghost"
+            size="mini"
+            icon
+            aria-label={t('today.image.viewOriginal', 'View original')}
+            title={t('today.image.viewOriginal', 'View original')}
+            onClick={() => setViewerOpen(true)}
+          >
+            <Maximize2 size={14} />
+          </Button>
+        ) : null}
+        {viewable ? (
+          <Button
+            variant="ghost"
+            size="mini"
+            icon
+            aria-label={t('today.image.download', 'Download')}
+            title={t('today.image.download', 'Download')}
+            onClick={() => void exportOriginal('save')}
+          >
+            <Download size={14} />
+          </Button>
+        ) : null}
+        {onAltChange ? (
+          <Popover.Root
+            open={altOpen}
+            // Closing by an outside press keeps the draft; Esc in the field drops it.
+            onOpenChange={(next) => {
+              if (next) setAltDraft(image.alt ?? '');
+              else onAltChange(altDraft);
+              setAltOpen(next);
+            }}
+          >
+            <Popover.Trigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="mini"
+                  aria-label={t('today.image.altText', 'Alt text')}
+                  title={t('today.image.altText', 'Alt text')}
+                >
+                  <span {...stylex.props(styles.altLabel)}>{t('today.image.altShort', 'Alt')}</span>
+                </Button>
+              }
+            />
+            <Popover.Content side="bottom" align="end">
+              <div {...stylex.props(styles.altPanel)}>
+                <Popover.Header>
+                  <Popover.Title>{t('today.image.altText', 'Alt text')}</Popover.Title>
+                  <Popover.Description>
+                    {t(
+                      'today.image.altHint',
+                      'Read by screen readers and used as the download name.'
+                    )}
+                  </Popover.Description>
+                </Popover.Header>
+                <form
+                  {...stylex.props(styles.altForm)}
+                  onKeyDown={keepKeys}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    setAltOpen(false);
+                    onAltChange(altDraft);
+                  }}
+                >
+                  <Input
+                    size="small"
+                    autoFocus
+                    aria-label={t('today.image.altText', 'Alt text')}
+                    placeholder={t('today.image.altPlaceholder', 'Describe this image')}
+                    value={altDraft}
+                    maxLength={512}
+                    onChange={(event) => setAltDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      // The form keeps keys from the row, so the popover never sees this Esc;
+                      // closing it here does not call onOpenChange, so nothing is written.
+                      if (event.key !== 'Escape') return;
+                      event.preventDefault();
+                      setAltOpen(false);
+                    }}
+                  />
+                  <div {...stylex.props(styles.altActions)}>
+                    <Button type="submit" variant="primary" size="small">
+                      {t('common.save', 'Save')}
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            </Popover.Content>
+          </Popover.Root>
+        ) : null}
+        {editable || viewable ? (
+          <Menu.Root open={menuOpen} onOpenChange={setMenuOpen}>
+            <Menu.Trigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="mini"
+                  icon
+                  aria-label={t('today.image.more', 'More image actions')}
+                  title={t('today.image.more', 'More image actions')}
+                >
+                  <MoreHorizontal size={14} />
+                </Button>
+              }
+            />
+            <Menu.Content side="bottom" align="end" onKeyDown={keepKeys}>
+              {onReplace ? (
+                <Menu.Item
+                  onClick={() => {
+                    void pickTodayImageFiles(wrapRef.current?.ownerDocument).then(([file]) => {
+                      if (file) onReplace(file);
+                    });
+                  }}
+                >
+                  {t('today.image.replace', 'Replace image…')}
+                </Menu.Item>
+              ) : null}
+              {viewable ? (
+                <Menu.Item onClick={() => void exportOriginal('copy')}>
+                  {t('today.image.copy', 'Copy image')}
+                </Menu.Item>
+              ) : null}
+              {onResize && image.displayWidth !== undefined ? (
+                <Menu.Item onClick={() => onResize(undefined)}>
+                  {t('today.image.resetWidth', 'Reset width')}
+                </Menu.Item>
+              ) : null}
+              {onRemove ? (
+                <>
+                  <Menu.Separator />
+                  <Menu.Item tone="destructive" onClick={onRemove}>
+                    {t('today.image.remove', 'Remove image')}
+                  </Menu.Item>
+                </>
+              ) : null}
+            </Menu.Content>
+          </Menu.Root>
+        ) : null}
+      </div>
+    ) : null;
+
   const handles =
     onResize && url && !elsewhere && !failed
       ? (['left', 'right'] as const).map((side) => (
@@ -345,6 +592,7 @@ export function TodayImageView(props: {
       ref={wrapRef}
       data-today-image={image.assetId}
       data-resizing={dragging ? '' : undefined}
+      data-toolbar-open={toolbarOpen ? '' : undefined}
       {...stylex.props(styles.wrap)}
       style={{ width: box.width }}
       // Clicks on the picture never place the caret in the row's text.
@@ -355,7 +603,13 @@ export function TodayImageView(props: {
         style={{ height: box.height }}
         role={url ? 'button' : undefined}
         aria-label={url ? t('today.image.open', 'Open image') : undefined}
-        onClick={url ? () => setViewerOpen(true) : undefined}
+        onClick={
+          touch && editable
+            ? () => setTouchActive((active) => !active)
+            : url
+              ? () => setViewerOpen(true)
+              : undefined
+        }
       >
         {elsewhere ? (
           t('today.image.storedOn', 'Stored on {{machine}}', {
@@ -400,6 +654,7 @@ export function TodayImageView(props: {
         ) : null}
       </div>
       {handles}
+      {toolbar}
       {draft !== null ? (
         <span {...stylex.props(styles.hint)} data-today-image-width="">
           {t('today.image.widthHint', '{{width}} px', { width: Math.round(box.width) })}

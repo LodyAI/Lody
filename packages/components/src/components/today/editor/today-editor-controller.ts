@@ -2242,6 +2242,48 @@ export class TodayEditorController {
     );
   }
 
+  /** Set (or, when empty, remove) an image's alt text as one undo step; unchanged text writes nothing. */
+  setNodeImageAlt(store: TodayPageStore, nodeId: TodayNodeId, alt: string) {
+    const image = store.outline.getNode(nodeId)?.image;
+    if (!image) return;
+    const next = alt.trim();
+    if (next === (image.alt ?? '')) return;
+    const { alt: _alt, ...rest } = image;
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, next ? { ...rest, alt: next } : rest)
+    );
+  }
+
+  /**
+   * Replace a node's picture through the same prepare/upload pipeline, then swap
+   * the ref on the same node as one undo step. Alt text stays; a chosen width
+   * stays only when the new picture's aspect ratio is within 5 % of the old.
+   */
+  async replaceNodeImage(store: TodayPageStore, nodeId: TodayNodeId, file: Blob): Promise<void> {
+    const env = this.imageEnv;
+    if (!env) return;
+    let next: TodayImageRef;
+    try {
+      next = await this.uploadImage(env, file);
+    } catch (error) {
+      this.onImageError?.(error);
+      return;
+    }
+    // The page may have closed, or the image been removed, while uploading.
+    if (this.days.get(store.date) !== store) return;
+    const current = store.outline.getNode(nodeId)?.image;
+    if (!current) return;
+    const ratio = current.width / current.height / (next.width / next.height);
+    const keepWidth = current.displayWidth !== undefined && Math.abs(ratio - 1) <= 0.05;
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, {
+        ...next,
+        ...(keepWidth ? { displayWidth: current.displayWidth } : {}),
+        ...(current.alt ? { alt: current.alt } : {}),
+      })
+    );
+  }
+
   removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {
     store.undo.structural(() => store.outline.setImage(nodeId, undefined));
   }

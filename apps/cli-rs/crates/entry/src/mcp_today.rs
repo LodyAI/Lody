@@ -17,7 +17,7 @@ const INLINE_IMAGE_KEY: &str = "inlineImage";
 /// Node refs may be https Today URLs, which run longer than `lody://` links.
 const MAX_REF_CHARS: usize = 2048;
 const READ_ACTIONS: [&str; 4] = ["read", "list", "search", "getImage"];
-const EDIT_ACTIONS: [&str; 8] = [
+const EDIT_ACTIONS: [&str; 9] = [
     "add",
     "edit",
     "cell",
@@ -26,6 +26,7 @@ const EDIT_ACTIONS: [&str; 8] = [
     "rm",
     "uploadImage",
     "removeImage",
+    "editImage",
 ];
 
 pub(crate) fn today_tool_definition() -> Value {
@@ -57,14 +58,14 @@ pub(crate) fn today_edit_tool_definition() -> Value {
     json!({
         "name": TODAY_EDIT_TOOL_NAME,
         "title": "Edit Lody Today notes",
-        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions; a GFM table replaces a table node), cell (one table cell; row 0 is the header), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), and uploadImage/removeImage (one image per node). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
+        "description": "Mutate workspace Today outline notes: add (single node, --outline subtree, a code node, or Markdown), edit (text and form; preserves newlines and protects existing mentions; a GFM table replaces a table node), cell (one table cell; row 0 is the header), todo (toggle/open/done/clear), move (same-page only), rm (requires recursive:true for non-empty subtrees), uploadImage/removeImage (one image per node), and editImage (an image's alt text and display width; displayWidth null resets to auto). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": EDIT_ACTIONS,
-                    "description": "add{text, markdown, kind, lang, date, member, under, top, before, after, todo, outline, timeZone} | edit{ref, text, markdown, kind, lang, date, member, expectText, allowDropMentions, timeZone} | cell{target, row, col, text, date, member, timeZone} | todo | move | rm | uploadImage{target, path | url, alt, displayWidth} | removeImage{target}"
+                    "description": "add{text, markdown, kind, lang, date, member, under, top, before, after, todo, outline, timeZone} | edit{ref, text, markdown, kind, lang, date, member, expectText, allowDropMentions, timeZone} | cell{target, row, col, text, date, member, timeZone} | todo | move | rm | uploadImage{target, path | url, alt, displayWidth} | removeImage{target} | editImage{target, alt, displayWidth}"
                 },
                 "arguments": {
                     "type": "object",
@@ -556,7 +557,7 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
                 out.insert("timeZone".into(), v.into());
             }
         }
-        "uploadImage" | "removeImage" => validate_image_args(action, sub, &mut out)?,
+        "uploadImage" | "removeImage" | "editImage" => validate_image_args(action, sub, &mut out)?,
         "cell" => {
             reject_unknown_keys(
                 sub,
@@ -591,7 +592,7 @@ fn validate_today_edit_args(action: &str, sub: &Map<String, Value>) -> Result<Va
     Ok(Value::Object(out))
 }
 
-/// `uploadImage` / `removeImage` (lody_today_edit) and `getImage` (lody_today).
+/// `uploadImage` / `removeImage` / `editImage` (lody_today_edit) and `getImage` (lody_today).
 fn validate_image_args(
     action: &str,
     sub: &Map<String, Value>,
@@ -600,6 +601,7 @@ fn validate_image_args(
     let mut allowed = vec!["target", "date", "member", "timeZone"];
     match action {
         "uploadImage" => allowed.extend(["path", "url", "alt", "displayWidth"]),
+        "editImage" => allowed.extend(["alt", "displayWidth"]),
         "getImage" => allowed.push("out"),
         _ => {}
     }
@@ -620,17 +622,29 @@ fn validate_image_args(
             }
             _ => return Err("Pass exactly one of path or url.".to_string()),
         }
+    }
+    if action == "uploadImage" || action == "editImage" {
         if let Some(alt) = sub.get("alt") {
             let Some(alt) = alt.as_str().filter(|alt| utf16_len(alt.trim()) <= 512) else {
                 return Err("alt must be a string of at most 512 characters".to_string());
             };
             out.insert("alt".into(), alt.trim().into());
         }
-        if let Some(width) = sub.get("displayWidth") {
-            let Some(width) = width.as_f64().filter(|w| *w > 0.0 && *w <= 10_000.0) else {
-                return Err("displayWidth must be a number in (0, 10000]".to_string());
-            };
-            out.insert("displayWidth".into(), width.into());
+        match sub.get("displayWidth") {
+            // editImage: null puts the image back to its natural (auto) width.
+            Some(Value::Null) if action == "editImage" => {
+                out.insert("displayWidth".into(), Value::Null);
+            }
+            Some(width) => {
+                let Some(width) = width.as_f64().filter(|w| *w > 0.0 && *w <= 10_000.0) else {
+                    return Err("displayWidth must be a number in (0, 10000]".to_string());
+                };
+                out.insert("displayWidth".into(), width.into());
+            }
+            None => {}
+        }
+        if action == "editImage" && !out.contains_key("alt") && !out.contains_key("displayWidth") {
+            return Err("editImage needs alt and/or displayWidth".to_string());
         }
     }
     if let Some(v) = optional_trimmed_str(sub, "out", 4096)? {

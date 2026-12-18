@@ -10,6 +10,7 @@ import {
   moveTodayNodes,
   readTodayPage,
   removeTodayImage,
+  editTodayImage,
   removeTodayNodes,
   searchTodayPages,
   setTodayTableNodeCell,
@@ -399,6 +400,32 @@ export function createTodayEditActions(run: RunTodayMcpContext, errorResult: Tod
           () => run((ctx) => setTodayTableNodeCell(ctx, { ref: target, ...args })),
           errorResult
         ),
+    }),
+    editImage: defineToolAction({
+      summary: "Change a node image's alt text and/or display width.",
+      description:
+        'Edits the image in place (same stored file). An empty alt removes it; displayWidth null goes back to the natural width.',
+      inputSchema: z
+        .object({
+          target: refField().describe(REF_DESCRIPTION),
+          alt: z.string().trim().max(512).optional(),
+          displayWidth: z
+            .number()
+            .positive()
+            .max(10_000)
+            .nullable()
+            .optional()
+            .describe('Display width in CSS px; null renders at intrinsic width.'),
+          date: dateField(),
+          member: memberField(),
+          timeZone: timeZoneField(),
+        })
+        .strict()
+        .refine((val) => val.alt !== undefined || val.displayWidth !== undefined, {
+          message: 'Specify alt and/or displayWidth.',
+        }),
+      run: ({ target, ...args }) =>
+        runAction(() => run((ctx) => editTodayImage(ctx, { ref: target, ...args })), errorResult),
     }),
     removeImage: defineToolAction({
       summary: "Remove a node's image (the stored file is kept).",

@@ -83,7 +83,7 @@ Existing keys stay: `text` (LoroText, mentions as U+FFFC + `mention` mark), `col
   | `width`,`height` | number | Intrinsic pixels.                                                                      |
   | `displayWidth`   | number | Optional CSS px the user chose; absent = auto.                                         |
   | `displayHeight`  | number | Optional free height; still honoured, but no client writes it now (width-only resize). |
-  | `alt`            | string | Optional; defaults to the file name.                                                   |
+  | `alt`            | string | Optional; agent uploads default to the file name. Edited in place (§4 toolbar, §6).    |
   | `encryption`     | string | Encrypted workspaces: the JSON manifest of §3.                                         |
   | `thumbhash`      | string | Optional ThumbHash, standard base64 (≤ 36 chars) (§3).                                 |
 
@@ -232,9 +232,17 @@ UniFFI.
 - After the day's last node, when it holds anything, desktop/Web shows a "+" where the next
   node would go; it adds an empty top-level node and edits it (also after a code block or a
   table).
-- Editing (desktop/Web): a corner handle resizes with locked aspect, Shift unlocks; the
-  write sets `displayWidth` (and `displayHeight` only when unlocked) as one undo step.
-  Paste or drop of image files inserts into an empty current node or new sibling nodes.
+- Image toolbar (desktop/Web): a small bar floats at the image's top-right, inside the right
+  resize bar, on hover, on keyboard focus within the image, or while one of its popups is open;
+  on touch screens it shows after a tap on the image instead (the tap no longer opens the
+  viewer). It is absolutely placed, so showing it moves nothing. Buttons: View original (the
+  zoom viewer), Download (the original bytes as `<alt or assetId>.<ext>`, through the host's
+  save path), Alt text (a popover; one `image.alt` write, one undo step, empty removes it) and
+  ⋯ with Replace image, Copy image, Reset width and Remove image. Replace uploads through the
+  same prepare/upload pipeline and swaps the ref on the same node in one undo step, keeping
+  `alt`, and keeping `displayWidth` only when the new aspect ratio is within 5 % of the old.
+- Editing (desktop/Web): paste or drop of image files inserts into an empty current node or
+  new sibling nodes.
   Typing ` ``` ` + Enter in an empty node, or a fenced paste, makes a code node; in a
   code node Enter inserts a line and Tab indents. Leaving it (the common pattern of block
   editors: Tiptap `exitOnTripleEnter` / `exitOnArrowDown`, ProseMirror `exitCode` on
@@ -292,7 +300,10 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
   is a `replace` (ids kept by position).
 - `uploadImage {target, path | url, alt?, displayWidth?}` reads the local file (or downloads
   the URL), applies the §3 size rules, uploads it (or stores it in the daemon store for
-  local-only workspaces) and sets `image` on the target node; `removeImage {target}`.
+  local-only workspaces) and sets `image` on the target node; `removeImage {target}`;
+  `editImage {target, alt?, displayWidth?}` changes the image in place (same asset): an empty
+  `alt` removes it, `displayWidth: null` goes back to auto, and a width write drops any
+  `displayHeight`, as the editors do. At least one of the two is required.
 - `getImage {target, out?}` downloads the original to a file path and returns it. MCP also
   returns an inline image content block only when a copy scaled to a 1568 px long side
   encodes to ≤ 1 MB (larger inline images cost agents far more tokens than they help);
@@ -316,7 +327,7 @@ Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon foll
   `'text' | 'code'`; omitting `kind` on `edit` keeps the node's form.
 - Tables are written only through the structured functions of §1; nothing writes table
   `text` directly. Table JSON in read output adds `table: {header, align, rows}`.
-- `uploadImage` and `removeImage` belong to `lody_today_edit`; `getImage` belongs to the
+- `uploadImage`, `editImage` and `removeImage` belong to `lody_today_edit`; `getImage` belongs to the
   read-only `lody_today`. Their node field is `target`. `out` and relative `path` resolve
   against the calling Session's working directory; without `out`, a local-store image
   returns its store file and a cloud image a temp file. The JSON reply is

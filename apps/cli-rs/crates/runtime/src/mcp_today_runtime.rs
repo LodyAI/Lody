@@ -1961,7 +1961,7 @@ pub(crate) fn handle_today_edit(
             opened.mark_moved(&workspace_id.0, &mut reply);
             Ok(reply)
         }
-        "uploadImage" | "removeImage" => {
+        "uploadImage" | "removeImage" | "editImage" => {
             let raw_ref = obj
                 .get("target")
                 .and_then(Value::as_str)
@@ -1984,6 +1984,26 @@ pub(crate) fn handle_today_edit(
                         display_width: obj.get("displayWidth").and_then(Value::as_f64),
                     },
                 )?;
+                write_node_image(&meta, Some(&image))?;
+            } else if action == "editImage" {
+                let mut image = read_node_image(&meta).ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "The node has no image")
+                })?;
+                if let Some(alt) = obj.get("alt").and_then(Value::as_str) {
+                    image.alt = Some(alt.trim().to_string()).filter(|alt| !alt.is_empty());
+                }
+                // Width only, aspect locked, as the editors resize: a free height goes with it.
+                match obj.get("displayWidth") {
+                    Some(Value::Null) => {
+                        image.display_width = None;
+                        image.display_height = None;
+                    }
+                    Some(width) => {
+                        image.display_width = width.as_f64();
+                        image.display_height = None;
+                    }
+                    None => {}
+                }
                 write_node_image(&meta, Some(&image))?;
             } else {
                 removed = Some(read_node_image(&meta).is_some());

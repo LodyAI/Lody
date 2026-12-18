@@ -632,6 +632,49 @@ fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
         "- Report\n  ![chart.png](lody://today/alice/2026-12-15?workspace=ws-p2d2&focus="
     ));
 
+    // editImage changes alt text and width in place: same asset, no upload.
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "editImage",
+            json!({ "target": ids[0], "alt": "  Latency chart ", "displayWidth": null }),
+        )
+        .unwrap();
+    let image = &edited["node"]["image"];
+    assert_eq!(image["alt"], "Latency chart");
+    assert!(image.get("displayWidth").is_none());
+    assert_eq!(image["assetId"], asset_id.as_str());
+    let edited = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "editImage",
+            json!({ "target": ids[0], "displayWidth": 120 }),
+        )
+        .unwrap();
+    assert_eq!(edited["node"]["image"]["displayWidth"], 120.0);
+    assert_eq!(edited["node"]["image"]["alt"], "Latency chart");
+    let cleared = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "editImage",
+            json!({ "target": ids[0], "alt": "" }),
+        )
+        .unwrap();
+    assert!(cleared["node"]["image"].get("alt").is_none());
+    assert!(
+        runtime
+            .today_edit(
+                &caller,
+                &ws,
+                "editImage",
+                json!({ "target": ids[1], "alt": "x" })
+            )
+            .is_err()
+    );
+
     let removed = runtime
         .today_edit(&caller, &ws, "removeImage", json!({ "target": ids[0] }))
         .unwrap();

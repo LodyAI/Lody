@@ -596,3 +596,140 @@ test('an image file dropped over a row at real coordinates lands under that row'
     rows.nth(at + 1).locator('[data-today-image] img:not([data-today-image-thumbhash])')
   ).toBeVisible();
 });
+
+const toolbarOf = (image: ReturnType<Page['locator']>) =>
+  image.locator('[data-today-image-toolbar]');
+const opacityOf = (locator: ReturnType<Page['locator']>) =>
+  locator.evaluate((element) => Number(getComputedStyle(element).opacity));
+/** The PNG a page canvas makes, as bytes for a file chooser. */
+async function pagePng(page: Page, width: number, height: number) {
+  const base64 = await page.evaluate(
+    ({ width, height }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d')!;
+      context.fillStyle = '#d55a3a';
+      context.fillRect(0, 0, width, height);
+      return canvas.toDataURL('image/png').split(',')[1]!;
+    },
+    { width, height }
+  );
+  return Buffer.from(base64, 'base64');
+}
+
+test("an image's toolbar shows on hover at its top-right without moving anything", async ({
+  page,
+}) => {
+  const { row, image } = await openImage(page, 'Latency chart');
+  const toolbar = toolbarOf(image);
+  const next = page.locator('[data-today-date] [data-today-node]').filter({
+    hasText: 'Settings screenshot',
+  });
+  await page.mouse.move(5, 5);
+  await expect.poll(() => opacityOf(toolbar)).toBe(0);
+  const before = { image: await image.boundingBox(), row: await row.boundingBox() };
+  const nextTop = (await next.boundingBox())!.y;
+  await image.hover();
+  await expect.poll(() => opacityOf(toolbar)).toBe(1);
+  expect(await image.boundingBox()).toEqual(before.image);
+  expect(await row.boundingBox()).toEqual(before.row);
+  expect((await next.boundingBox())!.y).toBe(nextTop);
+  // Top-right, inside the picture and clear of the right resize bar.
+  const bar = (await toolbar.boundingBox())!;
+  const handle = (await image.locator('[data-today-image-handle="right"]').boundingBox())!;
+  const box = before.image!;
+  expect(bar.y - box.y).toBeLessThan(16);
+  expect(bar.x + bar.width).toBeLessThanOrEqual(handle.x);
+  expect(bar.x).toBeGreaterThan(box.x + box.width / 2);
+  await expect(toolbar.getByRole('button')).toHaveCount(4);
+});
+
+test('alt text is edited from the toolbar as one undo step, and names the download', async ({
+  page,
+}) => {
+  const { row, image } = await openImage(page, 'Latency chart');
+  const picture = image.locator('img:not([data-today-image-thumbhash])');
+  await image.hover();
+  await toolbarOf(image).getByRole('button', { name: 'Alt text' }).click();
+  const field = page.getByRole('textbox', { name: 'Alt text' });
+  await field.pressSequentially('Latency p95 / week');
+  await field.press('Enter');
+  await expect(field).toHaveCount(0);
+  await expect(picture).toHaveAttribute('alt', 'Latency p95 / week');
+
+  // Download hands over the stored bytes, named after the alt text.
+  const original = await picture.evaluate(async (element: HTMLImageElement) =>
+    Array.from(new Uint8Array(await (await fetch(element.src)).arrayBuffer()))
+  );
+  await image.hover();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    toolbarOf(image).getByRole('button', { name: 'Download' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('Latency p95 week.png');
+  const { readFile } = await import('node:fs/promises');
+  const saved = await readFile((await download.path())!);
+  expect(Array.from(saved)).toEqual(original);
+
+  // However many characters were typed, one undo puts the old alt back.
+  await row.getByText('Latency chart').click();
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect(picture).toHaveAttribute('alt', '');
+});
+
+test('Esc in the alt field closes it without writing', async ({ page }) => {
+  const { image } = await openImage(page, 'Latency chart');
+  await image.hover();
+  await toolbarOf(image).getByRole('button', { name: 'Alt text' }).click();
+  const field = page.getByRole('textbox', { name: 'Alt text' });
+  await field.fill('discarded');
+  await field.press('Escape');
+  await expect(field).toHaveCount(0);
+  await expect(image.locator('img:not([data-today-image-thumbhash])')).toHaveAttribute('alt', '');
+});
+
+test('replacing an image keeps its node and is one undo step', async ({ page }) => {
+  const { row, image } = await openImage(page, 'Settings screenshot');
+  const nodeId = await row.getAttribute('data-today-node');
+  const oldAsset = await image.getAttribute('data-today-image');
+  const png = await pagePng(page, 300, 700);
+  await image.hover();
+  await toolbarOf(image).getByRole('button', { name: 'More image actions' }).click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('menuitem', { name: 'Replace image…' }).click(),
+  ]);
+  await chooser.setFiles({ name: 'new.png', mimeType: 'image/png', buffer: png });
+  const replaced = page.locator(`[data-today-node="${nodeId}"] [data-today-image]`);
+  await expect.poll(() => replaced.getAttribute('data-today-image')).not.toBe(oldAsset);
+  await expect(replaced.locator('img:not([data-today-image-thumbhash])')).toBeVisible();
+  // Same node, same text; the 320 px width stays because the aspect ratio is close.
+  await expect(page.locator(`[data-today-node="${nodeId}"]`)).toContainText('Settings screenshot');
+  expect(await widthOf(replaced)).toBe(320);
+
+  await page.locator(`[data-today-node="${nodeId}"]`).getByText('Settings screenshot').click();
+  await page.keyboard.press('ControlOrMeta+Z');
+  await expect
+    .poll(() =>
+      page
+        .locator(`[data-today-node="${nodeId}"] [data-today-image]`)
+        .getAttribute('data-today-image')
+    )
+    .toBe(oldAsset);
+});
+
+test('the toolbar menu resets the width and removes the image', async ({ page }) => {
+  const { row, image } = await openImage(page, 'Settings screenshot');
+  expect(await widthOf(image)).toBe(320);
+  await image.hover();
+  await toolbarOf(image).getByRole('button', { name: 'More image actions' }).click();
+  await page.getByRole('menuitem', { name: 'Reset width' }).click();
+  await expect.poll(() => widthOf(image)).toBeGreaterThan(320);
+
+  await image.hover();
+  await toolbarOf(image).getByRole('button', { name: 'More image actions' }).click();
+  await page.getByRole('menuitem', { name: 'Remove image' }).click();
+  await expect(row.locator('[data-today-image]')).toHaveCount(0);
+  await expect(row).toContainText('Settings screenshot');
+});

@@ -423,7 +423,7 @@ fn builtin_mcp_tool_definitions() -> Value {
         ),
         (
             &mut edit,
-            "add{text,markdown?,kind?,lang?,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,markdown?,kind?,lang?,date?,member?,expectText?,allowDropMentions?,timeZone?} | cell{target,row,col,text} | todo | move | rm | uploadImage{target,path|url,alt?,displayWidth?} | removeImage{target}",
+            "add{text,markdown?,kind?,lang?,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,markdown?,kind?,lang?,date?,member?,expectText?,allowDropMentions?,timeZone?} | cell{target,row,col,text} | todo | move | rm | uploadImage{target,path|url,alt?,displayWidth?} | removeImage{target} | editImage{target,alt?,displayWidth?|null}",
         ),
     ] {
         let fields = &mut tool["inputSchema"]["properties"];

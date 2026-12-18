@@ -860,9 +860,19 @@ const TodayRow = memo(function TodayRow(props: {
       <TodayImageView
         image={image}
         env={imageEnv}
+        touch={mobile}
         onResize={
           controller ? (width) => controller.setNodeImageWidth(store, node.id, width) : undefined
         }
+        onAltChange={
+          controller ? (alt) => controller.setNodeImageAlt(store, node.id, alt) : undefined
+        }
+        onReplace={
+          controller?.imageEnv
+            ? (file) => void controller.replaceNodeImage(store, node.id, file)
+            : undefined
+        }
+        onRemove={controller ? () => controller.removeNodeImage(store, node.id) : undefined}
       />
     ) : null;
   // Mobile rows put the text beside the gutter; an image needs a column under it.
