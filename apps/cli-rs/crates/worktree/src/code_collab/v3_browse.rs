@@ -143,10 +143,7 @@ impl DirMarker {
             Ok(Self {
                 requested_target,
                 canonical_path,
-                modified: match meta.modified() {
-                    Ok(t) => Some(t),
-                    Err(_) => None,
-                },
+                modified: meta.modified().ok(),
             })
         }
     }
