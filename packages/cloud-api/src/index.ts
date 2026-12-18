@@ -1170,7 +1170,9 @@ export type CloudApi = {
       Array<{
         machineId: string;
         readSharedSessionIds: string[];
-        readonly codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
+        readonly codeCollabV3StreamsContext?:
+          | import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext
+          | null;
         memberReadSharedSessions?: Array<{ sessionId: string; userId: string }>;
         canManage: boolean;
       }>

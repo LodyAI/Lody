@@ -276,6 +276,7 @@ export type WorkspaceRuntime = {
   readonly attachmentToken?: () => Promise<string>;
   readonly streamsCodeCollabAccess?: {
     getEpoch(machineId: MachineId): number;
+    isPending?(): boolean;
     subscribe(listener: () => void): () => void;
   };
   readonly streamsContent?: import('@lody/shared/workspace-streams-content').WorkspaceStreamsContent;

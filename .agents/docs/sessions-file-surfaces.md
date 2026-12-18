@@ -30,6 +30,12 @@ digest before editing. A page cannot be submitted as the complete draft. A
 conflicting save keeps the draft and fetches the disk version only on demand.
 Local Diff obtains bodies for visible changes independently of Local Save.
 
+For ordinary cloud targets the Files tree waits for login and the first successful
+Session access list. A registered owner's [Streams v3 advertisement](../../packages/loro-streams-rpc/README.md#code-collab-v3-reads)
+selects read-only pages and files. An older Host or shared machine keeps its
+existing provider on initial lookup. An invalid advertisement, failed lookup or
+subsequent loss of ownership or v3 access hides the tree and blocks legacy RPC. Restoring the same login rechecks the directory before showing files again.
+
 On encrypted workspaces the client checks the target's advertised read capabilities
 and the current role. Owners can request file pages. Eligible members can read
 retained Turn comparisons and current diffs on session-exclusive roots. The host
@@ -39,7 +45,7 @@ save. Neither daemon writes FI or FIS. Full changes statistics remain in Session
 Meta and opaque per-path Diff generations stay in memory.
 
 Conversation Markdown treats relative paths as candidates until the owning Session
-confirms an exact file; absolute paths need no index. When local v3 Browse is unavailable and the target daemon advertises
+confirms an exact file; absolute paths need no index. When v3 Browse is unavailable and the target daemon advertises
 `codeCollabOnDemandQueries`, conversation Markdown batches candidate relative paths into
 `code-collab/check-paths` via `code-collab-on-demand.ts` (`createFileLinkPathCheckController`
 and `checkMultiRootSessionPaths`) without opening the `:fi:` Flock; older daemons fall back

@@ -28,6 +28,16 @@ import {
   type TodayImageRef,
 } from '../src';
 import { buildTodayWebUrl, parseTodayLink, parseTodayWebUrl } from '../src/session-link';
+import { stripTodayInlineMarkdown } from '../src/today-markdown';
+
+it('strips inline emphasis without swallowing whitespace or identifier underscores', () => {
+  expect(stripTodayInlineMarkdown('**a** __two words__ ~~x~~ *中* _italics_')).toBe(
+    'a two words x 中 italics'
+  );
+  expect(stripTodayInlineMarkdown('** trailing ** ~~space ~~ * pad* _bad _ snake_case_id')).toBe(
+    '** trailing ** ~~space ~~ * pad* _bad _ snake_case_id'
+  );
+});
 
 const FIXTURES = join(__dirname, 'fixtures/today-markdown');
 const image = (overrides: Partial<TodayImageRef> = {}): TodayImageRef => ({

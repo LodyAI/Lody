@@ -483,7 +483,14 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   get supportsOnDemandQueries(): boolean {
     return this.supportsV3Browse || this.runtime?.onDemandQueries !== undefined;
   }
-  private readonly runtime?: CodeCollabSessionFileProviderRuntime;
+  private readonly initialRuntime?: CodeCollabSessionFileProviderRuntime;
+  private get runtime(): CodeCollabSessionFileProviderRuntime | undefined {
+    // An old tab may still hold this provider after the login or target changed.
+    // Detaching its Streams context must not enable the legacy RPC methods.
+    if (this.initialRuntime?.v3?.client.getPlane() === 'streams' && !this.v3Runtime)
+      return undefined;
+    return this.initialRuntime;
+  }
   private v3Runtime?: CodeCollabSessionFileProviderRuntime['v3'];
   private readonly v3DiffDetailCache = new Map<
     string,
@@ -560,7 +567,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   private readonly textSubscribers: Map<string, Set<(text: string) => void>>;
 
   constructor(options: CodeCollabSessionFileProviderOptions = {}) {
-    this.runtime = options.runtime;
+    this.initialRuntime = options.runtime;
     this.v3Runtime = options.runtime?.v3;
     this.supportsHistoricalDiffs = options.runtime !== undefined;
     this.role = options.role ?? 'read';

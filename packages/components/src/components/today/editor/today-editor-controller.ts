@@ -200,10 +200,14 @@ type CaretTarget =
 export function todayTypedTableHeader(text: string): string[] | null {
   const line = text.trim();
   if (line.includes('\n') || !/^\|.*\|$/u.test(line) || line.length < 3) return null;
-  const cells = line
-    .slice(1, -1)
-    .split(/(?<!\\)\|/u)
-    .map((cell) => cell.trim().replaceAll('\\|', '|'));
+  // Split only unescaped pipes without requiring RegExp lookbehind in Safari.
+  const cells: string[] = [];
+  let start = 1;
+  for (let i = 1; i < line.length; i++) {
+    if (line[i] !== '|' || (i < line.length - 1 && line[i - 1] === '\\')) continue;
+    cells.push(line.slice(start, i).trim().replaceAll('\\|', '|'));
+    start = i + 1;
+  }
   return cells.length >= 2 && cells.some((cell) => cell) ? cells : null;
 }
 

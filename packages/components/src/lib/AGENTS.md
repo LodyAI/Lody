@@ -64,7 +64,7 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 ## File Preview and Code Collab
 
-- [Ordinary Streams v3](../../../loro-streams-rpc/README.md#code-collab-v3-reads) requires authenticated machine ownership.
+- [Ordinary Streams v3](../../../loro-streams-rpc/README.md#code-collab-v3-reads) requires authenticated machine ownership. Only confirmed initial absence permits fallback.
 
 - Electron negotiates local Browse and DiffList independently. Each v3 surface
   skips FI and watches. Only explicit incompatibility permits legacy fallback.
