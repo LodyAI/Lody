@@ -563,11 +563,11 @@ describe('pr-poll-select', () => {
     expect(pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5)?.repoFullName).toBe(
       'owner/active'
     );
-    // Bounded fairness within a lane: after N-1 consecutive status dispatches,
-    // a waiting discovery-only batch must be picked so new PRs cannot starve.
+    // Bounded fairness within a lane: once every due status batch's scope has
+    // reached N-1 consecutive status dispatches, a waiting discovery-only batch
+    // must be picked so new PRs cannot starve.
     expect(
-      pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5, { high: 0, low: 4 })
-        ?.repoFullName
+      pickNextBatch([olderDiscoveryBatch, newerStatusBatch], 0, 5, () => 4)?.repoFullName
     ).toBe('owner/idle');
   });
 });

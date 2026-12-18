@@ -2188,23 +2188,23 @@ describe('PrPollScheduler', () => {
     expect(calls()).toHaveLength(3);
   });
 
-  it('does not starve discovery batches under exhausted quota when status batches stay continuously due', async () => {
-    const workspace = new FakeWorkspace('ws1');
-    // Pre-drain the shared credential bucket so every dispatch competes for the 4 pts/min refill.
+  it('does not starve discovery batches under exhausted quota across single or multiple credential scopes', async () => {
+    const wsA = new FakeWorkspace('ws-a');
+    // Pre-drain scope A's bucket using the real `updatedAtMs` field so every
+    // dispatch on scope A genuinely competes for the 4 pts/min refill.
     const drainedState = emptyPrPollerState();
     drainedState.scopes['managed:scope-1'] = {
       tokens: 0,
-      lastRefillAtMs: now,
-      frozenUntilMs: null,
+      updatedAtMs: now,
     };
     stateStore = makeStateStore(drainedState);
     scheduler = makeScheduler();
 
-    // 3 high-lane repos with open PRs (every 20s -> 9 pts/min > 4 pts/min refill)
+    // Scope A: 3 high-lane repos with open PRs (every 20s -> 9 pts/min > 4 pts/min refill)
     // plus a 4th viewed high-lane repo waiting for its first PR discovery.
     for (const idx of [1, 2, 3]) {
       const repo = `owner/status-${idx}`;
-      workspace.metas.set(
+      wsA.metas.set(
         sid(`s-high-${idx}`),
         makeMeta({
           project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
@@ -2214,7 +2214,7 @@ describe('PrPollScheduler', () => {
         })
       );
     }
-    workspace.metas.set(
+    wsA.metas.set(
       sid('s-high-new'),
       makeMeta({
         project: { kind: 'github', repoFullName: 'owner/new-repo' } as SessionMeta['project'],
@@ -2222,13 +2222,14 @@ describe('PrPollScheduler', () => {
         lastMessageAt: now,
       })
     );
-    workspace.setPresence(viewingPresence(sid('s-high-new'), now));
+    wsA.setPresence(viewingPresence(sid('s-high-new'), now));
 
-    // Also add 5 low-lane queued-PR repos competing with a low-lane repo waiting for first discovery.
+    // Scope A: 5 low-lane queued-PR repos (60s cadence -> 5 pts/min > 4 pts/min refill)
+    // competing with a low-lane repo waiting for first discovery.
     for (const idx of [1, 2, 3, 4, 5]) {
       const repo = `owner/low-q-${idx}`;
       const url = `https://github.com/${repo}/pull/${idx}`;
-      workspace.metas.set(
+      wsA.metas.set(
         sid(`s-low-${idx}`),
         makeMeta({
           project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
@@ -2239,7 +2240,7 @@ describe('PrPollScheduler', () => {
         })
       );
     }
-    workspace.metas.set(
+    wsA.metas.set(
       sid('s-low-new'),
       makeMeta({
         project: { kind: 'github', repoFullName: 'owner/low-new' } as SessionMeta['project'],
@@ -2248,16 +2249,52 @@ describe('PrPollScheduler', () => {
       })
     );
 
+    // Scope B (separate workspace/credential with full quota): runs high-lane
+    // discovery every 20s; must NEVER reset Scope A's status anti-starvation streak.
+    const wsB = new FakeWorkspace('ws-b');
+    wsB.credential = {
+      token: 'token-b',
+      source: 'managed',
+      credentialScope: 'managed:scope-2',
+    };
+    wsB.metas.set(
+      sid('s-b-disc'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'other/busy-disc' } as SessionMeta['project'],
+        branchName: 'feat/other',
+        lastMessageAt: now,
+      })
+    );
+    wsB.setPresence(viewingPresence(sid('s-b-disc'), now));
+
+    // Preserve `mergeState: 'q'` for the queued repos so they stay on the 60s active cadence.
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success' && batch.variables.name?.startsWith('low-q-')) {
+        for (const item of outcome.batch.pullRequests) {
+          item.pr = observation(item.prNumber, {
+            url: `https://github.com/${batch.variables.owner}/${batch.variables.name}/pull/${item.prNumber}`,
+            status: 'open',
+            ciState: 's',
+            mergeState: 'q',
+          });
+        }
+      }
+      return outcome;
+    };
+
     const repoOf = (call: { batch: PrPollBatchQuery }) =>
       `${call.batch.variables.owner}/${call.batch.variables.name}`;
 
-    await startWith([workspace]);
+    await startWith([wsA, wsB]);
     // Keep viewing presence fresh across an 8-minute window under sustained contention.
     for (let minute = 0; minute < 8; minute += 1) {
-      workspace.setPresence(viewingPresence(sid('s-high-new'), now));
+      wsA.setPresence(viewingPresence(sid('s-high-new'), now));
+      wsB.setPresence(viewingPresence(sid('s-b-disc'), now));
       await advance(60_000);
     }
 
+    expect(calls().some((call) => repoOf(call) === 'other/busy-disc')).toBe(true);
     expect(calls().some((call) => repoOf(call) === 'owner/new-repo')).toBe(true);
     expect(calls().some((call) => repoOf(call) === 'owner/low-new')).toBe(true);
   });

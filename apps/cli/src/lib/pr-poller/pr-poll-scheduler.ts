@@ -36,7 +36,7 @@ import {
   type PrPollScopeGate,
 } from './pr-poll-quota';
 import { emptyPrPollerState, type PrPollerState, type PrPollerStateStore } from './pr-poller-state';
-import { selectHighOwners } from './pr-poll-priority';
+import { selectHighOwners, type PrPollLane } from './pr-poll-priority';
 import {
   computeNextWakeAtMs,
   pickNextBatch,
@@ -180,7 +180,8 @@ export class PrPollScheduler {
   private readonly lastAttemptAtMs = new Map<string, number>();
   /** Anti-starvation streaks across wakes (see `pickNextBatch`). */
   private consecutiveHighDispatches = 0;
-  private readonly consecutiveStatusDispatches = { high: 0, low: 0 };
+  /** Consecutive status-batch dispatches keyed by `${credentialScope}|${lane}`. */
+  private readonly consecutiveStatusDispatches = new Map<string, number>();
   /**
    * Last observed `(workspace, repo) → credential scope`, with the observation
    * time. Credentials decide scopes, so this is the only way to know which
@@ -790,20 +791,28 @@ export class PrPollScheduler {
         remaining,
         this.consecutiveHighDispatches,
         this.deps.config.lowLaneEveryNBatches,
-        this.consecutiveStatusDispatches
+        (candidate) => this.batchStatusStreak(candidate, nowMs)
       );
       if (!batch) {
         break;
       }
       remaining.splice(remaining.indexOf(batch), 1);
-      const dispatched = await this.pollBatch(batch, deferredHints);
-      if (dispatched) {
+      const result = await this.pollBatch(batch, deferredHints);
+      if (result.dispatched) {
         this.consecutiveHighDispatches =
           batch.lane === 'high' ? this.consecutiveHighDispatches + 1 : 0;
-        const batchHasStatus = batch.targets.some((target) => target.kind === 'status');
-        this.consecutiveStatusDispatches[batch.lane] = batchHasStatus
-          ? this.consecutiveStatusDispatches[batch.lane] + 1
-          : 0;
+        if (result.scope) {
+          const streakKey = this.statusStreakKey(result.scope, batch.lane);
+          const batchHasStatus = batch.targets.some((target) => target.kind === 'status');
+          if (batchHasStatus) {
+            this.consecutiveStatusDispatches.set(
+              streakKey,
+              (this.consecutiveStatusDispatches.get(streakKey) ?? 0) + 1
+            );
+          } else {
+            this.consecutiveStatusDispatches.delete(streakKey);
+          }
+        }
       }
     }
     const afterMs = this.nowMs();
@@ -939,12 +948,34 @@ export class PrPollScheduler {
     }
   }
 
-  /** Returns true when a provider request was actually dispatched. */
-  private async pollBatch(batch: PrPollBatchPlan, deferredHints: number[]): Promise<boolean> {
+  private statusStreakKey(scope: string, lane: PrPollLane): string {
+    return `${scope}|${lane}`;
+  }
+
+  private batchStatusStreak(batch: PrPollBatchPlan, nowMs: number): number {
+    const known = this.knownRepoScopes.get(
+      this.repoScopeKey(
+        batch.workspaceId,
+        batch.repoFullName,
+        batch.nativeCredentials,
+        batch.remoteRepo
+      )
+    );
+    if (!known || nowMs - known.observedAtMs >= SCOPE_MAPPING_TTL_MS) {
+      return 0;
+    }
+    return this.consecutiveStatusDispatches.get(this.statusStreakKey(known.scope, batch.lane)) ?? 0;
+  }
+
+  /** Returns whether a provider request was actually dispatched and on which credential scope. */
+  private async pollBatch(
+    batch: PrPollBatchPlan,
+    deferredHints: number[]
+  ): Promise<{ dispatched: boolean; scope?: string }> {
     const { config, logger } = this.deps;
     const runtime = this.workspaces.get(batch.workspaceId);
     if (!runtime) {
-      return false;
+      return { dispatched: false };
     }
     const provider =
       batch.remoteRepo.provider === 'gitlab' ? this.gitlabProvider : this.githubProvider;
@@ -955,7 +986,7 @@ export class PrPollScheduler {
       this.markAttempt(batch.targets, nowMs);
       deferredHints.push(nowMs + CREDENTIAL_RETRY_MS);
       await this.recordUnreadableLinks(runtime, batch.targets);
-      return false;
+      return { dispatched: false };
     }
 
     const credential = await provider.resolveCredential(batch, runtime.handle);
@@ -969,21 +1000,21 @@ export class PrPollScheduler {
       this.markAttempt(batch.targets, nowMs);
       deferredHints.push(nowMs + CREDENTIAL_RETRY_MS);
       await this.recordUnreadableLinks(runtime, batch.targets);
-      return false;
+      return { dispatched: false };
     }
     this.rememberRepoScope(batch, credential.credentialScope, nowMs);
 
     const gate = this.preflightScope(credential, repoId, deferredHints);
     if (!gate) {
       this.counters.skips += 1;
-      return false;
+      return { dispatched: false };
     }
 
     const prepared = provider.prepareBatch(batch, config.maxAliasesPerQuery);
     if (!prepared) {
       logger.debug(`[pr-poller] Malformed or empty batch for "${repoId}"; skipping batch`);
       this.markAttempt(batch.targets, nowMs);
-      return false;
+      return { dispatched: false };
     }
     if (prepared.truncatedCount > 0) {
       logger.debug(
@@ -1017,7 +1048,7 @@ export class PrPollScheduler {
         const retryGate = this.preflightScope(retried, repoId, deferredHints);
         if (!retryGate) {
           this.counters.skips += 1;
-          return true;
+          return { dispatched: true, scope: gate.scope };
         }
         activeCredential = retried;
         outcome = await prepared.execute(retried.token);
@@ -1105,7 +1136,7 @@ export class PrPollScheduler {
         }
       }
     }
-    return true;
+    return { dispatched: true, scope: outcomeScope };
   }
 
   private includedTargets(batch: PrPollBatchPlan, query: IncludedBatchQuery): SchedulableTarget[] {
