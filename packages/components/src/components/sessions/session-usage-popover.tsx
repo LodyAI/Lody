@@ -137,7 +137,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     key: string;
     kind: 'five-hour' | 'weekly' | 'other';
     label: string;
-    remainingPercent: number;
+    usedPercent: number;
     tone: QuotaTone;
   }> = [];
   if (displayMode === 'desktop-strip' && showStripQuota && quotaSummary) {
@@ -146,7 +146,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         key: 'five-hour',
         kind: 'five-hour',
         label: t('sessions.usage.fiveHourShort', '5h'),
-        remainingPercent: quotaSummary.fiveHour.remainingPercent,
+        usedPercent: quotaSummary.fiveHour.usedPercent,
         tone: quotaSummary.fiveHour.tone,
       });
     }
@@ -155,7 +155,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         key: 'weekly',
         kind: 'weekly',
         label: t('sessions.usage.weekly', 'Weekly'),
-        remainingPercent: quotaSummary.weekly.remainingPercent,
+        usedPercent: quotaSummary.weekly.usedPercent,
         tone: quotaSummary.weekly.tone,
       });
     }
@@ -165,7 +165,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         key: 'fallback',
         kind: 'other',
         label: formatRateLimitWindowShortLabel(fallback.windowDurationSeconds),
-        remainingPercent: fallback.remainingPercent,
+        usedPercent: fallback.usedPercent,
         tone: fallback.tone,
       });
     }
@@ -182,7 +182,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     );
   }
   for (const pill of stripPills) {
-    stripSummaryParts.push(`${pill.label} ${Math.round(pill.remainingPercent)}%`);
+    stripSummaryParts.push(`${pill.label} ${Math.round(pill.usedPercent)}%`);
   }
   const triggerLabel = isContextCompacting
     ? t('sessions.usage.compactingContext', 'Compacting context')
@@ -246,7 +246,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                     data-usage-pill={pill.kind}
                     data-usage-tone={pill.tone}
                   >
-                    <QuotaRing percent={pill.remainingPercent} tone={pill.tone} size={13} />
+                    <QuotaRing percent={pill.usedPercent} tone={pill.tone} size={13} />
                     <span {...stylex.props(styles.stripPair)}>
                       <span {...stylex.props(styles.stripLabel)}>{pill.label}</span>
                       <span
@@ -256,7 +256,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                           pill.tone === 'critical' && styles.toneCritical
                         )}
                       >
-                        {Math.round(pill.remainingPercent)}%
+                        {Math.round(pill.usedPercent)}%
                       </span>
                     </span>
                   </span>

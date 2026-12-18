@@ -1441,7 +1441,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
                 const roleFiveHourSuffix =
                   isRoleExpanded && item.roleItem?.quotaSummary?.fiveHour
                     ? `· ${t('sessions.usage.fiveHourShort', '5h')} ${Math.round(
-                        item.roleItem.quotaSummary.fiveHour.remainingPercent
+                        item.roleItem.quotaSummary.fiveHour.usedPercent
                       )}%`
                     : null;
 
@@ -1479,7 +1479,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
                       ) : null}
                       {item.weeklyQuota ? (
                         <AgentWeeklyQuotaChip
-                          remainingPercent={item.weeklyQuota.remainingPercent}
+                          usedPercent={item.weeklyQuota.usedPercent}
                           tone={item.weeklyQuota.tone}
                           highlighted={isHighlighted}
                         />

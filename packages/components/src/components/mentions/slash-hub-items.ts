@@ -82,7 +82,7 @@ export type SlashHubMenuItem = {
   disabled?: boolean;
   unreadDot?: boolean;
   trailingText?: string;
-  weeklyQuota?: { remainingPercent: number; tone: QuotaTone };
+  weeklyQuota?: { usedPercent: number; tone: QuotaTone };
   hasChevron?: boolean;
   reserveCheckSlot?: boolean;
   onExecute?: () => void;
@@ -235,7 +235,7 @@ function buildRoleMenuItem(item: SlashHubRoleItem, controller: SlashHubControlle
     selected: activeRoleId === item.role.id && item.machineId === controller.currentMachineId,
     disabled: !item.selectable,
     weeklyQuota: weekly
-      ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
+      ? { usedPercent: weekly.usedPercent, tone: weekly.tone }
       : undefined,
     trailingText: !item.selectable ? '—' : undefined,
     isConfigMutation: true,
@@ -340,7 +340,7 @@ export function buildSlashHubRootItems({
       targetScope: controller.agent.locked ? undefined : 'agent',
       disabled: controller.agent.locked,
       weeklyQuota: weekly
-        ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
+        ? { usedPercent: weekly.usedPercent, tone: weekly.tone }
         : undefined,
       hasChevron: !controller.agent.locked,
     });
@@ -722,7 +722,7 @@ export function resolveSlashHubView({
         selected: opt.selected,
         reserveCheckSlot: hasAnyWeekly || opts.some((o) => o.selected),
         weeklyQuota: weekly
-          ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
+          ? { usedPercent: weekly.usedPercent, tone: weekly.tone }
           : undefined,
         isConfigMutation: true,
         agentOption: opt,
@@ -986,7 +986,7 @@ export function resolveSlashHubView({
       });
     }
     if (summary?.fiveHour) {
-      const pct = Math.round(summary.fiveHour.remainingPercent);
+      const pct = Math.round(summary.fiveHour.usedPercent);
       items.push({
         id: 'usage:five-hour',
         kind: 'option',
@@ -994,18 +994,18 @@ export function resolveSlashHubView({
           ? t('sessions.usage.fiveHourGemini', '5-hour Gemini')
           : t('sessions.usage.fiveHourLimit', '5-hour limit'),
         searchToken: '5h',
-        description: t('sessions.usage.remainingPercent', '{{percent}}% left', { percent: pct }),
+        description: t('sessions.usage.usedPercent', '{{percent}}% used', { percent: pct }),
         descriptionTone: summary.fiveHour.tone,
         icon: 'usage',
         weeklyQuota: {
-          remainingPercent: summary.fiveHour.remainingPercent,
+          usedPercent: summary.fiveHour.usedPercent,
           tone: summary.fiveHour.tone,
         },
         disabled: true,
       });
     }
     if (summary?.weekly) {
-      const pct = Math.round(summary.weekly.remainingPercent);
+      const pct = Math.round(summary.weekly.usedPercent);
       items.push({
         id: 'usage:weekly',
         kind: 'option',
@@ -1013,11 +1013,11 @@ export function resolveSlashHubView({
           ? t('sessions.usage.weeklyGemini', 'Weekly Gemini')
           : t('sessions.usage.weeklyLimit', 'Weekly limit'),
         searchToken: 'weekly',
-        description: t('sessions.usage.remainingPercent', '{{percent}}% left', { percent: pct }),
+        description: t('sessions.usage.usedPercent', '{{percent}}% used', { percent: pct }),
         descriptionTone: summary.weekly.tone,
         icon: 'usage',
         weeklyQuota: {
-          remainingPercent: summary.weekly.remainingPercent,
+          usedPercent: summary.weekly.usedPercent,
           tone: summary.weekly.tone,
         },
         disabled: true,
@@ -1263,7 +1263,7 @@ export function resolveSlashHubView({
           icon: 'agent',
           selected: opt.selected,
           weeklyQuota: weekly
-            ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
+            ? { usedPercent: weekly.usedPercent, tone: weekly.tone }
             : undefined,
           isConfigMutation: true,
           agentOption: opt,

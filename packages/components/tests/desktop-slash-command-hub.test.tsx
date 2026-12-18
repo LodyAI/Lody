@@ -465,7 +465,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
     expect(rows[0]?.getAttribute('aria-disabled')).toBeNull();
     expect(rows[1]?.getAttribute('aria-disabled')).toBe('true');
     expect(rows[0]?.textContent).toContain('CPU');
-    expect(rows[0]?.textContent).toContain('5h 64%');
+    expect(rows[0]?.textContent).toContain('5h 36%');
 
     await dispatchKey('Enter', { altKey: true });
     expect(onInsertAgentRoleMention).toHaveBeenCalledTimes(1);

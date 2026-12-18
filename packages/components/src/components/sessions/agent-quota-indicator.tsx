@@ -221,19 +221,19 @@ export function QuotaRing({
 }
 
 export function AgentWeeklyQuotaChip({
-  remainingPercent,
+  usedPercent,
   tone = 'normal',
   highlighted = false,
   ringSize = 14,
   xstyle,
 }: {
-  remainingPercent: number;
+  usedPercent: number;
   tone?: QuotaTone;
   highlighted?: boolean;
   ringSize?: number;
   xstyle?: stylex.StyleXStyles;
 }) {
-  const rounded = Math.round(Math.max(0, Math.min(100, remainingPercent)));
+  const rounded = Math.round(Math.max(0, Math.min(100, usedPercent)));
   return (
     <span
       data-quota-tone={tone}
@@ -246,7 +246,7 @@ export function AgentWeeklyQuotaChip({
       )}
     >
       <span {...stylex.props(styles.chipPct)}>{rounded}%</span>
-      <QuotaRing percent={remainingPercent} tone={tone} size={ringSize} />
+      <QuotaRing percent={usedPercent} tone={tone} size={ringSize} />
     </span>
   );
 }
@@ -334,7 +334,7 @@ export function AgentQuotaHoverCard({
       </div>
 
       {meters.map(({ key, label, window }) => {
-        const roundedRemaining = Math.round(window.remainingPercent);
+        const roundedUsed = Math.round(window.usedPercent);
         return (
           <div key={key} {...stylex.props(styles.meter)}>
             <div {...stylex.props(styles.meterRow)}>
@@ -346,8 +346,8 @@ export function AgentQuotaHoverCard({
                   window.tone === 'critical' && styles.toneCritical
                 )}
               >
-                {t('sessions.usage.remainingPercent', '{{percent}}% left', {
-                  percent: roundedRemaining,
+                {t('sessions.usage.usedPercent', '{{percent}}% used', {
+                  percent: roundedUsed,
                 })}
               </span>
             </div>
@@ -357,7 +357,7 @@ export function AgentQuotaHoverCard({
                   styles.fill,
                   window.tone === 'warning' && styles.fillWarning,
                   window.tone === 'critical' && styles.fillCritical,
-                  styles.fillWidth(`${roundedRemaining}%`)
+                  styles.fillWidth(`${roundedUsed}%`)
                 )}
               />
             </div>
@@ -394,15 +394,15 @@ export function formatUsageSummaryLine(
   const parts: string[] = [];
   if (summary.fiveHour) {
     parts.push(
-      t('slashHub.usage.fiveHourShort', '5-hour {{percent}}%', {
-        percent: Math.round(summary.fiveHour.remainingPercent),
+      t('slashHub.usage.fiveHourShort', '5-hour {{percent}}% used', {
+        percent: Math.round(summary.fiveHour.usedPercent),
       })
     );
   }
   if (summary.weekly) {
     parts.push(
-      t('slashHub.usage.weeklyShort', 'Weekly {{percent}}% left', {
-        percent: Math.round(summary.weekly.remainingPercent),
+      t('slashHub.usage.weeklyShort', 'Weekly {{percent}}% used', {
+        percent: Math.round(summary.weekly.usedPercent),
       })
     );
   }
@@ -415,8 +415,8 @@ export function formatUsageSummaryLine(
           ? t('sessions.usage.weekly', 'Weekly')
           : formatRateLimitWindowDurationLabel(first.windowDurationSeconds, t);
     parts.push(
-      `${duration} ${t('sessions.usage.remainingPercent', '{{percent}}% left', {
-        percent: Math.round(first.remainingPercent),
+      `${duration} ${t('sessions.usage.usedPercent', '{{percent}}% used', {
+        percent: Math.round(first.usedPercent),
       })}`
     );
   }

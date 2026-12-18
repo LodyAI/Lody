@@ -59,13 +59,13 @@ export type AgentQuotaSummary = {
   isGemini: boolean;
 };
 
-export const QUOTA_WARNING_REMAINING_PERCENT = 25;
-export const QUOTA_CRITICAL_REMAINING_PERCENT = 10;
+export const QUOTA_WARNING_USED_PERCENT = 75;
+export const QUOTA_CRITICAL_USED_PERCENT = 90;
 
-export function getQuotaRemainingTone(remainingPercent: number): QuotaTone {
-  if (!Number.isFinite(remainingPercent)) return 'normal';
-  if (remainingPercent < QUOTA_CRITICAL_REMAINING_PERCENT) return 'critical';
-  if (remainingPercent < QUOTA_WARNING_REMAINING_PERCENT) return 'warning';
+export function getQuotaUsedTone(usedPercent: number): QuotaTone {
+  if (!Number.isFinite(usedPercent)) return 'normal';
+  if (usedPercent > QUOTA_CRITICAL_USED_PERCENT) return 'critical';
+  if (usedPercent > QUOTA_WARNING_USED_PERCENT) return 'warning';
   return 'normal';
 }
 
@@ -321,7 +321,7 @@ export function resolveAgentQuotaSummary({
 
   const windows: QuotaWindowSummary[] = getAgentRateLimitWindows(entry.limits).map((window) => ({
     ...window,
-    tone: getQuotaRemainingTone(window.remainingPercent),
+    tone: getQuotaUsedTone(window.usedPercent),
   }));
   const isGemini = isGeminiRateLimitContext({ agentType, modelId, entry });
   const fiveHour = selectQuotaWindowByDuration(windows, FIVE_HOUR_WINDOW_SECONDS, isGemini);

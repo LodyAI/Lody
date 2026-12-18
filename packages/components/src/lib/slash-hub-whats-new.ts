@@ -33,7 +33,7 @@ export const SLASH_HUB_WHATS_NEW_ENTRIES: readonly SlashHubWhatsNewEntry[] = [
     defaultTitle: '5h & Weekly Quota Rings',
     descriptionKey: 'slashHub.whatsNew.items.liveQuota.desc',
     defaultDescription:
-      'See 5-hour and Weekly remaining quota right in the composer footer and hover any Agent for reset countdowns.',
+      'See 5-hour and Weekly quota usage right in the composer footer and hover any Agent for reset countdowns.',
     ctaScope: 'usage',
     ctaLabelKey: 'slashHub.whatsNew.items.liveQuota.cta',
     defaultCtaLabel: 'View Usage',
