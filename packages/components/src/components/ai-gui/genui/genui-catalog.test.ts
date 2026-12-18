@@ -256,9 +256,149 @@ describe('GenuiSurface JSX ergonomics and skill contract', () => {
         expect(program.diagnostics, `Compile diagnostics in ${file}:\n${block}`).toEqual([]);
         checkStaticTags(program.view, file);
         const html = renderToStaticMarkup(createElement(GenuiSurface, { code: block }));
-        expect(html, `Render diagnostic alert in ${file}:\n${block}`).not.toContain('role="alert"');
+        expect(html, `Render diagnostic alert in ${file}:\n${block}`).not.toContain(
+          'data-genui-error'
+        );
       }
     }
     expect(blockCount).toBeGreaterThan(0);
+  });
+});
+
+describe('Explanatory visual and layout primitives', () => {
+  it('renders Grid + Stat bento cards with column spans and clamped progress meters', () => {
+    const code = `<Grid cols={2} gap={12}>
+  <Stat label="E2E Journeys" value="20 / 20" tone="success" caption="PR report passing" />
+  <Stat label="Domain Coverage" value="8 / 8" caption="Defined areas" />
+  <Stat span={2} label="Release Gate" value="1 / 20" progress={25} max={20} progressTone="warning" caption="ACP only" />
+</Grid>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('grid-template-columns:repeat(2, minmax(0, 1fr))');
+    expect(html).toContain('grid-column:span 2');
+    expect(html).toContain('E2E Journeys');
+    expect(html).toContain('20 / 20');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow="20"');
+    expect(html).toContain('aria-valuemax="20"');
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it('renders BarChart with series legend, auto-scaled widths, and unit readouts', () => {
+    const code = `<BarChart
+  title="Capability Comparison"
+  subtitle="Source review"
+  series={[{ key: 'core', label: 'Core', tone: 'slate' }, { key: 'ui', label: 'Surface', tone: 'teal' }]}
+  items={[
+    { label: 'Execution', values: { core: 200, ui: 100 } },
+    { label: 'Plugins', values: [150, 50] },
+  ]}
+  unit="%"
+/>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Capability Comparison');
+    expect(html).toContain('Core');
+    expect(html).toContain('Surface');
+    expect(html).toContain('200%');
+    expect(html).toContain('100%');
+    expect(html).toContain('width:100%');
+    expect(html).toContain('width:50%');
+    expect(html).toContain('width:25%');
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it('renders Timeline columns, label/index ranges, milestones, and handles reversed ranges', () => {
+    const code = `<Timeline
+  title="GA Critical Path"
+  columns={['12/1', '12/2', '12/3', '12/4']}
+  rows={[
+    { label: 'Agent A', subtitle: 'Runtime', start: '12/1', end: '12/3', tone: 'slate', badge: '2d' },
+    { label: 'Reversed', start: 3, end: 1, tone: 'teal' },
+  ]}
+  milestones={[{ at: '12/4', label: 'GA', tone: 'teal' }]}
+  caption="Incremental integration."
+/>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('GA Critical Path');
+    expect(html).toContain('Agent A');
+    expect(html).toContain('Runtime');
+    expect(html).toContain('>2d<');
+    expect(html).toContain('>GA<');
+    expect(html).toContain('Incremental integration.');
+    // Tick 0 of 4 is at (0.5/4)*100 = 12.5%; tick 2 is at 62.5% -> width 50%.
+    expect(html).toContain('left:12.5%');
+    expect(html).toContain('width:50%');
+    // Reversed [3, 1] normalizes to [1, 3] -> left 37.5%, width 50%.
+    expect(html).toContain('left:37.5%');
+    // Milestone at tick 3 -> 87.5%.
+    expect(html).toContain('left:87.5%');
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it('renders Flow chains, parallel item lists, and labeled orthogonal Flow:Split branches', () => {
+    const code = `<Flow title="Failure Containment" gap={0}>
+  <Flow:Node width="auto" variant="subtle" title="Internal Failure" />
+  <Flow:Arrow variant="line" />
+  <Flow:Split labels={['No', 'Yes']}>
+    <Flow:Node variant="tinted" tone="success" title="Warning" subtitle="Continue run" />
+    <Flow:Node title="Scoped Failure" items={['Run failed', 'Session blocked']} />
+  </Flow:Split>
+  <Flow:Split from={1}>
+    <Flow:Node variant="outlined" title="Run Failed" />
+    <Flow:Node variant="tinted" tone="danger" title="Session Blocked" />
+  </Flow:Split>
+</Flow>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Failure Containment');
+    expect(html).toContain('Internal Failure');
+    expect(html).toContain('>No<');
+    expect(html).toContain('>Yes<');
+    expect(html).toContain('Continue run');
+    expect(html).toContain('Run failed');
+    expect(html).toContain('Session blocked');
+    expect(html).toContain('Run Failed');
+    expect(html).toContain('Session Blocked');
+    expect(html).not.toContain('data-genui-error');
+  });
+
+  it('renders Box, Code, Alert, Progress, Tabs, and non-wrapping illustrated Row cleanly', () => {
+    const code = `<Column gap={10}>
+  <Alert tone="warning" title="Heads up">Release check runs only 1 journey.</Alert>
+  <Box variant="outlined" tone="accent">
+    <Row wrap={false} gap={12} align="center">
+      <svg viewBox="0 0 24 24" width="24" height="24"><circle cx="12" cy="12" r="8" /></svg>
+      <Column flex={1} gap={4}>
+        <Row><Code>own_session</Code></Row>
+        <Text weight="medium" tabular>100 ms</Text>
+      </Column>
+    </Row>
+  </Box>
+  <Progress label="Sync" value={60} showValue tone="success" />
+  <Tabs>
+    <Tabs:Panel value="a" label="Alpha"><Text>Fast channel</Text></Tabs:Panel>
+    <Tabs:Panel value="b" label="Beta"><Text>Full gate</Text></Tabs:Panel>
+  </Tabs>
+</Column>`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code }));
+    expect(html).toContain('Heads up');
+    expect(html).toContain('flex-wrap:nowrap');
+    expect(html).toContain('<code');
+    expect(html).toContain('own_session');
+    expect(html).toContain('100 ms');
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('Alpha');
+    expect(html).toContain('Beta');
+    expect(html).toContain('Fast channel');
+  });
+
+  it('mounts partial Flow and Tabs surfaces while streaming without throwing', () => {
+    const partial = `<Flow title="Streaming Flow">
+  <Flow:Node title="Step 1" />
+  <Flow:Arrow />
+  <Flow:Node title="Step 2`;
+    const html = renderToStaticMarkup(createElement(GenuiSurface, { code: partial, streaming: true }));
+    expect(html).toContain('Streaming Flow');
+    expect(html).toContain('Step 1');
+    expect(html).not.toContain('Step 2');
+    expect(html).not.toContain('role="alert"');
   });
 });
