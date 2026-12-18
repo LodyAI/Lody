@@ -3640,6 +3640,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "Reintentar en {{seconds}}s",
   "sessions.systemNotices.chatFailed.retryNow": "Reintentar ahora",
   "sessions.systemNotices.chatFailed.retrying": "Reintentando…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "Verifica tu cuenta de Antigravity",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google requiere que verifiques la cuenta con la que iniciaste sesión en Antigravity. Completa la verificación de la cuenta en tu navegador y vuelve a intentarlo.",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "Detener reintento automático",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "Reanudando la conversación desde el historial del chat. Parte del contexto puede ser limitado.",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "Se omitió la salida de la terminal para ajustar el contexto.",

@@ -514,6 +514,51 @@ describe('Antigravity ACP v1 compatibility and sessionActivity boundary', () => 
     expect(legacy.updates[0]?.update.sessionUpdate).toBe('tool_call');
   });
 
+  it('turns the Antigravity verification banner into a code-only auth error', async () => {
+    const harness = createHarness();
+    await harness.client.startSession({} as never, '/synthetic/project');
+    mockState.prompt.mockImplementationOnce(async () => {
+      await emitToLiveClient(
+        makeNotification('agy-sess-1', {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '\n⚠ Verification Required\n' },
+          messageId: 'step-1',
+        })
+      );
+      return { stopReason: 'end_turn' };
+    });
+
+    await expect(
+      harness.client.prompt('agy-sess-1' as ACPSessionId, [{ type: 'text', text: 'hi' }])
+    ).rejects.toMatchObject({
+      name: 'AcpAuthenticationRequiredError',
+      code: -32000,
+      message: 'Verify your account to continue using Antigravity.',
+      data: { code: 'antigravity_verification_required' },
+    });
+    expect(harness.updates).toEqual([]);
+  });
+
+  it('leaves non-banner Antigravity warning-shaped model text as a normal answer', async () => {
+    const harness = createHarness();
+    await harness.client.startSession({} as never, '/synthetic/project');
+    mockState.prompt.mockImplementationOnce(async () => {
+      await emitToLiveClient(
+        makeNotification('agy-sess-1', {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '⚠ Verification Required is the label shown in the UI.' },
+          messageId: 'step-1',
+        })
+      );
+      return { stopReason: 'end_turn' };
+    });
+
+    await expect(
+      harness.client.prompt('agy-sess-1' as ACPSessionId, [{ type: 'text', text: 'hi' }])
+    ).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(harness.updates).toHaveLength(1);
+  });
+
   it('deduplicates unchanged tool_call_update steps, emits changed updates, and resets on clear', () => {
     const tracker = new V1AntigravityPlanTracker();
     const initial = tracker.translate(

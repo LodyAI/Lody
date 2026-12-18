@@ -2,7 +2,7 @@ import {
   isAcpStartupProcessFailure,
   isAcpTransportDisconnectMessage,
 } from '@/agent/acp-startup-monitor';
-import type { ChatFailedReason } from '@lody/shared';
+import type { ChatFailedCode, ChatFailedReason } from '@lody/shared';
 import { parseFailureResetAt } from '@lody/shared';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
 import {
@@ -191,6 +191,20 @@ const readStructuredCode = (error: unknown): string | undefined => {
   const parsed = parseACPError(error);
   const code = parsed ? getStringField(parsed.data, 'code') : undefined;
   return code?.toLowerCase();
+};
+
+/**
+ * Read a stable `ChatFailedCode` from structured ACP error data. The schema
+ * allowlist is applied here because provider error payloads are untrusted.
+ */
+export const getACPErrorFailureCode = (error: unknown): ChatFailedCode | undefined => {
+  for (const link of walkErrorChain(error)) {
+    const code = readStructuredCode(link);
+    if (code === 'git_executable_not_found' || code === 'antigravity_verification_required') {
+      return code;
+    }
+  }
+  return undefined;
 };
 
 const BILLING_EXHAUSTION_PATTERNS = [

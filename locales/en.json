@@ -3763,6 +3763,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "Retry in {{seconds}}s",
   "sessions.systemNotices.chatFailed.retryNow": "Retry now",
   "sessions.systemNotices.chatFailed.retrying": "Retrying…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "Verify your Antigravity account",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google requires you to verify the account signed in to Antigravity. Complete the account verification in your browser, then retry.",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "Stop auto-retry",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "Resuming conversation from chat history. Some context may be limited.",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "Terminal output was omitted to fit context.",

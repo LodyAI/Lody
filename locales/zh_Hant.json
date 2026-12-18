@@ -3872,6 +3872,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "{{seconds}} 秒後重試",
   "sessions.systemNotices.chatFailed.retryNow": "立即重試",
   "sessions.systemNotices.chatFailed.retrying": "正在重試…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "需要驗證你的 Antigravity 帳號",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google 要求驗證 Antigravity 目前登入的帳號。請在瀏覽器中完成帳號驗證後重試。",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "停止自動重試",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "正在從對話紀錄還原對話，部分上下文可能受限。",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "為配合上下文長度限制，已省略終端機輸出。",
