@@ -35,6 +35,7 @@ export type SurfaceFactory = (
       storage: import('@lody/plugin-sdk').PluginStorage;
       port: PluginCallPort;
       resolveMachine: (machineId: string) => ClientCatalogInstallation;
+      resolveMachineConfig?: (machineId: string) => ClientCatalogInstallation;
       useNavigation: () => ReturnType<typeof useWorkspaceNavigation>;
       useExecute: () => ReturnType<typeof usePluginCommandBindings>['execute'];
       useLodyCommand: ClientHostBindings['useLodyCommand'];
@@ -73,6 +74,14 @@ export function createWorkspacePluginRegistry(
           code: 'forbidden',
         });
       return owner.resolveMachine(entry.pluginId, machineId);
+    };
+    const resolveMachineConfig = (machineId: string) => {
+      signal.throwIfAborted();
+      if (!primary && machineId !== entry.dev.machineId)
+        throw Object.assign(Error('Target outside machine-bound contribution'), {
+          code: 'forbidden',
+        });
+      return owner.resolveMachine(entry.pluginId, machineId, { allowDisabled: true });
     };
     const port = routedPluginPort(entry.workspaceId, resolveMachine);
     const assets = createPluginAssets(entry.dev.manifest.assets ?? [], files, signal);
@@ -113,6 +122,7 @@ export function createWorkspacePluginRegistry(
         ),
         port,
         resolveMachine,
+        resolveMachineConfig,
         ...hooks,
         ...reads.bindings(
           signal,

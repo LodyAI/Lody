@@ -241,6 +241,13 @@ UniFFI.
   ⋯ with Replace image, Copy image, Reset width and Remove image. Replace uploads through the
   same prepare/upload pipeline and swaps the ref on the same node in one undo step, keeping
   `alt`, and keeping `displayWidth` only when the new aspect ratio is within 5 % of the old.
+- Convert to task (desktop/Web, mobile Web): the prompt holds the node and its subtree with
+  their to-dos, code fences and GFM tables; each image is the line `![alt](<node link>)`, the
+  node's https link when the workspace has one, else its `lody://today` link with `focus`. Only
+  when the prompt has images, one fixed note ends it naming `lody_today` `getImage` and
+  `lody today image get <link> --out <path>` (owner-approved agent text). The dialog shows the
+  included images as thumbnails with a count, and warns when the chosen machine cannot read a
+  local-only image held by another machine, offering to choose that machine; it never uploads.
 - Editing (desktop/Web): paste or drop of image files inserts into an empty current node or
   new sibling nodes.
   Typing ` ``` ` + Enter in an empty node, or a fenced paste, makes a code node; in a
@@ -346,7 +353,8 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
   `editImage {target, alt?, displayWidth?}` changes the image in place (same asset): an empty
   `alt` removes it, `displayWidth: null` goes back to auto, and a width write drops any
   `displayHeight`, as the editors do. At least one of the two is required.
-- `getImage {target, out?}` downloads the original to a file path and returns it. MCP also
+- `getImage {target, out?}` downloads the original to a file path and returns it. `target` takes
+  the node's https webUrl or its `lody://today` link, the forms read output and task prompts write. MCP also
   returns an inline image content block only when a copy scaled to a 1568 px long side
   encodes to ≤ 1 MB (larger inline images cost agents far more tokens than they help);
   otherwise only the path.

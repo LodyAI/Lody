@@ -9,15 +9,7 @@
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAtomValue, useSetAtom } from 'jotai';
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  type ReactNode,
-} from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
 import {
   getMachineFlockSorbetStore,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -64,7 +56,6 @@ import {
 import type { AuthenticationMethod } from './catalog';
 import { useHarnessDevices } from './machines';
 import {
-  harness,
   modelSelectorUsesProvider,
   type Credential,
   type CustomProvider,
@@ -659,13 +650,6 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     target,
   ]);
 
-  // Keep implicit (non-explicit profile) model picks aligned with what the
-  // active machine currently serves. No-op when nothing changed.
-  useEffect(() => {
-    if (sorbetState.status !== 'ready' && sorbetState.status !== 'mirrored') return;
-    harness.reconcileProfileModels(sorbetState.models.map((model) => model.selector));
-  }, [sorbetState.models, sorbetState.status]);
-
   const refreshCapabilitiesRef = useRef(refreshCapabilities);
   refreshCapabilitiesRef.current = refreshCapabilities;
   const publishedTargetRef = useRef(publishedTarget);
@@ -904,9 +888,6 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         // capability probe runs again — a stale method would offer sign-in to
         // an endpoint that no longer exists.
         if (deleted) {
-          // The Provider is gone for good, so its profile pick cannot become
-          // valid on another read; a disconnect keeps the pick for re-login.
-          harness.forgetProviderModels(providerId);
           await clearOrphanedProviderModels(providerId);
           await reprobe().catch(() => {});
         }

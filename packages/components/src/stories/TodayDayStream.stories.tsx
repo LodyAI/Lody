@@ -3,7 +3,7 @@ import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { LoroDoc } from 'loro-crdt';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ComponentProps } from 'react';
 import { useSetAtom } from 'jotai';
 import { CalendarDays, MoreHorizontal, Pin } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -19,6 +19,7 @@ import {
   openTodayOutline,
   createTodayAssetId,
   parseTodayPaste,
+  type MachineId,
   type TodayDate,
   type TodayImageRef,
 } from '@lody/shared';
@@ -37,6 +38,8 @@ import {
   TodayEditorController,
   type TodayCopyStatus,
 } from '@/components/today/editor/today-editor-controller';
+import { TodayConvertImages } from '@/components/today/today-convert-images';
+import type { TodayConvertDialogComponent } from '@/components/today/today-view';
 import { TodayDaySection } from '@/components/today/today-day-section';
 import { TodayOutlineSurface } from '@/components/today/today-view';
 import { createTodayPageStoreCache } from '@/providers/today-page-store-cache';
@@ -47,6 +50,7 @@ const LINKS_DAY = '2026-11-19' as TodayDate;
 const RICH_DAY = '2026-11-17' as TodayDate;
 const IMAGES_DAY = '2026-11-16' as TodayDate;
 const COPY_DAY = '2026-11-15' as TodayDate;
+const CONVERT_DAY = '2026-11-14' as TodayDate;
 /** Image-only nodes under "Gallery" on the copy day: two more than one copy inlines. */
 const COPY_GALLERY = 22;
 const STORY_WORKSPACE = 'ws';
@@ -105,6 +109,7 @@ const PAGES: Record<string, string> = {
   [getTodayDocId(USER, LINKS_DAY)]:
     'Read https://lody.ai/docs before the review, then reply on the thread.\n看这个https://www.notion.so/help/links-and-backlinks，链接样式参考它\n  Talk to watch\n    https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Post to quote\n    https://x.com/jack/status/20',
   [getTodayDocId(USER, IMAGES_DAY)]: 'Screens from the review',
+  [getTodayDocId(USER, CONVERT_DAY)]: 'Ship the chart',
   [getTodayDocId(USER, COPY_DAY)]: [
     '- Plan',
     '  - [ ] Ship copy',
@@ -180,6 +185,22 @@ function useDemoCache() {
                     children: [],
                   }))
                 );
+              }
+              if (docId === getTodayDocId(USER, CONVERT_DAY)) {
+                const [ship] = outline.getAllNodes();
+                const { hue: _a, ...chart } = STORY_IMAGES[0]!;
+                const { hue: _b, ...elsewhere } = STORY_IMAGES[2]!;
+                outline.setTodo([ship!.id], 'todo');
+                outline.insertFragments({ parentId: ship!.id, index: 0 }, [
+                  { text: 'retry(() => a < b)', block: { kind: 'code', lang: 'ts' }, children: [] },
+                  {
+                    text: '| Metric | p95 |\n| --- | ---: |\n| load | 42 ms |',
+                    block: { kind: 'table' },
+                    children: [],
+                  },
+                  { text: 'Before', image: { ...chart, alt: 'before' }, children: [] },
+                  { text: '', image: elsewhere, children: [] },
+                ]);
               }
               if (docId === getTodayDocId(USER, COPY_DAY)) {
                 const { hue: _hue, ...chart } = STORY_IMAGES[0]!;
@@ -268,7 +289,7 @@ function DayStream(props: {
       seedTodayImage(STORY_WORKSPACE, image, prepared.blob);
       return image;
     };
-    if (props.copyProbe) installCopyProbe(created);
+    if (props.copyProbe) installCopyProbe(created, props.dates[0]!);
     // The pictures exist before any row asks for them.
     let live = true;
     void seedStoryImages().then(() => {
@@ -310,7 +331,7 @@ function DayStream(props: {
         </TodayOutlineSurface>
         <TodayNodeActions
           pinned={props.placement !== undefined && props.placement !== 'page'}
-          ConvertDialog={() => null}
+          ConvertDialog={props.copyProbe ? ProbeConvertDialog : () => null}
         />
       </div>
     </TodayEditorContext.Provider>
@@ -351,6 +372,42 @@ export const CopyWithImages: StoryObj<typeof DayStream> = {
   args: { dates: [COPY_DAY], copyProbe: true },
 };
 
+/**
+ * "Convert to task" on a to-do with code, a table, a cloud image and one kept
+ * on another machine. The dialog here shows the prompt the real one is seeded
+ * with, and the real image strip with a machine picker.
+ */
+export const ConvertWithImages: StoryObj<typeof DayStream> = {
+  args: { dates: [CONVERT_DAY], copyProbe: true },
+};
+
+function ProbeConvertDialog(props: ComponentProps<TodayConvertDialogComponent>) {
+  const [machineId, setMachineId] = useState<MachineId>('this-mac' as MachineId);
+  if (!props.open) return null;
+  return (
+    <div role="dialog" aria-label="Convert to task" data-testid="today-convert-dialog">
+      <select
+        aria-label="Machine"
+        value={machineId}
+        onChange={(event) => setMachineId(event.target.value as MachineId)}
+      >
+        <option value="this-mac">This Mac</option>
+        <option value="other-mac">Other Mac</option>
+      </select>
+      <TodayConvertImages
+        images={props.images ?? []}
+        env={props.imageEnv ?? null}
+        machineId={machineId}
+        onUseMachine={setMachineId}
+      />
+      <pre data-testid="today-convert-prompt">{props.prompt}</pre>
+      <button type="button" onClick={() => props.onOpenChange(false)}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 type CopyProbe = {
   statuses: TodayCopyStatus[];
   /** Every asynchronous clipboard write and how it ended. */
@@ -374,7 +431,7 @@ declare global {
   }
 }
 
-function installCopyProbe(controller: TodayEditorController) {
+function installCopyProbe(controller: TodayEditorController, day: TodayDate) {
   const stores = new Map<TodayDate, TodayPageStore>();
   const register = controller.registerDay.bind(controller);
   controller.registerDay = (date, store) => {
@@ -400,7 +457,7 @@ function installCopyProbe(controller: TodayEditorController) {
         }));
     },
     select(texts) {
-      const store = stores.get(COPY_DAY)!;
+      const store = stores.get(day)!;
       const nodes = store.outline.getAllNodes();
       const images = nodes.filter((node) => !node.text && node.image);
       let image = 0;
@@ -410,7 +467,7 @@ function installCopyProbe(controller: TodayEditorController) {
       controller.selectBlocks(store, ids);
     },
     selectAll() {
-      const store = stores.get(COPY_DAY)!;
+      const store = stores.get(day)!;
       controller.selectBlocks(
         store,
         store.outline.getAllNodes().map((node) => node.id)

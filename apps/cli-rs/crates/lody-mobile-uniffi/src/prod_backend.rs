@@ -711,3 +711,90 @@ pub(crate) fn build_production_e2ee_engine(
         engine
     })
 }
+
+/// Shares the no-redirect, no-retry HTTP client with native Streams.
+pub(crate) struct NativeReadControl {
+    pub(crate) backend: Arc<MobileConvexControlBackend>,
+    pub(crate) http: Arc<crate::callbacks::MobileRpcHttp>,
+}
+
+#[async_trait]
+impl lody_client::streams_remote_rpc::plain_reads::PlainReadControl for NativeReadControl {
+    async fn session_access(&self, workspace: &WorkspaceId, user: &str) -> PortResult<Value> {
+        let inner = &self.backend.inner;
+        let url = inner.control_api_url.convex_rpc_url("query")?;
+        if !url.starts_with("https://") {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "insecure_session_directory",
+            ));
+        }
+        let url = &url;
+        with_convex_auth_retry(&inner.auth, |bearer| async move {
+            let jwt = bearer
+                .filter(|s| parse_jwt_sub(s).as_deref() == Some(user))
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "session_directory_account_mismatch",
+                    )
+                })?;
+            post_convex_rpc(
+                &self.http.0,
+                url,
+                "machines:listSessionAccess",
+                &serde_json::json!({"workspaceId":workspace.0}),
+                Some(&jwt),
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn issue_identity(
+        &self,
+        login: &str,
+        workspace: &WorkspaceId,
+        device: &str,
+        public_key: &str,
+    ) -> PortResult<zeroize::Zeroizing<Vec<u8>>> {
+        let failed = || {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "mobile_read_identity_unavailable",
+            )
+        };
+        let mut url = self.backend.inner.profile.auth_issuer_url()?.to_url()?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(failed());
+        }
+        url.set_path("/api/rpc/identity");
+        let mut response = self
+            .http
+            .0
+            .post(url.as_str())
+            .bearer_auth(login)
+            .json(&serde_json::json!({
+                "workspaceId":workspace.0,"callerDeviceId":device,"popPublicKey":public_key,
+            }))
+            .send()
+            .await
+            .map_err(|_| failed())?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(failed());
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
+            if bytes.len().saturating_add(chunk.len()) > 16384 {
+                return Err(failed());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}

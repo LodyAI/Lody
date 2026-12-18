@@ -612,6 +612,16 @@ fn map_client_event_kind(
 }
 
 fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileClientError {
+    // The native bridges may discard the error message. A stale page needs
+    // a fresh first request, whereas a generic conflict may indicate cancellation.
+    if matches!(
+        method,
+        "listDir" | "workspaceChanges" | "turnDiff" | "fileDiff" | "readFileChunk" | "readFile"
+    ) && err.code == lody_ports::ErrorCode::Conflict
+        && err.message == "stale"
+    {
+        return MobileClientError::new("stale", err.message);
+    }
     if err.code == lody_ports::ErrorCode::CapabilityUnavailable
         && !lody_mobile_projection::is_supported_method(method)
     {
@@ -1114,21 +1124,27 @@ impl MobileLodyClient {
                     cloud_rpc,
                     Arc::clone(&plan.at_rest_keys),
                 );
-                if !self.read_only_offline {
-                    let rpc_http = Arc::new(MobileRpcHttp::new(&plan.profile.network)?);
-                    host_bridge.attach_remote_rpc(Arc::new(StreamsRemoteMachineRpc::new(
-                        &lody_e2ee_engine,
-                        rpc_http,
-                    )))?;
-                }
-                let e2ee_engine: Arc<dyn ClientE2eeEngine> = lody_e2ee_engine;
-                let runtime = Arc::new(LodyClientRuntime::new(
+                let e2ee_engine: Arc<dyn ClientE2eeEngine> = lody_e2ee_engine.clone();
+                let mut runtime = LodyClientRuntime::new(
                     Arc::clone(&plan.repo_client),
                     backend,
                     host_bridge_dyn,
                     Arc::clone(&e2ee_engine),
                     Arc::clone(&self.clock),
-                ));
+                );
+                if !self.read_only_offline {
+                    let rpc_http = Arc::new(MobileRpcHttp::new(&plan.profile.network)?);
+                    host_bridge.attach_remote_rpc(Arc::new(StreamsRemoteMachineRpc::new(
+                        &lody_e2ee_engine,
+                        rpc_http.clone(),
+                    )))?;
+                    let control = prod_backend::NativeReadControl {
+                        backend: mobile_backend.clone(),
+                        http: rpc_http.clone(),
+                    };
+                    runtime = runtime.with_plain_session_reads(Arc::new(control), rpc_http);
+                }
+                let runtime = Arc::new(runtime);
                 runtime.set_workspace_read_only(self.workspace_read_only.load(Ordering::Acquire));
                 self.tokio_runtime
                     .block_on(runtime.start(ClientStartConfig {

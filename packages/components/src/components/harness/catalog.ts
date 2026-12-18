@@ -9,7 +9,7 @@ export type DeviceStatus = 'online' | 'idle' | 'offline';
 
 /**
  * The drawn machine row. `id` is the machine's `MachineId` — the harness
- * store keys selection and per-device overrides by it. `MachineViewMeta`
+ * store keys selection and setup progress by it. `MachineViewMeta`
  * carries no `arch`, so the drawn "System" fact is the OS label alone.
  */
 export interface Device {
@@ -115,9 +115,6 @@ export const AUTONOMY: { id: Autonomy; title: string; body: string; example: str
   },
 ];
 
-export type FsScope = 'workspace' | 'home' | 'full';
-export type Network = 'off' | 'allowlist' | 'on';
-
 export const GUARDED_ACTIONS: { id: string; label: string }[] = [
   { id: 'push', label: 'git push' },
   { id: 'delete', label: 'Delete files' },
@@ -126,10 +123,3 @@ export const GUARDED_ACTIONS: { id: string; label: string }[] = [
   { id: 'spend', label: 'Spend money' },
   { id: 'deploy', label: 'Deploy' },
 ];
-
-/**
- * The stored effort pick. The values an agent advertises are its own
- * (`minimal`..`max` on some, `low`..`ultra` on others), so this is any option
- * value — the classic ladder stays as the type's documentation.
- */
-export type Effort = string;

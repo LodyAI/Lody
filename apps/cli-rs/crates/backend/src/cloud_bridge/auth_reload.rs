@@ -2,7 +2,8 @@ use super::CloudCoordinator;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::StreamBackoff;
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
+    ConvexAsyncClient, LoroStreamsAuthToken, RegistrationCompatibility,
+    discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
@@ -245,32 +246,46 @@ impl CloudCoordinator {
             .lock()
             .remove(workspace_id);
         if let Some(snapshot) = self.code_collab_v3_streams_context(workspace_id) {
-            match convex
-                .register_machine(workspace_id, &self.ctx.machine_id, Some(&snapshot))
-                .await
-            {
-                Ok(()) => {
-                    if self.code_collab_v3_streams_context(workspace_id).as_ref() == Some(&snapshot)
-                    {
-                        self.registration
-                            .streams_read_contexts
-                            .lock()
-                            .insert(workspace_id.to_owned(), snapshot);
+            let mut candidate = snapshot.clone();
+            loop {
+                match convex
+                    .register_machine(workspace_id, &self.ctx.machine_id, Some(&candidate))
+                    .await
+                {
+                    Ok(()) => {
+                        if self.code_collab_v3_streams_context(workspace_id).as_ref()
+                            == Some(&snapshot)
+                        {
+                            self.registration
+                                .streams_read_contexts
+                                .lock()
+                                .insert(workspace_id.to_owned(), candidate);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    // Legacy workspaces have no descriptor and cannot register
+                    // either snapshot. Only an old validator may still accept reads.
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::UnclassifiedWorkspace) =>
+                    {
+                        break;
+                    }
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::OlderValidator) =>
+                    {
+                        if candidate
+                            .capabilities
+                            .code_collab_v3_streams_save
+                            .take()
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
-                // Convex may return a validation error as a failed mutation in
-                // HTTP 200. Try the old args once, never retry transport, auth
-                // or rate-limit failures here. A fallback cannot enable reads.
-                Err(err)
-                    if !err.disposition.is_auth_revoked()
-                        && err.source.is_none()
-                        && matches!(
-                            err.code,
-                            lody_ports::ErrorCode::InvalidInput
-                                | lody_ports::ErrorCode::UpstreamUnavailable
-                        ) => {}
-                Err(err) => return Err(err),
             }
         }
         convex

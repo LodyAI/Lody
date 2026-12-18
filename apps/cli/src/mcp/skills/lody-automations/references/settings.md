@@ -25,7 +25,7 @@ Exact defaults and limits are in `skill://lody-automations/references/commands.s
 | Setting                   | Behavior                                                                                                                                                                                                                             |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `recoverCapacity: true`   | Preserve interrupted native work after a structured quota failure or Codex model overload and attempt recovery when eligible. A reset time triggers a recheck, not assumed capacity. Model overload permits up to three attempts with increasing delays. Original conversation, release and permission boundaries still apply.   |
-| `compactWhenIdle: {...}`  | After a completed turn reaches `contextTokens`, schedule native compaction before the configured cache estimate expires, provided the same turn remains idle and the adapter supports `/compact`. New input invalidates maintenance. |
+| `compactWhenIdle: {...}`  | After a completed turn reaches `contextTokens`, schedule native compaction before the prompt cache expires, provided the same turn remains idle and the adapter supports `/compact`. Agents that report cache facts (Sorbet) supply the real deadline; otherwise the `cacheTtlMs` estimate applies. New input invalidates maintenance. |
 | `archiveAfterMerge: true` | Checks the currently linked PR on enablement, even if it already merged. Does not replay past events. Once the group settles, rechecks that the same PR is still linked and merged before archiving.                                 |
 | `autoDeliver: {...}`      | Auto delivery for this Session's current PR, explained below.                                                                                                                                                                        |
 
@@ -45,8 +45,9 @@ conversation and sidebar; Session Stop pauses it. Encrypted workspaces reject it
 because they do not observe pull requests.
 
 Times are milliseconds. `cacheTtlMs` is an operator estimate, not a detected Provider
-cache expiry or a guaranteed discount. `leadTimeMs` must be shorter than
-`cacheTtlMs`, including when using its default.
+cache expiry or a guaranteed discount; agents that publish cache facts (Sorbet reports the
+real deadline in its usage metadata) take precedence over the estimate. `leadTimeMs` must
+be shorter than `cacheTtlMs`, including when using its default.
 
 Disable a feature by setting it to `false`, including `compactWhenIdle: false`.
 Disabling prevents new submissions; inspect `activities` and cancel the returned

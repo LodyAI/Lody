@@ -468,5 +468,11 @@ describe('SessionUsagePopover', () => {
     expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
     expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly92%');
     expect(container.querySelector('[data-usage-pill="weekly"]')?.getAttribute('data-usage-tone')).toBe('critical');
+
+    const criticalPopover = document.body.querySelector('[aria-label="Usage"]');
+    expect(criticalPopover?.querySelector('[data-usage-tone="critical"]')).not.toBeNull();
+    expect(criticalPopover?.querySelector('[role="progressbar"]')?.getAttribute('aria-label')).toBe(
+      'Weekly: 92% used'
+    );
   });
 });

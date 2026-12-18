@@ -15,6 +15,8 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Do not create substitute SQLite, JSON, or in-memory implementations for Loro documents, Flock catalogs, or Roost session history; `crates/engine` (`RepoEngineClient` and its companion adapters in `LoroEngineHub`) now implements the official Rust `loro-repo-engine` / `flock-rs` / Roost integrations.
 - `SessionId` values are globally unique across workspaces; do not add extra path nesting, disambiguation queries, or tests assuming two workspaces share the same `SessionId`.
 
+Ordinary remote Code Collab saves require an explicit machine-owner write grant and encrypted save parameters. Never reuse a read decision for a save or send file contents in the public Session envelope.
+
 ## Engineering, code style, and testing rules
 
 - During this early implementation stage, keep designs direct and avoid obsessing over minor edge details or adding premature defensive code for rare scenarios that are unlikely to occur; let real issues surface early and address them when evidenced.

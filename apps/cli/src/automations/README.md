@@ -301,7 +301,10 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   seconds within the deadline for the first advertisement. An empty list or a
   skill named `compact` prevents automatic submission.
   New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
-  estimate, not provider cache evidence or a guaranteed discount.
+  estimate, not provider cache evidence or a guaranteed discount. Agents that
+  publish cache facts take precedence: Sorbet reports the real expiry deadline in
+  its usage metadata, and that deadline replaces the estimate for both the
+  schedule and the admission guard.
 
 Action deadlines remain in the accepted receipt across restart. A persisted action deadline writes
 a deduplicated `timer.due` fact when due; it does not create a second invocation or establish

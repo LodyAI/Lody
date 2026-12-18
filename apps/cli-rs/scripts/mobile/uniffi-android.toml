@@ -1,2 +1,4 @@
 [crates.lody_mobile_uniffi.bindings.kotlin]
+# Use the SDK-gated system cleaner and the JNA fallback on older Android devices.
+android_cleaner = true
 rename = { "MobileClientError.Failed.message" = "detail" }

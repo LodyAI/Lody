@@ -4,6 +4,7 @@ import { control, radius as uiRadius, space, text } from '@lody/ui/tokens/scales
 import { useCallback, useMemo, useState, type ReactElement, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
+import { formatAutoDeliveryDisabledReason } from '@/components/sessions/session-auto-delivery';
 import { toast } from '@/lib/toast';
 import {
   AlarmClock,
@@ -1058,17 +1059,7 @@ function ContextChipActions({
   const moreActionsLabel = t('sessions.moreActions', 'More actions');
 
   const autoDeliveryReason =
-    autoDelivery?.disabledReason === 'encrypted-workspace'
-      ? t(
-          'sessions.autoDelivery.encryptedUnavailable',
-          'Encrypted workspaces do not observe pull requests yet.'
-        )
-      : autoDelivery?.disabledReason === 'machine-unreachable'
-        ? t(
-            'sessions.autoDelivery.machineUnreachable',
-            'Connect to the machine running this conversation to change Auto delivery.'
-          )
-        : null;
+    formatAutoDeliveryDisabledReason(autoDelivery?.disabledReason, t) ?? null;
   const autoDeliveryUnavailable = Boolean(autoDelivery?.disabledReason);
   const autoDeliveryEndContent = autoDelivery ? (
     autoDelivery.active ? (

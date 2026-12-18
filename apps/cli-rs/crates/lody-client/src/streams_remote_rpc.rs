@@ -1,5 +1,6 @@
 //! Machine RPC over JSON Durable Streams. Repo's document transport cannot append
 //! JSON messages. Use the same engine, scoped grants and custody as its RepoClient.
+pub mod plain_reads;
 use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use crate::{ClientE2eeEngine, LoroE2eeRuntimeEngine, RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use aes_gcm::{
@@ -8,6 +9,11 @@ use aes_gcm::{
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use lody_core::e2ee::rpc_secret::{
+    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
+    E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES, e2ee_code_collab_v3_request_envelope_bytes,
+    is_code_collab_v3_e2ee_method,
+};
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
     encode_uri_component,
@@ -23,7 +29,8 @@ use loro_e2ee_core::{
     pq_sig::derive_device_p384_key,
     protocol::{epoch::custody::NodeDeviceKind, ledger::types::DeviceKind},
 };
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
     sync::{Arc, Weak},
@@ -40,6 +47,13 @@ pub const FEATURE_METHODS: &[&str] = &[
     "file/list-dir",
     "file/preview",
     "file/download-chunk",
+    "code-collab/list-dir",
+    "code-collab/open-diff-manifest",
+    "code-collab/read-blob",
+    "code-collab/v3-query",
+    "code-collab/v3-read",
+    "code-collab/v3-diff",
+    "code-collab/v3-diff-read",
     "code-collab/open-turn-diff",
     "code-collab/open-current-diff",
     "code-collab/open-all-changes-diff",
@@ -78,10 +92,10 @@ pub trait RpcStreamsHttp: Send + Sync {
     async fn ensure(&self, url: &str, token: &str) -> PortResult<()>;
     /// Capture the current response tail before submitting to a shared channel.
     async fn tail(&self, url: &str, token: &str) -> PortResult<String>;
-    /// Append exactly one JSON object.
-    async fn append(&self, url: &str, token: &str, body: &Value) -> PortResult<()>;
-    /// Long-poll from the previous opaque offset.
-    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<Value>)>;
+    /// Append exactly one pre-encoded application/json object without reserialization.
+    async fn append(&self, url: &str, token: &str, body: Vec<u8>) -> PortResult<()>;
+    /// Preserve the raw JSON batch so each response can be charged its actual wire size.
+    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<u8>)>;
 }
 
 /// Weak ownership breaks the engine -> host -> RPC -> engine cycle at shutdown.
@@ -126,6 +140,122 @@ struct Call<'a> {
     id: &'a str,
     params: Value,
     owner: Option<String>,
+}
+
+fn request_owner(method: &str, params: &mut Value) -> PortResult<Option<String>> {
+    if !method.starts_with("file/") && !method.starts_with("code-collab/") {
+        return Ok(None);
+    }
+    let hint = params
+        .as_object_mut()
+        .and_then(|p| p.remove("ownerSessionId"));
+    let valid = match method {
+        "code-collab/v3-query" => lody_ports::CodeCollabV3QueryRequest::deserialize(&*params)
+            .is_ok_and(|p| lody_ports::validate_v3_query_request_with_file(&p)),
+        "code-collab/v3-read" => lody_ports::CodeCollabV3ReadRequest::deserialize(&*params)
+            .is_ok_and(|p| lody_ports::validate_v3_read_request(&p)),
+        "code-collab/v3-diff" => lody_ports::parse_v3_diff_request(params).is_ok(),
+        "code-collab/v3-diff-read" => lody_ports::parse_v3_diff_read_request(params).is_ok(),
+        _ => true,
+    };
+    if !valid {
+        return Err(remote_error(Some("invalid_request")));
+    }
+    hint.as_ref()
+        .unwrap_or(&params["sessionId"])
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Some(s.to_owned()))
+        .ok_or_else(rejected)
+}
+
+fn request_part_count(method: &str, input_bytes: usize) -> PortResult<usize> {
+    let count = input_bytes.div_ceil(PAGE);
+    if !(1..=128).contains(&count)
+        || (is_code_collab_v3_e2ee_method(method)
+            && (count != 1
+                || e2ee_code_collab_v3_request_envelope_bytes(method.len(), input_bytes)
+                    .is_none_or(|size| size > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)))
+    {
+        return Err(remote_error(Some("e2ee_feature_size")));
+    }
+    Ok(count)
+}
+
+fn encode_envelope(envelope: &Value, v3: bool) -> PortResult<Vec<u8>> {
+    let body = serde_json::to_vec(envelope).map_err(|_| invalid())?;
+    if v3 && body.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES {
+        return Err(remote_error(Some("e2ee_feature_size")));
+    }
+    Ok(body)
+}
+
+// A device response stream multiplexes unrelated calls, including old large
+// messages. Retain only our single matching response, before decoding its frame.
+struct SingleResponse<'a>(&'a str);
+
+impl<'de> serde::de::Visitor<'de> for SingleResponse<'_> {
+    type Value = Vec<Value>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of RPC responses")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+
+        #[derive(Deserialize)]
+        struct Header<'a> {
+            #[serde(borrow)]
+            id: std::borrow::Cow<'a, str>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            id: String,
+            frame: String,
+        }
+
+        let mut selected = Vec::new();
+        while let Some(item) = seq.next_element::<&RawValue>()? {
+            let raw = item.get();
+            let header = serde_json::from_str::<Header>(raw).map_err(A::Error::custom)?;
+            if header.id != self.0 {
+                continue;
+            }
+            if raw.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES || !selected.is_empty() {
+                return Err(A::Error::custom("invalid v3 response envelope"));
+            }
+            let Envelope { id, frame } = serde_json::from_str(raw).map_err(A::Error::custom)?;
+            if !frame
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                return Err(A::Error::custom("invalid v3 response frame"));
+            }
+            selected.push(json!({"id":id, "frame":frame}));
+        }
+        Ok(selected)
+    }
+}
+
+fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<Value>> {
+    use serde::Deserializer;
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bad_batch = |_| remote_error(Some("rpc_invalid_batch"));
+    let Some(id) = v3_id else {
+        return serde_json::from_slice(bytes).map_err(bad_batch);
+    };
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let records = decoder
+        .deserialize_seq(SingleResponse(id))
+        .map_err(bad_batch)?;
+    decoder.end().map_err(bad_batch)?;
+    Ok(records)
 }
 
 impl StreamsRemoteMachineRpc {
@@ -227,7 +357,11 @@ impl StreamsRemoteMachineRpc {
                 now.saturating_add(self.deadline(call.method).as_millis().min(300_000) as u64);
             let frame = json!({"jsonrpc":"2.0","rpcVersion":"1","id":call.id,"method":call.method,
                 "workspaceId":ws.0,"machineId":call.mid.0,"replyTo":res,"params":params,"sentAt":now,"expiresAt":expires});
-            (format!("{}:rpc:req:{}", ws.0, call.mid.0), res, vec![frame])
+            (
+                format!("{}:rpc:req:{}", ws.0, call.mid.0),
+                res,
+                vec![encode_envelope(&frame, false)?],
+            )
         };
         let (req, res) = (stream(&req), stream(&res));
         self.http.ensure(&res, token).await?;
@@ -244,14 +378,15 @@ impl StreamsRemoteMachineRpc {
             if let Some(c) = &crypto {
                 c.recheck(&engine, ws).await?;
             }
-            self.http.append(&req, token, &frame).await?;
+            self.http.append(&req, token, frame).await?;
         }
         loop {
             let (next, batch) = self.http.read(&res, token, &offset).await?;
             if engine.workspace_security_mode(ws) != mode {
                 return Err(rejected());
             }
-            for reply in batch {
+            let v3_id = crypto.as_ref().filter(|c| c.v3).map(|c| c.id.as_str());
+            for reply in response_batch(&batch, v3_id)? {
                 let (responder, mut result) = if let Some(c) = crypto.as_mut() {
                     if reply["id"] != c.id {
                         continue;
@@ -355,23 +490,7 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
                 "expectedTurnId":target,"userId":params["userId"],"inputConfig":params["inputConfig"],
                 "timestamp":engine.clock.now_iso_utc()});
         }
-        let owner = if method.starts_with("file/") || method.starts_with("code-collab/") {
-            let owner = params
-                .as_object_mut()
-                .and_then(|p| p.remove("ownerSessionId"));
-            Some(
-                owner
-                    .as_ref()
-                    .unwrap_or(&params["sessionId"])
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(rejected)?
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
+        let owner = request_owner(method, &mut params)?;
         let call = Call {
             ws,
             mid,
@@ -381,7 +500,10 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
             owner,
         };
         let timeout = self.deadline(method);
-        tokio::time::timeout(timeout, Box::pin(self.send(call, intent.is_some())))
+        // An ordinary Streams v3 call needs a verified grant and proof signer. A
+        // missing intent or a stale capability hint cannot authorize that lane.
+        let encrypted_only = intent.is_some() || is_code_collab_v3_e2ee_method(method);
+        tokio::time::timeout(timeout, Box::pin(self.send(call, encrypted_only)))
             .await
             .map_err(|_| remote_error(Some("rpc_timeout")))?
     }
@@ -462,6 +584,7 @@ impl<'a> OwnerCipher<'a> {
 // protects individual secret fields upstream, never the outer Streams frame.
 const PAGE: usize = 256 * 1024;
 struct EncryptedCall {
+    v3: bool,
     id: String,
     genesis: [u8; 32],
     sender: [u8; 32],
@@ -482,7 +605,7 @@ impl EncryptedCall {
         call: &Call<'_>,
         genesis: &str,
         now: u64,
-    ) -> PortResult<(Self, Vec<Value>)> {
+    ) -> PortResult<(Self, Vec<Vec<u8>>)> {
         use lody_core::e2ee::rpc_secret::{
             E2eeFeatureTarget, E2eeRpcLane, e2ee_feature_target, e2ee_rpc_policy,
         };
@@ -678,9 +801,13 @@ impl EncryptedCall {
             )
             .map_err(|_| rejected())?;
             let digest: [u8; 32] = Sha256::digest(&frame).into();
-            let frames = vec![json!({"id": id, "frame": hex::encode(&frame)})];
+            let frames = vec![encode_envelope(
+                &json!({"id": id, "frame": hex::encode(&frame)}),
+                false,
+            )?];
             return Ok((
                 Self {
+                    v3: false,
                     id,
                     genesis,
                     sender,
@@ -722,10 +849,8 @@ impl EncryptedCall {
             serde_json::to_vec(&json!({"requestId":id,"request":request}))
                 .map_err(|_| invalid())?,
         );
-        let count = bytes.len().div_ceil(PAGE);
-        if count > 128 {
-            return Err(remote_error(Some("e2ee_feature_size")));
-        }
+        let v3 = is_code_collab_v3_e2ee_method(call.method);
+        let count = request_part_count(call.method, bytes.len())?;
         let expires = now.saturating_add(if policy.is_some_and(|p| p.lane == E2eeRpcLane::Read) {
             660_000
         } else {
@@ -759,10 +884,14 @@ impl EncryptedCall {
             .map_err(|_| rejected())?;
             digest.update((frame.len() as u32).to_be_bytes());
             digest.update(&frame);
-            frames.push(json!({"id":id,"frame":hex::encode(frame)}));
+            frames.push(encode_envelope(
+                &json!({"id":id,"frame":hex::encode(frame)}),
+                v3,
+            )?);
         }
         Ok((
             Self {
+                v3,
                 id,
                 genesis,
                 sender,
@@ -803,9 +932,14 @@ impl EncryptedCall {
     }
 
     fn open(&mut self, envelope: &Value) -> PortResult<Option<Value>> {
+        let limit = if self.v3 {
+            E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES
+        } else {
+            1024 * 1024
+        };
         let raw = envelope["frame"]
             .as_str()
-            .filter(|v| v.len() <= 2 * 1024 * 1024 && v.len() >= 286)
+            .filter(|v| v.len() <= 2 * limit && v.len() >= 286)
             .ok_or_else(invalid)?;
         let frame = hex::decode(raw).map_err(|_| invalid())?;
         let (plain, _) = content::open_content_v1(
@@ -885,7 +1019,9 @@ impl EncryptedCall {
         let seq = field(50)?;
         let count = field(58)?;
         let total = field(62)?;
-        if !(1..=16 * 1024 * 1024).contains(&total)
+        if self.v3
+            && (seq != 0 || count != 1 || total > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES)
+            || !(1..=16 * 1024 * 1024).contains(&total)
             || total.div_ceil(PAGE) != count
             || seq >= count
             || field(54)? != bytes.len() - 58
@@ -924,9 +1060,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_session_preserves_its_target_but_encrypts_for_the_parent() {
+        let mut manifest = json!({"ownerSessionId":"parent","sessionId":"child","limit":32});
+        let owner = request_owner("code-collab/open-diff-manifest", &mut manifest)
+            .unwrap()
+            .unwrap();
+        let cipher = OwnerCipher::new(&owner).unwrap();
+        let envelope = cipher.seal(&manifest).unwrap();
+        assert_eq!(envelope["ownerSessionId"], "parent");
+        assert_eq!(
+            cipher.open(&envelope).unwrap(),
+            json!({"sessionId":"child","limit":32})
+        );
+        assert!(OwnerCipher::new("child").unwrap().open(&envelope).is_err());
+
+        let mut diff = json!({"ownerSessionId":"parent","sessionId":"child","rootId":"main",
+            "hostInstance":"abcdef0123456789abcdef0123456789","capabilityGeneration":1,
+            "source":{"kind":"current"},"path":"src/lib.rs"});
+        assert_eq!(
+            request_owner("code-collab/v3-diff", &mut diff)
+                .unwrap()
+                .as_deref(),
+            Some("parent")
+        );
+        assert_eq!(diff["sessionId"], "child");
+        assert!(diff.get("ownerSessionId").is_none());
+        diff["deltaFrom"] = json!("unexpected");
+        assert!(request_owner("code-collab/v3-diff", &mut diff).is_err());
+    }
+
+    #[test]
+    fn mobile_v3_uses_one_bounded_envelope_on_a_shared_device_stream() {
+        let method = "code-collab/v3-diff-read";
+        let base = e2ee_code_collab_v3_request_envelope_bytes(method.len(), 0).unwrap();
+        let max_json = (E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES - base) / 2;
+        assert_eq!(request_part_count(method, max_json).unwrap(), 1);
+        assert!(request_part_count(method, max_json + 1).is_err());
+        assert!(request_part_count(method, PAGE + 1).is_err());
+        assert_eq!(
+            request_part_count("code-collab/read-blob", PAGE + 1).unwrap(),
+            2
+        );
+
+        let id = hex::encode([1; 16]);
+        let other = hex::encode([2; 16]);
+        let max = E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES;
+        let fitting_frame = "00".repeat(E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES);
+        let envelope = json!({"id": id, "frame": fitting_frame});
+        let raw = String::from_utf8(encode_envelope(&envelope, true).unwrap()).unwrap();
+        assert_eq!(raw.len(), max);
+        let oversized = json!({"id": id, "frame": format!("{fitting_frame}01")});
+        assert!(encode_envelope(&oversized, true).is_err());
+        assert!(encode_envelope(&oversized, false).is_ok());
+
+        let unrelated = json!({"id":other, "frame":"ff".repeat(max)});
+        let stream = format!("[{unrelated},{raw}]");
+        assert_eq!(
+            response_batch(stream.as_bytes(), Some(&id)).unwrap(),
+            vec![envelope]
+        );
+        let padded = raw.replacen('{', "{ ", 1);
+        let batch = format!("[{padded}]");
+        assert!(response_batch(batch.as_bytes(), Some(&id)).is_err());
+        assert!(response_batch(batch.as_bytes(), None).is_ok());
+        assert!(response_batch(format!("[{raw},{raw}]").as_bytes(), Some(&id)).is_err());
+    }
+
+    #[test]
     fn signed_response_must_bind_the_selected_machine_and_request() {
         let (signer, pk) = content::parse_p384_signing_key(&[7; 48]).unwrap();
         let mut call = EncryptedCall {
+            v3: true,
             id: hex::encode([5; 16]),
             genesis: [1; 32],
             sender: [2; 32],
@@ -980,6 +1184,7 @@ mod tests {
     fn direct_unpaged_dispatch_response_binds_session_turn_and_error_body() {
         let (signer, pk) = content::parse_p384_signing_key(&[8; 48]).unwrap();
         let mut call = EncryptedCall {
+            v3: false,
             id: hex::encode([9; 16]),
             genesis: [1; 32],
             sender: [2; 32],

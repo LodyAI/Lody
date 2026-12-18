@@ -98,7 +98,7 @@ with the full access description in its accessible name/title.
 | `session-goal-banner.tsx`, `session-goal-control.ts`                         | Goal actions reused by the goal chip                                                                 |
 | `session-plan-bar.tsx`, `session-tasklist-mapping.ts`                        | Plan/tasklist presentation                                                                           |
 | `scheduled-tasks-panel.tsx`                                                  | Scheduled task list reused by the schedule chip                                                      |
-| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
+| `session-usage-popover.tsx`, `agent-quota-indicator.tsx`                     | Context and subscription `% used` indicators ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
 | `pull-request-badge.tsx`, `pr-merge-button.tsx`, `pr-merge-method.ts`        | PR identity and merge split-button                                                                   |
 | `pr-tab-container.tsx`, `pr-tab-view.tsx`, `pr-tab-target.ts`                | PR side-panel tab and target resolution (any GitHub PR, session-isolated)                            |
 | `create-pr-prompt.ts`, `session-pr-prompts.ts`, `session-pr-agent-action.ts` | Agent prompts behind Create PR / Fix CI / Resolve Conflicts                                          |
@@ -203,7 +203,9 @@ MOV, and OGV. It consumes authorized bytes or resource URLs, pauses and releases
 the player when inactive, and preserves file actions on failure. Both
 conversation video attachments and the mobile project browser share this player.
 
-## Usage reset time
+## Usage display and reset time
+
+Quota windows, summary lines, and `% used` tone helpers live in `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows`, `formatUsageSummaryLine`, `formatQuotaResetRelativeTime`); see `AGENTS.md` for the binding Used % and threshold contract.
 
 Each reported reset time in `SessionUsagePopover` has an `ArrowLeftRight` button
 that toggles that row between relative time (the default) and a local date/time

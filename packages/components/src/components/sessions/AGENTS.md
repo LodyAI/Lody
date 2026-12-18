@@ -66,8 +66,8 @@ Read parent rules and linked context.
 - Every user management action uses `useSessionActions`; its shared guard checks current Repo metadata for every affected target before side effects, including contained/opened sessions.
 - `RenameSessionDialog` and `ParentConversationPickerHost` mount zero hooks or active-list
   subscriptions when closed (`target == null`). `RenameSessionDialog` keeps AI title
-  regeneration draft-only until explicit Save, treats unknown presence as non-offline,
-  and fences/cancels in-flight generation on edit, dismiss, or target switch.
+  regeneration draft-only until explicit Save, shares availability via `resolveSessionAiTitleAction`
+  (treating unknown presence as non-offline), and fences/cancels in-flight generation on edit, dismiss, or target switch.
   `ParentConversationPickerDialog` computes cycles over `allActiveSessionsAtom`, filters
   displayed candidates through `useVisibleSessionMetas` (never leaking private or read-only
   sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
@@ -83,6 +83,7 @@ Read parent rules and linked context.
 - Rendering changes mostly belong in `../ai-gui/view.tsx`; conversation `VList`
   is vertical-only; wide content owns its scroller.
 - Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
+- All quota surfaces (`SessionUsagePopover`, `AgentQuotaHoverCard`, Harness/Slash Hub rows) report unified `% used` copy, bar/ring fill, and strict `>` `QuotaTone` thresholds (`>75%` warning, `>90%` critical) via `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows` never fabricates missing windows), never mixed remaining/left phrasing.
 
 ## [Run config and Agent Roles](../../../../../.agents/docs/sessions-run-config.md)
 

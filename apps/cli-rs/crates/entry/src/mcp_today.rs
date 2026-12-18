@@ -33,7 +33,7 @@ pub(crate) fn today_tool_definition() -> Value {
     json!({
         "name": TODAY_TOOL_NAME,
         "title": "Read Lody Today notes",
-        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, table, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an inline image block when a copy scaled to 1568 px is at most 1 MB). A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
+        "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit; nodes carry kind, lang, table, image and webUrl), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image as a file, plus an inline image block when a copy scaled to 1568 px is at most 1 MB). An image appears in read output and in tasks made from Today as the line ![alt](link); getImage with target set to that link returns it. A node moved to another day is followed: a single-node reply (and read with under) adds moved: true and the current link; a reply for several refs adds movedRefs: [{ref, link}] for the refs that moved.",
         "annotations": { "readOnlyHint": true },
         "inputSchema": {
             "type": "object",

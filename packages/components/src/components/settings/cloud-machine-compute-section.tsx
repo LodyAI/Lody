@@ -11,6 +11,8 @@ import { AlertDialog } from '@/ui/dialog';
 import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-status';
 import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
+  canSleepCloudMachineDisplayState,
+  canWakeCloudMachineDisplayState,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineLastError,
   formatCloudMachineProvisionStage,
@@ -319,7 +321,8 @@ export function CloudMachineComputeSection({
                   {t('cloudMachines.retryCreation', 'Retry creation')}
                 </Button>
               ) : null}
-              {!isError && (displayState === 'asleep' || displayState === 'stopping') && onWake ? (
+              {canWakeCloudMachineDisplayState(displayState, cloudMachine.lifecycleState) &&
+              onWake ? (
                 <Button
                   type="button"
                   variant="secondary"
@@ -331,7 +334,8 @@ export function CloudMachineComputeSection({
                   {t('cloudMachines.compute.wakeAction', 'Wake')}
                 </Button>
               ) : null}
-              {!isError && (displayState === 'awake' || displayState === 'waking') && onSleep ? (
+              {canSleepCloudMachineDisplayState(displayState, cloudMachine.lifecycleState) &&
+              onSleep ? (
                 <Button
                   type="button"
                   variant="secondary"

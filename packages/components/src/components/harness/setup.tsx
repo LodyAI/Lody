@@ -4,7 +4,7 @@
  * where you are, how far the path has gone, and the one decision in front of
  * you.
  *
- * Setup always writes the shared profile; per-device tweaks live in settings.
+ * Setup writes the selected device's defaults.
  */
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -14,6 +14,8 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { ArrowLeft, ArrowRight, Minus, X } from 'lucide-react';
 
+import type { MachineId } from '@lody/shared';
+import { useScopedMcpDefaults } from '@/hooks/use-scoped-mcp-defaults';
 import { useWorkspaceMcpCatalog } from '@/hooks/use-workspace-mcp-catalog';
 
 import { AUTONOMY, providerRows } from './catalog';
@@ -230,9 +232,9 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                     ) : null}
                   </header>
                   {current.id === 'providers' ? <ProvidersPanel /> : null}
-                  {current.id === 'models' ? <ModelsPanel scope="profile" /> : null}
+                  {current.id === 'models' ? <ModelsPanel /> : null}
                   {current.id === 'plugins' ? <PluginsPanel /> : null}
-                  {current.id === 'permissions' ? <PermissionsPanel scope="profile" /> : null}
+                  {current.id === 'permissions' ? <PermissionsPanel /> : null}
                   {current.id === 'review' ? (
                     <Review
                       onEdit={go}
@@ -380,7 +382,7 @@ function useSetupChecks(): SetupCheck[] {
   const target = useSorbetTarget();
   const capabilities = useDeviceCapabilities();
   const { synced } = useWorkspaceMcpCatalog();
-  const defaults = useSessionDefaults('profile');
+  const defaults = useSessionDefaults();
   const modelReady =
     capabilities.models.length > 0 &&
     (!defaults.values.mainModel ||
@@ -444,9 +446,11 @@ function Review({
 }) {
   const { t } = useTranslation();
   const sorbet = useSorbetState();
+  const { device } = useActiveDevice();
   const capabilities = useDeviceCapabilities();
-  const defaults = useSessionDefaults('profile');
+  const defaults = useSessionDefaults();
   const { servers } = useWorkspaceMcpCatalog();
+  const mcpDefaults = useScopedMcpDefaults(servers, device ? (device.id as MachineId) : null);
   const checks = useSetupChecks();
   const [at, setAt] = useState(0);
 
@@ -482,7 +486,7 @@ function Review({
   const effort = capabilities.effortOption?.options.find(
     (option) => option.value === defaults.values.effort
   )?.name;
-  const attached = servers.filter((server) => server.enabledByDefault === true).length;
+  const attached = servers.filter((server) => mcpDefaults.isDefaultEnabled(server.id)).length;
   const failed = checks.filter((check) => !check.ok && !check.unknown).length;
   const unknown = checks.filter((check) => check.unknown === true).length;
   const done = at >= checks.length;

@@ -319,6 +319,7 @@ export const SorbetHostSettingsSchema = z
     sandboxMode: z.enum(['workspace-read', 'workspace-write', 'disabled']).optional(),
     permissionModeCeiling: z.enum(['ask', 'auto', 'full-access']).optional(),
     network: SorbetHostSettingsNetworkSchema.optional(),
+    defaultModel: SorbetHostSettingsModelRefSchema.optional(),
     approvalReviewer: SorbetHostSettingsModelRefSchema.optional(),
     defaultChildModel: SorbetHostSettingsModelRefSchema.optional(),
     harnessFeedback: z.object({ enabled: z.boolean() }).strict().optional(),
@@ -332,6 +333,7 @@ export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
  * child model follows the main model again). Reads never carry null.
  */
 export const SorbetHostSettingsUpdateSchema = SorbetHostSettingsSchema.extend({
+  defaultModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
   approvalReviewer: SorbetHostSettingsModelRefSchema.nullable().optional(),
   defaultChildModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
 }).strict();

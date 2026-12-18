@@ -315,8 +315,10 @@ struct ReplySink {
     clock: Arc<VirtualClock>,
     meta: Arc<NoopSyncPort>,
     registration: Mutex<Vec<Value>>,
-    legacy: AtomicBool,
+    snapshot_error: Mutex<Option<(StatusCode, Value)>>,
+    read_only: AtomicBool,
     authorization: Mutex<Vec<Value>>,
+    write_authorization: Mutex<Vec<Value>>,
     verdict: Mutex<(StatusCode, Value)>,
     raw_replies: Mutex<Vec<Vec<u8>>>,
     tx: watch::Sender<usize>,
@@ -338,8 +340,10 @@ async fn build_test_harness(
         clock: Arc::new(VirtualClock::new(1_800_000_000_000)),
         meta: Arc::new(NoopSyncPort::default()),
         registration: Mutex::new(Vec::new()),
-        legacy: AtomicBool::new(false),
+        snapshot_error: Mutex::new(None),
+        read_only: AtomicBool::new(false),
         authorization: Mutex::new(Vec::new()),
+        write_authorization: Mutex::new(Vec::new()),
         verdict: Mutex::new((StatusCode::FORBIDDEN, Value::Null)),
         raw_replies: Mutex::new(Vec::new()),
         tx,
@@ -347,13 +351,25 @@ async fn build_test_harness(
     let app = Router::new()
         .route("/api/mutation", post(|State(st): State<Arc<ReplySink>>, axum::Json(body): axum::Json<Value>| async move {
             st.registration.lock().push(body.clone());
-            if st.legacy.load(Ordering::SeqCst) && body["args"].get("codeCollabV3StreamsContext").is_some() {
-                return axum::Json(json!({"status":"error","errorMessage":"ArgumentValidationError: extra field codeCollabV3StreamsContext"}));
+            if st.read_only.load(Ordering::SeqCst) && body["args"]["codeCollabV3StreamsContext"]["capabilities"]["codeCollabV3StreamsSave"] == 1 {
+                return (StatusCode::OK, axum::Json(json!({"status":"error","errorMessage":"ArgumentValidationError: extra field codeCollabV3StreamsSave"})));
             }
-            axum::Json(json!({"status":"success","value":{"success":true,"existing":true,"sharedWithTeam":false}}))
+            if body["args"].get("codeCollabV3StreamsContext").is_some()
+                && let Some((status, reply)) = st.snapshot_error.lock().clone() {
+                return (status, axum::Json(reply));
+            }
+            (StatusCode::OK, axum::Json(json!({"status":"success","value":{"success":true,"existing":true,"sharedWithTeam":false}})))
         }))
         .route("/api/rpc/authorize-session-read", post(|State(st): State<Arc<ReplySink>>, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
             st.authorization.lock().push(body);
+            if headers.get("Authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok_test") {
+                return (StatusCode::UNAUTHORIZED, axum::Json(Value::Null));
+            }
+            let (status, result) = st.verdict.lock().clone();
+            (status, axum::Json(result))
+        }))
+        .route("/api/rpc/authorize-session-write", post(|State(st): State<Arc<ReplySink>>, headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+            st.write_authorization.lock().push(body);
             if headers.get("Authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok_test") {
                 return (StatusCode::UNAUTHORIZED, axum::Json(Value::Null));
             }
@@ -992,8 +1008,8 @@ async fn plain_streams_v3_enforces_ed25519_pop_replay_protection_list_allowlist_
         ["streams-pop:u_guest:dev_guest_1:gen-1"]
     );
 
-    // 6. Stale hostInstance with valid owner write PoP on v3-save returns context_mismatch with streams capabilities.
-    let (stale_save, stale_save_raw, response_cipher) = make_pop_request(
+    // 6. A read-only deployment must not disclose the current instance to writes.
+    let (stale_save, stale_save_raw, _) = make_pop_request(
         1_800_000_060_000,
         &cipher,
         &owner_sk,
@@ -1024,10 +1040,8 @@ async fn plain_streams_v3_enforces_ed25519_pop_replay_protection_list_allowlist_
         .await;
     rx.wait_for(|&n| n >= 8).await.unwrap();
     let reply8: Value = serde_json::from_slice(&sink.raw_replies.lock()[7]).unwrap();
-    let env8 = CodeCollabV2ContentEnvelope::deserialize(&reply8["result"]).unwrap();
-    let inner8 = response_cipher.open_envelope(&env8).unwrap();
-    assert_eq!(inner8["code"], "context_mismatch");
-    assert_eq!(inner8["hostInstance"], HOST_INSTANCE);
+    assert_eq!(reply8["error"]["code"], "permission_denied");
+    assert!(reply8.get("result").is_none());
 
     server.abort();
 }
@@ -1143,6 +1157,8 @@ struct MockBodyReadCodeCollabRpc {
     diff_read_calls: AtomicUsize,
     purged_principals: Mutex<Vec<String>>,
     revoke_during_diff_read: Option<Arc<AtomicBool>>,
+    staged: Mutex<Vec<String>>,
+    revoke_during_save: Mutex<Option<Arc<NoopSyncPort>>>,
 }
 
 impl CodeCollabRpcPort for MockBodyReadCodeCollabRpc {
@@ -1282,6 +1298,52 @@ impl CodeCollabRpcPort for MockBodyReadCodeCollabRpc {
                 limited_reason: None,
                 consistency: CodeCollabV3Consistency::Live,
             })),
+        }
+    }
+
+    fn v3_streams_save_ready(&self) -> bool {
+        true
+    }
+
+    fn v3_streams_save(
+        &self,
+        caller: &CodeCollabV3VerifiedStreamsCaller,
+        req: &CodeCollabV3SaveRequest,
+        budget: CodeCollabV3MessageBudget,
+        guard: &(dyn Fn() -> bool + Sync),
+    ) -> PortResult<lody_ports::CodeCollabV3SaveResponse> {
+        use lody_ports::{CodeCollabV3SavePutOk, CodeCollabV3SaveResponse};
+        assert_eq!(caller.scope, CodeCollabV3StreamsAuthKind::MachineWrite);
+        assert_eq!(caller.subject_user_id.0, "u_owner");
+        assert_eq!(caller.session_id, req.routing().0);
+        assert_eq!(
+            budget.encoding,
+            CodeCollabV3MessageEncoding::ContentEnvelopeAesGcmBase64Url
+        );
+        assert!(guard());
+        if let Some(meta) = self.revoke_during_save.lock().take() {
+            meta.archived.store(true, Ordering::SeqCst);
+        }
+        if !guard() {
+            return Ok(CodeCollabV3SaveResponse::error(
+                CodeCollabV3ErrorCode::PermissionDenied,
+            ));
+        }
+        match req {
+            CodeCollabV3SaveRequest::Put { index, data, .. } => {
+                self.staged.lock().push(data.clone());
+                Ok(CodeCollabV3SaveResponse::PutOk(CodeCollabV3SavePutOk {
+                    status: CodeCollabV3OkStatus::Ok,
+                    index: *index,
+                    accepted: true,
+                }))
+            }
+            CodeCollabV3SaveRequest::Status { .. } => Ok(CodeCollabV3SaveResponse::ok(
+                "new-version".to_string(),
+                format!("sha256:{}", hex::encode(Sha256::digest(b"ready"))),
+                5,
+            )),
+            _ => panic!("unexpected save"),
         }
     }
 
@@ -1489,6 +1551,8 @@ async fn plain_streams_v3_body_read_adapter_supports_query_file_read_diff_detail
         diff_read_calls: AtomicUsize::new(0),
         purged_principals: Mutex::new(Vec::new()),
         revoke_during_diff_read: None,
+        staged: Mutex::default(),
+        revoke_during_save: Mutex::default(),
     });
     let auth = Arc::new(MockStreamsAuth {
         guest_pubkey: guest_sk.verifying_key().to_bytes(),
@@ -1780,7 +1844,7 @@ async fn plain_streams_v3_body_read_adapter_supports_query_file_read_diff_detail
     assert_eq!(rpc.diff_read_calls.load(Ordering::SeqCst), 1);
 
     // 7. Save stays strictly disabled even with valid owner MachineWrite PoP.
-    let (save_req, save_raw, response_cipher) = make_pop_request(
+    let (save_req, save_raw, _) = make_pop_request(
         1_800_000_060_000,
         &cipher,
         &owner_sk,
@@ -1811,10 +1875,8 @@ async fn plain_streams_v3_body_read_adapter_supports_query_file_read_diff_detail
         .await;
     rx.wait_for(|&n| n >= 8).await.unwrap();
     let r8: Value = serde_json::from_slice(&sink.raw_replies.lock()[7]).unwrap();
-    let inner8 = response_cipher
-        .open_envelope(&CodeCollabV2ContentEnvelope::deserialize(&r8["result"]).unwrap())
-        .unwrap();
-    assert_eq!(inner8["code"], "unsupported_before_dispatch");
+    assert_eq!(r8["error"]["code"], "permission_denied");
+    assert!(r8.get("result").is_none());
 
     // 8. Revocation blocks delivery on v3-diff-read and purges ONLY the revoked principal.
     auth.revoked_guest.store(true, Ordering::SeqCst);
@@ -1855,17 +1917,123 @@ async fn plain_streams_v3_body_read_adapter_supports_query_file_read_diff_detail
 #[test]
 fn replay_window_survives_grant_reset_and_rejects_overflow() {
     let cache = CodeCollabV3StreamsAuthCache::default();
-    assert!(cache.claim_request_id("ws", "first", 20, 1));
+    assert!(cache.seen_proofs.claim_request_id("ws", "first", 20, 1));
     cache
         .seen_proofs
+        .0
         .lock()
         .extend((1..REPLAY_CACHE_MAX_ENTRIES).map(|i| (("ws".to_string(), i.to_string()), 30)));
-    assert!(!cache.claim_request_id("ws", "extra", 40, 2));
+    assert!(!cache.seen_proofs.claim_request_id("ws", "extra", 40, 2));
     cache.purge_workspace("ws");
-    assert!(!cache.claim_request_id("ws", "first", 20, 3));
-    assert!(!cache.claim_request_id("ws", "expired", 20, 20));
-    assert!(cache.claim_request_id("ws", "extra", 40, 20));
-    assert!(!cache.claim_request_id("ws", "1", 30, 21));
+    assert!(!cache.seen_proofs.claim_request_id("ws", "first", 20, 3));
+    assert!(!cache.seen_proofs.claim_request_id("ws", "expired", 20, 20));
+    assert!(cache.seen_proofs.claim_request_id("ws", "extra", 40, 20));
+    assert!(!cache.seen_proofs.claim_request_id("ws", "1", 30, 21));
+}
+
+#[tokio::test]
+async fn only_confirmed_legacy_workspaces_retry_registration_without_discovery() {
+    let auth = Arc::new(MockStreamsAuth {
+        guest_pubkey: [7; 32],
+        owner_pubkey: [9; 32],
+        verify_calls: AtomicUsize::new(0),
+        revoked_guest: AtomicBool::new(false),
+        last_intent_digest: Mutex::new(None),
+    });
+    let (coord, _link, sink, _rx, server) = build_test_harness(
+        Some(Arc::new(MockCodeCollabRpc::new(HOST_INSTANCE))),
+        Some(auth),
+        false,
+    )
+    .await;
+    let failed = StatusCode::from_u16(560).unwrap();
+    let legacy = json!({"status":"error","errorMessage":"Server Error","errorData":{"code":"workspace_mode_unclassified"}});
+    for (status, body, compatible) in [
+        (failed, legacy.clone(), true),
+        (StatusCode::OK, legacy.clone(), true),
+        (StatusCode::UNAUTHORIZED, legacy.clone(), false),
+        (StatusCode::FORBIDDEN, legacy.clone(), false),
+        (StatusCode::TOO_MANY_REQUESTS, legacy, false),
+        (
+            failed,
+            json!({"status":"error","errorData":{"code":"e2ee_control_only"}}),
+            false,
+        ),
+        (
+            failed,
+            json!({"status":"error","errorData":{"code":"workspace_mode_unsupported"}}),
+            false,
+        ),
+        (
+            failed,
+            json!({"status":"error","errorMessage":"Unauthorized"}),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            json!({"status":"error","errorMessage":"ownerChanged"}),
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"status":"error","errorMessage":"Unauthorized"}),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            json!({"status":"error","errorMessage":"workspace_mode_unclassified"}),
+            false,
+        ),
+        (
+            StatusCode::OK,
+            json!({"status":"error","errorMessage":"Server Error"}),
+            false,
+        ),
+    ] {
+        // Each case starts with a valid registration. Neither a refusal nor
+        // legacy success can leave discovery admitted for a previous session.
+        *sink.snapshot_error.lock() = None;
+        coord
+            .upsert_machine_registration_with_reload("ws_test")
+            .await
+            .unwrap();
+        assert!(
+            coord
+                .registration
+                .streams_read_contexts
+                .lock()
+                .contains_key("ws_test")
+        );
+        sink.registration.lock().clear();
+        *sink.snapshot_error.lock() = Some((status, body.clone()));
+        let result = coord
+            .upsert_machine_registration_with_reload("ws_test")
+            .await;
+        assert_eq!(result.is_ok(), compatible, "{status}: {body} {result:?}");
+        assert!(
+            !coord
+                .registration
+                .streams_read_contexts
+                .lock()
+                .contains_key("ws_test")
+        );
+        let requests = sink.registration.lock();
+        assert_eq!(requests.len(), if compatible { 2 } else { 1 });
+        assert!(
+            requests[0]["args"]
+                .get("codeCollabV3StreamsContext")
+                .is_some()
+        );
+        if compatible {
+            let mut without_snapshot = requests[0].clone();
+            without_snapshot["args"]
+                .as_object_mut()
+                .unwrap()
+                .remove("codeCollabV3StreamsContext");
+            assert_eq!(requests[1], without_snapshot);
+        }
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -1873,9 +2041,10 @@ async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_
     let rpc = Arc::new(MockCodeCollabRpc::new(HOST_INSTANCE));
     let (mut coord, link, sink, _rx, server) =
         build_test_harness(Some(rpc.clone()), None, false).await;
-    let verifier = cloud_read_verifier(
+    let verifier = cloud_verifier(
         Arc::new(parking_lot::RwLock::new(coord.current_convex())),
         Arc::clone(&coord.auth_revoked),
+        false,
     )
     .unwrap();
     Arc::get_mut(&mut coord)
@@ -1949,7 +2118,10 @@ async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_
 
     query("unregistered").await;
     assert_eq!(response("unregistered")["code"], "permission_denied");
-    sink.legacy.store(true, Ordering::SeqCst);
+    *sink.snapshot_error.lock() = Some((
+        StatusCode::OK,
+        json!({"status":"error","errorMessage":"ArgumentValidationError: extra field codeCollabV3StreamsContext"}),
+    ));
     coord
         .upsert_machine_registration_with_reload("ws_test")
         .await
@@ -1969,7 +2141,7 @@ async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_
     query("legacy").await;
     assert_eq!(response("legacy")["code"], "permission_denied");
 
-    sink.legacy.store(false, Ordering::SeqCst);
+    *sink.snapshot_error.lock() = None;
     coord
         .upsert_machine_registration_with_reload("ws_test")
         .await
@@ -2094,5 +2266,218 @@ async fn cloud_reads_require_registered_context_and_coalesce_until_the_absolute_
     query("skew-end").await;
     assert_eq!(response("skew-end")["code"], "permission_denied");
     assert_eq!(sink.authorization.lock().len(), 46);
+    server.abort();
+}
+
+#[test]
+fn signed_save_opens_the_ts_ciphertext_only_for_the_given_request_and_machine() {
+    // Generated by the TypeScript sender with a fixed nonce. Test encryption
+    // separately from validation of the synthetic save ID.
+    let sealed = json!({
+        "sessionId": "s",
+        "nonce": "AwMDAwMDAwMDAwMD",
+        "ciphertext": "KW6xQ3_dL7is6SCMLw3VuZcaGGZQ4qFyT-aoekDB78LdsF3xVRETzW6oUwW4QrCPIA00cfJ7AJ4kbFTEPD67GuZolYDZE4HKix98vXNTNdyJmK1dLVA1igunVZHhWbla1H4LABuLjWcSpWmn85NsupiOlJl6sOhV4TLc3zxSTHVjUymEs_Dv7P2e_Tj5u4kFO5cWObuHoiyIblfxGbyAHKk",
+    });
+    assert_eq!(
+        open_sealed_save(sealed.clone(), &[7; 32], "request1"),
+        Some(json!({
+            "hostInstance":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "capabilityGeneration":1,"sessionId":"s","rootId":"main","op":"status","saveId":"test-save-1"
+        }))
+    );
+    assert!(open_sealed_save(sealed.clone(), &[7; 32], "request2").is_none());
+    assert!(open_sealed_save(sealed.clone(), &[8; 32], "request1").is_none());
+    let mut swapped = sealed;
+    swapped["sessionId"] = json!("another");
+    assert!(open_sealed_save(swapped, &[7; 32], "request1").is_none());
+}
+
+fn seal_test_save(id: &str, params: &Value) -> Value {
+    let mut nonce = [0; 12];
+    getrandom::fill(&mut nonce).unwrap();
+    let encrypted = save_cipher(&TEST_REPLY_KEY, id)
+        .unwrap()
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &serde_json::to_vec(params).unwrap(),
+                aad: b"code-collab/v3-save",
+            },
+        )
+        .unwrap();
+    json!({"sessionId":params["sessionId"],"nonce":URL_SAFE_NO_PAD.encode(nonce),
+        "ciphertext":URL_SAFE_NO_PAD.encode(encrypted)})
+}
+
+#[tokio::test]
+async fn cloud_saves_require_a_separate_owner_verdict_and_an_execution_claim_on_every_block() {
+    use CodeCollabV3StreamsAuthKind::{MachineWrite, SessionRead};
+    let rpc = Arc::new(MockBodyReadCodeCollabRpc {
+        host_instance: HOST_INSTANCE.into(),
+        capabilities: CodeCollabV3Capabilities::streams_read_only(),
+        last_budget: Mutex::default(),
+        last_caller: Mutex::default(),
+        read_calls: AtomicUsize::default(),
+        diff_read_calls: AtomicUsize::default(),
+        purged_principals: Mutex::default(),
+        revoke_during_diff_read: None,
+        staged: Mutex::default(),
+        revoke_during_save: Mutex::default(),
+    });
+    let (mut coord, link, sink, _rx, server) =
+        build_test_harness(Some(rpc.clone()), None, false).await;
+    let verifier = cloud_verifier(
+        Arc::new(parking_lot::RwLock::new(coord.current_convex())),
+        Arc::clone(&coord.auth_revoked),
+        true,
+    )
+    .unwrap();
+    Arc::get_mut(&mut coord)
+        .unwrap()
+        .ctx
+        .code_collab_streams_auth = Some(verifier);
+    sink.read_only.store(true, Ordering::SeqCst);
+    coord
+        .upsert_machine_registration_with_reload("ws_test")
+        .await
+        .unwrap();
+    assert_eq!(
+        sink.registration.lock()[0]["args"]["codeCollabV3StreamsContext"]["capabilities"]["codeCollabV3StreamsSave"],
+        1,
+    );
+
+    let key = SigningKey::from_bytes(&[88; 32]);
+    let public_key = URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes());
+    let token = format!(
+        "rpc-identity-v1.{}.mac",
+        URL_SAFE_NO_PAD.encode(json!({"popPublicKey":public_key}).to_string())
+    );
+    let cipher = OwnerEnvelopeCipher::new("owner-1").unwrap();
+    let reply = "ws_test:rpc:res:client-1";
+    assert_eq!(sink.registration.lock().len(), 2);
+    let accepted =
+        sink.registration.lock()[1]["args"]["codeCollabV3StreamsContext"]["capabilities"].clone();
+    assert_eq!(accepted["codeCollabV3StreamsFiles"], 1);
+    assert!(accepted.get("codeCollabV3StreamsSave").is_none());
+    let mut verdict = json!({"allowed":true,"subjectUserId":"u_owner","callerDeviceId":"dev",
+        "authGeneration":"generation","popPublicKey":public_key,
+        "replyKey":URL_SAFE_NO_PAD.encode(TEST_REPLY_KEY),"expiresAt":1_800_000_030_000u64});
+    *sink.verdict.lock() = (StatusCode::OK, verdict.clone());
+    let cache = Arc::new(CodeCollabV3StreamsAuthCache::default());
+    let call =
+        async |cache: &Arc<CodeCollabV3StreamsAuthCache>, id: &str, method: &str, kind, params| {
+            let (req, size, response_cipher) = make_pop_request(
+                1_800_000_090_000,
+                &cipher,
+                &key,
+                id,
+                method,
+                kind,
+                "dev",
+                "generation",
+                &token,
+                reply,
+                params,
+            );
+            assert!(size <= CODE_COLLAB_V3_MAX_MESSAGE_BYTES);
+            coord
+                .handle_code_collab_v3_streams_request(&link, cache, req, size, reply.into())
+                .await;
+            let raw = sink.raw_replies.lock().pop().expect("terminal reply");
+            let outer: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(outer["id"], id);
+            if let Some(error) = outer.get("error") {
+                return error.clone();
+            }
+            let envelope = CodeCollabV2ContentEnvelope::deserialize(&outer["result"]).unwrap();
+            assert!(cipher.open_envelope(&envelope).is_none());
+            response_cipher.open_envelope(&envelope).unwrap()
+        };
+    let method = "code-collab/v3-save";
+    let save = async |id: &str, params: &Value| {
+        call(&cache, id, method, MachineWrite, seal_test_save(id, params)).await
+    };
+    let query = json!({"sessionId":"sess-1","rootId":"main","hostInstance":HOST_INSTANCE,
+        "capabilityGeneration":1,"kind":"dir","path":""});
+    let draft = vec![65; 65_536];
+    let data = base64::engine::general_purpose::STANDARD.encode(&draft);
+    let put = json!({"sessionId":"sess-1","rootId":"main","hostInstance":HOST_INSTANCE,
+        "capabilityGeneration":1,"op":"put","saveId":HOST_INSTANCE,
+        "blockDigest":format!("sha256:{}",hex::encode(Sha256::digest(&draft))),
+        "data":data,"index":0,"uploadId":"u"});
+    let status = json!({"sessionId":"sess-1","rootId":"main","hostInstance":HOST_INSTANCE,
+        "capabilityGeneration":1,"op":"status","saveId":HOST_INSTANCE});
+    assert_eq!(
+        call(&cache, "read", "code-collab/v3-query", SessionRead, query).await["status"],
+        "ok"
+    );
+    assert_eq!(
+        call(
+            &cache,
+            "wrong-kind",
+            method,
+            SessionRead,
+            seal_test_save("wrong-kind", &put)
+        )
+        .await["code"],
+        "permission_denied"
+    );
+    assert_eq!(
+        save("read-only-backend", &put).await["code"],
+        "permission_denied"
+    );
+    assert!(sink.write_authorization.lock().is_empty());
+    sink.read_only.store(false, Ordering::SeqCst);
+    coord
+        .upsert_machine_registration_with_reload("ws_test")
+        .await
+        .unwrap();
+    // A read-only verdict (without grantedAccess) cannot authorize a save
+    // even if the same device has already been granted read access.
+    assert_eq!(save("no-access", &put).await["code"], "permission_denied");
+    verdict["grantedAccess"] = json!("machine-write-pop-v1");
+    verdict["subjectUserId"] = json!("guest");
+    *sink.verdict.lock() = (StatusCode::OK, verdict.clone());
+    assert_eq!(save("wrong-owner", &put).await["code"], "permission_denied");
+    assert!(rpc.staged.lock().is_empty());
+    verdict["subjectUserId"] = json!("u_owner");
+    *sink.verdict.lock() = (StatusCode::OK, verdict);
+    assert_eq!(
+        call(&cache, "unsealed", method, MachineWrite, put.clone()).await["code"],
+        "permission_denied"
+    );
+    let mut previous = status.clone();
+    previous["hostInstance"] = json!(STALE_HOST_INSTANCE);
+    let mismatch = save("old", &previous).await;
+    assert_eq!(mismatch["code"], "context_mismatch");
+    assert_eq!(mismatch["capabilities"]["codeCollabV3StreamsSave"], 1);
+    assert_eq!(save("block", &put).await["accepted"], true);
+    assert_eq!(save("receipt", &status).await["version"], "new-version");
+    assert_eq!(sink.write_authorization.lock().len(), 3);
+    assert_eq!(sink.authorization.lock().len(), 1);
+    assert_eq!(
+        sink.write_authorization.lock()[2],
+        sink.authorization.lock()[0]
+    );
+    // A fresh receiver may have to re-fetch a grant, but it must not
+    // re-execute the same request ID, even with a fresh, valid signature.
+    let reconnected = Arc::new(CodeCollabV3StreamsAuthCache::default());
+    assert_eq!(
+        call(
+            &reconnected,
+            "block",
+            method,
+            MachineWrite,
+            seal_test_save("block", &put)
+        )
+        .await["code"],
+        "permission_denied"
+    );
+    *rpc.revoke_during_save.lock() = Some(sink.meta.clone());
+    assert_eq!(save("revoked", &put).await["code"], "permission_denied");
+    sink.meta.archived.store(false, Ordering::SeqCst);
+    sink.clock.advance_ms(30_000);
+    assert_eq!(save("expired", &put).await["code"], "permission_denied");
+    assert_eq!(*rpc.staged.lock(), vec![data]);
     server.abort();
 }

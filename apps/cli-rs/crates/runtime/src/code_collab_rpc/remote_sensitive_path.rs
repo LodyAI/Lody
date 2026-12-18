@@ -178,6 +178,11 @@ fn is_sensitive_relative_segments(rel_segs: &[String]) -> bool {
     if rel_segs.is_empty() {
         return false;
     }
+    if rel_segs.iter().any(|name| {
+        name.starts_with(".lody-v3-save-") || name.starts_with("code-collab-v3-save-ledger.sqlite")
+    }) {
+        return true;
+    }
     if UNIVERSAL_SENSITIVE_SUBPATHS
         .iter()
         .any(|rule| starts_with_segments(rel_segs, rule))

@@ -7,6 +7,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
 
 ## Invariants
 
+- [Streams v3 saves](README.md#ordinary-streams-v3-saves) require Files and Save capabilities, verified machine write authority and separately encrypted requests.
+
 - `./e2ee-client` is the shared Node-free implementation. Its effectful immutable
   original store retains/readbacks before success; whole response batches are
   atomic. `./e2ee-native` only supplies the SQLite adapter. Keep finite local

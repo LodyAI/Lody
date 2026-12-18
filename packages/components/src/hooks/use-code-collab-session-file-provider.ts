@@ -741,9 +741,7 @@ export function useCodeCollabSessionFileProvider(
     (activeHandshake.status === 'idle' || activeHandshake.status === 'checking');
   const v3Plane: CodeCollabV3Plane =
     activeHandshake.status === 'settled' ? activeHandshake.v3Plane : 'local';
-  const streamsReadOnly = v3Plane === 'streams';
-  const role = streamsReadOnly ? 'read' : (options.requestedRole ?? 'write');
-  const sourceState = resolveCodeCollabSessionFileProviderSourceState(role);
+  const ordinaryStreams = v3Plane === 'streams';
   const v3Context = activeHandshake.status === 'settled' ? activeHandshake.context : null;
   const v3CapCarrier = v3Context ? { protocolCapabilities: v3Context.capabilities } : null;
   const v3BrowseReady = Boolean(
@@ -786,12 +784,17 @@ export function useCodeCollabSessionFileProvider(
         runtime?.requestLocalCodeCollabV3DiffRead)
   );
   const v3SaveReady = Boolean(
-    v3Plane === 'local' &&
     v3CapCarrier &&
     v3FilesReady &&
-    machineSupportsCodeCollabV3LocalSave(v3CapCarrier) &&
-    runtime?.requestLocalCodeCollabV3Save
+    (v3Plane === 'local'
+      ? machineSupportsCodeCollabV3LocalSave(v3CapCarrier) && runtime?.requestLocalCodeCollabV3Save
+      : ordinaryStreams &&
+        (options.requestedRole === 'write' || options.requestedRole === 'host') &&
+        machineSupportsCodeCollabV3Feature(v3CapCarrier, 'streams', 'save') &&
+        runtime?.requestCodeCollabV3Save)
   );
+  const role = ordinaryStreams && !v3SaveReady ? 'read' : (options.requestedRole ?? 'write');
+  const sourceState = resolveCodeCollabSessionFileProviderSourceState(role);
   const v3Ready = v3BrowseReady || v3DiffListReady || v3FilesReady || v3DiffReady || v3SaveReady;
 
   const needsFileIndexForBrowse =
@@ -809,6 +812,7 @@ export function useCodeCollabSessionFileProvider(
     readonly runtime: typeof runtime;
     readonly plane: CodeCollabV3Plane;
     readonly client: CodeCollabV3ContextClient;
+    readonly streamsSave: boolean;
   } | null>(null);
   if (
     runtime &&
@@ -816,12 +820,14 @@ export function useCodeCollabSessionFileProvider(
     supportsV3ContextProbe &&
     (v3ClientRef.current?.key !== handshakeKey ||
       v3ClientRef.current.runtime !== runtime ||
+      v3ClientRef.current.streamsSave !== (ordinaryStreams && v3SaveReady) ||
       v3ClientRef.current.plane !== v3Plane)
   ) {
     v3ClientRef.current = {
       key: handshakeKey,
       runtime,
       plane: v3Plane,
+      streamsSave: ordinaryStreams && v3SaveReady,
       client: new CodeCollabV3ContextClient({
         plane: v3Plane,
         sessionId,
@@ -847,6 +853,22 @@ export function useCodeCollabSessionFileProvider(
                   (await runtime.requestCodeCollabV3Diff?.(v3Plane, machineId, params, {
                     ownerSessionId,
                   })) ?? null,
+                save:
+                  ordinaryStreams && v3SaveReady
+                    ? async (params) => {
+                        if (streamsAccess?.getEpoch(machineId) !== streamsEpoch)
+                          return { status: 'error', code: 'permission_denied' };
+                        const result = await runtime.requestCodeCollabV3Save?.(
+                          'streams',
+                          machineId,
+                          params,
+                          { ownerSessionId }
+                        );
+                        return streamsAccess?.getEpoch(machineId) === streamsEpoch
+                          ? (result ?? null)
+                          : { status: 'error', code: 'permission_denied' };
+                      }
+                    : undefined,
                 diffRead: runtime.requestCodeCollabV3DiffRead
                   ? async (params) =>
                       (await runtime.requestCodeCollabV3DiffRead?.(v3Plane, machineId, params, {
@@ -970,7 +992,7 @@ export function useCodeCollabSessionFileProvider(
 
   const rpcRuntime = useMemo<CodeCollabSessionFileProviderRuntime | undefined>(() => {
     if (options.enabled === false || !runtime || !machineId) return undefined;
-    const requestedByUserId = streamsReadOnly ? undefined : options.requestedByUserId?.trim();
+    const requestedByUserId = ordinaryStreams ? undefined : options.requestedByUserId?.trim();
     const at = (path: string) => {
       const request = toSessionFileRequestPath(path, mounts);
       return request.rootId === undefined
@@ -982,7 +1004,7 @@ export function useCodeCollabSessionFileProvider(
     const activateDiffIndex = async () => {
       // Index publication is an existing writer action, separate from pure blob reads.
       // Repeated diff activity renews its ten-minute watch without scanning per file.
-      if (role === 'read' || Date.now() < nextIndexActivation) return;
+      if (ordinaryStreams || role === 'read' || Date.now() < nextIndexActivation) return;
       if (!indexActivation) {
         nextIndexActivation = Date.now() + 5_000;
         indexActivation = (async () => {
@@ -1276,7 +1298,7 @@ export function useCodeCollabSessionFileProvider(
     v2RpcListsReady,
     options.enabled,
     options.requestedByUserId,
-    streamsReadOnly,
+    ordinaryStreams,
     role,
     ownerSessionId,
     runtime,

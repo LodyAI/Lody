@@ -603,6 +603,8 @@ export class CodeCollabV3ContextClient {
       return { status: 'error', code: 'invalid_request' };
     }
     const raw = await this.transport.save(params);
+    if (this.plane === 'streams' && sentEpoch !== this.contextEpoch)
+      return { status: 'error', code: 'permission_denied' };
     if (isAbortError(signal)) return null;
     if (!raw) return null;
     const parsed = safeParseCodeCollabV3SaveResponseForRequest(params, raw);

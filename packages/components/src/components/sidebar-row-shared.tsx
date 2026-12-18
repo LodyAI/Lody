@@ -82,7 +82,12 @@ const GROUP_HOVER = ':is(:where(.group):hover *)';
 const GROUP_OPEN = ':is(:where(.group)[data-menu-open] *)';
 
 const rowParts = stylex.create({
-  sectionEnd: { display: 'flex', flexShrink: 0, alignItems: 'center', marginRight: themeSpace[2] },
+  // The trailing edge lines up with the rows' trailing columns: rows center
+  // their end icons in a 20px column whose center sits 19px in from the header's
+  // right edge (9px padding+border + half a column). An action control (the
+  // filter trigger) is a 24px box, so it needs 7px of margin to center its
+  // glyph on that axis — 8px would push it 1px right of the rows' icons.
+  sectionEnd: { display: 'flex', flexShrink: 0, alignItems: 'center', marginRight: '7px' },
   sectionEndAction: { gap: themeSpace[1] },
   sectionEndMark: { marginRight: '9px' },
   sectionMenu: {
@@ -1562,12 +1567,15 @@ export function SidebarRowEndSlot({
       {hasRest ? (
         // A status mark centres in one 20px column, the same column the revealed
         // actions and a folded group's mark centre their 14px icons in, so it
-        // lines up with both instead of sitting 3px right of them.
+        // lines up with both instead of sitting 3px right of them. The shortcut
+        // pill is wider than the column; it must still centre on the same axis
+        // (overflowing evenly left into the title gap and right into the row's
+        // padding), not hang off the row's right edge.
         <span
           className={cn(
             stylex.props(
               rowParts.rest,
-              showStatus && rowParts.restStatus,
+              (showStatus || shortcut) && rowParts.restStatus,
               showActions && rowParts.restFade
             ).className,
             showActions && fadeClassName
