@@ -62,7 +62,41 @@ const TEST_PATTERNS = Object.freeze([
   '**/stories/**',
 ]);
 
-const RUNTIME_MARKDOWN_GLOBS = Object.freeze(['packages/code-review-helper/prompts/**']);
+const RUNTIME_MARKDOWN_RULES = Object.freeze([
+  { glob: 'packages/code-review-helper/prompts/**', packages: ['@lody/code-review-helper'] },
+  { glob: 'apps/cli/src/mcp/skills/**', packages: ['lody'] },
+]);
+
+// Strict allowlist for merge_group docs-only fast path: only pure non-runtime
+// documentation markdown and word-budget metadata validated by `pnpm run docs check`.
+// Explicitly excludes code/models under `specs/**` or `.agents/**`, `.github/*.yml`,
+// package `docs/*.md` checked by unit tests, and all runtime markdown.
+export const MERGE_GROUP_DOCS_ONLY_GLOBS = Object.freeze([
+  'README.md',
+  'README.zh-CN.md',
+  'CONTRIBUTING.md',
+  'DEV.md',
+  'LICENSE',
+  'SECURITY.md',
+  'THIRD_PARTY_NOTICES.md',
+  'AGENTS.md',
+  'CLAUDE.md',
+  '**/AGENTS.md',
+  '**/CLAUDE.md',
+  '**/README.md',
+  '**/README.*.md',
+  '**/CHANGELOG.md',
+  'specs/**/*.md',
+  '.agents/**/*.md',
+  'scripts/docs/agents-budgets.json',
+  '.github/AGENTS.md',
+  '.github/CLAUDE.md',
+  '.github/PULL_REQUEST_TEMPLATE.md',
+  '.github/ISSUE_TEMPLATE/**/*.md',
+  '.github/codex-review.md',
+  '.github/workflow-security.md',
+  '.github/client-releases.md',
+]);
 
 const SKIPPABLE_GLOBS = Object.freeze([
   'specs/**',
@@ -403,8 +437,10 @@ export function classifyPath(filePath, workspace) {
     const pkg = longestPackage(path, workspace);
     return pkg ? { kind: 'test', packages: [pkg.name] } : { kind: 'unknown' };
   }
-  if (matchesAnyGlob(path, RUNTIME_MARKDOWN_GLOBS)) {
-    return { kind: 'source', packages: ['@lody/code-review-helper'] };
+  for (const rule of RUNTIME_MARKDOWN_RULES) {
+    if (matchGlob(path, rule.glob)) {
+      return { kind: 'source', packages: rule.packages };
+    }
   }
   const extra = extraMapClassification(path);
   if (extra) return extra;
@@ -517,7 +553,7 @@ export function selectCiScope(input) {
     }
     for (const filePath of changedFiles) {
       const classified = classifyPath(filePath, input.workspace);
-      if (classified.kind !== 'skippable') {
+      if (classified.kind !== 'skippable' || !matchesAnyGlob(filePath, MERGE_GROUP_DOCS_ONLY_GLOBS)) {
         return fullScope({ ...meta, reason: `merge_group:${filePath}` });
       }
     }

@@ -5,12 +5,14 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'apps/cli-rs/**'
+      - 'apps/cli/src/mcp/skills/**'
       - '.github/workflows/rust-lody-rs.yml'
   push:
     branches:
       - main
     paths:
       - 'apps/cli-rs/**'
+      - 'apps/cli/src/mcp/skills/**'
       - '.github/workflows/rust-lody-rs.yml'
   workflow_dispatch:
 
