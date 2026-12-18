@@ -190,7 +190,7 @@ Here's the incoming URL and our AASA snippet:
 {
   "applinks": {
     "details": [{
-      "appIDs": ["9K4M2X8P1Q.com.io.relay.ios"],
+      "appIDs": ["9K4M2X8P1Q.io.relay.ios"],
       "components": [
         { "/": "/w/*/t/*", "?": { "comment": "?*" } },
         { "/": "/w/*/t/*" }
@@ -209,7 +209,7 @@ URL: \`https://app.relay.io/w/eng-infra/t/thr_9912?comment=msg_441&from=email\``
       {
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
-        user: 'actually, on `relay-web` we actually support both `?comment=msg_441` and `#comment-msg_441` anchors in notification emails. Should iOS parse the fragment fallback too so older emails don’t break?',
+        user: 'actually, on `relay-web` we already support both `?comment=msg_441` and `#comment-msg_441` anchors in notification emails. Should iOS parse the fragment fallback too so older emails don’t break?',
         reply: [
           'Yes, parsing the fragment keeps older notification links working with zero server change:',
           '',
@@ -329,7 +329,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
 }
 \`\`\``,
         reply: [
-          'There are a pair of bugs fixes in `src/workers/push-dispatcher.ts`:',
+          'There are two small fixes in `src/workers/push-dispatcher.ts`:',
           '',
           '1. Set `apns-collapse-id` to `thread:${threadId}` so APNs replaces unviewed banners on the lock screen for the same thread.',
           '2. Buffer `reply.created` notifications in a short 2.5-second Redis debounce window keyed by `push:debounce:${userId}:${threadId}` before dispatching, while letting `mention.created` bypass the debounce immediately.',
@@ -424,7 +424,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
         reply: [
           '`InboxRepository.markAllRead()` updates the main app’s SQLite file, but never writes the updated summary to the shared App Group container or notifies `WidgetCenter`.',
           '',
-          'Write a compact `WidgetInboxSnapshot` JSON into `FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.io.relay.ios")` whenever unread counts change, and call `WidgetCenter.shared.reloadTimelines(ofKind: "RelayInboxWidget")` debounced to at most once every 2 seconds.',
+          'Write a compact `WidgetInboxSnapshot` JSON into `FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.io.relay.ios")` whenever unread counts change, and call `WidgetCenter.shared.reloadTimelines(ofKind: "RelayInboxWidget")` debounced to at most once every 2 seconds.',
         ].join('\n'),
       },
       {
@@ -432,7 +432,7 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
         authorName: 'Tessa Lindqvist',
         user: 'Also, when `relay-ios` receives a background push while suspended, can the notification extension update the widget snapshot too?',
         reply: [
-          'Yep, both `UNNotificationServiceExtension` and the main app share the `group.com.io.relay.ios` container, and `WidgetCenter.shared.reloadAllTimelines()` is safe to call from the extension as long as you write the snapshot file atomically with `.atomic` before calling `reloadTimelines`.',
+          'Yep, both `UNNotificationServiceExtension` and the main app share the `group.io.relay.ios` container, and `WidgetCenter.shared.reloadAllTimelines()` is safe to call from the extension as long as you write the snapshot file atomically with `.atomic` before calling `reloadTimelines`.',
         ].join('\n'),
       },
     ],
@@ -503,8 +503,8 @@ Here's one of the raw jobs hitting \`src/workers/push-dispatcher.ts\`:
           'You can trigger it in LLDB during an Xcode debug run:',
           '',
           '```lldb',
-          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.io.relay.ios.bg-sync"]',
-          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"com.io.relay.ios.bg-sync"]',
+          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"io.relay.ios.bg-sync"]',
+          'e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"io.relay.ios.bg-sync"]',
           '```',
           '',
           'Added a unit test in `BackgroundSyncTests.swift` that injects a cancelled `Task` and asserts `syncCursor` remains untouched when `AuthSession` is empty.',

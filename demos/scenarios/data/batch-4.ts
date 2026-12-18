@@ -28,7 +28,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         reply: [
           "It's the alphabetical split. `src/billing/*.integration.test.ts` sorts right into the second quartile of your file list, so shard 2 gets almost every heavy Postgres test while the other shards run unit specs.",
           '',
-          'Looking closely, a few things stand out ways to break that cluster up without rewriting tests:',
+          'There are two clean ways to break that cluster up without rewriting tests:',
           '1. Split unit and integration into separate matrix jobs so Vitest shards each pool evenly.',
           '2. Or feed Vitest a timing-balanced file list from your JUnit XML artifacts using LPT bin packing.',
           '',
@@ -832,7 +832,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
           '```',
         ].join('\n'),
         reply: [
-          'Found a couple of problems fixes in `.devcontainer/docker-compose.yml` and `devcontainer.json`:',
+          'Two quick fixes in `.devcontainer/docker-compose.yml` and `devcontainer.json`:',
           '',
           '1. Remap the host-exposed Postgres port to `54329:5432` (internal container network still uses `postgres:5432`, so `DATABASE_URL` inside the devcontainer does not change).',
           '2. Mount `node_modules` and `.pnpm-store` as named Docker volumes instead of macOS VirtioFS bind mounts so file-heavy installs and Vitest resolution stay inside Linux ext4.',
@@ -941,7 +941,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
       {
         authorId: 'local:owen-kowalski',
         authorName: 'Owen Kowalski',
-        user: 'Tried importing `sgr-0a1b...` and `plan` says `1 to import, 0 to destroy`, wait, why did it still show `~ ingress` changing on `aws_security_group.api_eks`?',
+        user: 'Tried importing `sgr-0f8c...` and `plan` says `1 to import, 0 to destroy`, wait, why did it still show `~ ingress` changing on `aws_security_group.api_eks`?',
         reply: [
           'Because the inline `ingress` block was removed from HCL in the same plan, Terraform schedules an `UpdateSecurityGroup` call on `aws_security_group.api_eks` to revoke the inline rule, and on AWS, inline and standalone rules share the same underlying `sgr-` rule ID.',
           '',
@@ -1022,7 +1022,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         authorName: 'Owen Kowalski',
         user: "Our `relay-export-worker` EKS pods (`resources.limits.memory: 2Gi`) keep hitting `CrashLoopBackOff` with `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` whenever two PDF exports run concurrently. V8 heap snapshots look under 600 MB, so why's the pod cgroup hitting 2 Gi?",
         reply: [
-          'Mainly two areas to fix stack up inside a `2Gi` EKS pod cgroup:',
+          'Two separate memory consumers stack up inside a `2Gi` EKS pod cgroup:',
           '',
           '1. **Chromium child processes**: Headless Chromium spawns separate renderer + GPU/utility processes per tab, each eating 250–450 MB of native/off-heap RSS that never shows up in V8 heap snapshots.',
           '2. **Node default heap + `/dev/shm` tmpfs**: Without `--max-old-space-size`, Node 22 lets V8 grow close to ~1.4–1.5 GB before aggressive GC, and any `emptyDir: { medium: Memory }` volume mounted at `/dev/shm` counts directly against the pod’s `2Gi` cgroup memory limit.',
@@ -1079,7 +1079,7 @@ export const BATCH_4_SESSIONS: DemoSessionSpec[] = [
         reply: [
           'Existing authenticated TCP connections in Postgres stay alive until they close or reconnect, at which point the revoked username fails with `28P01` (`password authentication failed`). The bigger risk is when Vault Agent writes new creds to `/vault/secrets/db.env` at `max_ttl`, and a freshly opened pool connection (after an idle timeout or network blip) still reads the cached startup credentials from `process.env.DATABASE_URL`.',
           '',
-          'A couple of issues here keep that seamless:',
+          'Two settings keep that seamless:',
           '1. Set `max_lifetime` on your pool (e.g., `1800` seconds / 30 minutes) shorter than `default_ttl` so connections recycle cleanly instead of sitting open past revocation.',
           '2. Have the pool factory read fresh credentials from `/vault/secrets/db-creds.json` on new connection creation (or reload on `SIGHUP`/file watch via Vault Agent `template.exec`) rather than baking `DATABASE_URL` once at boot.',
         ].join('\n'),

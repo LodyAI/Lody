@@ -14,7 +14,7 @@ export const BATCH_1_SESSIONS: DemoSessionSpec[] = [
         authorId: 'local:hannah-cho',
         authorName: 'Hannah Cho',
         user: "When I'm typing a thread reply and hit Cmd+K then Escape in Safari, focus disappears to `document.body` instead of going back to the composer. Also Tab leaks out to the sidebar behind the palette.",
-        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/threads/ReplyComposer.tsx\`. There are a pair of bugs are happening together:
+        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/threads/ReplyComposer.tsx\`. A pair of bugs are interacting here:
 
 1. The Radix dialog closes synchronously on \`Escape\`, and Safari drops focus to \`body\` before the composer ref tries to reclaim it.
 2. \`CommandPalette\` has an \`onKeyDownCapture\` handler that calls \`e.stopPropagation()\` on \`Tab\` to cycle filter pills, which bypasses the dialog focus trap.
@@ -139,7 +139,7 @@ ReplyComposer: 1.8ms
   MentionPopover: 29.4ms (props changed: filters, onSelect)
     TeammateRow x48: 0.5ms each
   ToolbarFormatting: 4.1ms (context changed: ComposerContext)`,
-        reply: `Looking closely, a few things stand out culprits in that trace:
+        reply: `Two culprits stand out in that trace:
 
 1. \`ComposerContext.Provider\` in \`src/components/composer/ComposerContext.tsx\` passes an inline \`{ draft, setDraft, attachments }\` object, so every keystroke re-renders \`ToolbarFormatting\` even though it only reads \`formatSelection\`.
 2. \`MentionPopover\` filters all 48 teammates synchronously on every keystroke instead of deferring the query.

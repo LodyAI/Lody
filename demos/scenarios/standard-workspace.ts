@@ -621,7 +621,7 @@ export async function handleBillingWebhook(
           authorName: 'Hannah Cho',
           user: "Users are getting randomly logged out right when their token expires if 3 dashboard widgets fire at once. Can you grep for refreshAccessToken and see if we're racing on the refresh call?",
           reply:
-            'Found it in `src/api/auth.ts`. A couple of issues here are happening together:\n\n1. `refreshAccessToken()` has no single-flight guard, so 3 parallel 401 retries all hit `POST /api/auth/refresh` with the same rotating refresh token. The first succeeds and revokes the old token; the other two get `401 invalid_grant` and wipe local auth.\n2. `getCachedToken()` returns `cachedToken` without checking `expiresAtMs`, so callers keep sending tokens that are 2 seconds from expiring.\n\nIf we keep a module-scoped `inflightRefresh` promise (cleared in `.finally()`) and add a 30s leeway in `getCachedToken()`, both go away.',
+            'Found it in `src/api/auth.ts`. Two separate issues are happening together:\n\n1. `refreshAccessToken()` has no single-flight guard, so 3 parallel 401 retries all hit `POST /api/auth/refresh` with the same rotating refresh token. The first succeeds and revokes the old token; the other two get `401 invalid_grant` and wipe local auth.\n2. `getCachedToken()` returns `cachedToken` without checking `expiresAtMs`, so callers keep sending tokens that are 2 seconds from expiring.\n\nIf we keep a module-scoped `inflightRefresh` promise (cleared in `.finally()`) and add a 30s leeway in `getCachedToken()`, both go away.',
         },
         {
           authorId: 'local:ben-okafor',

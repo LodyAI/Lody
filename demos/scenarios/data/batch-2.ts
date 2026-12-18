@@ -325,7 +325,7 @@ SqliteError: no such column: billing
     at searchLocalDocs (src/search/fts.ts:34:21)
 Query: org-billing-prod
 \`\`\``,
-        reply: `A couple of issues here are happening in \`src/search/fts.ts\`:
+        reply: `Two separate issues are happening in \`src/search/fts.ts\`:
 1. Unquoted \`org-billing-prod\` is parsed by FTS5's query syntax as \`org - billing - prod\` (the \`-\` column filter operator), which is why SQLite looks for a column named \`billing\`.
 2. Even when quoted, the default \`unicode61\` tokenizer treats \`-\` as a separator, splitting slugs into three separate tokens.
 
