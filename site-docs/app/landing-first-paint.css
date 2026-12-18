@@ -88,19 +88,19 @@ html.light .site-frame {
 }
 
 .landing-skip {
-  position: fixed;
+  position: absolute;
   z-index: 60;
   top: 10px;
   left: 10px;
-  transform: translateY(-150%);
   background: hsl(var(--landing-ink));
   color: hsl(var(--landing-bg));
   padding: 10px 18px;
   border-radius: 8px;
 }
 
-.landing-skip:focus {
-  transform: none;
+.landing-skip:not(:focus-visible) {
+  clip-path: inset(50%);
+  pointer-events: none;
 }
 
 .site-frame .site-nav {
