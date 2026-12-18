@@ -440,12 +440,15 @@ function buildMrObservation(fields: NormalizedMrFields): PrObservation | null {
         draft: draft || wip,
       }).compactState;
 
-  // A blocking `manual` pipeline requires a human click; do not let it fall into
-  // unreported-CI auto-merge when the repo omits "Pipelines must succeed".
+  // A blocking `manual` or `canceled` head pipeline requires human action; do not let
+  // it fall into unreported-CI auto-merge when the repo omits "Pipelines must succeed".
+  const normalizedPipelineStatus = rawPipelineStatus?.toLowerCase();
   if (
     !isTerminal &&
     !pipelineStale &&
-    rawPipelineStatus?.toLowerCase() === 'manual' &&
+    (normalizedPipelineStatus === 'manual' ||
+      normalizedPipelineStatus === 'canceled' ||
+      normalizedPipelineStatus === 'cancelled') &&
     (mergeState === 'c' || mergeState === null)
   ) {
     mergeState = 'b';

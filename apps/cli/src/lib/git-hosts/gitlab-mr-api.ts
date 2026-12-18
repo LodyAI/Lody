@@ -25,13 +25,18 @@ import {
   classifyGitLabMergeability,
   type GitLabInstanceConfig,
 } from './gitlab-protocol';
-import { GitLabHttpError, type GitLabTransport } from './gitlab-transport';
+import {
+  buildGitLabProjectApiBase,
+  GitLabHttpError,
+  type GitLabTransport,
+} from './gitlab-transport';
 
 const MAX_FILE_PATCH_BYTES = 256 * 1024;
 const MAX_CHANGES_TOTAL_BYTES = 1_500_000;
 const MAX_RAW_FILE_BYTES = 512 * 1024;
 const MAX_PIPELINE_JOB_PAGES = 5;
 const DRAFT_PREFIX_RE = /^(?:draft:\s*|wip:\s*|\[draft\]\s*|\(draft\)\s*|\[wip\]\s*)+/i;
+const GITLAB_INTERNAL_JOB_URL_RE = /\/-\/jobs\/\d+(?:[/?#]|$)/i;
 
 type ApiAuth = {
   instance: GitLabInstanceConfig;
@@ -89,6 +94,12 @@ function mapJobToCheckRun(raw: unknown): GitHubCheckRun | null {
 function mapCommitStatusToCheckRun(raw: unknown): GitHubCheckRun | null {
   if (!raw || typeof raw !== 'object') return null;
   const s = raw as Record<string, unknown>;
+  // `/repository/commits/:sha/statuses` includes internal GitLab CI jobs from every
+  // pipeline on that SHA (including unrelated branch pipelines). Keep only external
+  // CI statuses here; native MR head-pipeline jobs come from `/pipelines/:id/jobs`.
+  if (typeof s.target_url === 'string' && GITLAB_INTERNAL_JOB_URL_RE.test(s.target_url)) {
+    return null;
+  }
   const id = typeof s.id === 'number' ? s.id : Number(s.id);
   const name = typeof s.name === 'string' ? s.name : '';
   if (!Number.isFinite(id) || !name) return null;
@@ -736,11 +747,29 @@ export async function fetchGitLabFilePair(
   return { status: 'ready', oldText: oldRes.text, newText: newRes.text };
 }
 
+function isEligibleForMergeTrainRetry(
+  project: Record<string, unknown> | null,
+  mr: Record<string, unknown> | null
+): boolean {
+  if (project?.merge_trains_enabled !== true || !mr) return false;
+  const state = typeof mr.state === 'string' ? mr.state.toLowerCase() : '';
+  if (state !== 'opened') return false;
+  if (mr.draft === true || mr.work_in_progress === true || mr.has_conflicts === true) return false;
+  const detailed =
+    typeof mr.detailed_merge_status === 'string' ? mr.detailed_merge_status.toLowerCase() : '';
+  if (detailed) {
+    return detailed === 'mergeable' || detailed === 'ci_still_running';
+  }
+  return typeof mr.merge_status === 'string' && mr.merge_status.toLowerCase() === 'can_be_merged';
+}
+
 export async function performGitLabMrAction(
   transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; mrNumber: number; mrAction: GitHostMrActionInput }
 ): Promise<GitHostMrActionResult> {
-  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
+  // Always target the canonical repo path for mutating actions so a cached numeric
+  // project ID can never hit a renamed project that previously held this path.
+  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
   const action = args.mrAction;
 
@@ -782,10 +811,11 @@ export async function performGitLabMrAction(
         return { ok: true, merged: false, message: 'Rebase scheduled on GitLab.' };
       }
       const mergeBody: Record<string, unknown> = {
-        ...(action.method === 'squash' ? { squash: true } : {}),
+        squash: action.method === 'squash',
         ...(action.sha ? { sha: action.sha } : {}),
       };
       let data: Record<string, unknown> | undefined;
+      let retriedForMergeTrain = false;
       try {
         const res = await transport.restJson<Record<string, unknown>>(args, `${mrBase}/merge`, {
           method: 'PUT',
@@ -793,8 +823,17 @@ export async function performGitLabMrAction(
         });
         data = res.data;
       } catch (error) {
-        // GitLab returns 405 when a Merge Train or auto-merge strategy is required instead of immediate merge.
         if (!(error instanceof GitLabHttpError) || error.status !== 405) {
+          throw error;
+        }
+        // GitLab returns 405 for Draft, missing approvals, unresolved threads, failed CI,
+        // AND required Merge Trains. Only retry with `auto_merge` when the project actually
+        // has Merge Trains enabled and the MR itself is ready rather than blocked.
+        const [projectRes, mrRes] = await Promise.all([
+          optionalRestJson<Record<string, unknown> | null>(transport, args, base, null),
+          optionalRestJson<Record<string, unknown> | null>(transport, args, mrBase, null),
+        ]);
+        if (!isEligibleForMergeTrainRetry(projectRes.data, mrRes.data)) {
           throw error;
         }
         const retryRes = await transport.restJson<Record<string, unknown>>(
@@ -810,9 +849,11 @@ export async function performGitLabMrAction(
           }
         );
         data = retryRes.data;
+        retriedForMergeTrain = true;
       }
       const rawState = typeof data?.state === 'string' ? data.state.toLowerCase() : '';
       const isMerged = rawState ? rawState === 'merged' : true;
+      const queued = !isMerged && (retriedForMergeTrain || data?.auto_merge_enabled === true);
       const mergeSha =
         typeof data?.merge_commit_sha === 'string'
           ? data.merge_commit_sha
@@ -822,8 +863,9 @@ export async function performGitLabMrAction(
       return {
         ok: true,
         merged: isMerged,
+        ...(queued ? { queued: true } : {}),
         ...(mergeSha ? { sha: mergeSha } : {}),
-        ...(!isMerged ? { message: 'Merge queued on GitLab (auto-merge / merge train).' } : {}),
+        ...(queued ? { message: 'Merge queued on GitLab (merge train).' } : {}),
       };
     }
     case 'set-state': {

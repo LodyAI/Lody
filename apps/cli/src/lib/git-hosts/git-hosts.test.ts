@@ -1036,21 +1036,23 @@ Host corp-gl
       compactState: null,
     });
 
-    // Blocking manual pipeline sets mergeState='b' to prevent unreported-CI auto-merge.
-    expect(
-      parseGraphQlMrNode({
-        iid: '22',
-        webUrl: 'https://gitlab.com/org/app/-/merge_requests/22',
-        state: 'opened',
-        draft: false,
-        sourceBranch: 'feat/manual',
-        updatedAt: '2026-01-01T00:00:00Z',
-        diffHeadSha: 'abc',
-        conflicts: false,
-        detailedMergeStatus: 'mergeable',
-        headPipeline: { status: 'MANUAL', sha: 'abc' },
-      })
-    ).toMatchObject({ ciState: null, mergeState: 'b' });
+    // Blocking manual or canceled head pipelines set mergeState='b' to prevent unreported-CI auto-merge.
+    for (const pipelineStatus of ['MANUAL', 'CANCELED']) {
+      expect(
+        parseGraphQlMrNode({
+          iid: '22',
+          webUrl: 'https://gitlab.com/org/app/-/merge_requests/22',
+          state: 'opened',
+          draft: false,
+          sourceBranch: 'feat/manual',
+          updatedAt: '2026-01-01T00:00:00Z',
+          diffHeadSha: 'abc',
+          conflicts: false,
+          detailedMergeStatus: 'mergeable',
+          headPipeline: { status: pipelineStatus, sha: 'abc' },
+        })
+      ).toMatchObject({ ciState: null, mergeState: 'b' });
+    }
 
     // Merged-results synthetic SHA is NOT discarded as stale; ordinary branch pipeline stale SHA IS discarded.
     expect(
@@ -1208,7 +1210,23 @@ Host corp-gl
                       : {}),
                     ...(payload.variables.discoveryBranches?.length
                       ? {
-                          dOpen: { nodes: [] },
+                          dOpen: {
+                            nodes: [
+                              {
+                                iid: '88',
+                                webUrl:
+                                  'https://git.corp.internal/org/nested/app/-/merge_requests/88',
+                                state: 'opened',
+                                draft: false,
+                                sourceBranch: 'feat/other',
+                                sourceProject: { fullPath: 'contributor/app' },
+                                updatedAt: '2026-01-01T00:00:00Z',
+                                diffHeadSha: 'fork-sha',
+                                conflicts: false,
+                                detailedMergeStatus: 'mergeable',
+                              },
+                            ],
+                          },
                           dMerged: { nodes: [] },
                           dClosed: { nodes: [] },
                         }
@@ -1266,6 +1284,12 @@ Host corp-gl
         number: 31,
         mergeState: 'c',
       });
+      // Fork MR from `contributor/app` with matching branch name must be ignored by same-repo discovery.
+      expect(outcome.batch.discoveries[0]).toEqual({
+        branch: 'feat/other',
+        prs: [],
+        ok: true,
+      });
     }
 
     // Immediate second poll within cooldown must NOT fire another recheck nudge.
@@ -1278,11 +1302,30 @@ Host corp-gl
       discoveryBranches: [],
     });
     expect(restUrls).toHaveLength(1);
+
+    // Numeric project ID cache expires after its 10-minute TTL.
+    now += 10 * 60_000;
+    expect(transport.resolveProjectApiBase(instance, 'org/nested/app')).toBe(
+      'https://git.corp.internal/api/v4/projects/org%2Fnested%2Fapp'
+    );
   });
 
-  it('handles Fork MR branch checks/deletes, Merge Train 405 auto_merge retry, external commit statuses, and 403 insufficient_scope', async () => {
+  it('handles Fork MR branch checks/deletes, gated Merge Train 405 retry, external commit statuses, and PAT scope checks', async () => {
     const requests: Array<{ method: string; url: string; body?: unknown }> = [];
     let mergeAttempts = 0;
+    let mrStateForMerge: Record<string, unknown> = {
+      id: 900,
+      iid: 9,
+      title: 'Fork MR',
+      state: 'merged',
+      source_branch: 'feat/from-fork',
+      target_branch: 'main',
+      source_project_id: 777,
+      target_project_id: 100,
+      diff_refs: { base_sha: 'b0', head_sha: 'h9' },
+      head_pipeline: { id: 55, status: 'failed' },
+    };
+    let mergeTrainsEnabled = true;
 
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
       const href = String(url);
@@ -1303,22 +1346,20 @@ Host corp-gl
         }
         return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
       }
-      if (href.endsWith('/merge_requests/9')) {
-        return new Response(
-          JSON.stringify({
-            id: 900,
-            iid: 9,
-            title: 'Fork MR',
-            state: 'merged',
-            source_branch: 'feat/from-fork',
-            target_branch: 'main',
-            source_project_id: 777,
-            target_project_id: 100,
-            diff_refs: { base_sha: 'b0', head_sha: 'h9' },
-            head_pipeline: { id: 55, status: 'failed' },
-          }),
-          { status: 200 }
-        );
+      if (href.endsWith('/api/v4/personal_access_tokens/self')) {
+        const auth = new Headers(init?.headers).get('Authorization');
+        if (auth === 'Bearer read-user-only-token') {
+          return new Response(JSON.stringify({ scopes: ['read_user'] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ scopes: ['api'] }), { status: 200 });
+      }
+      if (href.endsWith('/api/v4/projects/org%2Fapp') && method === 'GET') {
+        return new Response(JSON.stringify({ id: 100, merge_trains_enabled: mergeTrainsEnabled }), {
+          status: 200,
+        });
+      }
+      if (href.endsWith('/merge_requests/9') && method === 'GET') {
+        return new Response(JSON.stringify(mrStateForMerge), { status: 200 });
       }
       if (href.includes('/pipelines/55/jobs')) {
         return new Response(JSON.stringify([{ id: 1, name: 'unit', status: 'success' }]), {
@@ -1329,6 +1370,12 @@ Host corp-gl
         return new Response(
           JSON.stringify([
             { id: 1, name: 'unit', status: 'success' }, // duplicate of native job
+            {
+              id: 150,
+              name: 'branch-only-lint',
+              status: 'failed',
+              target_url: 'https://git.corp.internal/org/app/-/jobs/150',
+            }, // internal GitLab CI job from another pipeline — must be ignored
             { id: 200, name: 'jenkins/e2e', status: 'failed', target_url: 'https://ci.corp/200' },
           ]),
           { status: 200 }
@@ -1341,12 +1388,13 @@ Host corp-gl
       }
       if (href.endsWith('/merge_requests/9/merge') && method === 'PUT') {
         mergeAttempts += 1;
-        if (mergeAttempts === 1) {
-          return new Response(JSON.stringify({ message: 'Method Not Allowed' }), { status: 405 });
+        if (body?.auto_merge === true) {
+          return new Response(
+            JSON.stringify({ iid: 9, state: 'opened', auto_merge_enabled: true }),
+            { status: 200 }
+          );
         }
-        return new Response(JSON.stringify({ iid: 9, state: 'opened', auto_merge_enabled: true }), {
-          status: 200,
-        });
+        return new Response(JSON.stringify({ message: 'Method Not Allowed' }), { status: 405 });
       }
       return new Response(JSON.stringify([]), { status: 200 });
     }) as typeof fetch;
@@ -1364,18 +1412,20 @@ Host corp-gl
       token: 'glpat-ok',
     });
 
-    // Insufficient scope 403 maps to unauthenticated with scope guidance.
-    const badScope = await handleMachineGitHostControl(
-      {
-        action: 'test',
-        input: { kind: 'gitlab', baseUrl: 'https://git.corp.internal', token: 'bad-scope-token' },
-      },
-      service
-    );
-    expect(badScope.ok).toBe(true);
-    if (badScope.ok) {
-      expect(badScope.testResult?.status).toBe('unauthenticated');
-      expect(badScope.testResult?.error).toContain('scopes');
+    // Insufficient scope 403 and `read_user`-only PAT both map to unauthenticated with scope guidance.
+    for (const token of ['bad-scope-token', 'read-user-only-token']) {
+      const res = await handleMachineGitHostControl(
+        {
+          action: 'test',
+          input: { kind: 'gitlab', baseUrl: 'https://git.corp.internal', token },
+        },
+        service
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.testResult?.status).toBe('unauthenticated');
+        expect(res.testResult?.error).toContain('scopes');
+      }
     }
 
     const remoteRepo = {
@@ -1384,7 +1434,8 @@ Host corp-gl
       repoPath: 'org/app',
     };
 
-    // Fork MR details check branch existence on source_project_id (777) and surface external CI checks.
+    // Fork MR details check branch existence on source_project_id (777), include external CI checks,
+    // and ignore internal branch-pipeline `/-/jobs/` entries from `/commits/:sha/statuses`.
     const details = await handleMachineGitHostControl(
       { action: 'mr-get-details', remoteRepo, mrNumber: 9 },
       service
@@ -1416,8 +1467,14 @@ Host corp-gl
       )
     ).toBe(true);
 
-    // Merge Train 405 triggers automatic `auto_merge: true` retry and reports `merged: false`.
-    const merged = await handleMachineGitHostControl(
+    // 405 on a Draft / unapproved MR must NOT silently arm `auto_merge: true`.
+    mrStateForMerge = {
+      ...mrStateForMerge,
+      state: 'opened',
+      draft: true,
+      detailed_merge_status: 'draft_status',
+    };
+    const draftMerge = await handleMachineGitHostControl(
       {
         action: 'mr-action',
         remoteRepo,
@@ -1426,14 +1483,37 @@ Host corp-gl
       },
       service
     );
-    expect(merged.ok).toBe(true);
-    if (merged.ok) {
-      expect(merged.mrAction?.merged).toBe(false);
+    expect(draftMerge.ok).toBe(false);
+    expect(mergeAttempts).toBe(1);
+
+    // 405 on a ready MR in a Merge Train project retries with `auto_merge: true` and returns `queued: true`.
+    mrStateForMerge = {
+      ...mrStateForMerge,
+      state: 'opened',
+      draft: false,
+      has_conflicts: false,
+      detailed_merge_status: 'mergeable',
+    };
+    mergeTrainsEnabled = true;
+    const queuedMerge = await handleMachineGitHostControl(
+      {
+        action: 'mr-action',
+        remoteRepo,
+        mrNumber: 9,
+        mrAction: { kind: 'merge', method: 'merge' },
+      },
+      service
+    );
+    expect(queuedMerge.ok).toBe(true);
+    if (queuedMerge.ok) {
+      expect(queuedMerge.mrAction?.merged).toBe(false);
+      expect(queuedMerge.mrAction?.queued).toBe(true);
     }
     const mergeCalls = requests.filter((r) => r.url.endsWith('/merge_requests/9/merge'));
-    expect(mergeCalls).toHaveLength(2);
-    expect(mergeCalls[0]?.body).toEqual({});
-    expect(mergeCalls[1]?.body).toEqual({
+    expect(mergeCalls).toHaveLength(3);
+    expect(mergeCalls[1]?.body).toEqual({ squash: false });
+    expect(mergeCalls[2]?.body).toEqual({
+      squash: false,
       auto_merge: true,
       merge_when_pipeline_succeeds: true,
     });

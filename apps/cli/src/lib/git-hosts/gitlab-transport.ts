@@ -37,6 +37,7 @@ const DEFAULT_POLL_CONCURRENCY = 2;
 const DEFAULT_INTERACTIVE_CONCURRENCY = 4;
 const DISPATCHER_CLOSE_TIMEOUT = '5 seconds';
 const MAX_PROJECT_ID_CACHE_ENTRIES = 500;
+const PROJECT_ID_CACHE_TTL_MS = 10 * 60_000;
 const MAX_RECHECK_STATE_ENTRIES = 500;
 const MAX_RECHECK_NUDGES_PER_BATCH = 2;
 const RECHECK_COOLDOWN_MS = 2 * 60_000;
@@ -153,6 +154,18 @@ function computeTlsCacheKey(
   };
 }
 
+function getDefaultCaCertificates(): readonly string[] {
+  const getCa = (tls as { getCACertificates?: (type: 'default') => readonly string[] })
+    .getCACertificates;
+  if (typeof getCa === 'function') {
+    try {
+      const certs = getCa('default');
+      if (certs.length > 0) return certs;
+    } catch {}
+  }
+  return tls.rootCertificates;
+}
+
 function isUncheckedMergeStatus(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object') return false;
   const rec = raw as Record<string, unknown>;
@@ -200,8 +213,8 @@ export class GitLabTransport {
   private readonly restFallbackInstances = new Set<string>();
   /** Optional MR GraphQL fields rejected by an older self-hosted instance, omitted on subsequent polls. */
   private readonly omittedGraphQlFields = new Map<string, Set<string>>();
-  /** Cached numeric GitLab project IDs keyed by `${instanceId}|${normalizedRepoPath}` to bypass URL-encoded `%2F` proxy issues. */
-  private readonly projectIdCache = new Map<string, number>();
+  /** Cached numeric GitLab project IDs keyed by `${instanceId}|${normalizedRepoPath}` for read paths (bounded TTL). */
+  private readonly projectIdCache = new Map<string, { id: number; cachedAtMs: number }>();
   /** Bounded cooldown/attempt tracker for `with_merge_status_recheck=true` nudges per MR. */
   private readonly recheckState = new Map<
     string,
@@ -248,15 +261,19 @@ export class GitLabTransport {
     }
   }
 
-  /** Returns numeric `/api/v4/projects/:id` when cached, avoiding reverse-proxy `%2F` issues on nested subgroups. */
+  /** Returns numeric `/api/v4/projects/:id` when cached and fresh, avoiding reverse-proxy `%2F` issues on nested subgroups. */
   resolveProjectApiBase(
     instance: Pick<GitHostInstanceConfig, 'baseUrl'> & { id?: string },
     repoPath: string
   ): string {
     if (instance.id) {
-      const cachedId = this.projectIdCache.get(`${instance.id}|${normalizeProjectPath(repoPath)}`);
-      if (cachedId !== undefined) {
-        return `${instance.baseUrl}/api/v4/projects/${cachedId}`;
+      const key = `${instance.id}|${normalizeProjectPath(repoPath)}`;
+      const cached = this.projectIdCache.get(key);
+      if (cached !== undefined) {
+        if (this.nowMs() - cached.cachedAtMs < PROJECT_ID_CACHE_TTL_MS) {
+          return `${instance.baseUrl}/api/v4/projects/${cached.id}`;
+        }
+        this.projectIdCache.delete(key);
       }
     }
     return buildGitLabProjectApiBase(instance, repoPath);
@@ -275,7 +292,7 @@ export class GitLabTransport {
       const oldest = this.projectIdCache.keys().next().value;
       if (oldest !== undefined) this.projectIdCache.delete(oldest);
     }
-    this.projectIdCache.set(key, projectId);
+    this.projectIdCache.set(key, { id: projectId, cachedAtMs: this.nowMs() });
   }
 
   private getDispatcherForInstance(
@@ -313,7 +330,7 @@ export class GitLabTransport {
     };
     if (instance.tls?.caFile) {
       const customCa = fs.readFileSync(instance.tls.caFile, 'utf8');
-      connect.ca = [...tls.rootCertificates, customCa];
+      connect.ca = [...getDefaultCaCertificates(), customCa];
     }
     if (instance.tls?.insecureSkipVerify === true) connect.rejectUnauthorized = false;
 
@@ -570,6 +587,40 @@ export class GitLabTransport {
           ? `GitLab API returned HTTP ${viewer.status}. Verify the instance URL and subpath.`
           : viewer.error,
       };
+    }
+
+    // Verify PAT scopes via `/personal_access_tokens/self` (GitLab 16.0+) so a
+    // `read_user`-only token fails fast instead of reporting Connected and 403-ing on polls.
+    try {
+      const patRes = await this.apiRequest(
+        args.instance,
+        `${args.instance.baseUrl}/api/v4/personal_access_tokens/self`,
+        {
+          method: 'GET',
+          headers: gitlabHeaders(args.token),
+          signal: args.signal,
+        },
+        args.timeoutMs,
+        'interactive'
+      );
+      if (patRes.ok) {
+        const patBody = (await patRes.json().catch(() => null)) as { scopes?: unknown } | null;
+        if (Array.isArray(patBody?.scopes)) {
+          const scopes = patBody.scopes
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim().toLowerCase());
+          if (!scopes.includes('api') && !scopes.includes('read_api')) {
+            return {
+              status: 'unauthenticated',
+              reason: 'rejected-token',
+              ...(serverVersion ? { serverVersion } : {}),
+              error: `GitLab token is missing required API scopes (grant api or read_api; current: ${scopes.join(', ') || 'none'}).`,
+            };
+          }
+        }
+      }
+    } catch {
+      // Endpoint unavailable on GitLab < 16.0 or non-PAT OAuth2 tokens; continue.
     }
 
     let graphqlSupported = false;
@@ -883,10 +934,13 @@ export class GitLabTransport {
       if (!Array.isArray(openNodes) || !Array.isArray(mergedNodes) || !Array.isArray(closedNodes)) {
         discoveries = args.discoveryBranches.map((branch) => ({ branch, prs: [], ok: false }));
       } else {
+        const expectedRepoPath = normalizeProjectPath(args.repoPath);
+        const matchesSameRepo = (obs: PrObservation): boolean =>
+          !obs.headRepository || obs.headRepository === expectedRepoPath;
         const openByBranch = new Map<string, PrObservation[]>();
         for (const node of openNodes) {
           const parsed = parseGraphQlMrNode(node);
-          if (!parsed) continue;
+          if (!parsed || !matchesSameRepo(parsed)) continue;
           const list = openByBranch.get(parsed.headRefName);
           if (list) list.push(parsed);
           else openByBranch.set(parsed.headRefName, [parsed]);
@@ -894,7 +948,7 @@ export class GitLabTransport {
         const terminalByBranch = new Map<string, PrObservation[]>();
         for (const node of [...mergedNodes, ...closedNodes]) {
           const parsed = parseGraphQlMrNode(node);
-          if (!parsed) continue;
+          if (!parsed || !matchesSameRepo(parsed)) continue;
           const list = terminalByBranch.get(parsed.headRefName);
           if (list) list.push(parsed);
           else terminalByBranch.set(parsed.headRefName, [parsed]);

@@ -628,6 +628,7 @@ const GitHostMrActionResultSchema = z
   .object({
     ok: z.literal(true),
     merged: z.boolean().optional(),
+    queued: z.boolean().optional(),
     sha: z.string().optional(),
     message: z.string().optional(),
   })

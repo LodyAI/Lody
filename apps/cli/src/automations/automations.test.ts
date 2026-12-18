@@ -1983,6 +1983,34 @@ describe('Auto delivery', () => {
       advanceDelivery({ ledger, meta: linked, options, now: 102 + DELIVERY_CI_REPORT_GRACE_MS })
         .status.state
     ).toBe('merge');
+
+    // A canceled or blocking-manual head pipeline (`ciState: null`, `mergeState: 'b'`)
+    // must stall in `merge_blocked` and never auto-merge after the unreported-CI grace window.
+    const blockedLedger = enabled();
+    observePullRequests(blockedLedger, linked, 'owner/project', [pr(head, null, 'b')], 100);
+    expect(
+      advanceDelivery({ ledger: blockedLedger, meta: linked, options, now: 101 }).status.state
+    ).toBe('ci');
+    observePullRequests(
+      blockedLedger,
+      linked,
+      'owner/project',
+      [pr(head, null, 'b')],
+      101 + DELIVERY_CI_REPORT_GRACE_MS
+    );
+    expect(
+      advanceDelivery({
+        ledger: blockedLedger,
+        meta: linked,
+        options,
+        now: 102 + DELIVERY_CI_REPORT_GRACE_MS,
+      }).status
+    ).toEqual({
+      state: 'stalled',
+      reason: 'merge_blocked',
+      prUrl,
+    });
+    expect(deliver(blockedLedger, 102 + DELIVERY_CI_REPORT_GRACE_MS)).toEqual([]);
   });
 
   it('leaves merging to the user unless chosen and stops when GitHub blocks the merge', () => {
