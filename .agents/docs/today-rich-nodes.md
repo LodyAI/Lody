@@ -143,6 +143,9 @@ workspace member may read and write (Today is workspace-shared):
   opaque encrypted chunks for encrypted workspaces (4 MB, at most 3 chunks). The
   service never sees keys and makes no thumbnails.
 - Deleting a workspace or account deletes its Today assets.
+- Progress (Web/desktop): a plaintext upload reports request bytes sent through XHR upload
+  events (`fetch` cannot); an encrypted upload reports each stored chunk's plaintext share;
+  a local-only store completes at once.
 
 Size limit and client compression (Web/desktop and Rust daemon; the Node CLI refuses
 instead, §6). TS `planTodayImageUpload` is the reference; Rust mirrors its numbers.
@@ -241,8 +244,23 @@ UniFFI.
   ⋯ with Replace image, Copy image, Reset width and Remove image. Replace uploads through the
   same prepare/upload pipeline and swaps the ref on the same node in one undo step, keeping
   `alt`, and keeping `displayWidth` only when the new aspect ratio is within 5 % of the old.
+- Convert to task (desktop/Web, mobile Web): the prompt holds the node and its subtree with
+  their to-dos, code fences and GFM tables; each image is the line `![alt](<node link>)`, the
+  node's https link when the workspace has one, else its `lody://today` link with `focus`. Only
+  when the prompt has images, one fixed note ends it naming `lody_today` `getImage` and
+  `lody today image get <link> --out <path>` (owner-approved agent text). The dialog shows the
+  included images as thumbnails with a count, and warns when the chosen machine cannot read a
+  local-only image held by another machine, offering to choose that machine; it never uploads.
 - Editing (desktop/Web): paste or drop of image files inserts into an empty current node or
-  new sibling nodes.
+  new sibling nodes. Until stored, each image is a pending upload held by the controller
+  (`editor/today-image-uploads.ts`), never in the page: its row shows the picked file as a
+  preview in the final box with the phase (compressing, uploading NN %, uploaded ✓ briefly),
+  or a failure with Retry (same asset id; the routes are idempotent) and Remove. A paste,
+  drop or pick is written in one undo step once all of its images are stored or failed; a
+  retried image is written alone. The same bytes pasted again in a session reuse the stored
+  asset. While uploads are pending, unload and in-app navigation ask first, and Convert to
+  task on a node with a pending image is refused with a notice. A stored image's toolbar
+  carries a quiet mark of where it is kept (cloud, readable by agents; or one machine).
   Typing ` ``` ` + Enter in an empty node, or a fenced paste, makes a code node; in a
   code node Enter inserts a line and Tab indents. Leaving it (the common pattern of block
   editors: Tiptap `exitOnTripleEnter` / `exitOnArrowDown`, ProseMirror `exitCode` on
@@ -346,7 +364,8 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
   `editImage {target, alt?, displayWidth?}` changes the image in place (same asset): an empty
   `alt` removes it, `displayWidth: null` goes back to auto, and a width write drops any
   `displayHeight`, as the editors do. At least one of the two is required.
-- `getImage {target, out?}` downloads the original to a file path and returns it. MCP also
+- `getImage {target, out?}` downloads the original to a file path and returns it. `target` takes
+  the node's https webUrl or its `lody://today` link, the forms read output and task prompts write. MCP also
   returns an inline image content block only when a copy scaled to a 1568 px long side
   encodes to ≤ 1 MB (larger inline images cost agents far more tokens than they help);
   otherwise only the path.

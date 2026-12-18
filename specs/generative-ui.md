@@ -27,14 +27,15 @@ theme already in place.
   through the tolerant partial compile: elements appear as their open tags
   close, children stream into open elements, and the truncated tail waits
   offscreen — only closed constructs ever land.
-- **Inline tags**: leaf catalog tags (`GENUI_INLINE_TAGS`, currently `Icon`
-  and `Badge`) may also appear directly in ordinary Markdown — inside a
-  sentence or a table cell — as `<Icon ... />` or `<Badge ...>text</Badge>`.
-  Literal props and plain-text children only; expressions, events, nested
-  markup, or non-allowlist tags leave the markup as plain text. A remark
+- **Inline tags**: presentational catalog tags (`GENUI_INLINE_TAGS`: leaf tags
+  `Icon`, `Badge`, and `Progress`, plus static visual subtrees `Mock` /
+  `Mock:*` and `svg` / SVG primitives) may also appear directly in ordinary
+  Markdown — inside a sentence or a GFM table cell — with literal props
+  (strings, numbers, booleans) and static children only; runtime expressions,
+  events, state, or non-allowlist tags leave the markup untouched. A remark
   pass (`remarkGenuiInline`) rewrites qualifying nodes to the same
-  `GENUI_CATALOG` renderers, and a tag commits only when it closes, so a
-  half-streamed tag never mounts.
+  `GENUI_CATALOG` renderers, and a tag or container commits only when its
+  closing tag arrives, so half-streamed markup never mounts.
 - **`@lody/genui` (packages/genui)**: the framework-free runtime — directive
   splitting, acorn/acorn-jsx parsing into a `UiNode` tree, a confined
   interpreter for `{expr}` holes and callbacks, and `SurfaceState`, the
@@ -47,10 +48,16 @@ theme already in place.
   `GENUI_CATALOG` to @lody/ui components. Only committed nodes reach the DOM:
   the uncommitted streaming tail is withheld, not shown as raw markup.
 - **The catalog**: the complete list of tags the model may use. Unknown tags
-  render as diagnostics, not DOM. An SVG family (`svg`, basic shapes,
-  `svg:text`) admits a fixed attribute whitelist — geometry and paint only;
-  resource references, scripts, embedded HTML, and events have no path to
-  the DOM. Above it, `Mock` renders a greyscale svg wireframe from a nested
+  render as diagnostics, not DOM. Layout, surface, feedback, and control tags
+  wrap `@lody/ui` primitives (`Card`, `Grid`, `Box`, `Row`, `Column`, `Code`,
+  `Progress`, `Alert`, `Tabs`, inputs). Zero-coordinate explanatory visual
+  primitives (`Stat`, `BarChart`, `Timeline`, and `Flow` / `Flow:Node` /
+  `Flow:Arrow` / `Flow:Split`) let the model declare metrics, comparisons,
+  schedules, and structured flows while the host computes alignment and
+  theme-aware tones. An SVG family (`svg`, basic shapes, `svg:text`) admits a
+  fixed attribute whitelist — geometry and paint only; resource references,
+  scripts, embedded HTML, and events have no path to the DOM. Above it, `Mock`
+  renders a greyscale svg wireframe from a nested
   `Mock:Col`/`Mock:Row`/`Mock:Cell`/`Mock:Box` layout — the model describes the
   structure and the renderer computes every coordinate.
 - **Catalog delivery**: the model learns the DSL through progressive

@@ -507,6 +507,48 @@ describe('Today image asset transfer', () => {
     expect(Buffer.from(read).equals(Buffer.from(bytes))).toBe(true);
   });
 
+  it('reports upload progress in bytes: request bytes when plaintext, whole chunks when encrypted', async () => {
+    const { transport } = memoryTransport();
+    const sends: number[][] = [];
+    const plainTransport: TodayAssetTransport = {
+      ...transport,
+      upload: async (args) => {
+        args.onProgress?.(10);
+        args.onProgress?.(args.bytes.length + 300); // multipart framing overshoots
+        await transport.upload(args);
+      },
+    };
+    await uploadTodayAsset({
+      transport: plainTransport,
+      workspaceId,
+      assetId: createTodayAssetId(4),
+      mime: 'image/png',
+      bytes: source(100),
+      encrypted: false,
+      onProgress: (sent, total) => sends.push([sent, total]),
+    });
+    expect(sends).toEqual([
+      [10, 100],
+      [100, 100],
+      [100, 100],
+    ]);
+    const chunked: number[][] = [];
+    const size = 4 * 1024 * 1024 + 9;
+    await uploadTodayAsset({
+      transport,
+      workspaceId,
+      assetId: createTodayAssetId(5),
+      mime: 'image/png',
+      bytes: source(size),
+      encrypted: true,
+      onProgress: (sent, total) => chunked.push([sent, total]),
+    });
+    expect(chunked).toEqual([
+      [4 * 1024 * 1024, size],
+      [size, size],
+    ]);
+  });
+
   it('binds encrypted chunks to the workspace and asset id', async () => {
     const { transport, chunks } = memoryTransport();
     const assetId = createTodayAssetId(2);

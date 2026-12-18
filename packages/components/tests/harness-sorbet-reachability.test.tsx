@@ -16,7 +16,11 @@ import {
   RouterProvider,
 } from '@tanstack/react-router';
 import { WorkspaceHarness } from '../src/components/harness/workspace-harness';
-import { settingsDialogOpenAtom } from '../src/atoms/settings';
+import {
+  developerModeEnabledAtom,
+  lodyAgentBetaEnabledAtom,
+  settingsDialogOpenAtom,
+} from '../src/atoms/settings';
 import { firstChatIntentAtom } from '../src/atoms/chat-landing-draft';
 import { Harness } from '../src/components/harness';
 import { getAllProviderSetupsAtom } from '../src/atoms/agents';
@@ -566,6 +570,8 @@ describe('an unreadable machine store', () => {
         mounted.availableModels = [{ id: 'fixture' }];
         mounted.showDevices = true;
         const store = getDefaultStore();
+        store.set(developerModeEnabledAtom, true);
+        store.set(lodyAgentBetaEnabledAtom, true);
         store.set(activeWorkspaceRuntimeAtom, {
           ...runtime,
           workspaceSlug: 'acme',
@@ -618,12 +624,27 @@ describe('an unreadable machine store', () => {
         expect(getHarness().setupDone).toBe(true);
         expect(store.get(settingsDialogOpenAtom)).toBe(false);
       } finally {
+        const store = getDefaultStore();
+        store.set(developerModeEnabledAtom, false);
+        store.set(lodyAgentBetaEnabledAtom, false);
         mounted.availableModels = [];
         mounted.showDevices = false;
         vi.useRealTimers();
       }
     }
   );
+
+  it('does not render WorkspaceHarness when Lody Agent is disabled', async () => {
+    const store = getDefaultStore();
+    store.set(developerModeEnabledAtom, false);
+    store.set(lodyAgentBetaEnabledAtom, false);
+    const rootRoute = createRootRoute({ component: WorkspaceHarness });
+    const history = createMemoryHistory({ initialEntries: ['/'] });
+    const router = createRouter({ history, routeTree: rootRoute });
+    await router.load();
+    await render(<RouterProvider router={router} />);
+    expect(container.textContent).toBe('');
+  });
   it('recovers an invalid persisted wizard step', async () => {
     harness.step(-3);
     await render(

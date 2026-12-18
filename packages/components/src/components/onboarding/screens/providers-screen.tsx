@@ -349,6 +349,8 @@ export interface ProvidersScreenViewProps {
    * omit it for a blank create flow.
    */
   onAdd: (pick?: ShowcasePick) => void;
+  /** Route into the dedicated Lody Agent Harness setup wizard. */
+  onSetupLodyAgent?: () => void;
   onBack: () => void;
   /** Defer provider setup and jump to the next step. */
   onSkip: () => void;
@@ -375,6 +377,7 @@ export function ProvidersScreenView({
   onRetrySetup,
   onDeleteSetup,
   onAdd,
+  onSetupLodyAgent,
   onBack,
   onSkip,
   onNext,
@@ -617,7 +620,11 @@ export function ProvidersScreenView({
             variant="primary"
             size="large"
             disabled={noLocalMachine}
-            onClick={() => onAdd({ kind: 'builtin', agentType: 'sorbet' })}
+            onClick={() =>
+              onSetupLodyAgent
+                ? onSetupLodyAgent()
+                : onAdd({ kind: 'builtin', agentType: 'sorbet' })
+            }
           >
             <AgentIcon
               cliType="builtin"
@@ -630,7 +637,9 @@ export function ProvidersScreenView({
 
         <Button
           type="button"
-          variant={lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'}
+          variant={
+            lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'
+          }
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -652,7 +661,11 @@ export function ProvidersScreenView({
 
         <AgentShowcase
           disabled={noLocalMachine}
-          onPick={onAdd}
+          onPick={(pick) =>
+            pick.kind === 'builtin' && pick.agentType === 'sorbet' && onSetupLodyAgent
+              ? onSetupLodyAgent()
+              : onAdd(pick)
+          }
           runtimeReadiness={runtimeReadiness}
           lodyAgentEnabled={lodyAgentEnabled}
         />
@@ -783,6 +796,7 @@ interface ProvidersScreenProps {
   onBack: () => void;
   onSkip: () => void;
   onNext: (selection: DesktopOnboardingProviderSelection) => void;
+  onSetupLodyAgent?: (machineId?: MachineId) => void;
   onManagedRuntimeSelected: (agentType: ManagedBuiltinAgentType) => void;
 }
 
@@ -790,6 +804,7 @@ export function ProvidersScreen({
   onBack,
   onSkip,
   onNext,
+  onSetupLodyAgent,
   onManagedRuntimeSelected,
 }: ProvidersScreenProps) {
   const { t } = useTranslation();
@@ -798,6 +813,7 @@ export function ProvidersScreen({
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const { machines } = useVisibleMachineMetas();
   const localMachineIdsForAgentConfigs = useMemo(
     () => (localMachineId === null ? [] : [localMachineId]),
@@ -1357,7 +1373,7 @@ export function ProvidersScreen({
         testActivities={testActivities}
         failureReasons={failureReasons}
         runtimeReadiness={runtimeReadiness}
-        lodyAgentEnabled={useAtomValue(lodyAgentFeatureEnabledAtom)}
+        lodyAgentEnabled={lodyAgentEnabled}
         selectedProviderId={selectedProviderId}
         noLocalMachine={!localMachine}
         localMachineId={localMachineId}
@@ -1372,6 +1388,11 @@ export function ProvidersScreen({
         onDelete={(config) => setPendingDelete(config)}
         onRetrySetup={handleRetrySetup}
         onDeleteSetup={handleDeleteSetup}
+        onSetupLodyAgent={
+          lodyAgentEnabled && onSetupLodyAgent
+            ? () => onSetupLodyAgent(localMachineId ?? undefined)
+            : undefined
+        }
         onAdd={(pick) => {
           if (!pick) {
             setDialogMode({ kind: 'create' });
@@ -1386,6 +1407,10 @@ export function ProvidersScreen({
             return;
           }
           if (pick.kind === 'builtin') {
+            if (pick.agentType === 'sorbet' && lodyAgentEnabled && onSetupLodyAgent) {
+              onSetupLodyAgent(localMachineId ?? undefined);
+              return;
+            }
             setDialogMode({
               kind: 'create',
               initialForm: {

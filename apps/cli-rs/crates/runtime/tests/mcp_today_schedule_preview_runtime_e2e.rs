@@ -631,6 +631,22 @@ fn today_rich_nodes_markdown_code_and_local_images_roundtrip() {
     assert!(read["markdown"].as_str().unwrap().starts_with(
         "- Report\n  ![chart.png](lody://today/alice/2026-12-15?workspace=ws-p2d2&focus="
     ));
+    // A "Convert to task" prompt links an image by the link in that line (or the
+    // node's https address in a cloud workspace); getImage takes either as is.
+    let markdown = read["markdown"].as_str().unwrap();
+    let start = markdown.find("](").unwrap() + 2;
+    let link = &markdown[start..start + markdown[start..].find(')').unwrap()];
+    let focus = link.rsplit("focus=").next().unwrap();
+    let web = format!(
+        "https://lody.ai/acme/today?member=alice&date=2026-12-15&workspace=ws-p2d2&focus={focus}"
+    );
+    for target in [link.to_string(), web] {
+        let got = runtime
+            .today_read(&caller, &ws, "getImage", json!({ "target": target }))
+            .unwrap();
+        assert_eq!(got["path"], stored.to_str().unwrap(), "{target}");
+        assert_eq!(got["image"]["assetId"], asset_id.as_str());
+    }
 
     // editImage changes alt text and width in place: same asset, no upload.
     let edited = runtime

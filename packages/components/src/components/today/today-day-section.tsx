@@ -26,7 +26,8 @@ import { TODAY_INDENT_PX, type TodayEditorController } from './editor/today-edit
 import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
 import { findTodayLinks, todayEmbedFor } from './today-links';
-import { TodayImageView } from './today-image-view';
+import { TodayImageView, TodayPendingImageView } from './today-image-view';
+import type { TodayPendingUpload } from './editor/today-image-uploads';
 import {
   TodayCodeBlock,
   TodayTableView,
@@ -521,6 +522,7 @@ function TodayStaticOutline(props: {
     return (
       <div {...stylex.props(styles.outline)}>
         <TodayRow node={null} store={store} active={false} selected={false} />
+        <TodayPendingImages store={store} anchor={null} />
       </div>
     );
   }
@@ -561,6 +563,7 @@ function TodayStaticOutline(props: {
     return (
       <>
         <TodayVirtualOutline store={store} />
+        <TodayPendingImages store={store} anchor={null} />
         {appendRow}
         {appendZone}
       </>
@@ -575,6 +578,7 @@ function TodayStaticOutline(props: {
           {...rowState(controller, store, snapshot.visible, index)}
         />
       ))}
+      <TodayPendingImages store={store} anchor={null} />
       {appendRow}
       {appendZone}
     </div>
@@ -875,12 +879,15 @@ const TodayRow = memo(function TodayRow(props: {
         onRemove={controller ? () => controller.removeNodeImage(store, node.id) : undefined}
       />
     ) : null;
+  const pendingView =
+    node && !title ? <TodayPendingImages store={store} anchor={node.id} /> : null;
   // Mobile rows put the text beside the gutter; an image needs a column under it.
   const wrapMobileImage = (content: ReactNode) =>
-    imageView ? (
+    imageView || pendingView ? (
       <div {...stylex.props(styles.body)}>
         {content}
         {imageView}
+        {pendingView}
       </div>
     ) : (
       content
@@ -1393,11 +1400,42 @@ const TodayRow = memo(function TodayRow(props: {
           </div>
         )}
         {imageView}
+        {pendingView}
         {embed ? <TodayEmbedView embed={embed} /> : null}
       </div>
     </div>
   );
 });
+
+const NO_UPLOADS = () => () => {};
+const NO_PENDING: readonly TodayPendingUpload[] = [];
+
+/**
+ * The images on their way to `anchor` (a node, or the page end with `null`):
+ * subscribed per row, so a progress tick re-renders only the rows it concerns.
+ */
+function TodayPendingImages(props: { store: TodayPageStore; anchor: TodayNodeId | null }) {
+  const controller = useContext(TodayEditorContext);
+  const uploads = controller?.uploads;
+  const { store, anchor } = props;
+  const list = useSyncExternalStore(
+    uploads?.subscribe ?? NO_UPLOADS,
+    useCallback(() => (uploads ? uploads.list(store, anchor) : NO_PENDING), [uploads, store, anchor])
+  );
+  if (!uploads || list.length === 0) return null;
+  return (
+    <>
+      {list.map((upload) => (
+        <TodayPendingImageView
+          key={upload.id}
+          upload={upload}
+          onRetry={() => void uploads.retry(upload.id)}
+          onRemove={() => uploads.remove(upload.id)}
+        />
+      ))}
+    </>
+  );
+}
 
 /** A node's text as the editor would show it: text runs and mentions. */
 function TodayStaticText(props: { node: TodayNodeView }) {
