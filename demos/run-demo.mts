@@ -704,12 +704,7 @@ async function seedPresetIntoCache(
 
   const daemon = spawn(
     process.execPath,
-    [
-      BUNDLED_CLI_ENTRY,
-      'start',
-      '--machine-name',
-      scenario.primaryMachineName ?? 'MacBook Pro (Demo)',
-    ],
+    [BUNDLED_CLI_ENTRY, 'start', '--machine-name', scenario.primaryMachineName ?? 'hannah-mbp'],
     {
       cwd: REPO_ROOT,
       env: cliEnv,
@@ -984,7 +979,7 @@ async function seedPresetIntoCache(
                   v: 1,
                   kind: 'human',
                   userId: localUserId,
-                  name: turn.authorName ?? 'Maya Lin',
+                  name: turn.authorName ?? 'Hannah Cho',
                 },
                 inputOrigin: 'human',
                 inputConfig: {
@@ -1065,7 +1060,7 @@ async function seedPresetIntoCache(
                       v: 1,
                       kind: 'human',
                       userId: turn.authorId ?? localUserId,
-                      name: turn.authorName ?? 'Maya Lin',
+                      name: turn.authorName ?? 'Hannah Cho',
                     },
                     inputOrigin: 'human',
                     inputConfig: {

@@ -3,967 +3,749 @@ import type { DemoSessionSpec } from '../../schema.ts';
 export const BATCH_1_SESSIONS: DemoSessionSpec[] = [
   {
     key: 'hist-001',
-    title:
-      'Optimize virtualized sidebar session list scrolling and selector memoization for 100+ items',
+    title: 'safari cmd+k focus bug',
     agentId: 'demo-claude',
-    repoId: 'acme-web',
+    repoId: 'relay-web',
     mode: 'fast',
     isPinned: true,
-    createdAtOffsetHours: 3,
+    createdAtOffsetHours: 2.5,
     turns: [
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'We profiled the workspace sidebar with 120 active and archived sessions loaded, and wheel scrolling drops below 40 fps on M2 MacBook Pros. Can you inspect `src/components/sidebar/SessionList.tsx` and identify why every scroll tick triggers dozens of row re-renders?',
-        reply: `I traced the frame drops in \`src/components/sidebar/SessionList.tsx\` and \`src/stores/sessionSelectors.ts\` with a 120-session fixture:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "When I'm typing a ticket reply and hit Cmd+K then Escape in Safari, focus disappears to `document.body` instead of going back to the composer. Also Tab leaks out to the sidebar behind the palette.",
+        reply: `Looked through \`src/components/command-palette/CommandPalette.tsx\` and \`src/components/tickets/ReplyComposer.tsx\`. Two things are happening together:
 
-- **Root Cause 1 (Unstable selector output):** \`useSessionRowMeta(sessionId)\` returned a newly allocated object on every store notification, causing all mounted rows to bypass \`React.memo\`.
-- **Root Cause 2 (Inline grouping):** \`groupSessionsByDateBucket()\` ran inside the render body on every \`scrollTop\` update, recalculating \`Intl.DateTimeFormat\` buckets at 60Hz.
-\`\`\`ts
-// src/stores/sessionSelectors.ts
-export const selectSessionRowMeta = createShallowSelector(
-  (s: WorkspaceState, id: string) => s.sessionsById[id],
-  (s: WorkspaceState, id: string) => s.presenceBySession[id],
-  (session, presence) => ({ unread: session?.unread ?? 0, peers: presence?.length ?? 0 }),
-);
+1. The Radix dialog closes synchronously on \`Escape\`, and Safari drops focus to \`body\` before the composer ref tries to reclaim it.
+2. \`CommandPalette\` has an \`onKeyDownCapture\` handler that calls \`e.stopPropagation()\` on \`Tab\` to cycle filter pills, which bypasses the dialog focus trap.
+
+Before I wire up focus restoration — does \`CommandPalette\` need to restore cursor selection offset too, or just focus the textarea?`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "Definitely restore selection offset, it's super jarring when the cursor jumps to the start of a long reply.",
+        reply: `Added \`src/components/command-palette/useFocusRestore.ts\` and removed the \`stopPropagation()\` on \`Tab\` inside \`CommandPalette.tsx\`. It snapshots \`activeElement\`, \`selectionStart\`, and \`selectionEnd\` when the palette opens, then restores them inside \`requestAnimationFrame\` on close.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'still broken on safari',
+        reply: `Aha — WebKit fires the dialog's \`onCloseAutoFocus\` before Radix finishes unmounting the portal backdrop, so our \`requestAnimationFrame\` callback was racing with Radix's own focus fallback.
+
+\`\`\`diff
+- <Dialog.Content onOpenAutoFocus={captureFocus}>
++ <Dialog.Content
++   onOpenAutoFocus={captureFocus}
++   onCloseAutoFocus={(e) => {
++     e.preventDefault();
++     restoreSavedFocus();
++   }}
++ >
 \`\`\`
-- Hoisted date-bucket headers into a memoized flat array passed to \`useVirtualizer({ estimateSize: (i) => items[i].kind === 'header' ? 28 : 54 })\`.
-- **Metrics:** Average commit duration dropped from **18.4ms to 3.1ms** (p99 **4.8ms**) during fast fling scrolling.
-- **Verification:** Ran \`pnpm test src/components/sidebar/SessionList.test.tsx\` (14 passed) with zero missed frames in Chromium trace.`,
+
+Patched that in \`CommandPalette.tsx\`. Can you retry Escape in Safari?`,
       },
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'Thanks Maya and Claude! One thing I noticed in the trace is that rows with long single-line session titles still trigger a synchronous layout read when the sidebar resizes between 240px and 360px. Is `measureElement` firing unnecessarily on fixed-height rows?',
-        reply: `Good catch — \`ref={virtualizer.measureElement}\` was still attached to every \`SessionRow\` element even though session rows now enforce a fixed 54px height with CSS \`line-clamp-2\`.
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: `Escape works now, wait no — running "Assign Ticket" from Cmd+K opens the assignee modal and then yanks focus back to the composer right after:
 
-- **Root Cause:** Attaching \`measureElement\` registers a \`ResizeObserver\` per visible DOM node. Dragging the sidebar splitter fires \`ResizeObserver\` callbacks across all 18-22 mounted rows simultaneously, forcing style recalculation mid-drag.
-- **Fix in \`src/components/sidebar/SessionList.tsx\`:**
-  - Removed \`measureElement\` from \`kind === 'session'\` rows and relied on deterministic \`estimateSize\` (\`54px\` for rows, \`28px\` for sticky date headers).
-  - Kept \`measureElement\` strictly for expandable folder group headers that wrap at narrow widths.
-- **Verification:** Dragging \`SidebarResizer\` across 240px-380px now completes in **<2.1ms/frame** with zero forced synchronous layouts (\`getBoundingClientRect\` calls during resize dropped from 44 to 0).`,
+FAIL e2e/command-palette.spec.ts > Cmd+K > keeps focus inside secondary modal
+Error: expect(locator).toBeFocused() failed
+Locator: getByPlaceholder('Search teammates...')
+Expected: focused
+Received: <textarea data-testid="reply-composer" />`,
+        reply: `Right, \`onCloseAutoFocus\` runs even when the palette closes to launch another modal. Tracked \`closeReasonRef.current = 'dismiss' | 'execute'\` in \`CommandPalette.tsx\` so \`restoreSavedFocus()\` only runs on \`'dismiss'\` (or when a command explicitly marks \`restoreFocus: true\`, like inserting a canned macro).`,
       },
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'What happens when a session receives a streaming update at the bottom of the list while the user is scrolled down looking at older sessions from last week? Does the scroll offset jump if a pinned or Today session updates?',
-        reply: `Let's make sure background updates above the viewport do not shift the user's reading position:
-
-- **Current behavior check:** In \`src/stores/sessionOrder.ts\`, updating \`lastActivityAt\` on a session inside the \`Today\` bucket re-sorts that bucket and changes item indices above the current \`scrollOffset\`.
-- **Fix implemented:**
-  - Added \`virtualizer.shouldAdjustScrollPositionOnItemSizeChange\` and keyed virtual items by \`session.id\` via \`getItemKey: (index) => items[index].key\`.
-  - When \`scrollTop > 120\`, active-bucket re-ordering inserts a subtle \`New activity above\` pill instead of shifting \`scrollOffset\` unexpectedly; pinned items stay fixed in their dedicated header region.
-- **Verification:** Added a deterministic Vitest case in \`SessionList.test.tsx\` asserting \`scrollTop\` remains invariant (\`640px\`) when a background session in the \`Today\` bucket receives a new turn.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'run tests',
+        reply: `Ran \`pnpm exec playwright test e2e/command-palette.spec.ts --project=webkit\` — 6/6 passed (Escape caret restore, Tab wrap, and "Assign Ticket" modal handoff).`,
       },
     ],
   },
   {
     key: 'hist-002',
-    title: 'Fix Cmd+K command palette focus trap and restore composer caret position on Escape',
-    agentId: 'demo-codex',
-    repoId: 'acme-web',
+    title: 'Investigate virtualized ticket list scroll jump during live SSE stream',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
     isPinned: true,
-    createdAtOffsetHours: 6,
+    createdAtOffsetHours: 5,
     turns: [
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'When a user is typing mid-sentence in the chat composer, presses Cmd+K to open the command palette, and immediately hits Escape, keyboard focus is dropped to `document.body` instead of returning to the composer. Also, Tab inside the palette escapes into the background sidebar.',
-        reply: `I inspected \`src/components/command-palette/CommandPaletteDialog.tsx\` and \`src/components/composer/PromptComposer.tsx\` to isolate both focus regressions:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "getting a weird scroll jump when the ticket table streams in, can you grep for virtualizer? Also feels janky when we've got ~150 tickets loaded.",
+        reply: `Found \`useVirtualizer\` in \`src/features/inbox/TicketList.tsx\`. Two issues jump out right away:
 
-- **Root Cause 1 (Lost caret & selection):** The Radix/portal overlay closed synchronously on \`Escape\`, unmounting before the composer ref could reclaim focus, and \`PromptComposer\` only stored focus boolean state rather than the \`Selection\` / \`textarea.selectionStart\` offsets.
-- **Root Cause 2 (Broken focus trap):** A custom \`onKeyDownCapture\` handler called \`event.stopPropagation()\` on \`Tab\` to cycle palette sections, bypassing the dialog focus guard.
+- \`useTicketRowState(id)\` in \`src/stores/inboxSelectors.ts\` allocates a fresh \`{ unread, assignee, slaStatus }\` object on every SSE event, so \`React.memo\` on \`TicketRow\` never bails out.
+- \`groupTicketsByDay()\` runs unmemoized inside render and recreates \`Intl.DateTimeFormat\` per row on every scroll tick.
 
-**Changes applied:**
-\`\`\`ts
-// src/components/command-palette/useFocusRestore.ts
-const snapshotRef = useRef<{ el: HTMLElement; start: number | null; end: number | null } | null>(null);
-// Captured on open; restored inside requestAnimationFrame(() => { el.focus(); ... }) on close.
-\`\`\`
-- Added a circular \`Tab\` / \`Shift+Tab\` sentinel inside \`CommandPaletteDialog.tsx\` so focus wraps cleanly between the search input, filter chips, and action list.
-- **Verification:** Tested in Electron Chromium and Safari 18 WebKit; pressing \`Cmd+K\` then \`Escape\` restores exact \`selectionStart\` / \`selectionEnd\` in 100% of runs.`,
+Should I profile a 150-ticket scroll trace first or go ahead and split the selector?`,
       },
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'What if the user triggers a command from Cmd+K that opens a secondary modal—like "Switch Workspace" or "Rename Session"—instead of cancelling? We should make sure the restoration hook does not yank focus back to the composer and steal it from the new modal.',
-        reply: `Great catch. Unconditional restoration on unmount would race with commands that intentionally transfer focus to another surface:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'fix the selector and grouping first, then check the scroll trace',
+        reply: `Switched \`useTicketRowState\` to shallow-compared primitives and hoisted a module-level \`DateTimeFormat\` plus memoized flat items array (\`header\` + \`ticket\` rows).
 
-- **Fix in \`src/components/command-palette/CommandPaletteDialog.tsx\`:**
-  - Tagged close reasons as \`'dismiss'\` (\`Escape\`, backdrop click, second \`Cmd+K\`) vs \`'execute'\` (command selection).
-  - Focus restoration only runs when \`closeReason === 'dismiss'\`, or when \`closeReason === 'execute'\` and the executed command sets \`restoreFocus: true\` (e.g., inserting a snippet or toggling diff mode).
-  - Added a guard checking \`document.activeElement === document.body || paletteRoot.contains(document.activeElement)\` before restoring.
-- **Verification:** Added Playwright keyboard E2E cases in \`e2e/command-palette-focus.spec.ts\` verifying both \`Escape\` caret restoration and \`Rename Session\` modal focus handoff.`,
+In a 150-row DevTools trace, commit time during fast wheel scrolling dropped from ~22ms per frame down to ~3.4ms.`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'Can we also double-check that pressing Cmd+K while inside the Code Collab diff search box or Today Markdown editor restores selection there too, including contenteditable ranges?',
-        reply: `Verified and extended \`useFocusRestore.ts\` to handle both \`HTMLTextAreaElement\`/\`HTMLInputElement\` and \`contenteditable\` hosts (used by the Today Markdown outline editor):
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "scrolling is smooth now, but whenever a background ticket updates via SSE while I'm scrolled down looking at yesterday's queue, my scroll position jumps up by one row",
+        reply: `In \`TicketList.tsx\`, \`useVirtualizer\` was using array index keys instead of ticket IDs, and \`inboxStore\` re-sorted the \`Today\` group in place whenever \`updatedAt\` changed — shifting every index below it.
 
-- **Implementation detail:**
-  - For \`HTMLTextAreaElement\` / \`HTMLInputElement\`: saves \`selectionStart\`, \`selectionEnd\`, and \`selectionDirection\`, then calls \`el.setSelectionRange(start, end, direction)\`.
-  - For \`contenteditable\` editors: saves \`window.getSelection()?.getRangeAt(0).cloneRange()\` if \`el.contains(range.commonAncestorContainer)\` and re-applies \`selection.removeAllRanges(); selection.addRange(savedRange)\` inside \`requestAnimationFrame\`.
-- **Verification:** Tested across \`PromptComposer\` (textarea), \`DiffSearchInput\` (input), and \`TodayOutlineEditor\` (contenteditable); all three restore exact cursor offset and active selection highlight on \`Escape\`.`,
+Added \`getItemKey: (i) => items[i].key\` and enabled \`shouldAdjustScrollPositionOnItemSizeChange\`, plus pinned a \`"New activity above"\` pill when \`scrollOffset > 120\` instead of shifting rows above the viewport.`,
+      },
+      {
+        authorId: 'local:ben-okafor',
+        authorName: 'Ben Okafor',
+        user: "Wait — on the SSE stream side, `ticket.updated` fires for silent SLA metadata ticks too, not just customer replies. Shouldn't the list only bump tickets on `lastCustomerReplyAt`?",
+        reply: `Yes, \`inboxStore.ts\` was sorting on \`ticket.updatedAt\`. Changed the sort key to \`ticket.lastActivityAt\` (ignoring background SLA heartbeat ticks) so silent metric updates don't reorder the queue at all.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'nope, now pinned urgent tickets at the top get pushed down when new tickets stream in',
+        reply: `\`pinnedIds\` were folded into the same sorted array before slicing. Split \`pinnedItems\` into a dedicated sticky section above the virtualized body in \`TicketList.tsx\` so live updates only insert into the unpinned feed.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'run tests',
+        reply: `Ran \`pnpm vitest run src/features/inbox/TicketList.test.tsx\` — 11 passed, including the \`scrollTop\` invariance check during live SSE events.`,
       },
     ],
   },
   {
     key: 'hist-003',
-    title: 'Add incremental row chunking for 500-row GFM Markdown tables in session transcripts',
-    agentId: 'demo-gemini',
-    repoId: 'acme-web',
+    title: 'react 19 composer re-render spike',
+    agentId: 'demo-codex',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 9,
+    createdAtOffsetHours: 8,
     turns: [
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'When an agent prints a large GFM Markdown table—like a 500-row dependency audit or schema diff—the renderer freezes for nearly 400ms while mounting thousands of `<td>` cells at once. Let us optimize `src/components/markdown/MarkdownTable.tsx` without breaking horizontal scroll or column alignment.',
-        reply: `I benchmarked \`src/components/markdown/MarkdownTable.tsx\` with a 520-row, 7-column GFM table (3,640 \`<td>\` nodes) in React 19:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: `After bumping to React 19, typing in the ticket composer stutters when the @mention menu is mounted. Pasted the React Profiler output for a single keystroke:
 
-- **Root Cause:** \`rehype-react\` compiled every \`<tr>\` synchronously in one commit, and inline syntax/code spans inside each cell triggered 3,600+ tooltip and copy-button observer registrations.
-- **Optimization Strategy (Incremental Chunked Mounting + Locked Column Widths):**
-  - Rendered the \`<thead>\` plus first **80 rows** immediately on mount.
-  - Measured initial column widths once via \`ResizeObserver\` and froze \`table-layout: fixed\` \`<colgroup>\` widths so later chunks append with **0px CLS**.
-  - Scheduled subsequent 80-row batches via \`requestIdleCallback\` (with a 16ms \`setTimeout\` fallback) or eagerly when the user clicks \`Show all 520 rows\`.
-- **Metrics:** Initial mount blocking time dropped from **388ms to 29ms** (13.3x faster first paint), with zero horizontal column jitter as remaining chunks land.`,
+ReplyComposer: 1.8ms
+  MentionPopover: 29.4ms (props changed: filters, onSelect)
+    TeammateRow x48: 0.5ms each
+  ToolbarFormatting: 4.1ms (context changed: ComposerContext)`,
+        reply: `Two clear culprits in that trace:
+
+1. \`ComposerContext.Provider\` in \`src/components/composer/ComposerContext.tsx\` passes an inline \`{ draft, setDraft, attachments }\` object, so every keystroke re-renders \`ToolbarFormatting\` even though it only reads \`formatSelection\`.
+2. \`MentionPopover\` filters all 48 teammates synchronously on every keystroke instead of deferring the query.
+
+Want me to split the context into actions vs state, or switch \`MentionPopover\` to \`useDeferredValue\` first?`,
       },
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'Wait—if someone hits Cmd+F inside the browser or uses our in-transcript search before all chunks have streamed in, will rows 81-520 be unsearchable until idle chunks finish?',
-        reply: `Important edge case. If rows remain unmounted indefinitely or until scrolled, \`Cmd+F\` would miss rows 81-520:
-
-- **How we solved it:**
-  - Incremental chunks still mount automatically in the background across **~6 idle frames (~100ms total)** rather than waiting for scroll intersection, so the full table is in the DOM almost immediately after first paint without blocking input.
-  - Additionally, subscribed \`MarkdownTable\` to our \`TranscriptSearchContext\`: whenever an in-app search query becomes active, \`flushRemainingChunks()\` commits synchronously in a single transition so matches at row 490 highlight immediately.
-- **Verification:** Tested \`Cmd+F\` and transcript search against a 520-row table in \`MarkdownTable.test.tsx\`; search matches row 512 reliably and keeps initial interactive paint under **32ms**.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "let's do both, they're small",
+        reply: `Split \`ComposerActionsContext\` out from \`ComposerValueContext\` in \`src/components/composer/ComposerContext.tsx\`, wrapped \`MentionPopover\`'s filter query in \`useDeferredValue(query)\`, and memoized \`TeammateRow\`.`,
       },
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'What about the "Copy as CSV / Markdown" button in the table toolbar? Make sure copying right after render captures all 520 rows even if incremental mounting is still on batch 2.',
-        reply: `Checked \`src/components/markdown/TableToolbar.tsx\` and confirmed a subtle race if someone clicked Copy within the first 100ms:
-
-- **Root Cause:** The \`Copy Markdown\` handler previously walked rendered DOM \`<table>\` \`<tr>\` nodes whenever raw source offsets were missing, dropping unmounted batches beyond row 80.
-- **Fix in \`TableToolbar.tsx\` & \`MarkdownTable.tsx\`:**
-  - Passed the complete parsed AST row matrix (\`headers\`, \`alignments\`, \`rows\`) directly from \`hast\` props to \`TableToolbar\`, bypassing DOM scraping completely.
-  - Added RFC 4180 CSV escaping for embedded commas, quotes, and newlines inside cells.
-- **Verification:** Added a unit test in \`TableToolbar.test.tsx\` asserting \`Copy as CSV\` and \`Copy as Markdown\` return all 520 rows while \`mountedRowCount\` is still capped at \`80\` on initial paint.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'wait, now pressing Enter while typing fast selects the old highlighted teammate from before `useDeferredValue` caught up',
+        reply: `Right — \`activeIndex\` was reset inside a \`useEffect\` tied to \`filteredTeammates\`, leaving a 1-frame window where Enter acted on stale results. Reset \`activeIndex\` synchronously during render when \`deferredQuery !== query\` (and block Enter commit until \`query === deferredQuery\`).`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'nice, check the profiler again and run the composer specs',
+        reply: `Re-ran the keystroke trace: \`MentionPopover\` commit dropped from 29.4ms to 4.2ms and \`ToolbarFormatting\` no longer re-renders while typing. \`pnpm vitest run src/components/composer\` passed 16/16.`,
       },
     ],
   },
   {
     key: 'hist-004',
-    title:
-      'Eliminate streaming auto-scroll jitter in virtualized message list when code blocks grow',
-    agentId: 'demo-kimi',
-    repoId: 'acme-web',
+    title: 'Fix Vite chunk preload error after new deploys',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 12,
+    createdAtOffsetHours: 11,
     turns: [
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'During fast token streaming with fenced code blocks and nested lists, our transcript virtualizer vibrates by 1-2px at the bottom edge. Users also report that scrolling up to read an earlier diff gets overridden on the next token chunk.',
-        reply: `I reproduced both issues in \`src/components/transcript/MessageVirtualList.tsx\`:
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: `Users with an open tab are hitting a blank screen right after we ship a deploy. Where do we handle lazy route chunk failures? Seeing this in Sentry:
 
-- **Root Cause 1 (1-2px bottom oscillation):** \`useEffect\` called \`scrollToBottom()\` on every token delta while \`ResizeObserver\` on the active \`AssistantTurn\` node measured fractional subpixel height changes one frame later, fighting the virtualizer's \`totalSize\` estimate.
-- **Root Cause 2 (Scroll-lock hijack):** \`isAtBottom\` checked \`scrollHeight - scrollTop - clientHeight < 8\`, and a single code-block height growth pushed \`distanceFromBottom\` to \`24px\`, temporarily flipping state and triggering a forced jump when the next delta arrived.
+ChunkLoadError: Failed to fetch dynamically imported module: https://app.relay.io/assets/BillingSettings-Dk8a91f.js
+  at Lazy (<anonymous>)
+  at RouteErrorBoundary (src/app/RouteErrorBoundary.tsx:18:9)`,
+        reply: `Checked \`src/main.tsx\` and \`src/app/RouteErrorBoundary.tsx\` — there's no \`vite:preloadError\` handler wired up anywhere yet, and \`RouteErrorBoundary\` treats dynamic import failures like generic 500s.
 
-**Fix in \`MessageVirtualList.tsx\`:**
+When a new build invalidates old hashed chunk URLs on the CDN, Vite emits \`window.addEventListener('vite:preloadError', ...)\` before the lazy import rejects. I can add a guarded reload there.`,
+      },
+      {
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: "make sure it doesn't infinite-reload if the user is actually offline or the CDN is 503ing",
+        reply: `Added \`src/lib/chunkReloadGuard.ts\` and hooked it into \`src/main.tsx\`:
+
 \`\`\`ts
-const STICKY_BOTTOM_THRESHOLD_PX = 48;
-// User intent latch: cleared only on upward wheel/touch/keyboard scroll, re-engaged within 48px of bottom.
+window.addEventListener('vite:preloadError', (event) => {
+  const key = 'relay:chunk-reload-ts';
+  const last = Number(sessionStorage.getItem(key) ?? 0);
+  if (Date.now() - last < 15_000) return;
+  event.preventDefault();
+  sessionStorage.setItem(key, String(Date.now()));
+  window.location.reload();
+});
 \`\`\`
-- Coalesced \`ResizeObserver\` scroll adjustments into a single \`requestAnimationFrame\` callback aligned with virtualizer \`measureElement\`.
-- **Verification:** Streamed a 400-line TypeScript block at 16ms chunk intervals; zero vertical bounce observed and upward wheel scroll cleanly disengages follow mode.`,
+
+If a second failure happens within 15s (offline or broken CDN), it lets \`RouteErrorBoundary\` show the \`"Update available — Reload page"\` fallback card instead of looping.`,
       },
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'What if the user clicks the "Scroll to bottom" floating pill, or hits End/PageDown? Does the sticky latch re-engage cleanly without needing another incoming token?',
-        reply: `Yes — let's make explicit scroll-to-bottom actions deterministic:
-
-- **Updated \`scrollToBottom({ behavior })\` in \`src/components/transcript/MessageVirtualList.tsx\`:**
-  - Clicking the floating \`Jump to latest\` pill sets \`userDisengagedRef.current = false\` immediately and calls \`virtualizer.scrollToIndex(turns.length - 1, { align: 'end', behavior })\`.
-  - Added a \`scrollend\` (with 150ms fallback timer for Safari) reconciliation check in case a streaming code block grew during a smooth scroll animation, snapping the final few pixels cleanly.
-- **Verification:** Verified in unit tests with mocked \`ResizeObserver\` height growth during smooth scroll and manual Playwright trace on 60Hz and 120Hz ProMotion displays.`,
-      },
-      {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'One more edge case: when switching between two sessions in the sidebar, make sure the disengaged scroll latch from Session A does not carry over to Session B.',
-        reply: `Good catch — \`MessageVirtualList\` stays mounted across session switches for performance, so component-level refs would leak across sessions if not keyed or reset:
-
-- **Root Cause:** \`userDisengagedRef\` and \`lastMeasuredHeightRef\` persisted on the virtualizer wrapper across route parameter changes.
-- **Fix in \`src/components/transcript/MessageVirtualList.tsx\`:**
-  - Added a \`useLayoutEffect\` keyed on \`sessionId\` that resets \`userDisengagedRef.current = false\` and cancels any pending rAF scroll handle.
-  - Restores either the saved per-session \`scrollOffset\` from \`sessionScrollStore\` or pins cleanly to the tail when opening an unread session.
-- **Verification:** Added a multi-session switch test in \`MessageVirtualList.test.tsx\` confirming Session B opens pinned to bottom even after scrolling up in Session A.`,
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: "what if they've got an unsaved ticket draft when it triggers?",
+        reply: `Right — updated \`chunkReloadGuard.ts\` to skip auto-reload when \`hasDirtyDrafts()\` returns true and instead fire a persistent toast (\`"A new version of Relay is ready — click to reload"\`) so we don't wipe unsent text. Added unit tests in \`src/lib/chunkReloadGuard.test.ts\` (5/5 passed).`,
       },
     ],
   },
   {
     key: 'hist-005',
-    title: 'Tune dark-mode syntax and diff gutter foreground tokens to pass WCAG AA 4.5:1 contrast',
-    agentId: 'demo-devin',
-    repoId: 'acme-web',
+    title: 'mobile safari 100vh bottom bar clip',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 15,
+    createdAtOffsetHours: 14,
     turns: [
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'Our accessibility audit flagged the Code Collab diff viewer in dark mode: added/removed line numbers, inline word-diff badges, and muted comments fall below the 4.5:1 WCAG AA contrast ratio. Can you audit `src/styles/tokens-diff.css` and propose exact perceptual adjustments?',
-        reply: `I ran our contrast checker across all Code Collab dark-theme surface/foreground pairs in \`src/styles/tokens-diff.css\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "The reply bar at the bottom of `/tickets/:id` gets chopped off under Safari's bottom URL bar on iPhone. Can you check `TicketDetailLayout.tsx`?",
+        reply: `In \`src/features/tickets/TicketDetailLayout.tsx\`, the outer shell uses \`h-screen\` (\`height: 100vh\`). On mobile Safari, \`100vh\` equals the large viewport height with the toolbar collapsed, pushing the sticky footer below the visible fold when the URL bar is expanded.
 
-- **Failing tokens identified (against \`#121417\` base / \`#17261d\` added / \`#2a181b\` removed):**
-  - \`--diff-gutter-fg\`: \`#525866\` -> **2.84:1** (fails AA)
-  - \`--diff-add-gutter-fg\`: \`#4d8b65\` -> **3.61:1** (fails AA on \`#17261d\`)
-  - \`--diff-del-gutter-fg\`: \`#a35660\` -> **3.48:1** (fails AA on \`#2a181b\`)
-  - \`--syntax-comment-fg\`: \`#5c6370\` -> **3.12:1** (fails AA)
-
-**Updated OKLCH / Hex token values:**
-- \`--diff-gutter-fg\`: \`#7d8594\` (**5.02:1**)
-- \`--diff-add-gutter-fg\`: \`#6ec28b\` (**6.14:1** on \`#17261d\`)
-- \`--diff-del-gutter-fg\`: \`#e0838d\` (**5.88:1** on \`#2a181b\`)
-- \`--syntax-comment-fg\`: \`#7f8899\` (**5.18:1**)
-- **Verification:** Ran \`pnpm test:contrast\` across all 14 diff surface permutations; every text and line-number token now exceeds **4.8:1** while preserving subtle diff tint hierarchy.`,
+Switched the root container to \`min-h-screen\` with \`sticky bottom-0\` on the composer wrapper.`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'What about the inline word-level change highlights (`--diff-add-word-bg` and `--diff-del-word-bg`) when syntax highlighting tokens sit inside them? Sometimes bright green or amber syntax tokens clash with the word highlight background.',
-        reply: `Checked the worst-case syntax foregrounds inside inline word-diff spans (\`.diff-word-add\`, \`.diff-word-del\`):
-
-- **Root Cause:** \`--diff-add-word-bg\` used \`rgba(46, 160, 67, 0.42)\`, raising background luminance to \`#23472d\` and dropping blue/purple syntax tokens (\`#79a6ff\`, \`#b388ff\`) down to **3.4:1**.
-- **Fix in \`src/styles/tokens-diff.css\`:**
-  - Refined word-diff fills to \`rgba(46, 160, 67, 0.26)\` and \`rgba(248, 81, 73, 0.26)\` paired with a crisp \`1px solid\` bottom or inset border (\`rgba(86, 211, 100, 0.45)\` / \`rgba(255, 123, 114, 0.45)\`) so changed spans stay unmistakable without washing out syntax colors.
-- **Verification:** Verified every Shiki dark-plus syntax token inside word-diff spans meets **>= 4.6:1** contrast.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'nope that broke mobile safari height, try dvh instead',
+        reply: `Switched \`TicketDetailLayout.tsx\` from \`min-h-screen\` to \`h-dvh\` (\`100dvh\`, with \`h-screen\` fallback right before it for older browsers) so the flex column shrinks dynamically as the Safari chrome expands/collapses.`,
       },
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'Should we also add a high-contrast diff theme toggle or automated check so future token PRs cannot regress these ratios?',
-        reply: `Added both a CI regression guard and forced-colors CSS variable overrides:
-
-- **CI Contrast Guard:** Added \`scripts/check-diff-contrast.mjs\` wired into \`pnpm test:tokens\`, computing WCAG 2.1 relative luminance for every \`--diff-*\` foreground/background pair in both light and dark themes.
-- **High-Contrast Mode Support:**
-  - Added \`@media (prefers-contrast: more)\` overrides in \`src/styles/tokens-diff.css\` boosting gutter borders to \`1px solid\` and elevating muted tokens above **7.0:1**.
-  - Ensured distinct \`+\` / \`-\` prefix glyphs remain visible in the gutter for colorblind accessibility.
-- **Verification:** Confirmed \`pnpm test:tokens\` fails cleanly if any token drops below \`4.5:1\` and passes across all 14 diff surface pairs.`,
+        authorId: 'local:tessa-lindqvist',
+        authorName: 'Tessa Lindqvist',
+        user: 'Checked the staging URL inside our `relay-ios` WKWebView share sheet too — the send button sits right on top of the home indicator bar on iPhone 16.',
+        reply: `Added \`pb-[max(0.75rem,env(safe-area-inset-bottom))]\` to the composer footer in \`TicketDetailLayout.tsx\` and set \`viewport-fit=cover\` in \`index.html\` so both standalone Safari and the \`relay-ios\` WKWebView clear the home indicator.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'wait, now when the iOS software keyboard opens, `h-dvh` jumps awkwardly while scrolling messages',
+        reply: `Removed \`h-dvh\` from the inner scroll area and locked the outer shell with \`h-dvh overflow-hidden\` plus \`overscroll-behavior-y: contain\` on the message list, so the page body doesn't rubber-band behind the keyboard.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'verified on physical iphone + simulator, looks clean now. commit-ready?',
+        reply: `Ran \`pnpm --filter relay-web typecheck\` and \`pnpm exec playwright test e2e/ticket-mobile-layout.spec.ts\` — 4/4 passed across 390x844 and desktop viewports.`,
       },
     ],
   },
   {
     key: 'hist-006',
-    title: 'Fix Electron tray icon crispness on 150% and 200% Windows HiDPI multi-monitor setups',
-    agentId: 'demo-claude',
-    repoId: 'acme-web',
+    title: 'Design tokens for outbound webhook JSON viewer',
+    agentId: 'demo-gemini',
     mode: 'fast',
-    createdAtOffsetHours: 18,
+    createdAtOffsetHours: 17,
     turns: [
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'Windows users with a 4K external monitor at 200% scaling and a laptop panel at 150% report that our Electron system tray icon looks blurry or clipped after dragging windows across screens or changing display scaling.',
-        reply: `I inspected \`electron/main/trayManager.ts\` and our packaged icon assets under \`electron/resources/tray/\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "We're adding a JSON payload inspector for outbound webhooks in Settings. Any token pairing recs that match our existing Slate/Zinc UI without looking like a generic VS Code theme?",
+        reply: `Stick to 4 semantic syntax roles instead of a full rainbow palette so dense JSON stays scannable:
 
-- **Root Cause 1 (Single-scale PNG):** On Windows, \`trayManager.ts\` passed a single \`tray-16.png\` path to \`new Tray(image)\`, forcing Windows Explorer to bilinear-upscale a 16x16 bitmap to 24x24 (150%) and 32x32 (200%).
-- **Root Cause 2 (No display-change refresh):** \`nativeImage.createFromPath\` was invoked once at startup and never updated when \`screen.on('display-metrics-changed')\` fired after docking or changing DPI.
+- **Keys**: \`--syntax-key\` (\`zinc-700\` light / \`zinc-300\` dark) — high legibility, low visual noise
+- **Strings**: \`--syntax-string\` (\`emerald-700\` light / \`emerald-300\` dark)
+- **Numbers / Booleans**: \`--syntax-primitive\` (\`amber-700\` light / \`amber-300\` dark)
+- **Punctuation / Null**: \`--syntax-muted\` (\`zinc-400\` light / \`zinc-500\` dark)
 
-**Fix in \`electron/main/trayManager.ts\`:**
-\`\`\`ts
-// Build multi-representation NativeImage + multi-frame .ico on win32
-const icon = process.platform === 'win32'
-  ? nativeImage.createFromPath(path.join(resourcesDir, 'tray-win.ico'))
-  : loadMacTemplateImage(resourcesDir);
-\`\`\`
-- Bundled a multi-resolution \`tray-win.ico\` containing crisp pixel-aligned **16, 20, 24, 32, and 48px** PNG frames, plus \`@1x\`/\`@2x\`/\`@3x\` macOS template images.
-- Hooked \`screen.on('display-metrics-changed', ...)\` with a 150ms debounce to call \`tray.setImage(resolveTrayIcon())\`.
-- **Verification:** Verified sharp 1:1 pixel rendering at 100%, 125%, 150%, and 200% DPI in Windows 11 VM.`,
+Set \`font-variant-ligatures: none\` on the \`<pre>\` block so \`=>\` or \`!=\` inside webhook strings don't morph, and keep the copy button pinned top-right inside a subtle header strip rather than floating over line 1.`,
       },
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'Does our tray icon also show a status dot when an agent session is waiting on permission or actively streaming? Make sure the badge overlay draws cleanly at 150% and 200% too.',
-        reply: `Good catch — \`trayBadgeOverlay.ts\` previously composited a fixed 5x5px dot onto a 16x16 buffer before passing it to \`Tray\`, which smeared on 150%/200% displays:
-
-- **Fix implemented:**
-  - Pre-generated status-badged variants (\`tray-win-active.ico\`, \`tray-win-attention.ico\`) at build time across all 5 DPI frames (16/20/24/32/48px) with exact subpixel-free badge geometry.
-  - Switched \`setTrayBadgeState('idle' | 'active' | 'attention')\` to select the matching multi-frame icon directly, eliminating runtime canvas rasterization overhead in the Electron main process.
-- **Verification:** Verified all three tray states stay razor-sharp across 150% and 200% taskbar scales and clean up listeners on \`app.on('before-quit')\`.`,
-      },
-      {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'Also check Windows dark vs light taskbar theme switching—does the monochrome template icon invert properly when users toggle Windows System Accent / Light Taskbar mode?',
-        reply: `On macOS \`setTemplateImage(true)\` handles menu bar polarity automatically, but Windows does not use template flags for \`.ico\` tray icons:
-
-- **Fix in \`electron/main/trayManager.ts\`:**
-  - Added \`nativeTheme.on('updated', refreshTrayIcon)\` and selected \`tray-win-dark-*.ico\` vs \`tray-win-light-*.ico\` based on \`nativeTheme.shouldUseDarkColorsForSystemIntegratedUI\` (with fallback to \`shouldUseDarkColors\`).
-  - Ensured both \`display-metrics-changed\` and \`nativeTheme\` listeners are disposed inside the tray lifecycle teardown.
-- **Verification:** Toggled Windows Light/Dark taskbar mode live; tray icon polarity switches within one frame with zero flicker.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'what about long base64 signatures in the JSON? they blow out horizontal scroll',
+        reply: `Wrap string values over 120 chars behind an inline \`184 chars · Expand\` pill by default (while keeping the full un-truncated string in the Copy button payload), or toggle \`white-space: pre-wrap; overflow-wrap: anywhere\` on a toolbar wrap button.`,
       },
     ],
   },
   {
     key: 'hist-007',
-    title:
-      'Fix race condition where rapid session archive and undo leaves stale unread badge count',
+    title: 'fix dark mode diff gutter contrast',
     agentId: 'demo-codex',
-    repoId: 'acme-web',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 21,
+    createdAtOffsetHours: 20,
     turns: [
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'If a user archives a session that has unread replies and clicks "Undo" in the toast within 2 seconds, the sidebar unread badge count ends up off by 1—or goes negative if a background reply arrived during that window.',
-        reply: `I traced the state desync in \`src/stores/sessionArchiveStore.ts\` and \`src/stores/unreadBadgeStore.ts\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "Design QA flagged the line numbers in our SLA template diff view — they're barely readable in dark mode (`#3f3f46` on `#18181b`). Can you check our token file and bump them to pass WCAG AA?",
+        reply: `Checked \`src/styles/tokens.css\`: \`--diff-gutter-fg\` in \`[data-theme="dark"]\` is \`#3f3f46\` against \`#18181b\`, which is only ~1.9:1 contrast.
 
-- **Root Cause:** \`archiveSession()\` decremented a separate mutable \`totalUnreadCount\` integer synchronously, while \`undoArchive()\` restored \`isArchived: false\` without recalculating unread deltas if an SSE/WebSocket turn-completed event incremented \`unreadCount\` on the session while archived.
-- **Fix (Single Source of Truth):**
-  - Deleted the imperative \`totalUnreadCount\` cache and its \`increment\` / \`decrement\` mutations completely.
-  - Replaced it with a derived selector \`selectTotalUnreadCount(state)\` summing \`s.unreadCount\` strictly over non-archived, non-muted sessions (\`!s.isArchived && s.unreadCount > 0\`).
-- **Verification:** Added deterministic race tests simulating \`archive -> incoming turn event -> undo\` within 500ms; badge count stays exact across all transitions.`,
+Bumped \`--diff-gutter-fg\` to \`#8e8e9a\` (5.4:1 on \`#18181b\`, 4.7:1 on the added-line green tint \`#14291e\`), and updated \`--diff-gutter-border\` to \`#2e2e36\`.`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'Does archiving a session also reset its `unreadCount` to 0, or should undoing within the toast grace period bring back the unread dot on that session row too?',
-        reply: `Good UX question — right now \`archiveSession()\` clears \`unreadCount = 0\` immediately, which means undoing loses the unread indicator even though the user never opened the session:
-
-- **Refinement in \`src/stores/sessionArchiveStore.ts\`:**
-  - Snapshot \`previousUnreadCount\` inside the undo closure before zeroing \`unreadCount\` on archive, and only mark the session as \`read\` permanently once the 5-second undo window expires or is dismissed.
-  - If the user clicks \`Undo\`, restore \`Math.max(previousUnreadCount, currentSession.unreadCount)\` so both the session's unread dot and the workspace badge count reconcile accurately.
-- **Verification:** Verified in \`sessionArchiveStore.test.ts\` that archive + undo preserves the unread dot without ever double-counting.`,
-      },
-      {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'What about the Electron app dock/taskbar badge count? Make sure it subscribes to the exact same derived selector and clears cleanly on quit.',
-        reply: `Checked \`src/platform/electronBadgeSync.ts\` — it previously subscribed to the removed \`totalUnreadCount\` field:
-
-- **Fix applied:**
-  - Wired \`electronBadgeSync.ts\` to \`subscribeSelector(store, selectTotalUnreadCount, (count) => ipc.setBadgeCount(count))\`, deduplicating identical values so IPC is only invoked on actual count changes.
-  - Verified that \`app.setBadgeCount(0)\` is called on teardown when workspace state resets.
-- **Verification:** Ran \`pnpm test src/stores/sessionArchiveStore.test.ts src/platform/electronBadgeSync.test.ts\` (19 passed).`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'what about light mode?',
+        reply: `Light mode was \`#a1a1aa\` on \`#fafafa\` (~2.5:1), so I bumped \`--diff-gutter-fg\` in \`:root\` to \`#63636e\` (5.7:1). \`pnpm exec vitest run src/components/diff/DiffViewer.test.tsx\` passed (6/6).`,
       },
     ],
   },
   {
     key: 'hist-008',
-    title: 'Evaluate Canvas2D vs WebGPU overhead for live token throughput sparkline charts in UI',
+    title: 'Design review for multi-column SLA escalation rules settings layout',
     agentId: 'demo-gemini',
     mode: 'fast',
-    createdAtOffsetHours: 24,
+    createdAtOffsetHours: 23,
     turns: [
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'Before we build the live machine activity drawer showing 15-20 concurrent token-throughput sparklines per workspace, should we render them with Canvas2D, SVG, or WebGPU? Let us weigh Electron memory overhead, GPU stability, and frame cost.',
-        reply: `I ran a comparative benchmark in Electron 34 (Chromium 132) rendering **20 concurrent 120x28px sparklines** updating at 10Hz with 60 data points each:
+        authorId: 'local:rachel-morales',
+        authorName: 'Rachel Morales',
+        user: "Before Hannah builds the SLA escalation editor, we're debating a 560px slide-over drawer vs a dedicated `/settings/sla/:id` page. Each rule has 2-3 condition rows, a breach timer, and a Slack/PagerDuty target list. Which fits better?",
+        reply: `Go with a dedicated \`/settings/sla/:id\` page (or a wide 880px modal) rather than a 560px slide-over drawer.
 
-- **WebGPU:** Initializing a \`GPUDevice\` + swap-chain textures per panel consumed **42-48 MB** of GPU memory baseline, triggered context-loss stalls on older Windows Intel iGPUs, and failed in headless Linux VMs without Vulkan.
-- **Inline SVG:** Updating 20 \`<path d="...">\` strings at 10Hz caused style/paint invalidation across surrounding React DOM nodes (~6.4ms/tick CPU).
-- **Canvas2D (Recommended):** Using a single \`Path2D\` stroke + gradient fill per canvas with \`devicePixelRatio\` scaling consumed **<0.4% CPU** (**0.7ms/tick** total for all 20 charts) and **~2.1 MB** backing-store memory.
-
-**Architecture recommendation:** Use a lightweight \`SparklineCanvas\` React component backed by Canvas2D with \`IntersectionObserver\` pausing off-screen canvases.`,
-      },
-      {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'What about accessibility and high-DPI crispness on Retina displays? Screen readers cannot inspect a raw canvas, and we should avoid blurry strokes when zooming Electron.',
-        reply: `Agreed — Canvas2D needs explicit accessibility semantics and HiDPI tracking:
-
-- **Accessibility:**
-  - Render \`<canvas role="img" aria-label={summary}>\` summarizing current throughput, 60s peak, and trend (e.g., \`"Token throughput: 64 tok/s, peak 98 tok/s"\`).
-  - Throttle \`aria-label\` updates to 2-second intervals so assistive technology is not flooded at 10Hz.
-- **HiDPI & Zoom Crispness:**
-  - Track \`window.devicePixelRatio\` via \`matchMedia(\`(resolution: \${dpr}dppx)\`)\` and \`ResizeObserver\`, scaling \`canvas.width = cssWidth * dpr\` and offsetting 1px strokes by \`0.5px\`.
-- **Reduced Motion:** Honor \`prefers-reduced-motion: reduce\` by switching from sliding frames to 2-second stepped updates.`,
-      },
-      {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'Let us also make sure the chart colors pull from our CSS design tokens cleanly when the user toggles between Light, Dark, and High-Contrast themes.',
-        reply: `Good call — Canvas2D strokes cannot read CSS custom properties directly inside \`ctx.strokeStyle\`:
-
-- **Pattern to standardize:**
-  - Read resolved colors once per theme change via \`getComputedStyle(canvasRef.current).getPropertyValue('--color-sparkline-stroke')\` inside a shared \`useThemeCanvasTokens()\` hook subscribed to \`ThemeContext\`.
-  - Redraw immediately inside the theme-change effect even if the data stream is currently idle, so theme switches never leave stale light/dark strokes on screen.
-- **Next step:** Ready to implement \`SparklineCanvas.tsx\` in \`acme-web\` under \`src/components/metrics/\` once the telemetry schema settles.`,
+Once a condition row has \`Field\` + \`Operator\` + \`Value\` + \`Remove\`, 560px forces each condition to wrap onto two lines, and nested Slack channel pickers clip awkwardly near the right edge. A full settings subpage also gives you room for a live \`"Preview matching tickets"\` count column on the right and shareable deep links from audit logs.`,
       },
     ],
   },
   {
     key: 'hist-009',
-    title: 'Support dragging files from sidebar repo tree into chat composer as reference chips',
-    agentId: 'demo-kimi',
-    repoId: 'acme-web',
+    title: 'Debounce inbox search input without stale results',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 27,
+    createdAtOffsetHours: 26,
     turns: [
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'Developers frequently browse files in the sidebar repository tree and want to drag `src/api/auth.ts` or an entire folder directly into the chat composer to attach it as an `@path` reference chip. Right now dropping onto the composer pastes raw OS file paths or nothing at all.',
-        reply: `I inspected \`src/components/repo-tree/RepoTreeItem.tsx\` and \`src/components/composer/PromptComposer.tsx\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'When I type fast in the inbox search bar and then backspace, an older slower response sometimes arrives late and overwrites the newer search results. Can you look at `src/features/inbox/useTicketSearch.ts`?',
+        reply: `\`useTicketSearch.ts\` debounces the query string by 200ms with \`setTimeout\`, but the \`fetchTickets(query)\` call inside \`useEffect\` has no \`AbortController\` and doesn't ignore out-of-order responses.
 
-- **Root Cause:** \`RepoTreeItem\` had \`draggable\` disabled, and \`PromptComposer\` only handled \`text/plain\` and \`Files\` (OS desktop drops), ignoring internal workspace-relative paths.
-- **Implemented Drag & Drop Protocol:**
-  - On \`onDragStart\` in \`RepoTreeItem.tsx\`: populated a custom MIME type \`application/x-lody-repo-path\` with JSON \`{ repoId, relativePath, kind: 'file' | 'dir' }\`, plus \`text/plain\` fallback \`@src/api/auth.ts\`.
-  - On \`onDragOver\` / \`onDrop\` in \`PromptComposer.tsx\`: highlighted a subtle drop-ring border, decoded \`application/x-lody-repo-path\`, and inserted a structured \`FileReferenceChip\` at the current caret (or appended with a trailing space if unfocused).
-- **Verification:** Tested dragging single files, multi-segment nested paths, and folders into both empty and mid-sentence composer drafts.`,
+If \`"billing"\` takes 400ms and \`""\` (cleared) takes 40ms, \`"billing"\` resolves last and stomps on the reset list.`,
       },
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'What happens if the user drags a file from Repo A into a session bound to Repo B, or drops a file with spaces in its name? Also check how backspace deletes the chip.',
-        reply: `Good edge cases to lock down:
-
-- **Cross-repo guard:** When \`payload.repoId !== activeSessionRepoId\`, \`PromptComposer\` displays a non-blocking tooltip warning (\`"File belongs to another repository"\`) and skips chip insertion—or inserts a plain path string if the session has no bound repo.
-- **Spaces & special chars:** Chips store the unescaped \`relativePath\` in structured turn metadata and serialize as quoted \`@"path with spaces/file.ts"\` in plain-text prompt serialization.
-- **Backspace / Undo behavior:** Pressing \`Backspace\` directly after a chip selects/removes the whole chip atomically in one keystroke instead of leaving a dangling \`@path\` fragment.
-- **Verification:** Added 8 unit tests in \`PromptComposerDnd.test.tsx\` covering spaces, cross-repo drops, and atomic chip deletion.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'wire up AbortController and skip debounce when clearing to empty string',
+        reply: `Updated \`src/features/inbox/useTicketSearch.ts\`:
+- Passes \`controller.signal\` into \`fetchTickets(query, { signal })\` and calls \`controller.abort()\` in the effect cleanup.
+- Bypasses the 180ms debounce when \`query.trim() === ''\` so clicking Clear resets immediately.
+- Keeps a monotonic \`requestSeq\` check before calling \`setResults\` as a second guard.`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'Let us also make sure Electron external Finder/Explorer file drops onto the composer still work for attaching screenshots or local logs without getting intercepted by the repo-tree drop handler.',
-        reply: `Verified the drop handler precedence in \`src/components/composer/PromptComposer.tsx\`:
-
-- **Priority order:**
-  1. Check \`e.dataTransfer.types.includes('application/x-lody-repo-path')\` -> insert \`FileReferenceChip\`.
-  2. Else check \`e.dataTransfer.files.length > 0\` -> route to \`AttachmentDropZone\` for image/log uploads.
-  3. Else fall back to standard \`text/plain\` paste at caret.
-- Calling \`e.preventDefault()\` and \`e.stopPropagation()\` strictly when step 1 or 2 matches ensures native text selection drag-and-drop inside the textarea remains intact.
-- **Verification:** Confirmed PNG screenshot drops from macOS Finder attach as image previews while internal tree drags insert \`@path\` chips cleanly.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'run tests',
+        reply: `Added a fake-timer test in \`src/features/inbox/useTicketSearch.test.ts\` where the first query resolves after the second; \`pnpm vitest run src/features/inbox/useTicketSearch.test.ts\` passed (7/7).`,
       },
     ],
   },
   {
     key: 'hist-010',
-    title: 'Audit global keyboard shortcuts across macOS, Windows, and Linux for OS collisions',
-    agentId: 'demo-devin',
-    repoId: 'acme-web',
+    title: 'tailwind v4 border-color migration',
+    agentId: 'demo-codex',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 30,
+    createdAtOffsetHours: 29,
     turns: [
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'Windows and Linux testers are hitting nasty shortcut collisions: `Ctrl+W` closes the entire Electron window instead of closing the active diff tab, and `Alt+Left` triggers browser history navigation on Linux. Let us audit `src/keybindings/shortcutRegistry.ts` and `electron/main/menu.ts`.',
-        reply: `I audited all 34 registered bindings across \`src/keybindings/shortcutRegistry.ts\` and \`electron/main/menu.ts\`:
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: `Half our borders turned bright black/dark gray after upgrading to Tailwind v4, and \`pnpm build\` also warned on a few old config utilities:
 
-- **Collisions found:**
-  1. **Close Tab (\`Mod+W\`):** Electron's default \`Role: 'close'\` menu item intercepted \`Ctrl+W\` before the renderer could close an open diff/file tab.
-  2. **Back/Forward (\`Alt+Left\` / \`Alt+Right\`):** Linux/Windows Chromium treated \`Alt+Arrow\` as history navigation even when mapped to \`Previous/Next Session\`.
-  3. **Toggle Sidebar (\`Ctrl+B\`):** Collided with cursor-left readline binding inside terminal panes when focused.
+▲ [WARNING] Cannot apply unknown utility class \`border-gray-200\` inside \`@apply\`
+    src/styles/components.css:14:5`,
+        reply: `Tailwind v4 changed two defaults that hit both issues:
 
-**Applied fixes:**
-- Normalized modifiers via \`isMacPlatform()\` (\`Cmd\` on Darwin, \`Ctrl\`/\`Ctrl+Shift\` on Win/Linux) and removed \`accelerator: 'CmdOrCtrl+W'\` from window close—remapping window close to \`Cmd+Shift+W\` / \`Ctrl+Shift+W\`.
-- Called \`event.preventDefault()\` in \`webContents.on('before-input-event')\` for handled \`Alt+Left/Right\` navigation shortcuts.
-- **Verification:** Added cross-platform matrix tests in \`shortcutRegistry.test.ts\` covering \`darwin\`, \`win32\`, and \`linux\` modifier resolution.`,
+1. Bare \`border\` now defaults to \`currentColor\` instead of \`gray-200\`.
+2. \`src/styles/components.css\` uses \`@apply\` without \`@reference "./app.css";\`.
+
+Want me to add the v4 \`@layer base { *, ::before, ::after { border-color: var(--color-zinc-200); } }\` compat rule, or update the components explicitly?`,
       },
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'What about international keyboard layouts like AZERTY or German QWERTZ where `Cmd+/` or `Ctrl+[` requires Shift or AltGr? Do we match by `event.code` or `event.key`?',
-        reply: `Currently \`shortcutRegistry.ts\` matched \`event.key.toLowerCase()\`, which breaks \`Cmd+/\` on German QWERTZ (where \`/\` is \`Shift+7\`) and French AZERTY:
-
-- **Fix in \`src/keybindings/matchShortcut.ts\`:**
-  - Switched bracket, slash, and digit shortcuts (\`Mod+/\`, \`Mod+[\`, \`Mod+]\`, \`Mod+1..9\`) to match physical \`event.code\` (\`Slash\`, \`BracketLeft\`, \`Digit1\`) so positional shortcuts work identically across QWERTY/QWERTZ/AZERTY.
-  - Kept letter shortcuts (\`Mod+K\`, \`Mod+S\`) matched via \`event.key\` so Dvorak/Colemak users keep semantic key bindings.
-  - Added an \`!e.getModifierState('AltGraph')\` guard on Windows/Linux so \`AltGr\` special characters like \`@\` or \`{\` never trigger \`Ctrl+Alt\` shortcuts.
-- **Verification:** Added unit tests simulating German QWERTZ and Windows \`AltGraph\` key events in \`matchShortcut.test.ts\`.`,
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: "try updating the bare `border` classes directly first, I'd rather not carry a global border-color override forever",
+        reply: `Ran a codemod across \`src/\` replacing bare \`border\` / \`border-t\` / \`border-b\` classes with explicit \`border-border\` tokens, and added \`@reference\` to \`src/styles/components.css\`.`,
       },
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'Make sure the shortcuts cheatsheet modal (`Cmd+?`) reads directly from `shortcutRegistry.ts` so displayed keycaps match the actual platform bindings.',
-        reply: `Checked \`src/components/help/ShortcutCheatsheetModal.tsx\` — half of its entries were hardcoded JSX strings showing macOS glyphs (\`⌘W\`) even on Windows and Linux:
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: `revert that, the codemod mangled dynamic template strings in DataTable and Badges:
 
-- **Root Cause:** Static tooltip and modal strings bypassed \`shortcutRegistry.ts\`, drifting out of sync whenever bindings changed.
-- **Fix in \`ShortcutCheatsheetModal.tsx\`:**
-  - Refactored the modal to map directly over \`SHORTCUT_DEFINITIONS\` from \`src/keybindings/shortcutRegistry.ts\`.
-  - Formatted keycaps via \`formatShortcutForPlatform(def, platform)\`, rendering \`Ctrl\` / \`Alt\` / \`Shift\` on Win/Linux and \`⌘\` / \`⌥\` / \`⇧\` on macOS.
-- **Verification:** Snapshot and DOM assertion tests in \`ShortcutCheatsheetModal.test.tsx\` confirm zero hardcoded \`⌘\` glyphs render on \`linux\` or \`win32\`.`,
+- className={\`border \${active ? 'border-blue-500' : ''}\`}
++ className={\`border-border \${active ? 'border-blue-500' : ''}\`} (specificity collision broke active blue ring)`,
+        reply: `Reverted the component-wide codemod. Restored clean working tree on \`src/components/\` while keeping only the \`@reference\` fix in \`src/styles/components.css\`.`,
+      },
+      {
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: "let's use the `@layer base` compat rule for now so dark mode borders also stay intact",
+        reply: `Added the scoped \`@layer base\` fallback in \`src/styles/app.css\` using \`var(--border-subtle)\` (which flips cleanly between light and dark themes), so explicit classes like \`border-blue-500\` still win without specificity collisions.`,
+      },
+      {
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'what about `<input>` focus rings and `divide-y`?',
+        reply: `Included \`divide-x\` / \`divide-y\` children in the same \`@layer base\` rule (\`--border-subtle\`) and verified \`ring-offset-background\` on inputs in \`src/styles/app.css\`.`,
+      },
+      {
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'build and run visual smoke tests',
+        reply: `\`pnpm --filter relay-web build\` exited 0 with zero CSS warnings, and \`pnpm exec playwright test e2e/theme-borders.spec.ts\` passed (8/8 across light and dark mode).`,
       },
     ],
   },
   {
     key: 'hist-011',
-    title:
-      'Add side-by-side vs unified diff toggle with persisted preference and responsive fallback',
+    title: 'Fix hydration mismatch on localized relative timestamps in SSR shell',
     agentId: 'demo-claude',
-    repoId: 'acme-web',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 33,
+    createdAtOffsetHours: 32,
     turns: [
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'Reviewers want a toolbar toggle in the Code Collab diff viewer to switch between side-by-side split view and unified inline view, persisted across restarts. Also, split view becomes unreadable when the right-hand diff drawer shrinks below 760px.',
-        reply: `I implemented the split/unified diff mode toggle across \`src/components/diff/DiffViewerToolbar.tsx\` and \`src/components/diff/DiffPane.tsx\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: `Can you grep where we format relative timestamps? Seeing hydration warnings on \`/tickets\`:
 
-- **Persisted Preference:** Added \`diffLayoutMode: 'split' | 'unified'\` to \`useViewerPreferencesStore\` backed by \`electron-settings.json\` (and \`localStorage\` in web mode).
-- **Responsive Auto-Fallback:** Attached a \`ResizeObserver\` on the \`DiffPane\` container; whenever \`containerWidth < 760\`, \`effectiveMode\` automatically resolves to \`'unified'\` while preserving the user's underlying \`'split'\` preference for when they widen the pane again.
-- **Toolbar Affordance:** Added a segmented toggle button with tooltip explaining \`Auto-unified below 760px\` when the viewport constraint is active.
-- **Verification:** Added tests in \`DiffPane.test.tsx\` verifying persistence round-trip and automatic split -> unified -> split transitions across 750px and 820px container widths.`,
+Hydration failed because the server rendered HTML didn't match the client.
+  - Server: "2 hours ago" (UTC)
+  - Client: "2h ago"
+  at RelativeTime (src/components/RelativeTime.tsx:24:11)`,
+        reply: `Found \`src/components/RelativeTime.tsx\`. The server renders in UTC with \`Date.now()\` during SSR, while the client runs \`formatDistanceToNow()\` in the browser's locale/clock a few hundred milliseconds later — triggering a mismatch right at minute boundaries (and between server/client locale defaults).
+
+We can render the deterministic ISO/short UTC date on initial pass, then switch to the live relative string after mount in \`useEffect\`, keeping the exact UTC timestamp in the \`title\` attribute.`,
       },
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'When switching between Split and Unified mid-review on a 1,200-line file, does the viewer preserve the user’s scroll position on the hunk they were reading?',
-        reply: `Without anchoring, toggling modes reset \`scrollTop\` to \`0\` because split view has ~50% fewer vertical rows than unified view:
-
-- **Scroll Anchor Preservation:**
-  - Before toggling \`diffLayoutMode\`, captured the top visible hunk/line key (\`firstVisibleLineKey\`) from the virtualizer's visible range.
-  - Inside \`useLayoutEffect\` after the layout mode flips, resolved the new row index for \`firstVisibleLineKey\` and called \`virtualizer.scrollToIndex(nextIndex, { align: 'start' })\`.
-- **Verification:** Toggling split <-> unified while inspecting line 412 keeps line 412 pinned within 1 row of the top viewport edge.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user:
+          "won't switching in useEffect cause a visible flash of `" +
+          '2026-12-18' +
+          '` -> `' +
+          '4m ago' +
+          '` on every ticket row?',
+        reply: `Fair — if we pass \`renderedAtMs\` from the SSR request payload into \`<TimeProvider nowMs={...}>\` and pin \`locale\` from the request header, server and client compute the exact same relative string on first render. We only tick live updates after the first 30s interval fires.`,
       },
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'In side-by-side mode with long un-wrapped lines, make sure the left (old) and right (new) code columns stay horizontally synchronized when scrolling with a trackpad.',
-        reply: `Checked split-view horizontal scrolling in \`src/components/diff/SplitDiffRowList.tsx\`:
-
-- **Root Cause:** Left (old) and right (new) code columns previously used independent \`overflow-x: auto\` containers, causing long unwrapped lines to drift out of horizontal alignment during trackpad swipes.
-- **Fix in \`SplitDiffRowList.tsx\`:**
-  - Wired a lightweight rAF-guarded \`syncHorizontalScroll\` listener between the two horizontal scroll containers using a \`syncingPaneRef\` re-entrancy lock to avoid ping-pong scroll events.
-  - Synchronized \`scrollLeft\` on initial file switch and horizontal scrollbar drag as well as wheel events.
-- **Verification:** Horizontal trackpad swipe in either side-by-side column keeps both columns locked within \`0px\` offset in Playwright scroll tests.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'nice, wire that up and add a test for the SSR/client clock skew case',
+        reply: `Added \`TimeProvider\` in \`src/components/RelativeTime.tsx\` with an explicit \`initialNowMs\` prop from the SSR loader and deterministic \`en-US\` / user-locale matching. Added a Vitest SSR \`renderToString\` + \`hydrateRoot\` test in \`src/components/RelativeTime.test.tsx\` (5/5 passed, zero console warnings).`,
       },
     ],
   },
   {
     key: 'hist-012',
-    title:
-      'Preserve nested child subtrees when dropping Today outline nodes onto collapsed parents',
-    agentId: 'demo-codex',
-    repoId: 'acme-web',
+    title: 'sticky table header z-index overlap',
+    agentId: 'demo-kimi',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 36,
+    createdAtOffsetHours: 35,
     turns: [
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'In our Today Markdown outliner, dragging a parent task that has 3 nested subtasks onto a collapsed heading deletes or flattens the 3 subtasks when you expand the target later. Let us fix the tree move logic in `src/components/today/outlineTreeOps.ts`.',
-        reply: `I traced the bug in \`src/components/today/outlineTreeOps.ts\` and \`src/components/today/TodayOutlineEditor.tsx\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'Why does the `TicketTable` sticky `<thead>` paint on top of the row-action dropdown menu when scrolled down, even though the dropdown has `z-50`?',
+        reply: `In \`src/features/inbox/TicketTable.tsx\`, each \`<tbody>\` row has \`transform: translateY(...)\` for virtualization, which creates a new stacking context per row. That traps the row's \`z-50\` dropdown inside its own row stacking context, so the sibling \`<thead>\` (\`position: sticky; z-10\`) paints above it.
 
-- **Root Cause:** The drag-drop handler serialized only the visible flat row array, extracted the dragged node's Markdown text, deleted it, and inserted a single bullet under the target—orphaning or dropping child Loro Tree nodes when the dragged parent was collapsed or moved into a collapsed target.
-- **Fix (Atomic CRDT Tree Move):**
-  - Replaced delete+reinsert with \`doc.getTree('outline').move(draggedNodeId, targetParentId, targetIndex)\`, which transfers the entire subtree atomically in one CRDT transaction while preserving node IDs, checkbox states, and nested children.
-  - Auto-expanded \`targetParentId\` upon drop so the user immediately sees the moved subtree landed in the expected spot.
-- **Verification:** Added tests in \`outlineTreeOps.test.ts\` verifying a 3-level subtree dropped onto a collapsed heading retains all descendants and task states.`,
-      },
-      {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'What if the user accidentally drags a parent node onto one of its own nested descendants? Make sure we block cyclic drops before calling Loro Tree `move()`.',
-        reply: `Good defensive check — dropping an ancestor onto its own descendant would throw a cycle error in Loro Tree and break the drag interaction:
-
-- **Fix in \`src/components/today/outlineDnd.ts\`:**
-  - Added \`isDescendantOf(tree, candidateTargetId, draggedNodeId)\` walking parent pointers upward in O(depth).
-  - Disabled drop-target indicators and rejected drop commits whenever \`candidateTargetId === draggedNodeId\` or \`isDescendantOf(...)\` is true.
-- **Verification:** Added cycle-prevention unit tests asserting drag-over rejects self and descendant targets cleanly.`,
-      },
-      {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'Also verify that pressing Cmd+Z immediately after dropping moves the entire subtree back to its original parent and position in a single undo step.',
-        reply: `Verified undo granularity with \`LoroUndoManager\` in \`src/components/today/TodayOutlineEditor.tsx\`:
-
-- **Root Cause:** Expanding the collapsed target parent mutated the same CRDT metadata map outside the drag transaction, splitting undo into two separate \`Cmd+Z\` steps.
-- **Fix in \`TodayOutlineEditor.tsx\`:**
-  - Excluded ephemeral UI collapse/expand state from the tracked document \`UndoManager\` origin filter.
-  - Wrapped the \`tree.move()\` and sibling re-indexing inside one atomic CRDT commit with \`origin: 'user-outline-dnd'\`.
-- **Verification:** Pressing \`Cmd+Z\` immediately after a subtree drag-and-drop restores the dragged node and all 3 nested children to their exact prior parent and index in a single step.`,
+Render the row-action \`DropdownMenu.Portal\` into \`document.body\` (outside the virtualized \`<tbody>\`) so its \`z-50\` competes in the root stacking context instead of inside the transformed row.`,
       },
     ],
   },
   {
     key: 'hist-013',
-    title:
-      'Lazy-load Shiki language grammars in code previewer to keep renderer initial bundle lean',
-    agentId: 'demo-gemini',
-    repoId: 'acme-web',
+    title: 'Add arrow-key nav to inbox filter combobox',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 39,
+    createdAtOffsetHours: 38,
     turns: [
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'Our renderer main bundle ballooned by 2.4 MB after adding Shiki syntax highlighting for Swift, Rust, Zig, Nix, and SQL in the code previewer. Let us switch to dynamic grammar imports in `src/lib/syntax/shikiHighlighter.ts` without causing flashes of unstyled code.',
-        reply: `I analyzed the Vite bundle breakdown for \`src/lib/syntax/shikiHighlighter.ts\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "Keyboard users can't ArrowDown through the inbox filter combobox (`Status`, `Priority`, `Assignee`) — focus stays trapped in the filter search input. Check `src/features/inbox/FilterCombobox.tsx`.",
+        reply: `In \`FilterCombobox.tsx\`, the \`<input>\` captures focus while options live in a separate \`<ul>\`, and there's no \`onKeyDown\` handler for \`ArrowDown\` / \`ArrowUp\` / \`Enter\` or \`aria-activedescendant\`.
 
-- **Root Cause:** \`import { bundledLanguages } from 'shiki'\` pulled all 180+ TextMate grammar JSON chunks directly into the initial renderer chunk.
-- **Implemented Lazy Grammar Loader:**
-  - Initialized a lightweight singleton \`createHighlighterCore({ engine: createOnigurumaEngine(...) })\` with only \`typescript\`, \`tsx\`, \`json\`, \`bash\`, and \`markdown\` preloaded (<140 KB gzipped).
-  - Loaded additional grammars on demand via \`highlighter.loadLanguage(dynamicImportMap[lang])\` with an in-flight promise map so concurrent code blocks for the same language share one fetch.
-  - While a grammar chunk loads (~8-15ms), rendered plain monospace lines with matching line heights and background tokens so layout never shifts.
-- **Metrics:** Initial renderer JS payload dropped by **2.18 MB** (raw) / **510 KB** (gzipped), improving cold renderer parse time by **165ms**.`,
+Quick question: when pressing \`ArrowDown\` on the last option, should it wrap back to the first option or stop at the bottom?`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'What if a session transcript contains an obscure language tag like `mermaid-sequence` or `envrc` that is not in Shiki’s dynamic map? Make sure it falls back gracefully instead of throwing an unhandled rejection.',
-        reply: `Checked \`resolveShikiLanguage(langTag)\` in \`src/lib/syntax/shikiHighlighter.ts\`:
-
-- **Fix implemented:**
-  - Added an alias table (\`envrc\` -> \`bash\`, \`yml\` -> \`yaml\`, \`cts\` -> \`typescript\`, \`rs\` -> \`rust\`).
-  - If the normalized language ID is absent from \`dynamicImportMap\`, immediately return \`'text'\` without calling \`loadLanguage()\`, avoiding failed chunk fetches and uncaught promises.
-  - Wrapped dynamic chunk imports in a \`try/catch\` that falls back to plain text rendering on offline/corrupted asset errors.
-- **Verification:** Tested unknown tags (\`foo-lang\`), aliases (\`envrc\`), and offline chunk-load failure in \`shikiHighlighter.test.ts\`.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'wrap around, and make sure Home/End jump to top and bottom',
+        reply: `Added \`ArrowDown\` / \`ArrowUp\` wrap-around, \`Home\` / \`End\`, and \`Enter\` selection in \`FilterCombobox.tsx\`, wired to \`aria-activedescendant\` on the input plus \`scrollIntoView({ block: 'nearest' })\` on the highlighted option.`,
       },
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'Does switching between Light and Dark themes re-highlight already visible code blocks cleanly without re-fetching grammars?',
-        reply: `Yes — configured \`codeToHtml\` / \`codeToTokens\` in \`src/lib/syntax/shikiHighlighter.ts\` with dual-theme CSS variable output:
-
-- **Implementation:**
-  - Passed \`themes: { light: 'github-light', dark: 'github-dark-default' }\` with \`defaultColor: false\` so Shiki emits \`--shiki-light\` and \`--shiki-dark\` inline styles once per token.
-  - Added theme selector rules in \`src/styles/tokens-syntax.css\` switching token foregrounds purely in CSS.
-- **Performance:** Toggling between Light, Dark, and System themes updates all visible code blocks in **<1ms** with zero re-tokenization or grammar chunk reloads.
-- **Verification:** Confirmed zero network/chunk fetches and instant color transition during live Electron theme toggle tests.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'what happens if the user filters down to 0 matches and hits Enter?',
+        reply: `Guarded \`Enter\` so it's a no-op when \`filteredOptions.length === 0\` (and resets \`activeIndex\` to \`0\` whenever the query changes).`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'run tests',
+        reply: `Added keyboard navigation specs in \`src/features/inbox/FilterCombobox.test.tsx\` — 9/9 passed.`,
       },
     ],
   },
   {
     key: 'hist-014',
-    title:
-      'Design unified diff comment anchoring across rebased commits using AST line fingerprints',
-    agentId: 'demo-kimi',
+    title: 'Audit Playwright waitForResponse flakes in CI',
+    agentId: 'demo-devin',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 42,
+    createdAtOffsetHours: 41,
     turns: [
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'Right now Code Collab review comments store `(filePath, side, lineNumber)` relative to a specific turn snapshot. Whenever a developer rebases or edits lines above a comment, the thread either jumps to the wrong line or disappears. Let us design a resilient anchoring spec.',
-        reply: `Here is a lightweight, deterministic anchoring design suited for Code Collab without requiring full server-side language servers:
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: `\`tickets-bulk-close.spec.ts\` keeps timing out in CI ~1 out of 5 runs:
 
-- **1. Anchor Record Schema:**
-  - Store \`commitOrSnapshotId\`, \`filePath\`, \`side: 'old' | 'new'\`, \`lineNumber\`, \`lineHash\` (trimmed line SHA-1/FNV-1a), plus a **3-line context window** (\`beforeHashes[2]\`, \`afterHashes[2]\`) and optional \`symbolPath\` (nearest enclosing function/class header).
-- **2. Re-anchoring Resolution Order (when viewing a newer snapshot):**
-  1. **Exact hunk offset:** Map through the line-delta diff between \`anchorSnapshot\` and \`currentSnapshot\` (handles 90% of edits above the line in O(hunks)).
-  2. **Context fingerprint search:** If the hunk was modified, scan +/-40 lines (or within \`symbolPath\`) for the highest-scoring context hash match.
-  3. **Orphaned state:** If the target lines were deleted, surface the thread in a collapsible \`Outdated / Deleted Lines\` drawer at the top of the file diff rather than hiding it silently.
-- **Result:** Comments survive unrelated rebases cleanly and clearly signal when the commented code itself was rewritten.`,
+1) [chromium] › e2e/tickets-bulk-close.spec.ts:34:5 › closes selected tickets
+  Test timeout of 30000ms exceeded.
+  Error: page.waitForResponse: Test ended.
+    at e2e/tickets-bulk-close.spec.ts:41:16`,
+        reply: `Looked at \`e2e/tickets-bulk-close.spec.ts\` around line 38:
+
+\`\`\`ts
+await page.getByRole('button', { name: 'Close selected' }).click();
+await page.waitForResponse((res) => res.url().includes('/api/tickets/bulk') && res.status() === 200);
+\`\`\`
+
+Because \`click()\` is awaited before \`waitForResponse()\` is registered, fast API responses in CI resolve before Playwright starts listening. Registering \`const responsePromise = page.waitForResponse(...)\` before \`click()\` and bumping the action timeout should fix it.`,
       },
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'What about files with lots of repeated boilerplate lines—like closing braces `}` or `return null;`—where a 3-line context hash might match multiple spots nearby?',
-        reply: `Great edge case — duplicate \`}\` or \`return null;\` blocks can easily trick naive line-hash matching:
-
-- **Tie-breaker rules to include in the spec:**
-  - Require **both** \`lineHash\` AND at least 2 of 4 context lines to match when lines shift outside the diff-offset projection; a single \`}\` line alone is never sufficient.
-  - Weight distance from the diff-projected line (\`1 / (1 + abs(candidateLine - projectedLine))\`) and bonus weight if \`symbolPath\` matches.
-  - If two candidates tie within 5% score, mark the anchor \`ambiguous\` -> route to the \`Outdated / Unanchored\` file header with a \`Jump to original snapshot\` link instead of guessing wrong.
-- This guarantees zero misleading mis-anchored comments on repetitive code.`,
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: "don't bump the timeout, just fix the listener race and check if any other specs in `e2e/` do the same thing",
+        reply: `Kept the default 30s timeout and moved \`waitForResponse\` ahead of \`click()\` with \`Promise.all([page.waitForResponse(...), click()])\`. Grepped \`e2e/\` for \`waitForResponse\` and found two more instances with the same race in \`e2e/saved-views.spec.ts\` and \`e2e/sla-rules.spec.ts\`.`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'Let us also make sure the resolution step runs lazily per visible file in the diff viewer so opening a 40-file PR does not stall the UI thread.',
-        reply: `Agreed — lazy per-file resolution keeps UI startup constant regardless of PR size:
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'patch those two as well',
+        reply: `Updated \`e2e/saved-views.spec.ts\` and \`e2e/sla-rules.spec.ts\` to register \`waitForResponse\` before clicking.`,
+      },
+      {
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'run `tickets-bulk-close.spec.ts` with `--repeat-each=10` to make sure',
+        reply: `Ran \`pnpm exec playwright test e2e/tickets-bulk-close.spec.ts --repeat-each=10\` — 10/10 failed on run 4? Wait: 9 passed, 1 failed with:
 
-- **Execution plan:**
-  - Compute anchor resolution only for the currently expanded/visible file in \`CodeCollabDiffViewer\`, memoized by \`(filePath, baseSnapshotId, targetSnapshotId)\`.
-  - Store unresolved badge counts from raw comment metadata so the file tree still shows exact comment counts without running line-matching on collapsed files.
-  - **Next step:** Ready to prototype \`anchorResolver.ts\` with synthetic rebase fixtures in \`acme-web\` once reviewed.`,
+\`Expected status 200, received 409\` on a rapid double-selection test because the previous optimistic mutation was still in flight.`,
+      },
+      {
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'wait for the initial list load badge to settle before clicking, then re-run',
+        reply: `Added \`await expect(page.getByTestId('inbox-syncing')).toBeHidden()\` before bulk-selecting in \`e2e/tickets-bulk-close.spec.ts\`, then re-ran \`--repeat-each=10\` — 10/10 passed, plus \`saved-views.spec.ts\` and \`sla-rules.spec.ts\` passed.`,
       },
     ],
   },
   {
     key: 'hist-015',
-    title:
-      'Fix Today Markdown editor IME composition committing premature newline on Enter keydown',
-    agentId: 'demo-devin',
-    repoId: 'acme-web',
+    title: 'Add optimistic pin toggle to ticket sidebar',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 45,
+    createdAtOffsetHours: 44,
     turns: [
       {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'Users typing Japanese, Chinese, or accented dead-key sequences in the Today Markdown outline editor hit a bug where pressing Enter to confirm an IME candidate immediately splits the bullet into a new outline node. Let us fix this in `src/components/today/useOutlineKeybindings.ts`.',
-        reply: `I reproduced the IME Enter collision in both Electron Chromium and Safari WebKit inside \`src/components/today/useOutlineKeybindings.ts\`:
-
-- **Root Cause:** Our \`onKeyDown\` handler checked \`e.key === 'Enter'\` without inspecting \`e.nativeEvent.isComposing\`, and on macOS WebKit/Safari \`compositionend\` fires *before* the confirming \`keydown\` event with \`keyCode === 229\` or within the same tick.
-- **Fix applied:**
-\`\`\`ts
-if (e.nativeEvent.isComposing || e.keyCode === 229 || isPostCompositionEnterGuardActive()) {
-  return;
-}
-\`\`\`
-- Added a \`compositionstart\` / \`compositionend\` state tracker storing a \`justEndedCompositionAt\` timestamp (blocking Enter split only during the immediate confirming frame / \`< 20ms\` window in WebKit).
-- **Verification:** Tested macOS Romaji/Pinyin IME candidate confirmation and dead-key accent input; pressing Enter now commits the IME text cleanly without splitting the outline bullet.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "Pinning a ticket in `TicketSidebar.tsx` waits ~300ms for the API response before moving the item, so it feels sluggish. Let's make it optimistic with rollback if the request fails.",
+        reply: `Added optimistic state in \`src/features/inbox/usePinTicket.ts\` using TanStack Query's \`onMutate\` / \`onError\` rollback:
+- Immediately flips \`isPinned\` in the cached ticket list and cancels any in-flight \`['tickets']\` refetch so stale polling doesn't overwrite it.
+- Restores the previous snapshot and shows an error toast if \`PATCH /api/tickets/:id/pin\` rejects.`,
       },
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'Does the same issue affect `Escape` (cancelling an IME candidate vs blurring the outline node) or `Backspace` while composing?',
-        reply: `Yes — checked both \`Escape\` and \`Backspace\` in \`src/components/today/useOutlineKeybindings.ts\`:
-
-- **Escape:** Pressing \`Escape\` during IME composition previously dismissed the inline slash-command menu or exited node edit mode instead of letting the OS IME cancel the candidate window.
-  - Added the \`isComposing || keyCode === 229\` early return at the top of the global outline \`keydown\` dispatcher.
-- **Backspace:** Pressing \`Backspace\` while composing inside an empty-committed span previously triggered \`mergeWithPreviousNode()\` before the composition buffer committed.
-  - Guarded merge-on-Backspace behind \`!isComposing && nodeText.length === 0\`.
-- **Verification:** Added synthetic \`CompositionEvent\` tests in \`TodayOutlineEditor.test.tsx\` covering \`Enter\`, \`Escape\`, and \`Backspace\` mid-composition.`,
-      },
-      {
-        authorId: 'local:priya-nair',
-        authorName: 'Priya Nair',
-        user: 'Let us verify that our chat `PromptComposer` uses the same shared IME guard helper so we do not duplicate composition edge-case logic.',
-        reply: `Refactored the guard into a shared helper \`src/lib/keyboard/isImeComposingEvent.ts\` and wired both editors to use it:
-
-- **Shared API (\`isImeComposingEvent(event, tracker)\`):**
-  - Checks \`event.nativeEvent.isComposing\`, legacy \`event.keyCode === 229\`, and a 20ms post-\`compositionend\` window for macOS WebKit/Safari.
-  - Updated \`TodayOutlineEditor.tsx\` and \`PromptComposer.tsx\` to consume the single helper via \`useCompositionTracker()\`.
-- **Verification:** Ran \`pnpm test src/lib/keyboard/isImeComposingEvent.test.ts src/components/today/TodayOutlineEditor.test.tsx src/components/composer/PromptComposer.test.tsx\` — all 31 tests pass with zero duplicated IME checks.`,
+        authorId: 'local:rachel-morales',
+        authorName: 'Rachel Morales',
+        user: 'Quick product check before we merge: if Hannah pins a ticket, does it pin just for her or for the whole workspace?',
+        reply: `Right now \`PATCH /api/tickets/:id/pin\` writes \`pinnedByUser\` scoped to the current user's sidebar preferences, not a shared workspace pin, so teammates' queues won't reorder unexpectedly.`,
       },
     ],
   },
   {
     key: 'hist-016',
-    title:
-      'Implement virtualized diff hunk folding with smooth expand-context controls in reviewer',
-    agentId: 'demo-claude',
-    repoId: 'acme-web',
+    title: 'SSE reconnect banner flashes on tab switch',
+    agentId: 'demo-codex',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 48,
+    createdAtOffsetHours: 47,
     turns: [
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'Opening a diff where 2 lines changed inside a 3,500-line generated or config file renders thousands of unchanged context rows and makes finding actual edits painful. Let us add collapsed unchanged-region gaps with expand-20-lines controls in `src/components/diff/buildDiffRows.ts`.',
-        reply: `I implemented hunk folding and incremental context expansion in \`src/components/diff/buildDiffRows.ts\` and \`src/components/diff/DiffGapRow.tsx\`:
-
-- **Folding Logic:**
-  - Retained **3 lines** of context above and below each modified hunk and merged adjacent hunks separated by fewer than **8 unchanged lines**.
-  - Replaced larger unchanged spans with a compact \`DiffGapRow\` (\`Expand 20 lines up / down / Show all N lines\`).
-- **Incremental State:** Stored per-file expanded line ranges \`Array<[startLine, endLine]>\` in viewer state so expanding upward from Hunk 2 reveals 20 lines smoothly without unfolding the full 3,500-line file.
-- **Metrics & Verification:** Row count for a 3,500-line file with 2 hunks dropped from **3,502 to 24 rows** on initial open (tokenization down from **210ms to 6ms**); verified in \`buildDiffRows.test.ts\`.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "Whenever I switch back to Relay after leaving the tab in the background for a few minutes, the yellow 'Reconnecting to live updates...' banner flashes for a second and disappears. Check `src/api/sseClient.ts`.",
+        reply: `In \`src/api/sseClient.ts\`, the client starts a 20s heartbeat timer and treats any missed tick (plus \`EventSource.onerror\`) as an immediate \`'reconnecting'\` state. Browsers throttle timers in background tabs, so waking the tab triggers a momentary false disconnect before the socket re-establishes.`,
       },
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'When the user clicks "Expand 20 lines up" at the top of Hunk 2, make sure the hunk below does not jump out from under their mouse cursor while rows insert above it.',
-        reply: `Important UX detail — inserting 20 rows above the clicked button shifts everything below downward unless scroll offset compensates:
-
-- **Scroll Compensation Fix in \`DiffPane.tsx\`:**
-  - Before applying \`expandGapRange(gapId, 'up', 20)\`, captured \`gapButtonRect.top\` relative to the scroll container.
-  - Inside \`useLayoutEffect\` after the 20 lines render, adjusted \`scrollContainer.scrollTop += addedRowCount * DIFF_ROW_HEIGHT_PX\` so the clicked gap bar (or remaining gap bar) stays pinned under the user's cursor.
-- **Verification:** Added a unit test asserting \`scrollTop\` increments by \`20 * 22 = 440px\` on upward expansion and \`0px\` on downward expansion.`,
+        authorId: 'local:ben-okafor',
+        authorName: 'Ben Okafor',
+        user: 'On the server we send `:ping` every 25s, so a 20s client timeout was already tighter than the server heartbeat.',
+        reply: `Raised the client stale-heartbeat threshold from 20s to 60s (2x server ping + jitter), paused heartbeat expiry while \`document.hidden === true\`, and added a 1.5s grace delay before surfacing the \`Reconnecting...\` banner on \`onerror\`.`,
       },
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'What if there is a review comment or search match inside a folded unchanged region? It should auto-expand around that line so nothing gets hidden.',
-        reply: `Added automatic pre-expansion rules in \`src/components/diff/buildDiffRows.ts\`:
-
-- **Pre-expansion inputs:**
-  - Passed \`pinnedCommentLines: Set<number>\` and \`activeSearchMatchLine: number | null\` into \`buildDiffRows()\`.
-  - Expanded a +/-3 line window around any anchored comment or active search hit automatically so context stays visible.
-- **Keyboard accessibility:** Made \`Expand 20 up\`, \`Expand all\`, and \`Expand 20 down\` focusable buttons with clear \`aria-label\` counts (e.g., \`"Expand 20 lines above line 410 (142 hidden)"\`).
-- **Verification:** Confirmed in \`DiffGapRow.test.tsx\` that comments on unchanged lines and search matches inside large files auto-reveal on jump.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'show me the diff',
+        reply: `\`\`\`diff
+--- a/src/api/sseClient.ts
++++ b/src/api/sseClient.ts
+-const HEARTBEAT_TIMEOUT_MS = 20_000;
++const HEARTBEAT_TIMEOUT_MS = 60_000;
++const BANNER_GRACE_MS = 1_500;
+ 
+ source.onerror = () => {
+-  setStatus('reconnecting');
++  if (document.hidden) return;
++  bannerTimer = setTimeout(() => setStatus('reconnecting'), BANNER_GRACE_MS);
+ };
+\`\`\`
+Also cleared \`bannerTimer\` on \`source.onopen\` and reset the heartbeat deadline on \`visibilitychange\` when returning to foreground.`,
       },
     ],
   },
   {
     key: 'hist-017',
-    title: 'Prevent Electron window state restoration from placing windows off-screen on unplug',
-    agentId: 'demo-codex',
-    repoId: 'acme-web',
+    title: 'Preserve unsaved reply composer drafts across workspace route changes',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 51,
+    createdAtOffsetHours: 50,
     turns: [
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'When someone quits Lody on an external monitor, unplugs the dock, and relaunches on their laptop, `windowState.ts` restores the saved `(x, y)` coordinates onto a display that no longer exists, leaving the window invisible off-screen.',
-        reply: `I inspected \`electron/main/windowState.ts\` and found why bounds validation failed:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: `If an agent starts typing a reply on \`/tickets/418\`, clicks Settings to grab a macro, and comes back, the draft is gone. Here's how \`useReplyDraft\` currently works:
 
-- **Root Cause:** \`restoreWindowBounds()\` checked \`x >= 0 && y >= 0\`, which passed when an external monitor sat to the right of the primary display (\`x = 2600\`) even after unplugging, and rejected valid secondary displays located to the left (\`x = -1440\`).
-- **Fix in \`electron/main/windowState.ts\`:**
 \`\`\`ts
-const hasVisibleIntersection = screen.getAllDisplays().some((display) => {
-  const area = display.workArea;
-  const overlapW = Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x);
-  const overlapH = Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y);
-  return overlapW >= 120 && overlapH >= 80;
-});
+export function useReplyDraft(ticketId: string) {
+  const [text, setText] = useState('');
+  useEffect(() => { setText(''); }, [ticketId]);
+  return [text, setText] as const;
+}
 \`\`\`
-- If no display intersects by at least **120x80px**, clamp width/height to \`primaryDisplay.workArea\` and center cleanly on the primary display.
-- **Verification:** Tested left-positioned (\`x: -1440\`), right-positioned (\`x: 2560\`), and unplugged monitor state fixtures in \`windowState.test.ts\`.`,
+
+How should we persist drafts per ticket without bloating localStorage?`,
+        reply: `Keep a bounded LRU map (e.g. last 25 ticket IDs) in \`sessionStorage\` under \`relay:reply-drafts\` (or \`localStorage\` if you want drafts to survive tab close), keyed by \`ticketId\`. Write on a 250ms debounce and delete the entry inside the submit success handler so sent replies don't reappear.`,
       },
       {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'What if the user closed the window while maximized or in macOS fullscreen, and then relaunches on a smaller laptop screen? We should restore unmaximized fallback bounds cleanly too.',
-        reply: `Checked maximized state handling in \`electron/main/windowState.ts\`:
-
-- **Root Cause:** Saving bounds inside \`resize\` / \`move\` listeners overwrote \`normalBounds\` with the full external 4K monitor dimensions right before \`maximize()\` fired, so unmaximizing on a smaller laptop screen overflowed the display.
-- **Fix in \`electron/main/windowState.ts\`:**
-  - Only persist \`bounds\` when \`!win.isMaximized() && !win.isMinimized() && !win.isFullScreen()\`.
-  - Clamp \`restoreBounds\` to \`<= targetDisplay.workArea.width / height\` before calling \`win.maximize()\` when \`wasMaximized\` is true.
-- **Verification:** Verified unmaximizing after launching on a 1440x900 laptop display cleanly restores a clamped 1200x800 frame instead of overflowing.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "use `localStorage` so an accidental tab close doesn't lose a long customer reply, and cap at 25 entries",
+        reply: `Implemented the 25-entry LRU draft store in \`src/components/tickets/useReplyDraft.ts\` backed by \`localStorage\`, reading the initial draft synchronously in \`useState(() => readDraft(ticketId))\` and syncing when \`ticketId\` changes.`,
       },
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'Let us also guard against corrupted JSON in `window-state.json` (e.g., `NaN` or negative width/height) so startup never throws into Electron’s uncaught exception handler.',
-        reply: `Added strict schema validation via \`parsePersistedWindowState(raw)\` in \`electron/main/windowState.ts\`:
-
-- **Guards added:**
-  - Enforced \`Number.isFinite\` on \`x\`, \`y\`, \`width\`, and \`height\`, falling back to default centered bounds on \`NaN\` or malformed JSON.
-  - Enforced minimum frame dimensions (\`width >= 640\`, \`height >= 480\`) so tiny corrupted values cannot hide window chrome.
-  - Switched persistence to atomic write (\`window-state.json.tmp\` + \`fs.rename\`) so sudden power loss cannot leave truncated JSON.
-- **Verification:** Added malformed-JSON, \`NaN\`, and tiny-dimension test cases in \`windowState.test.ts\` — all 16 assertions pass.`,
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: "what if they switch between two workspaces? we don't want ticket #12 in workspace A showing up in workspace B",
+        reply: `Keyed each entry by \`\${workspaceId}:\${ticketId}\` instead of \`ticketId\` alone, and ignored \`QuotaExceededError\` in \`try/catch\` if storage is full.`,
+      },
+      {
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'run tests',
+        reply: `Ran \`pnpm vitest run src/components/tickets/useReplyDraft.test.ts\` — 8/8 passed (LRU eviction at 26th ticket, workspace isolation, and clear-on-send).`,
       },
     ],
   },
   {
     key: 'hist-018',
-    title: 'Add keyboard-driven Vim j/k hunk navigation and inline reply shortcuts in diff viewer',
+    title: 'Migrate legacy date range picker away from moment to Intl.DateTimeFormat',
     agentId: 'demo-gemini',
-    repoId: 'acme-web',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 54,
+    createdAtOffsetHours: 53,
     turns: [
       {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'Power reviewers want keyboard-only navigation in the Code Collab diff viewer: `j`/`k` to step between hunks, `n`/`p` for next/previous file, and `c` to open an inline comment box on the active hunk without reaching for the mouse.',
-        reply: `I implemented keyboard hunk/file navigation in \`src/components/diff/useDiffKeyboardNav.ts\` and wired visual active-hunk indicators into \`DiffPane.tsx\`:
+        authorId: 'local:samir-patel',
+        authorName: 'Samir Patel',
+        user: 'Found `moment` + `moment-timezone` still in the bundle solely for `src/features/analytics/DateRangePicker.tsx`. Can we swap those helpers to native `Date` + `Intl.DateTimeFormat` without shifting our `Last 7 days` / `Month to date` boundaries?',
+        reply: `Replaced the 4 \`moment\` calls in \`DateRangePicker.tsx\` with pure UTC-day helpers in \`src/lib/dateRange.ts\` and \`Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', timeZone })\` for the button label.
 
-- **Bindings implemented (when diff viewer pane has focus):**
-  - \`j\` / \`k\`: Step \`activeHunkIndex\` forward/backward across the current file, scrolling smoothly via \`virtualizer.scrollToIndex\` and flashing a 2px accent left-border on the focused hunk.
-  - \`n\` / \`p\`: Jump to the next/previous changed file in the file list and focus its first hunk.
-  - \`c\`: Open and focus an inline review comment composer anchored to the last line of the active hunk.
-- **Input safety:** Early-returned whenever \`e.target\` is an \`input\`, \`textarea\`, \`select\`, \`contenteditable\`, or has any modifier (\`metaKey || ctrlKey || altKey\`) so browser copy/paste and comment typing never trigger navigation.`,
+Ran \`pnpm --filter relay-web build\` — total client JS bundle dropped by 67.4 KB gzipped once \`moment\` fell out of the graph.`,
       },
       {
         authorId: 'local:samir-patel',
         authorName: 'Samir Patel',
-        user: 'What happens when the user presses `j` on the last hunk of File 1—should it stay clamped on the last hunk or wrap/advance to File 2?',
-        reply: `Clamping vs auto-advancing is a common friction point in unified multi-file diffs vs per-file diffs:
-
-- **Implemented behavior:**
-  - In **single-file focus view**: \`j\` clamps cleanly at the last hunk (with a subtle status hint \`"End of file — press n for next file"\`) so reviewers do not accidentally lose context.
-  - In **multi-file continuous scroll view**: \`j\` advances seamlessly across file boundaries into the first hunk of the next file, updating the active file highlight in the sidebar tree.
-- **Verification:** Added tests in \`useDiffKeyboardNav.test.tsx\` covering both single-file clamping and continuous multi-file hunk traversal.`,
-      },
-      {
-        authorId: 'local:daniel-park',
-        authorName: 'Daniel Park',
-        user: 'Let us make sure pressing `Escape` inside the inline `c` comment box closes the box (if empty) and returns focus straight back to the diff pane so `j`/`k` work immediately again.',
-        reply: `Wired the focus handoff in \`src/components/diff/InlineDiffCommentBox.tsx\`:
-
-- **Behavior:**
-  - Pressing \`Escape\` with an empty draft unmounts the inline comment box and calls \`diffPaneRef.current?.focus({ preventScroll: true })\` so \`j\`/\`k\` navigation resumes immediately without scrolling.
-  - If the draft has unsaved text, \`Escape\` shows a compact \`Discard? (Press Esc again)\` confirmation pill instead of silently dropping typed review feedback.
-- **Verification:** Verified full keyboard-only cycle (\`j -> c -> type -> Cmd+Enter\` and \`j -> c -> Esc -> j\`) in Playwright component tests.`,
+        user: "check `package.json` and lockfile, plus make sure DST boundaries don't make `Last 7 days` return 6 or 8 days",
+        reply: `Removed \`moment\` and \`moment-timezone\` from \`apps/web/package.json\` and used \`Date.UTC(y, m, d - 6)\` arithmetic for day offsets so DST transitions never shift range lengths. \`pnpm vitest run src/lib/dateRange.test.ts\` passed (10/10, including spring-forward and fall-back dates).`,
       },
     ],
   },
   {
     key: 'hist-019',
-    title:
-      'Specify Today editor slash-command menu accessibility and roving tabindex keyboard spec',
-    agentId: 'demo-kimi',
+    title: 'Fix tooltip flicker inside scrollable drawer',
+    agentId: 'demo-codex',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 57,
+    createdAtOffsetHours: 56,
     turns: [
       {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'Before we implement the `/` slash-command menu in the Today Markdown editor, let us nail down the ARIA and keyboard interaction spec. Screen readers must hear filtered results without losing text caret focus inside the editor.',
-        reply: `Here is the WAI-ARIA Combobox pattern adapted for the Today editor's \`/\` slash-command popover:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: 'The SLA badge tooltip inside `CustomerDrawer.tsx` strobes on/off rapidly if my cursor sits near the bottom edge of the badge.',
+        reply: `In \`src/components/ui/Tooltip.tsx\`, \`TooltipContent\` didn't have \`pointer-events-none\`, and \`sideOffset\` was \`2px\`. When the tooltip flipped above/below inside the scrollable drawer, it overlapped the cursor, stole hover from the trigger, closed itself, and repeated.
 
-- **1. Focus stays in the editor:** Never move DOM focus into the floating menu; instead, set \`role="combobox"\`, \`aria-expanded="true"\`, \`aria-controls="today-slash-listbox"\`, and \`aria-activedescendant={activeOptionId}\` on the active outline editable element.
-- **2. Popover semantics:** Render the menu as \`role="listbox"\` with \`role="option"\` items, each carrying a stable deterministic \`id\` and \`aria-selected={isHighlighted}\`.
-- **3. Keyboard Matrix:**
-  - \`ArrowDown\` / \`ArrowUp\`: Wrap highlighted option (skipping section headers) and scroll option into view with \`block: 'nearest'\`.
-  - \`Enter\` / \`Tab\`: Execute command, strip \`/<query>\`, and close menu.
-  - \`Escape\` or \`Space\` (with zero matches): Dismiss popover immediately while leaving typed text intact.`,
-      },
-      {
-        authorId: 'local:elena-rostova',
-        authorName: 'Elena Rostova',
-        user: 'How should screen readers announce filter count changes as the user types `/cod` -> `/code`, and what happens if they type `/xyz` with zero results?',
-        reply: `Let's avoid noisy per-keystroke ARIA live chatter while still giving blind users clear feedback:
-
-- **Live Region Spec:**
-  - Mount a single \`aria-live="polite"\` \`aria-atomic="true"\` visually hidden status node debounced by **250ms** (e.g., \`"3 commands available, Heading 2 highlighted"\` or \`"No matching slash commands"\`).
-  - Keep the listbox mounted in a lightweight \`No commands match "/xyz"\` empty state for 1-2 word queries, then auto-dismiss cleanly on \`Space\` so typing ordinary prose like \`/tmp/logs\` never gets trapped in a dead menu.
-- **Pointer/Keyboard Sync:** Moving the mouse over an option updates \`activeOptionId\` only on \`pointermove\` (not initial hover under stationary cursor) so keyboard navigation isn't hijacked.`,
-      },
-      {
-        authorId: 'local:maya-lin',
-        authorName: 'Maya Lin',
-        user: 'What about positioning the floating menu when the user types `/` near the bottom edge of the viewport or inside a nested indented bullet?',
-        reply: `Specified floating placement rules using \`@floating-ui/dom\` (\`flip()\` + \`shift({ padding: 8 })\`):
-
-- **Anchor reference:**
-  - Construct a virtual reference from \`window.getSelection()?.getRangeAt(0).getBoundingClientRect()\` right at the \`/\` character rather than the full block width.
-  - Nested indented bullets open the menu directly beneath the caret instead of left-aligned to the root gutter.
-- **Collision handling:** Automatically flips above the caret when \`< 240px\` remains below, and caps \`max-height\` to \`min(280px, availableHeight - 16px)\` with internal scroll so the menu never clips off the Electron window.
-- **Ready for implementation:** Spec is complete for \`TodaySlashMenu.tsx\`.`,
+Added \`pointer-events-none\` on \`TooltipContent\` and bumped default \`sideOffset\` to \`6\`.`,
       },
     ],
   },
   {
     key: 'hist-020',
-    title:
-      'Eliminate React 19 context re-render cascade when typing rapidly in multi-pane composer',
-    agentId: 'demo-devin',
-    repoId: 'acme-web',
+    title: 'Resolve CSP font-src violation for self-hosted Inter variable font',
+    agentId: 'demo-claude',
+    repoId: 'relay-web',
     mode: 'fast',
-    createdAtOffsetHours: 60,
+    createdAtOffsetHours: 59,
     turns: [
       {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'In multi-pane workspace mode (sidebar + transcript + Code Collab diff open simultaneously), rapid typing in the chat composer causes 12-18ms keystroke latency. React Profiler shows the entire workspace shell re-rendering on every character.',
-        reply: `I captured a React 19 Profiler flamegraph during rapid typing in \`src/components/composer/PromptComposer.tsx\`:
+        authorId: 'local:hannah-cho',
+        authorName: 'Hannah Cho',
+        user: `Production is falling back to system fonts because Vite inlined our Inter woff2 as a \`data:\` URL and our CSP blocks it:
 
-- **Root Cause:** \`WorkspaceSessionContext\` held both stable session metadata (\`sessionId\`, \`repoId\`, \`agentId\`) AND volatile composer draft state (\`draftText\`, \`attachments\`, \`mentionQuery\`) in one provider value object. Every \`onChange\` keystroke created a new context object, forcing 46 downstream consumers (including \`DiffPane\` and \`SidebarHeader\`) to re-render.
-- **Fix (Split Volatile Draft Store):**
-  - Extracted composer draft state into a per-session external store \`src/stores/composerDraftStore.ts\` consumed via \`useSyncExternalStore\`.
-  - Components that only need \`hasDraft\` (like sidebar dirty indicators) subscribe to a boolean selector \`selectHasDraft(sessionId)\`, firing only on empty <-> non-empty transitions.
-- **Metrics:** Keystroke commit duration dropped from **15.6ms to 1.2ms** (zero re-renders in \`Sidebar\`, \`Transcript\`, or \`DiffPane\` while typing).`,
+Refused to load the font 'data:font/woff2;base64,d09GMgAB...' because it violates the following Content Security Policy directive: "font-src 'self' https://fonts.relay.io".`,
+        reply: `In \`vite.config.ts\`, \`build.assetsInlineLimit\` defaults to 4096 bytes — or a subsetted font/icon-font under that limit gets base64-inlined into CSS as \`data:font/woff2\`.
+
+We can pass a function to \`assetsInlineLimit\` that always returns \`false\` for \`.woff2\` / \`.woff\` files so Vite emits them as real hashed files under \`/assets/\` served from \`'self'\`.`,
       },
       {
-        authorId: 'local:marcus-vance',
-        authorName: 'Marcus Vance',
-        user: 'What about the "Send" button disabled state and character/token estimator badge inside the composer footer? Make sure they update smoothly without pulling `draftText` back into the parent shell.',
-        reply: `Isolated both footer controls to granular selectors against \`src/stores/composerDraftStore.ts\`:
+        authorId: 'local:owen-kowalski',
+        authorName: 'Owen Kowalski',
+        user: "Definitely don't add `data:` to `font-src` in nginx — keeping fonts as separate files from `'self'` is way better for CDN caching too.",
+        reply: `Updated \`vite.config.ts\` with:
 
-- **Send button:** Subscribes strictly to \`selectCanSubmit(sessionId)\` (boolean), re-rendering at most once when the user types the first non-whitespace character or clears the box.
-- **Token estimator badge:**
-  - Subscribes to \`draftText\` inside its own leaf component \`ComposerTokenEstimate.tsx\` so parent footer nodes stay static.
-  - Debounces BPE byte-estimate calculation by **150ms** (computing synchronously only for large >4,000 char pastes on blur).
-- **Verification:** React Profiler confirms only the \`<textarea>\` wrapper and leaf token counter update during typing; Send button renders 0 times between characters 2 and 500.`,
-      },
-      {
-        authorId: 'local:samir-patel',
-        authorName: 'Samir Patel',
-        user: 'When switching sessions or closing the app, make sure drafts in `composerDraftStore.ts` still persist cleanly to `sessionStorage` / workspace state without losing unsent prompts.',
-        reply: `Verified draft persistence in \`src/stores/composerDraftStore.ts\`:
+\`\`\`ts
+build: {
+  assetsInlineLimit(filePath) {
+    if (/\\.(woff2?|ttf|otf)$/i.test(filePath)) return false;
+  },
+}
+\`\`\`
 
-- **Persistence strategy:**
-  - In-memory \`Map<sessionId, DraftState>\` updates synchronously on every keystroke for zero-lag switching between open tabs/sessions.
-  - Background persistence flushes dirty drafts to \`localStorage\` / Electron workspace draft cache on a **500ms trailing debounce** plus an immediate synchronous flush on \`beforeunload\` / session switch.
-- **Verification:** Ran \`pnpm test src/stores/composerDraftStore.test.ts\` (12 passed), covering fast tab switching, draft restoration after reload, and render-count assertions with \`React.Profiler\`.`,
+Verified \`pnpm --filter relay-web build\` emits \`dist/assets/InterVariable-*.woff2\` with zero \`data:font/\` references in the compiled CSS.`,
       },
     ],
   },
