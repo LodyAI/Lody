@@ -1948,20 +1948,28 @@ async fn roost_write_gates_fail_closed_with_exact_reasons_and_zero_writes() {
         .expect_err("non-roost controlTurn under UpgradeRequired");
     assert_eq!(loro_ctl_err.message, "e2ee_upgrade_required");
 
-    let missing_send_err = runtime
-        .runtime_call(
-            Some(&ws),
-            "sendTurn",
-            json!({
-                "sessionId": "44444444-4444-4444-8444-444444444400",
-                "id": "u-missing",
-                "text": "missing",
-            }),
-        )
-        .await
-        .expect_err("missing upgrade sendTurn must fail with e2ee_upgrade_required");
-    assert_eq!(missing_send_err.kind, PortErrorKind::Forbidden);
-    assert_eq!(missing_send_err.message, "e2ee_upgrade_required");
+    let missing_send: SendTurnResult = serde_json::from_value(
+        runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": "44444444-4444-4444-8444-444444444400",
+                    "id": "u-missing",
+                    "text": "missing",
+                }),
+            )
+            .await
+            .expect("missing upgrade sendTurn must return structured NotSent"),
+    )
+    .expect("decode missing upgrade sendTurn");
+    assert_eq!(
+        missing_send,
+        SendTurnResult::NotSent {
+            reason: "e2ee_upgrade_required".to_string(),
+            id: Some("u-missing".to_string()),
+        }
+    );
 
     // Zero writes landed in Roost stream and `mq` remained untouched.
     assert!(read_all_roost_turns_json(&ns, &ws, &sid).await.is_empty());

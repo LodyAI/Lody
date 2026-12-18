@@ -127,6 +127,19 @@ pub(super) async fn handle_send_turn(
 ) -> PortResult<Value> {
     let parsed: SendTurnParams = decode_params("sendTurn", params)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    if let Some(ws_for_gate) = effective_workspace
+        .clone()
+        .or_else(|| runtime.active_workspace())
+        && let Err(err) = check_workspace_e2ee_write_pregate(runtime, &ws_for_gate).await
+    {
+        return encode_result(
+            "sendTurn",
+            SendTurnResult::NotSent {
+                reason: err.message,
+                id: parsed.id,
+            },
+        );
+    }
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -586,6 +599,19 @@ pub(super) async fn handle_manage_message_queue(
     };
     let parsed: ManageMessageQueueParams = decode_params("manageMessageQueue", params)?;
     let sid = validate_non_empty_session_id(parsed.session_id())?;
+    if let Some(ws_for_gate) = effective_workspace
+        .clone()
+        .or_else(|| runtime.active_workspace())
+        && let Err(err) = check_workspace_e2ee_write_pregate(runtime, &ws_for_gate).await
+    {
+        return encode_result(
+            "manageMessageQueue",
+            ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(err.message),
+            },
+        );
+    }
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
@@ -1617,6 +1643,13 @@ pub(super) async fn handle_create_session(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateSessionParams = decode_params("createSession", params)?;
+    if let Some(ws_for_gate) = effective_workspace
+        .clone()
+        .or_else(|| runtime.active_workspace())
+    {
+        check_workspace_e2ee_write_pregate(runtime, &ws_for_gate).await?;
+    }
+    require_writable(runtime)?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -2158,6 +2191,13 @@ pub(super) async fn handle_create_tab(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateTabParams = decode_params("createTab", params)?;
+    if let Some(ws_for_gate) = effective_workspace
+        .clone()
+        .or_else(|| runtime.active_workspace())
+    {
+        check_workspace_e2ee_write_pregate(runtime, &ws_for_gate).await?;
+    }
+    require_writable(runtime)?;
     let (ws, _ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
