@@ -289,6 +289,13 @@ User decisions (2026-12-17); the shared data and protocol contract is
     indentation, and is editable. When the node has parents, the prompt by default nests it under them as one
     indented list (user decision); an "Include parent nodes" checkbox switches between the two forms while the
     prompt is unedited.
+  - The prompt carries everything the node and its subtree hold (owner decision): to-dos, code blocks as
+    fences, tables as GFM, and each image as the line `![alt](<node link>)` (the https link when the workspace
+    has one, else `lody://today`). The agent fetches an image through `lody_today` `getImage` with that link,
+    so nothing is uploaded again; one short note at the end of the prompt says so, only when it has images.
+  - The dialog shows the included images as a thumbnail strip with their count. When the chosen machine
+    cannot read an image (a local-only image stored on another machine), it says so and offers to pick that
+    machine; it never copies the image elsewhere.
   - Machine, project, agent config and other defaults match the new-conversation page (the last choice); nothing
     is inherited from the outline context.
   - The dialog uses its own draft and leaves the page's draft untouched. Enter sends (not during IME composition).

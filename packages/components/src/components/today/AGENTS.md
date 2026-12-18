@@ -80,6 +80,10 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
   changes only local state until then); alt text changes through `setNodeImageAlt`, once per save.
   The image toolbar is absolutely placed and never moves the row; a ref never carries bytes, and an image held by
   another machine's daemon store renders a placeholder, never a remote file read.
+- Convert to task builds its prompt only through `buildConvertPrompt`: images are `![alt](<node link>)`
+  lines from the controller's `nodeLink`, never re-uploaded, plus `TODAY_CONVERT_IMAGE_HINT` once when
+  there are images. The dialog's image strip (`TodayConvertImages`) warns about local images on another
+  machine and only offers to switch machine; it never moves bytes ([why](../../../../../.agents/notes/implemented/feature/2026-12-18-today-convert-images-by-link.md)).
 - A block copy writes Markdown text, the structured payload and HTML in the `copy` event, with
   prepared images inline as data URLs and the rest as link lines; an image is never written as an
   asset URL. Images still preparing are added by one `navigator.clipboard.write` whose

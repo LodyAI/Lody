@@ -1304,7 +1304,7 @@ const HELP: &str = r###"[
   {
     "command": "lody_today",
     "summary": "Read, list, or search workspace Today outline notes (read-only).",
-    "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), and search (optional query and/or todo filter).",
+    "description": "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image). An image appears in read output and in tasks made from Today as the line ![alt](link); getImage with target set to that link returns it.",
     "actions": [
       {
         "action": "read",
