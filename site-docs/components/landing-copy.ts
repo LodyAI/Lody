@@ -42,6 +42,7 @@ export type LandingCopy = {
     checks: [string, string];
     genui: [string, string];
     automation: [string, string];
+    preview: [string, string];
     mobile: [string, string];
     split: [string, string];
     progress: [string, string];
@@ -118,6 +119,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       automation: [
         'Lody Automation',
         'Let an agent fix failing checks and resolve merge conflicts',
+      ],
+      preview: [
+        'Lody Preview',
+        'Open a site running on a remote machine and point out changes to your agent right on the page',
       ],
       mobile: ['Remote mobile simulator', 'Try the app in a simulator beside the chat'],
       split: [
@@ -205,6 +210,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git 检查', 'CI 检查失败时，让 Agent 修复'],
       genui: ['GenUI', '在对话里调整请求量，看看开启缓存能省多少 API 费用'],
       automation: ['Lody Automation', '让 Agent 自动修复失败的 CI 检查，解决合并冲突'],
+      preview: ['Lody Preview', '在会话里预览远端开发机上的网页，点选元素，把修改意见发给 Agent'],
       mobile: ['远程移动端模拟器', '在对话旁操作 iOS 或 Android 模拟器'],
       split: ['iPad 适配', '在 iPad 上，左侧切换会话，右侧查看进展、回复消息'],
       progress: [
@@ -285,6 +291,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git 檢查', 'CI 檢查失敗時，交給 Agent 修復'],
       genui: ['GenUI', '在對話裡調整請求量，看看開啟快取能省下多少 API 費用'],
       automation: ['Lody Automation', '讓 Agent 自動修復失敗的 CI 檢查並解決合併衝突'],
+      preview: ['Lody Preview', '在對話中預覽遠端開發機上的網頁，點選元素，把修改意見傳給 Agent'],
       mobile: ['遠端行動裝置模擬器', '在對話旁操作 iOS 或 Android 模擬器'],
       split: ['iPad 支援', '在 iPad 上，左側切換對話，右側查看進度、回覆訊息'],
       progress: [
@@ -364,6 +371,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git チェック', 'CI の失敗をエージェントに修正してもらえます'],
       genui: ['GenUI', 'チャットでリクエスト数を変え、キャッシュによる API 料金の節約額を試算'],
       automation: ['Lody Automation', 'CI の失敗やマージの競合をエージェントが自動で修正'],
+      preview: [
+        'Lody Preview',
+        'リモートの開発環境で動くページをプレビューし、要素を選んでエージェントに修正を依頼',
+      ],
       mobile: ['リモートモバイルシミュレーター', '会話の横で iOS や Android をシミュレート'],
       split: ['iPad 対応', 'iPad の左側でチャットを切り替え、右側で進捗を確認して返信できます'],
       progress: [
@@ -439,6 +450,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       checks: ['Git 검사', 'CI 검사가 실패하면 에이전트에게 수정을 맡기세요'],
       genui: ['GenUI', '채팅에서 요청 수를 조절하고 캐시로 API 비용을 얼마나 절약할지 확인하세요'],
       automation: ['Lody Automation', 'CI 검사 실패와 병합 충돌을 에이전트가 자동으로 해결합니다'],
+      preview: [
+        'Lody Preview',
+        '원격 개발 환경에서 실행 중인 웹페이지를 열고 요소를 선택해 에이전트에 수정 요청을 보내세요',
+      ],
       mobile: ['원격 모바일 시뮬레이터', '대화 옆에서 iOS와 Android 앱을 테스트하세요'],
       split: [
         'iPad 지원',
@@ -530,6 +545,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       automation: [
         'Lody Automation',
         'Deja que el agente corrija fallos de CI y resuelva conflictos de fusión',
+      ],
+      preview: [
+        'Lody Preview',
+        'Abre la web que se ejecuta en el equipo remoto y señala al agente qué cambiar en la página',
       ],
       mobile: ['Simulador móvil remoto', 'Prueba iOS o Android junto al chat'],
       split: [
@@ -629,6 +648,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Lody Automation',
         'Laissez l’agent corriger les échecs de CI et résoudre les conflits de fusion',
       ],
+      preview: [
+        'Lody Preview',
+        'Prévisualisez le site de la machine distante et indiquez à l’agent les éléments à modifier',
+      ],
       mobile: ['Simulateur mobile à distance', 'Testez iOS ou Android à côté du chat'],
       split: [
         'Prise en charge de l’iPad',
@@ -718,6 +741,10 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       automation: [
         'Lody Automation',
         'Доверьте агенту исправление ошибок CI и разрешение конфликтов слияния',
+      ],
+      preview: [
+        'Lody Preview',
+        'Откройте сайт на удалённой машине и укажите агенту, какие элементы изменить',
       ],
       mobile: ['Удалённый мобильный симулятор', 'Проверяйте iOS и Android рядом с чатом'],
       split: ['Поддержка iPad', 'На iPad выбирайте чат слева и следите за ходом работы справа'],

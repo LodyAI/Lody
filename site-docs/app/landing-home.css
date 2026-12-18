@@ -1389,10 +1389,149 @@ html.light .landing-home {
   overflow-wrap: anywhere;
 }
 
-.landing-close > img {
+.landing-icon {
+  position: relative;
+  aspect-ratio: 1;
+  touch-action: manipulation;
+  cursor: pointer;
   filter: drop-shadow(0 4px 18px #3897bb40);
   width: clamp(54px, 6.5vw, 68px);
   margin: 0 auto 20px;
+}
+
+.landing-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 22%;
+}
+/* Restart with each tap. The original PNG alpha keeps the sweep inside the tentacles. */
+.landing-icon-sheen {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: 22%;
+  background: linear-gradient(
+    115deg,
+    transparent 29%,
+    #762aff88 34%,
+    #ff37eb 40%,
+    #ff9761 44%,
+    #caff21 48%,
+    #faffff 50%,
+    #51ffce 52%,
+    #00dfff 56%,
+    #865aff 61%,
+    #ff40de77 65%,
+    transparent 71%
+  );
+  background-size: 300% 100%;
+  mix-blend-mode: screen;
+  animation: icon-sheen 560ms cubic-bezier(0.22, 0.55, 0.42, 1) both;
+}
+.landing-icon[data-phase='idle'] .landing-icon-sheen {
+  -webkit-mask: url('/landing/icon-transparent.png') center / contain no-repeat;
+  mask: url('/landing/icon-transparent.png') center / contain no-repeat;
+  mix-blend-mode: normal;
+}
+@keyframes icon-sheen {
+  from {
+    background-position: 94% center;
+    opacity: 0;
+  }
+  18%,
+  70% {
+    opacity: 0.94;
+  }
+  to {
+    background-position: 0% center;
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .landing-icon-sheen {
+    background-position: center;
+    animation: icon-tint 300ms ease-out both;
+  }
+}
+@keyframes icon-tint {
+  from {
+    opacity: 0.7;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.signal-break {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 2147483647;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .landing-icon:not([data-phase='idle']) + h2 {
+    animation: signal-split 170ms steps(1) infinite;
+  }
+  .landing-icon:not([data-phase='idle']) {
+    animation: signal-jitter 210ms steps(1) infinite;
+  }
+  .landing-icon img:not(:first-child):not([hidden]) {
+    animation: signal-lock 150ms ease-out both;
+  }
+}
+
+@keyframes signal-split {
+  0%,
+  68% {
+    transform: translateX(-3px);
+    text-shadow:
+      8px 0 #ff0099,
+      -6px 0 cyan;
+  }
+  32% {
+    transform: translateX(6px) skewX(-9deg);
+    clip-path: polygon(0 0, 100% 0, 100% 44%, 0 44%, 0 51%, 100% 51%, 100% 100%, 0 100%);
+  }
+  85% {
+    transform: none;
+    text-shadow: -3px 0 #b4ff29;
+  }
+}
+@keyframes signal-jitter {
+  0% {
+    transform: translate(-6px, 2px) scale(1.1);
+    filter: drop-shadow(6px 0 cyan);
+  }
+  27% {
+    transform: translate(5px, -3px);
+    opacity: 0.72;
+  }
+  56% {
+    transform: skewX(-14deg) scale(1.18);
+    filter: drop-shadow(-5px 0 #fb2daf);
+  }
+  80% {
+    transform: translateX(3px);
+  }
+}
+@keyframes signal-lock {
+  0% {
+    transform: scale(1.34) skewX(12deg);
+    filter: brightness(1.6) drop-shadow(-8px 0 cyan);
+  }
+  14% {
+    transform: scale(1.1) skewX(-5deg);
+    filter: drop-shadow(4px 0 #ff30bd);
+  }
+  44%,
+  100% {
+    transform: scale(1.17);
+    filter: drop-shadow(0 0 12px #af48ff66);
+  }
 }
 
 @media (max-width: 900px) {

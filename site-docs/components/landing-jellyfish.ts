@@ -9,6 +9,7 @@ uniform vec2 size;
 uniform vec2 centre;
 uniform float radius;
 uniform vec4 path;
+uniform vec4 stroke; // crown, skirt, margin and trailing contraction
 uniform highp int part;
 uniform vec2 grid;
 uniform float resolution;
@@ -23,26 +24,30 @@ const float tau = 6.2831853;
 // (u, angle) alongside position instead of evaluating the shell three times.
 vec3 bell(float u, float a, float t, out vec3 n) {
   float phase = t*2.18;
-  float pulse = sin(phase-.9*u);
-  float dp = -.9*cos(phase-.9*u);
-  float width = .96+.132*pulse-.145*reaction;
-  float height = .87-.12*pulse+.1*reaction;
-  float polar = u*(1.62-.13*pulse);
-  float polarU = 1.62-.13*(pulse+u*dp);
+  // Delayed samples form a travelling bend. The skirt can flare on
+  // contraction and curl inward during refill at the same crown height.
+  float u2 = u*u;
+  float pulse = mix(stroke.x,stroke.y,u2) + (stroke.z-stroke.y)*u2*u2;
+  float dp = 2.*u*(stroke.y-stroke.x)+4.*u*u2*(stroke.z-stroke.y);
+  float width = .96+.18*pulse-.145*reaction;
+  float height = .84-.15*pulse+.1*reaction;
+  float polar = u*(1.62-.18*pulse);
+  float polarU = 1.62-.18*(pulse+u*dp);
   float angle = 18.*a+.39*sin(6.*a+phase)+.58*sin(5.*u-phase);
   float wave = cos(angle);
   float waveU = -sin(angle)*2.9*cos(5.*u-phase);
   float waveA = -sin(angle)*(18.+2.34*cos(6.*a+phase));
   float fold = 1.+.018*wave*u*u+.013*sin(5.*a+t)*u;
-  float rim = .058*wave+.02*cos(9.*a);
+  float swell = 4.*a+.9*sin(.73*t)-phase;
+  float rim = .033*wave+.014*cos(9.*a)+.042*sin(swell);
   float u6 = u*u*u*u*u*u;
   float r = width*sin(polar)*fold;
   float h = height*cos(polar)+rim*u6*u;
-  float ru = (.132*dp*sin(polar)+width*cos(polar)*polarU)*fold
+  float ru = (.18*dp*sin(polar)+width*cos(polar)*polarU)*fold
     +width*sin(polar)*(.018*u*(waveU*u+2.*wave)+.013*sin(5.*a+t));
   float ra = width*sin(polar)*(.018*waveA*u*u+.065*cos(5.*a+t)*u);
-  float hu = -.12*dp*cos(polar)-height*sin(polar)*polarU+u6*(7.*rim+.058*waveU*u);
-  float ha = (.058*waveA-.18*sin(9.*a))*u6*u;
+  float hu = -.15*dp*cos(polar)-height*sin(polar)*polarU+u6*(7.*rim+.033*waveU*u);
+  float ha = (.033*waveA-.126*sin(9.*a)+.168*cos(swell))*u6*u;
   vec3 radial = vec3(cos(a),0.,sin(a));
   vec3 du = ru*radial+vec3(0.,hu,0.);
   vec3 da = ra*radial+vec3(-r*sin(a),ha,r*cos(a));
@@ -53,7 +58,7 @@ vec3 bell(float u, float a, float t, out vec3 n) {
 vec3 surface(int kind, float strand, float u, float v, float t) {
   float phase = t*2.18;
   float a = tau*v;
-  float pulse = sin(phase-.9*u);
+  float pulse = mix(stroke.x,stroke.y,u);
   float width = .96+.132*pulse-.145*reaction;
   if (kind == 1) {
     // Lobed inner body suspended beneath the transparent shell.
@@ -67,17 +72,20 @@ vec3 surface(int kind, float strand, float u, float v, float t) {
   float seed = sin(39.73*strand);
   float d = u*(arm ? 2.37+.38*seed : 3.2+.74*seed);
   float drift = t*1.15-d*(2.5+.33*seed);
-  float edgePulse = sin(phase-.9);
+  float edgePulse = stroke.z;
   float edgeWave = cos(18.*a+.39*sin(6.*a+phase)+.58*sin(5.-phase));
-  float edgePolar = 1.62-.13*edgePulse;
-  float fan = arm ? .25 : (.96+.132*sin(phase-.9-d*2.)-.145*reaction*exp(-d*2.))*sin(edgePolar)
+  float edgePolar = 1.62-.18*edgePulse;
+  float lag = smoothstep(0.,.85,d);
+  float trailPulse = mix(edgePulse,stroke.w,lag);
+  trailPulse = mix(trailPulse,cos(phase-2.95-1.75*(d-.85)),smoothstep(.85,2.,d));
+  float fan = arm ? .25 : (.96+.18*trailPulse-.145*reaction*exp(-d*2.))*sin(edgePolar)
                         *(1.+.018*edgeWave+.013*sin(5.*a+t));
   float r = fan*(.63+.37*exp(-d*2.))+.12*sin(drift+a*2.)*min(d,1.);
   vec3 p = vec3(r*cos(a),-d,r*sin(a));
   p.x += .14*d*sin(drift*.56+a*.24)+.09*d*seed + .065*sin(drift*2.+a)*u;
   p.z += .19*d*sin(drift*.68+a);
   // A contraction sends a delayed wave down the trailing arms.
-  p.y += .10*(sin(phase-.9-d*1.8)-edgePulse);
+  p.y += .12*(trailPulse-edgePulse)+.07*lag*sin(phase-d*1.8);
   if (arm) {
     float twist = a+d*2.3+.58*sin(4.*d-t+a);
     float fold = d*10.+1.4*sin(6.*d-t+a)+a;
@@ -87,7 +95,8 @@ vec3 surface(int kind, float strand, float u, float v, float t) {
     p.xz += edge*edge*.057*cos(fold)*vec2(-sin(twist),cos(twist));
     p.y += .046*sin(fold)*edge*edge+.12;
   } else {
-    p.y += (.87-.12*edgePulse+.1*reaction)*cos(edgePolar)+.058*edgeWave+.02*cos(9.*a);
+    float rim = .033*edgeWave+.014*cos(9.*a)+.042*sin(4.*a+.9*sin(.73*t)-phase);
+    p.y += ((.84-.15*edgePulse+.1*reaction)*cos(edgePolar)+rim)*(1.-.75*lag);
     p.x += smoothstep(0.,.25,d)*(.014*sin(17.*d+3.*sin(8.*d+t)+a+t)+.005*sin(49.*d+phase+a));
     p.x += (v-.5)*max(.014,3.2/(resolution*radius));
   }
@@ -102,7 +111,6 @@ vec2 headingAt(float progress) {
 
 void main(){
   float t = swim;
-  float phase = t*2.18;
   float row = float(gl_InstanceID);
   float strand = floor(row/grid.y);
   uv = vec2(float(gl_VertexID/2)/grid.x,(mod(row,grid.y)+float(gl_VertexID%2))/grid.y);
@@ -110,11 +118,11 @@ void main(){
   normal = vec3(0.);
   if(part == 0) p = bell(uv.x,tau*uv.y,t,normal);
   else p = surface(part,strand,uv.x,uv.y,t);
-  float pitch = -.22+.13*sin(.78*t)+.045*sin(phase);
+  float pitch = -.22+.13*sin(.78*t)+.06*(stroke.y-stroke.x);
 
   // The bell points along the path in screen pixels. Trailing arms still
   // follow the earlier heading when the animal changes course.
-  float trail = part >= 2 ? max(0.,-p.y)*radius/(abs(path.x)*size.x) : 0.;
+  float trail = part >= 2 ? max(0.,-p.y)*smoothstep(0.,.1,uv.x)*radius/(abs(path.x)*size.x) : 0.;
   vec2 heading = headingAt(path.w-.5*trail);
   mat2 turn = mat2(heading.y,-heading.x,heading.x,heading.y);
   mat2 side = mat2(cos(pitch),-sin(pitch),sin(pitch),cos(pitch));
@@ -132,6 +140,8 @@ void main(){
     normal.yz = side*normal.yz;
     normal.xy = turn*normal.xy;
   }
+  // Anchor the path near the crown so refilling doesn't pull it backwards.
+  p.y += (.15*stroke.x-.1*reaction)*.85;
   p.yz = side*p.yz;
   p.xy = turn*p.xy;
   position = p;
@@ -402,10 +412,18 @@ function createWater(canvas: HTMLCanvasElement, compact: boolean) {
   };
 }
 
+// A gently skewed cosine closes the bell a little faster than it opens.
+// It turns smoothly at full extension without holding a fixed shape.
+function opening(cycle: number) {
+  const angle = cycle * 2 * Math.PI;
+  return Math.cos(angle + 0.2 * (1 - Math.cos(angle)));
+}
+
 export function mountJellyfish(
   canvas: HTMLCanvasElement,
   compact: boolean,
-  background: HTMLCanvasElement
+  background: HTMLCanvasElement,
+  onHit: () => void
 ) {
   const gl = canvas.getContext('webgl2', {
     alpha: true,
@@ -438,6 +456,7 @@ export function mountJellyfish(
   const centre = gl.getUniformLocation(program, 'centre');
   const radius = gl.getUniformLocation(program, 'radius');
   const path = gl.getUniformLocation(program, 'path');
+  const stroke = gl.getUniformLocation(program, 'stroke');
   const fade = gl.getUniformLocation(program, 'fade');
   const reaction = gl.getUniformLocation(program, 'reaction');
   const impact = gl.getUniformLocation(program, 'impact');
@@ -452,7 +471,8 @@ export function mountJellyfish(
     heading = 0,
     opacity = 0;
   let elapsed = 0,
-    swimTime = 0,
+    cycle = 0,
+    speed = 0.76,
     touched = -10;
   let pass = 0,
     distance = 0.11;
@@ -466,7 +486,7 @@ export function mountJellyfish(
   // Use the last drawn bell and trailing body for hit testing. Leave the
   // canvas transparent to scrolling, text selection and download links.
   function onClick(event: MouseEvent) {
-    if (!visible || motion.matches || opacity < 0.22 || elapsed - touched < 0.5) return;
+    if (!visible || motion.matches || opacity < 0.22) return;
     if (event.target instanceof Element && event.target.closest('a,button,input,summary')) return;
     const box = canvas.getBoundingClientRect();
     const dx = event.clientX - box.left - x;
@@ -477,6 +497,9 @@ export function mountJellyfish(
       along * along + across * across < 1.16 ||
       (along < 0 && along > -2.4 && Math.abs(across) < 0.85 + 0.18 * along)
     ) {
+      onHit();
+      // Only the color wave has a cooldown. Count every tap on the moving body.
+      if (elapsed - touched < 0.5) return;
       hitX = dx / r;
       hitY = dy / r;
       touched = elapsed;
@@ -501,21 +524,44 @@ export function mountJellyfish(
   const drawBody = (dt: number, isLight: boolean) => {
     const age = elapsed - touched;
     const kick = age < 1.6 ? (1 - Math.exp(-age * 19)) * Math.exp(-age * 2.45) * 1.5 : 0;
-    // Integrate thrust without reversing the contraction or the tentacle wave.
-    const before = Math.sin(swimTime * 2.18 - 0.9);
-    swimTime += dt * (1 + kick * 1.4);
-    const stroke = swimTime * 2.18 - 0.9;
+    // First-order drag retains momentum past the squeeze. Integrate at
+    // mid-step so a 30 Hz phone and a 60 Hz desktop follow the same beat.
+    const period = 3.9 + 0.18 * Math.sin(cycle * 2.3);
+    const step = (dt * (1 + kick * 1.4)) / period;
+    const angle = (cycle + step * 0.5) * 2 * Math.PI;
+    // The current carries the animal even at full extension. A small second
+    // harmonic broadens the glide without a distinct second push.
+    const drive = 1 + 0.38 * Math.sin(angle) - 0.105 * Math.cos(2 * angle) + kick * 2.5;
+    const before = speed;
+    speed += (drive - speed) * -Math.expm1(-dt / 0.46);
+    cycle += step;
+    const swimTime = cycle * ((2 * Math.PI) / 2.18);
+    gl.uniform4f(
+      stroke,
+      opening(cycle),
+      opening(cycle - 0.055),
+      opening(cycle - 0.105),
+      opening(cycle - 0.235)
+    );
     const direction = pass % 2 === 0 ? 1 : -1;
-    const duration = (compact ? 16 : 20) + 1.3 * Math.sin(pass * 2.4);
-    distance += (dt * (1 + kick * 2.5) - 0.32 * (Math.sin(stroke) - before)) / duration;
-    const u = Math.min(1, distance);
+    const duration = (compact ? 17.5 : 22) + 1.3 * Math.sin(pass * 2.4);
     const narrow = Math.max(0, Math.min(1, (1.38 - width / height) / 0.66));
     const rise = narrow * 0.52;
     const lift = 0.35 + 0.055 * Math.sin(pass * 1.8);
     const travel = direction * 1.46;
+    // Compensate for the path's varying slope, especially on narrow screens.
+    // RMS tangent length approximates the pass length without sampling a spline.
+    const horizontal = width * travel;
+    const vertical = height * rise;
+    const arc = height * Math.PI * lift;
+    const pace =
+      Math.hypot(horizontal, vertical, arc * Math.SQRT1_2) /
+      Math.hypot(horizontal, vertical + arc * Math.cos(Math.PI * distance));
+    distance += (dt * (before + speed) * 0.5 * pace) / duration;
+    const u = Math.min(1, distance);
     x = width * ((direction > 0 ? -0.14 : 1.14) + travel * u);
     y = height * (0.3 - 0.18 * narrow + rise * u + lift * Math.sin(Math.PI * u));
-    heading = Math.atan2(height * (rise + lift * Math.PI * Math.cos(Math.PI * u)), width * travel);
+    heading = Math.atan2(vertical + arc * Math.cos(Math.PI * u), horizontal);
     opacity = Math.min(1, elapsed / 1.3, u * 10, (1 - u) * 8);
     gl.clear(gl.COLOR_BUFFER_BIT);
     water?.track(x / width, y / height, heading, opacity, swimTime, kick);

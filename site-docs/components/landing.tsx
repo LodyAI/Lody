@@ -1,3 +1,4 @@
+import { useLandingEgg } from './landing-icon';
 import {
   ArrowRight,
   Check,
@@ -39,6 +40,7 @@ import { SiteNav } from './site-nav';
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
 function ClosingJellyfish() {
+  const { icon, tap } = useLandingEgg();
   const waterRef = useRef<HTMLCanvasElement>(null);
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -55,7 +57,9 @@ function ClosingJellyfish() {
           .then(({ mountJellyfish }) => {
             const quality = jellyfishQuality();
             if (!cancelled && quality)
-              dispose = mountJellyfish(canvas, quality === 'compact', water);
+              dispose = mountJellyfish(canvas, quality === 'compact', water, () =>
+                tap('jellyfish')
+              );
           })
           .catch(() => {
             // The closing glow is also the static fallback.
@@ -69,11 +73,12 @@ function ClosingJellyfish() {
       observer.disconnect();
       dispose?.();
     };
-  }, []);
+  }, [tap]);
   return (
     <>
       <canvas className="landing-plankton" aria-hidden="true" ref={waterRef} />
       <canvas className="landing-jellyfish" aria-hidden="true" ref={ref} />
+      {icon}
     </>
   );
 }
@@ -607,14 +612,6 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
         </div>
         <section className="landing-close" id="get-started">
           <ClosingJellyfish />
-          <img
-            src="/landing/icon-transparent.png"
-            alt=""
-            width={76}
-            height={76}
-            loading="lazy"
-            fetchPriority="low"
-          />
           <h2>{t.close}</h2>
           <LandingDownloads locale={locale} />
         </section>

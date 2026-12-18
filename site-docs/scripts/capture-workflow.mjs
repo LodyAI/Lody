@@ -19,6 +19,7 @@ const scenes = [
   ['machines', 'site-workflows--machines', 600, 520],
   ['genui', 'site-feature-previews--genui', 768, 584],
   ['automation', 'site-feature-previews--automation', 768, 598],
+  ['preview', 'sessions-browser-preview-states--annotate-chart', 486, 304],
   ['mobile', 'site-feature-previews--mobile', 912, 584],
   ['schedule', 'workspace-schedules--list', 500, 305],
   ['mcp', 'settings-mcpofficialcatalog--gallery', 616, 442],
@@ -37,6 +38,23 @@ const examples = {
 };
 
 async function prepare(page, name, language, variant) {
+  if (name === 'preview') {
+    const frame = page.frameLocator('[data-lody-managed-preview-frame]');
+    await frame.locator('[data-lody-visual-annotation-interaction-layer]').waitFor();
+    const chart = await frame.locator('#active-users').boundingBox();
+    await page.mouse.click(chart.x + chart.width / 2, chart.y + chart.height / 2);
+    const draft = page.locator('[data-lody-visual-comment-draft]');
+    await draft
+      .locator('textarea')
+      .fill(
+        [
+          'Show last week as a dashed line for comparison',
+          '用虚线标出上周同期的数据',
+          '用虛線標出上週同期的數據',
+        ][language]
+      );
+    await draft.getByText('figure#active-users', { exact: true }).waitFor();
+  }
   if (name === 'genui') await page.getByRole('slider').waitFor();
   if (name === 'automation') await page.getByRole('table').waitFor();
   if (name === 'mobile') {
