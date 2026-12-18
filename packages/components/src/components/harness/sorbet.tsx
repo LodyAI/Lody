@@ -675,6 +675,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     const response = await refreshCapabilitiesRef.current({
       machineId: published.machineId,
       configId: published.configId,
+      runtimeOverrides: published.config.runtimeOverrides,
     });
     // A Provider without credentials makes the agent ask for sign-in: that
     // is the expected next step after adding an endpoint, not a failure.

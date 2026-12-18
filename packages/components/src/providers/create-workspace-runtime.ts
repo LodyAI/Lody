@@ -4153,6 +4153,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               applyRefreshedCapability(machineFlockRuntime, machineId, {
                 configId: response.configId,
                 value: response.capability,
+                runtimeOverrides: config.runtimeOverrides,
               });
             } else {
               await resyncMachineFlockRows(
@@ -4163,6 +4164,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                       refreshedCapability: {
                         configId: response.configId,
                         value: response.capability,
+                        runtimeOverrides: config.runtimeOverrides,
                       },
                     }
                   : undefined

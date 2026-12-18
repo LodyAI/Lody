@@ -1036,6 +1036,7 @@ export function ProvidersScreen({
     async (args: {
       machineId: MachineId;
       configId: AgentConfigId;
+      runtimeOverrides?: AgentConfigMeta['runtimeOverrides'];
       signal?: AbortSignal;
       onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
     }) => {
@@ -1071,7 +1072,11 @@ export function ProvidersScreen({
       // the freshly probed capabilities surface without a reload.
       await resyncMachineFlockRows(runtime, args.machineId, {
         refreshedCapability: response.capability
-          ? { configId: response.configId, value: response.capability }
+          ? {
+              configId: response.configId,
+              value: response.capability,
+              runtimeOverrides: args.runtimeOverrides,
+            }
           : undefined,
       });
       return response;
@@ -1100,6 +1105,7 @@ export function ProvidersScreen({
           const response = await refreshCapabilities({
             machineId: config.machineId,
             configId: config.id,
+            runtimeOverrides: config.runtimeOverrides,
             signal: run.signal,
             onProgress: (progress) => {
               if (!testRunsRef.current.isCurrent(config.id, run)) return;
