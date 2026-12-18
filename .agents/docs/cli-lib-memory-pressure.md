@@ -33,8 +33,17 @@ The commit limit is NOT a hard ceiling. With the default system-managed page fil
 once commit charge reaches 90% of the limit, so a healthy machine sits permanently a few
 hundred MB under its CURRENT limit. `utils/memory.ts` therefore also measures the page
 file configuration (`computeWindowsCommitGrowthBytes`, pure and testable) and refuses
-only on `effectiveAvailableCommitBytes = availableCommit + growth`; raw commit headroom
-and low `AvailableBytes` may only RECLAIM.
+only when `effectiveAvailableCommitBytes = availableCommit + growth` is below a fixed
+200 MB floor. The percentage threshold (10% of RAM, clamped to 512 MB-2 GB), raw commit
+headroom and low `AvailableBytes` may only RECLAIM.
+
+The floor is Firefox's `browser.low_commit_space_threshold_mb` default
+([bug 1711610](https://bugzilla.mozilla.org/show_bug.cgi?id=1711610)); its crash telemetry
+put most commit-exhaustion OOMs below 100-300 MB free. Firefox and Chromium both respond to
+memory pressure by shedding background work, never by refusing the user's action, and
+Chromium's allocator retries a failed commit because page file growth often clears it.
+The earlier percentage refusal blocked a 16 GB machine with a fixed page file, 4 GB of
+physical memory free and 824 MB of commit left.
 
 The documented system-managed ceiling is `min(max(3 x RAM, 4GB), volume size / 8)`, and
 the volume/8 term is load-bearing: it binds on small disks, which are exactly the

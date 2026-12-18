@@ -4689,14 +4689,14 @@ export class SessionExecutionService {
     // physical availability there would name a number that was not the reason.
     if (
       result.effectiveAvailableCommitBytes !== undefined &&
-      result.commitThresholdBytes !== undefined
+      result.commitRefusalFloorBytes !== undefined
     ) {
       return (
         'The machine has run out of committable memory: ' +
         `${mb(result.availableCommitBytes ?? 0)} below the commit limit plus ` +
-        `${mb(result.commitGrowthBytes ?? 0)} the page file can still grow, against a safety ` +
-        `margin of ${mb(result.commitThresholdBytes)}. The turn was not started; close some ` +
-        'programs, or raise the page file maximum, and retry.'
+        `${mb(result.commitGrowthBytes ?? 0)} the page file can still grow, under the ` +
+        `${mb(result.commitRefusalFloorBytes)} minimum. The turn was not started; close some ` +
+        'programs, or let Windows manage the page file size (or raise its maximum), and retry.'
       );
     }
 
