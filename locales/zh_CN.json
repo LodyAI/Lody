@@ -3763,6 +3763,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "{{seconds}} 秒后重试",
   "sessions.systemNotices.chatFailed.retryNow": "立即重试",
   "sessions.systemNotices.chatFailed.retrying": "正在重试…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "需要验证你的 Antigravity 账号",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google 要求验证 Antigravity 当前登录的账号。请在浏览器中完成账号验证后重试。",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "停止自动重试",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "正在从聊天记录恢复对话，部分上下文可能受限。",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "为适配上下文长度，已省略终端输出。",

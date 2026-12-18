@@ -298,6 +298,15 @@ that command through the existing encrypted remote authentication-input channel.
 The command uses the selected managed runtime or `antigravityPath`, keeps its
 normal credential store, and disables auto-update.
 
+agy reports some upstream failures as assistant text (`\n⚠ <title>\n`) and ends
+the turn normally. AgentClient intercepts its account-verification banner
+(`⚠ Verification Required`) during an active prompt and rejects the prompt as an
+auth-required error carrying `ChatFailedCode` `antigravity_verification_required`;
+the UI shows dedicated verification guidance without the sign-in panel, since
+re-authenticating does not clear Google's account requirement. Lody does not
+read or persist provider verification URLs/tokens: the failure notice is
+code-only, never saved as assistant text, and never used as the session title.
+
 New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
 the old fixed binary launch definition and show a Legacy label; neither Provider
 identity nor native session IDs are rewritten. Create a builtin Provider for new

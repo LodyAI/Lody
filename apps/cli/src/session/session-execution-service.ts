@@ -1,7 +1,6 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
 import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
-import { classifyCapacityFailure } from './acp-error-classification';
 import {
   providerBindingFingerprint,
   supportsNativeCompact,
@@ -218,7 +217,9 @@ import {
 } from '../agent/managed-profile';
 import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
+  classifyCapacityFailure,
   extractCapacityResetAt,
+  getACPErrorFailureCode,
   getACPErrorUserMessage,
   isAcpForkError,
   isAcpResumeError,
@@ -5012,13 +5013,16 @@ export class SessionExecutionService {
     const tryRecordChatFailure = async (
       reason: ChatFailedReason,
       message: string,
+      code?: ChatFailedCode,
       meta?: { resetAt?: string; resetAtEpochSeconds?: number }
     ) => {
       try {
-        if (meta === undefined) {
+        if (code === undefined && meta === undefined) {
           await this.deps.recordChatFailure(sessionDoc, reason, message);
+        } else if (meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code);
         } else {
-          await this.deps.recordChatFailure(sessionDoc, reason, message, undefined, meta);
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code, meta);
         }
       } catch (noticeError) {
         this.deps.logger.warn(
@@ -5050,6 +5054,7 @@ export class SessionExecutionService {
         await tryRecordChatFailure(
           failureReason,
           recordedMessage,
+          getACPErrorFailureCode(error),
           resetAt ? { resetAt } : undefined
         );
 

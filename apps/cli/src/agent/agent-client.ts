@@ -28,6 +28,7 @@ import {
   type AcpCommandSummary,
   type AcpSessionNotification,
   type AgentConfigCliType,
+  type ChatFailedCode,
   type SessionGoalAction,
   type SessionGoalContent,
   type SessionTurnInputConfig,
@@ -120,6 +121,7 @@ import {
   getBuiltinToolPermissionOutcome,
   getV1DevinClientCapabilitiesMeta,
   getV1GrokClientIdentifier,
+  readV1AntigravityVerificationError,
   normalizeV1AntigravityToolNotification,
   prefersV1ResumeOverLoad,
   resolveDefaultTerminalCapabilityEnabled,
@@ -153,6 +155,16 @@ import {
 import { AgentSessionRuntimeLegacy } from './runtime/legacy-facade';
 
 export { AcpTimeoutError } from './runtime/legacy-facade';
+
+const isAssistantOutputUpdate = (notification: AcpSessionNotification): boolean => {
+  const kind = notification.update.sessionUpdate;
+  return (
+    kind === 'agent_message_chunk' ||
+    kind === 'agent_thought_chunk' ||
+    kind === 'tool_call' ||
+    kind === 'tool_call_update'
+  );
+};
 
 function isNodeErrorCode(error: unknown, code: string): boolean {
   return (
@@ -222,15 +234,24 @@ function isAcpMethodNotFoundError(error: unknown): boolean {
 
 export class AcpAuthenticationRequiredError extends Error {
   readonly code = -32000;
-  readonly data: { readonly authMethods: readonly acp.AuthMethod[] };
+  readonly data: {
+    readonly authMethods: readonly acp.AuthMethod[];
+    readonly code?: ChatFailedCode;
+  };
 
   constructor(
     public readonly authMethods: readonly acp.AuthMethod[],
-    options?: { cause?: unknown }
+    options?: { cause?: unknown; message?: string; failureCode?: ChatFailedCode }
   ) {
-    super('Authentication required', options);
+    super(
+      options?.message ?? 'Authentication required',
+      options?.cause !== undefined ? { cause: options.cause } : undefined
+    );
     this.name = 'AcpAuthenticationRequiredError';
-    this.data = { authMethods };
+    this.data = {
+      authMethods,
+      ...(options?.failureCode ? { code: options.failureCode } : {}),
+    };
   }
 }
 
@@ -404,6 +425,10 @@ type SteerApplicationWaiter = {
 type ActivePromptCompletion = {
   sessionId: ACPSessionId;
   promise: Promise<acp.PromptResponse | undefined>;
+  /** Antigravity verification banner intercepted for this prompt. */
+  antigravityVerificationMessage?: string;
+  /** Assistant content already forwarded for this prompt. */
+  sawAssistantOutput?: boolean;
 };
 
 export type ImageGenerationBeginEvent = {
@@ -1069,6 +1094,19 @@ export class AgentClient {
       parseSessionNotification(params),
       isAntigravity
     );
+    if (this.activePromptCompletion !== null) {
+      const verificationMessage = readV1AntigravityVerificationError(normalized, isAntigravity);
+      if (verificationMessage && !this.activePromptCompletion.sawAssistantOutput) {
+        this.activePromptCompletion.antigravityVerificationMessage = verificationMessage;
+        this.logger.debug(
+          `[${this.options.sessionId}] Intercepted Antigravity account verification error`
+        );
+        return;
+      }
+      if (isAssistantOutputUpdate(normalized)) {
+        this.activePromptCompletion.sawAssistantOutput = true;
+      }
+    }
     const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
     if (planTranslation.kind === 'drop') {
       return;
@@ -3385,11 +3423,11 @@ export class AgentClient {
       const trackedPromptCompletion: ActivePromptCompletion = { sessionId, promise: completion };
       this.activePromptCompletion = trackedPromptCompletion;
 
+      let result: acp.PromptResponse;
+      let verificationMessage: string | null = null;
       try {
-        const result = await completion;
-        span.end({ outcome: 'returned' });
-        this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
-        return result;
+        result = await completion;
+        verificationMessage = trackedPromptCompletion.antigravityVerificationMessage ?? null;
       } catch (error) {
         this.logger.error(
           `[${this.options.sessionId}] connection.prompt failed (${this.describePromptDiagnosticContext()}): ${formatErrorMessage(
@@ -3403,6 +3441,15 @@ export class AgentClient {
           this.activePromptCompletion = null;
         }
       }
+      if (verificationMessage) {
+        throw new AcpAuthenticationRequiredError(this.getAuthMethods(), {
+          message: verificationMessage,
+          failureCode: 'antigravity_verification_required',
+        });
+      }
+      span.end({ outcome: 'returned' });
+      this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
+      return result;
     } catch (error) {
       span.fail(error);
       throw error;

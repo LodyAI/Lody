@@ -3640,6 +3640,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "Повтор через {{seconds}} с",
   "sessions.systemNotices.chatFailed.retryNow": "Повторить сейчас",
   "sessions.systemNotices.chatFailed.retrying": "Повторная попытка…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "Подтвердите аккаунт Antigravity",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google требует подтвердить аккаунт, в который выполнен вход в Antigravity. Завершите проверку аккаунта в браузере и повторите попытку.",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "Остановить автоповтор",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "Возобновление диалога из истории чата. Часть контекста может быть ограничена.",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "Вывод терминала пропущен, чтобы уместиться в контекст.",

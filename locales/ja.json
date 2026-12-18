@@ -3640,6 +3640,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "{{seconds}}秒後に再試行",
   "sessions.systemNotices.chatFailed.retryNow": "今すぐ再試行",
   "sessions.systemNotices.chatFailed.retrying": "再試行中…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "Antigravity アカウントの確認が必要です",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google は Antigravity にサインインしているアカウントの確認を求めています。ブラウザでアカウントの確認を完了してから再試行してください。",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "自動リトライを停止",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "チャット履歴から会話を再開しています。一部のコンテキストが制限される場合があります。",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "コンテキストに収めるため、ターミナル出力は省略されました。",

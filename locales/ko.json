@@ -3640,6 +3640,8 @@
   "sessions.systemNotices.chatFailed.retryIn": "{{seconds}}초 후 재시도",
   "sessions.systemNotices.chatFailed.retryNow": "지금 재시도",
   "sessions.systemNotices.chatFailed.retrying": "재시도 중…",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequired": "Antigravity 계정 확인 필요",
+  "sessions.systemNotices.chatFailed.antigravityVerificationRequiredAction": "Google에서 Antigravity에 로그인된 계정의 확인을 요구합니다. 브라우저에서 계정 확인을 완료한 후 다시 시도하세요.",
   "sessions.systemNotices.chatFailed.stopAutoRetry": "자동 재시도 중지",
   "sessions.systemNotices.resumeFromExternalChatHistory.message": "채팅 기록에서 대화를 재개합니다. 일부 컨텍스트가 제한될 수 있습니다.",
   "sessions.systemNotices.resumeFromExternalChatHistory.terminalOmitted": "컨텍스트에 맞추기 위해 터미널 출력이 생략되었습니다.",
