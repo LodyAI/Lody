@@ -8930,6 +8930,7 @@
   "bot.collab.approveAndReplyAction": "Approve & reply",
   "bot.collab.badgePending": "Pending",
   "bot.collab.badgeRunning": "Processing",
+  "bot.collab.boardHistoryTitle": "History",
   "bot.collab.boardSectionTitle": "Colleague requests",
   "bot.collab.cancelAction": "Cancel",
   "bot.collab.cancelFailed": "Failed to cancel request",

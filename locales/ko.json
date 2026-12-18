@@ -8933,6 +8933,7 @@
   "bot.collab.approveAndReplyAction": "승인 후 답변",
   "bot.collab.badgePending": "승인 대기",
   "bot.collab.badgeRunning": "처리 중",
+  "bot.collab.boardHistoryTitle": "기록",
   "bot.collab.boardSectionTitle": "동료 협업 요청",
   "bot.collab.cancelAction": "취소",
   "bot.collab.cancelFailed": "요청 취소에 실패했습니다",

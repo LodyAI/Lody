@@ -8929,6 +8929,7 @@
   "bot.collab.approveAndReplyAction": "同意并回复",
   "bot.collab.badgePending": "待审批",
   "bot.collab.badgeRunning": "处理中",
+  "bot.collab.boardHistoryTitle": "历史记录",
   "bot.collab.boardSectionTitle": "跨成员协作",
   "bot.collab.cancelAction": "撤回",
   "bot.collab.cancelFailed": "撤回请求失败",

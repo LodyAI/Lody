@@ -8933,6 +8933,7 @@
   "bot.collab.approveAndReplyAction": "Aprobar y responder",
   "bot.collab.badgePending": "Pendiente",
   "bot.collab.badgeRunning": "Procesando",
+  "bot.collab.boardHistoryTitle": "Historial",
   "bot.collab.boardSectionTitle": "Solicitudes de colegas",
   "bot.collab.cancelAction": "Cancelar",
   "bot.collab.cancelFailed": "No se pudo cancelar la solicitud",

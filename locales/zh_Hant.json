@@ -8933,6 +8933,7 @@
   "bot.collab.approveAndReplyAction": "同意並回覆",
   "bot.collab.badgePending": "待審批",
   "bot.collab.badgeRunning": "處理中",
+  "bot.collab.boardHistoryTitle": "歷史記錄",
   "bot.collab.boardSectionTitle": "跨成員協作",
   "bot.collab.cancelAction": "撤回",
   "bot.collab.cancelFailed": "撤回請求失敗",

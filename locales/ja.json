@@ -8933,6 +8933,7 @@
   "bot.collab.approveAndReplyAction": "承認して返信",
   "bot.collab.badgePending": "承認待ち",
   "bot.collab.badgeRunning": "処理中",
+  "bot.collab.boardHistoryTitle": "履歴",
   "bot.collab.boardSectionTitle": "メンバー間リクエスト",
   "bot.collab.cancelAction": "取り消す",
   "bot.collab.cancelFailed": "リクエストの取り消しに失敗しました",

@@ -9073,6 +9073,7 @@
   "bot.collab.approveAndReplyAction": "Одобрить и ответить",
   "bot.collab.badgePending": "Ожидает",
   "bot.collab.badgeRunning": "В работе",
+  "bot.collab.boardHistoryTitle": "История",
   "bot.collab.boardSectionTitle": "Запросы коллегам",
   "bot.collab.cancelAction": "Отменить",
   "bot.collab.cancelFailed": "Не удалось отменить запрос",

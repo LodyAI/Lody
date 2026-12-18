@@ -46,6 +46,7 @@ import {
   ExternalLink,
   FolderOpen,
   GitBranch,
+  History,
   Laptop,
   Play,
   Sparkles,
@@ -169,6 +170,14 @@ const styles = stylex.create({
   },
   headingChevron: { flexShrink: 0, color: colors.tertiaryLabel },
   cardStack: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
+  collabHistoryLabel: {
+    marginTop: space[1],
+    paddingInline: 2,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    color: colors.tertiaryLabel,
+  },
   collabCard: {
     boxSizing: 'border-box',
     display: 'flex',
@@ -787,6 +796,9 @@ interface BotTaskBoardCollabItem {
 
 const MAX_BOARD_COLLAB_REQUESTS = 20;
 
+const isActiveCollabStatus = (status: RequesterVisibleCollabStatus): boolean =>
+  status === 'pending' || status === 'running';
+
 function BotTaskBoardCollabSection({
   items,
   onCancelCollabRequest,
@@ -799,114 +811,154 @@ function BotTaskBoardCollabSection({
   const { t } = useTranslation();
   const nowMs = useStableNow();
   const [cancellingCollabId, setCancellingCollabId] = useState<string | null>(null);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
+
+  const { activeItems, historyItems } = useMemo(() => {
+    const active: BotTaskBoardCollabItem[] = [];
+    const history: BotTaskBoardCollabItem[] = [];
+    for (const item of items) {
+      if (isActiveCollabStatus(item.visibleStatus)) {
+        active.push(item);
+      } else {
+        history.push(item);
+      }
+    }
+    return { activeItems: active, historyItems: history };
+  }, [items]);
 
   if (items.length === 0) return null;
+
+  const HistoryChevron = historyExpanded ? ChevronDown : ChevronRight;
+  const renderCollabCard = (item: BotTaskBoardCollabItem) => {
+    const { request, targetOwnerName, targetAvatarUrl, visibleStatus } = item;
+    const isIncoming = item.direction === 'incoming';
+    const isSettledReceipt =
+      visibleStatus === 'completed' || visibleStatus === 'rejected' || visibleStatus === 'failed';
+    const canCancel = !isIncoming && visibleStatus === 'pending' && Boolean(onCancelCollabRequest);
+    const canJump = Boolean(onJumpToCollabRequest && (!isIncoming || isSettledReceipt));
+    const relTime = formatCompactRelativeTime(request.updatedAt || request.createdAt, nowMs);
+    const isCancelling = cancellingCollabId === request.id;
+    const outcomePreview = formatCollabOutcomeCopy({
+      status: visibleStatus,
+      isIncoming,
+      targetName: targetOwnerName,
+      replyText: request.status === 'completed' ? request.replyText : undefined,
+      rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
+      errorText: request.status === 'failed' ? request.error : undefined,
+      includeDefaults: false,
+      t,
+    });
+    return (
+      <div
+        key={request.id}
+        data-bot-task-board-collab-id={request.id}
+        data-bot-task-board-collab-direction={isIncoming ? 'incoming' : 'outgoing'}
+        data-bot-task-board-collab-status={visibleStatus}
+        {...stylex.props(styles.collabCard)}
+      >
+        <div {...stylex.props(styles.collabHeader)}>
+          <div {...stylex.props(styles.collabTitleGroup)}>
+            <img
+              src={targetAvatarUrl || coordinatorIdleAvatarUrl}
+              alt=""
+              width={20}
+              height={20}
+              draggable={false}
+              {...stylex.props(
+                styles.collabAvatar,
+                Boolean(targetAvatarUrl) && styles.collabAvatarCover
+              )}
+            />
+            <span {...stylex.props(styles.collabTitle)}>
+              {isIncoming
+                ? t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', {
+                    name: targetOwnerName,
+                  })
+                : t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
+                    name: targetOwnerName,
+                  })}
+            </span>
+          </div>
+          <BotCollabStatusBadge status={visibleStatus} />
+        </div>
+
+        <div {...stylex.props(styles.collabPrompt)}>{request.prompt}</div>
+
+        {outcomePreview ? (
+          <div {...stylex.props(styles.collabReplyPreview)}>{outcomePreview}</div>
+        ) : null}
+
+        <div {...stylex.props(styles.collabFooter)}>
+          <span {...stylex.props(styles.collabTime)}>{relTime}</span>
+          <div {...stylex.props(styles.collabFooterActions)}>
+            {canCancel && onCancelCollabRequest ? (
+              <Button
+                size="mini"
+                variant="ghost"
+                disabled={isCancelling}
+                onClick={() => {
+                  setCancellingCollabId(request.id);
+                  Promise.resolve(onCancelCollabRequest(request)).finally(() => {
+                    setCancellingCollabId((prev) => (prev === request.id ? null : prev));
+                  });
+                }}
+              >
+                {t('bot.collab.cancelAction', 'Cancel')}
+              </Button>
+            ) : null}
+            {canJump && onJumpToCollabRequest ? (
+              <Button
+                size="mini"
+                variant="ghost"
+                onClick={() => onJumpToCollabRequest(request.id, item)}
+              >
+                <CornerDownRight size={12} aria-hidden="true" />
+                {t('bot.needsYouIsland.jumpToMessage', 'Jump to message')}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <section {...stylex.props(styles.section)} data-bot-task-board-collab="">
       <div {...stylex.props(styles.headingRow)}>
         <h3 {...stylex.props(styles.heading)}>
           <span>{t('bot.collab.boardSectionTitle', 'Colleague requests')}</span>
-          <span {...stylex.props(styles.headingCount)}>{items.length}</span>
+          {activeItems.length > 0 ? (
+            <span {...stylex.props(styles.headingCount)}>{activeItems.length}</span>
+          ) : null}
         </h3>
+        {historyItems.length > 0 ? (
+          <Button
+            size="mini"
+            variant="ghost"
+            aria-expanded={historyExpanded}
+            data-bot-task-board-collab-history-toggle=""
+            onClick={() => setHistoryExpanded((prev) => !prev)}
+          >
+            <History size={12} aria-hidden="true" />
+            <span>{t('bot.collab.boardHistoryTitle', 'History')}</span>
+            <span {...stylex.props(styles.headingCount)}>{historyItems.length}</span>
+            <HistoryChevron size={12} aria-hidden="true" />
+          </Button>
+        ) : null}
       </div>
-      <div {...stylex.props(styles.cardStack)}>
-        {items.map((item) => {
-          const { request, targetOwnerName, targetAvatarUrl, visibleStatus } = item;
-          const isIncoming = item.direction === 'incoming';
-          const isSettledReceipt =
-            visibleStatus === 'completed' ||
-            visibleStatus === 'rejected' ||
-            visibleStatus === 'failed';
-          const canCancel =
-            !isIncoming && visibleStatus === 'pending' && Boolean(onCancelCollabRequest);
-          const canJump = Boolean(onJumpToCollabRequest && (!isIncoming || isSettledReceipt));
-          const relTime = formatCompactRelativeTime(request.updatedAt || request.createdAt, nowMs);
-          const isCancelling = cancellingCollabId === request.id;
-          const outcomePreview = formatCollabOutcomeCopy({
-            status: visibleStatus,
-            isIncoming,
-            targetName: targetOwnerName,
-            replyText: request.status === 'completed' ? request.replyText : undefined,
-            rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
-            errorText: request.status === 'failed' ? request.error : undefined,
-            includeDefaults: false,
-            t,
-          });
-          return (
-            <div
-              key={request.id}
-              data-bot-task-board-collab-id={request.id}
-              data-bot-task-board-collab-direction={isIncoming ? 'incoming' : 'outgoing'}
-              data-bot-task-board-collab-status={visibleStatus}
-              {...stylex.props(styles.collabCard)}
-            >
-              <div {...stylex.props(styles.collabHeader)}>
-                <div {...stylex.props(styles.collabTitleGroup)}>
-                  <img
-                    src={targetAvatarUrl || coordinatorIdleAvatarUrl}
-                    alt=""
-                    width={20}
-                    height={20}
-                    draggable={false}
-                    {...stylex.props(
-                      styles.collabAvatar,
-                      Boolean(targetAvatarUrl) && styles.collabAvatarCover
-                    )}
-                  />
-                  <span {...stylex.props(styles.collabTitle)}>
-                    {isIncoming
-                      ? t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', {
-                          name: targetOwnerName,
-                        })
-                      : t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
-                          name: targetOwnerName,
-                        })}
-                  </span>
-                </div>
-                <BotCollabStatusBadge status={visibleStatus} />
-              </div>
-
-              <div {...stylex.props(styles.collabPrompt)}>{request.prompt}</div>
-
-              {outcomePreview ? (
-                <div {...stylex.props(styles.collabReplyPreview)}>{outcomePreview}</div>
-              ) : null}
-
-              <div {...stylex.props(styles.collabFooter)}>
-                <span {...stylex.props(styles.collabTime)}>{relTime}</span>
-                <div {...stylex.props(styles.collabFooterActions)}>
-                  {canCancel && onCancelCollabRequest ? (
-                    <Button
-                      size="mini"
-                      variant="ghost"
-                      disabled={isCancelling}
-                      onClick={() => {
-                        setCancellingCollabId(request.id);
-                        Promise.resolve(onCancelCollabRequest(request)).finally(() => {
-                          setCancellingCollabId((prev) => (prev === request.id ? null : prev));
-                        });
-                      }}
-                    >
-                      {t('bot.collab.cancelAction', 'Cancel')}
-                    </Button>
-                  ) : null}
-                  {canJump && onJumpToCollabRequest ? (
-                    <Button
-                      size="mini"
-                      variant="ghost"
-                      onClick={() => onJumpToCollabRequest(request.id, item)}
-                    >
-                      <CornerDownRight size={12} aria-hidden="true" />
-                      {t('bot.needsYouIsland.jumpToMessage', 'Jump to message')}
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
+      {activeItems.length > 0 ? (
+        <div {...stylex.props(styles.cardStack)}>{activeItems.map(renderCollabCard)}</div>
+      ) : null}
+      {historyExpanded && historyItems.length > 0 ? (
+        <div {...stylex.props(styles.cardStack)} data-bot-task-board-collab-history="">
+          {activeItems.length > 0 ? (
+            <span {...stylex.props(styles.collabHistoryLabel)}>
+              {t('bot.collab.boardHistoryTitle', 'History')}
+            </span>
+          ) : null}
+          {historyItems.map(renderCollabCard)}
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -992,8 +1044,7 @@ export function BotTaskBoard({
         }
       }
     }
-    const rank = (status: RequesterVisibleCollabStatus) =>
-      status === 'pending' || status === 'running' ? 0 : 1;
+    const rank = (status: RequesterVisibleCollabStatus) => (isActiveCollabStatus(status) ? 0 : 1);
     collected.sort(
       (a, b) =>
         rank(a.visibleStatus) - rank(b.visibleStatus) ||
@@ -1099,8 +1150,8 @@ export function BotTaskBoardView({
     board.review.length +
     board.accepted.length +
     outgoingCollabRequests.length;
-  const activeCollabCount = outgoingCollabRequests.filter(
-    (item) => item.visibleStatus === 'pending' || item.visibleStatus === 'running'
+  const activeCollabCount = outgoingCollabRequests.filter((item) =>
+    isActiveCollabStatus(item.visibleStatus)
   ).length;
 
   return (

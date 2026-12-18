@@ -128,6 +128,10 @@ test(
     const incomingBoardCard = collabSection.locator(
       `[data-bot-task-board-collab-id="${INCOMING_REQUEST_ID}"]`
     );
+    await expect(incomingBoardCard).toHaveCount(0, { timeout: 15_000 });
+    const historyToggle = collabSection.locator('[data-bot-task-board-collab-history-toggle]');
+    await expect(historyToggle).toBeVisible({ timeout: 15_000 });
+    await historyToggle.click();
     await expect(incomingBoardCard).toHaveAttribute(
       'data-bot-task-board-collab-status',
       'rejected',
