@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
@@ -172,6 +173,17 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
   );
 }
 
+type MachineLookupResult =
+  | { readonly status: 'ready'; readonly installation: ClientCatalogInstallation }
+  | { readonly status: 'aborted' }
+  | { readonly status: 'unavailable'; readonly reason: 'machine_offline' | 'unavailable' };
+
+function lookupErrorCode(error: unknown): string | undefined {
+  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : undefined;
+}
+
 export function settingsFields(
   entry: ClientCatalogInstallation,
   signal: AbortSignal,
@@ -182,25 +194,75 @@ export function settingsFields(
     return resolveMachine(id);
   };
 
+  const tryLookup = (id: string): MachineLookupResult => {
+    if (signal.aborted) return { status: 'aborted' };
+    try {
+      return { status: 'ready', installation: lookup(id) };
+    } catch (error) {
+      if (signal.aborted) return { status: 'aborted' };
+      const code = lookupErrorCode(error);
+      if (code === 'forbidden') throw error;
+      return {
+        status: 'unavailable',
+        reason: code === 'machine_offline' ? 'machine_offline' : 'unavailable',
+      };
+    }
+  };
+
+  const describeUnavailable = (
+    t: ReturnType<typeof useTranslation>['t'],
+    reason: 'machine_offline' | 'unavailable'
+  ) =>
+    reason === 'machine_offline'
+      ? t(
+          'settings.plugins.machineOffline',
+          'This machine is offline. Connect it to view or edit settings.'
+        )
+      : t(
+          'settings.plugins.machineUnavailable',
+          'This extension is not available on the selected machine.'
+        );
+
   /**
    * One declared secret, as a settings row that opens the host's password
    * editor. The row is the whole target: a stored value is never rendered back,
    * only whether one exists.
    */
-  function SecretRow({ fieldKey, target, onSaved }: PluginSecretFieldProps) {
+  function SecretRow({
+    fieldKey,
+    target,
+    onSaved,
+    destination,
+  }: PluginSecretFieldProps & { destination?: ClientCatalogInstallation }) {
     const { t } = useTranslation();
     const open = useContext(SecretEditor);
-    const [saved, setSaved] = useState(false);
+    const [savedMachineId, setSavedMachineId] = useState<string | null>(null);
     const field = entry.dev.manifest.config?.[fieldKey];
     if (target.workspaceId !== entry.workspaceId || field?.type !== 'secret')
       throw Error('Invalid secret field');
-    const configured = saved || lookup(target.machineId).inspection?.configured.includes(fieldKey);
+    let resolved = destination;
+    if (!resolved) {
+      const result = tryLookup(target.machineId);
+      if (result.status === 'aborted') return null;
+      if (result.status === 'unavailable') {
+        return (
+          <div {...stylex.props(styles.messageLine)}>
+            <FormMessage tone="error">{describeUnavailable(t, result.reason)}</FormMessage>
+          </div>
+        );
+      }
+      resolved = result.installation;
+    }
+    const configured =
+      savedMachineId === target.machineId ||
+      Boolean(resolved.inspection?.configured.includes(fieldKey));
+    const canSaveSecret = Boolean(open && resolved.setSecret);
     return (
       <CompactLinkRow
         label={field.label}
         helper={field.description}
         to="open"
-        disabled={!open}
+        disabled={!canSaveSecret}
         detail={configured ? t('common.saved', 'Saved') : null}
         onClick={() =>
           open?.({
@@ -212,7 +274,7 @@ export function settingsFields(
                 throw Error('Secret field unavailable');
               await dest.setSecret(fieldKey, value);
               signal.throwIfAborted();
-              setSaved(true);
+              setSavedMachineId(target.machineId);
               onSaved?.({ configured: true });
             },
           })
@@ -230,120 +292,152 @@ export function settingsFields(
     );
   }
 
+  function ConfigFormBody({ target, scope, fields }: PluginConfigFormProps) {
+    const { t } = useTranslation();
+    const [busy, setBusy] = useState(false),
+      [error, setError] = useState(false),
+      [draft, setDraft] = useState<Record<string, string | boolean>>({});
+    const rows = Object.entries(entry.dev.manifest.config ?? {}).filter(
+      ([key, f]) =>
+        (!fields || fields.includes(key)) &&
+        (f.type === 'secret' || f.scope === 'machine'
+          ? 'machine'
+          : f.scope === 'project'
+            ? 'project'
+            : 'workspace') === scope
+    );
+    if (rows.length === 0) return null;
+    const secrets = rows.filter(([, f]) => f.type === 'secret');
+    const editable = rows.filter(([, f]) => f.type !== 'secret');
+    let destination = entry;
+    if ('machineId' in target && !(scope === 'project' && entry.readProject)) {
+      const result = tryLookup(target.machineId);
+      if (result.status === 'aborted') return null;
+      if (result.status === 'unavailable') {
+        return (
+          <Alert.Root tone="warning">
+            <Alert.Description>{describeUnavailable(t, result.reason)}</Alert.Description>
+          </Alert.Root>
+        );
+      }
+      destination = result.installation;
+    }
+    const projectId = 'projectId' in target ? target.projectId : undefined;
+    const prefs = projectId
+      ? (('machineId' in target ? entry.readProject?.(target.machineId, projectId) : undefined) ??
+        destination.projectValues?.[projectId])
+      : destination.inspection?.preferences;
+    const canSave =
+      scope === 'project'
+        ? Boolean(projectId && 'machineId' in target && destination.configureProject)
+        : scope === 'workspace'
+          ? Boolean(destination.configureClient || destination.control)
+          : Boolean(destination.control);
+    const changed = Object.keys(draft).length > 0;
+    const edit = (key: string, value: string | boolean) =>
+      setDraft((current) => ({ ...current, [key]: value }));
+
+    /**
+     * Only the values the reader changed are written: a field left alone keeps
+     * whatever the machine already stored, and an emptied one is not a value.
+     */
+    const submit = async (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const changes: Record<string, string | number | boolean> = {};
+      for (const [key, f] of editable) {
+        const value = draft[key];
+        if (value === undefined) continue;
+        if (f.type === 'boolean') changes[key] = value === true;
+        else if (value !== '') changes[key] = f.type === 'number' ? Number(value) : String(value);
+      }
+      if (Object.keys(changes).length === 0) return;
+      setBusy(true);
+      setError(false);
+      try {
+        signal.throwIfAborted();
+        const dest =
+          scope !== 'project' && 'machineId' in target ? lookup(target.machineId) : entry;
+        if (scope === 'project') {
+          if (!projectId || !('machineId' in target) || !dest.configureProject)
+            throw Error('Project configuration unavailable');
+          await dest.configureProject(target.machineId, projectId, changes);
+        } else if (dest.configureClient && scope === 'workspace')
+          await dest.configureClient(changes);
+        else if (dest.control) await dest.control('configure', changes);
+        else throw Error();
+        setDraft({});
+      } catch {
+        setError(true);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const section = (
+      <CompactSection
+        boxed
+        title={t('settings.plugins.configuration')}
+        headerRight={
+          editable.length > 0 ? (
+            <Button
+              type="submit"
+              size="small"
+              variant="secondary"
+              disabled={busy || !changed || !canSave}
+            >
+              {t('settings.plugins.save')}
+            </Button>
+          ) : null
+        }
+      >
+        {secrets.map(([key]) => (
+          <SecretRow
+            key={key}
+            fieldKey={key}
+            target={target as import('@lody/plugin-sdk').MachineRef}
+            destination={destination}
+          />
+        ))}
+        {editable.map(([key, f]) => {
+          const labelId = `plugin-config-${entry.pluginId}-${key}`;
+          return (
+            <CompactRow key={key} label={f.label} labelId={labelId} helper={f.description}>
+              <ConfigControl
+                field={f}
+                labelId={labelId}
+                value={draft[key] ?? prefs?.[key] ?? ('default' in f ? f.default : undefined)}
+                onChange={(value) => edit(key, value)}
+              />
+            </CompactRow>
+          );
+        })}
+        {error ? (
+          <div {...stylex.props(styles.messageLine)}>
+            <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage>
+          </div>
+        ) : null}
+      </CompactSection>
+    );
+    return editable.length > 0 ? <form onSubmit={submit}>{section}</form> : section;
+  }
+
   return {
     PluginSecretField,
-    PluginConfigForm({ target, scope, fields }: PluginConfigFormProps) {
-      const { t } = useTranslation();
-      const [busy, setBusy] = useState(false),
-        [error, setError] = useState(false),
-        [draft, setDraft] = useState<Record<string, string | boolean>>({});
+    PluginConfigForm(props: PluginConfigFormProps) {
+      const { target, scope } = props;
       if (
         target.workspaceId !== entry.workspaceId ||
         (scope === 'machine' && !('machineId' in target)) ||
         (scope === 'project' && !('projectId' in target))
       )
         throw Error('Invalid configuration target');
-      const rows = Object.entries(entry.dev.manifest.config ?? {}).filter(
-        ([key, f]) =>
-          (!fields || fields.includes(key)) &&
-          (f.type === 'secret' || f.scope === 'machine'
-            ? 'machine'
-            : f.scope === 'project'
-              ? 'project'
-              : 'workspace') === scope
-      );
-      const secrets = rows.filter(([, f]) => f.type === 'secret');
-      const editable = rows.filter(([, f]) => f.type !== 'secret');
-      const destination =
-        'machineId' in target && !(scope === 'project' && entry.readProject)
-          ? lookup(target.machineId)
-          : entry;
-      const projectId = 'projectId' in target ? target.projectId : undefined;
-      const prefs = projectId
-        ? (('machineId' in target ? entry.readProject?.(target.machineId, projectId) : undefined) ??
-          destination.projectValues?.[projectId])
-        : destination.inspection?.preferences;
-      const changed = Object.keys(draft).length > 0;
-      const edit = (key: string, value: string | boolean) =>
-        setDraft((current) => ({ ...current, [key]: value }));
-
-      /**
-       * Only the values the reader changed are written: a field left alone keeps
-       * whatever the machine already stored, and an emptied one is not a value.
-       */
-      const submit = async (event: FormEvent<HTMLFormElement>) => {
-        event.preventDefault();
-        const changes: Record<string, string | number | boolean> = {};
-        for (const [key, f] of editable) {
-          const value = draft[key];
-          if (value === undefined) continue;
-          if (f.type === 'boolean') changes[key] = value === true;
-          else if (value !== '') changes[key] = f.type === 'number' ? Number(value) : String(value);
-        }
-        if (Object.keys(changes).length === 0) return;
-        setBusy(true);
-        setError(false);
-        try {
-          signal.throwIfAborted();
-          const dest =
-            scope !== 'project' && 'machineId' in target ? lookup(target.machineId) : entry;
-          if (scope === 'project') {
-            if (!projectId || !('machineId' in target) || !dest.configureProject)
-              throw Error('Project configuration unavailable');
-            await dest.configureProject(target.machineId, projectId, changes);
-          } else if (dest.configureClient && scope === 'workspace')
-            await dest.configureClient(changes);
-          else if (dest.control) await dest.control('configure', changes);
-          else throw Error();
-          setDraft({});
-        } catch {
-          setError(true);
-        } finally {
-          setBusy(false);
-        }
-      };
-
-      if (rows.length === 0) return null;
-      const section = (
-        <CompactSection
-          boxed
-          title={t('settings.plugins.configuration')}
-          headerRight={
-            editable.length > 0 ? (
-              <Button type="submit" size="small" variant="secondary" disabled={busy || !changed}>
-                {t('settings.plugins.save')}
-              </Button>
-            ) : null
-          }
-        >
-          {secrets.map(([key]) => (
-            <SecretRow
-              key={key}
-              fieldKey={key}
-              target={target as import('@lody/plugin-sdk').MachineRef}
-            />
-          ))}
-          {editable.map(([key, f]) => {
-            const labelId = `plugin-config-${entry.pluginId}-${key}`;
-            return (
-              <CompactRow key={key} label={f.label} labelId={labelId} helper={f.description}>
-                <ConfigControl
-                  field={f}
-                  labelId={labelId}
-                  value={draft[key] ?? prefs?.[key] ?? ('default' in f ? f.default : undefined)}
-                  onChange={(value) => edit(key, value)}
-                />
-              </CompactRow>
-            );
-          })}
-          {error ? (
-            <div {...stylex.props(styles.messageLine)}>
-              <FormMessage tone="error">{t('settings.plugins.failed')}</FormMessage>
-            </div>
-          ) : null}
-        </CompactSection>
-      );
-      return editable.length > 0 ? <form onSubmit={submit}>{section}</form> : section;
+      const targetKey = JSON.stringify([
+        scope,
+        target.workspaceId,
+        'machineId' in target ? target.machineId : '',
+        'projectId' in target ? target.projectId : '',
+      ]);
+      return <ConfigFormBody key={targetKey} {...props} />;
     },
   };
 }
