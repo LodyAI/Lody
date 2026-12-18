@@ -583,6 +583,10 @@ import {
 } from '@/components/sessions/desktop-run-config-menu';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
 import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
   buildMachineAgentQuotaSummaryText,
   buildSlashHubAgentOptions,
   buildSlashHubRoleItems,
@@ -1634,6 +1638,19 @@ function WorkspaceChatLanding({
       el.focus();
     },
   });
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => canOpenDesktopSlashHubForElement(promptTextareaRef.current),
+      run: () => {
+        openDesktopSlashHubForElement(promptTextareaRef.current);
+      },
+    },
+    !isMobile && !isEmbedded
+  );
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
   const firePaywallShownOnce = useFireOncePerKey();

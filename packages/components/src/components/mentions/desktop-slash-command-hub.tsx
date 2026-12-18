@@ -16,7 +16,6 @@ import {
 import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import type { MentionCategorySources } from '@/components/mentions/mention-registry';
 import { matchedRuns } from '@/components/mentions/mention-two-level-menu';
-import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   detectSlashHubTrigger,
   getScopeSlashToken,
@@ -490,7 +489,6 @@ export type DesktopSlashCommandHubProps = {
   onInsertAgentRoleMention?: (item: SlashHubRoleItem, replaceStart: number, replaceEnd: number) => boolean;
   onInsertCommandMention?: (commandToken: string, replaceStart: number, replaceEnd: number) => boolean;
   disabled?: boolean;
-  globalShortcutEnabled?: boolean;
 };
 
 export type DesktopSlashCommandHubHandle = {
@@ -500,8 +498,14 @@ export type DesktopSlashCommandHubHandle = {
   isOpen: () => boolean;
 };
 
+const slashHubByElement = new WeakMap<
+  ComposerInputElement,
+  { canOpen: () => boolean; open: () => boolean }
+>();
+
 function isComposerAcceptingGlobalSlash(element: ComposerInputElement | null): boolean {
   if (!element || !element.isConnected) return false;
+  if (typeof document !== 'undefined' && element.ownerDocument !== document) return false;
   if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
   if (
     element instanceof HTMLTextAreaElement
@@ -514,6 +518,33 @@ function isComposerAcceptingGlobalSlash(element: ComposerInputElement | null): b
     return element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true });
   }
   return true;
+}
+
+export function canOpenDesktopSlashHubForElement(element: ComposerInputElement | null): boolean {
+  if (!isComposerAcceptingGlobalSlash(element)) return false;
+  return Boolean(element && slashHubByElement.get(element)?.canOpen());
+}
+
+export function openDesktopSlashHubForElement(element: ComposerInputElement | null): boolean {
+  if (!canOpenDesktopSlashHubForElement(element) || !element) return false;
+  return slashHubByElement.get(element)?.open() ?? false;
+}
+
+function readCommittedMentionRanges(
+  element: ComposerInputElement | null
+): Array<{ start: number; end: number }> {
+  if (!element || typeof element.querySelectorAll !== 'function') return [];
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (const node of element.querySelectorAll<HTMLElement>(
+    '[data-mention-start][data-mention-end]'
+  )) {
+    const start = Number(node.getAttribute('data-mention-start'));
+    const end = Number(node.getAttribute('data-mention-end'));
+    if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+      ranges.push({ start, end });
+    }
+  }
+  return ranges;
 }
 
 export const DesktopSlashCommandHub = React.forwardRef<
@@ -530,7 +561,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onInsertAgentRoleMention,
     onInsertCommandMention,
     disabled = false,
-    globalShortcutEnabled = true,
   },
   forwardedRef
 ) {
@@ -603,10 +633,23 @@ export const DesktopSlashCommandHub = React.forwardRef<
     setCaret(Math.min(sel.start, promptValue.length));
   }, [promptElement, promptValue]);
 
+  const blockedInlineTokens = React.useMemo(() => {
+    const tokens = new Set<string>();
+    for (const cmd of availableCommands ?? []) {
+      const normalized = cmd.name.replace(/^\/+/, '').trim().toLowerCase();
+      if (normalized) tokens.add(normalized);
+    }
+    return tokens;
+  }, [availableCommands]);
+
   const triggerMatch: SlashTriggerMatch | null = React.useMemo(() => {
     if (disabled) return null;
-    return detectSlashHubTrigger(promptValue, caret, activeScope);
-  }, [activeScope, caret, disabled, promptValue]);
+    const blockedRanges = readCommittedMentionRanges(promptElement);
+    return detectSlashHubTrigger(promptValue, caret, activeScope, {
+      blockedRanges,
+      blockedInlineTokens,
+    });
+  }, [activeScope, blockedInlineTokens, caret, disabled, promptElement, promptValue]);
 
   const scopeStackRef = React.useRef<SlashHubScope[]>([]);
 
@@ -1004,19 +1047,19 @@ export const DesktopSlashCommandHub = React.forwardRef<
     return true;
   }, [applyRewrite, disabled, promptElement, promptValue]);
 
-  useCommand(
-    {
-      id: 'session.openSlashHub',
-      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
-      category: 'Editor',
-      keybindings: getCommandKeybindings('session.openSlashHub'),
-      when: () => isComposerAcceptingGlobalSlash(promptElement),
-      run: () => {
-        openViaShortcut();
-      },
-    },
-    !disabled && globalShortcutEnabled
-  );
+  React.useLayoutEffect(() => {
+    if (!promptElement) return undefined;
+    const entry = {
+      canOpen: () => !disabled,
+      open: openViaShortcut,
+    };
+    slashHubByElement.set(promptElement, entry);
+    return () => {
+      if (slashHubByElement.get(promptElement) === entry) {
+        slashHubByElement.delete(promptElement);
+      }
+    };
+  }, [disabled, openViaShortcut, promptElement]);
 
   const handleKeyDown = React.useCallback(
     (event: React.KeyboardEvent<ComposerInputElement>): boolean => {

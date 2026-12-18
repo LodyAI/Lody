@@ -26,7 +26,6 @@ import {
   FIVE_HOUR_WINDOW_SECONDS,
   SEVEN_DAY_WINDOW_SECONDS,
   formatAgentRateLimitWindowLabel,
-  formatQuotaResetRelativeTime,
   formatRateLimitWindowDurationLabel,
   formatRateLimitWindowShortLabel,
   getContextWindowUsageData,
@@ -34,7 +33,7 @@ import {
   type MachineRateLimits,
   type QuotaTone,
 } from '@/lib/session-usage';
-import { QuotaRing } from './agent-quota-indicator';
+import { formatQuotaResetRelativeTime, QuotaRing } from './agent-quota-indicator';
 
 export type SessionUsagePopoverProps = {
   onRefreshQuota?: () => Promise<boolean>;

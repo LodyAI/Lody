@@ -1,7 +1,6 @@
 import type { AcpCapabilityCacheEntry } from '@lody/shared';
 import {
   CODEX_SPARK_LIMIT_ID,
-  getServerNow,
   isSubscriptionQuotaEligible,
   normalizePersistedRateLimit,
   parseRateLimitEntryKey,
@@ -11,10 +10,8 @@ import {
   type MachineViewMeta,
   type SessionContextWindowUsage,
 } from '@lody/shared';
-import { formatDistance } from 'date-fns';
 import type { TFunction } from 'i18next';
 import { clamp } from './clamp';
-import { getDateFnsLocale } from './date-fns-locale';
 
 export const FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
 export const SEVEN_DAY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
@@ -454,15 +451,4 @@ export function formatUsageSummaryLine(
     );
   }
   return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-export function formatQuotaResetRelativeTime(epochSeconds: number, language: string): string {
-  const locale = getDateFnsLocale(language);
-  const time = formatDistance(new Date(epochSeconds * 1_000), new Date(getServerNow()), {
-    addSuffix: true,
-    locale,
-  });
-  return (locale.code === 'zh-CN' || locale.code === 'zh-TW') && /^\d/.test(time)
-    ? ` ${time}`
-    : time;
 }

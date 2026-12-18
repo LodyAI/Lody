@@ -1,12 +1,13 @@
 import * as stylex from '@stylexjs/stylex';
+import { formatDistance } from 'date-fns';
 import { useTranslation } from 'react-i18next';
-import type { LodyMachinePresenceResources } from '@lody/shared';
+import { getServerNow, type LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import {
   buildAgentQuotaDisplayWindows,
-  formatQuotaResetRelativeTime,
   type AgentQuotaSummary,
   type QuotaTone,
 } from '@/lib/session-usage';
@@ -250,6 +251,17 @@ export function AgentWeeklyQuotaChip({
 export function formatCompactCpuRamText(resources: LodyMachinePresenceResources): string {
   const { cpuPct, memPct } = summarizeMachineResources(resources);
   return `CPU ${cpuPct}% · RAM ${memPct}%`;
+}
+
+export function formatQuotaResetRelativeTime(epochSeconds: number, language: string): string {
+  const locale = getDateFnsLocale(language);
+  const time = formatDistance(new Date(epochSeconds * 1_000), new Date(getServerNow()), {
+    addSuffix: true,
+    locale,
+  });
+  return (locale.code === 'zh-CN' || locale.code === 'zh-TW') && /^\d/.test(time)
+    ? ` ${time}`
+    : time;
 }
 
 export function AgentQuotaHoverCard({

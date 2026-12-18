@@ -2819,6 +2819,8 @@ export type SessionChatToolbar = {
 export type SessionChatInterfaceHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   focusInput: () => void;
+  canOpenSlashHub: () => boolean;
+  openSlashHub: () => boolean;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -7671,6 +7673,8 @@ export const SessionChatInterface = memo(
         focusInput: () => {
           inputAreaRef.current?.focusInput();
         },
+        canOpenSlashHub: () => inputAreaRef.current?.canOpenSlashHub() ?? false,
+        openSlashHub: () => inputAreaRef.current?.openSlashHub() ?? false,
         addCommentReference: (reference) => {
           return inputAreaRef.current?.addCommentReference(reference) ?? false;
         },

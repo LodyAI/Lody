@@ -1435,6 +1435,13 @@ export function resolveSlashHubView({
     scored.push({ item, rank, order: order++ });
   };
 
+  if (!hasBodyText) {
+    for (const cmd of availableCommands ?? []) {
+      const item = buildCommandMenuItem(cmd);
+      pushScored(item, rankMenuItem(item, term));
+    }
+  }
+
   for (const item of rootItems) {
     if (item.id === 'cat:prompts' || item.id === 'cat:commands') continue;
     const adjusted: SlashHubMenuItem = item.searchDescription
@@ -1448,6 +1455,11 @@ export function resolveSlashHubView({
     pushScored(item, rankMenuItem(item, term));
   }
 
+  for (const candidate of getPromptCandidates(promptShortcutSource, term)) {
+    const item = buildPromptMenuItem(candidate);
+    pushScored(item, candidate.slashRank ?? rankMenuItem(item, term));
+  }
+
   if (sessionCatalog) {
     for (const actionItem of sessionCatalog.searchableItems) {
       pushScored(actionItem, rankMenuItem(actionItem, term));
@@ -1457,18 +1469,6 @@ export function resolveSlashHubView({
   if (controller.cloudMachine) {
     for (const powerItem of buildCloudMachinePowerItems(controller.cloudMachine, t)) {
       pushScored(powerItem, rankMenuItem(powerItem, term));
-    }
-  }
-
-  for (const candidate of getPromptCandidates(promptShortcutSource, term)) {
-    const item = buildPromptMenuItem(candidate);
-    pushScored(item, candidate.slashRank ?? rankMenuItem(item, term));
-  }
-
-  if (!hasBodyText) {
-    for (const cmd of availableCommands ?? []) {
-      const item = buildCommandMenuItem(cmd);
-      pushScored(item, rankMenuItem(item, term));
     }
   }
 

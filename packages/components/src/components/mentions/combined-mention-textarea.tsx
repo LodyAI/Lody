@@ -1487,7 +1487,6 @@ export const CombinedMentionTextarea = React.forwardRef<
             onInsertAgentRoleMention={handleInsertAgentRoleMention}
             onInsertCommandMention={handleInsertCommandMention}
             disabled={props.disabled || props.readOnly}
-            globalShortcutEnabled={commandsEnabled}
           />
         ) : null}
         <TwoLevelMentionMenu

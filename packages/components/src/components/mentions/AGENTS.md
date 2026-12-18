@@ -152,6 +152,7 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
   and stay directly searchable from root `/` in English, Chinese, and Pinyin;
   `cat:role` stays below core config and `session-actions`, and status evaluates fresh via `getStatusGroup()`.
 - Keep mid-sentence triggers safe (`hasBodyText` hides ACP commands; colon-only mid-sentence scopes;
-  `⌘Z` config undo clears on any prompt edit) and gate Cloud Machine power via `lib/cloud-machines.ts`.
+  `⌘Z` config undo clears on any prompt edit), never let local scopes or actions hijack committed
+  command mentions or exact-match ACP commands (e.g. `/status`, `/fork`, `/sleep`), and gate Cloud Machine power via `lib/cloud-machines.ts`.
 - Option labels keep `fontWeight: 400` and semantic `@lody/ui` tokens; readable
   descriptions meet WCAG 2.1 AA (`colors.secondaryLabel` or higher, never `tertiaryLabel`).

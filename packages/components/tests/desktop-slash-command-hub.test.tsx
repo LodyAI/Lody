@@ -12,7 +12,11 @@ import {
   type McpServerId,
   type StatusViewTier,
 } from '@lody/shared';
-import { DesktopSlashCommandHub } from '../src/components/mentions/desktop-slash-command-hub';
+import {
+  canOpenDesktopSlashHubForElement,
+  DesktopSlashCommandHub,
+  openDesktopSlashHubForElement,
+} from '../src/components/mentions/desktop-slash-command-hub';
 import {
   buildCloudMachinePowerItems,
   resolveSlashHubView,
@@ -23,6 +27,7 @@ import type {
   SlashHubRoleItem,
   SlashHubSessionController,
 } from '../src/components/mentions/slash-hub-types';
+import { getCommandKeybindings, useCommand } from '../src/lib/commands';
 import { CommandShortcutHost } from '../src/lib/commands/shortcut-host';
 import { enterPreviewFocus, leavePreviewFocus } from '../src/lib/commands/preview-focus-capture';
 import {
@@ -110,6 +115,21 @@ describe('slash-hub-trigger pure rules', () => {
     expect(detectSlashHubTrigger('src/app.tsx', 11)).toBeNull();
     expect(detectSlashHubTrigger('/usr/local', 10)).toBeNull();
     expect(detectSlashHubTrigger('/foo.ts', 7)).toBeNull();
+    expect(
+      detectSlashHubTrigger('/status ', 8, null, {
+        blockedInlineTokens: new Set(['status', 'fork', 'copy']),
+      })
+    ).toBeNull();
+    expect(
+      detectSlashHubTrigger('/status ', 8, null, {
+        blockedRanges: [{ start: 0, end: 7 }],
+      })
+    ).toBeNull();
+    expect(
+      detectSlashHubTrigger('/status ', 8, 'status', {
+        blockedInlineTokens: new Set(['status']),
+      })
+    ).toMatchObject({ inlineScope: 'status', query: '' });
   });
 
   it('enforces mid-sentence default-highlight threshold', () => {
@@ -363,6 +383,37 @@ describe('slash-hub-items view & gating rules', () => {
       },
     };
     expect(resolveView(controller, 'shutdown').items.some((i) => i.id === 'cloud:stop')).toBe(true);
+
+    const withConflictingCommands: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake,
+        onSleep,
+      },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'settled',
+        onMoveToFocus: vi.fn(),
+        snooze: { onSnooze: vi.fn() },
+      },
+    };
+    const statusResults = resolveView(withConflictingCommands, 'status', {
+      availableCommands: [{ name: 'status', description: 'Show Codex status' }],
+    }).items;
+    expect(statusResults[0]?.id).toBe('command:status');
+    expect(statusResults.some((i) => i.id === 'cat:session-status')).toBe(true);
+
+    const sleepResults = resolveView(withConflictingCommands, 'sleep', {
+      availableCommands: [{ name: 'sleep', description: 'Agent sleep command' }],
+    }).items;
+    expect(sleepResults[0]?.id).toBe('command:sleep');
+    expect(sleepResults.some((i) => i.id === 'cloud:sleep')).toBe(true);
   });
 });
 
@@ -384,12 +435,16 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
   function Harness({
     initialValue,
     controller,
-    globalShortcutEnabled = true,
+    availableCommands,
+    testId = 'hub-input',
+    onInputElement,
     onInsertAgentRoleMention,
   }: {
     initialValue: string;
     controller: SlashHubController;
-    globalShortcutEnabled?: boolean;
+    availableCommands?: Array<{ name: string; description?: string }>;
+    testId?: string;
+    onInputElement?: (el: HTMLTextAreaElement | null) => void;
     onInsertAgentRoleMention?: (item: SlashHubRoleItem, start: number, end: number) => boolean;
   }) {
     const [value, setValue] = useState(initialValue);
@@ -401,8 +456,11 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     return (
       <div data-mention-frame="">
         <textarea
-          ref={setEl}
-          data-testid="hub-input"
+          ref={(node) => {
+            setEl(node);
+            onInputElement?.(node);
+          }}
+          data-testid={testId}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
@@ -415,7 +473,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
           promptValue={value}
           onPromptChange={setValue}
           promptElement={el}
-          globalShortcutEnabled={globalShortcutEnabled}
+          availableCommands={availableCommands}
           onInsertAgentRoleMention={onInsertAgentRoleMention}
         />
       </div>
@@ -435,15 +493,35 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     });
   };
 
-  it('activates composer on global / via CommandShortcutHost, yielding when disabled or another input is focused', async () => {
+  it('routes global / strictly to the host-selected active composer and never lets a mounted side composer or other document hijack it', async () => {
     const controller: SlashHubNewChatController = { surface: 'new-chat', currentMachineId: machineA };
 
     function Host({ enabled }: { enabled: boolean }) {
+      const [primaryEl, setPrimaryEl] = useState<HTMLTextAreaElement | null>(null);
+      useCommand(
+        {
+          id: 'session.openSlashHub',
+          title: 'Open Slash Command Hub',
+          category: 'Editor',
+          keybindings: getCommandKeybindings('session.openSlashHub'),
+          when: () => canOpenDesktopSlashHubForElement(primaryEl),
+          run: () => {
+            openDesktopSlashHubForElement(primaryEl);
+          },
+        },
+        enabled
+      );
       return (
         <>
           <CommandShortcutHost />
           <input data-testid="other-input" />
-          <Harness initialValue="" controller={controller} globalShortcutEnabled={enabled} />
+          <Harness
+            initialValue=""
+            controller={controller}
+            testId="hub-input"
+            onInputElement={setPrimaryEl}
+          />
+          <Harness initialValue="side" controller={controller} testId="side-input" />
         </>
       );
     }
@@ -462,6 +540,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
       root.render(withTestI18n(createElement(Host, { enabled: true }), testI18n));
     });
     const other = container.querySelector<HTMLInputElement>('[data-testid="other-input"]')!;
+    const side = container.querySelector<HTMLTextAreaElement>('[data-testid="side-input"]')!;
     other.focus();
     const blockedEv = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
     await act(async () => {
@@ -478,7 +557,48 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(openEv.defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(getInput());
     expect(getInput().value).toBe('/');
+    expect(side.value).toBe('side');
     expect(getHub()).not.toBeNull();
+
+    const foreignDoc = document.implementation.createHTMLDocument('detached');
+    const foreignTextarea = foreignDoc.createElement('textarea');
+    foreignDoc.body.appendChild(foreignTextarea);
+    expect(canOpenDesktopSlashHubForElement(foreignTextarea)).toBe(false);
+  });
+
+  it('keeps hub closed after picking an ACP command whose name matches a local scope (/status)', async () => {
+    const onMoveToFocus = vi.fn();
+    const controller: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'settled',
+        onMoveToFocus,
+        snooze: { onSnooze: vi.fn() },
+      },
+    };
+    const availableCommands = [{ name: 'status', description: 'Show Codex status' }];
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            initialValue: '/status',
+            controller,
+            availableCommands,
+          }),
+          testI18n
+        )
+      );
+    });
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/status ');
+    expect(getHub()).toBeNull();
+
+    await dispatchKey('Enter');
+    expect(onMoveToFocus).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/status ');
   });
 
   it('supports Tab safe nav, ⇧Enter chaining, ⌘/ + Esc strip vs typed Esc preserve, and ⌘Z undo invalidation on edit', async () => {

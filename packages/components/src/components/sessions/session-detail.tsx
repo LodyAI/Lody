@@ -5905,6 +5905,26 @@ const SessionDetail = ({
     run: handleFocusActiveInput,
   });
 
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => {
+        const handle = chatRefsMap.current.get(activeTabSessionId);
+        return Boolean(handle && 'canOpenSlashHub' in handle && handle.canOpenSlashHub());
+      },
+      run: () => {
+        const handle = chatRefsMap.current.get(activeTabSessionId);
+        if (handle && 'openSlashHub' in handle) {
+          handle.openSlashHub();
+        }
+      },
+    },
+    !isMobile
+  );
+
   useCommand({
     id: 'session.saveCurrentFile',
     title: t('commands.session.saveCurrentFile', 'Save Current File'),

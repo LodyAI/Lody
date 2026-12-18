@@ -100,22 +100,36 @@ export function isSlashTriggerChar(char: string | undefined): char is SlashTrigg
   return char === '/' || char === '、';
 }
 
+export type DetectSlashHubTriggerOptions = {
+  /** Committed mention ranges (e.g., committed `/status` command chips) that must not re-trigger the hub. */
+  blockedRanges?: ReadonlyArray<{ start: number; end: number }>;
+  /** Lowercase ACP command tokens that own `/<token> ` inline typing unless a scope was explicitly entered. */
+  blockedInlineTokens?: ReadonlySet<string>;
+};
+
 export function detectSlashHubTrigger(
   text: string,
   caret: number,
-  activeScope: SlashHubScope | null = null
+  activeScope: SlashHubScope | null = null,
+  options?: DetectSlashHubTriggerOptions
 ): SlashTriggerMatch | null {
   if (!text) return null;
   const clampedCaret = Math.max(0, Math.min(caret, text.length));
   if (clampedCaret === 0) return null;
 
   const lineStart = text.lastIndexOf('\n', clampedCaret - 1) + 1;
+  const blockedRanges = options?.blockedRanges;
+  const blockedInlineTokens = options?.blockedInlineTokens;
 
   for (let index = clampedCaret - 1; index >= lineStart; index -= 1) {
     const ch = text[index];
     if (!isSlashTriggerChar(ch)) continue;
 
     if (index > 0 && !/\s/.test(text[index - 1] ?? '')) {
+      continue;
+    }
+
+    if (blockedRanges?.some((range) => range.start <= index && index < range.end)) {
       continue;
     }
 
@@ -154,7 +168,10 @@ export function detectSlashHubTrigger(
       const separator = rawQuery[scopeSepIndex];
       const prefixToken = rawQuery.slice(0, scopeSepIndex).toLowerCase();
       const mappedScope = INLINE_SCOPE_ALIAS_MAP[prefixToken] ?? null;
-      if (mappedScope && (separator === ':' || !isMidSentence)) {
+      if (
+        mappedScope &&
+        (separator === ':' || (!isMidSentence && !blockedInlineTokens?.has(prefixToken)))
+      ) {
         return makeMatch(mappedScope, rawQuery.slice(scopeSepIndex + 1));
       }
       return null;
