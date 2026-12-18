@@ -10,8 +10,8 @@ import {
   type MachineViewMeta,
   type SessionContextWindowUsage,
 } from '@lody/shared';
-import { clamp } from './clamp';
 import type { TFunction } from 'i18next';
+import { clamp } from './clamp';
 
 export const FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
 export const SEVEN_DAY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
@@ -38,6 +38,7 @@ export type ContextWindowUsageData = {
 export type AgentRateLimitWindow = {
   label?: string;
   usedPercent: number;
+  /** Retained for arithmetic only; all UI surfaces must display `usedPercent`. */
   remainingPercent: number;
   windowDurationSeconds: number | null;
   resetsAtEpochSeconds: number | null;
@@ -62,6 +63,7 @@ export type AgentQuotaSummary = {
 export const QUOTA_WARNING_USED_PERCENT = 75;
 export const QUOTA_CRITICAL_USED_PERCENT = 90;
 
+/** Strict `>` thresholds (`> 75` warning, `> 90` critical) shared across all quota surfaces. */
 export function getQuotaUsedTone(usedPercent: number): QuotaTone {
   if (!Number.isFinite(usedPercent)) return 'normal';
   if (usedPercent > QUOTA_CRITICAL_USED_PERCENT) return 'critical';
@@ -367,4 +369,86 @@ export function resolveAgentConfigQuotaSummary({
     agentConfigId: config.id,
     modelId,
   });
+}
+
+export type AgentQuotaDisplayWindow = {
+  key: string;
+  label: string;
+  searchToken: string;
+  window: QuotaWindowSummary;
+};
+
+/**
+ * Builds ordered Used % display windows without fabricating missing 5h/weekly buckets;
+ * falls back to provider-reported durations only when neither 5h nor weekly exists.
+ */
+export function buildAgentQuotaDisplayWindows(
+  summary: AgentQuotaSummary,
+  t: TFunction
+): AgentQuotaDisplayWindow[] {
+  const rows: AgentQuotaDisplayWindow[] = [];
+  if (summary.fiveHour) {
+    rows.push({
+      key: 'five-hour',
+      label: summary.isGemini
+        ? t('sessions.usage.fiveHourGemini', '5-hour Gemini')
+        : t('sessions.usage.fiveHourLimit', '5-hour limit'),
+      searchToken: '5h',
+      window: summary.fiveHour,
+    });
+  }
+  if (summary.weekly) {
+    rows.push({
+      key: 'weekly',
+      label: summary.isGemini
+        ? t('sessions.usage.weeklyGemini', 'Weekly Gemini')
+        : t('sessions.usage.weeklyLimit', 'Weekly limit'),
+      searchToken: 'weekly',
+      window: summary.weekly,
+    });
+  }
+  if (rows.length === 0) {
+    summary.windows.forEach((window, index) => {
+      const durationLabel = formatRateLimitWindowDurationLabel(window.windowDurationSeconds, t);
+      rows.push({
+        key: `window-${window.windowDurationSeconds ?? 'unknown'}-${index}`,
+        label: formatAgentRateLimitWindowLabel(window, durationLabel, t),
+        searchToken: durationLabel,
+        window,
+      });
+    });
+  }
+  return rows;
+}
+
+export function formatUsageSummaryLine(
+  summary: AgentQuotaSummary | null,
+  t: TFunction
+): string | null {
+  if (!summary) return null;
+  const parts: string[] = [];
+  if (summary.fiveHour) {
+    parts.push(
+      t('slashHub.usage.fiveHourShort', '5-hour {{percent}}% used', {
+        percent: Math.round(summary.fiveHour.usedPercent),
+      })
+    );
+  }
+  if (summary.weekly) {
+    parts.push(
+      t('slashHub.usage.weeklyShort', 'Weekly {{percent}}% used', {
+        percent: Math.round(summary.weekly.usedPercent),
+      })
+    );
+  }
+  if (parts.length === 0 && summary.windows[0]) {
+    const first = summary.windows[0];
+    const duration = formatRateLimitWindowDurationLabel(first.windowDurationSeconds, t);
+    parts.push(
+      `${duration} ${t('sessions.usage.usedPercent', '{{percent}}% used', {
+        percent: Math.round(first.usedPercent),
+      })}`
+    );
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }

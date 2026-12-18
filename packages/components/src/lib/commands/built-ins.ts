@@ -94,6 +94,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Editor',
   },
   {
+    id: 'session.openSlashHub',
+    titleKey: 'commands.session.openSlashHub',
+    title: 'Open Slash Command Hub',
+    category: 'Editor',
+  },
+  {
     id: 'session.toggleExplorerSidebar',
     titleKey: 'commands.session.toggleExplorerSidebar',
     title: 'Toggle Files and Changes Sidebar',

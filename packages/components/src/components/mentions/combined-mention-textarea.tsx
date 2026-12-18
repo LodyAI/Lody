@@ -1130,6 +1130,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const [uncontrolledMentionValues, setUncontrolledMentionValues] = React.useState<string[]>([]);
     const mentionValues = mentionValuesProp ?? uncontrolledMentionValues;
     const [internalMentions, setInternalMentions] = React.useState<MentionRange[]>([]);
+    const [hasLiveMentionSnapshot, setHasLiveMentionSnapshot] = React.useState(false);
 
     const handleMentionValuesChange = React.useCallback(
       (next: string[]) => {
@@ -1140,6 +1141,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     );
     const handleMentionsChange = React.useCallback(
       (nextMentions: MentionRange[]) => {
+        setHasLiveMentionSnapshot(true);
         onMentionRangesChange?.(nextMentions);
         const nextInternalMentions = nextMentions.filter(
           (mention) => mention.kind !== 'pasted_text'
@@ -1164,6 +1166,13 @@ export const CombinedMentionTextarea = React.forwardRef<
           return true;
         });
     }, [externalMentions, internalMentions]);
+    const slashHubCommittedMentions = React.useMemo(
+      () =>
+        mergedMentions.length > 0 || hasLiveMentionSnapshot
+          ? mergedMentions
+          : sanitizeMentionRanges(value, persistedMentions),
+      [hasLiveMentionSnapshot, mergedMentions, persistedMentions, value]
+    );
 
     const prevValueRef = React.useRef(value);
     const [hydrationKey, setHydrationKey] = React.useState(0);
@@ -1177,6 +1186,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     if (renderedDraftKey !== draftKey) {
       setRenderedDraftKey(draftKey);
       setInternalMentions([]);
+      setHasLiveMentionSnapshot(false);
       setMenuOpen(false);
       // The swap is not an edit, so it must not read as one: an incoming empty
       // draft would otherwise trip the cleared-input reset below and report the
@@ -1193,6 +1203,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       if (!resetOnEmpty) return;
       if (prevValue !== '' && value === '') {
         setInternalMentions([]);
+        setHasLiveMentionSnapshot(true);
         handleMentionValuesChange([]);
         onExternalMentionsChange?.([]);
         onMentionRangesChange?.([]);
@@ -1483,6 +1494,7 @@ export const CombinedMentionTextarea = React.forwardRef<
             onPromptChange={onValueChange}
             promptElement={promptElement}
             availableCommands={availableCommands}
+            committedMentionRanges={slashHubCommittedMentions}
             promptShortcutSource={promptShortcutSource}
             onInsertAgentRoleMention={handleInsertAgentRoleMention}
             onInsertCommandMention={handleInsertCommandMention}
