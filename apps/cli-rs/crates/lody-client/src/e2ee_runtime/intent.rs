@@ -354,32 +354,6 @@ impl LoroE2eeRuntimeEngine {
         })?;
         load_or_create_seed(&dir.join(ROOST_WRITER_SEED_FILE)).map(|seed| STANDARD.encode(seed))
     }
-
-    /// Removes the per-installation Ed25519 Roost writer seed (`roost_writer_seed.bin` and any
-    /// stale `.tmp` file) from the bound scoped data directory. Ignores `NotFound`.
-    pub fn delete_roost_writer_seed(&self) -> PortResult<()> {
-        let Some(dir) = self.legacy_ts_data_dir.read().clone() else {
-            return Ok(());
-        };
-        remove_seed_files(&dir.join(ROOST_WRITER_SEED_FILE))
-    }
-}
-
-fn remove_seed_files(path: &Path) -> PortResult<()> {
-    let io_err = |err: std::io::Error| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("roost_writer_seed_io: {err}"),
-        )
-    };
-    for candidate in [path.to_path_buf(), path.with_extension("tmp")] {
-        match std::fs::remove_file(&candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(io_err(err)),
-        }
-    }
-    Ok(())
 }
 
 fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
@@ -491,29 +465,5 @@ mod tests {
         let second = load_or_create_seed(&path);
         drop(std::fs::remove_dir_all(&dir));
         assert_eq!(first, second.unwrap());
-    }
-
-    #[test]
-    fn remove_seed_files_clears_seed_and_tmp_and_rotates_identity() {
-        let dir = std::env::temp_dir().join(format!(
-            "lody-roost-seed-del-{}",
-            hex::encode(crate::util::random_bytes::<8>().unwrap())
-        ));
-        let path = dir.join(ROOST_WRITER_SEED_FILE);
-        let tmp = path.with_extension("tmp");
-        let first = load_or_create_seed(&path).unwrap();
-        std::fs::write(&tmp, [0x55u8; 32]).unwrap();
-        assert!(path.exists());
-        assert!(tmp.exists());
-
-        remove_seed_files(&path).unwrap();
-        assert!(!path.exists());
-        assert!(!tmp.exists());
-        // Idempotent when already deleted.
-        remove_seed_files(&path).unwrap();
-
-        let rotated = load_or_create_seed(&path).unwrap();
-        drop(std::fs::remove_dir_all(&dir));
-        assert_ne!(first, rotated);
     }
 }

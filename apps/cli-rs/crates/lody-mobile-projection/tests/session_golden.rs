@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lody_mobile_projection::roost_history::{RawRoostTurn, RoostProjectionOptions};
+use lody_mobile_projection::roost_history::RawRoostTurn;
 use lody_mobile_projection::{
     CloseSessionParams, DetailValue, EnsureSessionParams, ItemDetailParams, LoadOlderSessionParams,
     MachinePresence, MachinePresenceState, OpenSessionParams, ReleaseReserveParams,
@@ -119,7 +119,6 @@ fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_er
         SessionProjectionInput {
             doc: Some(&doc),
             roost_turns: &[],
-            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -129,7 +128,7 @@ fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_er
             roost_has_more: None,
             history_sync: Some(RoostHistorySyncState {
                 source: "streams".to_string(),
-                phase: "ready".to_string(),
+                phase: "live".to_string(),
                 http_status: None,
                 write_blocked: None,
             }),
@@ -369,7 +368,6 @@ fn reconstructs_roost_history_turn_records_patches_and_permission_responses() {
         SessionProjectionInput {
             doc: None,
             roost_turns: &turns,
-            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -444,7 +442,6 @@ fn paginates_loro_history_six_user_turns_per_page_and_loads_older() {
         SessionProjectionInput {
             doc: Some(&doc),
             roost_turns: &[],
-            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -480,7 +477,6 @@ fn paginates_loro_history_six_user_turns_per_page_and_loads_older() {
         SessionProjectionInput {
             doc: Some(&doc),
             roost_turns: &[],
-            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",

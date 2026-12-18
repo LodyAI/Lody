@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries_with_options};
+use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries};
 use lody_mobile_projection::{
     CatalogLabels, CloseSessionParams, EditSessionParams, EditSessionResult, EnsureSessionParams,
     ForkSessionAction, ForkSessionConfirmationReason, ForkSessionDestination, ForkSessionParams,
@@ -20,28 +20,16 @@ use lody_mobile_projection::{
     session_present, supports_session_title_regeneration, validate_set_parent_conversation,
     validate_uuid_like,
 };
-use lody_ports::{
-    MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
-};
+use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::roost_access::{
-    assert_roost_write_allowed, check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
-    check_workspace_e2ee_write_pregate, is_roost_session,
-};
-use super::roost_ops::{
-    FoundRoostNotice, confirm_roost_notice_upload, find_roost_notice_in_stream,
-    map_roost_read_error, roost_stream_has_pending_outbox_or_block, write_roost_notice_meta,
-};
-use super::roost_write::hydrate_roost_turns_if_cold;
 use super::settings::{
     ScheduleDocument, ScheduleSave, canonical_schedule, read_schedule_document, registry_get,
     save_schedule, schedule_machine, schedule_project_ref, schedule_trigger_of, text_of,
 };
-use super::turns::load_session_meta_for_write;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
     encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
@@ -352,90 +340,10 @@ pub(super) async fn handle_edit_session(
 ) -> PortResult<Value> {
     let parsed: EditSessionParams = decode_params("editSession", params)?;
     let sid = validate_non_empty_session_id(parsed.session_id())?;
-    let Some(ws_for_gate) = effective_workspace.clone() else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid_params: workspaceId is required",
-        ));
-    };
-    let is_send = matches!(parsed, EditSessionParams::Send { .. });
-    if is_send {
-        if let Err(err) = check_workspace_e2ee_write_pregate(runtime, &ws_for_gate).await {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-        if let Err(err) = require_writable(runtime) {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-    } else {
-        check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
-    }
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    let encrypted = matches!(
-        runtime.e2ee_engine().workspace_security_mode(&ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    );
 
-    let meta_fields = if is_send {
-        let (_meta_tx, fields) = match load_session_meta_for_write(runtime, &ws, &sid).await {
-            Ok(loaded) => loaded,
-            Err(err)
-                if matches!(
-                    err.kind,
-                    PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
-                ) =>
-            {
-                return encode_result(
-                    "editSession",
-                    EditSessionResult::NotSent {
-                        reason: err.message,
-                    },
-                );
-            }
-            Err(err) => return Err(err),
-        };
-        let is_roost = is_roost_session(&fields);
-        if is_roost {
-            if let Err(err) = assert_roost_write_allowed(runtime, &ws, &fields, None).await {
-                return encode_result(
-                    "editSession",
-                    EditSessionResult::NotSent {
-                        reason: err.message,
-                    },
-                );
-            }
-        } else if encrypted && let Err(err) = check_encrypted_e2ee_write_gate(runtime, &ws).await {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-        if let Err(err) = require_writable(runtime) {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-        fields
-    } else {
-        let (_meta_tx, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-        fields
-    };
-
+    let (_meta_tx, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_archived"));
     }
@@ -456,42 +364,7 @@ pub(super) async fn handle_edit_session(
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
     let (_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
-    let is_roost = is_roost_session(&meta_fields);
-    let (tracked_synced, _doc_snap, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
-        .unwrap_or((false, None, Vec::new()));
-    let effective_roost = match hydrate_roost_turns_if_cold(
-        &ns,
-        &ws,
-        &sid,
-        is_roost,
-        tracked_synced,
-        tracked_roost,
-        encrypted,
-        mode,
-    )
-    .await
-    {
-        Ok(turns) => turns,
-        Err(err) => {
-            let mapped = map_roost_read_error(runtime, &ws, err).await;
-            if is_send {
-                return encode_result(
-                    "editSession",
-                    EditSessionResult::NotSent {
-                        reason: mapped.message,
-                    },
-                );
-            }
-            return Err(mapped);
-        }
-    };
-    let history = load_merged_history_with_roost(
-        &session_coord,
-        &root_val,
-        &effective_roost,
-        Some(encrypted),
-    );
+    let history = load_merged_history(&session_coord, &sid, &root_val).unwrap_or_default();
 
     match parsed {
         EditSessionParams::Read {
@@ -533,6 +406,7 @@ pub(super) async fn handle_edit_session(
             quotes,
             ..
         } => {
+            require_writable(runtime)?;
             let expected_tid = expected_user_turn_id.trim().to_string();
             let turn = editable_user_turn(&history, &meta_fields, capability.as_ref())
                 .filter(|t| t.get("id").and_then(Value::as_str) == Some(expected_tid.as_str()))
@@ -962,40 +836,24 @@ pub(crate) fn load_merged_history(
     sid: &SessionId,
     root_val: &Value,
 ) -> Option<Vec<Value>> {
-    let roost_turns: Vec<RawRoostTurn> = session_coord
-        .session_doc_and_roost_snapshot(sid)
-        .map(|(_, _, r)| r)
-        .unwrap_or_default();
-    Some(load_merged_history_with_roost(
-        session_coord,
-        root_val,
-        &roost_turns,
-        None,
-    ))
-}
-
-fn load_merged_history_with_roost(
-    session_coord: &crate::session_sync::WorkspaceSessionCoordinator,
-    root_val: &Value,
-    roost_turns: &[RawRoostTurn],
-    encrypted_override: Option<bool>,
-) -> Vec<Value> {
     let doc_history = root_val
         .get("history")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let roost_turns: Vec<RawRoostTurn> = session_coord
+        .session_doc_and_roost_snapshot(sid)
+        .map(|(_, _, r)| r)
+        .unwrap_or_default();
     if roost_turns.is_empty() {
-        return doc_history;
+        return Some(doc_history);
     }
-    let mut roost_opts = session_coord.roost_projection_options();
-    if let Some(enc) = encrypted_override {
-        roost_opts.encrypted = enc;
-    }
-    let roost_entries = reconstruct_roost_entries_with_options(roost_turns, &roost_opts);
-    lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
-        &doc_history,
-        &roost_entries,
+    let roost_entries = reconstruct_roost_entries(&roost_turns);
+    Some(
+        lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
+            &doc_history,
+            &roost_entries,
+        ),
     )
 }
 
@@ -1197,7 +1055,7 @@ const SESSION_LIVE_STATUS_TIMEOUT_MS: u64 = 5_000;
 // ---------------------------------------------------------------------------
 
 /// Codes a proposal action reports; anything else on a write is unknown.
-const PROPOSAL_KNOWN_CODES: [&str; 23] = [
+const PROPOSAL_KNOWN_CODES: [&str; 18] = [
     "session_not_ready",
     "metadata_not_ready",
     "proposal_unavailable",
@@ -1216,11 +1074,6 @@ const PROPOSAL_KNOWN_CODES: [&str; 23] = [
     "schedule_edit_stale",
     "workspace_read_only",
     "unauthenticated",
-    "roost_input_unsupported",
-    "e2ee_upgrade_required",
-    "e2ee_device_revoked",
-    "e2ee_workspace_locked",
-    "e2ee_sealing_held",
 ];
 /// Web `PROMPT_DIFF` budget for one envelope: a longer diff falls back to the proposed text.
 const PROMPT_DIFF_LINES: usize = 400;
@@ -1509,19 +1362,6 @@ fn schedule_rule_of(trigger: &Value) -> Value {
     json!({ "kind": "unsupported", "summary": "" })
 }
 
-/// Backing storage for a located proposal notice (Loro `:s:<sid>` vs Roost `{ws}:sh:{sid}`).
-enum ProposalNoticeStorage {
-    Loro(loro_repo_client::DocHandle),
-    Roost {
-        ns: loro_repo_client::Namespace,
-        sid: SessionId,
-        session_coord: Arc<WorkspaceSessionCoordinator>,
-        item_id: String,
-        found: FoundRoostNotice,
-        encrypted: bool,
-    },
-}
-
 /// A proposal notice located in a session's history.
 struct ProposalNotice {
     name: String,
@@ -1536,55 +1376,13 @@ async fn proposal_notice(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     params: &Value,
-    is_roost: bool,
-    pull_fresh: bool,
-) -> PortResult<(ProposalNoticeStorage, ProposalNotice)> {
+) -> PortResult<(loro_repo_client::DocHandle, ProposalNotice)> {
     let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
     let entry_id = text_of(&params["entryId"]);
     let item_id = text_of(&params["itemId"]);
-    let encrypted = matches!(
-        runtime.e2ee_engine().workspace_security_mode(ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    );
-
-    if is_roost {
-        let (_ws2, ns, session_coord) = resolve_s2_ctx(runtime, Some(ws.clone())).await?;
-        let found = find_roost_notice_in_stream(
-            runtime,
-            &ns,
-            ws,
-            &sid,
-            &session_coord,
-            entry_id,
-            item_id,
-            encrypted,
-            pull_fresh,
-        )
-        .await?
-        .ok_or_else(|| proposal_error("proposal_unavailable"))?;
-        let notice = ProposalNotice {
-            name: found.name.clone(),
-            meta: found.meta.clone(),
-            entry: found.entry.clone(),
-            entry_index: 0,
-            item_index: found.item_index,
-        };
-        return Ok((
-            ProposalNoticeStorage::Roost {
-                ns,
-                sid,
-                session_coord,
-                item_id: item_id.to_string(),
-                found,
-                encrypted,
-            },
-            notice,
-        ));
-    }
-
     let ns = runtime.open_namespace(ws).await?;
     let doc = crate::rooms::session_doc(&ns, &sid);
-    let (_, root) = super::read_session_doc_root(&doc, read_mode(runtime))
+    let (_, root) = super::read_session_doc_root(&doc, ReadMode::PullOnce)
         .await
         .map_err(|_| proposal_error("session_not_ready"))?;
     let history = root["history"].as_array().cloned().unwrap_or_default();
@@ -1613,76 +1411,27 @@ async fn proposal_notice(
         })
     });
     found
-        .map(|notice| (ProposalNoticeStorage::Loro(doc), notice))
+        .map(|notice| (doc, notice))
         .ok_or_else(|| proposal_error("proposal_unavailable"))
 }
 
-/// `writeNoticeMeta`: records the decision in the notice's meta (Loro doc or Roost `state:` patch).
+/// `writeNoticeMeta`: records the decision in the notice's meta.
 async fn write_notice_meta(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    storage: &ProposalNoticeStorage,
+    doc: &loro_repo_client::DocHandle,
     notice: &ProposalNotice,
     patch: Value,
 ) -> PortResult<()> {
-    match storage {
-        ProposalNoticeStorage::Loro(doc) => {
-            let mut meta = notice.meta.clone();
-            for (key, value) in patch.as_object().into_iter().flatten() {
-                meta[key] = value.clone();
-            }
-            let mut entry = notice.entry.clone();
-            entry["items"][notice.item_index]["meta"] = meta;
-            let ops =
-                json!([{ "op": "set", "path": ["history", notice.entry_index], "value": entry }]);
-            let patch = crate::rooms::wire_patch_from_ops(ops)?;
-            doc.apply_patch(patch.0, None)
-                .await
-                .map_err(map_client_err)?;
-            Ok(())
-        }
-        ProposalNoticeStorage::Roost {
-            ns,
-            sid,
-            session_coord,
-            item_id,
-            found,
-            encrypted,
-        } => {
-            write_roost_notice_meta(
-                runtime,
-                ns,
-                ws,
-                sid,
-                session_coord,
-                found,
-                item_id,
-                patch,
-                *encrypted,
-            )
-            .await
-        }
+    let mut meta = notice.meta.clone();
+    for (key, value) in patch.as_object().into_iter().flatten() {
+        meta[key] = value.clone();
     }
-}
-
-/// Ensures any prior local Roost notice `state:` patch stuck in outbox is confirmed on retry
-/// before reporting an already-decided proposal outcome.
-async fn confirm_existing_notice_if_pending(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    storage: &ProposalNoticeStorage,
-) -> PortResult<()> {
-    if let ProposalNoticeStorage::Roost {
-        ns,
-        sid,
-        session_coord,
-        ..
-    } = storage
-        && session_coord.is_remote_configured()
-        && roost_stream_has_pending_outbox_or_block(ns, ws, sid).await
-    {
-        confirm_roost_notice_upload(runtime, ns, ws, sid, session_coord).await?;
-    }
+    let mut entry = notice.entry.clone();
+    entry["items"][notice.item_index]["meta"] = meta;
+    let ops = json!([{ "op": "set", "path": ["history", notice.entry_index], "value": entry }]);
+    let patch = crate::rooms::wire_patch_from_ops(ops)?;
+    doc.apply_patch(patch.0, None)
+        .await
+        .map_err(map_client_err)?;
     Ok(())
 }
 
@@ -1813,14 +1562,8 @@ pub(super) async fn handle_inspect_proposal(
         PortError::new(PortErrorKind::InvalidInput, "invalid_params: workspaceId")
     })?;
     let run = async {
-        check_workspace_e2ee_read_pregate(runtime, &ws).await?;
         let user_id = super::require_user_id(runtime, None).await?;
-        let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
-        let is_roost = load_session_meta_fields_cas(runtime, &ws, &sid)
-            .await
-            .map(|(_, fields)| is_roost_session(&fields))
-            .unwrap_or(false);
-        let (_, notice) = proposal_notice(runtime, &ws, &params, is_roost, false).await?;
+        let (_, notice) = proposal_notice(runtime, &ws, &params).await?;
         if notice.name != "schedule_edit_proposal"
             || !proposal_id_ok(&notice.meta["proposalId"])
             || !proposal_id_ok(&notice.meta["scheduleId"])
@@ -2148,34 +1891,9 @@ pub(super) async fn handle_decide_proposal(
     };
     let session_id = text_of(&params["sessionId"]).trim().to_string();
     let run = async {
-        check_workspace_e2ee_write_pregate(runtime, &ws).await?;
-        super::require_writable(runtime)?;
-        let sid = SessionId(session_id.clone());
-        let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid)
-            .await
-            .map_err(|err| {
-                if matches!(
-                    err.kind,
-                    PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
-                ) {
-                    err
-                } else {
-                    proposal_error("session_not_ready")
-                }
-            })?;
-        let is_roost = is_roost_session(&meta_fields);
-        let encrypted = matches!(
-            runtime.e2ee_engine().workspace_security_mode(&ws),
-            WorkspaceSecurityMode::Encrypted { .. }
-        );
-        if is_roost {
-            assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
-        } else if encrypted {
-            check_encrypted_e2ee_write_gate(runtime, &ws).await?;
-        }
         super::require_writable(runtime)?;
         let user_id = super::require_user_id(runtime, None).await?;
-        let (storage, notice) = proposal_notice(runtime, &ws, &params, is_roost, true).await?;
+        let (doc, notice) = proposal_notice(runtime, &ws, &params).await?;
         let meta = &notice.meta;
         match notice.name.as_str() {
             "agent_role_proposal" => {
@@ -2189,21 +1907,13 @@ pub(super) async fn handle_decide_proposal(
                     return Err(proposal_error("proposal_not_requester"));
                 }
                 if let Some(outcome) = meta["outcome"].as_str() {
-                    confirm_existing_notice_if_pending(runtime, &ws, &storage).await?;
                     return Ok(json!({ "outcome": outcome }));
                 }
                 if accept {
                     save_proposed_role(runtime, &ws, meta, &user_id).await?;
                 }
                 let outcome = if accept { "saved" } else { "dismissed" };
-                write_notice_meta(
-                    runtime,
-                    &ws,
-                    &storage,
-                    &notice,
-                    json!({ "outcome": outcome }),
-                )
-                .await?;
+                write_notice_meta(&doc, &notice, json!({ "outcome": outcome })).await?;
                 Ok(json!({ "outcome": outcome }))
             }
             "schedule_proposal" => {
@@ -2211,7 +1921,6 @@ pub(super) async fn handle_decide_proposal(
                     return Err(proposal_error("proposal_unavailable"));
                 }
                 if let Some(outcome) = meta["outcome"].as_str() {
-                    confirm_existing_notice_if_pending(runtime, &ws, &storage).await?;
                     let mut result = json!({ "outcome": outcome });
                     if outcome == "created" && proposal_id_ok(&meta["scheduleId"]) {
                         result["scheduleId"] = meta["scheduleId"].clone();
@@ -2219,22 +1928,13 @@ pub(super) async fn handle_decide_proposal(
                     return Ok(result);
                 }
                 if !accept {
-                    write_notice_meta(
-                        runtime,
-                        &ws,
-                        &storage,
-                        &notice,
-                        json!({ "outcome": "dismissed" }),
-                    )
-                    .await?;
+                    write_notice_meta(&doc, &notice, json!({ "outcome": "dismissed" })).await?;
                     return Ok(json!({ "outcome": "dismissed" }));
                 }
                 let schedule_id =
                     create_proposed_schedule(runtime, &ws, &session_id, meta, &user_id).await?;
                 write_notice_meta(
-                    runtime,
-                    &ws,
-                    &storage,
+                    &doc,
                     &notice,
                     json!({ "outcome": "created", "scheduleId": schedule_id }),
                 )
@@ -2246,7 +1946,6 @@ pub(super) async fn handle_decide_proposal(
                     return Err(proposal_error("proposal_unavailable"));
                 }
                 if let Some(outcome) = meta["outcome"].as_str() {
-                    confirm_existing_notice_if_pending(runtime, &ws, &storage).await?;
                     let mut result = json!({ "outcome": outcome });
                     if outcome == "applied" {
                         result["scheduleId"] = meta["scheduleId"].clone();
@@ -2263,14 +1962,7 @@ pub(super) async fn handle_decide_proposal(
                     }
                 }
                 let outcome = if accept { "applied" } else { "dismissed" };
-                write_notice_meta(
-                    runtime,
-                    &ws,
-                    &storage,
-                    &notice,
-                    json!({ "outcome": outcome }),
-                )
-                .await?;
+                write_notice_meta(&doc, &notice, json!({ "outcome": outcome })).await?;
                 let mut result = json!({ "outcome": outcome });
                 if accept {
                     result["scheduleId"] = meta["scheduleId"].clone();

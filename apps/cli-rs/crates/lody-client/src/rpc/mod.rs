@@ -2,9 +2,6 @@
 
 mod catalog;
 mod collab;
-pub(crate) mod roost_access;
-pub(crate) mod roost_ops;
-pub(crate) mod roost_write;
 mod session;
 mod session_preview;
 mod settings;
@@ -468,7 +465,7 @@ pub(crate) async fn read_machine_acp_capability(
     cached_rows.and_then(|rows| find_in_rows(rows))
 }
 
-pub(crate) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
+pub(super) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
     let bytes = STANDARD.decode(seed_b64.trim()).map_err(|err| {
         PortError::new(PortErrorKind::InvalidInput, format!("invalid_seed: {err}"))
     })?;
