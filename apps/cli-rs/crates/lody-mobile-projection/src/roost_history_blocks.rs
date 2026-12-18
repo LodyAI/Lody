@@ -531,10 +531,7 @@ fn is_valid_session_file_block_l1(obj: &Map<String, Value>) -> bool {
             return false;
         }
     }
-    if transport == "local" && machine_id.is_none_or(str::is_empty) {
-        return false;
-    }
-    true
+    !(transport == "local" && machine_id.is_none_or(str::is_empty))
 }
 
 fn is_valid_comment_reference_block_l1(obj: &Map<String, Value>) -> bool {
@@ -750,14 +747,11 @@ fn is_valid_visual_annotation_reference_block_l1(obj: &Map<String, Value>) -> bo
             }
         }
     }
-    if let Some(nearby) = context.get("nearbyText")
-        && !nearby
+    context.get("nearbyText").is_none_or(|nearby| {
+        nearby
             .as_array()
             .is_some_and(|arr| arr.iter().all(Value::is_string))
-    {
-        return false;
-    }
-    true
+    })
 }
 
 fn is_valid_memory_binding_l1(value: &Value) -> bool {

@@ -282,7 +282,7 @@ impl LoroE2eeRuntimeEngine {
             dirs.push(scoped);
         }
         if let Some(legacy) = self.legacy_ts_data_dir.read().clone()
-            && !dirs.iter().any(|d| d == &legacy)
+            && !dirs.contains(&legacy)
         {
             dirs.push(legacy);
         }
