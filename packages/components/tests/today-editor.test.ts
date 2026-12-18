@@ -9,7 +9,7 @@ import {
 import { registerPlainText } from '@lexical/plain-text';
 import { LoroDoc } from 'loro-crdt';
 import { parseTodayTable, TodayAssetError } from '@lody/shared';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import { act, createElement } from 'react';
@@ -3566,6 +3566,27 @@ describe('Today code blocks and node links in the editor', () => {
 });
 
 describe('Today images in the editor', () => {
+  // jsdom's Blob has no promise readers (uploads hash the picked bytes). Only
+  // here: undici's Response takes any Blob with them for its own and streams it.
+  const hadArrayBuffer = Object.getOwnPropertyDescriptor(Blob.prototype, 'arrayBuffer');
+  beforeAll(() => {
+    if (hadArrayBuffer) return;
+    Object.defineProperty(Blob.prototype, 'arrayBuffer', {
+      configurable: true,
+      writable: true,
+      value(this: Blob): Promise<ArrayBuffer> {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as ArrayBuffer);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsArrayBuffer(this);
+        });
+      },
+    });
+  });
+  afterAll(() => {
+    if (!hadArrayBuffer) delete (Blob.prototype as { arrayBuffer?: unknown }).arrayBuffer;
+  });
   async function mount(lines: string) {
     const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
     const { TodayEditorController } =
