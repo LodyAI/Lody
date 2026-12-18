@@ -54,10 +54,12 @@ COPY --chmod=0755 scripts/lody-cloud-prune-cli /usr/local/bin/lody-cloud-prune-c
 
 # Install with --prefix (instead of `npm install -g`) so npm's Arborist properly
 # filters optionalDependencies by os/cpu/libc even when a package sets bundleDependencies.
-RUN npm install \
+# Override HOME=/root so root-run npm never leaves root-owned files in /home/${LODY_USER}/.npm.
+RUN HOME=/root npm install \
       --prefix "${LODY_CLI_DIR}" \
       --no-audit \
       --no-fund \
+      --no-package-lock \
       --omit=dev \
       --os=linux \
       --cpu=arm64 \
@@ -65,8 +67,8 @@ RUN npm install \
       "lody@${LODY_CLI_VERSION}" \
     && ln -sf "${LODY_CLI_DIR}/node_modules/.bin/lody" /usr/local/bin/lody \
     && /usr/local/bin/lody-cloud-prune-cli "${LODY_CLI_DIR}" \
-    && npm cache clean --force \
-    && rm -rf /root/.npm /tmp/*
+    && HOME=/root npm cache clean --force \
+    && rm -rf /root/.npm "/home/${LODY_USER}/.npm" /tmp/*
 
 COPY --chmod=0755 scripts/lody-cloud-entrypoint /usr/local/bin/lody-cloud-entrypoint
 COPY --chmod=0755 scripts/lody-cloud-ensure-running /usr/local/bin/lody-cloud-ensure-running

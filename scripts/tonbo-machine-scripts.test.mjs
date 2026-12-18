@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -1577,10 +1577,268 @@ printf '%s\\n' "$*" > "\${TEST_STATE_DIR}/prune-args.log"
     assert.match(
       npmArgs,
       new RegExp(
-        `^install --prefix ${cliDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} .*--omit=dev .*lody@1\\.9\\.0$`
+        `^install --prefix ${cliDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} .*--no-package-lock --omit=dev .*lody@1\\.9\\.0$`
       )
     );
     const pruneArgs = (await readFile(path.join(stateDir, 'prune-args.log'), 'utf8')).trim();
     assert.equal(pruneArgs, cliDir);
+  }
+);
+
+test('lody-cloud-prune-cli handles musl better-sqlite3 prebuilds, negated os constraints, and symlinked dirs', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-prune-edge-'));
+  const externalDir = await mkdtemp(path.join(tmpdir(), 'lody-prune-ext-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(externalDir, { recursive: true, force: true }));
+
+  const writeTreeFile = async (base, rel, content = 'x') => {
+    const full = path.join(base, rel);
+    await mkdir(path.dirname(full), { recursive: true });
+    await writeFile(full, content, 'utf8');
+  };
+
+  await writeTreeFile(
+    root,
+    'node_modules/better-sqlite3/package.json',
+    JSON.stringify({ name: 'better-sqlite3' })
+  );
+  await writeTreeFile(root, 'node_modules/better-sqlite3/prebuilds/linux-arm64.node', 'drop');
+  await writeTreeFile(root, 'node_modules/better-sqlite3/prebuilds/linuxmusl-arm64.node', 'keep');
+  await writeTreeFile(
+    root,
+    'node_modules/not-linux-pkg/package.json',
+    JSON.stringify({ name: 'not-linux-pkg', os: ['!linux'] })
+  );
+  await writeTreeFile(
+    root,
+    'node_modules/not-win32-pkg/package.json',
+    JSON.stringify({ name: 'not-win32-pkg', os: ['!win32'] })
+  );
+  await writeTreeFile(
+    externalDir,
+    'package.json',
+    JSON.stringify({ name: 'linked-win32', os: ['win32'] })
+  );
+  await writeTreeFile(externalDir, 'index.js.map', 'keep-external');
+  await symlink(externalDir, path.join(root, 'node_modules/linked-win32'));
+
+  const { stderr } = await execFileAsync(pruneCliScript, [root], {
+    env: {
+      ...process.env,
+      LODY_PRUNE_OS: 'linux',
+      LODY_PRUNE_CPU: 'arm64',
+      LODY_PRUNE_LIBC: 'musl',
+    },
+  });
+  assert.equal(stderr, '');
+
+  const exists = async (fullPath) => {
+    try {
+      await stat(fullPath);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  assert.equal(
+    await exists(path.join(root, 'node_modules/better-sqlite3/prebuilds/linuxmusl-arm64.node')),
+    true
+  );
+  assert.equal(
+    await exists(path.join(root, 'node_modules/better-sqlite3/prebuilds/linux-arm64.node')),
+    false
+  );
+  assert.equal(await exists(path.join(root, 'node_modules/not-linux-pkg')), false);
+  assert.equal(await exists(path.join(root, 'node_modules/not-win32-pkg')), true);
+  assert.equal(await exists(path.join(externalDir, 'index.js.map')), true);
+});
+
+test(
+  'target CLI upgrade uses sudo -n -H when LODY_CLI_DIR is read-only, removes stale lockfile, and tolerates prune failure',
+  { skip: skipReason },
+  async (t) => {
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      t.skip('requires non-root user to exercise non-writable LODY_CLI_DIR sudo branch');
+      return;
+    }
+
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+version_file="\${TEST_STATE_DIR}/version"
+[ -f "\${version_file}" ] || printf '1.2.3' > "\${version_file}"
+case "$*" in
+  "--version")
+    echo "lody $(cat "\${version_file}")"
+    ;;
+  "daemon status")
+    if [ -f "\${TEST_STATE_DIR}/stopped" ]; then
+      echo "● Daemon is not running"
+      exit 1
+    fi
+    pid_file="\${TEST_STATE_DIR}/pid"
+    [ -f "\${pid_file}" ] || printf '5001' > "\${pid_file}"
+    printf '● Daemon is running\\n  PID:          %s\\n  Phase:        running\\n  Stage:        ready\\n  Connectivity: online\\n  Backend Auth: authorized\\n  Backend Link: connected\\n' "$(cat "\${pid_file}")"
+    ;;
+  "daemon stop")
+    printf '1' > "\${TEST_STATE_DIR}/stopped"
+    ;;
+  "daemon start"*)
+    rm -f "\${TEST_STATE_DIR}/stopped"
+    printf '5002' > "\${TEST_STATE_DIR}/pid"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { binDir, stateDir, baseEnv } = await createFixture(t, { lodyScript });
+    const cliDir = path.join(stateDir, 'ro-lody-cli');
+    await mkdir(cliDir, { recursive: true });
+    await writeFile(path.join(cliDir, 'package-lock.json'), '{}', 'utf8');
+    await chmod(cliDir, 0o555);
+    try {
+      const sudoMock = path.join(binDir, 'sudo');
+      await writeFile(
+        sudoMock,
+        `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "\${TEST_STATE_DIR}/sudo-calls.log"
+if printf '%s' "$*" | grep -q 'npm install'; then
+  printf '2.0.0' > "\${TEST_STATE_DIR}/version"
+  exit 0
+fi
+if printf '%s' "$*" | grep -q 'prune-fail'; then
+  exit 1
+fi
+exit 0
+`,
+        { encoding: 'utf8', mode: 0o755 }
+      );
+      await chmod(sudoMock, 0o755);
+
+      const pruneFailMock = path.join(binDir, 'prune-fail');
+      await writeFile(pruneFailMock, '#!/usr/bin/env bash\nexit 1\n', {
+        encoding: 'utf8',
+        mode: 0o755,
+      });
+      await chmod(pruneFailMock, 0o755);
+
+      const result = await runEnsureRunning(
+        {
+          ...baseEnv,
+          LODY_CLI_DIR: cliDir,
+          LODY_PRUNE_CLI_BIN: pruneFailMock,
+        },
+        ['--target-cli-version', '2.0.0']
+      );
+      assert.equal(result.code, 0);
+      assert.deepEqual(result.json, {
+        ok: true,
+        daemon: 'started',
+        machineId: 'tonbo-test-machine',
+        cliVersion: '2.0.0',
+        upgraded: true,
+      });
+
+      const sudoCalls = (await readFile(path.join(stateDir, 'sudo-calls.log'), 'utf8'))
+        .trim()
+        .split('\n');
+      assert.equal(
+        sudoCalls.some((line) => line.startsWith(`-n rm -f ${cliDir}/package-lock.json`)),
+        true
+      );
+      assert.equal(
+        sudoCalls.some(
+          (line) =>
+            line.startsWith(`-n -H npm install --prefix ${cliDir} `) &&
+            line.includes('--no-package-lock') &&
+            line.endsWith('lody@2.0.0')
+        ),
+        true
+      );
+      assert.equal(
+        sudoCalls.some((line) => line === `-n ${pruneFailMock} ${cliDir}`),
+        true
+      );
+    } finally {
+      await chmod(cliDir, 0o755).catch(() => {});
+    }
+  }
+);
+
+test(
+  'target CLI upgrade falls back to npm install -g when LODY_CLI_DIR does not exist',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+version_file="\${TEST_STATE_DIR}/version"
+[ -f "\${version_file}" ] || printf '1.2.3' > "\${version_file}"
+case "$*" in
+  "--version")
+    echo "lody $(cat "\${version_file}")"
+    ;;
+  "daemon status")
+    if [ -f "\${TEST_STATE_DIR}/stopped" ]; then
+      echo "● Daemon is not running"
+      exit 1
+    fi
+    pid_file="\${TEST_STATE_DIR}/pid"
+    [ -f "\${pid_file}" ] || printf '6001' > "\${pid_file}"
+    printf '● Daemon is running\\n  PID:          %s\\n  Phase:        running\\n  Stage:        ready\\n  Connectivity: online\\n  Backend Auth: authorized\\n  Backend Link: connected\\n' "$(cat "\${pid_file}")"
+    ;;
+  "daemon stop")
+    printf '1' > "\${TEST_STATE_DIR}/stopped"
+    ;;
+  "daemon start"*)
+    rm -f "\${TEST_STATE_DIR}/stopped"
+    printf '6002' > "\${TEST_STATE_DIR}/pid"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { binDir, stateDir, baseEnv } = await createFixture(t, { lodyScript });
+    const writablePrefix = path.join(stateDir, 'npm-global');
+    await mkdir(path.join(writablePrefix, 'lib', 'node_modules'), { recursive: true });
+
+    const npmMock = path.join(binDir, 'npm');
+    await writeFile(
+      npmMock,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = "prefix" ]; then
+  printf '%s\\n' "${writablePrefix}"
+  exit 0
+fi
+printf '%s\\n' "$*" > "\${TEST_STATE_DIR}/npm-global-args.log"
+printf '2.1.0' > "\${TEST_STATE_DIR}/version"
+`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+    await chmod(npmMock, 0o755);
+
+    const result = await runEnsureRunning(
+      {
+        ...baseEnv,
+        LODY_CLI_DIR: path.join(stateDir, 'missing-cli-dir'),
+      },
+      ['--target-cli-version', '2.1.0']
+    );
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.json, {
+      ok: true,
+      daemon: 'started',
+      machineId: 'tonbo-test-machine',
+      cliVersion: '2.1.0',
+      upgraded: true,
+    });
+
+    const npmArgs = (await readFile(path.join(stateDir, 'npm-global-args.log'), 'utf8')).trim();
+    assert.equal(npmArgs, 'install -g --no-audit --no-fund lody@2.1.0');
   }
 );

@@ -896,7 +896,7 @@ if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_
   CLI_INSTALL_DIR="${LODY_CLI_DIR:-/opt/lody-cli}"
   PRUNE_CLI_BIN="${LODY_PRUNE_CLI_BIN:-/usr/local/bin/lody-cloud-prune-cli}"
   USE_PREFIX_INSTALL=0
-  if [ -d "${CLI_INSTALL_DIR}/node_modules/lody" ]; then
+  if [ -d "${CLI_INSTALL_DIR}" ]; then
     USE_PREFIX_INSTALL=1
   fi
 
@@ -904,17 +904,27 @@ if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_
   if [ "${USE_PREFIX_INSTALL}" -eq 1 ]; then
     TARGET_OS="$(node -p 'process.platform' 9>&- 2>/dev/null || printf 'linux')"
     TARGET_CPU="$(node -p 'process.arch' 9>&- 2>/dev/null || printf 'arm64')"
-    INSTALL_CMD=(npm install --prefix "${CLI_INSTALL_DIR}" --no-audit --no-fund --omit=dev --os="${TARGET_OS}" --cpu="${TARGET_CPU}" --libc=glibc "lody@${TARGET_CLI_VERSION}")
+    # Tonbo cloud machine images are Debian glibc; allow override via LODY_PRUNE_LIBC.
+    TARGET_LIBC="${LODY_PRUNE_LIBC:-glibc}"
+    INSTALL_CMD=(npm install --prefix "${CLI_INSTALL_DIR}" --no-audit --no-fund --no-package-lock --omit=dev --os="${TARGET_OS}" --cpu="${TARGET_CPU}" --libc="${TARGET_LIBC}" "lody@${TARGET_CLI_VERSION}")
     if [ "$(id -u)" -ne 0 ] && { [ ! -w "${CLI_INSTALL_DIR}" ] || { [ -e "${CLI_INSTALL_DIR}/node_modules" ] && [ ! -w "${CLI_INSTALL_DIR}/node_modules" ]; }; }; then
       NEED_SUDO=1
-      INSTALL_CMD=(sudo -n "${INSTALL_CMD[@]}")
+      # Use -H so sudo-run npm writes cache/logs to /root/.npm instead of polluting $HOME/.npm with root-owned files.
+      INSTALL_CMD=(sudo -n -H "${INSTALL_CMD[@]}")
+    fi
+    if [ -f "${CLI_INSTALL_DIR}/package-lock.json" ]; then
+      if [ "${NEED_SUDO}" -eq 1 ]; then
+        sudo -n rm -f "${CLI_INSTALL_DIR}/package-lock.json" 9>&- 2>/dev/null || true
+      else
+        rm -f "${CLI_INSTALL_DIR}/package-lock.json" 9>&- 2>/dev/null || true
+      fi
     fi
   else
     NPM_PREFIX="$(npm prefix -g 9>&- 2>/dev/null || true)"
     INSTALL_CMD=(npm install -g --no-audit --no-fund "lody@${TARGET_CLI_VERSION}")
     if [ "$(id -u)" -ne 0 ] && { [ -z "${NPM_PREFIX}" ] || [ ! -w "${NPM_PREFIX}" ] || { [ -e "${NPM_PREFIX}/lib/node_modules" ] && [ ! -w "${NPM_PREFIX}/lib/node_modules" ]; }; }; then
       NEED_SUDO=1
-      INSTALL_CMD=(sudo -n "${INSTALL_CMD[@]}")
+      INSTALL_CMD=(sudo -n -H "${INSTALL_CMD[@]}")
     fi
   fi
 

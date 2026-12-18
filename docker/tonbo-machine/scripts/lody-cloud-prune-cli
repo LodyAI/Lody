@@ -92,11 +92,12 @@ function prunePackageDir(pkgDir, opts, stats) {
 
   const pkgName = pkg && pkg.name;
 
-  // better-sqlite3 ships prebuilds for every OS/arch in one package; keep only current platform.
+  // better-sqlite3 ships prebuilds for every OS/arch/libc in one package; keep only current platform.
   if (pkgName === 'better-sqlite3') {
     const prebuildsDir = path.join(pkgDir, 'prebuilds');
     if (fs.existsSync(prebuildsDir)) {
-      const keepName = `${opts.os}-${opts.cpu}.node`;
+      const prebuildOs = opts.os === 'linux' && opts.libc === 'musl' ? 'linuxmusl' : opts.os;
+      const keepName = `${prebuildOs}-${opts.cpu}.node`;
       for (const entry of fs.readdirSync(prebuildsDir, { withFileTypes: true })) {
         if (entry.name !== keepName) {
           removePath(path.join(prebuildsDir, entry.name), stats);
