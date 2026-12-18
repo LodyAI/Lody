@@ -539,6 +539,28 @@ describe('Antigravity ACP v1 compatibility and sessionActivity boundary', () => 
     expect(harness.updates).toEqual([]);
   });
 
+  it('does not swallow a banner-shaped chunk after earlier assistant output', async () => {
+    const harness = createHarness();
+    await harness.client.startSession({} as never, '/synthetic/project');
+    mockState.prompt.mockImplementationOnce(async () => {
+      for (const text of ['Example:', '\n⚠ Verification Required\n', 'Explanation.']) {
+        await emitToLiveClient(
+          makeNotification('agy-sess-1', {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text },
+            messageId: 'step-1',
+          })
+        );
+      }
+      return { stopReason: 'end_turn' };
+    });
+
+    await expect(
+      harness.client.prompt('agy-sess-1' as ACPSessionId, [{ type: 'text', text: 'hi' }])
+    ).resolves.toEqual({ stopReason: 'end_turn' });
+    expect(harness.updates).toHaveLength(3);
+  });
+
   it('leaves non-banner Antigravity warning-shaped model text as a normal answer', async () => {
     const harness = createHarness();
     await harness.client.startSession({} as never, '/synthetic/project');

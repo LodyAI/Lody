@@ -5017,7 +5017,13 @@ export class SessionExecutionService {
       meta?: { resetAt?: string; resetAtEpochSeconds?: number }
     ) => {
       try {
-        await this.deps.recordChatFailure(sessionDoc, reason, message, code, meta);
+        if (code === undefined && meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message);
+        } else if (meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code);
+        } else {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code, meta);
+        }
       } catch (noticeError) {
         this.deps.logger.warn(
           `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`

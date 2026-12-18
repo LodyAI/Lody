@@ -156,6 +156,16 @@ import { AgentSessionRuntimeLegacy } from './runtime/legacy-facade';
 
 export { AcpTimeoutError } from './runtime/legacy-facade';
 
+const isAssistantOutputUpdate = (notification: AcpSessionNotification): boolean => {
+  const kind = notification.update.sessionUpdate;
+  return (
+    kind === 'agent_message_chunk' ||
+    kind === 'agent_thought_chunk' ||
+    kind === 'tool_call' ||
+    kind === 'tool_call_update'
+  );
+};
+
 function isNodeErrorCode(error: unknown, code: string): boolean {
   return (
     typeof error === 'object' &&
@@ -415,6 +425,10 @@ type SteerApplicationWaiter = {
 type ActivePromptCompletion = {
   sessionId: ACPSessionId;
   promise: Promise<acp.PromptResponse | undefined>;
+  /** Antigravity verification banner intercepted for this prompt. */
+  antigravityVerificationMessage?: string;
+  /** Assistant content already forwarded for this prompt. */
+  sawAssistantOutput?: boolean;
 };
 
 export type ImageGenerationBeginEvent = {
@@ -646,8 +660,6 @@ export class AgentClient {
   private readonly sessionRuntime: AgentSessionRuntimeLegacy;
   private readonly codexRetryTracker: V1CodexRetryTracker;
   private readonly antigravityPlanTracker = new V1AntigravityPlanTracker();
-  /** Message from an Antigravity verification banner observed during the active prompt. */
-  private pendingAntigravityVerificationMessage: string | null = null;
   logger: Logger;
   private readonly terminalManager: TerminalManager;
   private readonly terminalEnabled: boolean;
@@ -719,7 +731,6 @@ export class AgentClient {
 
   private disposeActiveTransport(): void {
     this.notifiedNativeWork = null;
-    this.pendingAntigravityVerificationMessage = null;
     if (this.transport.kind === 'disconnected') return;
     const prev = this.transport;
     this.transport = { kind: 'disconnected' };
@@ -1085,12 +1096,15 @@ export class AgentClient {
     );
     if (this.activePromptCompletion !== null) {
       const verificationMessage = readV1AntigravityVerificationError(normalized, isAntigravity);
-      if (verificationMessage) {
-        this.pendingAntigravityVerificationMessage = verificationMessage;
+      if (verificationMessage && !this.activePromptCompletion.sawAssistantOutput) {
+        this.activePromptCompletion.antigravityVerificationMessage = verificationMessage;
         this.logger.debug(
           `[${this.options.sessionId}] Intercepted Antigravity account verification error`
         );
         return;
+      }
+      if (isAssistantOutputUpdate(normalized)) {
+        this.activePromptCompletion.sawAssistantOutput = true;
       }
     }
     const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
@@ -3413,7 +3427,7 @@ export class AgentClient {
       let verificationMessage: string | null = null;
       try {
         result = await completion;
-        verificationMessage = this.pendingAntigravityVerificationMessage;
+        verificationMessage = trackedPromptCompletion.antigravityVerificationMessage ?? null;
       } catch (error) {
         this.logger.error(
           `[${this.options.sessionId}] connection.prompt failed (${this.describePromptDiagnosticContext()}): ${formatErrorMessage(
@@ -3423,7 +3437,6 @@ export class AgentClient {
         );
         throw error;
       } finally {
-        this.pendingAntigravityVerificationMessage = null;
         if (this.activePromptCompletion === trackedPromptCompletion) {
           this.activePromptCompletion = null;
         }
