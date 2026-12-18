@@ -32,6 +32,12 @@ Authors can add `display_name: Code review` next to `name: code-review` at the t
 Global Skills are machine-specific. GitHub project settings show repository Skills, while a chat
 can also offer compatible global Skills from the machine selected for that session.
 
+For GitHub repositories that gitignore installed skill directories and commit a root
+`skills-lock.json`, the project **Skills** view also lists declared lockfile entries as read-only
+metadata (with source, ref or commit, and in-repo `SKILL.md` content for local entries). Because
+locked external skills are not materialized in the repository tree, they are excluded from `$`
+mentions until installed during **Worktree setup**.
+
 ## Mention a Skill
 
 1. Select a project and Agent Config for the conversation.

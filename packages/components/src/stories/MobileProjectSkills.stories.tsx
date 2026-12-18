@@ -408,3 +408,51 @@ export const OwnedLoading: Story = {
   args: { ...ownedArgs, status: 'loading', groups: [] },
   render: (args) => <SheetFrame args={args} responsive />,
 };
+
+export const GitHubSkillsLockfile: Story = {
+  args: {
+    status: 'ready',
+    stale: false,
+    fetchedAt: FETCHED_AT,
+    onRefresh: noop,
+    onOpenWorktreeSetup: noop,
+    groups: [
+      {
+        scope: 'project',
+        dir: 'skills-lock.json',
+        sourceKind: 'lockfile',
+        registration: 'found',
+        truncated: false,
+        skills: [
+          {
+            id: 'skills-lock.json/open-code-review',
+            name: 'open-code-review',
+            relativePath: 'skills/open-code-review/SKILL.md',
+            isSymlink: false,
+            lockfile: {
+              source: 'acme-org/open-code-review',
+              sourceType: 'github',
+              ref: 'v1.14.5',
+              commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+              skillPath: 'skills/open-code-review/SKILL.md',
+            },
+          },
+          {
+            id: 'skills-lock.json/workspace-mcp',
+            name: 'workspace-mcp',
+            description: 'Inspect local repository status and run structured workspace queries.',
+            version: '1.1.0',
+            author: 'acme-platform',
+            relativePath: 'skills/workspace-mcp/SKILL.md',
+            isSymlink: false,
+            content: '## Overview\nUse this skill to query workspace status.',
+            lockfile: {
+              source: './skills',
+              sourceType: 'local',
+            },
+          },
+        ],
+      },
+    ],
+  },
+};
