@@ -343,14 +343,13 @@ enum StatePatch {
 fn parse_safe_index(v: &Value) -> Option<usize> {
     let raw = if let Some(u) = v.as_u64() {
         (u <= E2EE_INTENT_MAX_LEDGER_POS).then_some(u)?
-    } else if let Some(f) = v.as_f64() {
+    } else {
+        let f = v.as_f64()?;
         if f.is_finite() && f >= 0.0 && f <= E2EE_INTENT_MAX_LEDGER_POS as f64 && f.fract() == 0.0 {
             f as u64
         } else {
             return None;
         }
-    } else {
-        return None;
     };
     usize::try_from(raw).ok()
 }
@@ -365,11 +364,10 @@ fn parse_patch_path(val: &Value) -> Option<Vec<PatchSegment>> {
         }
         if let Some(key) = obj.get("key").and_then(Value::as_str) {
             out.push(PatchSegment::Key(key.to_string()));
-        } else if let Some(idx_val) = obj.get("index") {
+        } else {
+            let idx_val = obj.get("index")?;
             let idx_usize = parse_safe_index(idx_val)?;
             out.push(PatchSegment::Index(idx_usize));
-        } else {
-            return None;
         }
     }
     Some(out)
