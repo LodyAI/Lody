@@ -7652,6 +7652,8 @@
   "schedules.mcp.removedServer": "Supprimé de l’espace de travail",
   "schedules.mcp.removedHint": "Certains serveurs MCP sélectionnés ont été supprimés de cet espace de travail. Décochez-les pour nettoyer.",
   "schedules.mcp.upgrade": "Mettez à jour la CLI de la machine cible pour choisir des serveurs MCP pour les tâches planifiées.",
+  "schedules.agentRole.upgrade": "Mettez à jour la CLI de la machine cible pour utiliser des Rôles d’Agent dans les tâches planifiées.",
+  "schedules.agentRole.removedHint": "Le Rôle d’Agent « {{name}} » n’est plus disponible sur cette machine. Les paramètres enregistrés restent actifs jusqu’à ce que vous choisissiez un autre Rôle ou changiez d’Agent.",
   "schedules.mcp.menuDefault": "MCP : Par défaut",
   "schedules.mcp.menuDefaultCount": "MCP : Par défaut ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP : Par défaut (aucun)",

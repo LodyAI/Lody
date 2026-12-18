@@ -451,10 +451,20 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     let created_at = format_iso_utc_millis(now_ms);
     let source_ts = format_iso_utc_millis(planned_at);
     let scheduled_for_iso = format_iso_utc_millis(scheduled_for);
-    let effective_prompt = build_agent_prompt(
-        &ts_sched.record.prompt_text,
-        agent_prompt.unwrap_or_default(),
-    );
+    let def_agent = ts_sched
+        .raw_definition
+        .get("agent")
+        .and_then(Value::as_object);
+    let role_prompt_prefix = def_agent
+        .and_then(|agent| agent.get("rolePromptPrefix"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prompt_with_role = match role_prompt_prefix {
+        Some(prefix) => format!("{prefix}\n\n{}", ts_sched.record.prompt_text),
+        None => ts_sched.record.prompt_text.clone(),
+    };
+    let effective_prompt = build_agent_prompt(&prompt_with_role, agent_prompt.unwrap_or_default());
     let source_text = format!(
         "Scheduled task: {}\nSchedule: {}\nScheduled for: {}",
         ts_sched.record.title, ts_sched.record.schedule_id, scheduled_for_iso
@@ -476,6 +486,14 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     });
     if let Some(meta_obj) = meta.as_object_mut() {
         apply_resolved_project_to_meta(meta_obj, project_meta);
+        if let Some(agent) = def_agent {
+            if let Some(role_id) = agent.get("agentRoleId").filter(|v| !v.is_null()) {
+                meta_obj.insert("agentRoleId".to_string(), role_id.clone());
+            }
+            if let Some(role_rev) = agent.get("agentRoleRevision").filter(|v| !v.is_null()) {
+                meta_obj.insert("agentRoleRevision".to_string(), role_rev.clone());
+            }
+        }
     }
     let mut input_config = json!({
         "mcpServerIds": mcp_server_ids,
@@ -486,6 +504,13 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     });
     if let Some(cfg_obj) = input_config.as_object_mut() {
         apply_agent_overrides_to_input_config(cfg_obj, agent_overrides);
+        if let Some(agent) = def_agent {
+            for key in ["agentRoleId", "agentRoleRevision", "agentRoleSnapshot"] {
+                if let Some(val) = agent.get(key).filter(|v| !v.is_null()) {
+                    cfg_obj.insert(key.to_string(), val.clone());
+                }
+            }
+        }
     }
     let mut schedule_run = json!({
         "scheduleId": ts_sched.record.schedule_id,

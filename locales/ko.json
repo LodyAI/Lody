@@ -7651,6 +7651,8 @@
   "schedules.mcp.removedServer": "워크스페이스에서 제거됨",
   "schedules.mcp.removedHint": "선택한 일부 MCP 서버가 워크스페이스에서 제거되었습니다. 체크를 해제하여 정리하세요.",
   "schedules.mcp.upgrade": "예약 작업에 MCP 서버를 선택하려면 대상 머신의 CLI를 업데이트하세요.",
+  "schedules.agentRole.upgrade": "예약 작업에서 에이전트 역할을 사용하려면 대상 머신의 CLI를 업데이트하세요.",
+  "schedules.agentRole.removedHint": "에이전트 역할 “{{name}}”을(를) 이 머신에서 더 이상 사용할 수 없습니다. 다른 역할을 선택하거나 에이전트를 변경할 때까지 저장된 설정이 유지됩니다.",
   "schedules.mcp.menuDefault": "MCP: 기본값",
   "schedules.mcp.menuDefaultCount": "MCP: 기본값({{count}}개)",
   "schedules.mcp.menuDefaultNone": "MCP: 기본값(없음)",

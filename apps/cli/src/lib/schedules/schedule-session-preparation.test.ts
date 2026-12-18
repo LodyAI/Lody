@@ -261,6 +261,57 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     });
   });
 
+  it('applies frozen Agent Role metadata and promptPrefix when preparing a scheduled turn', async () => {
+    const snapshot = { id: 'role-reviewer', revision: 4, name: 'Reviewer', emoji: '🔍' };
+    const stored = ScheduleAgentSchema.parse({
+      agentConfigId: 'agent',
+      modelId: 'opus',
+      agentRoleId: 'role-reviewer',
+      agentRoleRevision: 4,
+      agentRoleSnapshot: snapshot,
+      rolePromptPrefix: 'Review every diff for regressions.',
+    });
+    const agent = await resolveScheduleAgentRunConfig(
+      localManager,
+      'workspace' as WorkspaceId,
+      targetMachine.id,
+      stored
+    );
+    const prepared = await prepareSessionInput(
+      auth,
+      workspace,
+      localManager,
+      'Check nightly build',
+      {
+        ...buildScheduleSessionCreateOptions({
+          sessionId: 'session-role-1' as SessionId,
+          userTurnId: 'turn-role-1',
+          agentConfigId: 'agent',
+          title: 'Nightly review',
+        }),
+        agentRoleId: agent.agentRoleId,
+        agentRoleRevision: agent.agentRoleRevision,
+        agentRoleSnapshot: agent.agentRoleSnapshot,
+        agentRolePromptPrefix: agent.rolePromptPrefix,
+      },
+      {
+        ...resolveTurnDispatchConfig({}),
+        ...(agent.modelId ? { modelId: agent.modelId } : {}),
+        inheritSessionDefaults: false,
+      },
+      buildScheduleRunTarget({ targetMachine, agentConfig: config })
+    );
+
+    expect(prepared.meta.agentRoleId).toBe('role-reviewer');
+    expect(prepared.meta.agentRoleRevision).toBe(4);
+    expect(prepared.userTurn.inputConfig?.agentRoleId).toBe('role-reviewer');
+    expect(prepared.userTurn.inputConfig?.agentRoleRevision).toBe(4);
+    expect(prepared.userTurn.inputConfig?.agentRoleSnapshot).toEqual(snapshot);
+    expect(prepared.userTurn.inputConfig?.prompt).toContain('Review every diff for regressions.');
+    expect(prepared.userTurn.inputConfig?.prompt).toContain('Check nightly build');
+    expect(prepared.userTurn.items).toEqual([{ type: 'text', text: 'Check nightly build' }]);
+  });
+
   it('blocks deterministic run-config mismatches without consuming attempts, while transient failures retry with backoff', async () => {
     const piConfig: AgentConfigMeta = {
       ...agentConfig,

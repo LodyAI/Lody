@@ -123,7 +123,8 @@ export type AgentRoleAvailabilityResolver = {
  * to another config.
  */
 export function useAgentRoleAvailability(
-  roles: readonly AgentRole[]
+  roles: readonly AgentRole[],
+  options?: { ignoreOfflineMachines?: boolean }
 ): AgentRoleAvailabilityResolver {
   const roleMachineIdsKey = useMemo(
     () =>
@@ -188,12 +189,21 @@ export function useAgentRoleAvailability(
           .map(([id]) => id)
       ),
       authorizedMachineIds: new Set(machines.keys()),
-      onlineMachineIds,
+      onlineMachineIds: options?.ignoreOfflineMachines
+        ? new Set(machines.keys())
+        : onlineMachineIds,
       agentConfigMachineIds,
       loadedAgentConfigMachineIds: new Set(loadedMachineIds),
       runConfigCapability: createAgentRoleCapabilityResolver(agentConfigs, machines),
     };
-  }, [agentConfigs, loadedMachineIds, machines, onlineMachineIds, workflow]);
+  }, [
+    agentConfigs,
+    loadedMachineIds,
+    machines,
+    onlineMachineIds,
+    options?.ignoreOfflineMachines,
+    workflow,
+  ]);
 
   const resolve = useCallback(
     (role: AgentRole) => resolveAgentRoleAvailability(role, context),

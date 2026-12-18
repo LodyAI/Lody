@@ -11,10 +11,13 @@ import {
   resolveAcpConfigOptionsForModel,
   resolveDeclaredEffortSupport,
   resolveSessionDefaultConfigOptionValues,
+  snapshotAgentRole,
   type AgentConfigId,
   type AgentConfigMeta,
+  type AgentRole,
   type MachineViewMeta,
 } from '@lody/shared';
+import { isComposerAgentRoleApplied } from '@/lib/composer-agent-roles';
 import {
   buildAcpSelectorOptions,
   isConfigOptionValueValid,
@@ -94,8 +97,8 @@ export function reconcileScheduleAgentRunRef(
     resolveDeclaredEffortSupport(capability, selectedModelId).state !== 'unknown' ||
     Boolean(
       selectedModelId &&
-        capability.modelReasoningEfforts &&
-        Object.hasOwn(capability.modelReasoningEfforts, selectedModelId)
+      capability.modelReasoningEfforts &&
+      Object.hasOwn(capability.modelReasoningEfforts, selectedModelId)
     );
   const fastKnown =
     hasModelOptionList ||
@@ -255,6 +258,114 @@ export function seedScheduleAgentRunRef(
     config,
     machine
   );
+}
+
+/** Drop Role provenance while preserving the Agent and every configured option. */
+export function stripScheduleAgentRole(agent: AgentRunRef): AgentRunRef {
+  if (
+    agent.agentRoleId === undefined &&
+    agent.agentRoleRevision === undefined &&
+    agent.agentRoleSnapshot === undefined &&
+    agent.rolePromptPrefix === undefined
+  ) {
+    return agent;
+  }
+  const {
+    agentRoleId: _roleId,
+    agentRoleRevision: _roleRevision,
+    agentRoleSnapshot: _roleSnapshot,
+    rolePromptPrefix: _rolePromptPrefix,
+    ...rest
+  } = agent;
+  return rest;
+}
+
+/**
+ * Freeze a bound Agent Role target into a Schedule `AgentRunRef`.
+ *
+ * Pinned Role settings are preserved verbatim (minus credentials). Any
+ * unpinned permission control is seeded with the Agent's advertised default
+ * so the permission button shows a concrete choice when the Role leaves it open.
+ */
+export function buildScheduleAgentRunRefFromRole(
+  role: AgentRole,
+  config: Pick<AgentConfigMeta, 'cliType' | 'agentType' | 'runtimeOverrides'>,
+  machine: Pick<MachineViewMeta, 'acpCapabilities'> | null | undefined
+): AgentRunRef {
+  const values: NonNullable<AgentRunRef['configOptionValues']> = {};
+  for (const [id, value] of Object.entries(role.runConfig.configOptionValues ?? {})) {
+    if (value !== undefined && !isSensitiveAcpConfigOptionId(id)) {
+      values[id] = value;
+    }
+  }
+  const options = buildAcpSelectorOptions({
+    configId: role.agentConfigId,
+    cliType: config.cliType,
+    agentType: config.agentType,
+    selectedModeId: role.runConfig.modeId,
+    selectedModelId: role.runConfig.modelId,
+    configOptionValues: values,
+    runtimeOverrides: config.runtimeOverrides,
+    machine: machine ?? null,
+  });
+  const fillFrom = (category: string) => {
+    for (const selector of options.configOptionSelectors) {
+      if (
+        selector.category === category &&
+        selector.configId !== 'interaction_mode' &&
+        values[selector.configId] === undefined
+      ) {
+        values[selector.configId] = selector.currentValue;
+      }
+    }
+  };
+  const hasPermissionOptions = options.configOptionSelectors.some(
+    (selector) => selector.category === '_permission'
+  );
+  if (hasPermissionOptions) fillFrom('_permission');
+  else if (options.modeOptions.length === 0 && !role.runConfig.modeId) fillFrom('mode');
+  for (const id of Object.keys(values)) if (isSensitiveAcpConfigOptionId(id)) delete values[id];
+
+  const modeId =
+    role.runConfig.modeId ??
+    (options.modeOptions.length > 0 ? (options.defaultModeId ?? undefined) : undefined);
+
+  return {
+    ...(role.runConfig.memory ? { memory: role.runConfig.memory } : {}),
+    agentConfigId: role.agentConfigId as AgentConfigId,
+    ...(modeId ? { modeId } : {}),
+    ...(role.runConfig.modelId ? { modelId: role.runConfig.modelId } : {}),
+    ...(Object.keys(values).length > 0 ? { configOptionValues: values } : {}),
+    agentRoleId: role.id,
+    agentRoleRevision: role.revision,
+    agentRoleSnapshot: snapshotAgentRole(role),
+    ...(role.promptPrefix ? { rolePromptPrefix: role.promptPrefix } : {}),
+  };
+}
+
+/**
+ * Keep Role identity only while an edit still satisfies every setting that
+ * Role pinned (e.g. toggling Plan mode or editing an unpinned permission);
+ * changing the Agent or any pinned knob detaches the Role while keeping the edit.
+ */
+export function applyScheduleAgentEdit(
+  next: AgentRunRef,
+  activeRole: AgentRole | null,
+  machineId: AgentRole['machineId'] | null | undefined,
+  normalizedOptionValues?: Record<
+    string,
+    AgentRunRef['configOptionValues'] extends Record<string, infer V> | undefined ? V : never
+  >
+): AgentRunRef {
+  if (!next.agentRoleId) return next;
+  if (!activeRole || !machineId) return stripScheduleAgentRole(next);
+  const stillMatches = isComposerAgentRoleApplied(activeRole, {
+    agentSelection: { agentId: next.agentConfigId, machineId },
+    modeId: next.modeId ?? null,
+    modelId: next.modelId ?? null,
+    configOptionValues: normalizedOptionValues ?? next.configOptionValues ?? {},
+  });
+  return stillMatches ? next : stripScheduleAgentRole(next);
 }
 
 /**

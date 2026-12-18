@@ -5,6 +5,7 @@ import {
   getBuiltinDefaultModeId,
   isMultiTargetAgentRole,
   isSensitiveAcpConfigOptionId,
+  snapshotAgentRole,
   type AcpConfigOptionValue,
   type AgentConfigId,
   type AgentConfigMeta,
@@ -121,12 +122,21 @@ export function resolveScheduleProposalTarget(args: {
       : { modeId: getBuiltinDefaultModeId(agentConfig.cliType, agentConfig.agentType) };
 
   const configOptionValues = scheduleOptionValues(runConfig.configOptionValues);
+  const roleRevision = role ? (typeof role.revision === 'number' ? role.revision : 0) : undefined;
   const agent: AgentRunRef = {
-    memory: role?.runConfig.memory,
+    ...(role?.runConfig.memory ? { memory: role.runConfig.memory } : {}),
     agentConfigId: agentConfig.id as AgentConfigId,
     ...(runConfig.modeId ? { modeId: runConfig.modeId } : {}),
     ...(runConfig.modelId ? { modelId: runConfig.modelId } : {}),
     ...(configOptionValues ? { configOptionValues } : {}),
+    ...(role
+      ? {
+          agentRoleId: role.id,
+          agentRoleRevision: roleRevision,
+          agentRoleSnapshot: snapshotAgentRole({ ...role, revision: roleRevision! }),
+          ...(role.promptPrefix ? { rolePromptPrefix: role.promptPrefix } : {}),
+        }
+      : {}),
   };
 
   const destination: ScheduleDestination =

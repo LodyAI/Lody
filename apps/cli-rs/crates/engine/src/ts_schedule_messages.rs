@@ -1,3 +1,4 @@
+use super::ts_schedule_validation::schedule_agent_has_role;
 use super::{
     EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, json_as_i64, json_as_u64,
     json_values_canonically_equal, non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc,
@@ -303,6 +304,10 @@ pub(super) fn is_safe_message_state(
                 != Some("once")
                 || !matches!(destination, ScheduleDestination::ExistingSession { .. })
                 || def_obj.get("mcpServerIds").is_some()
+                || def_obj
+                    .get("agent")
+                    .and_then(Value::as_object)
+                    .is_some_and(schedule_agent_has_role)
                 || def_obj.get("project").is_some()
             {
                 return false;
@@ -405,7 +410,14 @@ impl EngineScheduleRepo {
         }
 
         verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
-        let min_proto = if doc.definition_obj.contains_key("mcpServerIds") {
+        let has_agent_role = doc
+            .definition_obj
+            .get("agent")
+            .and_then(Value::as_object)
+            .is_some_and(schedule_agent_has_role);
+        let min_proto = if has_agent_role {
+            5
+        } else if doc.definition_obj.contains_key("mcpServerIds") {
             4
         } else if doc.message_payload.is_some() {
             3

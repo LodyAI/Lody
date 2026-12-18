@@ -2,8 +2,10 @@ import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { machineSupportsManagedCloudSchedules } from '@/lib/cloud-machines';
 import type { TFunction } from 'i18next';
 import {
+  machineSupportsScheduleAgentRoleProtocol,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
+  scheduleAgentHasRole,
   type AgentConfigMeta,
   type MachineLegacyMetaFields,
   type MachineMeta,
@@ -148,6 +150,22 @@ export function collectScheduleSaveIssues(
       'destination',
       'invalid',
       t('schedules.destination.machineMismatch', 'The chat lives on a different machine.')
+    );
+  if (
+    !context.disabledReason &&
+    agent &&
+    scheduleAgentHasRole(agent) &&
+    machine &&
+    machineSupportsSchedulesProtocol(machine) &&
+    !machineSupportsScheduleAgentRoleProtocol(machine)
+  )
+    push(
+      'agent',
+      'invalid',
+      t(
+        'schedules.agentRole.upgrade',
+        'Update the target machine’s CLI to use Agent Roles in schedules.'
+      )
     );
   if (
     !context.disabledReason &&

@@ -588,7 +588,7 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
             serde_json::json!("protocolCapabilities"),
         ])
         .expect("advertised machine capabilities");
-    assert_eq!(capabilities.get("schedules"), Some(&serde_json::json!(3)));
+    assert_eq!(capabilities.get("schedules"), Some(&serde_json::json!(5)));
     assert_eq!(
         capabilities.get("managedCloudSchedules"),
         Some(&serde_json::json!(1))

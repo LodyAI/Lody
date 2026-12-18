@@ -273,6 +273,27 @@ describe('schedule list rows', () => {
     }
   );
 
+  it('displays the selected Agent Role in the row summary and matches it in search', () => {
+    act(() =>
+      root.render(
+        <ScheduleListView
+          rows={[manual, timed]}
+          runtimes={[]}
+          ready
+          now={NOW}
+          query="Reviewer"
+          contextForRow={(row) => ({
+            ...context(row),
+            role: row.scheduleId === timed.scheduleId ? '🔍 Reviewer' : undefined,
+          })}
+          {...handlers}
+        />
+      )
+    );
+    expect(rowOf('Nightly review')?.textContent).toContain('🔍 Reviewer');
+    expect(rowOf('Deploy checklist')).toBeUndefined();
+  });
+
   it('offers retry instead of claiming an unavailable registry is empty', () => {
     const retry = vi.fn();
     act(() =>

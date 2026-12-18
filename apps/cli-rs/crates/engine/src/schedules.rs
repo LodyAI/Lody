@@ -15,7 +15,7 @@ mod ts_schedule_exec;
 #[path = "ts_schedule_messages.rs"]
 pub(crate) mod ts_schedule_messages;
 #[path = "ts_schedule_validation.rs"]
-mod ts_schedule_validation;
+pub(crate) mod ts_schedule_validation;
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, TxId, WirePatch, WirePath, WritePrecondition};
@@ -253,6 +253,8 @@ pub(super) struct TsScheduleRegistryRow {
     pub(super) trigger: Value,
     pub(super) destination: ScheduleDestination,
     pub(super) agent_config_id: String,
+    pub(super) agent_role_id: Option<String>,
+    pub(super) agent_role_snapshot: Option<Value>,
     pub(super) definition_fingerprint: String,
     pub(super) elevated_permissions: bool,
     pub(super) created_at: Option<i64>,
@@ -275,6 +277,8 @@ impl TsScheduleRegistryRow {
             trigger: self.trigger,
             destination: self.destination,
             agent_config_id: self.agent_config_id,
+            agent_role_id: self.agent_role_id,
+            agent_role_snapshot: self.agent_role_snapshot,
             definition_fingerprint: self.definition_fingerprint,
             elevated_permissions: self.elevated_permissions,
             created_at: self.created_at,
@@ -577,6 +581,11 @@ pub(super) fn parse_ts_registry_row(key_id: &str, val: &Value) -> Option<TsSched
         trigger,
         destination,
         agent_config_id: agent_config_id.to_string(),
+        agent_role_id: trimmed_non_empty_str(obj.get("agentRoleId")).map(str::to_owned),
+        agent_role_snapshot: obj
+            .get("agentRoleSnapshot")
+            .filter(|v| v.is_object())
+            .cloned(),
         definition_fingerprint: definition_fingerprint.to_string(),
         elevated_permissions: obj
             .get("elevatedPermissions")

@@ -177,7 +177,9 @@ const SCHEDULES_PROMPT_PROTOCOL_VERSION = 2;
 const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
 // v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
 const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
-export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
+// v5 supports optional Agent Role binding on `ScheduleDefinition.agent`.
+const SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION = 5;
+export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION;
 export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
@@ -977,6 +979,17 @@ export function machineSupportsScheduleMcpProtocol(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.schedules,
     SCHEDULE_MCP_PROTOCOL_VERSION
+  );
+}
+
+/** Older strict schedule schemas reject Role fields on `definition.agent`, so Role bindings require v5. */
+export function machineSupportsScheduleAgentRoleProtocol(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.schedules,
+    SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION
   );
 }
 

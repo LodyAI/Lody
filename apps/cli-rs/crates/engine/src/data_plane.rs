@@ -275,7 +275,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
         "sessionDirectoryListing": 1,
-        "schedules": 3,
+        "schedules": 5,
         "managedCloudSchedules": 1,
         "terminalNotifications": 1,
         "sessionCollaborationControl": 1,

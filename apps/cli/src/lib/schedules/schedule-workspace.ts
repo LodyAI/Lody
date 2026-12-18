@@ -238,6 +238,21 @@ export async function createScheduleWorkspace(args: {
         localOnly: args.localOnly,
       });
       const expectedSessionOwnerId = isManagedCloudMachine ? run.definition.ownerId : auth.userId;
+      const roleOptions = run.message
+        ? {
+            agentRoleId: run.message.agentRoleId ?? undefined,
+            agentRoleRevision: run.message.agentRoleRevision,
+            agentRoleSnapshot: run.message.agentRoleSnapshot,
+            agentRolePromptPrefix: run.message.rolePromptPrefix,
+          }
+        : run.definition.agent.agentRoleId
+          ? {
+              agentRoleId: run.definition.agent.agentRoleId,
+              agentRoleRevision: run.definition.agent.agentRoleRevision,
+              agentRoleSnapshot: run.definition.agent.agentRoleSnapshot,
+              agentRolePromptPrefix: run.definition.agent.rolePromptPrefix,
+            }
+          : {};
       let prepared: PreparedSessionInput;
       try {
         prepared = await prepareSessionInput(
@@ -254,18 +269,14 @@ export async function createScheduleWorkspace(args: {
               project: run.definition.project,
             }),
             sessionOwnerUserId: expectedSessionOwnerId,
-            ...(run.message
-              ? {
-                  agentRoleId: run.message.agentRoleId ?? undefined,
-                  agentRoleRevision: run.message.agentRoleRevision,
-                  agentRoleSnapshot: run.message.agentRoleSnapshot,
-                  agentRolePromptPrefix: run.message.rolePromptPrefix,
-                }
-              : {}),
+            ...roleOptions,
           },
           {
             ...resolveTurnDispatchConfig({}),
-            ...agent,
+            ...(agent.memory ? { memory: agent.memory } : {}),
+            ...(agent.modeId ? { modeId: agent.modeId } : {}),
+            ...(agent.modelId ? { modelId: agent.modelId } : {}),
+            ...(agent.configOptionValues ? { configOptionValues: agent.configOptionValues } : {}),
             inheritSessionDefaults: false,
             mcpServerIds,
           },

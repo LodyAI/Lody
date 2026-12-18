@@ -7880,6 +7880,8 @@
   "schedules.mcp.removedServer": "Removed from workspace",
   "schedules.mcp.removedHint": "Some selected MCP servers were removed from this workspace. Uncheck them to clean up.",
   "schedules.mcp.upgrade": "Update the target machine’s CLI to choose MCP servers for schedules.",
+  "schedules.agentRole.upgrade": "Update the target machine’s CLI to use Agent Roles in schedules.",
+  "schedules.agentRole.removedHint": "The Agent Role “{{name}}” is no longer available on this machine. Saved settings remain in effect until you pick another Role or change the Agent.",
   "schedules.mcp.menuDefault": "MCP: Default",
   "schedules.mcp.menuDefaultCount": "MCP: Default ({{count}})",
   "schedules.mcp.menuDefaultNone": "MCP: Default (none)",

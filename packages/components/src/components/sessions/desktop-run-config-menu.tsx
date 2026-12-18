@@ -36,10 +36,7 @@ import {
   AgentQuotaHoverCard,
   AgentWeeklyQuotaChip,
 } from '@/components/sessions/agent-quota-indicator';
-import {
-  resolveAgentConfigQuotaSummary,
-  type AgentQuotaSummary,
-} from '@/lib/session-usage';
+import { resolveAgentConfigQuotaSummary, type AgentQuotaSummary } from '@/lib/session-usage';
 import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { useAgentConfigRefresh } from '@/hooks/use-agent-config-refresh';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
@@ -821,9 +818,9 @@ export type DesktopRunConfigMenuProps = {
   onRecentRunConfigSelect?: (id: string) => void;
   /**
    * Agent Roles, shown above Agent. The caller scopes them to what this
-   * surface can apply: full configuration on new chats, run configuration
-   * only in existing sessions. Omit for non-Role surfaces such as schedules
-   * and review-policy settings.
+   * surface can apply: full configuration on new chats and schedules, run
+   * configuration only in existing sessions. Omit for non-Role surfaces such
+   * as review-policy settings.
    */
   agentRoles?: {
     items: ReadonlyArray<ComposerAgentRoleItem>;
