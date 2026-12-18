@@ -717,6 +717,27 @@ it('routes machine calls to the installation that owns the machine over a worksp
       new AbortController().signal
     );
     expect(calls).toEqual(['status']);
+
+    // Without a machine installation, a workspace installation that merely names
+    // the same machine must never be returned for machine calls or configuration.
+    await owner.update([workspaceHalf]);
+    expect(() => owner.resolveMachine('instabox', 'm')).toThrow(/Extension unavailable on machine/);
+    expect(() => owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toThrow(
+      /Extension unavailable on machine/
+    );
+
+    // A disabled machine installation rejects runtime calls, but config resolution
+    // still reaches it while the machine is online (and rejects when offline).
+    const disabledMachineHalf = { ...machineHalf, enabled: false };
+    await owner.update([workspaceHalf, disabledMachineHalf]);
+    expect(() => owner.resolveMachine('instabox', 'm')).toThrow(/Extension unavailable on machine/);
+    expect(owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toBe(
+      disabledMachineHalf
+    );
+    owner.setOnlineMachines([]);
+    expect(() => owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toThrow(
+      /Machine offline/
+    );
   } finally {
     await owner.close();
   }

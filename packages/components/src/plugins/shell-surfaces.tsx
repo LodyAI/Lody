@@ -20,6 +20,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from 'react';
+import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
 import { useTranslation } from 'react-i18next';
 import {
@@ -45,7 +46,7 @@ type Slot = {
   machineId?: string;
   pluginId?: string;
   version?: string;
-  render: (props: unknown, onCrash?: (stack: string) => void) => ReactNode;
+  render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => ReactNode;
 };
 let slots: Slot[] = [];
 const listeners = new Set<() => void>();
@@ -99,9 +100,10 @@ export function scopedSlots(
       kind,
       title,
       order,
-      render: (props: unknown, onCrash?: (stack: string) => void) => (
+      render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => (
         <SurfaceErrorBoundary
           key={key}
+          fallback={fallback}
           onCrash={(stack) => {
             report?.(stack);
             onCrash?.(stack);
@@ -396,6 +398,14 @@ export function ProjectPluginSettings(props: {
   machineId: string;
   projectId: string;
 }) {
+  const { t } = useTranslation();
+  const fallback = (
+    <Alert.Root tone="danger">
+      <Alert.Description>
+        {t('settings.plugins.surfaceCrashed', 'This extension settings view failed to render.')}
+      </Alert.Description>
+    </Alert.Root>
+  );
   return useSyncExternalStore(subscribe, snapshot, snapshot)
     .filter(
       (s) =>
@@ -407,7 +417,11 @@ export function ProjectPluginSettings(props: {
       <section key={s.key}>
         <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
         <div {...stylex.props(pluginPageStyles.body)}>
-          {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
+          {s.render(
+            { workspace: { workspaceId: props.workspaceId }, project: props, params: {} },
+            undefined,
+            fallback
+          )}
         </div>
       </section>
     ));
@@ -477,19 +491,31 @@ export function PluginInstallationSettings({
   workspacePages?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
+  const { t } = useTranslation();
   useSyncExternalStore(subscribe, snapshot, snapshot);
+  const fallback = (
+    <Alert.Root tone="danger">
+      <Alert.Description>
+        {t('settings.plugins.surfaceCrashed', 'This extension settings view failed to render.')}
+      </Alert.Description>
+    </Alert.Root>
+  );
   return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
     <section key={s.key}>
       {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
       <div {...stylex.props(pluginPageStyles.body)}>
-        {s.render({
-          workspace: { workspaceId: entry.workspaceId },
-          ...(s.kind === 'settings'
-            ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
-            : {}),
-          pluginId: entry.pluginId,
-          version: s.version ?? entry.dev.manifest.version,
-        })}
+        {s.render(
+          {
+            workspace: { workspaceId: entry.workspaceId },
+            ...(s.kind === 'settings'
+              ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
+              : {}),
+            pluginId: entry.pluginId,
+            version: s.version ?? entry.dev.manifest.version,
+          },
+          undefined,
+          fallback
+        )}
       </div>
     </section>
   ));
