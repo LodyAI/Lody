@@ -1,3 +1,4 @@
+import { parsePatchFiles } from '@pierre/diffs';
 import {
   type CodeCollabOpenDiffManifestRequest,
   type CodeCollabOpenDiffManifestResponse,
@@ -54,6 +55,7 @@ import { SaveTextConflictError, SaveTextTransientError } from './code-collab-sav
 import type {
   SessionFileAllChangesDiffEntry,
   SessionFileAllChangesDiffResult,
+  SessionFileChangedFilesPagingState,
   SessionFileChangedFilesResult,
   SessionFileChangeEntry,
   SessionFileDiffResult,
@@ -64,6 +66,55 @@ import type {
   SessionFileSnapshot,
   SessionFileProviderState,
 } from './session-file-provider';
+import type {
+  FileWorkspaceDirectoryPagingState,
+  FileWorkspaceSearchPagingState,
+} from './file-workspace-provider';
+import type { SessionFileRootMounts } from './session-file-root-mounts';
+import {
+  areSameV3Context,
+  checkV3MultiRootSessionPaths,
+  CODE_COLLAB_V3_MAX_CONCURRENT_RPCS,
+  CodeCollabV3ContextClient,
+  compareUtf8Bytes,
+  fetchV3MultiRootDiffPage,
+  queryV3DirPage,
+  runWithConcurrency,
+  searchV3MultiRootSessionFiles,
+  v3DiffEntryToAllChangesEntry,
+  v3DiffEntryToChangeEntry,
+  type CodeCollabV3Consistency,
+  type CodeCollabV3Coverage,
+  type CodeCollabV3DiffListEntry,
+  type CodeCollabV3DirEntry,
+  type CodeCollabV3RootDiffSnapshot,
+  type CodeCollabV3RootId,
+  type CodeCollabV3SearchHitEntry,
+} from './code-collab-v3';
+import {
+  batchOpenV3DiffFiles,
+  createV3PagedFileSource,
+  decodeV3Utf8Strict,
+  locateV3FileLine,
+  openV3DiffFile,
+  openV3File,
+  previewV3File,
+  readV3ConflictDiskText,
+  readV3DiffDescriptorBytes,
+  resolveV3FileTarget,
+  saveV3Text,
+  validateV3PatchSegment,
+  type V3LocateLineResult,
+} from './code-collab-v3-content';
+import type {
+  CodeCollabV3DiffFileDetail,
+  CodeCollabV3DiffPatchSegmentDescriptor,
+  CodeCollabV3ErrorCode,
+  CodeCollabV3SaveConflictDiskRef,
+  CodeCollabV3SaveConflictDiskState,
+  CodeCollabV3SaveConflictReason,
+  CodeCollabV3Sha256Digest,
+} from '@lody/shared/code-collab-v3';
 
 const CODE_COLLAB_V2_UNAVAILABLE_MESSAGE = 'Code Collab v2 file browsing is unavailable.';
 export const CODE_COLLAB_OPEN_TEXT_CACHE_MAX_BYTES = 75 * 1024 * 1024;
@@ -152,6 +203,54 @@ export type CodeCollabSessionFileProviderRuntime = {
     path: string,
     position: { readonly line: number; readonly character: number }
   ): Promise<CodeCollabV2LspUnsupported | CodeCollabV2Error | null>;
+  /**
+   * Local Code Collab v3 capability bundle (`v3-context` + `v3-query` + `v3-diff`).
+   * Present only after a trusted local handshake succeeds.
+   */
+  readonly v3?: {
+    readonly client: CodeCollabV3ContextClient;
+    readonly mounts: SessionFileRootMounts;
+  };
+};
+
+type V3DirState = {
+  readonly dirKey: NormalizedDirKey;
+  readonly rootId: CodeCollabV3RootId;
+  readonly revision: string;
+  readonly nextCursor: string | null;
+  readonly coverage: CodeCollabV3Coverage;
+  readonly limitedReason?: string;
+  readonly consistency: CodeCollabV3Consistency;
+  readonly entries: readonly SessionFileProviderEntry[];
+  readonly loadingMore: boolean;
+  readonly error?: string;
+};
+
+type V3DiffScopeState = {
+  readonly perRoot: ReadonlyMap<CodeCollabV3RootId, CodeCollabV3RootDiffSnapshot>;
+  readonly entries: readonly CodeCollabV3DiffListEntry[];
+  readonly base?: string;
+  readonly hasMore: boolean;
+  readonly isComplete: boolean;
+  readonly coverage: CodeCollabV3Coverage;
+  readonly limitedReason?: string;
+  readonly hasPartialRootFailure: boolean;
+  readonly loadingMore: boolean;
+  readonly error?: string;
+};
+
+type V3SearchState = {
+  readonly query: string;
+  readonly hits: readonly CodeCollabV3SearchHitEntry[];
+  readonly paths: readonly string[];
+  readonly cursorsByRoot: Readonly<Record<string, string>>;
+  readonly rankedComparable: boolean;
+  readonly rankProfile?: string;
+  readonly hasMore: boolean;
+  readonly loadingMore: boolean;
+  readonly coverage: CodeCollabV3Coverage;
+  readonly limitedReason?: string;
+  readonly error?: string;
 };
 
 export type CodeCollabSessionFileProviderCache = {
@@ -211,6 +310,15 @@ export type CodeCollabSessionOpenTextCacheEntry = {
   readonly text: string;
   readonly rawBytes?: number;
   readonly format?: CodeCollabV2TextFormat;
+  /** Opaque v3 file version bound to `(rootId, path)` when opened via Code Collab v3. */
+  readonly v3Version?: string;
+  readonly v3RootId?: CodeCollabV3RootId;
+  /** Transport plane used when opened via v3 (`local`, `e2ee`, `streams`). */
+  readonly v3Plane?: import('@lody/shared').CodeCollabV3Plane;
+  /** True if v3 Save was available when this entry was opened or saved (blocks legacy fallback). */
+  readonly v3HadSave?: boolean;
+  /** True when the server returned or verified `file.digest` for this cached baseline. */
+  readonly v3DigestVerified?: boolean;
   /**
    * Every cache key this entry is stored under, when there is more than one.
    * Set by `openFile` when the machine resolved a different on-disk spelling
@@ -227,6 +335,13 @@ type SaveConflictCacheEntry = {
   readonly diskDigest?: CodeCollabV2FileDigest;
   readonly diskText?: string;
   readonly format?: CodeCollabV2TextFormat;
+  readonly v3RootId?: CodeCollabV3RootId;
+  readonly v3Plane?: import('@lody/shared').CodeCollabV3Plane;
+  readonly v3HadSave?: boolean;
+  readonly v3DiskVersion?: string;
+  readonly v3DiskRef?: CodeCollabV3SaveConflictDiskRef;
+  readonly v3DiskState?: CodeCollabV3SaveConflictDiskState;
+  readonly v3Reason?: CodeCollabV3SaveConflictReason;
 };
 
 export type CodeCollabSessionFileProviderTextState = {
@@ -344,15 +459,57 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   private blobReadsSupported = true;
   get supportsCancellableDiffReads(): boolean {
     return (
-      Boolean(this.runtime?.openDiffManifest && this.runtime?.readDiffBlob) &&
-      this.blobReadsSupported
+      this.supportsV3Diff ||
+      (Boolean(this.runtime?.openDiffManifest && this.runtime?.readDiffBlob) &&
+        this.blobReadsSupported)
     );
   }
   readonly supportsHistoricalDiffs: boolean;
+  get supportsV3Browse(): boolean {
+    return Boolean(this.v3Runtime?.client.hasFeature('browse'));
+  }
+  get supportsV3DiffList(): boolean {
+    return Boolean(this.v3Runtime?.client.hasFeature('diffList'));
+  }
+  get supportsV3Files(): boolean {
+    return Boolean(this.v3Runtime?.client.hasFeature('files'));
+  }
+  get supportsV3Diff(): boolean {
+    return Boolean(this.v3Runtime?.client.hasFeature('diff'));
+  }
+  get supportsV3Save(): boolean {
+    return Boolean(this.v3Runtime?.client.hasFeature('save'));
+  }
   get supportsOnDemandQueries(): boolean {
-    return this.runtime?.onDemandQueries !== undefined;
+    return this.supportsV3Browse || this.runtime?.onDemandQueries !== undefined;
   }
   private readonly runtime?: CodeCollabSessionFileProviderRuntime;
+  private v3Runtime?: CodeCollabSessionFileProviderRuntime['v3'];
+  private readonly v3DiffDetailCache = new Map<
+    string,
+    {
+      readonly comparisonId: string;
+      readonly contextEpoch: number;
+      readonly detail: CodeCollabV3DiffFileDetail;
+      readonly inlinePatchText?: string;
+      readonly inlineSideBytes?: Readonly<{ base?: Uint8Array; head?: Uint8Array }>;
+    }
+  >();
+  private readonly v3DiffDetailInflights = new Map<
+    string,
+    Promise<{
+      readonly comparisonId: string;
+      readonly contextEpoch: number;
+      readonly detail: CodeCollabV3DiffFileDetail;
+      readonly inlinePatchText?: string;
+      readonly inlineSideBytes?: Readonly<{ base?: Uint8Array; head?: Uint8Array }>;
+    } | null>
+  >();
+  /**
+   * Paths whose last v3 save returned `unknown` or `content_matches`: never auto-retry
+   * or downgrade to legacy `save-text` until the user explicitly reloads/reopens the file.
+   */
+  private readonly v3UnknownSavePaths = new Set<string>();
   private readonly diffBlobCache: DiffBlobCache;
   private readonly diffCacheEpoch: number;
   private readonly diffManifestEntries = new Map<string, CodeCollabDiffManifestEntry>();
@@ -369,6 +526,29 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     NormalizedDirKey,
     readonly SessionFileProviderEntry[]
   >();
+  private readonly v2DirPages = new Map<
+    NormalizedDirKey,
+    {
+      cursor?: string;
+      truncated: boolean;
+      loading: boolean;
+      error?: string;
+    }
+  >();
+  private readonly v3DirStates = new Map<NormalizedDirKey, V3DirState>();
+  private readonly v3DirInflights = new Map<NormalizedDirKey, Promise<void>>();
+  private readonly v3CurrentDiffStates = new Map<CodeCollabAllChangesScope, V3DiffScopeState>();
+  private readonly v3DiffInflights = new Map<
+    CodeCollabAllChangesScope,
+    {
+      promise: Promise<SessionFileAllChangesDiffResult>;
+      mode: 'initial' | 'revalidate' | 'load_more';
+      signal?: AbortSignal;
+    }
+  >();
+  private v3SearchState: V3SearchState | null = null;
+  private v3SearchRequest = 0;
+  private v3BranchSignature: string | undefined;
   private readonly fileSubscribers = new Set<
     (files: readonly SessionFileProviderEntry[]) => void
   >();
@@ -381,6 +561,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
 
   constructor(options: CodeCollabSessionFileProviderOptions = {}) {
     this.runtime = options.runtime;
+    this.v3Runtime = options.runtime?.v3;
     this.supportsHistoricalDiffs = options.runtime !== undefined;
     this.role = options.role ?? 'read';
     this.sourceState =
@@ -405,6 +586,54 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       sourceState: this.sourceState,
       updatedAtMs: options.updatedAtMs,
     });
+  }
+
+  updateV3Runtime(nextV3Runtime: CodeCollabSessionFileProviderRuntime['v3'] | undefined): void {
+    const prevCtx = this.v3Runtime?.client.getContext() ?? null;
+    const nextCtx = nextV3Runtime?.client.getContext() ?? null;
+    const sameClient = this.v3Runtime?.client === nextV3Runtime?.client;
+    const sameMounts = this.v3Runtime?.mounts === nextV3Runtime?.mounts;
+    const sameContext = areSameV3Context(prevCtx, nextCtx);
+    if (sameClient && sameMounts && sameContext) return;
+    this.v3Runtime = nextV3Runtime;
+    if (!sameContext || !sameClient || !sameMounts) {
+      this.resetV3Caches();
+    }
+  }
+
+  resetV3Caches(options?: { readonly clearOpenContent?: boolean }): void {
+    const hadDirs = this.v3DirStates.size > 0 || this.v2DirPages.size > 0;
+    for (const dirKey of this.v2DirPages.keys()) this.onDemandDirEntries.delete(dirKey);
+    this.v2DirPages.clear();
+    const hadDiffs = this.v3CurrentDiffStates.size > 0 || this.v3BranchSignature !== undefined;
+    for (const dirKey of this.v3DirStates.keys()) {
+      this.onDemandDirEntries.delete(dirKey);
+    }
+    this.v3DirStates.clear();
+    this.v3DirInflights.clear();
+    this.v3CurrentDiffStates.clear();
+    this.v3DiffInflights.clear();
+    this.v3DiffDetailCache.clear();
+    this.v3DiffDetailInflights.clear();
+    this.v3SearchState = null;
+    this.v3BranchSignature = undefined;
+    if (options?.clearOpenContent) {
+      this.openCache.clear();
+      this.conflictCache.clear();
+      this.v3UnknownSavePaths.clear();
+    }
+    if (hadDiffs) this.branchChangeFiles = undefined;
+    if (hadDirs) {
+      this.rebuildEffectiveFiles();
+      for (const subscriber of this.fileSubscribers) {
+        subscriber(this.effectiveFiles);
+      }
+    }
+    if (hadDiffs) {
+      for (const listener of this.changedFileSubscribers) {
+        listener();
+      }
+    }
   }
 
   updateSnapshot(next: CodeCollabSessionFileProviderSnapshotUpdate): void {
@@ -472,6 +701,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           [...removedDirs].some((removedDir) => dirKey.startsWith(`${removedDir}/`)))
       ) {
         this.onDemandDirEntries.delete(dirKey);
+        this.v2DirPages.delete(dirKey);
         continue;
       }
       const entries = this.onDemandDirEntries.get(dirKey);
@@ -541,6 +771,43 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   async searchFiles(query: string): Promise<readonly SessionFileProviderEntry[]> {
+    if (this.supportsV3Browse && this.v3Runtime) {
+      const startV3Runtime = this.v3Runtime;
+      const request = ++this.v3SearchRequest;
+      this.v3SearchState = null;
+      const response = await searchV3MultiRootSessionFiles({
+        client: startV3Runtime.client,
+        sessionId: this.runtime!.sessionId,
+        query,
+        mounts: startV3Runtime.mounts,
+      });
+      if (this.v3Runtime !== startV3Runtime || !this.supportsV3Browse) return [];
+      if (!response) {
+        throw new Error('Code Collab file search request timed out.');
+      }
+      if (response.status === 'error') {
+        throw new Error(response.code);
+      }
+      if (request === this.v3SearchRequest) {
+        this.v3SearchState = {
+          query,
+          hits: response.entries,
+          paths: response.paths,
+          cursorsByRoot: response.cursorsByRoot,
+          rankedComparable: response.rankedComparable,
+          ...(response.rankProfile === undefined ? {} : { rankProfile: response.rankProfile }),
+          hasMore: response.hasMore,
+          loadingMore: false,
+          coverage: response.coverage,
+          ...(response.limitedReason === undefined
+            ? {}
+            : { limitedReason: response.limitedReason }),
+        };
+      }
+      return response.paths.map(
+        (filePath) => this.filesByPath.get(filePath) ?? textEntry(filePath, this.sourceState)
+      );
+    }
     if (this.runtime?.onDemandQueries) {
       const response = await this.runtime.onDemandQueries.searchFiles(query);
       if (!response) {
@@ -558,12 +825,149 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     return this.effectiveFiles.filter((file) => file.path.toLowerCase().includes(normalized));
   }
 
+  async loadMoreSearchFiles(
+    query: string,
+    reopenedAfterMismatch = false
+  ): Promise<readonly SessionFileProviderEntry[]> {
+    if (!this.supportsV3Browse || !this.v3Runtime) {
+      return await this.searchFiles(query);
+    }
+    const prev = this.v3SearchState;
+    if (!prev || prev.query !== query) {
+      return await this.searchFiles(query);
+    }
+    if (!prev.hasMore || Object.keys(prev.cursorsByRoot).length === 0) {
+      return prev.paths.map(
+        (filePath) => this.filesByPath.get(filePath) ?? textEntry(filePath, this.sourceState)
+      );
+    }
+
+    const startV3Runtime = this.v3Runtime;
+    const startEpoch = startV3Runtime.client.getContextEpoch();
+    const request = ++this.v3SearchRequest;
+    this.v3SearchState = { ...prev, loadingMore: true, error: undefined };
+    const response = await searchV3MultiRootSessionFiles({
+      client: startV3Runtime.client,
+      sessionId: this.runtime!.sessionId,
+      query,
+      mounts: startV3Runtime.mounts,
+      cursors: prev.cursorsByRoot,
+    });
+
+    if (request !== this.v3SearchRequest || this.v3Runtime !== startV3Runtime) return [];
+    const contextChanged = startEpoch !== startV3Runtime.client.getContextEpoch();
+    if (
+      (response?.status === 'error' && response.code === 'context_mismatch') ||
+      (contextChanged && !reopenedAfterMismatch)
+    ) {
+      this.resetV3Caches();
+      if (!reopenedAfterMismatch && this.supportsV3Browse && this.v3Runtime) {
+        return await this.searchFiles(query);
+      }
+    }
+
+    if (this.v3Runtime !== startV3Runtime || !this.supportsV3Browse) {
+      return [];
+    }
+    if (!response) {
+      this.v3SearchState = {
+        ...prev,
+        loadingMore: false,
+        error: 'Code Collab file search request timed out.',
+      };
+      throw new Error('Code Collab file search request timed out.');
+    }
+    if (response.status === 'error') {
+      if (response.code === 'stale') return await this.searchFiles(query);
+      if (response.code === 'permission_denied') {
+        this.v3SearchState = null;
+        throw new Error(response.code);
+      }
+      this.v3SearchState = { ...prev, loadingMore: false, error: response.code };
+      throw new Error(response.code);
+    }
+
+    const comparableRanked =
+      prev.rankedComparable &&
+      response.rankedComparable &&
+      prev.rankProfile !== undefined &&
+      prev.rankProfile === response.rankProfile;
+    const hitByDisplay = new Map<string, CodeCollabV3SearchHitEntry>();
+    for (const hit of prev.hits) hitByDisplay.set(hit.displayPath, hit);
+    for (const hit of response.entries) {
+      if (!hitByDisplay.has(hit.displayPath)) hitByDisplay.set(hit.displayPath, hit);
+    }
+    const mergedHits = [...hitByDisplay.values()];
+    if (comparableRanked) {
+      mergedHits.sort((left, right) => {
+        if (right.score !== left.score) return right.score - left.score;
+        const rootDiff = compareUtf8Bytes(left.rootId, right.rootId);
+        if (rootDiff !== 0) return rootDiff;
+        return compareUtf8Bytes(left.relativePath, right.relativePath);
+      });
+    }
+    const mergedPaths = mergedHits.map((hit) => hit.displayPath);
+    const coverage: CodeCollabV3Coverage =
+      prev.coverage === 'limited' || response.coverage === 'limited'
+        ? 'limited'
+        : response.hasMore
+          ? 'partial'
+          : 'complete';
+
+    this.v3SearchState = {
+      query,
+      hits: mergedHits,
+      paths: mergedPaths,
+      cursorsByRoot: response.cursorsByRoot,
+      rankedComparable: comparableRanked,
+      ...(comparableRanked && prev.rankProfile !== undefined
+        ? { rankProfile: prev.rankProfile }
+        : {}),
+      hasMore: response.hasMore,
+      loadingMore: false,
+      coverage,
+      ...((response.limitedReason ?? prev.limitedReason)
+        ? { limitedReason: response.limitedReason ?? prev.limitedReason }
+        : {}),
+    };
+    return mergedPaths.map(
+      (filePath) => this.filesByPath.get(filePath) ?? textEntry(filePath, this.sourceState)
+    );
+  }
+
+  getSearchPagingState(query: string): FileWorkspaceSearchPagingState | null {
+    if (!this.supportsV3Browse) return null;
+    const state = this.v3SearchState;
+    if (!state || state.query !== query) return null;
+    return {
+      query: state.query,
+      hasMore: state.hasMore,
+      loadingMore: state.loadingMore,
+      coverage: state.coverage,
+      ...(state.limitedReason === undefined ? {} : { limitedReason: state.limitedReason }),
+      ...(state.error === undefined ? {} : { error: state.error }),
+    };
+  }
+
   async checkPaths(paths: readonly string[]): Promise<{
     readonly existing: readonly string[];
     readonly directories?: readonly string[];
   } | null> {
-    if (!this.runtime?.onDemandQueries) return null;
     if (paths.length === 0) return { existing: [] };
+    if (this.supportsV3Browse && this.v3Runtime) {
+      const result = await checkV3MultiRootSessionPaths({
+        client: this.v3Runtime.client,
+        sessionId: this.runtime!.sessionId,
+        paths,
+        mounts: this.v3Runtime.mounts,
+      });
+      if (!result.anyOk) return null;
+      return {
+        existing: result.existing,
+        ...(result.directories.length > 0 ? { directories: result.directories } : {}),
+      };
+    }
+    if (!this.runtime?.onDemandQueries) return null;
     const response = await this.runtime.onDemandQueries.checkPaths(paths);
     if (!response || isCodeCollabV2Error(response)) return null;
     return {
@@ -611,6 +1015,15 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     }
 
     const cached = this.openCache.get(path);
+    if (this.supportsV3Files && this.v3Runtime) {
+      return await this.openV3SessionFile(
+        path,
+        indexed,
+        cached,
+        options?.previewSignal,
+        options?.fullEdit === true
+      );
+    }
     const response = await this.runtime.previewFile(path, cached?.digest);
     options?.previewSignal.throwIfAborted();
     if (!response) {
@@ -782,24 +1195,12 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       throw new Error(this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE);
     }
     const dirPath = this.resolvePath(directoryId);
-    if (this.runtime.onDemandQueries) {
-      const response = await this.runtime.onDemandQueries.listDir(dirPath);
-      if (!response) {
-        throw new Error('Code Collab directory request timed out.');
-      }
-      if (isCodeCollabV2Error(response)) {
-        throw new Error(response.message ?? response.code);
-      }
-      const dirKey = normalizeDirectoryKey(dirPath);
-      const mapped = response.entries.map((entry) =>
-        listDirEntryToSessionFileEntry(dirKey, entry, this.sourceState)
-      );
-      this.onDemandDirEntries.set(dirKey, mapped);
-      this.rebuildEffectiveFiles();
-      for (const subscriber of this.fileSubscribers) {
-        subscriber(this.effectiveFiles);
-      }
+    if (this.supportsV3Browse && this.v3Runtime) {
+      await this.loadV3DirectoryPage(dirPath, { mode: 'initial' });
       return;
+    }
+    if (this.runtime.onDemandQueries) {
+      return this.loadV2DirectoryPage(dirPath, false);
     }
     const response = await this.runtime.initDirectory(dirPath);
     if (!response) {
@@ -808,6 +1209,294 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     if (isCodeCollabV2Error(response)) {
       throw new Error(response.message ?? response.code);
     }
+  }
+
+  private async loadV2DirectoryPage(
+    dirPath: string,
+    append: boolean,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const queries = this.runtime?.onDemandQueries;
+    if (!queries || signal?.aborted || this.supportsV3Browse) return;
+    const key = normalizeDirectoryKey(dirPath);
+    const previous = this.v2DirPages.get(key);
+    const cursor = append ? previous?.cursor : undefined;
+    if (previous?.loading || (append && !cursor)) return;
+    const pending = {
+      truncated: previous?.truncated ?? false,
+      cursor: previous?.cursor,
+      loading: true,
+    };
+    this.v2DirPages.set(key, pending);
+    const current = () =>
+      this.v2DirPages.get(key) === pending && !this.supportsV3Browse && !signal?.aborted;
+    try {
+      const result = await queries.listDir(dirPath || '.', {
+        limit: 128,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!current()) return;
+      if (!result) throw new Error('Code Collab directory request timed out.');
+      if (isCodeCollabV2Error(result)) throw new Error(result.message ?? result.code);
+      if (cursor && result.nextCursor === cursor)
+        throw new Error('Directory cursor did not advance.');
+      const entries = new Map<string, SessionFileProviderEntry>();
+      const old = this.onDemandDirEntries.get(key) ?? [];
+      if (append) for (const item of old) entries.set(item.path, item);
+      for (const entry of result.entries) {
+        const item = listDirEntryToSessionFileEntry(key, entry, this.sourceState);
+        entries.set(item.path, item);
+      }
+      const next = [...entries.values()];
+      if (!append) this.pruneDeletedOnDemandEntries(old, next);
+      this.onDemandDirEntries.set(key, next);
+      this.v2DirPages.set(key, {
+        cursor: result.nextCursor,
+        truncated: result.truncated,
+        loading: false,
+      });
+      this.rebuildEffectiveFiles();
+    } catch (error) {
+      if (!current()) return;
+      if (!append || !previous) throw error;
+      this.v2DirPages.set(key, {
+        ...previous,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      if (this.v2DirPages.get(key) === pending) {
+        if (previous) this.v2DirPages.set(key, previous);
+        else this.v2DirPages.delete(key);
+      } else if (this.v2DirPages.has(key) && !this.supportsV3Browse) {
+        for (const subscriber of this.fileSubscribers) subscriber(this.effectiveFiles);
+      }
+    }
+  }
+
+  async loadMoreDirectory(directoryId: string): Promise<void> {
+    const dirPath = this.resolvePath(directoryId);
+    if (!this.supportsV3Browse) return this.loadV2DirectoryPage(dirPath, true);
+    await this.loadV3DirectoryPage(dirPath, { mode: 'load_more' });
+  }
+
+  getDirectoryPagingState(directoryId: string): FileWorkspaceDirectoryPagingState | null {
+    const dirKey = normalizeDirectoryKey(this.resolvePath(directoryId));
+    if (!this.supportsV3Browse) {
+      const page = this.v2DirPages.get(dirKey);
+      return page
+        ? {
+            hasMore: !!page.cursor,
+            loadingMore: page.loading,
+            coverage: page.cursor ? 'partial' : page.truncated ? 'limited' : 'complete',
+            ...(page.error ? { error: page.error } : {}),
+          }
+        : null;
+    }
+    const state = this.v3DirStates.get(dirKey);
+    if (!state) return null;
+    return {
+      hasMore: state.nextCursor !== null,
+      loadingMore: state.loadingMore,
+      coverage: state.coverage,
+      ...(state.limitedReason === undefined ? {} : { limitedReason: state.limitedReason }),
+      ...(state.error === undefined ? {} : { error: state.error }),
+    };
+  }
+
+  async refreshVisibleDirectories(
+    expandedDirectoryIds: readonly string[],
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    const useV3 = this.supportsV3Browse;
+    const pages = useV3 ? this.v3DirStates : this.v2DirPages;
+    const keysToRefresh = new Set<string>();
+    if (pages.has(normalizeDirectoryKey(''))) {
+      keysToRefresh.add('');
+    }
+    for (const dirId of expandedDirectoryIds) {
+      const dirKey = normalizeDirectoryKey(this.resolvePath(dirId));
+      if (pages.has(dirKey)) {
+        keysToRefresh.add(dirKey);
+      }
+    }
+    if (keysToRefresh.size === 0) return;
+    await runWithConcurrency(
+      [...keysToRefresh],
+      CODE_COLLAB_V3_MAX_CONCURRENT_RPCS,
+      async (dirPath) => {
+        if (useV3) await this.loadV3DirectoryPage(dirPath, { mode: 'revalidate', signal });
+        else if (pages.has(normalizeDirectoryKey(dirPath)))
+          await this.loadV2DirectoryPage(dirPath, false, signal);
+      },
+      signal
+    );
+  }
+
+  private async loadV3DirectoryPage(
+    dirPath: string,
+    options: {
+      readonly mode: 'initial' | 'revalidate' | 'load_more';
+      readonly signal?: AbortSignal;
+      readonly reopenedAfterMismatch?: boolean;
+    }
+  ): Promise<void> {
+    if (!this.runtime || !this.v3Runtime) return;
+    const startV3Runtime = this.v3Runtime;
+    const startCtx = startV3Runtime.client.getContext();
+    const startEpoch = startV3Runtime.client.getContextEpoch();
+    if (!startCtx || !startV3Runtime.client.hasFeature('browse')) return;
+    const dirKey = normalizeDirectoryKey(dirPath);
+    const existingInflight = this.v3DirInflights.get(dirKey);
+    if (existingInflight) {
+      await existingInflight;
+      if (options.mode === 'initial' || options.mode === 'revalidate') return;
+    }
+
+    const run = async () => {
+      const prev = this.v3DirStates.get(dirKey);
+      if (options.mode === 'load_more' && (!prev || prev.nextCursor === null)) return;
+      if (options.mode === 'load_more' && prev) {
+        this.v3DirStates.set(dirKey, { ...prev, loadingMore: true, error: undefined });
+        for (const subscriber of this.fileSubscribers) {
+          subscriber(this.effectiveFiles);
+        }
+      }
+
+      const cursor = options.mode === 'load_more' ? (prev?.nextCursor ?? undefined) : undefined;
+      const ifRevision =
+        options.mode === 'revalidate' && prev && cursor === undefined ? prev.revision : undefined;
+
+      const response = await queryV3DirPage({
+        client: startV3Runtime.client,
+        sessionId: this.runtime!.sessionId,
+        dirPath: dirKey,
+        mounts: startV3Runtime.mounts,
+        ...(cursor === undefined ? {} : { cursor }),
+        ...(ifRevision === undefined ? {} : { ifRevision }),
+        signal: options.signal,
+      });
+
+      if (this.v3Runtime !== startV3Runtime) {
+        return;
+      }
+      const contextSwitched =
+        startEpoch !== startV3Runtime.client.getContextEpoch() ||
+        (response?.status === 'error' && response.code === 'context_mismatch');
+      if (contextSwitched && options.mode !== 'initial' && !options.reopenedAfterMismatch) {
+        // Never keep old-instance pages or cursors across host restart; reset and reopen page 1.
+        this.resetV3Caches();
+        this.v3DirInflights.delete(dirKey);
+        if (this.supportsV3Browse && this.v3Runtime === startV3Runtime) {
+          await this.loadV3DirectoryPage(dirPath, {
+            mode: 'initial',
+            signal: options.signal,
+            reopenedAfterMismatch: true,
+          });
+        }
+        return;
+      }
+      if (!this.supportsV3Browse) {
+        return;
+      }
+
+      if (options.signal?.aborted) {
+        if (options.mode === 'load_more' && prev) {
+          this.v3DirStates.set(dirKey, { ...prev, loadingMore: false });
+          for (const subscriber of this.fileSubscribers) {
+            subscriber(this.effectiveFiles);
+          }
+        }
+        return;
+      }
+
+      if (!response) {
+        const message = 'Code Collab directory request timed out.';
+        if (options.mode === 'load_more' && prev) {
+          this.v3DirStates.set(dirKey, { ...prev, loadingMore: false, error: message });
+          for (const subscriber of this.fileSubscribers) {
+            subscriber(this.effectiveFiles);
+          }
+          return;
+        }
+        if (options.mode === 'initial') throw new Error(message);
+        return;
+      }
+
+      if (response.status === 'unchanged') {
+        if (prev) {
+          this.v3DirStates.set(dirKey, {
+            ...prev,
+            revision: response.revision,
+            loadingMore: false,
+            error: undefined,
+          });
+        }
+        return;
+      }
+
+      if (response.status === 'error') {
+        if (response.code === 'permission_denied') {
+          this.resetV3Caches();
+          throw new Error(response.code);
+        }
+        if (response.code === 'stale' && options.mode !== 'initial') {
+          this.v3DirInflights.delete(dirKey);
+          await this.loadV3DirectoryPage(dirPath, { mode: 'initial', signal: options.signal });
+          return;
+        }
+        const message = response.code;
+        if (options.mode === 'load_more' && prev) {
+          this.v3DirStates.set(dirKey, { ...prev, loadingMore: false, error: message });
+          for (const subscriber of this.fileSubscribers) {
+            subscriber(this.effectiveFiles);
+          }
+          return;
+        }
+        if (options.mode === 'initial') throw new Error(message);
+        return;
+      }
+
+      const mapped = response.entries.map((entry: CodeCollabV3DirEntry) =>
+        listDirEntryToSessionFileEntry(dirKey, entry, this.sourceState)
+      );
+      let nextEntries: readonly SessionFileProviderEntry[];
+      if (options.mode === 'load_more' && prev) {
+        const byPath = new Map<string, SessionFileProviderEntry>();
+        for (const item of prev.entries) byPath.set(item.path, item);
+        for (const item of mapped) {
+          if (!byPath.has(item.path)) byPath.set(item.path, item);
+        }
+        nextEntries = [...byPath.values()];
+      } else {
+        nextEntries = mapped;
+      }
+
+      this.v3DirStates.set(dirKey, {
+        dirKey,
+        rootId: response.rootId,
+        revision: response.revision,
+        nextCursor: response.nextCursor,
+        coverage: response.coverage,
+        ...(response.limitedReason === undefined ? {} : { limitedReason: response.limitedReason }),
+        consistency: response.consistency,
+        entries: nextEntries,
+        loadingMore: false,
+      });
+      this.onDemandDirEntries.set(dirKey, nextEntries);
+      this.rebuildEffectiveFiles();
+      for (const subscriber of this.fileSubscribers) {
+        subscriber(this.effectiveFiles);
+      }
+    };
+
+    const promise = run().finally(() => {
+      if (this.v3DirInflights.get(dirKey) === promise) {
+        this.v3DirInflights.delete(dirKey);
+      }
+    });
+    this.v3DirInflights.set(dirKey, promise);
+    await promise;
   }
 
   async checkTextChanged(pathOrFileId: string): Promise<CodeCollabTextChangeCheckResult> {
@@ -828,6 +1517,10 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         reason: 'not_open',
         message: 'Open the file before checking for remote changes.',
       };
+    }
+
+    if (this.supportsV3Files && this.v3Runtime) {
+      return await this.checkV3TextChanged(path, cached);
     }
 
     const response = await this.runtime.refreshText(path, cached.digest);
@@ -876,8 +1569,167 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     const path = this.resolvePath(pathOrFileId);
     const entry = this.findFile(pathOrFileId) ?? textEntry(path, this.sourceState);
     const cached = this.openCache.get(path);
+    if (this.v3UnknownSavePaths.has(path)) {
+      throw new SaveTextTransientError(
+        'Save outcome is unknown after reconnect. Refresh the file to verify disk state before saving again.'
+      );
+    }
     if (!cached) {
       return unavailable(entry, 'metadata-only', 'Open the file before saving it.');
+    }
+    if (cached.v3Version !== undefined || cached.v3Plane !== undefined) {
+      if (cached.v3Plane && this.v3Runtime && cached.v3Plane !== this.v3Runtime.client.getPlane()) {
+        return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+      }
+      if (this.supportsV3Save && this.v3Runtime && cached.v3Version !== undefined) {
+        return await this.saveV3SessionText(path, entry, cached, text);
+      }
+      const startV3 = this.v3Runtime;
+      if (
+        !startV3 ||
+        this.supportsV3Save ||
+        cached.v3HadSave === true ||
+        cached.v3Plane !== 'e2ee' ||
+        startV3.client.getPlane() !== 'e2ee' ||
+        !this.supportsV3Files
+      ) {
+        return unavailable(entry, 'metadata-only', 'Code Collab v3 save is unavailable.');
+      }
+      if (!/^sha256:[0-9a-f]{64}$/u.test(cached.digest)) {
+        return unavailable(entry, 'transient-io', 'Missing verified SHA-256 base digest.');
+      }
+      const startEpoch = startV3.client.getContextEpoch();
+      const target = resolveV3FileTarget(path, startV3.mounts);
+      const startRootId = target.rootId;
+      if (cached.v3RootId !== undefined && cached.v3RootId !== startRootId) {
+        return unavailable(entry, 'transient-io', 'Code Collab root changed.');
+      }
+      const isE2eeLegacyWriteValid = (): boolean =>
+        this.v3Runtime === startV3 &&
+        startV3.client.getPlane() === 'e2ee' &&
+        startV3.client.getContextEpoch() === startEpoch &&
+        startV3.client.hasFeature('files') &&
+        !this.supportsV3Save &&
+        resolveV3FileTarget(path, startV3.mounts).rootId === startRootId;
+
+      if (cached.v3DigestVerified === false) {
+        const verifyRes = await startV3.client.runQuery('files', (ctx) => ({
+          sessionId: this.runtime!.sessionId,
+          rootId: startRootId,
+          hostInstance: ctx.hostInstance,
+          capabilityGeneration: ctx.capabilityGeneration,
+          kind: 'file',
+          path: target.path,
+          knownDigest: cached.digest as CodeCollabV3Sha256Digest,
+          requireDigest: true,
+        }));
+        if (!isE2eeLegacyWriteValid()) {
+          return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+        }
+        if (!verifyRes) {
+          throw new SaveTextTransientError('Unable to verify file digest before saving.');
+        }
+        if (verifyRes.status === 'error') {
+          if (verifyRes.code === 'permission_denied') {
+            this.resetV3Caches({ clearOpenContent: true });
+            return unavailable(entry, 'permission-denied', verifyRes.code);
+          }
+          return unavailable(
+            entry,
+            this.v3ErrorCodeToContentReason(verifyRes.code),
+            verifyRes.code
+          );
+        }
+        if ('file' in verifyRes && verifyRes.file.digest !== cached.digest) {
+          const conflictId = crypto.randomUUID();
+          this.conflictCache.set(conflictId, {
+            path,
+            userText: text,
+            ...(verifyRes.file.digest === undefined ? {} : { diskDigest: verifyRes.file.digest }),
+            ...(cached.format === undefined ? {} : { format: cached.format }),
+            v3RootId: startRootId,
+            v3Plane: 'e2ee',
+            v3HadSave: false,
+            v3DiskRef: {
+              handle: verifyRes.file.handle,
+              version: verifyRes.file.version,
+              rawBytes: verifyRes.file.rawBytes,
+              kind: verifyRes.file.kind,
+              ...(verifyRes.file.format === undefined ? {} : { format: verifyRes.file.format }),
+              ...(verifyRes.file.digest === undefined ? {} : { digest: verifyRes.file.digest }),
+              blockBytes: verifyRes.file.blockBytes,
+            },
+            v3DiskVersion: verifyRes.file.version,
+            v3DiskState: 'readable_text',
+            v3Reason: 'digest_mismatch',
+          });
+          throw new SaveTextConflictError('digest_mismatch', conflictId);
+        }
+      }
+
+      if (!isE2eeLegacyWriteValid()) {
+        return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+      }
+      const payload = await encodeTextPayload(text);
+      if (!isE2eeLegacyWriteValid()) {
+        return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+      }
+      const response = await this.runtime.saveText(path, cached.digest, payload, cached.format);
+      if (!isE2eeLegacyWriteValid()) {
+        return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+      }
+      if (!response) {
+        throw new SaveTextTransientError('Code Collab save timed out.');
+      }
+      if (isCodeCollabV2Error(response)) {
+        if (response.retryable) {
+          throw new SaveTextTransientError(response.message ?? response.code);
+        }
+        if (response.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+        }
+        return codeCollabErrorToOpenResult(entry, response);
+      }
+      if (response.status === 'conflict') {
+        const diskText = response.diskText ? await decodeTextPayload(response.diskText) : undefined;
+        if (!isE2eeLegacyWriteValid()) {
+          return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+        }
+        const conflictId = crypto.randomUUID();
+        this.conflictCache.set(conflictId, {
+          path,
+          userText: text,
+          diskDigest: response.diskDigest,
+          diskText,
+          format: cached.format,
+          v3RootId: startRootId,
+          v3Plane: 'e2ee',
+          v3HadSave: false,
+        });
+        throw new SaveTextConflictError(response.reason, conflictId);
+      }
+      // Clear stale v3Version after legacy save so a future v3-save can never send a pre-save version.
+      const savedEntry: CodeCollabSessionOpenTextCacheEntry = {
+        digest: response.digest,
+        text,
+        rawBytes: payload.rawBytes,
+        format: cached.format,
+        v3Plane: 'e2ee',
+        v3HadSave: false,
+        v3RootId: startRootId,
+        v3DigestVerified: true,
+        ...(cached.cacheKeys === undefined ? {} : { cacheKeys: cached.cacheKeys }),
+      };
+      for (const key of cached.cacheKeys ?? [path]) {
+        this.openCache.set(key, savedEntry);
+      }
+      this.emitText(path, text);
+      this.notifyV3AfterSave();
+      return {
+        status: 'ready',
+        entry,
+        snapshot: { kind: 'text', text, eol: cached.format?.eol },
+      };
     }
     const payload = await encodeTextPayload(text);
     const response = await this.runtime.saveText(path, cached.digest, payload, cached.format);
@@ -918,6 +1770,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       this.openCache.set(key, savedEntry);
     }
     this.emitText(path, text);
+    this.notifyV3AfterSave();
     return {
       status: 'ready',
       entry,
@@ -951,6 +1804,19 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     const conflict = this.conflictCache.get(params.conflictId);
     if (!conflict || !this.runtime) {
       throw new Error('Conflict state is no longer available.');
+    }
+    if (conflict.v3RootId) {
+      const current = this.v3Runtime;
+      if (
+        !current ||
+        !this.supportsV3Files ||
+        current.client.getPlane() !== conflict.v3Plane ||
+        resolveV3FileTarget(conflict.path, current.mounts).rootId !== conflict.v3RootId
+      ) {
+        throw new Error('Code Collab context changed.');
+      }
+      await this.resolveV3SaveConflict(params.conflictId, conflict, params.resolution);
+      return;
     }
     if (params.resolution === 'discard') {
       if (conflict.diskText !== undefined) {
@@ -995,6 +1861,1621 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     this.emitText(conflict.path, conflict.userText);
     this.conflictCache.delete(params.conflictId);
+    this.notifyV3AfterSave();
+  }
+
+  private v3ErrorCodeToContentReason(
+    code: CodeCollabV3ErrorCode | 'decode_error'
+  ): import('@lody/shared').CodeCollabContentUnavailableReason {
+    switch (code) {
+      case 'permission_denied':
+        return 'permission-denied';
+      case 'not_found':
+      case 'file_not_found':
+        return 'deleted';
+      case 'too_large':
+      case 'quota_exceeded':
+        return 'text-too-large';
+      case 'binary_file':
+      case 'unsupported_binary':
+      case 'invalid_utf8':
+      case 'invalid_encoding':
+      case 'unsupported_encoding':
+        return 'unsupported-encoding';
+      case 'turn_unavailable':
+        return 'metadata-only';
+      default:
+        return 'transient-io';
+    }
+  }
+
+  private hasPendingConflictForPath(path: string): boolean {
+    for (const conflict of this.conflictCache.values()) {
+      if (conflict.path === path) return true;
+    }
+    return false;
+  }
+
+  private async openV3SessionFile(
+    path: string,
+    indexed: SessionFileProviderEntry,
+    cached: CodeCollabSessionOpenTextCacheEntry | undefined,
+    signal?: AbortSignal,
+    fullEdit = false
+  ): Promise<SessionFileOpenResult> {
+    const startV3 = this.v3Runtime;
+    const runtime = this.runtime;
+    if (!startV3 || !runtime) {
+      return unavailable(
+        indexed,
+        'metadata-only',
+        this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE
+      );
+    }
+    const startEpoch = startV3.client.getContextEpoch();
+    const knownDigest =
+      cached?.digest && /^sha256:[0-9a-f]{64}$/u.test(cached.digest)
+        ? (cached.digest as CodeCollabV3Sha256Digest)
+        : undefined;
+
+    if (!fullEdit) {
+      const preview = await previewV3File({
+        client: startV3.client,
+        sessionId: runtime.sessionId,
+        filePath: path,
+        mounts: startV3.mounts,
+        ...(knownDigest === undefined ? {} : { knownDigest }),
+        signal,
+      });
+      signal?.throwIfAborted();
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('files')
+      ) {
+        return unavailable(indexed, 'transient-io', 'Code Collab context changed.');
+      }
+      if (!preview) {
+        return unavailable(indexed, 'transient-io', 'Code Collab v3 file request timed out.');
+      }
+      if (preview.status === 'error') {
+        if (preview.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+        }
+        return unavailable(indexed, this.v3ErrorCodeToContentReason(preview.code), preview.code);
+      }
+      if (preview.status === 'unchanged') {
+        // Never adopt a new baseline for a dirty/conflicted or unknown-save draft.
+        if (cached && !this.hasPendingConflictForPath(path) && !this.v3UnknownSavePaths.has(path)) {
+          const updated: CodeCollabSessionOpenTextCacheEntry = {
+            ...cached,
+            v3Version: preview.version,
+          };
+          for (const key of cached.cacheKeys ?? [path]) {
+            this.openCache.set(key, updated);
+          }
+        }
+        return {
+          status: 'ready',
+          entry: indexed,
+          snapshot: {
+            kind: 'text',
+            text: cached?.text ?? '',
+            eol: cached?.format?.eol,
+          },
+        };
+      }
+      if (preview.status === 'paged') {
+        // A truncated/paged preview must never be saved as full text.
+        this.openCache.delete(path);
+        if (preview.file.kind === 'binary') {
+          const budget = binaryPreviewBudget(path);
+          if (budget !== undefined && preview.file.rawBytes <= budget) {
+            const fullBinary = await openV3File({
+              client: startV3.client,
+              sessionId: runtime.sessionId,
+              filePath: path,
+              mounts: startV3.mounts,
+              requireDigest: false,
+              signal,
+            });
+            signal?.throwIfAborted();
+            if (
+              this.v3Runtime !== startV3 ||
+              startV3.client.getContextEpoch() !== startEpoch ||
+              !startV3.client.hasFeature('files')
+            ) {
+              return unavailable(indexed, 'transient-io', 'Code Collab context changed.');
+            }
+            if (fullBinary?.status === 'ok' && fullBinary.file.kind === 'binary') {
+              return {
+                status: 'ready',
+                entry: {
+                  ...indexed,
+                  path,
+                  fileId: path,
+                  kind: 'binary',
+                  sizeBytes: fullBinary.file.rawBytes,
+                  readonly: true,
+                },
+                snapshot: { kind: 'binary', bytes: fullBinary.bytes },
+              };
+            }
+          }
+          return unavailable(indexed, 'blob-too-large', 'Binary preview exceeds budget.');
+        }
+        const source = createV3PagedFileSource({
+          client: startV3.client,
+          sessionId: runtime.sessionId,
+          rootId: preview.rootId,
+          filePath: path,
+          mounts: startV3.mounts,
+          file: preview.file,
+          initialBytes: preview.initialBytes,
+          contextEpoch: preview.contextEpoch,
+        });
+        return {
+          status: 'ready',
+          entry: {
+            ...indexed,
+            path,
+            fileId: path,
+            kind: 'text',
+            sizeBytes: preview.file.rawBytes,
+            readonly: true,
+          },
+          snapshot: { kind: 'paged-text', source },
+        };
+      }
+
+      // preview.status === 'complete'
+      if (preview.file.kind === 'binary') {
+        this.openCache.delete(path);
+        return {
+          status: 'ready',
+          entry: {
+            ...indexed,
+            path,
+            fileId: path,
+            kind: 'binary',
+            sizeBytes: preview.file.rawBytes,
+            readonly: true,
+          },
+          snapshot: { kind: 'binary', bytes: preview.bytes },
+        };
+      }
+
+      const text = preview.text ?? '';
+      const format = preview.file.format;
+      const digest = (preview.file.digest ?? preview.computedDigest) as CodeCollabV2FileDigest;
+      this.v3UnknownSavePaths.delete(path);
+      this.openCache.set(path, {
+        digest,
+        text,
+        rawBytes: preview.file.rawBytes,
+        ...(format === undefined ? {} : { format }),
+        v3Version: preview.file.version,
+        v3RootId: preview.rootId,
+        v3Plane: startV3.client.getPlane(),
+        v3HadSave: this.supportsV3Save,
+        v3DigestVerified: preview.digestVerified,
+      });
+      return {
+        status: 'ready',
+        entry: {
+          ...indexed,
+          path,
+          fileId: path,
+          kind: 'text',
+          sizeBytes: preview.file.rawBytes,
+          ...(format?.eol === undefined ? {} : { textEol: format.eol }),
+          ...(format?.bom === undefined ? {} : { hasBom: format.bom }),
+        },
+        snapshot: {
+          kind: 'text',
+          text,
+          ...(format?.eol === undefined ? {} : { eol: format.eol }),
+        },
+      };
+    }
+
+    // Explicit full-edit open: require verified digest and load full file.
+    const result = await openV3File({
+      client: startV3.client,
+      sessionId: runtime.sessionId,
+      filePath: path,
+      mounts: startV3.mounts,
+      ...(knownDigest === undefined ? {} : { knownDigest }),
+      requireDigest: true,
+      signal,
+    });
+    signal?.throwIfAborted();
+    if (
+      this.v3Runtime !== startV3 ||
+      startV3.client.getContextEpoch() !== startEpoch ||
+      !startV3.client.hasFeature('files')
+    ) {
+      return unavailable(indexed, 'transient-io', 'Code Collab context changed.');
+    }
+    if (!result) {
+      return unavailable(indexed, 'transient-io', 'Code Collab v3 file request timed out.');
+    }
+    if (result.status === 'error') {
+      if (result.code === 'permission_denied') {
+        this.resetV3Caches({ clearOpenContent: true });
+      }
+      return unavailable(indexed, this.v3ErrorCodeToContentReason(result.code), result.code);
+    }
+    if (result.status === 'unchanged') {
+      if (cached && !this.hasPendingConflictForPath(path) && !this.v3UnknownSavePaths.has(path)) {
+        const updated: CodeCollabSessionOpenTextCacheEntry = {
+          ...cached,
+          v3Version: result.version,
+          v3DigestVerified: true,
+        };
+        for (const key of cached.cacheKeys ?? [path]) {
+          this.openCache.set(key, updated);
+        }
+      }
+      return {
+        status: 'ready',
+        entry: indexed,
+        snapshot: {
+          kind: 'text',
+          text: cached?.text ?? '',
+          eol: cached?.format?.eol,
+        },
+      };
+    }
+
+    if (result.file.kind === 'binary') {
+      this.openCache.delete(path);
+      return {
+        status: 'ready',
+        entry: {
+          ...indexed,
+          path,
+          fileId: path,
+          kind: 'binary',
+          sizeBytes: result.file.rawBytes,
+          readonly: true,
+        },
+        snapshot: { kind: 'binary', bytes: result.bytes },
+      };
+    }
+
+    const text = result.text ?? '';
+    const format = result.file.format;
+    const digest = (result.digest ?? result.file.digest) as CodeCollabV2FileDigest;
+    this.v3UnknownSavePaths.delete(path);
+    this.openCache.set(path, {
+      digest,
+      text,
+      rawBytes: result.file.rawBytes,
+      ...(format === undefined ? {} : { format }),
+      v3Version: result.file.version,
+      v3RootId: result.rootId,
+      v3Plane: startV3.client.getPlane(),
+      v3HadSave: this.supportsV3Save,
+      v3DigestVerified: true,
+    });
+    return {
+      status: 'ready',
+      entry: {
+        ...indexed,
+        path,
+        fileId: path,
+        kind: 'text',
+        sizeBytes: result.file.rawBytes,
+        readonly: startV3.client.getPlane() === 'streams',
+        ...(format?.eol === undefined ? {} : { textEol: format.eol }),
+        ...(format?.bom === undefined ? {} : { hasBom: format.bom }),
+      },
+      snapshot: {
+        kind: 'text',
+        text,
+        ...(format?.eol === undefined ? {} : { eol: format.eol }),
+      },
+    };
+  }
+
+  async locateFileLine(
+    pathOrFileId: string,
+    line: number,
+    signal?: AbortSignal
+  ): Promise<V3LocateLineResult> {
+    if (!this.supportsV3Files || !this.v3Runtime || !this.runtime) return null;
+    const path = this.resolvePath(pathOrFileId);
+    return await locateV3FileLine({
+      client: this.v3Runtime.client,
+      sessionId: this.runtime.sessionId,
+      filePath: path,
+      mounts: this.v3Runtime.mounts,
+      line,
+      signal,
+    });
+  }
+
+  private async checkV3TextChanged(
+    path: string,
+    cached: CodeCollabSessionOpenTextCacheEntry
+  ): Promise<CodeCollabTextChangeCheckResult> {
+    const startV3 = this.v3Runtime;
+    const runtime = this.runtime;
+    if (!startV3 || !runtime) {
+      return {
+        status: 'unavailable',
+        path,
+        reason: 'metadata_only',
+        message: this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE,
+      };
+    }
+    if (!/^sha256:[0-9a-f]{64}$/u.test(cached.digest)) {
+      return {
+        status: 'unavailable',
+        path,
+        reason: 'transient_io',
+        message: 'Invalid cached digest.',
+      };
+    }
+    const target = resolveV3FileTarget(path, startV3.mounts);
+    const res = await startV3.client.runQuery('files', (ctx) => ({
+      sessionId: runtime.sessionId,
+      rootId: target.rootId,
+      hostInstance: ctx.hostInstance,
+      capabilityGeneration: ctx.capabilityGeneration,
+      kind: 'file',
+      path: target.path,
+      knownDigest: cached.digest as CodeCollabV3Sha256Digest,
+      requireDigest: true,
+    }));
+    if (!res) {
+      return { status: 'unavailable', path, reason: 'transient_io', message: 'Request timed out.' };
+    }
+    if (res.status === 'error') {
+      if (res.code === 'permission_denied') {
+        this.resetV3Caches({ clearOpenContent: true });
+        return { status: 'unavailable', path, reason: 'permission_denied', message: res.code };
+      }
+      if (res.code === 'not_found' || res.code === 'file_not_found') {
+        return { status: 'changed', path, reason: 'file_not_found', message: res.code };
+      }
+      return { status: 'unavailable', path, reason: 'transient_io', message: res.code };
+    }
+    if (res.status === 'unchanged') {
+      return { status: 'up_to_date', path, digest: cached.digest };
+    }
+    if ('file' in res) {
+      return {
+        status: 'changed',
+        path,
+        ...(res.file.digest === undefined ? {} : { digest: res.file.digest }),
+      };
+    }
+    return { status: 'unavailable', path, reason: 'transient_io' };
+  }
+
+  private async saveV3SessionText(
+    path: string,
+    entry: SessionFileProviderEntry,
+    cached: CodeCollabSessionOpenTextCacheEntry,
+    text: string
+  ): Promise<SessionFileOpenResult> {
+    const startV3 = this.v3Runtime;
+    const runtime = this.runtime;
+    if (!startV3 || !runtime || !cached.v3Version) {
+      return unavailable(entry, 'metadata-only', 'Open the file before saving it.');
+    }
+    if (!/^sha256:[0-9a-f]{64}$/u.test(cached.digest)) {
+      return unavailable(entry, 'transient-io', 'Missing verified SHA-256 base digest.');
+    }
+    if (cached.v3RootId && resolveV3FileTarget(path, startV3.mounts).rootId !== cached.v3RootId) {
+      return unavailable(entry, 'transient-io', 'Code Collab root changed.');
+    }
+    const startEpoch = startV3.client.getContextEpoch();
+    let baseVersion = cached.v3Version;
+    const baseDigest = cached.digest as CodeCollabV3Sha256Digest;
+    if (cached.v3DigestVerified === false) {
+      const target = resolveV3FileTarget(path, startV3.mounts);
+      const verifyRes = await startV3.client.runQuery('files', (ctx) => ({
+        sessionId: runtime.sessionId,
+        rootId: target.rootId,
+        hostInstance: ctx.hostInstance,
+        capabilityGeneration: ctx.capabilityGeneration,
+        kind: 'file',
+        path: target.path,
+        knownDigest: baseDigest,
+        requireDigest: true,
+      }));
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('save')
+      ) {
+        return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+      }
+      if (!verifyRes) {
+        throw new SaveTextTransientError('Unable to verify file digest before saving.');
+      }
+      if (verifyRes.status === 'error') {
+        if (verifyRes.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+          return unavailable(entry, 'permission-denied', verifyRes.code);
+        }
+        return unavailable(entry, this.v3ErrorCodeToContentReason(verifyRes.code), verifyRes.code);
+      }
+      if (verifyRes.status === 'unchanged' && 'version' in verifyRes) {
+        baseVersion = verifyRes.version;
+      } else if ('file' in verifyRes) {
+        if (verifyRes.file.digest !== baseDigest) {
+          const conflictId = crypto.randomUUID();
+          this.conflictCache.set(conflictId, {
+            path,
+            userText: text,
+            ...(verifyRes.file.digest === undefined ? {} : { diskDigest: verifyRes.file.digest }),
+            ...(cached.format === undefined ? {} : { format: cached.format }),
+            v3RootId: target.rootId,
+            v3Plane: startV3.client.getPlane(),
+            v3HadSave: true,
+            v3DiskRef: {
+              handle: verifyRes.file.handle,
+              version: verifyRes.file.version,
+              rawBytes: verifyRes.file.rawBytes,
+              kind: verifyRes.file.kind,
+              ...(verifyRes.file.format === undefined ? {} : { format: verifyRes.file.format }),
+              ...(verifyRes.file.digest === undefined ? {} : { digest: verifyRes.file.digest }),
+              blockBytes: verifyRes.file.blockBytes,
+            },
+            v3DiskVersion: verifyRes.file.version,
+            v3DiskState: 'readable_text',
+            v3Reason: 'digest_mismatch',
+          });
+          throw new SaveTextConflictError('digest_mismatch', conflictId);
+        }
+        baseVersion = verifyRes.file.version;
+      }
+    }
+    const format: CodeCollabV2TextFormat = cached.format ?? { encoding: 'utf8' };
+    const result = await saveV3Text({
+      client: startV3.client,
+      sessionId: runtime.sessionId,
+      filePath: path,
+      mounts: startV3.mounts,
+      baseVersion,
+      baseDigest,
+      text,
+      format,
+    });
+    if (this.v3Runtime !== startV3) {
+      return unavailable(entry, 'transient-io', 'Code Collab context changed.');
+    }
+    if (!result) {
+      throw new SaveTextTransientError('Code Collab v3 save timed out.');
+    }
+    if (result.status === 'conflict') {
+      const target = resolveV3FileTarget(path, startV3.mounts);
+      const conflictId = crypto.randomUUID();
+      this.conflictCache.set(conflictId, {
+        path,
+        userText: text,
+        ...(result.conflict.diskDigest === undefined
+          ? {}
+          : { diskDigest: result.conflict.diskDigest }),
+        format,
+        v3RootId: target.rootId,
+        v3Plane: startV3.client.getPlane(),
+        v3HadSave: true,
+        ...(result.conflict.diskRef === undefined
+          ? {}
+          : { v3DiskRef: result.conflict.diskRef, v3DiskVersion: result.conflict.diskRef.version }),
+        v3DiskState: result.conflict.diskState,
+        v3Reason: result.conflict.reason,
+      });
+      throw new SaveTextConflictError(result.conflict.reason, conflictId);
+    }
+    if (result.status === 'unknown' || result.status === 'content_matches') {
+      this.v3UnknownSavePaths.add(path);
+      throw new SaveTextTransientError(
+        result.status === 'content_matches'
+          ? 'Disk content matches your draft, but the save receipt could not be confirmed. Refresh to verify.'
+          : 'Save outcome is unknown after reconnect. Your draft is preserved; refresh to check disk state.'
+      );
+    }
+    if (result.status === 'error') {
+      if (result.code === 'permission_denied') {
+        this.resetV3Caches({ clearOpenContent: true });
+        return unavailable(entry, 'permission-denied', result.code);
+      }
+      if (
+        result.code === 'busy' ||
+        result.code === 'unavailable' ||
+        result.code === 'upload_expired' ||
+        result.code === 'context_mismatch'
+      ) {
+        throw new SaveTextTransientError(result.code);
+      }
+      return unavailable(entry, this.v3ErrorCodeToContentReason(result.code), result.code);
+    }
+
+    if (result.status !== 'ok') {
+      throw new SaveTextTransientError(`Unexpected save status: ${result.status}`);
+    }
+
+    if (!startV3.client.hasFeature('save')) {
+      return unavailable(entry, 'permission-denied', 'permission_denied');
+    }
+
+    this.v3UnknownSavePaths.delete(path);
+    const savedEntry: CodeCollabSessionOpenTextCacheEntry = {
+      digest: result.receipt.digest,
+      text,
+      rawBytes: result.receipt.rawBytes,
+      format,
+      v3Version: result.receipt.version,
+      v3Plane: startV3.client.getPlane(),
+      v3HadSave: true,
+      v3DigestVerified: true,
+      ...(cached.v3RootId === undefined ? {} : { v3RootId: cached.v3RootId }),
+      ...(cached.cacheKeys === undefined ? {} : { cacheKeys: cached.cacheKeys }),
+    };
+    for (const key of cached.cacheKeys ?? [path]) {
+      this.openCache.set(key, savedEntry);
+    }
+    this.emitText(path, text);
+    this.notifyV3AfterSave();
+    return {
+      status: 'ready',
+      entry,
+      snapshot: { kind: 'text', text, eol: format.eol },
+    };
+  }
+
+  private async resolveV3SaveConflict(
+    conflictId: string,
+    conflict: SaveConflictCacheEntry,
+    resolution: 'override' | 'discard' | 'load_with_conflicts'
+  ): Promise<void> {
+    const startV3 = this.v3Runtime;
+    const runtime = this.runtime;
+    if (!startV3 || !runtime || !conflict.v3RootId) {
+      throw new Error('Conflict state is no longer available.');
+    }
+    const startEpoch = startV3.client.getContextEpoch();
+
+    const loadDiskTextOnDemand = async (): Promise<{
+      readonly text: string;
+      readonly version: string;
+      readonly digest: CodeCollabV3Sha256Digest;
+    }> => {
+      if (conflict.v3DiskRef) {
+        const readRes = await readV3ConflictDiskText({
+          client: startV3.client,
+          sessionId: runtime.sessionId,
+          rootId: conflict.v3RootId!,
+          diskRef: conflict.v3DiskRef,
+          expectedEpoch: startEpoch,
+        });
+        if (
+          this.v3Runtime !== startV3 ||
+          startV3.client.getContextEpoch() !== startEpoch ||
+          !startV3.client.hasFeature('files')
+        ) {
+          throw new Error('Code Collab context changed.');
+        }
+        if (readRes?.status === 'ok') {
+          return { text: readRes.text, version: readRes.version, digest: readRes.digest };
+        }
+        if (readRes?.status === 'error') {
+          if (readRes.code === 'permission_denied') {
+            this.resetV3Caches({ clearOpenContent: true });
+          }
+          throw new Error(`Unable to read disk version: ${readRes.code}`);
+        }
+        // `stale` (disk changed again from B -> C): re-open current file to get verified C.
+      }
+      const reopened = await openV3File({
+        client: startV3.client,
+        sessionId: runtime.sessionId,
+        filePath: conflict.path,
+        mounts: startV3.mounts,
+        requireDigest: true,
+      });
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('files')
+      ) {
+        throw new Error('Code Collab context changed.');
+      }
+      if (!reopened || reopened.status !== 'ok' || reopened.file.kind !== 'text') {
+        throw new Error('Latest disk version is unavailable for comparison.');
+      }
+      return {
+        text: reopened.text ?? '',
+        version: reopened.file.version,
+        digest: (reopened.digest ?? reopened.file.digest)!,
+      };
+    };
+
+    if (resolution === 'discard') {
+      const disk = await loadDiskTextOnDemand();
+      if (this.v3Runtime !== startV3 || startV3.client.getContextEpoch() !== startEpoch) {
+        throw new Error('Code Collab context changed.');
+      }
+      this.v3UnknownSavePaths.delete(conflict.path);
+      this.openCache.set(conflict.path, {
+        digest: disk.digest,
+        text: disk.text,
+        rawBytes: getUtf8ByteLength(disk.text),
+        ...(conflict.format === undefined ? {} : { format: conflict.format }),
+        v3Version: disk.version,
+        v3RootId: conflict.v3RootId,
+        v3Plane: startV3.client.getPlane(),
+        v3HadSave: conflict.v3HadSave === true || this.supportsV3Save,
+        v3DigestVerified: true,
+      });
+      this.emitText(conflict.path, disk.text);
+      this.conflictCache.delete(conflictId);
+      return;
+    }
+
+    if (resolution === 'load_with_conflicts') {
+      const disk = await loadDiskTextOnDemand();
+      if (this.v3Runtime !== startV3 || startV3.client.getContextEpoch() !== startEpoch) {
+        throw new Error('Code Collab context changed.');
+      }
+      const mergedText = buildConflictMarkerText(disk.text, conflict.userText);
+      this.v3UnknownSavePaths.delete(conflict.path);
+      this.openCache.set(conflict.path, {
+        digest: disk.digest,
+        text: mergedText,
+        rawBytes: getUtf8ByteLength(mergedText),
+        ...(conflict.format === undefined ? {} : { format: conflict.format }),
+        v3Version: disk.version,
+        v3RootId: conflict.v3RootId,
+        v3Plane: startV3.client.getPlane(),
+        v3HadSave: conflict.v3HadSave === true || this.supportsV3Save,
+        v3DigestVerified: true,
+      });
+      this.emitText(conflict.path, mergedText);
+      this.conflictCache.delete(conflictId);
+      return;
+    }
+
+    // `override`: use v3 Save when supported; otherwise allow explicit conditional legacy
+    // `save-text` ONLY for negotiated E2EE read-only Files using the confirmed diskDigest.
+    if (!this.supportsV3Save) {
+      if (
+        conflict.v3Plane !== 'e2ee' ||
+        conflict.v3HadSave === true ||
+        startV3.client.getPlane() !== 'e2ee' ||
+        !this.supportsV3Files
+      ) {
+        throw new Error('Code Collab v3 save is not available.');
+      }
+      if (!conflict.diskDigest || !/^sha256:[0-9a-f]{64}$/u.test(conflict.diskDigest)) {
+        throw new Error('Conflict cannot be overridden without a verified disk digest.');
+      }
+      if (resolveV3FileTarget(conflict.path, startV3.mounts).rootId !== conflict.v3RootId) {
+        throw new Error('Code Collab root changed.');
+      }
+      const isOverrideValid = (): boolean =>
+        this.v3Runtime === startV3 &&
+        startV3.client.getPlane() === 'e2ee' &&
+        startV3.client.getContextEpoch() === startEpoch &&
+        startV3.client.hasFeature('files') &&
+        !this.supportsV3Save &&
+        resolveV3FileTarget(conflict.path, startV3.mounts).rootId === conflict.v3RootId;
+
+      if (!isOverrideValid()) {
+        throw new Error('Code Collab context changed.');
+      }
+      const payload = await encodeTextPayload(conflict.userText);
+      if (!isOverrideValid()) {
+        throw new Error('Code Collab context changed.');
+      }
+      const response = await runtime.saveText(
+        conflict.path,
+        conflict.diskDigest,
+        payload,
+        conflict.format
+      );
+      if (!isOverrideValid()) {
+        throw new Error('Code Collab context changed.');
+      }
+      if (!response) {
+        throw new SaveTextTransientError('Conflict override timed out.');
+      }
+      if (isCodeCollabV2Error(response)) {
+        if (response.retryable) {
+          throw new SaveTextTransientError(response.message ?? response.code);
+        }
+        if (response.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+        }
+        throw new Error(response.message ?? response.code);
+      }
+      if (response.status === 'conflict') {
+        const diskText = response.diskText ? await decodeTextPayload(response.diskText) : undefined;
+        if (!isOverrideValid()) {
+          throw new Error('Code Collab context changed.');
+        }
+        const nextConflictId = crypto.randomUUID();
+        this.conflictCache.delete(conflictId);
+        this.conflictCache.set(nextConflictId, {
+          path: conflict.path,
+          userText: conflict.userText,
+          diskDigest: response.diskDigest,
+          diskText,
+          format: conflict.format,
+          v3RootId: conflict.v3RootId,
+          v3Plane: 'e2ee',
+          v3HadSave: false,
+        });
+        throw new SaveTextConflictError(response.reason, nextConflictId);
+      }
+      // Clear stale v3Version after legacy override so future v3-save never sends pre-save version.
+      this.v3UnknownSavePaths.delete(conflict.path);
+      this.openCache.set(conflict.path, {
+        digest: response.digest,
+        text: conflict.userText,
+        rawBytes: payload.rawBytes,
+        ...(conflict.format === undefined ? {} : { format: conflict.format }),
+        v3Plane: 'e2ee',
+        v3HadSave: false,
+        v3RootId: conflict.v3RootId,
+        v3DigestVerified: true,
+      });
+      this.emitText(conflict.path, conflict.userText);
+      this.conflictCache.delete(conflictId);
+      this.notifyV3AfterSave();
+      return;
+    }
+    if (
+      !conflict.v3DiskVersion ||
+      !conflict.diskDigest ||
+      !/^sha256:[0-9a-f]{64}$/u.test(conflict.diskDigest)
+    ) {
+      throw new Error('Conflict cannot be overridden without a verified disk version and digest.');
+    }
+    const format: CodeCollabV2TextFormat = conflict.format ?? { encoding: 'utf8' };
+    const res = await saveV3Text({
+      client: startV3.client,
+      sessionId: runtime.sessionId,
+      filePath: conflict.path,
+      mounts: startV3.mounts,
+      baseVersion: conflict.v3DiskVersion,
+      baseDigest: conflict.diskDigest as CodeCollabV3Sha256Digest,
+      text: conflict.userText,
+      format,
+    });
+    if (this.v3Runtime !== startV3) {
+      throw new Error('Code Collab context changed.');
+    }
+    if (!res) {
+      throw new SaveTextTransientError('Conflict override timed out.');
+    }
+    if (res.status === 'unknown' || res.status === 'content_matches') {
+      this.v3UnknownSavePaths.add(conflict.path);
+      throw new SaveTextTransientError(
+        res.status === 'content_matches'
+          ? 'Disk content matches your draft, but the save receipt could not be confirmed. Refresh to verify.'
+          : 'Save outcome is unknown after reconnect. Refresh to check disk state.'
+      );
+    }
+    if (res.status === 'conflict') {
+      const nextConflictId = crypto.randomUUID();
+      this.conflictCache.delete(conflictId);
+      this.conflictCache.set(nextConflictId, {
+        path: conflict.path,
+        userText: conflict.userText,
+        ...(res.conflict.diskDigest === undefined ? {} : { diskDigest: res.conflict.diskDigest }),
+        format,
+        v3RootId: conflict.v3RootId,
+        v3Plane: startV3.client.getPlane(),
+        v3HadSave: true,
+        ...(res.conflict.diskRef === undefined
+          ? {}
+          : { v3DiskRef: res.conflict.diskRef, v3DiskVersion: res.conflict.diskRef.version }),
+        v3DiskState: res.conflict.diskState,
+        v3Reason: res.conflict.reason,
+      });
+      throw new SaveTextConflictError(res.conflict.reason, nextConflictId);
+    }
+    if (res.status !== 'ok') {
+      throw new Error(`Conflict resolution failed (${res.status}).`);
+    }
+    this.v3UnknownSavePaths.delete(conflict.path);
+    this.openCache.set(conflict.path, {
+      digest: res.receipt.digest,
+      text: conflict.userText,
+      rawBytes: res.receipt.rawBytes,
+      format,
+      v3Version: res.receipt.version,
+      v3Plane: startV3.client.getPlane(),
+      v3HadSave: true,
+      v3RootId: conflict.v3RootId,
+      v3DigestVerified: true,
+    });
+    this.emitText(conflict.path, conflict.userText);
+    this.conflictCache.delete(conflictId);
+    this.notifyV3AfterSave();
+  }
+
+  private v3DiffDetailKey(
+    rootId: CodeCollabV3RootId,
+    comparisonId: string,
+    sourceKey: string,
+    displayPath: string
+  ): string {
+    return JSON.stringify([rootId, comparisonId, sourceKey, displayPath]);
+  }
+
+  private appendPatchSegmentText(existingPatch: string, nextSegmentPatch: string): string {
+    const base = existingPatch.endsWith('\n') ? existingPatch : `${existingPatch}\n`;
+    const lines = nextSegmentPatch.split('\n');
+    let startIdx = 0;
+    if (lines[0]?.startsWith('diff --git ') || lines[0]?.startsWith('--- ')) {
+      while (startIdx < lines.length && !lines[startIdx]!.startsWith('@@ ')) {
+        startIdx += 1;
+      }
+      if (startIdx >= lines.length) startIdx = 0;
+    }
+    return `${base}${lines.slice(startIdx).join('\n')}`;
+  }
+
+  /**
+   * Prefetches diff file descriptors for 1..16 visible viewport paths in one
+   * comparison using `code-collab/v3-diff(comparisonId, paths)` and registers
+   * shared inflight promises synchronously so concurrent `getDiff` calls share
+   * the same batch RPC without double-firing.
+   */
+  async prefetchViewportDiffs(
+    paths: readonly string[],
+    options?: {
+      readonly turnId?: string;
+      readonly scope?: CodeCollabAllChangesScope;
+      readonly allChangesScope?: CodeCollabAllChangesScope;
+      readonly signal?: AbortSignal;
+    }
+  ): Promise<void> {
+    const startV3 = this.v3Runtime;
+    const runtime = this.runtime;
+    if (!this.supportsV3Diff || !startV3 || !runtime || paths.length === 0) return;
+    const startEpoch = startV3.client.getContextEpoch();
+    const resolvedScope = options?.scope ?? options?.allChangesScope;
+    const scopeKey: CodeCollabAllChangesScope = resolvedScope ?? 'branch';
+    const sourceKey =
+      options?.turnId !== undefined ? `turn:${options.turnId}` : `current:${scopeKey}`;
+    const source =
+      options?.turnId !== undefined
+        ? ({ kind: 'turn', turnId: options.turnId } as const)
+        : resolvedScope === undefined
+          ? ({ kind: 'current' } as const)
+          : ({ kind: 'current', scope: resolvedScope } as const);
+
+    const byRoot = new Map<
+      CodeCollabV3RootId,
+      Array<{ displayPath: string; relativePath: string; cacheKey: string }>
+    >();
+    const seenPaths = new Set<string>();
+    for (const rawPath of paths) {
+      const displayPath = this.resolvePath(rawPath);
+      if (seenPaths.has(displayPath)) continue;
+      seenPaths.add(displayPath);
+      const target = resolveV3FileTarget(displayPath, startV3.mounts);
+      const comparisonId =
+        options?.turnId === undefined
+          ? this.v3CurrentDiffStates.get(scopeKey)?.perRoot.get(target.rootId)?.comparisonId
+          : undefined;
+      if (!comparisonId) continue;
+      const cacheKey = this.v3DiffDetailKey(target.rootId, comparisonId, sourceKey, displayPath);
+      if (this.v3DiffDetailCache.has(cacheKey) || this.v3DiffDetailInflights.has(cacheKey)) {
+        continue;
+      }
+      const list = byRoot.get(target.rootId) ?? [];
+      list.push({ displayPath, relativePath: target.path, cacheKey });
+      byRoot.set(target.rootId, list);
+    }
+
+    const rootBatchPromises: Promise<void>[] = [];
+    for (const [rootId, items] of byRoot) {
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('diff')
+      ) {
+        return;
+      }
+      const comparisonId =
+        options?.turnId === undefined
+          ? this.v3CurrentDiffStates.get(scopeKey)?.perRoot.get(rootId)?.comparisonId
+          : undefined;
+      if (!comparisonId) continue;
+
+      const batchPromise = (async () => {
+        const batchRes = await batchOpenV3DiffFiles({
+          client: startV3.client,
+          sessionId: runtime.sessionId,
+          rootId,
+          source,
+          comparisonId,
+          relativePaths: items.map((item) => item.relativePath),
+          signal: options?.signal,
+        });
+        const currentComparisonId =
+          options?.turnId === undefined
+            ? this.v3CurrentDiffStates.get(scopeKey)?.perRoot.get(rootId)?.comparisonId
+            : comparisonId;
+        if (
+          this.v3Runtime !== startV3 ||
+          startV3.client.getContextEpoch() !== startEpoch ||
+          !startV3.client.hasFeature('diff') ||
+          currentComparisonId !== comparisonId ||
+          !batchRes
+        ) {
+          return new Map<
+            string,
+            {
+              readonly comparisonId: string;
+              readonly contextEpoch: number;
+              readonly detail: CodeCollabV3DiffFileDetail;
+              readonly inlinePatchText?: string;
+              readonly inlineSideBytes?: Readonly<{ base?: Uint8Array; head?: Uint8Array }>;
+            }
+          >();
+        }
+        if (batchRes.status === 'error') {
+          if (batchRes.code === 'permission_denied') {
+            this.resetV3Caches({ clearOpenContent: true });
+          }
+          return new Map();
+        }
+        const byCacheKey = new Map<
+          string,
+          {
+            readonly comparisonId: string;
+            readonly contextEpoch: number;
+            readonly detail: CodeCollabV3DiffFileDetail;
+            readonly inlinePatchText?: string;
+            readonly inlineSideBytes?: Readonly<{ base?: Uint8Array; head?: Uint8Array }>;
+          }
+        >();
+        const itemByRel = new Map(items.map((item) => [item.relativePath, item]));
+        for (const entry of batchRes.entries) {
+          const item = itemByRel.get(entry.detail.path);
+          if (!item) continue;
+          const cachedValue = {
+            comparisonId: batchRes.comparisonId,
+            contextEpoch: startEpoch,
+            detail: entry.detail,
+            ...(entry.inlinePatchText === undefined
+              ? {}
+              : { inlinePatchText: entry.inlinePatchText }),
+            ...(entry.inlineSideBytes === undefined
+              ? {}
+              : { inlineSideBytes: entry.inlineSideBytes }),
+          };
+          byCacheKey.set(item.cacheKey, cachedValue);
+          this.v3DiffDetailCache.delete(item.cacheKey);
+          this.v3DiffDetailCache.set(item.cacheKey, cachedValue);
+          while (this.v3DiffDetailCache.size > 128) {
+            const oldest = this.v3DiffDetailCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.v3DiffDetailCache.delete(oldest);
+          }
+        }
+        return byCacheKey;
+      })();
+
+      // Register inflight promises synchronously before awaiting so concurrent getDiff shares this batch.
+      for (const item of items) {
+        const perPathPromise = batchPromise
+          .then((byCacheKey) => byCacheKey.get(item.cacheKey) ?? null)
+          .catch(() => null)
+          .finally(() => {
+            if (this.v3DiffDetailInflights.get(item.cacheKey) === perPathPromise) {
+              this.v3DiffDetailInflights.delete(item.cacheKey);
+            }
+          });
+        this.v3DiffDetailInflights.set(item.cacheKey, perPathPromise);
+      }
+      rootBatchPromises.push(batchPromise.then(() => undefined));
+    }
+
+    await Promise.all(rootBatchPromises);
+  }
+
+  private async getV3Diff(
+    path: string,
+    turnId: string | undefined,
+    scope: CodeCollabAllChangesScope | undefined,
+    signal?: AbortSignal
+  ): Promise<SessionFileDiffResult> {
+    const startV3 = this.v3Runtime;
+    const runtime = this.runtime;
+    if (!startV3 || !runtime) {
+      return {
+        status: 'unavailable',
+        path,
+        reason: 'metadata-only',
+        message: this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE,
+      };
+    }
+    const startEpoch = startV3.client.getContextEpoch();
+    const scopeKey: CodeCollabAllChangesScope = scope ?? 'branch';
+    const sourceKey = turnId !== undefined ? `turn:${turnId}` : `current:${scopeKey}`;
+    const target = resolveV3FileTarget(path, startV3.mounts);
+    const source =
+      turnId !== undefined
+        ? ({ kind: 'turn', turnId } as const)
+        : scope === undefined
+          ? ({ kind: 'current' } as const)
+          : ({ kind: 'current', scope } as const);
+
+    let comparisonId =
+      turnId === undefined
+        ? this.v3CurrentDiffStates.get(scopeKey)?.perRoot.get(target.rootId)?.comparisonId
+        : undefined;
+    let detail: CodeCollabV3DiffFileDetail | undefined;
+    let inlinePatchText: string | undefined;
+    let inlineSideBytes: Readonly<{ base?: Uint8Array; head?: Uint8Array }> | undefined;
+
+    if (comparisonId !== undefined) {
+      const detailCacheKey = this.v3DiffDetailKey(target.rootId, comparisonId, sourceKey, path);
+      let cachedDetail = this.v3DiffDetailCache.get(detailCacheKey);
+      if (cachedDetail) {
+        this.v3DiffDetailCache.delete(detailCacheKey);
+        if (
+          cachedDetail.comparisonId !== comparisonId ||
+          cachedDetail.contextEpoch !== startEpoch
+        ) {
+          cachedDetail = undefined;
+        }
+      }
+      if (!cachedDetail) {
+        const inflight = this.v3DiffDetailInflights.get(detailCacheKey);
+        if (inflight) {
+          const resolved = await inflight;
+          signal?.throwIfAborted();
+          if (
+            resolved &&
+            resolved.comparisonId === comparisonId &&
+            resolved.contextEpoch === startEpoch &&
+            this.v3Runtime === startV3 &&
+            startV3.client.getContextEpoch() === startEpoch
+          ) {
+            this.v3DiffDetailCache.delete(detailCacheKey);
+            cachedDetail = resolved;
+          }
+        }
+      }
+      if (cachedDetail) {
+        comparisonId = cachedDetail.comparisonId;
+        detail = cachedDetail.detail;
+        inlinePatchText = cachedDetail.inlinePatchText;
+        inlineSideBytes = cachedDetail.inlineSideBytes;
+      }
+    }
+
+    if (!detail) {
+      let opened = await openV3DiffFile({
+        client: startV3.client,
+        sessionId: runtime.sessionId,
+        rootId: target.rootId,
+        relativePath: target.path,
+        source,
+        ...(comparisonId === undefined ? {} : { comparisonId }),
+        signal,
+      });
+      if (opened?.status === 'error' && opened.code === 'stale' && comparisonId !== undefined) {
+        opened = await openV3DiffFile({
+          client: startV3.client,
+          sessionId: runtime.sessionId,
+          rootId: target.rootId,
+          relativePath: target.path,
+          source,
+          signal,
+        });
+      }
+      signal?.throwIfAborted();
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('diff')
+      ) {
+        return { status: 'unavailable', path, reason: 'transient-io', message: 'Context changed.' };
+      }
+      if (!opened) {
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          message: 'Diff request timed out.',
+        };
+      }
+      if (opened.status === 'error') {
+        if (opened.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+        }
+        return {
+          status: 'unavailable',
+          path,
+          reason: this.v3ErrorCodeToContentReason(opened.code),
+          message: opened.code,
+        };
+      }
+      comparisonId = opened.comparisonId;
+      detail = opened.detail;
+      inlinePatchText = opened.inlinePatchText;
+      inlineSideBytes = opened.inlineSideBytes;
+    }
+
+    const activeComparisonId = comparisonId!;
+    const activeDetail = detail;
+    const expectedBaseDigest = activeDetail.base?.digest ?? null;
+    const expectedHeadDigest = activeDetail.head?.digest ?? null;
+    const contentKey = JSON.stringify([expectedBaseDigest, expectedHeadDigest]);
+
+    if (activeDetail.status === 'unavailable') {
+      return {
+        status: 'unavailable',
+        path,
+        reason: 'transient-io',
+        message: 'Diff is unavailable.',
+      };
+    }
+    if (activeDetail.status === 'not_changed' || activeDetail.status === 'missing') {
+      return {
+        status: 'unavailable',
+        path,
+        reason: 'metadata-only',
+        message: 'No changed content is available.',
+      };
+    }
+    if (activeDetail.status === 'binary' || activeDetail.status === 'too_large') {
+      const snap: SessionFileSnapshot =
+        activeDetail.status === 'binary'
+          ? { kind: 'binary' }
+          : { kind: 'unavailable', reason: 'text-too-large' };
+      return { status: 'ready', path, oldSnapshot: snap, newSnapshot: snap };
+    }
+
+    const readSideText = async (
+      side: 'base' | 'head',
+      readSignal?: AbortSignal
+    ): Promise<string> => {
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('diff')
+      ) {
+        throw new Error('context_mismatch');
+      }
+      const preloaded = side === 'base' ? inlineSideBytes?.base : inlineSideBytes?.head;
+      if (preloaded) return decodeV3Utf8Strict(preloaded);
+      const descriptor = side === 'base' ? activeDetail.base : activeDetail.head;
+      if (!descriptor) return '';
+      const bytesRes = await readV3DiffDescriptorBytes({
+        client: startV3.client,
+        sessionId: runtime.sessionId,
+        rootId: target.rootId,
+        comparisonId: activeComparisonId,
+        descriptor,
+        expectedEpoch: startEpoch,
+        signal: readSignal ?? signal,
+      });
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('diff')
+      ) {
+        throw new Error('context_mismatch');
+      }
+      if (!bytesRes) throw new Error('Diff read timed out.');
+      if (bytesRes.status === 'error') {
+        if (bytesRes.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+        }
+        throw new Error(bytesRes.code);
+      }
+      return decodeV3Utf8Strict(bytesRes.bytes);
+    };
+
+    const makeLoadDiffFiles = () => async (_diff: unknown, loadSignal?: AbortSignal) => {
+      const [oldContents, newContents] = await Promise.all([
+        readSideText('base', loadSignal),
+        readSideText('head', loadSignal),
+      ]);
+      loadSignal?.throwIfAborted();
+      return {
+        oldFile: {
+          name: path,
+          contents: oldContents,
+          cacheKey: activeDetail.base ? `${activeDetail.base.digest}:${path}` : undefined,
+        },
+        newFile: {
+          name: path,
+          contents: newContents,
+          cacheKey: activeDetail.head ? `${activeDetail.head.digest}:${path}` : undefined,
+        },
+      };
+    };
+
+    const loadFullComparison = async (loadSignal?: AbortSignal): Promise<SessionFileDiffResult> => {
+      try {
+        const [oldSnapshot, newSnapshot] = await Promise.all([
+          activeDetail.base
+            ? readSideText('base', loadSignal).then((text): SessionFileSnapshot => ({
+                kind: 'text',
+                text,
+              }))
+            : Promise.resolve<SessionFileSnapshot>({ kind: 'unavailable', reason: 'deleted' }),
+          activeDetail.head
+            ? readSideText('head', loadSignal).then((text): SessionFileSnapshot => ({
+                kind: 'text',
+                text,
+              }))
+            : Promise.resolve<SessionFileSnapshot>({ kind: 'unavailable', reason: 'deleted' }),
+        ]);
+        return { status: 'ready', path, contentKey, oldSnapshot, newSnapshot };
+      } catch (error) {
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
+
+    // If host explicitly reported patch unavailable / over budget and no inline side bytes exist,
+    // surface the error cleanly instead of silently truncating or auto-fetching giant blobs.
+    if (
+      inlinePatchText === undefined &&
+      (activeDetail.patch?.status === 'unavailable' || activeDetail.patch?.status === 'too_large')
+    ) {
+      if (!inlineSideBytes?.base && !inlineSideBytes?.head) {
+        return {
+          status: 'unavailable',
+          path,
+          reason: activeDetail.patch.status === 'too_large' ? 'text-too-large' : 'transient-io',
+          message:
+            activeDetail.patch.status === 'too_large'
+              ? 'Diff patch exceeds size budget.'
+              : 'Diff patch is unavailable.',
+        };
+      }
+    }
+
+    // Load ONLY segment 0 on first open (verified inlinePatch or segments[0]); never auto-fetch all segments.
+    let patchText = inlinePatchText;
+    const allInitialSegments = activeDetail.patch?.segments ?? [];
+    let remainingSegments: CodeCollabV3DiffPatchSegmentDescriptor[] = [];
+    let firstSegmentContinued = activeDetail.inlinePatch?.segment.continued === true;
+
+    if (patchText !== undefined) {
+      remainingSegments =
+        allInitialSegments[0]?.segmentIndex === 0
+          ? allInitialSegments.slice(1)
+          : allInitialSegments.slice(0);
+    } else if (activeDetail.patch?.status === 'available' && allInitialSegments.length > 0) {
+      const seg0 = allInitialSegments[0]!;
+      const seg0Check = validateV3PatchSegment(seg0, {
+        expectedIndex: 0,
+        expectedPath: activeDetail.path,
+        expectedComparisonId: activeComparisonId,
+      });
+      if (!seg0Check.ok) {
+        return {
+          status: 'unavailable',
+          path,
+          reason: this.v3ErrorCodeToContentReason(seg0Check.code),
+          message: `Invalid diff patch segment 0 (${seg0Check.code}).`,
+        };
+      }
+      const segBytes = await readV3DiffDescriptorBytes({
+        client: startV3.client,
+        sessionId: runtime.sessionId,
+        rootId: target.rootId,
+        comparisonId: activeComparisonId,
+        descriptor: seg0,
+        expectedEpoch: startEpoch,
+        signal,
+      });
+      if (
+        this.v3Runtime !== startV3 ||
+        startV3.client.getContextEpoch() !== startEpoch ||
+        !startV3.client.hasFeature('diff')
+      ) {
+        return { status: 'unavailable', path, reason: 'transient-io', message: 'Context changed.' };
+      }
+      if (!segBytes) {
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          message: 'Diff patch read timed out.',
+        };
+      }
+      if (segBytes.status === 'error') {
+        if (segBytes.code === 'permission_denied') {
+          this.resetV3Caches({ clearOpenContent: true });
+        }
+        return {
+          status: 'unavailable',
+          path,
+          reason: this.v3ErrorCodeToContentReason(segBytes.code),
+          message: segBytes.code,
+        };
+      }
+      patchText = decodeV3Utf8Strict(segBytes.bytes);
+      firstSegmentContinued = seg0.continued === true;
+      remainingSegments = allInitialSegments.slice(1);
+    }
+
+    if (patchText !== undefined) {
+      let combinedPatchText = patchText;
+      let loadedSegments = 1;
+      let nextPatchCursor: string | null = activeDetail.patch?.nextCursor ?? null;
+      let lastContinued = firstSegmentContinued;
+
+      const buildParsedResult = (
+        currentFileDiff: NonNullable<ReturnType<typeof parsePatchFiles>[0]>['files'][number]
+      ): SessionFileDiffResult => {
+        const hasMore = remainingSegments.length > 0 || nextPatchCursor !== null || lastContinued;
+        const loadMore = async (loadSignal?: AbortSignal): Promise<SessionFileDiffResult> => {
+          if (
+            this.v3Runtime !== startV3 ||
+            startV3.client.getContextEpoch() !== startEpoch ||
+            !startV3.client.hasFeature('diff')
+          ) {
+            return {
+              status: 'unavailable',
+              path,
+              reason: 'transient-io',
+              message: 'Diff context changed. Reload to continue.',
+            };
+          }
+          if (remainingSegments.length === 0) {
+            if (nextPatchCursor === null) {
+              return {
+                status: 'unavailable',
+                path,
+                reason: 'transient-io',
+                message: 'Remaining diff patch segments are unavailable.',
+              };
+            }
+            const cursorToFetch = nextPatchCursor;
+            const cont = await openV3DiffFile({
+              client: startV3.client,
+              sessionId: runtime.sessionId,
+              rootId: target.rootId,
+              relativePath: target.path,
+              source,
+              comparisonId: activeComparisonId,
+              cursor: cursorToFetch,
+              inlineBudgetBytes: 0,
+              signal: loadSignal,
+            });
+            loadSignal?.throwIfAborted();
+            if (
+              this.v3Runtime !== startV3 ||
+              startV3.client.getContextEpoch() !== startEpoch ||
+              !startV3.client.hasFeature('diff')
+            ) {
+              return {
+                status: 'unavailable',
+                path,
+                reason: 'transient-io',
+                message: 'Diff context changed. Reload to continue.',
+              };
+            }
+            if (!cont) {
+              return {
+                status: 'unavailable',
+                path,
+                reason: 'transient-io',
+                message: 'Diff continuation timed out.',
+              };
+            }
+            if (cont.status === 'error') {
+              if (cont.code === 'permission_denied') {
+                this.resetV3Caches({ clearOpenContent: true });
+              }
+              return {
+                status: 'unavailable',
+                path,
+                reason: this.v3ErrorCodeToContentReason(cont.code),
+                message: cont.code,
+              };
+            }
+            // Cross-page integrity: never mix comparisonId, path, or base/head versions.
+            if (
+              cont.comparisonId !== activeComparisonId ||
+              cont.detail.path !== activeDetail.path ||
+              (cont.detail.base?.digest ?? null) !== expectedBaseDigest ||
+              (cont.detail.head?.digest ?? null) !== expectedHeadDigest
+            ) {
+              return {
+                status: 'unavailable',
+                path,
+                reason: 'transient-io',
+                message: 'Diff changed across pages. Reload to view updated changes.',
+              };
+            }
+            if (
+              cont.detail.patch?.status !== 'available' ||
+              !cont.detail.patch.segments ||
+              cont.detail.patch.segments.length === 0
+            ) {
+              return {
+                status: 'unavailable',
+                path,
+                reason:
+                  cont.detail.patch?.status === 'too_large' ? 'text-too-large' : 'transient-io',
+                message:
+                  cont.detail.patch?.status === 'too_large'
+                    ? 'Diff continuation exceeds budget.'
+                    : 'Diff continuation is unavailable.',
+              };
+            }
+            const nextCursor = cont.detail.patch.nextCursor ?? null;
+            if (nextCursor === cursorToFetch) {
+              return {
+                status: 'unavailable',
+                path,
+                reason: 'transient-io',
+                message: 'Diff continuation cursor did not advance.',
+              };
+            }
+            remainingSegments = [...cont.detail.patch.segments];
+            nextPatchCursor = nextCursor;
+          }
+
+          const nextSeg = remainingSegments[0]!;
+          const segCheck = validateV3PatchSegment(nextSeg, {
+            expectedIndex: loadedSegments,
+            expectedPath: activeDetail.path,
+            expectedComparisonId: activeComparisonId,
+          });
+          if (!segCheck.ok) {
+            return {
+              status: 'unavailable',
+              path,
+              reason: this.v3ErrorCodeToContentReason(segCheck.code),
+              message: `Invalid diff patch segment ${loadedSegments} (${segCheck.code}).`,
+            };
+          }
+          const segBytes = await readV3DiffDescriptorBytes({
+            client: startV3.client,
+            sessionId: runtime.sessionId,
+            rootId: target.rootId,
+            comparisonId: activeComparisonId,
+            descriptor: nextSeg,
+            expectedEpoch: startEpoch,
+            signal: loadSignal,
+          });
+          loadSignal?.throwIfAborted();
+          if (
+            this.v3Runtime !== startV3 ||
+            startV3.client.getContextEpoch() !== startEpoch ||
+            !startV3.client.hasFeature('diff')
+          ) {
+            return {
+              status: 'unavailable',
+              path,
+              reason: 'transient-io',
+              message: 'Diff context changed. Reload to continue.',
+            };
+          }
+          if (!segBytes) {
+            return {
+              status: 'unavailable',
+              path,
+              reason: 'transient-io',
+              message: 'Diff segment read timed out.',
+            };
+          }
+          if (segBytes.status === 'error') {
+            if (segBytes.code === 'permission_denied') {
+              this.resetV3Caches({ clearOpenContent: true });
+            }
+            return {
+              status: 'unavailable',
+              path,
+              reason: this.v3ErrorCodeToContentReason(segBytes.code),
+              message: segBytes.code,
+            };
+          }
+          remainingSegments.shift();
+          const segText = decodeV3Utf8Strict(segBytes.bytes);
+          combinedPatchText = this.appendPatchSegmentText(combinedPatchText, segText);
+          loadedSegments += 1;
+          lastContinued = nextSeg.continued === true;
+
+          const mergedDiff = parsePatchFiles(
+            combinedPatchText,
+            `${contentKey}:${path}:seg-${loadedSegments}`,
+            true
+          )[0]?.files[0];
+          if (!mergedDiff) {
+            return {
+              status: 'unavailable',
+              path,
+              reason: 'transient-io',
+              message: 'Unable to parse continued diff patch.',
+            };
+          }
+          return buildParsedResult(mergedDiff);
+        };
+
+        return {
+          status: 'ready-parsed',
+          path,
+          contentKey: `${contentKey}:seg-${loadedSegments}`,
+          fileDiff: currentFileDiff,
+          oldTextLength: activeDetail.base?.rawBytes ?? 0,
+          newTextLength: activeDetail.head?.rawBytes ?? 0,
+          loadDiffFiles: makeLoadDiffFiles(),
+          ...(hasMore
+            ? {
+                patchContinuation: {
+                  hasMore: true,
+                  loadedSegments,
+                  loadMore,
+                  loadFullComparison,
+                },
+              }
+            : {}),
+        };
+      };
+
+      const fileDiff = parsePatchFiles(combinedPatchText, `${contentKey}:${path}:seg-1`, true)[0]
+        ?.files[0];
+      if (fileDiff) {
+        return buildParsedResult(fileDiff);
+      }
+    }
+
+    // Fall back to reading base/head sides via v3 diff-read.
+    try {
+      const [oldSnapshot, newSnapshot] = await Promise.all([
+        activeDetail.base
+          ? readSideText('base', signal).then((text): SessionFileSnapshot => ({
+              kind: 'text',
+              text,
+            }))
+          : Promise.resolve<SessionFileSnapshot>({ kind: 'unavailable', reason: 'deleted' }),
+        activeDetail.head
+          ? readSideText('head', signal).then((text): SessionFileSnapshot => ({
+              kind: 'text',
+              text,
+            }))
+          : Promise.resolve<SessionFileSnapshot>({ kind: 'unavailable', reason: 'deleted' }),
+      ]);
+      return {
+        status: 'ready',
+        path,
+        contentKey,
+        oldSnapshot,
+        newSnapshot,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        status: 'unavailable',
+        path,
+        reason: msg === 'permission_denied' ? 'permission-denied' : 'transient-io',
+        message: msg,
+      };
+    }
+  }
+
+  private notifyV3AfterSave(): void {
+    if (!this.supportsV3DiffList || this.changedFileSubscribers.size === 0) return;
+    if (this.v3CurrentDiffStates.size === 0) return;
+    void this.refreshChangedFiles().catch(() => undefined);
   }
 
   async getDiff(
@@ -1014,6 +3495,9 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         reason: 'metadata-only',
         message: this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE,
       };
+    }
+    if (this.supportsV3Diff && this.v3Runtime) {
+      return await this.getV3Diff(path, turnId, options?.allChangesScope, options?.signal);
     }
     if (this.runtime.openDiffManifest && this.runtime.readDiffBlob) {
       let config:
@@ -1326,7 +3810,71 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     };
   }
 
-  async listChangedFiles(): Promise<SessionFileChangedFilesResult> {
+  async listChangedFiles(turnId?: string): Promise<SessionFileChangedFilesResult> {
+    if (turnId !== undefined) {
+      if (this.supportsV3DiffList && this.v3Runtime && this.runtime) {
+        const start = this.v3Runtime;
+        const { sessionId } = this.runtime;
+        const epoch = start.client.getContextEpoch();
+        const isCurrent = () =>
+          this.v3Runtime === start &&
+          this.supportsV3DiffList &&
+          start.client.getContextEpoch() === epoch;
+        const unavailable = { status: 'unavailable', reason: 'transient-io' } as const;
+        const readPage = async (
+          existingRoots?: ReadonlyMap<CodeCollabV3RootId, CodeCollabV3RootDiffSnapshot>,
+          signal?: AbortSignal
+        ): Promise<SessionFileChangedFilesResult> => {
+          signal?.throwIfAborted();
+          if (!isCurrent()) return unavailable;
+          const res = await fetchV3MultiRootDiffPage({
+            client: start.client,
+            sessionId,
+            source: { kind: 'turn', turnId },
+            mounts: start.mounts,
+            mode: existingRoots ? 'load_more' : 'initial',
+            ...(existingRoots ? { existingRoots } : {}),
+            ...(signal ? { signal } : {}),
+          });
+          signal?.throwIfAborted();
+          if (res?.status === 'error') {
+            return {
+              status: 'unavailable',
+              reason:
+                res.code === 'permission_denied'
+                  ? 'permission-denied'
+                  : res.code === 'turn_unavailable'
+                    ? 'metadata-only'
+                    : 'transient-io',
+              message: res.code,
+            };
+          }
+          if (!isCurrent() || res?.status !== 'ok') return unavailable;
+          return {
+            status: 'ready',
+            coverage: res.coverage,
+            files: res.entries.map((entry) => v3DiffEntryToChangeEntry(entry, this.sourceState)),
+            ...(res.hasMore
+              ? { loadMore: (nextSignal?: AbortSignal) => readPage(res.perRoot, nextSignal) }
+              : {}),
+          };
+        };
+        return readPage();
+      }
+      return { status: 'ready', files: [] };
+    }
+    const v3BranchState = this.supportsV3DiffList
+      ? this.v3CurrentDiffStates.get('branch')
+      : undefined;
+    if (v3BranchState) {
+      return {
+        status: 'ready',
+        files: v3BranchState.entries.map((entry) =>
+          v3DiffEntryToChangeEntry(entry, this.sourceState)
+        ),
+      };
+    }
+    if (this.supportsV3DiffList) return { status: 'ready', files: [] };
     if (this.branchChangeFiles) return { status: 'ready', files: this.branchChangeFiles };
     return {
       status: 'ready',
@@ -1353,10 +3901,51 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   }
 
   async refreshChangedFiles(signal?: AbortSignal): Promise<SessionFileChangedFilesResult> {
+    if (this.supportsV3DiffList && this.v3Runtime) {
+      const existing = this.v3CurrentDiffStates.get('branch');
+      const result = await this.readV3CurrentDiff(
+        undefined,
+        existing ? 'revalidate' : 'initial',
+        signal
+      );
+      signal?.throwIfAborted();
+      if (result.status === 'unavailable') return result;
+      return this.listChangedFiles();
+    }
     const result = await this.getAllChangesDiff(undefined, undefined, signal);
     signal?.throwIfAborted();
     if (result.status === 'unavailable') return result;
     return this.listChangedFiles();
+  }
+
+  async loadMoreChangedFiles(signal?: AbortSignal): Promise<SessionFileChangedFilesResult> {
+    if (!this.supportsV3DiffList || !this.v3Runtime) {
+      return this.listChangedFiles();
+    }
+    const result = await this.readV3CurrentDiff(undefined, 'load_more', signal);
+    signal?.throwIfAborted();
+    if (result.status === 'unavailable') return result;
+    return this.listChangedFiles();
+  }
+
+  getChangedFilesPagingState(): SessionFileChangedFilesPagingState | null {
+    return this.getAllChangesPagingState('branch');
+  }
+
+  getAllChangesPagingState(
+    scope?: CodeCollabAllChangesScope
+  ): SessionFileChangedFilesPagingState | null {
+    if (!this.supportsV3DiffList) return null;
+    const state = this.v3CurrentDiffStates.get(scope ?? 'branch');
+    if (!state) return null;
+    return {
+      hasMore: state.hasMore,
+      loadingMore: state.loadingMore,
+      isComplete: state.isComplete,
+      coverage: state.coverage,
+      ...(state.limitedReason === undefined ? {} : { limitedReason: state.limitedReason }),
+      ...(state.error === undefined ? {} : { error: state.error }),
+    };
   }
 
   subscribeChangedFiles(listener: () => void): () => void {
@@ -1404,10 +3993,271 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
   ): Promise<SessionFileAllChangesDiffResult> {
     const branchRequest =
       scope === undefined || scope === 'branch' ? ++this.branchChangesRequest : undefined;
+    if (this.supportsV3DiffList && this.v3Runtime) {
+      const mode = this.v3CurrentDiffStates.has(scope ?? 'branch') ? 'revalidate' : 'initial';
+      return await this.readV3CurrentDiff(scope, mode, signal, branchRequest);
+    }
     const result = await this.readAllChangesDiff(focusPath, scope, signal);
     if (result.status === 'ready' && !signal?.aborted && branchRequest !== undefined)
       this.publishBranchChanges(result.entries, branchRequest);
     return result;
+  }
+
+  async loadMoreAllChangesDiff(
+    scope?: CodeCollabAllChangesScope,
+    signal?: AbortSignal
+  ): Promise<SessionFileAllChangesDiffResult> {
+    if (!this.supportsV3DiffList || !this.v3Runtime) {
+      return await this.getAllChangesDiff(undefined, scope, signal);
+    }
+    const branchRequest =
+      scope === undefined || scope === 'branch' ? ++this.branchChangesRequest : undefined;
+    return await this.readV3CurrentDiff(scope, 'load_more', signal, branchRequest);
+  }
+
+  private async readV3CurrentDiff(
+    scope: CodeCollabAllChangesScope | undefined,
+    mode: 'initial' | 'revalidate' | 'load_more',
+    signal?: AbortSignal,
+    branchRequest?: number,
+    reopenedAfterMismatch = false
+  ): Promise<SessionFileAllChangesDiffResult> {
+    if (!this.runtime || !this.v3Runtime) {
+      return {
+        status: 'unavailable',
+        reason: 'metadata-only',
+        message: this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE,
+      };
+    }
+    const startV3Runtime = this.v3Runtime;
+    const startCtx = startV3Runtime.client.getContext();
+    const startEpoch = startV3Runtime.client.getContextEpoch();
+    if (!startCtx || !startV3Runtime.client.hasFeature('diffList')) {
+      return {
+        status: 'unavailable',
+        reason: 'metadata-only',
+        message: this.message ?? CODE_COLLAB_V2_UNAVAILABLE_MESSAGE,
+      };
+    }
+    const scopeKey: CodeCollabAllChangesScope = scope ?? 'branch';
+    const existingInflight = this.v3DiffInflights.get(scopeKey);
+    if (existingInflight) {
+      // Keep one writer per comparison. A cancelled panel cannot cancel another
+      // panel's read, and a late continuation must never overwrite a refresh.
+      const result = await existingInflight.promise;
+      if (
+        signal?.aborted ||
+        this.v3Runtime !== startV3Runtime ||
+        (result.status === 'unavailable' && result.reason === 'permission-denied') ||
+        (existingInflight.mode === mode && !existingInflight.signal?.aborted)
+      )
+        return result;
+      return await this.readV3CurrentDiff(
+        scope,
+        mode,
+        signal,
+        branchRequest,
+        reopenedAfterMismatch
+      );
+    }
+
+    const run = async (): Promise<SessionFileAllChangesDiffResult> => {
+      const existing = this.v3CurrentDiffStates.get(scopeKey);
+      if (mode === 'load_more' && (!existing || !existing.hasMore)) {
+        return {
+          status: 'ready',
+          base: existing?.base ?? 'diff-store',
+          entries: (existing?.entries ?? []).map(v3DiffEntryToAllChangesEntry),
+          truncated: existing ? !existing.isComplete : false,
+        };
+      }
+      if (mode === 'load_more' && existing) {
+        this.v3CurrentDiffStates.set(scopeKey, {
+          ...existing,
+          loadingMore: true,
+          error: undefined,
+        });
+        if (scopeKey === 'branch') {
+          for (const listener of this.changedFileSubscribers) listener();
+        }
+      }
+
+      const source =
+        scope === undefined
+          ? ({ kind: 'current' } as const)
+          : ({ kind: 'current', scope } as const);
+      const response = await fetchV3MultiRootDiffPage({
+        client: startV3Runtime.client,
+        sessionId: this.runtime!.sessionId,
+        source,
+        mounts: startV3Runtime.mounts,
+        ...(existing ? { existingRoots: existing.perRoot } : {}),
+        mode,
+        signal,
+      });
+
+      if (this.v3Runtime !== startV3Runtime) {
+        return {
+          status: 'unavailable',
+          reason: 'transient-io',
+          message: 'Code Collab diff context changed.',
+        };
+      }
+      const contextSwitched =
+        startEpoch !== startV3Runtime.client.getContextEpoch() ||
+        (response?.status === 'error' && response.code === 'context_mismatch');
+      if (contextSwitched && mode !== 'initial' && !reopenedAfterMismatch) {
+        this.resetV3Caches();
+        this.v3DiffInflights.delete(scopeKey);
+        if (this.supportsV3DiffList && this.v3Runtime === startV3Runtime) {
+          return await this.readV3CurrentDiff(scope, 'initial', signal, branchRequest, true);
+        }
+      }
+      if (!this.supportsV3DiffList) {
+        return {
+          status: 'unavailable',
+          reason: 'transient-io',
+          message: 'Code Collab diff context changed.',
+        };
+      }
+
+      if (signal?.aborted) {
+        if (mode === 'load_more' && existing) {
+          this.v3CurrentDiffStates.set(scopeKey, { ...existing, loadingMore: false });
+        }
+        return {
+          status: 'unavailable',
+          reason: 'transient-io',
+          message: 'Diff request aborted.',
+        };
+      }
+
+      if (!response) {
+        const message = 'Code Collab All Changes diff request timed out.';
+        if (mode === 'load_more' && existing) {
+          this.v3CurrentDiffStates.set(scopeKey, {
+            ...existing,
+            loadingMore: false,
+            error: message,
+          });
+          if (scopeKey === 'branch') {
+            for (const listener of this.changedFileSubscribers) listener();
+          }
+        }
+        return { status: 'unavailable', reason: 'transient-io', message };
+      }
+
+      if (response.status === 'unchanged') {
+        if (existing) {
+          this.v3CurrentDiffStates.set(scopeKey, {
+            ...existing,
+            loadingMore: false,
+            error: undefined,
+          });
+        }
+        return {
+          status: 'ready',
+          base: existing?.base ?? 'diff-store',
+          entries: (existing?.entries ?? []).map(v3DiffEntryToAllChangesEntry),
+          truncated: existing ? !existing.isComplete : false,
+        };
+      }
+
+      if (response.status === 'error') {
+        if (response.code === 'stale' && mode === 'load_more') {
+          this.v3DiffInflights.delete(scopeKey);
+          return await this.readV3CurrentDiff(scope, 'initial', signal, branchRequest);
+        }
+        if (response.code === 'permission_denied') {
+          this.resetV3Caches();
+        } else if (mode === 'load_more' && existing) {
+          this.v3CurrentDiffStates.set(scopeKey, {
+            ...existing,
+            loadingMore: false,
+            error: response.code,
+          });
+          if (scopeKey === 'branch') {
+            for (const listener of this.changedFileSubscribers) listener();
+          }
+        }
+        return {
+          status: 'unavailable',
+          reason:
+            response.code === 'permission_denied'
+              ? 'permission-denied'
+              : response.code === 'unavailable' && scope === 'uncommitted'
+                ? 'metadata-only'
+                : 'transient-io',
+          message: response.code,
+        };
+      }
+
+      const nextState: V3DiffScopeState = {
+        perRoot: response.perRoot,
+        entries: response.entries,
+        ...(response.base === undefined ? {} : { base: response.base }),
+        hasMore: response.hasMore,
+        isComplete: response.isComplete,
+        coverage: response.coverage,
+        ...(response.limitedReason === undefined ? {} : { limitedReason: response.limitedReason }),
+        hasPartialRootFailure: response.hasPartialRootFailure,
+        loadingMore: false,
+      };
+      this.v3CurrentDiffStates.set(scopeKey, nextState);
+
+      const mappedEntries = nextState.entries.map(v3DiffEntryToAllChangesEntry);
+      if (scopeKey === 'branch') {
+        const signature = JSON.stringify([
+          nextState.isComplete,
+          nextState.hasMore,
+          nextState.coverage,
+          nextState.entries.map((entry) => [
+            entry.path,
+            entry.status,
+            entry.add,
+            entry.del,
+            entry.comparisonId,
+            entry.version,
+          ]),
+        ]);
+        const activeBranchRequest = branchRequest ?? ++this.branchChangesRequest;
+        if (nextState.isComplete) {
+          const previousBranchFiles = this.branchChangeFiles;
+          this.publishBranchChanges(mappedEntries, activeBranchRequest);
+          // Same add/del counts can still carry a different version or comparisonId.
+          if (
+            this.v3BranchSignature !== signature &&
+            JSON.stringify(previousBranchFiles) === JSON.stringify(this.branchChangeFiles)
+          ) {
+            this.v3BranchSignature = signature;
+            for (const listener of this.changedFileSubscribers) listener();
+          } else {
+            this.v3BranchSignature = signature;
+          }
+        } else {
+          this.branchChangeFiles = undefined;
+          if (this.v3BranchSignature !== signature) {
+            this.v3BranchSignature = signature;
+            for (const listener of this.changedFileSubscribers) listener();
+          }
+        }
+      }
+
+      return {
+        status: 'ready',
+        base: nextState.base ?? 'diff-store',
+        entries: mappedEntries,
+        truncated: !nextState.isComplete,
+      };
+    };
+
+    const promise = run().finally(() => {
+      if (this.v3DiffInflights.get(scopeKey)?.promise === promise) {
+        this.v3DiffInflights.delete(scopeKey);
+      }
+    });
+    this.v3DiffInflights.set(scopeKey, { promise, mode, signal });
+    return await promise;
   }
 
   private async readAllChangesDiff(

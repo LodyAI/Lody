@@ -5,6 +5,8 @@ Translation: current
 
 [中文](2026-11-05-code-collab-file-index-budget.zh.md)
 
+On 2026-12-18 both daemons [stopped writing index rooms](../architecture/2026-10-31-remote-diff-transport.md). Publication below describes older releases. In-memory snapshots retain the size limits.
+
 ## Abstract
 
 A Nightly CLI kept its main thread at about 100% CPU and the local Supervisor
@@ -144,9 +146,10 @@ length are inferred, not observed.
   directories from a recursive non-Git scan. `code-collab-v2-service.test.ts` tests that
   ignored-only watcher batches skip the rescan. `workspace-watch-coordinator.test.ts`
   tests the root-relative event paths.
-- `apps/cli/src/lib/code-collab/code-collab-flock-publish.test.ts` replaces a 4,000-row
-  legacy index of long, multi-byte, escaped paths in real Flock. Every exported
-  commit stays at or under 102,400 bytes, and the result equals the bounded state.
+- The former writer test replaced 4,000 legacy rows in real Flock within
+  102,400 bytes per export. It retired with the writer. The current
+  `apps/cli/tests/message-handler-file-preview.test.ts` covers saves and
+  statistics without opening FI or FIS.
 - `packages/shared/tests/code-collab.test.ts` tests deletion semantics, priority
   order, and the byte budget.
 - Not verified: packaged-Electron behaviour on the original machine, and remote

@@ -72,16 +72,16 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Code Collab
 
-- `codeCollabDiffBlobs` v1 gates the additive manifest/blob methods and opaque
-  `[path, 'v']` generation siblings. Legacy file rows stay strict and unchanged;
-  content hashes travel only through owner-scoped RPC, never the shared index.
-- Encrypted manifest/blob calls are `session-read` methods without execution claims or
-  write-operation logs, so a Guest with a current read grant may view them; every
-  write-lane Code Collab method stays refused for Guests. Manifest file-read failures, including path
-  containment refusals, are per-file; request authorization and validation still reject
-  the request.
-- File-index generation siblings count toward whole-state row/byte limits and
-  every publication batch budget. Reserve their space before selecting file paths.
+- [Code Collab v3](../../../specs/code-collab-v3.md) requires per-plane negotiation.
+  Keep context local. Gate E2EE reads by capability. Reject remote v3 Save.
+  Cap envelopes at 256 KiB. Only confirmed pre-dispatch incompatibility permits
+  fallback. Reconcile writes by save ID.
+- `codeCollabDiffBlobs` v1 gates manifest/blob RPCs and opaque `[path, 'v']` siblings.
+  Preserve strict legacy rows. Only owner-scoped RPCs carry hashes. Reserve siblings
+  against index row/byte and every publication batch budget before selecting paths.
+- Encrypted manifest/blob reads use `session-read` without execution claims or write logs.
+  Guests need current read grants and cannot write. File failures, including containment,
+  affect individual files. Authorization and validation failures reject the request.
   [Rationale](../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).
 
 ## Workspace MCP / Roles

@@ -22,6 +22,7 @@ impl DaemonRuntime {
             self.cancel_drain_timeout,
         )
         .with_data_dir(self.project_catalog_data_dir.clone())
+        .with_diff_stats(Arc::clone(&self.diff_stats))
         .with_local_e2ee_control(Arc::clone(&self.local_e2ee_control))
         .with_tonbo_hold(Arc::clone(&self.tonbo_hold));
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
@@ -134,7 +135,10 @@ impl DaemonRuntime {
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
         self.workspace_bundle.set_data_dir(data_dir.clone());
+        self.diff_stats.set_data_dir(Some(data_dir.clone()));
         self.project_catalog_data_dir = Some(data_dir.clone());
+        self.code_collab_v3_files
+            .init_save_ledger(self.deps.worktree.code_collab_files(), &data_dir);
         if let Some(runner) = self.loro_runner.take() {
             self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
         }

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CodeCollabV3TrustedRemoteContextSchema } from '@lody/shared/code-collab-v3';
 import {
   decodeExternalList,
   decodeExternalObject,
@@ -304,6 +305,7 @@ const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
     readSharedSessionIds: z.array(z.string()),
+    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.optional().catch(undefined),
     canManage: z.boolean(),
   })
   .passthrough();

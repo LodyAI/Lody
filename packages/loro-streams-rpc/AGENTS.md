@@ -119,13 +119,12 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   business error `data` in a v2 owner-session content-key envelope. The business
   schemas stay unchanged; `ownerSessionId` is transport metadata and child sessions
   use the parent owner key.
-- The CLI server validates the envelope owner against the business `sessionId`'s
-  resolved owner session before dispatching Code Collab handlers; mismatches return
-  `permission_denied` and must not call the file operation.
-- Session-scoped Code Collab RPC methods are not part of this transport. Add v2 work
-  under the ordinary `code-collab/*` machine methods.
-- `file/preview` (File Preview v3) is a Machine RPC method OUTSIDE the `code-collab/`
-  namespace, on purpose: previewing a file must not activate Code Collab on the
-  machine. It reuses the same owner-session content envelope and the same owner
-  verification. Every encrypt/decrypt/error-decode site must go through
-  `isOwnerScopedEncryptedRpcMethod`.
+- Before dispatch, compare the envelope owner with the resolved owner of
+  `sessionId`. Reject mismatches with `permission_denied`.
+- Streams v3 reads require verified targets and device signatures covering
+  requests and reply streams. Owner keys cannot prove identity. Only trusted
+  sources can refresh capabilities. Keep v3-context local.
+  [Read identities](README.md#code-collab-v3-reads) stay workspace-scoped. Sign each request separately.
+- Keep `file/preview` outside `code-collab/` to avoid activating Code Collab.
+  Reuse its envelope and owner checks. Route encryption, decryption and error
+  decoding through `isOwnerScopedEncryptedRpcMethod`.

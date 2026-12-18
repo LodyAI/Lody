@@ -119,32 +119,14 @@ turning a diff read into a write through lazy worker initialization, workdir cre
 
 ### Invalidation without content disclosure
 
-Older readers reject unknown fields in strict file rows, so generations use additive
-`[path, 'v'] -> { g: <random epoch>.<counter> }` siblings. Legacy scans skip these keys.
-Writes compare siblings separately, commit generation-only changes, delete orphan
-siblings with their file row and advance the existing signal after publication.
-Generation siblings count toward the [whole-index and publication budgets](../bug-fix/2026-11-05-code-collab-file-index-budget.md).
-Each changed path reserves a second row and up to 64 encoded token bytes. File rows,
-generation-only changes and orphan sibling cleanup use the same byte-bounded commit
-plan, with flush/sync after each batch. Older oversized tokens are renewed before
-publication rather than exceeding the reservation. This reduces file-index capacity:
-a changed path consumes two physical rows and its generation byte reservation.
-At the 1,000-row ceiling, at most 500 all-changed paths fit before byte/directory
-costs; a synthetic 500-file root that fit before retained 268 paths under 100 KiB.
-Pruned directories remain lazy-expandable; All Changes enumerates its full set via
-the manifest independently of this bounded tree/mention metadata.
-No content hash enters the shared index: a hash would let any index reader confirm
-whether a guessed private file body exists, even without owner-scoped read access.
+As of 2026-12-18 both daemons stop publishing FI and FIS. Earlier FI writers
+used `[path, 'v']` siblings for generations and a separate FIS counter. Keep
+the [legacy index budget](../bug-fix/2026-11-05-code-collab-file-index-budget.md)
+and existing routes until expiry. To avoid ongoing backend traffic on file changes,
+TS keeps opaque generations in memory and supplies them through Diff manifests.
+Disk identity, size, timestamps and base changes invalidate generations, even
+for equal line counts. Restart creates fresh tokens. FI-only clients lose updates.
 
-Private per-path disk identity/size/mtime/ctime and retained non-Git base descriptors
-invalidate a changed path even when its line counts stay equal. HEAD/base ref changes
-invalidate changed paths. On first publication after restart, changed-path generations
-are refreshed once while unchanged file rows remain deduplicated. This deliberately
-revises the proposal's startup-token preservation: without a durable base fingerprint,
-preserving all tokens could miss an offline base move or same-stats edit. It avoids
-adding another durable metadata contract just to eliminate that one metadata refresh.
-
-The shared file-index resource emits generation-only updates to refresh live views.
 An index token does not prove freshness after a host watch expires. Each All Changes
 load therefore revalidates the paged manifest, and a batch descriptor is consumed
 once by its visible file; subsequent opens revalidate metadata while reusing verified
@@ -164,12 +146,9 @@ reader; historical turn summaries still follow retained history. Keeping a separ
 stale sidebar after accepting a complete manifest was rejected because it presents
 two incompatible answers to the same comparison.
 
-Writer diff activity separately renews the existing `init-directory` publication
-workflow, at most once per five minutes (five seconds after failure), to preserve
-its ten-minute watch lifetime. Read-only file and same-member manifest/blob reads skip this action. Activation is observed
-background work and cannot gate content on a failed publisher; the two blob RPCs
-remain pure reads. In-flight activation is shared within the provider runtime;
-owner/root changes retire that runtime. Body RPC permits remain held through raw
+Clients with on-demand queries and Diff manifests skip `init-directory`.
+For older Hosts only a writer's live comparisons renew the watch. Historical
+Turn manifests and read-only clients skip this action. Body RPC permits remain held through raw
 request settlement after cancellation. Only negotiated blob paging is cancellable:
 legacy in-flight results remain usable across scroll pauses, even when capability
 negotiation initially supplied a controller. Optional cache classification does not
@@ -282,8 +261,8 @@ Behavioral evidence lives in:
   The earlier unchanged-store probe restored 400,020 UTF-8 bytes across four chunks
   and checked the full hash, null/empty distinction and GC; it motivated reusing this
   store rather than introducing another snapshot representation.
-- `packages/shared/tests/code-collab.test.ts` and CLI Flock publication tests:
-  legacy rows survive generation-only changes and deletion removes siblings.
+- `packages/shared/tests/code-collab.test.ts` covers legacy rows. CLI
+  `message-handler-file-preview.test.ts` verifies saves and statistics without FI or FIS.
 - `packages/loro-streams-rpc/tests/machine-rpc-server.test.ts` and
   `tests/e2ee-native.test.ts`: measured owner envelopes, wrong-owner refusal and real
   signed read-classified manifest/blob requests with Guest save refusals. These

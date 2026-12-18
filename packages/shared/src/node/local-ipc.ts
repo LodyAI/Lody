@@ -47,9 +47,11 @@ import { z } from 'zod';
 import type { CliRuntimeState } from '../electron-ipc';
 import { CliRuntimeStateSchema } from '../electron-ipc';
 import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   LOCAL_MACHINE_RPC_PATH,
   LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
+  isCodeCollabV3Method,
   type LocalMachineRpcProxyRequest,
   type LocalMachineRpcRequest,
   type LocalMachineRpcResponse,
@@ -496,7 +498,8 @@ function requestJsonOverSocket(
     headers?: Record<string, string>;
     body?: string;
   },
-  timeoutMs: number
+  timeoutMs: number,
+  maxResponseBodyBytes = LOCAL_IPC_MAX_RESPONSE_BODY_BYTES
 ): Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError> {
   return Effect.tryPromise({
     try: () =>
@@ -522,11 +525,11 @@ function requestJsonOverSocket(
               if (settled) return;
               const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
               receivedBytes += buffer.length;
-              if (receivedBytes > LOCAL_IPC_MAX_RESPONSE_BODY_BYTES) {
+              if (receivedBytes > maxResponseBodyBytes) {
                 settleWith(() =>
                   reject(
                     new IpcProtocolError({
-                      message: `Local IPC response exceeded ${LOCAL_IPC_MAX_RESPONSE_BODY_BYTES} bytes`,
+                      message: `Local IPC response exceeded ${maxResponseBodyBytes} bytes`,
                       status: response.statusCode ?? 0,
                     })
                   )
@@ -632,14 +635,29 @@ function getJsonOverSocket(
   );
 }
 
+type PostJsonOptions = {
+  maxRequestBodyBytes?: number;
+  maxResponseBodyBytes?: number;
+};
+
 function postJsonOverSocket(
   socketPath: string,
   requestPath: string,
   body: unknown,
   timeoutMs: number,
-  token?: string
+  token?: string,
+  options?: PostJsonOptions
 ): Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError> {
   const encoded = JSON.stringify(body);
+  const contentLength = Buffer.byteLength(encoded, 'utf8');
+  if (options?.maxRequestBodyBytes !== undefined && contentLength > options.maxRequestBodyBytes) {
+    return Effect.fail(
+      new IpcProtocolError({
+        message: `Local IPC request exceeded ${options.maxRequestBodyBytes} bytes`,
+        status: 0,
+      })
+    );
+  }
   return requestJsonOverSocket(
     socketPath,
     requestPath,
@@ -647,13 +665,14 @@ function postJsonOverSocket(
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'content-length': String(Buffer.byteLength(encoded, 'utf8')),
+        'content-length': String(contentLength),
         [LOCAL_CONTROL_HEADER]: '1',
         ...(token ? { [LOCAL_IPC_TOKEN_HEADER]: token } : {}),
       },
       body: encoded,
     },
-    timeoutMs
+    timeoutMs,
+    options?.maxResponseBodyBytes
   );
 }
 
@@ -1053,10 +1072,24 @@ const parseMachineRpcResponse = parseJsonBody<LocalMachineRpcResponse>(
   (status) => `invalid_response:http_${status}`
 );
 
+const LegacyMachineRpcInvalidRequestResponseSchema = z
+  .object({
+    ok: z.literal(false),
+    error: z.literal('invalid_request'),
+    details: z
+      .object({
+        formErrors: z.tuple([]),
+        fieldErrors: z.object({ method: z.array(z.string().min(1)).min(1) }).strict(),
+      })
+      .strict(),
+  })
+  .strict();
+
 type PostJsonFn = (
   requestPath: string,
   body: unknown,
-  timeoutMs: number
+  timeoutMs: number,
+  options?: PostJsonOptions
 ) => Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError>;
 
 type PostSessionControlFn = (
@@ -1182,17 +1215,59 @@ function makeControlClient(
         ),
         ({ response, payload }) => parseProjectControlResponse(response, payload)
       ),
-    machineRpc: (message, requestOptions) =>
-      Effect.flatMap(
+    machineRpc: (message, requestOptions) => {
+      const v3Method = isCodeCollabV3Method(message.method);
+      const v3Limits: PostJsonOptions | undefined = v3Method
+        ? {
+            maxRequestBodyBytes: CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+            maxResponseBodyBytes: CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+          }
+        : undefined;
+      if (v3Limits) {
+        const encoded = JSON.stringify(message);
+        if (Buffer.byteLength(encoded, 'utf8') > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+          return Effect.fail(
+            new IpcProtocolError({
+              message: `Local IPC request exceeded ${CODE_COLLAB_V3_MAX_MESSAGE_BYTES} bytes`,
+              status: 0,
+            })
+          );
+        }
+      }
+      return Effect.flatMap(
         post(
           LOCAL_MACHINE_RPC_PATH,
           message,
-          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS,
+          v3Limits
         ),
-        ({ response, payload }) => parseMachineRpcResponse(response, payload)
-      ),
-    machineRpcProxy: (message, requestOptions) =>
-      Effect.flatMap(
+        ({ response, payload }) => {
+          if (
+            message.method === 'code-collab/v3-context' &&
+            response.status === 400 &&
+            LegacyMachineRpcInvalidRequestResponseSchema.safeParse(payload).success
+          ) {
+            return Effect.succeed<LocalMachineRpcResponse>({
+              ok: false,
+              code: 'method_unavailable',
+              error: 'invalid_request',
+            });
+          }
+          return parseMachineRpcResponse(response, payload);
+        }
+      );
+    },
+    machineRpcProxy: (message, requestOptions) => {
+      if (isCodeCollabV3Method(message.request.method)) {
+        return Effect.fail(
+          new IpcProtocolError({
+            message: `Local machine RPC proxy does not forward Code Collab v3 method '${message.request.method}'`,
+            status: 501,
+            errorCode: 'method_unavailable',
+          })
+        );
+      }
+      return Effect.flatMap(
         post(
           LOCAL_MACHINE_RPC_PROXY_PATH,
           message,
@@ -1210,7 +1285,8 @@ function makeControlClient(
           }
           return parseMachineRpcResponse(response, payload);
         }
-      ),
+      );
+    },
   };
 }
 
@@ -1374,9 +1450,9 @@ export function makeLocalControlClientSocket(
 ): LocalControlClientService {
   const withSocketPath = makeEndpointRunner(options, 'controlSocketPath');
   return makeControlClient(
-    (requestPath, body, timeoutMs) =>
+    (requestPath, body, timeoutMs, postOptions) =>
       withSocketPath(({ socketPath, token }) =>
-        postJsonOverSocket(socketPath, requestPath, body, timeoutMs, token)
+        postJsonOverSocket(socketPath, requestPath, body, timeoutMs, token, postOptions)
       ),
     (message, requestOptions) =>
       withSocketPath(({ socketPath, token }) =>
