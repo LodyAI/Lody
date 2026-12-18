@@ -69,7 +69,6 @@ import {
 import { LOCAL_PROJECT_CONTROL_PATH } from './local-project-control';
 import {
   getInstallationProfile,
-  getLodyDataDir,
   getLocalDaemonRunDir,
   ensureLocalDaemonRunDir,
 } from './installation-profile';
