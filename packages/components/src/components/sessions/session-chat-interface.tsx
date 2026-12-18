@@ -7991,7 +7991,11 @@ export const SessionChatInterface = memo(
 
     const prBadge =
       canShowGitHubActions && latestPr ? (
-        <PullRequestBadge pr={latestPr} size="md" onOpenTab={prLinkHandler} />
+        <PullRequestBadge
+          pr={effectivePrDisplayStatus ? { ...latestPr, status: effectivePrDisplayStatus } : latestPr}
+          size="md"
+          onOpenTab={prLinkHandler}
+        />
       ) : null;
 
     const localProjectId = useMemo(() => {
