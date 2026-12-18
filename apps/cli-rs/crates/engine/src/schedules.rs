@@ -584,8 +584,8 @@ pub(super) fn parse_ts_registry_row(key_id: &str, val: &Value) -> Option<TsSched
         agent_role_id: trimmed_non_empty_str(obj.get("agentRoleId")).map(str::to_owned),
         agent_role_snapshot: obj
             .get("agentRoleSnapshot")
-            .filter(|v| v.is_object())
-            .cloned(),
+            .and_then(|v| ts_schedule_validation::parse_agent_role_snapshot(v).ok())
+            .map(|s| s.to_json_value()),
         definition_fingerprint: definition_fingerprint.to_string(),
         elevated_permissions: obj
             .get("elevatedPermissions")
@@ -707,7 +707,12 @@ pub(super) fn parse_ts_schedule_doc(
         .and_then(|m| m.get("payload"))
         .filter(|v| !v.is_null());
     let prompt_text = if let Some(payload) = raw_payload {
-        if def_obj.get("mcpServerIds").is_some_and(|v| !v.is_null()) {
+        if def_obj.get("mcpServerIds").is_some_and(|v| !v.is_null())
+            || def_obj
+                .get("agent")
+                .and_then(Value::as_object)
+                .is_some_and(ts_schedule_validation::schedule_agent_has_role)
+        {
             return None;
         }
         if trigger.get("kind").and_then(Value::as_str) != Some("once")
@@ -794,6 +799,37 @@ pub(super) fn parse_ts_schedule_doc(
         updated_at,
         computed_fingerprint,
     })
+}
+
+pub(super) fn ts_required_protocol_version(
+    has_message: bool,
+    has_mcp_servers: bool,
+    has_agent_role: bool,
+) -> i64 {
+    if has_agent_role {
+        5
+    } else if has_mcp_servers {
+        4
+    } else if has_message {
+        3
+    } else {
+        2
+    }
+}
+
+impl ParsedTsScheduleDoc {
+    pub(super) fn required_protocol_version(&self) -> i64 {
+        let has_agent_role = self
+            .definition_obj
+            .get("agent")
+            .and_then(Value::as_object)
+            .is_some_and(ts_schedule_validation::schedule_agent_has_role);
+        ts_required_protocol_version(
+            self.message_payload.is_some(),
+            self.definition_obj.contains_key("mcpServerIds"),
+            has_agent_role,
+        )
+    }
 }
 
 pub(super) fn ts_doc_matches_registry_row(

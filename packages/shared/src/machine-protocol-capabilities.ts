@@ -982,7 +982,7 @@ export function machineSupportsScheduleMcpProtocol(
   );
 }
 
-/** Older strict schedule schemas reject Role fields on `definition.agent`, so Role bindings require v5. */
+/** Older strict schedule schemas reject `definition.agent.agentRole`, so Role bindings require v5. */
 export function machineSupportsScheduleAgentRoleProtocol(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
@@ -991,6 +991,18 @@ export function machineSupportsScheduleAgentRoleProtocol(
     MACHINE_PROTOCOL_CAPABILITIES.schedules,
     SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION
   );
+}
+
+/** Minimum `schedules` protocol version required for a schedule's feature set. */
+export function requiredSchedulesProtocolVersion(features: {
+  hasMessage?: boolean;
+  hasMcpServers?: boolean;
+  hasAgentRole?: boolean;
+}): number {
+  if (features.hasAgentRole) return SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION;
+  if (features.hasMcpServers) return SCHEDULE_MCP_PROTOCOL_VERSION;
+  if (features.hasMessage) return SCHEDULED_MESSAGES_PROTOCOL_VERSION;
+  return SCHEDULES_PROMPT_PROTOCOL_VERSION;
 }
 
 export function machineSupportsAndroidEmulatorProtocol(

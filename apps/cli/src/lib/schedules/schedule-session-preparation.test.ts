@@ -25,7 +25,9 @@ import { turnNotificationAudience } from '../notifications/turn-notification-aud
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildScheduleRegistryRow,
+  extractScheduleAgentRunConfig,
   getSessionRoomId,
+  resolveScheduleRoleBinding,
   ScheduleAgentSchema,
   ScheduleDefinitionSchema,
   type AcpCapabilityCacheEntry,
@@ -261,15 +263,17 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     });
   });
 
-  it('applies frozen Agent Role metadata and promptPrefix when preparing a scheduled turn', async () => {
+  it('applies frozen Agent Role metadata and promptPrefix through the production schedule session-create path', async () => {
     const snapshot = { id: 'role-reviewer', revision: 4, name: 'Reviewer', emoji: '🔍' };
     const stored = ScheduleAgentSchema.parse({
       agentConfigId: 'agent',
       modelId: 'opus',
-      agentRoleId: 'role-reviewer',
-      agentRoleRevision: 4,
-      agentRoleSnapshot: snapshot,
-      rolePromptPrefix: 'Review every diff for regressions.',
+      agentRole: {
+        id: 'role-reviewer',
+        revision: 4,
+        snapshot,
+        promptPrefix: 'Review every diff for regressions.',
+      },
     });
     const agent = await resolveScheduleAgentRunConfig(
       localManager,
@@ -277,29 +281,28 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
       targetMachine.id,
       stored
     );
+    const role = resolveScheduleRoleBinding({ definition: { agent } });
     const prepared = await prepareSessionInput(
       auth,
       workspace,
       localManager,
       'Check nightly build',
-      {
-        ...buildScheduleSessionCreateOptions({
-          sessionId: 'session-role-1' as SessionId,
-          userTurnId: 'turn-role-1',
-          agentConfigId: 'agent',
-          title: 'Nightly review',
-        }),
-        agentRoleId: agent.agentRoleId,
-        agentRoleRevision: agent.agentRoleRevision,
-        agentRoleSnapshot: agent.agentRoleSnapshot,
-        agentRolePromptPrefix: agent.rolePromptPrefix,
-      },
+      buildScheduleSessionCreateOptions({
+        sessionId: 'session-role-1' as SessionId,
+        userTurnId: 'turn-role-1',
+        agentConfigId: 'agent',
+        title: 'Nightly review',
+        role,
+      }),
       {
         ...resolveTurnDispatchConfig({}),
-        ...(agent.modelId ? { modelId: agent.modelId } : {}),
+        ...extractScheduleAgentRunConfig(agent),
         inheritSessionDefaults: false,
       },
-      buildScheduleRunTarget({ targetMachine, agentConfig: config })
+      buildScheduleRunTarget({
+        targetMachine,
+        agentConfig: { ...config, prompt: 'System agent instructions.' },
+      })
     );
 
     expect(prepared.meta.agentRoleId).toBe('role-reviewer');
@@ -307,8 +310,9 @@ describe('Schedule ACP values reach ordinary Session preparation', () => {
     expect(prepared.userTurn.inputConfig?.agentRoleId).toBe('role-reviewer');
     expect(prepared.userTurn.inputConfig?.agentRoleRevision).toBe(4);
     expect(prepared.userTurn.inputConfig?.agentRoleSnapshot).toEqual(snapshot);
-    expect(prepared.userTurn.inputConfig?.prompt).toContain('Review every diff for regressions.');
-    expect(prepared.userTurn.inputConfig?.prompt).toContain('Check nightly build');
+    expect(prepared.userTurn.inputConfig?.prompt).toBe(
+      'System agent instructions.\n\nReview every diff for regressions.\n\nCheck nightly build'
+    );
     expect(prepared.userTurn.items).toEqual([{ type: 'text', text: 'Check nightly build' }]);
   });
 

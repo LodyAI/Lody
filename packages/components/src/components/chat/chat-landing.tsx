@@ -204,17 +204,11 @@ import {
 } from '@/lib/recent-run-configs';
 import {
   buildComposerAgentRoleItems,
-  doesAgentRolePinPermissionMode,
   isComposerAgentRoleApplied,
-  resolvePendingAgentRoleSelection,
+  isPermissionModePinnedByRole,
 } from '@/lib/composer-agent-roles';
-import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
-import {
-  AgentRoleEditorDialog,
-  openAgentRoleEditorForCreate,
-  openAgentRoleEditorForEdit,
-  type AgentRoleEditorState,
-} from '@/components/settings/agent-role-editor-dialog';
+import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
+import { useComposerAgentRoleEditor } from '@/hooks/use-composer-agent-role-editor';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import {
   useAgentRoleAvailability,
@@ -584,7 +578,6 @@ import {
   DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
 import {
   buildMachineAgentQuotaSummaryText,
@@ -2207,10 +2200,6 @@ function WorkspaceChatLanding({
   /* Whether the stored Role has been resolved yet. Until it has, the composer
      has no opinion to persist — see `selectedAgentRoleId` on the defaults hook. */
   const [agentRoleRestored, setAgentRoleRestored] = useState(false);
-  /* The Role editor is a Dialog, so it is hosted OUT here rather than inside the
-     run-config dropdown: a Dialog rendered in menu content unmounts with the
-     menu the moment it opens. */
-  const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
   const { resolve: resolveAgentRoleAvailability } = useAgentRoleAvailability(workspaceAgentRoles);
   useEffect(() => {
     setAgentRoleRestored(false);
@@ -4857,61 +4846,33 @@ function WorkspaceChatLanding({
     handleAgentRoleSelect,
     setPrompt,
   ]);
-  const handleAgentRoleCreate = useCallback(() => {
-    setAgentRoleEditor(
-      openAgentRoleEditorForCreate(
-        buildAgentRoleFormValueFromRunConfig({
-          machineId: selectedAgent?.machineId ?? scopedMachineId,
-          agentConfigId: selectedAgent?.agentId ?? null,
-          modeId: selectedModeId,
-          modelId: modelOptions.length > 0 ? selectedModelId : null,
-          configOptionValues: sanitizeConfigOptionValues(dispatchConfigOptionValues),
-        })
-      )
-    );
-  }, [
-    dispatchConfigOptionValues,
-    modelOptions.length,
-    scopedMachineId,
-    selectedAgent,
-    selectedModeId,
-    selectedModelId,
-  ]);
-  const handleAgentRoleEdit = useCallback(
-    (roleId: AgentRoleId) => {
-      // The item is bound to this machine; edit the catalog row, opened on it.
-      const bound = composerAgentRoleItems.find((entry) => entry.role.id === roleId)?.role;
-      const role = workspaceAgentRoles.find((entry) => entry.id === roleId);
-      if (bound && role) setAgentRoleEditor(openAgentRoleEditorForEdit(role, bound.machineId));
-    },
-    [composerAgentRoleItems, workspaceAgentRoles]
+  const getAgentRoleCreateSeed = useCallback(
+    () => ({
+      machineId: selectedAgent?.machineId ?? scopedMachineId,
+      agentConfigId: selectedAgent?.agentId ?? null,
+      modeId: selectedModeId,
+      modelId: modelOptions.length > 0 ? selectedModelId : null,
+      configOptionValues: sanitizeConfigOptionValues(dispatchConfigOptionValues),
+    }),
+    [
+      dispatchConfigOptionValues,
+      modelOptions.length,
+      scopedMachineId,
+      selectedAgent,
+      selectedModeId,
+      selectedModelId,
+    ]
   );
-  /* Creating a Role from the composer means "use this now", so the new Role is
-     selected as soon as the composer can offer it. Deferred rather than
-     immediate: the write resolves on durability while the catalog snapshot
-     arrives on its own tick, so the Role is not in the list yet at that moment. */
-  const [pendingAgentRoleSelection, setPendingAgentRoleSelection] = useState<AgentRoleId | null>(
-    null
-  );
-  const handleAgentRoleSaved = useCallback((role: AgentRole, { created }: { created: boolean }) => {
-    if (created) setPendingAgentRoleSelection(role.id);
-  }, []);
-  useEffect(() => {
-    if (!pendingAgentRoleSelection) return;
-    const outcome = resolvePendingAgentRoleSelection({
-      roleId: pendingAgentRoleSelection,
-      items: composerAgentRoleItems,
-      isInCatalog: workspaceAgentRoles.some((role) => role.id === pendingAgentRoleSelection),
-    });
-    if (outcome === 'wait') return;
-    setPendingAgentRoleSelection(null);
-    if (outcome === 'select') handleAgentRoleSelect(pendingAgentRoleSelection);
-  }, [
-    composerAgentRoleItems,
-    handleAgentRoleSelect,
-    pendingAgentRoleSelection,
-    workspaceAgentRoles,
-  ]);
+  const {
+    openCreate: handleAgentRoleCreate,
+    openEdit: handleAgentRoleEdit,
+    dialogProps: agentRoleEditorDialogProps,
+  } = useComposerAgentRoleEditor({
+    roles: workspaceAgentRoles,
+    items: composerAgentRoleItems,
+    getCreateSeed: getAgentRoleCreateSeed,
+    onSelect: handleAgentRoleSelect,
+  });
 
   /* Restore the last-used Role once, and only once the catalog can answer.
      Until the workspace document has synced, "not in the list" means "not
@@ -4954,16 +4915,16 @@ function WorkspaceChatLanding({
     storedAgentRoleDraft,
     workspaceId,
   ]);
-  const agentRolePinsPermissionMode = useMemo(() => {
-    if (!activeAgentRole) return false;
-    const { source } = resolvePermissionModeFace({
-      modeOptions,
-      selectedModeId,
-      configOptionSelectors,
-      configOptionValues,
-    });
-    return doesAgentRolePinPermissionMode(activeAgentRole, source);
-  }, [activeAgentRole, configOptionSelectors, configOptionValues, modeOptions, selectedModeId]);
+  const agentRolePinsPermissionMode = useMemo(
+    () =>
+      isPermissionModePinnedByRole(activeAgentRole, {
+        modeOptions,
+        selectedModeId,
+        configOptionSelectors,
+        configOptionValues,
+      }),
+    [activeAgentRole, configOptionSelectors, configOptionValues, modeOptions, selectedModeId]
+  );
 
   /* Recent entries are offered only for agents the menu itself can select: one
      recorded on another machine must not silently move the chat off the
@@ -5350,7 +5311,9 @@ function WorkspaceChatLanding({
     const handleSlashRoleSelect = (roleItem: SlashHubRoleItem) => {
       if (!roleItem.selectable) return undefined;
       const { role, machineId } = roleItem;
-      const isCrossMachine = Boolean(desktopSelectedMachineId && machineId !== desktopSelectedMachineId);
+      const isCrossMachine = Boolean(
+        desktopSelectedMachineId && machineId !== desktopSelectedMachineId
+      );
       if (isCrossMachine) {
         const hadLocalProject =
           (contextType === 'local' && selectedLocalProject != null) ||
@@ -8957,14 +8920,7 @@ function WorkspaceChatLanding({
         onAdded={handleLocalProjectAdded}
         onLocated={handleLocalProjectAdded}
       />
-      <AgentRoleEditorDialog
-        editor={agentRoleEditor}
-        accessibleRoles={workspaceAgentRoles}
-        onChange={setAgentRoleEditor}
-        onClose={() => setAgentRoleEditor(null)}
-        onSaved={handleAgentRoleSaved}
-        source="chat_landing"
-      />
+      <AgentRoleEditorDialog {...agentRoleEditorDialogProps} source="chat_landing" />
     </>
   );
 }

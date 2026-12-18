@@ -854,59 +854,6 @@ describe('proposing a change to an existing schedule', () => {
     expect(shownEmpty.schedule.definition.mcpServerIds).toEqual([]);
   });
 
-  it('gates Agent Role bindings on schedules protocol v5 and persists Role fields on v5 machines', async () => {
-    const h = await fixture();
-    h.targetAvailable();
-    const roleAgent = {
-      agentConfigId: 'agent',
-      modeId: 'plan',
-      agentRoleId: 'role-reviewer',
-      agentRoleRevision: 2,
-      agentRoleSnapshot: { id: 'role-reviewer', revision: 2, name: 'Reviewer', emoji: '🔍' },
-      rolePromptPrefix: 'Review carefully.',
-    };
-
-    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
-    let advertisedSchedulesVersion = 4;
-    h.context.manager.repo.getDocMeta = async (id: string) => {
-      if (id === 'machine-machine') {
-        return {
-          meta: {
-            id: 'machine',
-            ownerUserId: 'owner',
-            protocolCapabilities: { schedules: advertisedSchedulesVersion },
-          },
-        } as never;
-      }
-      return originalGetDocMeta(id);
-    };
-
-    await expect(
-      executeScheduleCommand(h.context, {
-        action: 'create',
-        scheduleId: 'role-needs-v5',
-        requestId: 'req-role-v4',
-        draft: { ...h.draft, agent: roleAgent },
-      })
-    ).rejects.toThrow('Update the target machine CLI to use Agent Roles for schedules');
-
-    advertisedSchedulesVersion = 5;
-    await expect(
-      executeScheduleCommand(h.context, {
-        action: 'create',
-        scheduleId: 'role-v5',
-        requestId: 'req-role-v5',
-        draft: { ...h.draft, agent: roleAgent },
-      })
-    ).resolves.toEqual({ ok: true, scheduleId: 'role-v5' });
-
-    const shown = (await executeScheduleCommand(h.context, {
-      action: 'show',
-      scheduleId: 'role-v5',
-    })) as { schedule: { definition: { agent: typeof roleAgent } } };
-    expect(shown.schedule.definition.agent).toEqual(roleAgent);
-  });
-
   it('allows a human session on a managed cloud daemon to list/propose/propose_edit/pause their own schedules while rejecting non-members, other owners, and E2EE workspaces', async () => {
     const h = await fixture();
     h.context.localOnly = false;

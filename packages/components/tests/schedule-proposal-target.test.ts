@@ -163,10 +163,12 @@ describe('schedule-proposal-target', () => {
           agent: {
             agentConfigId: 'writer',
             modelId: 'sonnet',
-            agentRoleId: 'role-1',
-            agentRoleRevision: 2,
-            agentRoleSnapshot: { id: 'role-1', revision: 2, name: 'Release manager', emoji: '🚀' },
-            rolePromptPrefix: 'Follow release checklist.',
+            agentRole: {
+              id: 'role-1',
+              revision: 2,
+              snapshot: { id: 'role-1', revision: 2, name: 'Release manager', emoji: '🚀' },
+              promptPrefix: 'Follow release checklist.',
+            },
           },
         },
       });
@@ -177,9 +179,11 @@ describe('schedule-proposal-target', () => {
           agent: {
             agentConfigId: 'reviewer',
             modelId: 'haiku',
-            agentRoleId: 'role-1',
-            agentRoleRevision: 2,
-            rolePromptPrefix: 'Follow release checklist.',
+            agentRole: {
+              id: 'role-1',
+              revision: 2,
+              promptPrefix: 'Follow release checklist.',
+            },
           },
         },
       });
@@ -490,7 +494,7 @@ describe('schedule-save-blockers', () => {
         collectScheduleSaveBlockers(
           ready({
             machine: v4Machine,
-            agent: { agentConfigId: 'agent' as never, agentRoleId: 'role-1' },
+            agent: { agentConfigId: 'agent' as never, agentRole: { id: 'role-1' } },
           }),
           t
         )
@@ -499,7 +503,7 @@ describe('schedule-save-blockers', () => {
       expect(
         collectScheduleSaveBlockers(
           ready({
-            agent: { agentConfigId: 'agent' as never, agentRoleId: 'role-1' },
+            agent: { agentConfigId: 'agent' as never, agentRole: { id: 'role-1' } },
           }),
           t
         )

@@ -2690,10 +2690,17 @@ fn ts_schedule_agent_role_requires_v5_persists_summary_and_stays_executable() {
         "agent": {
             "agentConfigId": "agent_codex",
             "modeId": "plan",
-            "agentRoleId": "role_reviewer",
-            "agentRoleRevision": 3,
-            "agentRoleSnapshot": snapshot,
-            "rolePromptPrefix": "Review carefully."
+            "agentRole": {
+                "id": " role_reviewer ",
+                "revision": 3,
+                "snapshot": {
+                    "id": " role_reviewer ",
+                    "revision": 3,
+                    "name": " Reviewer ",
+                    "emoji": "🔍"
+                },
+                "promptPrefix": "Review carefully."
+            }
         },
         "prompt": "Check today's PRs"
     });
@@ -2704,7 +2711,7 @@ fn ts_schedule_agent_role_requires_v5_persists_summary_and_stays_executable() {
         .unwrap_err();
     assert_eq!(err_v4.kind, PortErrorKind::Unavailable);
 
-    // Upgrade target machine to v5 and verify create, list summary, and execution eligibility.
+    // Upgrade target machine to v5 and verify snapshot mismatch is rejected.
     hub.flock_put(
         &ws,
         &meta_room,
@@ -2712,6 +2719,14 @@ fn ts_schedule_agent_role_requires_v5_persists_summary_and_stays_executable() {
         &json!({ "schedules": 5 }),
     )
     .unwrap();
+    let mut mismatched = role_draft.clone();
+    mismatched["agent"]["agentRole"]["snapshot"]["id"] = json!("role_other");
+    let err_mismatch = repo
+        .create_schedule(&ws, &owner, "sched_role_bad", "req_role_bad", &mismatched)
+        .unwrap_err();
+    assert_eq!(err_mismatch.kind, PortErrorKind::InvalidInput);
+
+    // Valid nested agentRole trims id/snapshot fields, persists summary, and stays executable.
     repo.create_schedule(&ws, &owner, "sched_role_1", "req_role_v5", &role_draft)
         .unwrap();
 
@@ -2726,4 +2741,8 @@ fn ts_schedule_agent_role_requires_v5_persists_summary_and_stays_executable() {
     let exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
     assert_eq!(exec.len(), 1);
     assert_eq!(exec[0].record.schedule_id, "sched_role_1");
+    assert_eq!(
+        exec[0].raw_definition["agent"]["agentRole"]["snapshot"]["name"],
+        json!("Reviewer")
+    );
 }

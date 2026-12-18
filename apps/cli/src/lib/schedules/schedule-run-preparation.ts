@@ -12,6 +12,7 @@ import {
   type MachineMeta,
   type McpServerId,
   type ProjectRef,
+  type ScheduleAgentRole,
   type ScheduleDefinition,
   type ScheduleDestination,
   type ScheduledMessage,
@@ -46,6 +47,7 @@ export type ScheduleRunIdentity = {
   agentConfigId: string;
   title: string;
   project?: ProjectRef;
+  role?: ScheduleAgentRole;
 };
 
 export function buildScheduleSessionCreateOptions(
@@ -59,6 +61,16 @@ export function buildScheduleSessionCreateOptions(
     // The Schedule engine has already refreshed workspace meta for this run.
     workspaceMetaPrewriteSatisfied: true,
     ...buildProjectOptions(run.project),
+    ...(run.role
+      ? {
+          agentRoleId: run.role.id,
+          ...(run.role.revision !== undefined ? { agentRoleRevision: run.role.revision } : {}),
+          ...(run.role.snapshot ? { agentRoleSnapshot: run.role.snapshot } : {}),
+          ...(run.role.promptPrefix !== undefined
+            ? { agentRolePromptPrefix: run.role.promptPrefix }
+            : {}),
+        }
+      : {}),
   };
 }
 

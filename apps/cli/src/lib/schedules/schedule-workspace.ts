@@ -3,6 +3,7 @@ import { notificationLabel } from '@lody/shared/notifications';
 import type { RepoRoomSubscription } from 'loro-repo';
 import {
   canonicalScheduleJson,
+  extractScheduleAgentRunConfig,
   getScheduleRegistryFlockDocId,
   getScheduleRoomId,
   getServerNow,
@@ -10,6 +11,7 @@ import {
   isLoroRepoDocDeleted,
   isScheduleImportFenced,
   isWorkspaceServicePrincipalForWorkspace,
+  resolveScheduleRoleBinding,
   ScheduledMessageSchema,
   scheduleDefinitionFingerprint,
   scheduleRegistryKeys,
@@ -238,21 +240,6 @@ export async function createScheduleWorkspace(args: {
         localOnly: args.localOnly,
       });
       const expectedSessionOwnerId = isManagedCloudMachine ? run.definition.ownerId : auth.userId;
-      const roleOptions = run.message
-        ? {
-            agentRoleId: run.message.agentRoleId ?? undefined,
-            agentRoleRevision: run.message.agentRoleRevision,
-            agentRoleSnapshot: run.message.agentRoleSnapshot,
-            agentRolePromptPrefix: run.message.rolePromptPrefix,
-          }
-        : run.definition.agent.agentRoleId
-          ? {
-              agentRoleId: run.definition.agent.agentRoleId,
-              agentRoleRevision: run.definition.agent.agentRoleRevision,
-              agentRoleSnapshot: run.definition.agent.agentRoleSnapshot,
-              agentRolePromptPrefix: run.definition.agent.rolePromptPrefix,
-            }
-          : {};
       let prepared: PreparedSessionInput;
       try {
         prepared = await prepareSessionInput(
@@ -267,16 +254,13 @@ export async function createScheduleWorkspace(args: {
               agentConfigId: agent.agentConfigId,
               title: run.definition.title,
               project: run.definition.project,
+              role: resolveScheduleRoleBinding(run),
             }),
             sessionOwnerUserId: expectedSessionOwnerId,
-            ...roleOptions,
           },
           {
             ...resolveTurnDispatchConfig({}),
-            ...(agent.memory ? { memory: agent.memory } : {}),
-            ...(agent.modeId ? { modeId: agent.modeId } : {}),
-            ...(agent.modelId ? { modelId: agent.modelId } : {}),
-            ...(agent.configOptionValues ? { configOptionValues: agent.configOptionValues } : {}),
+            ...extractScheduleAgentRunConfig(agent),
             inheritSessionDefaults: false,
             mcpServerIds,
           },
