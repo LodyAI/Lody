@@ -272,7 +272,7 @@ function ProviderSetupNotice({
       <NoticeBanner tone="info" title={title}>
         {t(
           'harness.bootstrap.needsSetup',
-          'Adding a key first sets up Lody Agent on {{name}}: it downloads its runtime and checks it on that machine, then the key field opens here.',
+          'Adding a key first sets up Lody Agent on {{name}}: it prepares and checks the built-in runtime on that machine, then the key field opens here.',
           { name: machineName }
         )}
       </NoticeBanner>
@@ -297,7 +297,11 @@ function ProviderSetupNotice({
     case 'preparing-runtime':
       body = runtimeProgress
         ? formatRuntimeProgress(t, runtimeProgress)
-        : t('settings.agent.setup.preparingRuntime', 'Downloading the agent runtime…');
+        : t(
+            'harness.bootstrap.preparingRuntime',
+            'Preparing the built-in Lody Agent runtime on {{name}}…',
+            { name: machineName }
+          );
       break;
     case 'verifying':
       body = t(
@@ -332,7 +336,7 @@ function ProviderSetupNotice({
             : setup.failureCode === 'runtime-install-failed'
               ? t(
                   'harness.bootstrap.runtimeInstallFailedOnMachine',
-                  "The Lody Agent runtime couldn't be downloaded on {{name}}. Check that machine's connection, then try again.",
+                  "The built-in Lody Agent runtime couldn't be prepared on {{name}}. Check or reinstall Lody on that machine, then try again.",
                   { name: machineName }
                 )
               : t(
