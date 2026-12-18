@@ -80,6 +80,12 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
   changes only local state until then); alt text changes through `setNodeImageAlt`, once per save.
   The image toolbar is absolutely placed and never moves the row; a ref never carries bytes, and an image held by
   another machine's daemon store renders a placeholder, never a remote file read.
+- A block copy writes Markdown text, the structured payload and HTML in the `copy` event, with
+  prepared images inline as data URLs and the rest as link lines; an image is never written as an
+  asset URL. Images still preparing are added by one `navigator.clipboard.write` whose
+  `ClipboardItem` is created inside the gesture, and that upgrade stops on skip, focus loss,
+  a hidden page or any later copy, so it never replaces something copied elsewhere. Only an
+  image-only copy adds `image/png` ([contract §5](../../../../../.agents/docs/today-rich-nodes.md)).
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
   CLI/MCP stay single-source.

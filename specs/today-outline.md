@@ -120,6 +120,10 @@ converted into a task in one step.
 - Selection bar (user decision): once the pointer is released, a block selection shows a small bar floating above
   it (below when its top is scrolled out of view) with the to-do step, Convert to task, Move to today (on any other
   day), Copy and Delete. The bar never takes focus, so the selection's keys keep working.
+- Copying blocks also writes rich text that other editors (Feishu, Google Docs, Word, Notion) keep: lists, to-dos,
+  code, tables, links and the images themselves. The text is on the clipboard at once; when images still need
+  preparing, a toast says they are being added and offers "Skip images", and "Copy without images" in the selection
+  menus writes link lines instead. Images never leave as server links. Contract: `.agents/docs/today-rich-nodes.md` §5.
 - A bullet shows a halo under the pointer, marking it as a control. A line with no text, no children and no to-do
   state hides its dot until its row is hovered, edited or selected (user decision).
 - Fold state is stored in the page document and synced with it, and a page opens with its stored folds; but a

@@ -22,9 +22,21 @@ import {
   type TodayDate,
   type TodayImageRef,
 } from '@lody/shared';
-import { prepareTodayImage, seedTodayImage } from '@/components/today/today-image-assets';
+import {
+  prepareTodayImage,
+  resolveTodayImage,
+  seedTodayImage,
+} from '@/components/today/today-image-assets';
+import { Toast } from '@lody/ui';
+import i18n from 'i18next';
+import { toastManager } from '@/lib/toast';
+import { reportTodayCopy } from '@/components/today/today-copy-toast';
+import type { TodayPageStore } from '@/lib/today/today-page-store';
 import { TodayEditorContext } from '@/components/today/editor/today-editor-context';
-import { TodayEditorController } from '@/components/today/editor/today-editor-controller';
+import {
+  TodayEditorController,
+  type TodayCopyStatus,
+} from '@/components/today/editor/today-editor-controller';
 import { TodayDaySection } from '@/components/today/today-day-section';
 import { TodayOutlineSurface } from '@/components/today/today-view';
 import { createTodayPageStoreCache } from '@/providers/today-page-store-cache';
@@ -34,6 +46,9 @@ const TODAY = '2026-11-20' as TodayDate;
 const LINKS_DAY = '2026-11-19' as TodayDate;
 const RICH_DAY = '2026-11-17' as TodayDate;
 const IMAGES_DAY = '2026-11-16' as TodayDate;
+const COPY_DAY = '2026-11-15' as TodayDate;
+/** Image-only nodes under "Gallery" on the copy day: two more than one copy inlines. */
+const COPY_GALLERY = 22;
 const STORY_WORKSPACE = 'ws';
 /** Synthetic pictures: a wide chart, a tall screenshot (collapsed at 480 px), one held elsewhere. */
 const STORY_IMAGES: (TodayImageRef & { hue: number })[] = [
@@ -90,6 +105,19 @@ const PAGES: Record<string, string> = {
   [getTodayDocId(USER, LINKS_DAY)]:
     'Read https://lody.ai/docs before the review, then reply on the thread.\n看这个https://www.notion.so/help/links-and-backlinks，链接样式参考它\n  Talk to watch\n    https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Post to quote\n    https://x.com/jack/status/20',
   [getTodayDocId(USER, IMAGES_DAY)]: 'Screens from the review',
+  [getTodayDocId(USER, COPY_DAY)]: [
+    '- Plan',
+    '  - [ ] Ship copy',
+    '  - [x] Write tests',
+    '',
+    '```ts',
+    'const a = 1 < 2;',
+    '```',
+    '',
+    '| Name | Value |',
+    '| --- | ---: |',
+    '| p95 | 42 ms |',
+  ].join('\n'),
   [getTodayDocId(USER, RICH_DAY)]: [
     '# Deploy notes',
     '',
@@ -153,6 +181,20 @@ function useDemoCache() {
                   }))
                 );
               }
+              if (docId === getTodayDocId(USER, COPY_DAY)) {
+                const { hue: _hue, ...chart } = STORY_IMAGES[0]!;
+                outline.paste({ kind: 'page-end' }, [
+                  { text: 'Latency chart', image: { ...chart, alt: 'p95 week' }, children: [] },
+                  {
+                    text: 'Gallery',
+                    children: Array.from({ length: COPY_GALLERY }, () => ({
+                      text: '',
+                      image: chart,
+                      children: [],
+                    })),
+                  },
+                ]);
+              }
               if (docId === getTodayDocId(USER, RICH_DAY)) {
                 // A link to the first node, as a pasted node link renders; the
                 // day still ends in a code block.
@@ -197,6 +239,8 @@ function DayStream(props: {
   wide?: boolean;
   fullWidth?: boolean;
   placement?: 'page' | 'pinned' | 'pinnedAtWindowEdge';
+  /** Exposes the controller to the copy tests (`window.__todayCopy`). */
+  copyProbe?: boolean;
 }) {
   const cache = useDemoCache();
   const [controller, setController] = useState<TodayEditorController | null>(null);
@@ -224,6 +268,7 @@ function DayStream(props: {
       seedTodayImage(STORY_WORKSPACE, image, prepared.blob);
       return image;
     };
+    if (props.copyProbe) installCopyProbe(created);
     // The pictures exist before any row asks for them.
     let live = true;
     void seedStoryImages().then(() => {
@@ -233,9 +278,10 @@ function DayStream(props: {
       live = false;
       created.dispose();
     };
-  }, [cache]);
+  }, [cache, props.copyProbe]);
   return (
     <TodayEditorContext.Provider value={controller}>
+      {props.copyProbe ? <Toast.Provider manager={toastManager} /> : null}
       <div
         style={{
           maxWidth: props.wide ? undefined : 720,
@@ -296,6 +342,108 @@ export const CodeTablesAndNodeLinks: StoryObj<typeof DayStream> = {
 export const Images: StoryObj<typeof DayStream> = {
   args: { dates: [IMAGES_DAY] },
 };
+
+/**
+ * Copying blocks with images: lists, to-dos, code, a table, a captioned chart
+ * and a gallery of more images than one copy inlines.
+ */
+export const CopyWithImages: StoryObj<typeof DayStream> = {
+  args: { dates: [COPY_DAY], copyProbe: true },
+};
+
+type CopyProbe = {
+  statuses: TodayCopyStatus[];
+  /** Every asynchronous clipboard write and how it ended. */
+  writes: { state: 'pending' | 'ok' | 'error' }[];
+  /** Image reads started for copies. */
+  reads: number;
+  /** The day's nodes: text, to-do, block kind and image asset. */
+  nodes(): { text: string; todo?: string; block?: string; asset?: string }[];
+  /** While set, image reads wait for it (a copy finds its images not ready). */
+  gate: Promise<void> | null;
+  /** Select the nodes with these texts; `''` picks the gallery's images, in order. */
+  select(texts: string[]): void;
+  /** Select every node of the day. */
+  selectAll(): void;
+  controller: TodayEditorController;
+};
+
+declare global {
+  interface Window {
+    __todayCopy?: CopyProbe;
+  }
+}
+
+function installCopyProbe(controller: TodayEditorController) {
+  const stores = new Map<TodayDate, TodayPageStore>();
+  const register = controller.registerDay.bind(controller);
+  controller.registerDay = (date, store) => {
+    stores.set(date, store);
+    return register(date, store);
+  };
+  controller.workspaceId = STORY_WORKSPACE;
+  const probe: CopyProbe = {
+    statuses: [],
+    writes: [],
+    reads: 0,
+    gate: null,
+    controller,
+    nodes() {
+      return stores
+        .get(COPY_DAY)!
+        .outline.getAllNodes()
+        .map((node) => ({
+          text: node.text,
+          ...(node.todo ? { todo: node.todo } : {}),
+          ...(node.block ? { block: node.block.kind } : {}),
+          ...(node.image ? { asset: node.image.assetId } : {}),
+        }));
+    },
+    select(texts) {
+      const store = stores.get(COPY_DAY)!;
+      const nodes = store.outline.getAllNodes();
+      const images = nodes.filter((node) => !node.text && node.image);
+      let image = 0;
+      const ids = texts.map((text) =>
+        text ? nodes.find((node) => node.text === text)!.id : images[image++]!.id
+      );
+      controller.selectBlocks(store, ids);
+    },
+    selectAll() {
+      const store = stores.get(COPY_DAY)!;
+      controller.selectBlocks(
+        store,
+        store.outline.getAllNodes().map((node) => node.id)
+      );
+    },
+  };
+  const clipboard = navigator.clipboard;
+  const write = clipboard.write.bind(clipboard);
+  clipboard.write = (items) => {
+    const entry: CopyProbe['writes'][number] = { state: 'pending' };
+    probe.writes.push(entry);
+    return write(items).then(
+      () => {
+        entry.state = 'ok';
+      },
+      (error: unknown) => {
+        entry.state = 'error';
+        throw error;
+      }
+    );
+  };
+  controller.copyImageSource = async (image) => {
+    probe.reads += 1;
+    while (probe.gate) await probe.gate;
+    const response = await fetch(await resolveTodayImage(controller.imageEnv!, image));
+    return response.blob();
+  };
+  controller.onCopyStatus = (status) => {
+    probe.statuses.push(status);
+    reportTodayCopy(status, i18n.t.bind(i18n), controller);
+  };
+  window.__todayCopy = probe;
+}
 
 export const EmptyToday: StoryObj<typeof DayStream> = {
   args: { dates: ['2026-11-21' as TodayDate] },
