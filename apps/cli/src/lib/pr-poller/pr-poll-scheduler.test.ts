@@ -2299,6 +2299,69 @@ describe('PrPollScheduler', () => {
     expect(calls().some((call) => repoOf(call) === 'owner/low-new')).toBe(true);
   });
 
+  it('does not starve low-lane discovery when steady-state 60s status batches arrive staggered past the 60s scope-gate TTL', async () => {
+    const workspace = new FakeWorkspace('ws-stagger');
+    const drainedState = emptyPrPollerState();
+    drainedState.scopes['managed:scope-1'] = {
+      tokens: 0,
+      updatedAtMs: now,
+    };
+    // 4 low-lane queued-PR repos staggered 15s apart (exact steady-state 4 pts/min load).
+    // Each repo becomes due 60s after its previous success, outliving the 60s gate cache TTL.
+    for (const idx of [1, 2, 3, 4]) {
+      const repo = `owner/stagger-${idx}`;
+      const url = `https://github.com/${repo}/pull/${idx}`;
+      const sessionId = sid(`s-stagger-${idx}`);
+      workspace.metas.set(
+        sessionId,
+        makeMeta({
+          project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
+          branchName: `feat/stagger-${idx}`,
+          lastMessageAt: now - config.activityWindowMs - 60_000,
+          pullRequests: [{ url, status: 'open' }],
+          pullRequestState: { [url]: { s: 's', m: 'q', t: now - 10_000 } },
+        })
+      );
+      const lastSuccessAtMs = now - (5 - idx) * 15_000;
+      drainedState.targets[`ws-stagger|${sessionId}|${repo}|status|${idx}`] = { lastSuccessAtMs };
+      drainedState.targets[`ws-stagger|${sessionId}|${repo}|discovery|feat/stagger-${idx}`] = {
+        lastSuccessAtMs,
+      };
+    }
+    workspace.metas.set(
+      sid('s-stagger-new'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/stagger-new' } as SessionMeta['project'],
+        branchName: 'feat/stagger-new',
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+      })
+    );
+    stateStore = makeStateStore(drainedState);
+    scheduler = makeScheduler();
+
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success' && batch.variables.name?.startsWith('stagger-')) {
+        for (const item of outcome.batch.pullRequests) {
+          item.pr = observation(item.prNumber, {
+            url: `https://github.com/${batch.variables.owner}/${batch.variables.name}/pull/${item.prNumber}`,
+            status: 'open',
+            ciState: 's',
+            mergeState: 'q',
+          });
+        }
+      }
+      return outcome;
+    };
+
+    const repoOf = (call: { batch: PrPollBatchQuery }) =>
+      `${call.batch.variables.owner}/${call.batch.variables.name}`;
+
+    await startWith([workspace]);
+    await advance(5 * 60_000);
+    expect(calls().some((call) => repoOf(call) === 'owner/stagger-new')).toBe(true);
+  });
+
   it('wakes discovery for a long-idle session when local work returns after zero-diff pruning without new chat messages', async () => {
     const workspace = new FakeWorkspace('ws1');
     const idleLastMessageAt = now - config.idleDiscoveryStopAfterMs - 60_000;

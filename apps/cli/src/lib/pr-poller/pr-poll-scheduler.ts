@@ -183,6 +183,13 @@ export class PrPollScheduler {
   /** Consecutive status-batch dispatches keyed by `${credentialScope}|${lane}`. */
   private readonly consecutiveStatusDispatches = new Map<string, number>();
   /**
+   * Last observed `(workspace, repo) → credential scope` retained across wake
+   * intervals (pruned against live targets rather than `SCOPE_MAPPING_TTL_MS`),
+   * used solely for intra-lane status-vs-discovery fairness so low-lane status
+   * targets (>= 60s cadence) cannot evade throttling by outliving the 60s gate TTL.
+   */
+  private readonly lastObservedRepoScopes = new Map<string, string>();
+  /**
    * Last observed `(workspace, repo) → credential scope`, with the observation
    * time. Credentials decide scopes, so this is the only way to know which
    * scope a repo belongs to WITHOUT resolving its credential; it is used as a
@@ -229,6 +236,8 @@ export class PrPollScheduler {
     }
     this.started = false;
     this.clearWake();
+    this.lastObservedRepoScopes.clear();
+    this.consecutiveStatusDispatches.clear();
     for (const workspaceId of Array.from(this.workspaces.keys())) {
       this.unregisterWorkspace(workspaceId);
     }
@@ -791,7 +800,7 @@ export class PrPollScheduler {
         remaining,
         this.consecutiveHighDispatches,
         this.deps.config.lowLaneEveryNBatches,
-        (candidate) => this.batchStatusStreak(candidate, nowMs)
+        (candidate) => this.batchStatusStreak(candidate)
       );
       if (!batch) {
         break;
@@ -927,6 +936,36 @@ export class PrPollScheduler {
         this.deps.stateStore.deleteDiscoveryFingerprint(key);
       }
     }
+    const liveRepoScopeKeys = new Set(
+      targets.map((target) =>
+        this.repoScopeKey(
+          target.workspaceId,
+          target.repoFullName,
+          target.kind === 'status'
+            ? target.status.nativeCredentials
+            : target.discovery.nativeCredentials,
+          target.remoteRepo
+        )
+      )
+    );
+    for (const key of this.lastObservedRepoScopes.keys()) {
+      const workspaceId = key.split('|')[0] ?? '';
+      if (readyWorkspaceIds.has(workspaceId) && !liveRepoScopeKeys.has(key)) {
+        this.lastObservedRepoScopes.delete(key);
+      }
+    }
+    if (this.consecutiveStatusDispatches.size > 0) {
+      const activeScopes = new Set<string>(this.lastObservedRepoScopes.values());
+      for (const known of this.knownRepoScopes.values()) {
+        activeScopes.add(known.scope);
+      }
+      for (const key of this.consecutiveStatusDispatches.keys()) {
+        const scope = key.slice(0, key.lastIndexOf('|'));
+        if (!activeScopes.has(scope)) {
+          this.consecutiveStatusDispatches.delete(key);
+        }
+      }
+    }
   }
 
   /**
@@ -952,8 +991,8 @@ export class PrPollScheduler {
     return `${scope}|${lane}`;
   }
 
-  private batchStatusStreak(batch: PrPollBatchPlan, nowMs: number): number {
-    const known = this.knownRepoScopes.get(
+  private batchStatusStreak(batch: PrPollBatchPlan): number {
+    const scope = this.lastObservedRepoScopes.get(
       this.repoScopeKey(
         batch.workspaceId,
         batch.repoFullName,
@@ -961,10 +1000,10 @@ export class PrPollScheduler {
         batch.remoteRepo
       )
     );
-    if (!known || nowMs - known.observedAtMs >= SCOPE_MAPPING_TTL_MS) {
+    if (!scope) {
       return 0;
     }
-    return this.consecutiveStatusDispatches.get(this.statusStreakKey(known.scope, batch.lane)) ?? 0;
+    return this.consecutiveStatusDispatches.get(this.statusStreakKey(scope, batch.lane)) ?? 0;
   }
 
   /** Returns whether a provider request was actually dispatched and on which credential scope. */
@@ -1220,18 +1259,17 @@ export class PrPollScheduler {
   }
 
   private rememberRepoScope(batch: PrPollBatchPlan, scope: string, nowMs: number): void {
-    this.knownRepoScopes.set(
-      this.repoScopeKey(
-        batch.workspaceId,
-        batch.repoFullName,
-        batch.nativeCredentials,
-        batch.remoteRepo
-      ),
-      {
-        scope,
-        observedAtMs: nowMs,
-      }
+    const key = this.repoScopeKey(
+      batch.workspaceId,
+      batch.repoFullName,
+      batch.nativeCredentials,
+      batch.remoteRepo
     );
+    this.knownRepoScopes.set(key, {
+      scope,
+      observedAtMs: nowMs,
+    });
+    this.lastObservedRepoScopes.set(key, scope);
   }
 
   private deferGatedBatch(batch: PrPollBatchPlan, nowMs: number, deferredHints: number[]): boolean {
