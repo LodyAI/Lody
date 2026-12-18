@@ -47,6 +47,8 @@ export function createTodayAssetHttpTransport(options: {
   apiBaseUrl: string;
   token: (kind: 'plaintext' | 'encrypted') => Promise<string>;
   fetch?: typeof fetch;
+  /** The XHR class plaintext uploads with progress use; `null` disables it. Defaults to the global. */
+  xhr?: typeof XMLHttpRequest | null;
 }): TodayAssetTransport {
   const run = options.fetch ?? ((input, init) => fetch(input, init));
   const url = (path: string) => `${options.apiBaseUrl.replace(/\/+$/, '')}${path}`;
@@ -60,16 +62,18 @@ export function createTodayAssetHttpTransport(options: {
       throw new TodayAssetError('unavailable', `today_asset_http_${response.status}`);
   };
   return {
-    async upload({ workspaceId, assetId, mime, bytes, signal }) {
+    async upload({ workspaceId, assetId, mime, bytes, signal, onProgress }) {
       const form = new FormData();
       form.set('assetId', assetId);
       form.set('file', new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime }), assetId);
-      const response = await run(url(todayAssetPaths.upload(workspaceId)), {
-        method: 'POST',
-        headers: await authorized('plaintext'),
-        body: form,
-        signal,
-      });
+      const target = url(todayAssetPaths.upload(workspaceId));
+      const headers = await authorized('plaintext');
+      // `fetch` cannot report request-body progress; XHR's upload events can.
+      const XHR = options.xhr === undefined ? globalThis.XMLHttpRequest : options.xhr;
+      const response =
+        onProgress && XHR && !options.fetch
+          ? await sendWithProgress(XHR, target, headers, form, onProgress, signal)
+          : await run(target, { method: 'POST', headers, body: form, signal });
       ensureOk(response);
       const parsed = TodayAssetUploadResponseSchema.safeParse(await response.json());
       if (!parsed.success || parsed.data.asset.assetId !== assetId)
@@ -100,4 +104,48 @@ export function createTodayAssetHttpTransport(options: {
       });
     },
   };
+}
+
+/** A `POST` through XHR that reports body bytes sent, answered as a `Response`. */
+function sendWithProgress(
+  XHR: typeof XMLHttpRequest,
+  target: string,
+  headers: Record<string, string>,
+  body: FormData,
+  onProgress: (sent: number) => void,
+  signal?: AbortSignal
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const request = new XHR();
+    const abort = () => request.abort();
+    const done = () => signal?.removeEventListener('abort', abort);
+    request.open('POST', target);
+    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
+    request.upload.onprogress = (event) => onProgress(event.loaded);
+    request.onload = () => {
+      done();
+      resolve(
+        new Response(request.status === 204 ? null : request.responseText, {
+          status: request.status,
+          headers: {
+            'Content-Type': request.getResponseHeader('Content-Type') ?? 'application/json',
+          },
+        })
+      );
+    };
+    request.onerror = () => {
+      done();
+      reject(new TodayAssetError('unavailable', 'today_asset_network'));
+    };
+    request.onabort = () => {
+      done();
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    signal?.addEventListener('abort', abort, { once: true });
+    request.send(body);
+  });
 }

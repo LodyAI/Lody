@@ -396,7 +396,7 @@ async fn initialize_skills_resources_discover_and_enhanced_lody_help_over_jsonrp
         .expect("skills/get response");
     assert_eq!(skill_get["result"]["skill"]["uri"], "skill://lody/SKILL.md");
 
-    // 4. resources/list returns 23 resources and resources/read reads bundled markdown.
+    // 4. resources/list returns 24 resources and resources/read reads bundled markdown.
     let resources_list = dispatcher
         .dispatch_jsonrpc(
             &ctx,
@@ -409,7 +409,7 @@ async fn initialize_skills_resources_discover_and_enhanced_lody_help_over_jsonrp
             .as_array()
             .unwrap()
             .len(),
-        23
+        24
     );
 
     let resource_read = dispatcher

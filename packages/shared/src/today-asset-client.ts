@@ -28,8 +28,17 @@ export type TodayAssetTarget = { workspaceId: string; assetId: string; signal?: 
 
 /** The cloud routes of §3; `Response` bodies are read by this module. */
 export type TodayAssetTransport = {
-  /** Plaintext workspaces: idempotent per asset id. */
-  upload(args: TodayAssetTarget & { mime: TodayImageMime; bytes: Uint8Array }): Promise<void>;
+  /**
+   * Plaintext workspaces: idempotent per asset id. `onProgress` receives the
+   * request body bytes sent so far, when the transport can observe them.
+   */
+  upload(
+    args: TodayAssetTarget & {
+      mime: TodayImageMime;
+      bytes: Uint8Array;
+      onProgress?: (sent: number) => void;
+    }
+  ): Promise<void>;
   download(args: TodayAssetTarget): Promise<Response>;
   /** Encrypted workspaces: one opaque chunk. */
   putChunk(args: TodayAssetTarget & { index: number; bytes: Uint8Array }): Promise<void>;
@@ -65,13 +74,27 @@ export async function uploadTodayAsset(args: {
   bytes: Uint8Array;
   encrypted: boolean;
   signal?: AbortSignal;
+  /**
+   * Bytes of the image stored so far, out of `bytes.byteLength`: request bytes
+   * for a plaintext upload, whole chunks for an encrypted one.
+   */
+  onProgress?: (sent: number, total: number) => void;
 }): Promise<{ encryption?: string }> {
   assertUploadable(args.assetId, args.mime, args.bytes.byteLength);
   const target = { workspaceId: args.workspaceId, assetId: args.assetId, signal: args.signal };
+  const total = args.bytes.byteLength;
+  const report = args.onProgress;
   if (!args.encrypted) {
-    await args.transport.upload({ ...target, mime: args.mime, bytes: args.bytes });
+    await args.transport.upload({
+      ...target,
+      mime: args.mime,
+      bytes: args.bytes,
+      ...(report ? { onProgress: (sent: number) => report(Math.min(sent, total), total) } : {}),
+    });
+    report?.(total, total);
     return {};
   }
+  let stored = 0;
   const { encryption } = await uploadEncryptedAttachment({
     purpose: 'today-asset',
     workspaceId: args.workspaceId,
@@ -85,6 +108,9 @@ export async function uploadTodayAsset(args: {
     read: async (offset, length) => args.bytes.slice(offset, offset + length),
     upload: async (bytes, index) => {
       await args.transport.putChunk({ ...target, index, bytes });
+      // Chunks may finish out of order: count each one's plaintext share once.
+      stored += Math.min(ENCRYPTED_ATTACHMENT_CHUNK_BYTES, total - index * ENCRYPTED_ATTACHMENT_CHUNK_BYTES);
+      report?.(stored, total);
       return String(index);
     },
   });

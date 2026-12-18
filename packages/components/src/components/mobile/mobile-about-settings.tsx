@@ -13,6 +13,7 @@ import {
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
   internalExtensionsBetaEnabledAtom,
+  lodyAgentBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from '@/components/settings/cloud-machines-beta-panel';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
@@ -156,6 +157,7 @@ export function MobileAboutSettings() {
   const { t, i18n } = useTranslation();
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
+  const [lodyAgentBetaEnabled, setLodyAgentBetaEnabled] = useAtom(lodyAgentBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
@@ -357,6 +359,13 @@ export function MobileAboutSettings() {
                     checked={internalExtensions}
                     onCheckedChange={setInternalExtensions}
                     aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+                  />
+                </MobileSettingsRow>
+                <MobileSettingsRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
+                  <Switch
+                    checked={lodyAgentBetaEnabled}
+                    onCheckedChange={setLodyAgentBetaEnabled}
+                    aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
                   />
                 </MobileSettingsRow>
                 <MobileSettingsRow

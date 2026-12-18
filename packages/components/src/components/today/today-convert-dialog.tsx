@@ -1,7 +1,7 @@
 import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { SessionId } from '@lody/shared';
+import type { MachineId, SessionId, TodayImageRef } from '@lody/shared';
 import { userAtom } from '@/atoms';
 import { buildChatLandingSurfaceDraftKey } from '@/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '@/atoms/local-storage-cache';
@@ -19,6 +19,8 @@ import {
   TodayConvertDialogHeader,
 } from './today-convert-dialog-header';
 import { TodayMobileContext } from './outline.stylex';
+import { TodayConvertImages } from './today-convert-images';
+import type { TodayImageEnvironment } from './today-image-assets';
 
 export type TodayConvertDialogProps = {
   open: boolean;
@@ -34,6 +36,10 @@ export type TodayConvertDialogProps = {
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
   onPresented?: () => void;
+  /** The images the prompt links to (the node's and its subtree's), shown as thumbnails. */
+  images?: readonly TodayImageRef[];
+  /** Where those images are stored, to draw their thumbnails. */
+  imageEnv?: TodayImageEnvironment | null;
 };
 
 const SURFACE = 'today-convert' as const;
@@ -74,6 +80,8 @@ export function TodayConvertDialog({
   onAccepted,
   onOpenChange,
   onPresented,
+  images = [],
+  imageEnv = null,
 }: TodayConvertDialogProps) {
   const { t } = useTranslation();
   const store = useStore();
@@ -119,6 +127,10 @@ export function TodayConvertDialog({
     setLandingMounted(true);
   }, [landingMounted, owner, seedPending, store, workspaceSlug]);
 
+  // The machine the landing would start the task on, and its switch.
+  const [machineId, setMachineId] = useState<MachineId | null>(null);
+  const machineControl = useRef<((machineId: MachineId) => void) | null>(null);
+
   const onAcceptedRef = useRef(onAccepted);
   onAcceptedRef.current = onAccepted;
   const onOpenChangeRef = useRef(onOpenChange);
@@ -143,6 +155,8 @@ export function TodayConvertDialog({
         if (!pendingRef.current) onOpenChangeRef.current(false);
       },
       onPresented: () => onPresentedRef.current?.(),
+      onMachineChange: setMachineId,
+      machineControl,
     }),
     [submitLabel]
   );
@@ -175,6 +189,16 @@ export function TodayConvertDialog({
   );
 
   const mobile = useContext(TodayMobileContext);
+
+  const imagesControl =
+    images.length > 0 ? (
+      <TodayConvertImages
+        images={images}
+        env={imageEnv}
+        machineId={machineId}
+        onUseMachine={(next) => machineControl.current?.(next)}
+      />
+    ) : null;
 
   const ancestorsControl =
     promptWithAncestors !== null ? (
@@ -221,7 +245,12 @@ export function TodayConvertDialog({
               embedding={{
                 ...embedding,
                 title: t('today.convertTitle', 'Convert to task'),
-                accessory: ancestorsControl,
+                accessory: (
+                  <>
+                    {ancestorsControl}
+                    {imagesControl}
+                  </>
+                ),
               }}
             />
           ) : null}
@@ -249,6 +278,7 @@ export function TodayConvertDialog({
           title={t('today.convertTitle', 'Convert to task')}
         />
         {ancestorsControl}
+        {imagesControl}
         {landingMounted && workspaceSlug ? (
           <ChatLanding workspaceSlug={workspaceSlug} embedding={embedding} />
         ) : null}

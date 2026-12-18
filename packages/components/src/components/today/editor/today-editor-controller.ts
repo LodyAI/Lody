@@ -19,6 +19,7 @@ import {
 } from 'lexical';
 import {
   buildTodayLink,
+  createTodayAssetId,
   createTodayLinkedHistory,
   followTodayRedirects,
   TODAY_REDIRECT_MAX_HOPS,
@@ -95,10 +96,14 @@ import { isMac } from '@/lib/commands/platform';
 import { openTodayDeepLink } from '@/lib/session-deep-link';
 import {
   isTodayImageElsewhere,
+  prepareTodayImage,
   resolveTodayImage,
-  uploadTodayImage,
+  storeTodayImage,
+  type PreparedTodayImage,
   type TodayImageEnvironment,
+  type TodayImageStoreOptions,
 } from '../today-image-assets';
+import { TodayImageUploads } from './today-image-uploads';
 import {
   TODAY_COPY_MAX_BYTES,
   TODAY_COPY_MAX_IMAGES,
@@ -345,9 +350,28 @@ export class TodayEditorController {
   /** Ends the running upgrade's listeners and timers. */
   private endCopyUpgrade: ((reason?: 'skipped' | 'aborted' | 'superseded') => void) | null = null;
   private prefetchTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Stores one picked image and returns its ref (replaced in tests). */
-  uploadImage: (env: TodayImageEnvironment, file: Blob) => Promise<TodayImageRef> =
-    uploadTodayImage;
+  /** Compresses a picked image and computes its ThumbHash (replaced in stories and tests). */
+  prepareImage: (file: Blob) => Promise<PreparedTodayImage> = (file) => prepareTodayImage(file);
+  /** Stores prepared bytes under the given asset id, reporting progress (replaced in stories and tests). */
+  storeImage: (
+    env: TodayImageEnvironment,
+    prepared: PreparedTodayImage,
+    options: TodayImageStoreOptions
+  ) => Promise<TodayImageRef> = storeTodayImage;
+  /** How long an upload shows "Uploaded ✓" before the image is written (0 in tests). */
+  uploadStoredHoldMs = 700;
+  /**
+   * Images on their way into a page: shown with their progress where they will
+   * go, and written (one undo step per paste, drop or pick) only once stored.
+   */
+  readonly uploads = new TodayImageUploads({
+    env: () => this.imageEnv,
+    prepare: (file) => this.prepareImage(file),
+    store: (env, prepared, options) => this.storeImage(env, prepared, options),
+    commit: (store, anchor, refs) => this.placeImages(store, anchor, refs),
+    onError: (error) => this.onImageError?.(error),
+    storedHoldMs: () => this.uploadStoredHoldMs,
+  });
   private pendingCaret: CaretTarget = 'end';
   private root: HTMLElement | null = null;
   private binding: { dispose(): void } | null = null;
@@ -2554,24 +2578,19 @@ export class TodayEditorController {
   /**
    * Upload picked, pasted or dropped images, then place them as one undo step:
    * the first fills an empty `nodeId`, the rest (or all) become siblings after
-   * it. A node is written only once its bytes are stored; nothing is inlined.
+   * it. Until then they are pending uploads, shown at `nodeId` with their
+   * progress; a node is written only once its bytes are stored, nothing inlined.
    */
-  async insertImages(
+  insertImages(
     store: TodayPageStore,
     nodeId: TodayNodeId | null,
     files: readonly Blob[]
   ): Promise<void> {
-    const env = this.imageEnv;
-    if (!env) return;
-    const refs: TodayImageRef[] = [];
-    for (const file of files) {
-      try {
-        refs.push(await this.uploadImage(env, file));
-      } catch (error) {
-        this.onImageError?.(error);
-      }
-    }
-    if (refs.length === 0) return;
+    if (!this.imageEnv) return Promise.resolve();
+    return this.uploads.start(store, nodeId, files);
+  }
+
+  private placeImages(store: TodayPageStore, nodeId: TodayNodeId | null, refs: TodayImageRef[]) {
     const outline = store.outline;
     const target = nodeId ? outline.getNode(nodeId) : undefined;
     // The page may have closed while uploading; the stored assets stay unreferenced.
@@ -2622,7 +2641,9 @@ export class TodayEditorController {
     if (!env) return;
     let next: TodayImageRef;
     try {
-      next = await this.uploadImage(env, file);
+      next = await this.storeImage(env, await this.prepareImage(file), {
+        assetId: createTodayAssetId(),
+      });
     } catch (error) {
       this.onImageError?.(error);
       return;
@@ -2961,6 +2982,7 @@ export class TodayEditorController {
   }
 
   dispose() {
+    this.uploads.dispose();
     this.cancelCopyUpgrade('superseded');
     if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
     this.stopPointer?.();

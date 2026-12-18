@@ -6,8 +6,10 @@ import {
   readTodayNodeBlock,
   renderTodayRichText,
   serializeTodayOutlineMarkdown,
+  todayNodeMarkdownLines,
   topLevelTodaySelection,
   type TodayFragment,
+  type TodayImageRef,
   type TodayMention,
   type TodayMentionTarget,
   type TodayNodeId,
@@ -279,26 +281,58 @@ export function parseTodayClipboard(data: {
 }
 
 /**
- * "Convert to task" prompt: the node's text, then its subtree as an indented
- * list. With `ancestors` (outermost first) the whole path is one indented
- * list, the node nested under its parents with its subtree below it.
+ * Said once after a prompt that carries images: they reach the agent as links
+ * to their nodes, not as uploads, and this is how it fetches one.
+ */
+export const TODAY_CONVERT_IMAGE_HINT =
+  'Images: each ![…](link) line above is an image stored in Lody Today. To see one, call the lody_today tool with action getImage and target set to that link (the reply includes the image; out also saves it to a file), or run `lody today image get <link> --out <path>`.';
+
+/**
+ * The "Convert to task" prompt: the node itself (a code or table node as its
+ * block, a to-do with its marker), its image, and its whole subtree as an
+ * indented list, folded nodes included; with `ancestors`, the same nested under
+ * its parents. Each image is the line `![alt](<node link>)` from `imageLink`,
+ * never an upload, followed once by `TODAY_CONVERT_IMAGE_HINT`.
  */
 export function buildConvertPrompt(
   fragment: TodayFragment,
   mentionText: TodayMentionText,
-  ancestors: readonly TodayRichText[] = []
+  ancestors: readonly TodayRichText[] = [],
+  imageLink: (image: TodayImageRef) => string | null = () => null
 ): string {
+  let images = 0;
+  const imageLine = (image: TodayImageRef) => {
+    images += 1;
+    return `![${(image.alt ?? '').replace(/[[\]]/g, '')}](${imageLink(image) ?? ''})`;
+  };
+  let prompt: string;
   if (ancestors.length > 0) {
     const chain = ancestors.reduceRight<TodayFragment>(
       (child, ancestor) => ({ ...ancestor, children: [child] }),
       fragment
     );
-    return serializeTodayFragments([chain], mentionText);
+    prompt = serializeTodayFragments([chain], mentionText, 0, undefined, imageLine);
+  } else {
+    // Mentions reach the agent as conversation links.
+    const marker = fragment.todo ? (fragment.todo === 'done' ? '[x] ' : '[ ] ') : '';
+    const head = todayNodeMarkdownLines(
+      {
+        ...fragment,
+        text: fragment.block ? fragment.text : marker + todayRichToPlain(fragment, mentionText),
+      },
+      undefined,
+      imageLine
+    ).join('\n');
+    const children = serializeTodayFragments(
+      fragment.children,
+      mentionText,
+      0,
+      undefined,
+      imageLine
+    );
+    prompt = children ? `${head}\n${children}` : head;
   }
-  // Mentions reach the agent as conversation links.
-  const head = todayRichToPlain(fragment, mentionText);
-  const children = serializeTodayFragments(fragment.children, mentionText);
-  return children ? `${head}\n${children}` : head;
+  return images > 0 ? `${prompt}\n\n${TODAY_CONVERT_IMAGE_HINT}` : prompt;
 }
 
 /**

@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { Download, Maximize2, MoreHorizontal } from 'lucide-react';
+import { Cloud, Download, HardDrive, Maximize2, MoreHorizontal } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { todayImageDisplayBox, type MachineId, type TodayImageRef } from '@lody/shared';
@@ -23,6 +23,7 @@ import {
   type TodayImageEnvironment,
   todayThumbHashDataUrl,
 } from './today-image-assets';
+import type { TodayPendingUpload } from './editor/today-image-uploads';
 
 /**
  * An image node's picture below its text (.agents/docs/today-rich-nodes.md §4):
@@ -169,6 +170,13 @@ const styles = stylex.create({
     transitionDuration: '120ms',
   },
   altLabel: { fontSize: text.captionSize, fontWeight: 500, paddingInline: 2 },
+  /** Where the image is stored: a quiet mark, not a control. */
+  stored: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    paddingInline: 5,
+    color: colors.tertiaryLabel,
+  },
   altPanel: { display: 'flex', flexDirection: 'column', gap: space[2], width: 280 },
   altForm: { display: 'flex', flexDirection: 'column', gap: space[2] },
   altActions: { display: 'flex', justifyContent: 'flex-end', gap: space[1] },
@@ -224,7 +232,9 @@ export function TodayImageView(props: {
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   const thumb = useMemo(() => todayThumbHashDataUrl(image.thumbhash), [image.thumbhash]);
   const owner = useAtomValue(
-    getMachineMetaByIdAtomFamily((elsewhere ? image.machineId : undefined) as MachineId | undefined)
+    getMachineMetaByIdAtomFamily(
+      (image.transport === 'local' ? image.machineId : undefined) as MachineId | undefined
+    )
   );
 
   useLayoutEffect(() => {
@@ -396,6 +406,13 @@ export function TodayImageView(props: {
   const editable = Boolean(onAltChange || onReplace || onRemove || onResize);
   const viewable = Boolean(url) && !elsewhere && !failed;
   const toolbarOpen = menuOpen || altOpen || (touch && touchActive);
+  // Where the bytes are: agents read cloud images from anywhere, local ones only on that machine.
+  const storedHint =
+    image.transport === 'local'
+      ? t('today.image.storedLocal', 'Saved on {{machine}} only', {
+          machine: owner?.name || t('today.image.thisMachine', 'this machine'),
+        })
+      : t('today.image.storedCloud', 'Uploaded to the cloud; agents can read it');
   // Popups portal out of the image, but React still bubbles their keys through the row.
   const keepKeys = (event: React.KeyboardEvent) => event.stopPropagation();
   const toolbar =
@@ -406,6 +423,15 @@ export function TodayImageView(props: {
         role="toolbar"
         aria-label={t('today.image.toolbar', 'Image actions')}
       >
+        <span
+          {...stylex.props(styles.stored)}
+          data-today-image-stored={image.transport}
+          role="img"
+          aria-label={storedHint}
+          title={storedHint}
+        >
+          {image.transport === 'local' ? <HardDrive size={13} /> : <Cloud size={13} />}
+        </span>
         {viewable ? (
           <Button
             variant="ghost"
@@ -667,6 +693,155 @@ export function TodayImageView(props: {
         index={0}
         portalAnchorRef={wrapRef}
       />
+    </div>
+  );
+}
+
+const pendingStyles = stylex.create({
+  img: { display: 'block', width: '100%', height: '100%', objectFit: 'cover', userSelect: 'none' },
+  dim: { opacity: 0.55 },
+  /** The phase, bottom-left on the picture: absolutely placed, so it moves nothing. */
+  status: {
+    position: 'absolute',
+    left: space[2],
+    bottom: space[2],
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    paddingInline: 8,
+    paddingBlock: 2,
+    borderRadius: radius.medium,
+    backgroundColor: 'hsl(0 0% 0% / 0.68)',
+    color: 'hsl(0 0% 100%)',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  failed: { backgroundColor: 'hsl(0 62% 38% / 0.92)' },
+  actions: { display: 'flex', gap: space[1], marginInlineStart: space[1] },
+  action: {
+    paddingInline: 6,
+    borderRadius: radius.mini,
+    borderWidth: 0,
+    backgroundColor: 'hsl(0 0% 100% / 0.18)',
+    color: 'inherit',
+    font: 'inherit',
+    cursor: 'pointer',
+  },
+  /** Bytes stored so far, along the picture's bottom edge. */
+  bar: {
+    position: 'absolute',
+    left: 0,
+    bottom: 0,
+    height: 3,
+    backgroundColor: colors.accent,
+    transitionProperty: 'width',
+    transitionDuration: '160ms',
+  },
+});
+
+/**
+ * An image on its way into the page (editor/today-image-uploads.ts): the
+ * picked file's preview in the box the stored image will take, with its phase
+ * — preparing, uploading NN %, stored ✓ — or a failure with Retry and Remove.
+ */
+export function TodayPendingImageView(props: {
+  upload: TodayPendingUpload;
+  onRetry: () => void;
+  onRemove: () => void;
+}) {
+  const { upload } = props;
+  const { t } = useTranslation();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [available, setAvailable] = useState(0);
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  useLayoutEffect(() => {
+    const element = wrapRef.current?.parentElement;
+    if (!element) return;
+    const measure = () => setAvailable(element.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const size =
+    upload.width && upload.height ? { width: upload.width, height: upload.height } : natural;
+  const box = size ? todayImageDisplayBox(size, available || size.width, false) : null;
+  const percent = Math.round(upload.progress * 100);
+  const label =
+    upload.phase === 'preparing'
+      ? t('today.upload.preparing', 'Compressing…')
+      : upload.phase === 'uploading'
+        ? t('today.upload.uploading', 'Uploading {{percent}}%', { percent })
+        : upload.phase === 'stored'
+          ? t('today.upload.stored', 'Uploaded ✓')
+          : t('today.upload.failed', 'Upload failed');
+  const keep = (event: React.SyntheticEvent) => event.stopPropagation();
+  return (
+    <div
+      ref={wrapRef}
+      data-today-upload={upload.phase}
+      data-today-upload-progress={percent}
+      {...stylex.props(styles.wrap)}
+      style={{ width: box?.width ?? '100%' }}
+      onPointerDown={keep}
+    >
+      <div
+        {...stylex.props(styles.frame)}
+        style={{ height: box?.height ?? 120, cursor: 'default' }}
+      >
+        {upload.previewUrl ? (
+          <img
+            src={upload.previewUrl}
+            alt=""
+            draggable={false}
+            onLoad={(event) =>
+              setNatural({
+                width: event.currentTarget.naturalWidth,
+                height: event.currentTarget.naturalHeight,
+              })
+            }
+            {...stylex.props(pendingStyles.img, upload.phase !== 'stored' && pendingStyles.dim)}
+          />
+        ) : null}
+        <span
+          role="status"
+          aria-live="polite"
+          {...stylex.props(pendingStyles.status, upload.phase === 'failed' && pendingStyles.failed)}
+        >
+          {label}
+          {upload.phase === 'failed' ? (
+            <span {...stylex.props(pendingStyles.actions)}>
+              {upload.failure === 'unavailable' ? (
+                <button
+                  type="button"
+                  {...stylex.props(pendingStyles.action)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    props.onRetry();
+                  }}
+                >
+                  {t('today.upload.retry', 'Retry')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                {...stylex.props(pendingStyles.action)}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  props.onRemove();
+                }}
+              >
+                {t('today.upload.remove', 'Remove')}
+              </button>
+            </span>
+          ) : null}
+        </span>
+        {upload.phase === 'uploading' ? (
+          <span {...stylex.props(pendingStyles.bar)} style={{ width: `${percent}%` }} />
+        ) : null}
+      </div>
     </div>
   );
 }

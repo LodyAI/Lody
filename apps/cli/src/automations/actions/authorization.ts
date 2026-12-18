@@ -319,7 +319,9 @@ export async function evaluateAutomationCondition(
     case 'automation.wait.ready': {
       const wait =
         typeof parameters.waitId === 'string' ? ledger.wait(parameters.waitId) : undefined;
-      if (!wait || wait.state !== 'matched' || wait.invocationId !== receipt.id)
+      // A terminal check failure is an outcome too ('failed'): its continuation
+      // carries the frozen error and joins admission on the same receipt identity.
+      if (!wait || !['matched', 'failed'].includes(wait.state) || wait.invocationId !== receipt.id)
         return { value: 'no', reason: 'wait_revoked' };
       return { value: 'yes', reason: 'wait_matched' };
     }

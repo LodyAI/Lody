@@ -175,6 +175,11 @@ User decisions (2026-12-17); the shared data and protocol contract is
   top-right (on hover or keyboard focus; after a tap on touch screens) offers View original, Download, Alt text,
   and a menu to replace, copy, reset the width or remove the image; replacing keeps the node and its alt text.
   Agents can change an image's alt text and width the same way.
+- While an image is added it shows at once where it will go, in its final box, with its progress (compressing,
+  uploading NN %, uploaded ✓), or "Upload failed" with Retry and Remove. Nothing is written to the page until the
+  image is stored, so collaborators never see a half-uploaded image; the whole paste, drop or pick is then one undo
+  step. Leaving or closing the window while an upload is pending asks first, and Convert to task waits until the
+  node's images are added. A stored image says where it is kept (the cloud, readable by agents, or one machine).
 - Pasting Markdown (text with a code fence, table or math block, several headings, or a heading with a list)
   keeps its structure; a single `# comment` line stays plain text. When the clipboard has both, the Markdown
   text wins over the rich-text copy chat apps add. Structure: each heading becomes a node
@@ -289,6 +294,13 @@ User decisions (2026-12-17); the shared data and protocol contract is
     indentation, and is editable. When the node has parents, the prompt by default nests it under them as one
     indented list (user decision); an "Include parent nodes" checkbox switches between the two forms while the
     prompt is unedited.
+  - The prompt carries everything the node and its subtree hold (owner decision): to-dos, code blocks as
+    fences, tables as GFM, and each image as the line `![alt](<node link>)` (the https link when the workspace
+    has one, else `lody://today`). The agent fetches an image through `lody_today` `getImage` with that link,
+    so nothing is uploaded again; one short note at the end of the prompt says so, only when it has images.
+  - The dialog shows the included images as a thumbnail strip with their count. When the chosen machine
+    cannot read an image (a local-only image stored on another machine), it says so and offers to pick that
+    machine; it never copies the image elsewhere.
   - Machine, project, agent config and other defaults match the new-conversation page (the last choice); nothing
     is inherited from the outline context.
   - The dialog uses its own draft and leaves the page's draft untouched. Enter sends (not during IME composition).

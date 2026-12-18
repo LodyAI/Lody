@@ -6650,7 +6650,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       summary: 'Read, list, or search workspace Today outline notes (read-only).',
       title: 'Read Lody Today notes',
       description:
-        'Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), and search (optional query and/or todo filter).',
+        "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image). An image appears in read output and in tasks made from Today as the line ![alt](link); getImage with target set to that link returns it.",
       inputSchema: actionToolInputSchema(todayReadActions, ['read', 'search']),
       actions: todayReadActions,
       annotations: { readOnlyHint: true },

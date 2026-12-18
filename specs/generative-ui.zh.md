@@ -21,12 +21,13 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   JSX 子集标记加上 `{@state}` 指令。一个已写完的围栏会挂载为活的 surface；仍在流式
   输出中的围栏走容错的部分编译挂载：元素在其开标签闭合时出现，子节点流入开元素中，
   被截断的尾部在屏外等待——只有闭合的构造才会落地。
-- **内联标签**：叶子目录标签（`GENUI_INLINE_TAGS`，目前是 `Icon` 和 `Badge`）也可以
-  直接出现在普通 Markdown 里——句子中或表格单元格里——形如 `<Icon ... />` 或
-  `<Badge ...>text</Badge>`。只允许字面量 prop 和纯文本子节点；表达式、事件、嵌套
-  标记或不在允许名单里的标签会让这段标记保持为纯文本。一个 remark pass
-  （`remarkGenuiInline`）把符合条件的节点改写进同一套 `GENUI_CATALOG` 渲染器，标签
-  只在闭合时提交，所以流式写了一半的标签永远不会挂载。
+- **内联标签**：展示型目录标签（`GENUI_INLINE_TAGS`：叶子标签 `Icon`、`Badge`、
+  `Progress`，以及静态视觉子树 `Mock` / `Mock:*` 与 `svg` / SVG 原语）也可以直接
+  出现在普通 Markdown 里——句子中或 GFM 表格单元格里——仅允许字面量 prop（字符
+  串、数字、布尔值）和静态子节点；运行时表达式、事件、状态或不在允许名单里的标签
+  会让这段标记保持原样。一个 remark pass（`remarkGenuiInline`）把符合条件的节点
+  改写进同一套 `GENUI_CATALOG` 渲染器，且标签或容器只在闭合标签到达后提交，所以
+  流式写了一半的标记永远不会挂载。
 - **`@lody/genui`（packages/genui）**：与框架无关的运行时——指令切分、用
   acorn/acorn-jsx 解析成 `UiNode` 树、一个受限的解释器处理 `{expr}` 插值和回调，
   以及 `SurfaceState`，一个版本化的宿主持有的状态存储。没有 React，没有 DOM。
@@ -37,8 +38,14 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `GENUI_CATALOG` 把标签映射到 @lody/ui 组件。只有已提交的节点到达 DOM：未提交的
   流式尾部被扣住，不会以原始标记的形式展示。
 - **目录（catalog）**：模型可用的完整标签清单。未知标签渲染为诊断，不进 DOM。
-  其中 SVG 族（`svg`、基础图形、`svg:text`）只放行一份固定的属性白名单——仅几何
-  与绘制属性；资源引用、脚本、内嵌 HTML 与事件都没有到达 DOM 的路径。
+  布局、表面、反馈与控件标签包装 `@lody/ui` 基元（`Card`、`Grid`、`Box`、`Row`、
+  `Column`、`Code`、`Progress`、`Alert`、`Tabs` 及表单控件）。零坐标解释性视觉
+  原语（`Stat`、`BarChart`、`Timeline`，以及 `Flow` / `Flow:Node` / `Flow:Arrow` /
+  `Flow:Split`）让模型只需声明指标、对比、排期与结构化流程，由宿主计算对齐与主题
+  语义色。SVG 族（`svg`、基础图形、`svg:text`）只放行一份固定的属性白名单——仅几何
+  与绘制属性；资源引用、脚本、内嵌 HTML 与事件都没有到达 DOM 的路径。其上的 `Mock`
+  从嵌套的 `Mock:Col`/`Mock:Row`/`Mock:Cell`/`Mock:Box` 布局渲染灰阶 SVG 线框图——
+  模型描述结构，渲染器计算每个坐标。
 - **目录下发**：模型通过渐进披露学习这套 DSL——一个紧凑索引（每个标签一行：用途
   和关键 prop）始终在上下文里，完整的 prop 表和示例放在按组件族分开的参考文档里，
   模型只为它实际使用的组件族去读这些文档。skill 和参考文件位于

@@ -3,7 +3,7 @@ import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import { LoroDoc } from 'loro-crdt';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ComponentProps } from 'react';
 import { useSetAtom } from 'jotai';
 import { CalendarDays, MoreHorizontal, Pin } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -19,7 +19,10 @@ import {
   openTodayOutline,
   createTodayAssetId,
   parseTodayPaste,
+  TodayAssetError,
+  type MachineId,
   type TodayDate,
+  type TodayAssetId,
   type TodayImageRef,
 } from '@lody/shared';
 import {
@@ -37,6 +40,9 @@ import {
   TodayEditorController,
   type TodayCopyStatus,
 } from '@/components/today/editor/today-editor-controller';
+import { TodayConvertImages } from '@/components/today/today-convert-images';
+import { TodayUploadGuard } from '@/components/today/today-upload-guard';
+import type { TodayConvertDialogComponent } from '@/components/today/today-view';
 import { TodayDaySection } from '@/components/today/today-day-section';
 import { TodayOutlineSurface } from '@/components/today/today-view';
 import { createTodayPageStoreCache } from '@/providers/today-page-store-cache';
@@ -47,6 +53,8 @@ const LINKS_DAY = '2026-11-19' as TodayDate;
 const RICH_DAY = '2026-11-17' as TodayDate;
 const IMAGES_DAY = '2026-11-16' as TodayDate;
 const COPY_DAY = '2026-11-15' as TodayDate;
+const CONVERT_DAY = '2026-11-14' as TodayDate;
+const UPLOAD_DAY = '2026-11-13' as TodayDate;
 /** Image-only nodes under "Gallery" on the copy day: two more than one copy inlines. */
 const COPY_GALLERY = 22;
 const STORY_WORKSPACE = 'ws';
@@ -105,6 +113,8 @@ const PAGES: Record<string, string> = {
   [getTodayDocId(USER, LINKS_DAY)]:
     'Read https://lody.ai/docs before the review, then reply on the thread.\n看这个https://www.notion.so/help/links-and-backlinks，链接样式参考它\n  Talk to watch\n    https://www.youtube.com/watch?v=jNQXAC9IVRw\n  Post to quote\n    https://x.com/jack/status/20',
   [getTodayDocId(USER, IMAGES_DAY)]: 'Screens from the review',
+  [getTodayDocId(USER, CONVERT_DAY)]: 'Ship the chart',
+  [getTodayDocId(USER, UPLOAD_DAY)]: 'Screenshots\n\nAfter',
   [getTodayDocId(USER, COPY_DAY)]: [
     '- Plan',
     '  - [ ] Ship copy',
@@ -181,6 +191,22 @@ function useDemoCache() {
                   }))
                 );
               }
+              if (docId === getTodayDocId(USER, CONVERT_DAY)) {
+                const [ship] = outline.getAllNodes();
+                const { hue: _a, ...chart } = STORY_IMAGES[0]!;
+                const { hue: _b, ...elsewhere } = STORY_IMAGES[2]!;
+                outline.setTodo([ship!.id], 'todo');
+                outline.insertFragments({ parentId: ship!.id, index: 0 }, [
+                  { text: 'retry(() => a < b)', block: { kind: 'code', lang: 'ts' }, children: [] },
+                  {
+                    text: '| Metric | p95 |\n| --- | ---: |\n| load | 42 ms |',
+                    block: { kind: 'table' },
+                    children: [],
+                  },
+                  { text: 'Before', image: { ...chart, alt: 'before' }, children: [] },
+                  { text: '', image: elsewhere, children: [] },
+                ]);
+              }
               if (docId === getTodayDocId(USER, COPY_DAY)) {
                 const { hue: _hue, ...chart } = STORY_IMAGES[0]!;
                 outline.paste({ kind: 'page-end' }, [
@@ -241,6 +267,8 @@ function DayStream(props: {
   placement?: 'page' | 'pinned' | 'pinnedAtWindowEdge';
   /** Exposes the controller to the copy tests (`window.__todayCopy`). */
   copyProbe?: boolean;
+  /** Puts image uploads under the tests' control (`window.__todayUploads`). */
+  uploadProbe?: boolean;
 }) {
   const cache = useDemoCache();
   const [controller, setController] = useState<TodayEditorController | null>(null);
@@ -255,20 +283,12 @@ function DayStream(props: {
       token: () => null,
     };
     // No service here: a pasted or dropped image is compressed and kept in memory.
-    created.uploadImage = async (_env, file) => {
-      const prepared = await prepareTodayImage(file);
-      const image: TodayImageRef = {
-        assetId: createTodayAssetId(),
-        transport: 'cloud',
-        mime: prepared.mime,
-        bytes: prepared.blob.size,
-        width: prepared.width,
-        height: prepared.height,
-      };
-      seedTodayImage(STORY_WORKSPACE, image, prepared.blob);
-      return image;
+    created.storeImage = async (_env, prepared, { assetId, onProgress }) => {
+      onProgress?.(1);
+      return storyImageRef(assetId, prepared);
     };
-    if (props.copyProbe) installCopyProbe(created);
+    if (props.copyProbe) installCopyProbe(created, props.dates[0]!);
+    if (props.uploadProbe) installUploadProbe(created, props.dates[0]!);
     // The pictures exist before any row asks for them.
     let live = true;
     void seedStoryImages().then(() => {
@@ -278,10 +298,10 @@ function DayStream(props: {
       live = false;
       created.dispose();
     };
-  }, [cache, props.copyProbe]);
+  }, [cache, props.copyProbe, props.uploadProbe]);
   return (
     <TodayEditorContext.Provider value={controller}>
-      {props.copyProbe ? <Toast.Provider manager={toastManager} /> : null}
+      {props.copyProbe || props.uploadProbe ? <Toast.Provider manager={toastManager} /> : null}
       <div
         style={{
           maxWidth: props.wide ? undefined : 720,
@@ -310,8 +330,9 @@ function DayStream(props: {
         </TodayOutlineSurface>
         <TodayNodeActions
           pinned={props.placement !== undefined && props.placement !== 'page'}
-          ConvertDialog={() => null}
+          ConvertDialog={props.copyProbe ? ProbeConvertDialog : () => null}
         />
+        <TodayUploadGuard />
       </div>
     </TodayEditorContext.Provider>
   );
@@ -351,6 +372,159 @@ export const CopyWithImages: StoryObj<typeof DayStream> = {
   args: { dates: [COPY_DAY], copyProbe: true },
 };
 
+/**
+ * "Convert to task" on a to-do with code, a table, a cloud image and one kept
+ * on another machine. The dialog here shows the prompt the real one is seeded
+ * with, and the real image strip with a machine picker.
+ */
+export const ConvertWithImages: StoryObj<typeof DayStream> = {
+  args: { dates: [CONVERT_DAY], copyProbe: true },
+};
+
+/**
+ * Images on their way in: each upload's progress, a failure with Retry and
+ * Remove, and the image written only once stored. The tests drive every step.
+ */
+export const ImageUploads: StoryObj<typeof DayStream> = {
+  args: { dates: [UPLOAD_DAY], uploadProbe: true },
+};
+
+function storyImageRef(
+  assetId: TodayAssetId,
+  prepared: { blob: Blob; mime: TodayImageRef['mime']; width: number; height: number }
+): TodayImageRef {
+  const image: TodayImageRef = {
+    assetId,
+    transport: 'cloud',
+    mime: prepared.mime,
+    bytes: prepared.blob.size,
+    width: prepared.width,
+    height: prepared.height,
+  };
+  seedTodayImage(STORY_WORKSPACE, image, prepared.blob);
+  return image;
+}
+
+type UploadCall = {
+  assetId: TodayAssetId;
+  progress(fraction: number): void;
+  succeed(): void;
+  fail(): void;
+};
+
+type UploadProbe = {
+  /** Every store call, in order; a retry adds a call with the same asset id. */
+  calls: UploadCall[];
+  /** Preparations waiting for `prepared()`. */
+  preparing: number;
+  /** Let every waiting preparation finish. */
+  prepared(): void;
+  /** The day's nodes: text and image asset. */
+  nodes(): { text: string; asset?: string }[];
+  /** Insert `count` generated pictures at the node with this text (`null` = page end). */
+  insert(at: string | null, count: number): Promise<void>;
+  /** Select the node with this text. */
+  select(text: string): void;
+  undo(): void;
+  controller: TodayEditorController;
+};
+
+declare global {
+  interface Window {
+    __todayUploads?: UploadProbe;
+  }
+}
+
+function installUploadProbe(controller: TodayEditorController, day: TodayDate) {
+  const stores = new Map<TodayDate, TodayPageStore>();
+  const register = controller.registerDay.bind(controller);
+  controller.registerDay = (date, store) => {
+    stores.set(date, store);
+    return register(date, store);
+  };
+  const release: (() => void)[] = [];
+  const probe: UploadProbe = {
+    calls: [],
+    preparing: 0,
+    prepared() {
+      for (const done of release.splice(0)) done();
+      probe.preparing = 0;
+    },
+    nodes() {
+      return stores
+        .get(day)!
+        .outline.getAllNodes()
+        .map((node) => ({ text: node.text, ...(node.image ? { asset: node.image.assetId } : {}) }));
+    },
+    async insert(at, count) {
+      const store = stores.get(day)!;
+      const nodeId = at === null ? null : store.outline.getAllNodes().find((n) => n.text === at)!.id;
+      const files = await Promise.all(
+        Array.from({ length: count }, async (_, index) => {
+          const canvas = new OffscreenCanvas(640, 360);
+          const context = canvas.getContext('2d')!;
+          context.fillStyle = `hsl(${200 + index * 40} 60% 55%)`;
+          context.fillRect(0, 0, 640, 360);
+          return canvas.convertToBlob({ type: 'image/png' });
+        })
+      );
+      void controller.insertImages(store, nodeId, files);
+    },
+    select(text) {
+      const store = stores.get(day)!;
+      const node = store.outline.getAllNodes().find((candidate) => candidate.text === text)!;
+      controller.selectBlocks(store, [node.id]);
+    },
+    undo() {
+      stores.get(day)!.undo.undo();
+    },
+    controller,
+  };
+  controller.prepareImage = async (file) => {
+    probe.preparing += 1;
+    await new Promise<void>((resolve) => release.push(resolve));
+    return prepareTodayImage(file);
+  };
+  controller.storeImage = (_env, prepared, { assetId, onProgress }) =>
+    new Promise<TodayImageRef>((resolve, reject) => {
+      probe.calls.push({
+        assetId,
+        progress: (fraction) => onProgress?.(fraction),
+        succeed: () => resolve(storyImageRef(assetId, prepared)),
+        fail: () => reject(new TodayAssetError('unavailable', 'today_asset_http_503')),
+      });
+    });
+  controller.onImageError = () => {};
+  window.__todayUploads = probe;
+}
+
+function ProbeConvertDialog(props: ComponentProps<TodayConvertDialogComponent>) {
+  const [machineId, setMachineId] = useState<MachineId>('this-mac' as MachineId);
+  if (!props.open) return null;
+  return (
+    <div role="dialog" aria-label="Convert to task" data-testid="today-convert-dialog">
+      <select
+        aria-label="Machine"
+        value={machineId}
+        onChange={(event) => setMachineId(event.target.value as MachineId)}
+      >
+        <option value="this-mac">This Mac</option>
+        <option value="other-mac">Other Mac</option>
+      </select>
+      <TodayConvertImages
+        images={props.images ?? []}
+        env={props.imageEnv ?? null}
+        machineId={machineId}
+        onUseMachine={setMachineId}
+      />
+      <pre data-testid="today-convert-prompt">{props.prompt}</pre>
+      <button type="button" onClick={() => props.onOpenChange(false)}>
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 type CopyProbe = {
   statuses: TodayCopyStatus[];
   /** Every asynchronous clipboard write and how it ended. */
@@ -374,7 +548,7 @@ declare global {
   }
 }
 
-function installCopyProbe(controller: TodayEditorController) {
+function installCopyProbe(controller: TodayEditorController, day: TodayDate) {
   const stores = new Map<TodayDate, TodayPageStore>();
   const register = controller.registerDay.bind(controller);
   controller.registerDay = (date, store) => {
@@ -400,7 +574,7 @@ function installCopyProbe(controller: TodayEditorController) {
         }));
     },
     select(texts) {
-      const store = stores.get(COPY_DAY)!;
+      const store = stores.get(day)!;
       const nodes = store.outline.getAllNodes();
       const images = nodes.filter((node) => !node.text && node.image);
       let image = 0;
@@ -410,7 +584,7 @@ function installCopyProbe(controller: TodayEditorController) {
       controller.selectBlocks(store, ids);
     },
     selectAll() {
-      const store = stores.get(COPY_DAY)!;
+      const store = stores.get(day)!;
       controller.selectBlocks(
         store,
         store.outline.getAllNodes().map((node) => node.id)

@@ -329,6 +329,13 @@ describe('today-service real-boundary invariants', () => {
     const withImage = await readTodayPage(ctx, { date: day });
     expect(withImage.markdown.split('\n')[1]).toBe(`  ![shot.png](${withImage.nodes[0]!.webUrl})`);
 
+    // A "Convert to task" prompt links an image by its node's https address, or
+    // its lody:// link in local-only workspaces; getImage takes either as is.
+    for (const ref of [withImage.nodes[0]!.webUrl!, added.createdLinks[0]!]) {
+      const viaLink = await getTodayImage(ctx, { ref, out: 'via-link.png' });
+      expect(viaLink.link).toBe(added.createdLinks[0]);
+      expect(readFileSync(viaLink.path)).toEqual(Buffer.from(png));
+    }
     const fetched = await getTodayImage(ctx, { ref: heading!.id, date: day, out: 'copy.png' });
     expect(fetched.path).toBe(path.join(tempDir, 'copy.png'));
     expect(readFileSync(fetched.path)).toEqual(Buffer.from(png));
