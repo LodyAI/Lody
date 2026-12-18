@@ -63,7 +63,11 @@ import {
   buildSlashHubRoleItems,
   buildSlashHubRunConfigParts,
 } from '@/components/mentions/slash-hub-controller-helpers';
-import type { SlashHubController } from '@/components/mentions/slash-hub-types';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
@@ -900,6 +904,8 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  slashHubSessionActions?: SlashHubSessionActions;
+  slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -1019,6 +1025,8 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      slashHubSessionActions,
+      slashHubCloudMachine,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -3613,6 +3621,8 @@ export const SessionChatInputArea = memo(
           },
         },
         mcp,
+        sessionActions: slashHubSessionActions,
+        cloudMachine: slashHubCloudMachine,
         onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
         onSchedule:
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
@@ -3658,6 +3668,8 @@ export const SessionChatInputArea = memo(
       session.machineId,
       sessionMachineMetaMap,
       sessionOnlineMachineResources,
+      slashHubCloudMachine,
+      slashHubSessionActions,
       submissionPending,
       t,
     ]);

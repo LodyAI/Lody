@@ -122,6 +122,7 @@ import {
   expiredSnoozeTimestamp,
   getServerTimeOffset,
   isAgentIdentityDifferent,
+  machineSupportsSessionTitleRegeneration,
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
   statusViewTier,
@@ -298,7 +299,7 @@ import {
 } from '@/atoms/session-pr-merge-status';
 import { isGitHubOperationTokenConnectionLostError } from '@/lib/github-token';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
+import { useCloudAction, useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { openExternalUrl } from '@/lib/native-browser';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
 import { useGitLabMrDetails } from '@/hooks/use-gitlab-mr-details';
@@ -379,7 +380,15 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
-import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
+import {
+  formatGenerateTitleError,
+  RenameSessionDialog,
+  type RenameSessionDialogTarget,
+} from './rename-session-dialog';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
 import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
 import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
 import {
@@ -3289,6 +3298,7 @@ export const SessionChatInterface = memo(
     const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
       useWorkspaceCloudMachines();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+    const sleepCloudMachineAction = useCloudAction(cloudOperations.cloudMachines.sleep);
     const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
     const sessionCloudMachine = cloudMachinesById.get(session.machineId);
     const sessionCloudDisplay = sessionCloudMachine
@@ -3319,6 +3329,24 @@ export const SessionChatInterface = memo(
         }
       },
       [ensureCloudMachineAwake, t]
+    );
+    const handleSleepSessionCloudMachine = useCallback(
+      async (machineId: MachineId) => {
+        if (!workspaceId) return;
+        try {
+          await sleepCloudMachineAction({ workspaceId, lodyMachineId: machineId });
+          toast.info(t('slashHub.cloudMachine.sleepTriggered', 'Putting cloud machine to sleep…'));
+        } catch (error) {
+          toast.error(
+            mapCloudMachineOperationError(
+              error,
+              t('cloudMachines.compute.sleepFailed', 'Could not put cloud machine to sleep.'),
+              t
+            )
+          );
+        }
+      },
+      [sleepCloudMachineAction, t, workspaceId]
     );
 
     const browserOnline = useAtomValue(browserOnlineAtom);
@@ -3725,11 +3753,16 @@ export const SessionChatInterface = memo(
       setSessionParentConversation,
       setTreeCollaborationStopped,
       updateSessionMetadata,
+      updateSessionTitle,
       snoozeSession,
       settleSession,
       moveSessionToFocus,
     } = useSessionActions();
-    const statusViewWritable = useStatusViewWritable(useOrganization().role);
+    const workspaceRole = useOrganization().role;
+    const statusViewWritable = useStatusViewWritable(workspaceRole);
+    const canSleepCloudMachine = workspaceRole === 'owner' || workspaceRole === 'admin';
+    const openParentPickerForSlash = useOpenParentConversationPicker();
+    const slashExportReason = useWorkspaceFeatureReason('export');
     // Linked pull requests: the user unlinks through their own records (the reconciler
     // alone publishes `pullRequests`). Rows open the primary PR's tab, others on GitHub.
     const prOwnerMeta = workspaceSession ?? session;
@@ -3777,6 +3810,8 @@ export const SessionChatInterface = memo(
     const [renameDialogTarget, setRenameDialogTarget] = useState<RenameSessionDialogTarget | null>(
       null
     );
+    const [slashCustomSnoozeTarget, setSlashCustomSnoozeTarget] =
+      useState<CustomSnoozeDialogTarget | null>(null);
     const { members: workspaceMembers, isMultiMember } = useWorkspaceMembers();
     const [pendingOwner, setPendingOwner] = useState<{
       sessionId: SessionId;
@@ -8434,6 +8469,241 @@ export const SessionChatInterface = memo(
       : hideMessageArea && onCopyConversationHistoryExternal
         ? onCopyConversationHistoryExternal
         : handleCopyConversationHistory;
+    const headerRenameAction = toolbarActions
+      ? toolbarActions.onRequestRename
+      : headerVariant === 'toolbar'
+        ? onRequestRename
+        : () => {
+            setRenameDialogTarget({
+              sessionId: session.id,
+              initialTitle: session.title ?? '',
+            });
+          };
+    const headerArchiveAction = toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession;
+    const headerRestoreAction = toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession;
+    const slashHubSessionActions = useMemo<SlashHubSessionActions>(() => {
+      const readOnlySession = headerSharing?.access === 'read';
+      const archived = Boolean(session.isArchived);
+      const currentParentId = resolveSidebarLogicalParentRowId(session);
+      const statusGroup = statusViewTier(
+        {
+          activityAt: session.lastMessageAt ?? (Date.parse(session.createdAt ?? '') || 0),
+          isWorking:
+            session.status?.type === 'running' || session.status?.type === 'initializing',
+          isWaitingPermission: session.status?.type === 'requestPermission',
+          snoozedUntil: session.snoozedUntil,
+          settledAt: session.settledAt,
+          focusRestoredAt: session.focusRestoredAt,
+        },
+        getServerNow()
+      );
+      const canMutateStatus = statusViewWritable && !readOnlySession && !archived;
+      const requestedByUserId = runtime?.accountId ?? session.userId;
+
+      let aiRename: SlashHubSessionActions['aiRename'];
+      if (runtime && !readOnlySession && !archived) {
+        if (!session.machineId || !requestedByUserId) {
+          aiRename = {
+            disabledReason: t(
+              'sidebar.renameChat.aiUnavailable',
+              'AI title generation is unavailable for this chat.'
+            ),
+            onGenerate: () => {},
+          };
+        } else if (sessionMachineOnlineStatus === 'offline') {
+          aiRename = {
+            disabledReason: t('sidebar.renameChat.aiUnavailableOffline', 'Machine is offline.'),
+            onGenerate: () => {},
+          };
+        } else if (sessionMachine && !machineSupportsSessionTitleRegeneration(sessionMachine)) {
+          aiRename = {
+            disabledReason: t(
+              'sidebar.renameChat.aiUnavailableUpdate',
+              'Update Lody on this machine to generate titles.'
+            ),
+            onGenerate: () => {},
+          };
+        } else {
+          aiRename = {
+            onGenerate: async () => {
+              const toastId = toast.info(
+                t('slashHub.session.aiRenaming', 'Generating conversation title…')
+              );
+              try {
+                const response = await runtime.requestSessionGenerateTitle(session.machineId, {
+                  sessionId: session.id,
+                  requestedByUserId,
+                });
+                if (!response) {
+                  toast.error(
+                    t(
+                      'sidebar.renameChat.aiGenerateFailed',
+                      'Could not generate a title for this chat.'
+                    ),
+                    { id: toastId }
+                  );
+                  return;
+                }
+                if (!response.success) {
+                  toast.error(formatGenerateTitleError(response.error.code, t), { id: toastId });
+                  return;
+                }
+                const nextTitle = response.title.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+                if (!nextTitle) {
+                  toast.error(
+                    t(
+                      'sidebar.renameChat.aiGenerateFailed',
+                      'Could not generate a title for this chat.'
+                    ),
+                    { id: toastId }
+                  );
+                  return;
+                }
+                await updateSessionTitle(session.id, nextTitle);
+                toast.success(
+                  t('slashHub.session.aiRenameSuccess', 'Renamed to "{{title}}"', {
+                    title: nextTitle,
+                  }),
+                  { id: toastId }
+                );
+              } catch (error) {
+                toast.error(
+                  error instanceof Error
+                    ? error.message
+                    : t(
+                        'sidebar.renameChat.aiGenerateFailed',
+                        'Could not generate a title for this chat.'
+                      ),
+                  { id: toastId }
+                );
+              }
+            },
+          };
+        }
+      }
+
+      return {
+        statusGroup,
+        isArchived: archived,
+        hasParent: Boolean(currentParentId),
+        onSettle: canMutateStatus
+          ? () =>
+              settleSessionWithConfirmation(session.id).then(
+                () => undefined,
+                reportStatusActionError
+              )
+          : undefined,
+        onMoveToFocus: canMutateStatus
+          ? () =>
+              moveToFocusWithConfirmation(session.id).then(
+                () => undefined,
+                reportStatusActionError
+              )
+          : undefined,
+        onSnooze: canMutateStatus
+          ? (snoozedUntil) =>
+              snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
+                () => undefined,
+                reportStatusActionError
+              )
+          : undefined,
+        onOpenCustomSnooze: canMutateStatus
+          ? () =>
+              setSlashCustomSnoozeTarget({
+                sessionId: session.id,
+                title: session.title ?? '',
+              })
+          : undefined,
+        onOpenParentPicker:
+          !readOnlySession && !archived && !session.parentSessionId
+            ? () =>
+                openParentPickerForSlash({
+                  sessionId: session.id,
+                  sessionTitle: session.title ?? '',
+                  onSelectParent: async (_id, parentId) => {
+                    await setSessionParentConversation(session.id, parentId);
+                  },
+                })
+            : undefined,
+        onDetachParent:
+          !readOnlySession && !archived && !session.parentSessionId && currentParentId
+            ? () =>
+                Promise.resolve(setSessionParentConversation(session.id, null)).catch(
+                  (error: unknown) => {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  }
+                )
+            : undefined,
+        onCopyMarkdown: !slashExportReason && headerCopyConversation ? headerCopyConversation : undefined,
+        onArchive: !readOnlySession && !archived ? headerArchiveAction : undefined,
+        onUnarchive: !readOnlySession && archived ? headerRestoreAction : undefined,
+        onRename: !readOnlySession && !archived && headerRenameAction ? () => void headerRenameAction() : undefined,
+        aiRename,
+        autoDelivery:
+          autoDeliveryToggle && !readOnlySession && !archived
+            ? {
+                enabled: autoDeliveryToggle.checked,
+                disabled: Boolean(autoDeliveryToggle.disabledReason) || continuation.busy,
+                disabledReason: autoDeliveryToggle.disabledReason
+                  ? t(
+                      autoDeliveryToggle.disabledReason === 'encrypted-workspace'
+                        ? 'sessions.autoDelivery.encryptedUnavailable'
+                        : 'sessions.autoDelivery.machineUnreachable',
+                      autoDeliveryToggle.disabledReason === 'encrypted-workspace'
+                        ? 'Encrypted workspaces do not observe pull requests yet.'
+                        : 'Connect to the machine running this conversation to change Auto delivery.'
+                    )
+                  : undefined,
+                onOpenStartDialog: () => setAutoDeliveryDialogOpen(true),
+                onDisable: () => {
+                  void continuation.setAutoDeliver(false);
+                },
+              }
+            : undefined,
+      };
+    }, [
+      autoDeliveryToggle,
+      continuation,
+      headerArchiveAction,
+      headerCopyConversation,
+      headerRenameAction,
+      headerRestoreAction,
+      headerSharing?.access,
+      moveToFocusWithConfirmation,
+      openParentPickerForSlash,
+      runtime,
+      session,
+      sessionMachine,
+      sessionMachineOnlineStatus,
+      setSessionParentConversation,
+      settleSessionWithConfirmation,
+      slashExportReason,
+      snoozeSessionWithConfirmation,
+      statusViewWritable,
+      t,
+      updateSessionTitle,
+    ]);
+    const slashHubCloudMachine = useMemo<SlashHubCloudMachinePower | undefined>(() => {
+      if (!sessionCloudMachine || !sessionCloudDisplay) return undefined;
+      return {
+        machineId: session.machineId,
+        machineName: sessionMachine?.name ?? sessionCloudMachine.displayName,
+        displayState: sessionCloudDisplay.displayState,
+        lifecycleState: sessionCloudMachine.lifecycleState,
+        canSleep: canSleepCloudMachine,
+        onWake: () => handleWakeSessionCloudMachine(session.machineId),
+        onSleep: () => handleSleepSessionCloudMachine(session.machineId),
+        onStop: () => handleSleepSessionCloudMachine(session.machineId),
+      };
+    }, [
+      canSleepCloudMachine,
+      handleSleepSessionCloudMachine,
+      handleWakeSessionCloudMachine,
+      session.machineId,
+      sessionCloudDisplay,
+      sessionCloudMachine,
+      sessionMachine?.name,
+    ]);
     const headerMenuNode = (
       <SessionHeaderMenu
         key={`${workspaceId}:${session.id}`}
@@ -9420,6 +9690,8 @@ export const SessionChatInterface = memo(
                             onVisualAnnotationReferencesSubmitted={
                               onVisualAnnotationReferencesSubmitted
                             }
+                            slashHubSessionActions={slashHubSessionActions}
+                            slashHubCloudMachine={slashHubCloudMachine}
                           />
                         )}
                       </div>
@@ -9432,6 +9704,19 @@ export const SessionChatInterface = memo(
               target={renameDialogTarget?.sessionId === session.id ? renameDialogTarget : null}
               onClose={() => setRenameDialogTarget(null)}
             />
+            {slashCustomSnoozeTarget?.sessionId === session.id ? (
+              <CustomSnoozeDialog
+                target={slashCustomSnoozeTarget}
+                now={new Date(getServerNow())}
+                onClose={() => setSlashCustomSnoozeTarget(null)}
+                onConfirm={(_sessionId, snoozedUntil) =>
+                  void snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
+                    () => undefined,
+                    reportStatusActionError
+                  )
+                }
+              />
+            ) : null}
             {publicShareWorkspaceId && publicShareSessionId === session.id && (
               <SessionShareDialog
                 workspaceId={publicShareWorkspaceId}

@@ -1,7 +1,9 @@
 import type { TFunction } from 'i18next';
 import {
+  buildSnoozePresets,
   describeMcpServer,
   getAgentRoleEmoji,
+  getServerNow,
   type AcpCommandSummary,
   type LodyMachinePresenceResources,
   type McpServerId,
@@ -16,19 +18,28 @@ import {
 import type { SlashHubScope } from '@/lib/slash-hub-trigger';
 import {
   SLASH_HUB_WHATS_NEW_ENTRIES,
+  WHATS_NEW_CURRENT_BATCH,
   type SlashHubWhatsNewEntry,
 } from '@/lib/slash-hub-whats-new';
-import type { AgentQuotaSummary, QuotaTone } from '@/lib/session-usage';
 import {
+  formatAgentRateLimitWindowLabel,
+  formatRateLimitWindowDurationLabel,
+  type AgentQuotaSummary,
+  type QuotaTone,
+} from '@/lib/session-usage';
+import {
+  formatCloudMachineDisplayStateLabel,
   formatCloudMachineDisplayStateShortLabel,
   formatCloudMachineShapeCompactLabel,
 } from '@/lib/cloud-machines';
 import { formatUsageSummaryLine } from '@/components/sessions/agent-quota-indicator';
 import type {
   SlashHubAgentOption,
+  SlashHubCloudMachinePower,
   SlashHubController,
   SlashHubMachineOption,
   SlashHubRoleItem,
+  SlashHubSessionActions,
 } from './slash-hub-types';
 
 export type SlashHubItemIcon =
@@ -51,7 +62,22 @@ export type SlashHubItemIcon =
   | 'prompt'
   | 'command'
   | 'refresh'
-  | 'config';
+  | 'config'
+  | 'settle'
+  | 'focus'
+  | 'snooze'
+  | 'status'
+  | 'parent'
+  | 'unlink'
+  | 'copy'
+  | 'archive'
+  | 'unarchive'
+  | 'rename'
+  | 'ai-rename'
+  | 'auto-delivery'
+  | 'power-wake'
+  | 'power-sleep'
+  | 'power-stop';
 
 export type SlashHubItemKind =
   | 'scope'
@@ -81,6 +107,7 @@ export type SlashHubMenuItem = {
   selected?: boolean;
   disabled?: boolean;
   unreadDot?: boolean;
+  dismissibleWhatsNew?: boolean;
   trailingText?: string;
   weeklyQuota?: { usedPercent: number; tone: QuotaTone };
   hasChevron?: boolean;
@@ -173,13 +200,13 @@ function formatAgentRowDesc(
   if (weekly) {
     if (weekly.tone === 'critical') {
       return {
-        text: t('slashHub.agent.lowWeeklyQuota', 'Low weekly quota'),
+        text: t('slashHub.agent.lowWeeklyQuota', 'Near weekly limit'),
         tone: 'critical',
       };
     }
     if (weekly.tone === 'warning') {
       return {
-        text: t('slashHub.agent.runningLow', 'Running low'),
+        text: t('slashHub.agent.runningLow', 'High weekly usage'),
         tone: 'warning',
       };
     }
@@ -278,6 +305,283 @@ function getPromptCandidates(
   return source.getCandidates(term, 50);
 }
 
+function formatSessionStatusGroupLabel(
+  statusGroup: SlashHubSessionActions['statusGroup'],
+  t: TFunction
+): string {
+  switch (statusGroup) {
+    case 'focus':
+      return t('sidebar.status.focus', 'Focus');
+    case 'later':
+      return t('sidebar.status.later', 'Later');
+    case 'settled':
+      return t('sidebar.status.settled', 'Settled');
+  }
+}
+
+export function buildCloudMachinePowerItems(
+  cloudMachine: SlashHubCloudMachinePower,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const { displayState, lifecycleState, canSleep, machineName, onWake, onSleep, onStop } =
+    cloudMachine;
+  const stateLabel = formatCloudMachineDisplayStateLabel(displayState, t);
+  const isReady = lifecycleState === 'ready';
+
+  const canWakeNow = isReady && (displayState === 'asleep' || displayState === 'stopping');
+  const wakeDisabledReason = canWakeNow
+    ? undefined
+    : displayState === 'awake'
+      ? t('slashHub.cloudMachine.alreadyRunning', 'Already running')
+      : stateLabel;
+
+  const isActivePower = isReady && (displayState === 'awake' || displayState === 'waking');
+  const sleepDisabledReason = !isActivePower
+    ? displayState === 'asleep'
+      ? t('slashHub.cloudMachine.alreadySleeping', 'Already sleeping')
+      : stateLabel
+    : !canSleep
+      ? t(
+          'cloudMachines.errors.notAuthorized',
+          'Only workspace admins can perform this cloud machine action.'
+        )
+      : undefined;
+  const canSleepNow = !sleepDisabledReason;
+
+  return [
+    {
+      id: 'cloud:wake',
+      kind: 'action',
+      label: t('slashHub.cloudMachine.wake', 'Wake cloud machine'),
+      searchToken: 'wake',
+      keywords: `start boot resume power cloud machine ${machineName}`,
+      description:
+        wakeDisabledReason ??
+        t('slashHub.cloudMachine.wakeDesc', 'Start {{machine}} now', { machine: machineName }),
+      icon: 'power-wake',
+      disabled: !canWakeNow,
+      onExecute: canWakeNow ? () => void onWake() : undefined,
+    },
+    {
+      id: 'cloud:sleep',
+      kind: 'action',
+      label: t('slashHub.cloudMachine.sleep', 'Sleep cloud machine'),
+      searchToken: 'sleep',
+      keywords: `pause suspend sleep power cloud machine ${machineName}`,
+      description:
+        sleepDisabledReason ??
+        t('slashHub.cloudMachine.sleepDesc', 'Pause {{machine}} (disk preserved, auto-wakes)', {
+          machine: machineName,
+        }),
+      icon: 'power-sleep',
+      disabled: !canSleepNow,
+      onExecute: canSleepNow ? () => void onSleep() : undefined,
+    },
+    {
+      id: 'cloud:stop',
+      kind: 'action',
+      label: t('slashHub.cloudMachine.stop', 'Shut down cloud machine'),
+      searchToken: 'shutdown',
+      keywords: `stop shutdown power off halt cloud machine ${machineName}`,
+      description:
+        sleepDisabledReason ??
+        t('slashHub.cloudMachine.stopDesc', 'Stop {{machine}} compute instance (disk preserved)', {
+          machine: machineName,
+        }),
+      icon: 'power-stop',
+      disabled: !canSleepNow,
+      onExecute: canSleepNow ? () => void (onStop ?? onSleep)() : undefined,
+    },
+  ];
+}
+
+function buildSessionActionRootItems(
+  actions: SlashHubSessionActions,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const items: SlashHubMenuItem[] = [];
+  const canChangeStatus =
+    !actions.isArchived &&
+    Boolean(
+      actions.onSnooze ||
+        (actions.statusGroup !== 'settled' && actions.onSettle) ||
+        (actions.statusGroup !== 'focus' && actions.onMoveToFocus)
+    );
+
+  if (!actions.isArchived && actions.statusGroup !== 'settled' && actions.onSettle) {
+    items.push({
+      id: 'action:session-settle',
+      kind: 'action',
+      label: t('slashHub.session.settle', 'Settle conversation'),
+      searchToken: 'settle',
+      keywords: 'done complete finish unsettle status',
+      description: t('slashHub.session.settleDesc', 'Move this conversation out of Focus'),
+      icon: 'settle',
+      onExecute: () => void actions.onSettle?.(),
+    });
+  }
+
+  if (!actions.isArchived && actions.statusGroup !== 'focus' && actions.onMoveToFocus) {
+    items.push({
+      id: 'action:session-focus',
+      kind: 'action',
+      label: t('slashHub.session.moveToFocus', 'Move to Focus'),
+      searchToken: 'focus',
+      keywords: 'unsettle unsnooze focus return active status',
+      description:
+        actions.statusGroup === 'later'
+          ? t('slashHub.session.cancelSnoozeDesc', 'Cancel snooze and return to Focus')
+          : t('slashHub.session.unsettleDesc', 'Return settled conversation to Focus'),
+      icon: 'focus',
+      onExecute: () => void actions.onMoveToFocus?.(),
+    });
+  }
+
+  if (!actions.isArchived && actions.onSnooze) {
+    items.push({
+      id: 'cat:session-snooze',
+      kind: 'scope',
+      label: t('slashHub.session.snooze', 'Snooze'),
+      searchToken: 'snooze',
+      keywords: 'later defer remind tomorrow timer',
+      description:
+        actions.statusGroup === 'later'
+          ? t('slashHub.session.snoozeActiveDesc', 'Snoozed · change duration or cancel')
+          : t('slashHub.session.snoozeDesc', 'Snooze until later'),
+      icon: 'snooze',
+      targetScope: 'snooze',
+      hasChevron: true,
+    });
+  }
+
+  if (canChangeStatus) {
+    items.push({
+      id: 'cat:session-status',
+      kind: 'scope',
+      label: t('sessions.status.change', 'Change status'),
+      searchToken: 'status',
+      keywords: 'focus later snooze settled state',
+      description: formatSessionStatusGroupLabel(actions.statusGroup, t),
+      icon: 'status',
+      targetScope: 'status',
+      hasChevron: true,
+    });
+  }
+
+  if (actions.autoDelivery) {
+    const ad = actions.autoDelivery;
+    const stateLabel = ad.enabled
+      ? t('slashHub.toggle.on', 'On')
+      : t('slashHub.toggle.off', 'Off');
+    items.push({
+      id: 'action:session-auto-delivery',
+      kind: 'action',
+      label: t('sessions.autoDelivery.title', 'Auto delivery'),
+      searchToken: 'auto-delivery',
+      keywords: 'autodeliver ci merge pr automation',
+      description: ad.disabled
+        ? ad.disabledReason ?? t('slashHub.session.autoDeliveryUnavailable', 'Unavailable')
+        : ad.enabled
+          ? `${stateLabel} · ${t('slashHub.session.autoDeliveryDisableDesc', 'Turn off auto delivery')}`
+          : `${stateLabel} · ${t('slashHub.session.autoDeliveryStartDesc', 'Fix CI, resolve conflicts & merge')}`,
+      icon: 'auto-delivery',
+      disabled: ad.disabled,
+      onExecute: ad.disabled
+        ? undefined
+        : () => {
+            if (ad.enabled) void ad.onDisable();
+            else ad.onOpenStartDialog();
+          },
+    });
+  }
+
+  if (actions.onCopyMarkdown) {
+    items.push({
+      id: 'action:session-copy-markdown',
+      kind: 'action',
+      label: t('slashHub.session.copyMarkdown', 'Copy as Markdown'),
+      searchToken: 'copy-markdown',
+      keywords: 'copy markdown export transcript history md',
+      description: t('slashHub.session.copyMarkdownDesc', 'Copy conversation history as Markdown'),
+      icon: 'copy',
+      onExecute: () => void actions.onCopyMarkdown?.(),
+    });
+  }
+
+  if (!actions.isArchived && actions.onRename) {
+    items.push({
+      id: 'action:session-rename',
+      kind: 'action',
+      label: t('sidebar.renameChat.title', 'Rename Chat'),
+      searchToken: 'rename',
+      keywords: 'title edit name rename conversation',
+      description: t('slashHub.session.renameDesc', 'Edit conversation title'),
+      icon: 'rename',
+      onExecute: actions.onRename,
+    });
+  }
+
+  if (!actions.isArchived && actions.aiRename) {
+    const aiRename = actions.aiRename;
+    items.push({
+      id: 'action:session-ai-rename',
+      kind: 'action',
+      label: t('slashHub.session.aiRename', 'Auto-rename with AI'),
+      searchToken: 'ai-rename',
+      keywords: 'auto rename generate title ai agent smart',
+      description:
+        aiRename.disabledReason ??
+        t('slashHub.session.aiRenameDesc', 'Let the agent generate a title for this conversation'),
+      icon: 'ai-rename',
+      disabled: Boolean(aiRename.disabledReason),
+      onExecute: aiRename.disabledReason ? undefined : () => void aiRename.onGenerate(),
+    });
+  }
+
+  if (!actions.isArchived && actions.onOpenParentPicker) {
+    items.push({
+      id: 'action:session-parent',
+      kind: 'action',
+      label: actions.hasParent
+        ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+        : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
+      searchToken: 'parent',
+      keywords: 'parent relation reparent attach hierarchy',
+      description: actions.hasParent
+        ? t('slashHub.session.parentChangeDesc', 'Change or detach logical parent conversation')
+        : t('slashHub.session.parentSetDesc', 'Attach under a parent conversation'),
+      icon: 'parent',
+      onExecute: actions.onOpenParentPicker,
+    });
+  }
+
+  if (!actions.isArchived && actions.onArchive) {
+    items.push({
+      id: 'action:session-archive',
+      kind: 'action',
+      label: t('slashHub.session.archive', 'Archive conversation'),
+      searchToken: 'archive',
+      keywords: 'archive hide close conversation',
+      description: t('slashHub.session.archiveDesc', 'Move this conversation to Archive'),
+      icon: 'archive',
+      onExecute: () => void actions.onArchive?.(),
+    });
+  } else if (actions.isArchived && actions.onUnarchive) {
+    items.push({
+      id: 'action:session-unarchive',
+      kind: 'action',
+      label: t('slashHub.session.unarchive', 'Unarchive conversation'),
+      searchToken: 'unarchive',
+      keywords: 'unarchive restore conversation',
+      description: t('slashHub.session.unarchiveDesc', 'Restore this conversation from Archive'),
+      icon: 'unarchive',
+      onExecute: () => void actions.onUnarchive?.(),
+    });
+  }
+
+  return items;
+}
+
 export function buildSlashHubRootItems({
   controller,
   availableCommands,
@@ -294,8 +598,9 @@ export function buildSlashHubRootItems({
   t: TFunction;
 }): SlashHubMenuItem[] {
   const items: SlashHubMenuItem[] = [];
+  const isSession = controller.surface === 'session';
 
-  items.push({
+  const whatsNewItem: SlashHubMenuItem = {
     id: 'cat:whats-new',
     kind: 'scope',
     label: t('slashHub.root.whatsNew', "What's New"),
@@ -305,45 +610,76 @@ export function buildSlashHubRootItems({
     icon: 'sparkle',
     targetScope: 'whats-new',
     unreadDot: whatsNewUnread,
+    dismissibleWhatsNew: whatsNewUnread,
     hasChevron: true,
-  });
+  };
 
-  if (controller.roles && controller.roles.items.length > 0) {
-    items.push({
-      id: 'cat:role',
-      kind: 'scope',
-      label: t('slashHub.root.role', 'Role'),
-      searchToken: 'role',
-      keywords: 'roles agent role preset',
-      description:
-        controller.roles.activeRoleName ??
-        t('slashHub.root.roleDesc', 'Switch to an Agent Role'),
-      icon: 'role',
-      targetScope: 'role',
-      hasChevron: true,
-    });
+  if (whatsNewUnread) {
+    items.push(whatsNewItem);
   }
 
-  if (controller.agent && (controller.agent.options.length > 0 || controller.agent.currentConfig)) {
-    const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
-    const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
-    items.push({
-      id: 'cat:agent',
-      kind: 'scope',
-      label: t('slashHub.root.agent', 'Agent'),
-      searchToken: 'agent',
-      keywords: 'harness provider cli',
-      description:
-        controller.agent.currentConfig?.name ??
-        t('slashHub.root.agentDesc', 'Choose an agent'),
-      icon: 'agent',
-      targetScope: controller.agent.locked ? undefined : 'agent',
-      disabled: controller.agent.locked,
-      weeklyQuota: weekly
-        ? { usedPercent: weekly.usedPercent, tone: weekly.tone }
-        : undefined,
-      hasChevron: !controller.agent.locked,
-    });
+  const pushRoleItem = () => {
+    if (controller.roles && controller.roles.items.length > 0) {
+      items.push({
+        id: 'cat:role',
+        kind: 'scope',
+        label: t('slashHub.root.role', 'Role'),
+        searchToken: 'role',
+        keywords: 'roles agent role preset',
+        description:
+          controller.roles.activeRoleName ??
+          t('slashHub.root.roleDesc', 'Switch to an Agent Role'),
+        icon: 'role',
+        targetScope: 'role',
+        hasChevron: true,
+      });
+    }
+  };
+
+  const pushAgentItem = () => {
+    if (controller.agent && (controller.agent.options.length > 0 || controller.agent.currentConfig)) {
+      const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
+      const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
+      items.push({
+        id: 'cat:agent',
+        kind: 'scope',
+        label: t('slashHub.root.agent', 'Agent'),
+        searchToken: 'agent',
+        keywords: 'harness provider cli',
+        description:
+          controller.agent.currentConfig?.name ??
+          t('slashHub.root.agentDesc', 'Choose an agent'),
+        icon: 'agent',
+        targetScope: controller.agent.locked ? undefined : 'agent',
+        disabled: controller.agent.locked,
+        weeklyQuota: weekly
+          ? { usedPercent: weekly.usedPercent, tone: weekly.tone }
+          : undefined,
+        hasChevron: !controller.agent.locked,
+      });
+    }
+  };
+
+  const pushCloudMachineItem = () => {
+    if (controller.cloudMachine) {
+      const cm = controller.cloudMachine;
+      items.push({
+        id: 'cat:cloud-machine',
+        kind: 'scope',
+        label: t('slashHub.root.cloudMachine', 'Cloud machine'),
+        searchToken: 'cloud',
+        keywords: `cloud machine power wake start sleep pause stop shutdown ${cm.machineName}`,
+        description: `${cm.machineName} · ${formatCloudMachineDisplayStateShortLabel(cm.displayState, t)}`,
+        icon: 'cloud',
+        targetScope: 'cloud-machine',
+        hasChevron: true,
+      });
+    }
+  };
+
+  if (!isSession) {
+    pushRoleItem();
+    pushAgentItem();
   }
 
   if (controller.model && controller.model.options.length > 0) {
@@ -373,6 +709,10 @@ export function buildSlashHubRootItems({
       targetScope: 'reasoning',
       hasChevron: true,
     });
+  }
+
+  if (isSession) {
+    pushAgentItem();
   }
 
   if (controller.usage && (controller.usage.summary || controller.usage.onRefresh || controller.usage.contextUsedPercent != null)) {
@@ -407,6 +747,10 @@ export function buildSlashHubRootItems({
       targetScope: 'machine',
       hasChevron: true,
     });
+  }
+
+  if (!isSession) {
+    pushCloudMachineItem();
   }
 
   if (controller.surface === 'new-chat' && controller.project && controller.project.options.length > 0) {
@@ -573,6 +917,15 @@ export function buildSlashHubRootItems({
     });
   }
 
+  if (isSession && controller.sessionActions) {
+    items.push(...buildSessionActionRootItems(controller.sessionActions, t));
+  }
+
+  if (isSession) {
+    pushCloudMachineItem();
+    pushRoleItem();
+  }
+
   const allPrompts = getPromptCandidates(promptShortcutSource, '');
   if (allPrompts.length > 0) {
     items.push({
@@ -605,6 +958,10 @@ export function buildSlashHubRootItems({
       targetScope: 'commands',
       hasChevron: true,
     });
+  }
+
+  if (!whatsNewUnread) {
+    items.push(whatsNewItem);
   }
 
   return items;
@@ -672,6 +1029,7 @@ export function resolveSlashHubView({
     return {
       scope,
       title: t('slashHub.root.whatsNew', "What's New"),
+      headerRight: WHATS_NEW_CURRENT_BATCH.publishedDate,
       items: filtered,
       topMatchTier: filtered.length > 0 ? 0 : null,
     };
@@ -1023,12 +1381,186 @@ export function resolveSlashHubView({
         disabled: true,
       });
     }
+    if (summary && !summary.fiveHour && !summary.weekly && summary.windows.length > 0) {
+      summary.windows.forEach((window, index) => {
+        const pct = Math.round(window.usedPercent);
+        const duration = formatRateLimitWindowDurationLabel(window.windowDurationSeconds, t);
+        items.push({
+          id: `usage:window:${index}`,
+          kind: 'option',
+          label: formatAgentRateLimitWindowLabel(window, duration, t),
+          searchToken: duration,
+          description: t('sessions.usage.usedPercent', '{{percent}}% used', { percent: pct }),
+          descriptionTone: window.tone,
+          icon: 'usage',
+          weeklyQuota: {
+            usedPercent: window.usedPercent,
+            tone: window.tone,
+          },
+          disabled: true,
+        });
+      });
+    }
     return {
       scope,
       title: t('slashHub.root.usage', 'Usage'),
       headerRight: summary?.planName ?? (summary?.isGemini ? 'Gemini' : null),
       items,
       topMatchTier: items.some((i) => !i.disabled) ? 0 : null,
+    };
+  }
+
+  if (scope === 'snooze') {
+    const actions = controller.sessionActions;
+    const rawItems: SlashHubMenuItem[] = [];
+    if (actions && !actions.isArchived) {
+      if (actions.statusGroup === 'later' && actions.onMoveToFocus) {
+        rawItems.push({
+          id: 'snooze:cancel',
+          kind: 'action',
+          label: t('slashHub.session.cancelSnooze', 'Cancel snooze'),
+          searchToken: 'cancel',
+          keywords: 'unsnooze focus return',
+          description: t('slashHub.session.cancelSnoozeDesc', 'Cancel snooze and return to Focus'),
+          icon: 'focus',
+          onExecute: () => void actions.onMoveToFocus?.(),
+        });
+      }
+      if (actions.onSnooze) {
+        const now = new Date(getServerNow());
+        for (const preset of buildSnoozePresets(now)) {
+          const label =
+            preset.id === 'oneHour'
+              ? t('sessions.contextMenu.snoozeOneHour', 'In 1 hour')
+              : preset.id === 'laterToday'
+                ? t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours')
+                : preset.id === 'tomorrowMorning'
+                  ? t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning')
+                  : t('sessions.contextMenu.snoozeNextWeek', 'Next week');
+          rawItems.push({
+            id: `snooze:preset:${preset.id}`,
+            kind: 'action',
+            label,
+            searchToken: preset.id,
+            keywords: `${label} ${preset.countdown}`,
+            trailingText: preset.countdown,
+            icon: 'snooze',
+            onExecute: () => void actions.onSnooze?.(preset.timestamp),
+          });
+        }
+        if (actions.onOpenCustomSnooze) {
+          rawItems.push({
+            id: 'snooze:custom',
+            kind: 'action',
+            label: t('sessions.contextMenu.snoozeCustom', 'Custom time…'),
+            searchToken: 'custom',
+            keywords: 'pick date time custom',
+            icon: 'snooze',
+            onExecute: actions.onOpenCustomSnooze,
+          });
+        }
+      }
+    }
+    const filtered = term
+      ? rawItems
+          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
+          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
+          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
+          .map((r) => r.item)
+      : rawItems;
+    return {
+      scope,
+      title: t('slashHub.session.snooze', 'Snooze'),
+      items: filtered,
+      topMatchTier: filtered.some((i) => !i.disabled) ? 0 : null,
+    };
+  }
+
+  if (scope === 'status') {
+    const actions = controller.sessionActions;
+    const rawItems: SlashHubMenuItem[] = [];
+    if (actions && !actions.isArchived) {
+      if (actions.onMoveToFocus || actions.statusGroup === 'focus') {
+        rawItems.push({
+          id: 'status:focus',
+          kind: 'option',
+          label: t('sidebar.status.focus', 'Focus'),
+          searchToken: 'focus',
+          keywords: 'active unsettle unsnooze',
+          description: t('slashHub.session.statusFocusDesc', 'Keep in active Focus list'),
+          icon: 'focus',
+          selected: actions.statusGroup === 'focus',
+          reserveCheckSlot: true,
+          onExecute:
+            actions.statusGroup === 'focus' ? undefined : () => void actions.onMoveToFocus?.(),
+        });
+      }
+      if (actions.onSnooze) {
+        rawItems.push({
+          id: 'status:snooze',
+          kind: 'scope',
+          label: t('sessions.contextMenu.snooze', 'Later'),
+          searchToken: 'snooze',
+          keywords: 'later defer snooze',
+          description: t('slashHub.session.snoozeDesc', 'Snooze until later'),
+          icon: 'snooze',
+          targetScope: 'snooze',
+          selected: actions.statusGroup === 'later',
+          hasChevron: true,
+        });
+      }
+      if (actions.onSettle || actions.statusGroup === 'settled') {
+        rawItems.push({
+          id: 'status:settled',
+          kind: 'option',
+          label: t('sidebar.status.settled', 'Settled'),
+          searchToken: 'settled',
+          keywords: 'settle done complete',
+          description: t('slashHub.session.settleDesc', 'Move this conversation out of Focus'),
+          icon: 'settle',
+          selected: actions.statusGroup === 'settled',
+          reserveCheckSlot: true,
+          onExecute:
+            actions.statusGroup === 'settled' ? undefined : () => void actions.onSettle?.(),
+        });
+      }
+    }
+    const filtered = term
+      ? rawItems
+          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
+          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
+          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
+          .map((r) => r.item)
+      : rawItems;
+    return {
+      scope,
+      title: t('sessions.status.change', 'Change status'),
+      items: filtered,
+      topMatchTier: filtered.some((i) => !i.disabled) ? 0 : null,
+    };
+  }
+
+  if (scope === 'cloud-machine') {
+    const cm = controller.cloudMachine;
+    const rawItems = cm ? buildCloudMachinePowerItems(cm, t) : [];
+    const filtered = term
+      ? rawItems
+          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
+          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
+          .sort(
+            (a, b) =>
+              Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled)) ||
+              compareSlashMatchRanks(a.rank, b.rank) ||
+              a.idx - b.idx
+          )
+          .map((r) => r.item)
+      : rawItems;
+    return {
+      scope,
+      title: cm?.machineName ?? t('slashHub.root.cloudMachine', 'Cloud machine'),
+      headerRight: cm ? formatCloudMachineDisplayStateShortLabel(cm.displayState, t) : null,
+      items: filtered,
+      topMatchTier: filtered.some((i) => !i.disabled) ? 0 : null,
     };
   }
 
@@ -1375,6 +1907,32 @@ export function resolveSlashHubView({
           onExecute: () => controller.permission?.onSelect(opt.value),
         });
       }
+    }
+
+    if (controller.cloudMachine) {
+      for (const powerItem of buildCloudMachinePowerItems(controller.cloudMachine, t)) {
+        pushScored(powerItem, rankMenuItem(powerItem, term));
+      }
+    }
+
+    if (
+      controller.surface === 'session' &&
+      controller.sessionActions &&
+      !controller.sessionActions.isArchived &&
+      controller.sessionActions.hasParent &&
+      controller.sessionActions.onDetachParent
+    ) {
+      const detachItem: SlashHubMenuItem = {
+        id: 'action:session-detach-parent',
+        kind: 'action',
+        label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
+        searchToken: 'detach',
+        keywords: 'unlink parent detach standalone',
+        description: t('slashHub.session.detachParentDesc', 'Remove parent conversation link'),
+        icon: 'unlink',
+        onExecute: () => void controller.sessionActions?.onDetachParent?.(),
+      };
+      pushScored(detachItem, rankMenuItem(detachItem, term));
     }
   }
 

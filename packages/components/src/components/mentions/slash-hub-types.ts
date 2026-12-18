@@ -1,3 +1,4 @@
+import type { CloudMachineLifecycleState } from '@lody/cloud-api';
 import type {
   AgentConfigMeta,
   AgentRole,
@@ -8,7 +9,7 @@ import type {
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
-import type { CloudMachineDisplayInfo } from '@/lib/cloud-machines';
+import type { CloudMachineDisplayInfo, CloudMachineDisplayState } from '@/lib/cloud-machines';
 import type { AgentQuotaSummary } from '@/lib/session-usage';
 
 export type SlashHubMachineOption = {
@@ -83,6 +84,46 @@ export type SlashHubRoleSelectResult = {
   machineName?: string;
 };
 
+export type SlashHubSessionStatusGroup = 'focus' | 'later' | 'settled';
+
+export type SlashHubSessionActions = {
+  statusGroup: SlashHubSessionStatusGroup;
+  isArchived: boolean;
+  hasParent: boolean;
+  onSettle?: () => void | Promise<void>;
+  onMoveToFocus?: () => void | Promise<void>;
+  onSnooze?: (snoozedUntil: number) => void | Promise<void>;
+  onOpenCustomSnooze?: () => void;
+  onOpenParentPicker?: () => void;
+  onDetachParent?: () => void | Promise<void>;
+  onCopyMarkdown?: () => void | Promise<void>;
+  onArchive?: () => void | Promise<void>;
+  onUnarchive?: () => void | Promise<void>;
+  onRename?: () => void;
+  aiRename?: {
+    onGenerate: () => void | Promise<void>;
+    disabledReason?: string;
+  };
+  autoDelivery?: {
+    enabled: boolean;
+    disabled?: boolean;
+    disabledReason?: string;
+    onOpenStartDialog: () => void;
+    onDisable: () => void | Promise<void>;
+  };
+};
+
+export type SlashHubCloudMachinePower = {
+  machineId: MachineId;
+  machineName: string;
+  displayState: CloudMachineDisplayState;
+  lifecycleState: CloudMachineLifecycleState;
+  canSleep: boolean;
+  onWake: () => void | Promise<void>;
+  onSleep: () => void | Promise<void>;
+  onStop?: () => void | Promise<void>;
+};
+
 export type SlashHubController = {
   surface: 'new-chat' | 'session';
   currentMachineId: MachineId | null;
@@ -153,6 +194,8 @@ export type SlashHubController = {
     onSelectRole: (item: SlashHubRoleItem) => SlashHubRoleSelectResult | void;
   };
   mcp?: AttachmentAddMenuMcp;
+  sessionActions?: SlashHubSessionActions;
+  cloudMachine?: SlashHubCloudMachinePower;
   onAttach?: () => void;
   onSchedule?: () => void;
   scheduleDisabledReason?: string;

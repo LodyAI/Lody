@@ -14,18 +14,21 @@ import {
 } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { CommandShortcutHost } from '../src/lib/commands/shortcut-host';
 import { DesktopSlashCommandHub } from '../src/components/mentions/desktop-slash-command-hub';
 import type { SlashHubController, SlashHubRoleItem } from '../src/components/mentions/slash-hub-types';
 import {
   detectSlashHubTrigger,
   shouldAutoDismissZeroMatches,
   shouldDefaultHighlightSlashMatch,
+  shouldTriggerGlobalSlashComposer,
   stripSlashTriggerSpan,
 } from '../src/lib/slash-hub-trigger';
 import {
   isWhatsNewUnread,
-  WHATS_NEW_CURRENT_VERSION,
-  WHATS_NEW_DWELL_MS,
+  readSeenWhatsNewBatchIds,
+  WHATS_NEW_CURRENT_BATCH_ID,
+  WHATS_NEW_CURRENT_DATE,
   WHATS_NEW_STORAGE_KEY,
 } from '../src/lib/slash-hub-whats-new';
 import { resolveAgentQuotaSummary, type MachineRateLimits } from '../src/lib/session-usage';
@@ -350,8 +353,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
     });
   };
 
-  it('pins What’s New with unread dot on empty / and marks read only after 1.5s dwell or entering', async () => {
-    vi.useFakeTimers();
+  it('pins unread What’s New at top without default-highlighting it, and unpins after viewing or dismissing', async () => {
     const controller = createController();
     await act(async () => {
       root.render(withTestI18n(createElement(Harness, { initialValue: '/', controller }), testI18n));
@@ -360,22 +362,534 @@ describe('DesktopSlashCommandHub component behavior', () => {
     const hub = getHub();
     expect(hub).not.toBeNull();
     const firstRow = hub?.querySelector('[data-slash-index="0"]');
+    const secondRow = hub?.querySelector('[data-slash-index="1"]');
     expect(firstRow?.getAttribute('data-slash-item-id')).toBe('cat:whats-new');
-    expect(firstRow?.hasAttribute('data-highlighted')).toBe(true);
+    expect(firstRow?.hasAttribute('data-highlighted')).toBe(false);
+    expect(secondRow?.getAttribute('data-slash-item-id')).toBe('cat:role');
+    expect(secondRow?.hasAttribute('data-highlighted')).toBe(true);
     expect(hub?.querySelector('[data-testid="whats-new-unread-dot"]')).not.toBeNull();
 
-    await act(async () => {
-      vi.advanceTimersByTime(WHATS_NEW_DWELL_MS - 300);
-    });
-    await dispatchKey('ArrowDown');
-    expect(isWhatsNewUnread()).toBe(true);
-
     await dispatchKey('ArrowUp');
-    await act(async () => {
-      vi.advanceTimersByTime(WHATS_NEW_DWELL_MS + 50);
-    });
-    expect(window.localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toBe(WHATS_NEW_CURRENT_VERSION);
+    expect(getHub()?.querySelector('[data-slash-index="0"]')?.hasAttribute('data-highlighted')).toBe(true);
+
+    await dispatchKey('Enter');
+    expect(getHub()?.getAttribute('data-slash-scope')).toBe('whats-new');
+    expect(getHub()?.querySelector('[data-testid="slash-hub-sub-header"]')?.textContent).toContain(
+      WHATS_NEW_CURRENT_DATE
+    );
+    expect(isWhatsNewUnread()).toBe(false);
+    expect(readSeenWhatsNewBatchIds()).toContain(WHATS_NEW_CURRENT_BATCH_ID);
+    expect(window.localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toContain(WHATS_NEW_CURRENT_BATCH_ID);
+
+    await dispatchKey('ArrowLeft');
+    expect(getHub()?.getAttribute('data-slash-scope')).toBe('root');
+    expect(getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')).toBe(
+      'cat:role'
+    );
     expect(getHub()?.querySelector('[data-testid="whats-new-unread-dot"]')).toBeNull();
+
+    window.localStorage.clear();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { key: 'dismiss-check', initialValue: '/', controller }),
+          testI18n
+        )
+      );
+    });
+    expect(getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')).toBe(
+      'cat:whats-new'
+    );
+    await act(async () => {
+      getHub()
+        ?.querySelector<HTMLButtonElement>('[data-testid="whats-new-dismiss"]')
+        ?.click();
+    });
+    expect(isWhatsNewUnread()).toBe(false);
+    expect(getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')).toBe(
+      'cat:role'
+    );
+  });
+
+  it('uses unified Used % semantics across Usage and Agent views without remaining/left copy', async () => {
+    const controller = createController();
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { initialValue: '/usage ', controller }), testI18n)
+      );
+    });
+    const usageText = getHub()?.textContent ?? '';
+    expect(usageText).toContain('36% used');
+    expect(usageText).toContain('22% used');
+    expect(usageText.toLowerCase()).not.toContain('left');
+    expect(usageText.toLowerCase()).not.toContain('remaining');
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { key: 'agent-view', initialValue: '/agent ', controller }),
+          testI18n
+        )
+      );
+    });
+    const agentText = getHub()?.textContent ?? '';
+    expect(agentText).toContain('High weekly usage');
+    expect(agentText.toLowerCase()).not.toContain('running low');
+    expect(agentText.toLowerCase()).not.toContain('left');
+  });
+
+  it('lowers Agent Role priority in existing sessions and wires all session actions', async () => {
+    const onSettle = vi.fn();
+    const onMoveToFocus = vi.fn();
+    const onSnooze = vi.fn();
+    const onOpenCustomSnooze = vi.fn();
+    const onOpenParentPicker = vi.fn();
+    const onDetachParent = vi.fn();
+    const onCopyMarkdown = vi.fn();
+    const onArchive = vi.fn();
+    const onRename = vi.fn();
+    const onAiRename = vi.fn();
+    const onOpenAutoDelivery = vi.fn();
+    const onDisableAutoDelivery = vi.fn();
+
+    const controller = createController({
+      surface: 'session',
+      reasoning: {
+        configId: 'thought_level',
+        label: 'Reasoning',
+        currentValue: 'high',
+        currentLabel: 'High',
+        options: [{ value: 'high', label: 'High' }],
+        onSelect: vi.fn(),
+      },
+      permission: {
+        currentValue: 'ask',
+        currentLabel: 'Ask',
+        options: [{ value: 'ask', label: 'Ask' }],
+        onSelect: vi.fn(),
+      },
+      onAttach: vi.fn(),
+      sessionActions: {
+        statusGroup: 'focus',
+        isArchived: false,
+        hasParent: true,
+        onSettle,
+        onMoveToFocus,
+        onSnooze,
+        onOpenCustomSnooze,
+        onOpenParentPicker,
+        onDetachParent,
+        onCopyMarkdown,
+        onArchive,
+        onRename,
+        aiRename: { onGenerate: onAiRename },
+        autoDelivery: {
+          enabled: false,
+          onOpenStartDialog: onOpenAutoDelivery,
+          onDisable: onDisableAutoDelivery,
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(withTestI18n(createElement(Harness, { initialValue: '/', controller }), testI18n));
+    });
+
+    const ids = Array.from(getHub()?.querySelectorAll('[role="option"]') ?? []).map((row) =>
+      row.getAttribute('data-slash-item-id')
+    );
+    expect(ids[0]).toBe('cat:whats-new');
+    expect(ids[1]).toBe('cat:model');
+    expect(getHub()?.querySelector('[data-slash-index="1"]')?.hasAttribute('data-highlighted')).toBe(
+      true
+    );
+
+    const roleIndex = ids.indexOf('cat:role');
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:model'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:reasoning'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:usage'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:permission'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('cat:mcp'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:attach'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('toggle:plan'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:session-settle'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:session-copy-markdown'));
+    expect(roleIndex).toBeGreaterThan(ids.indexOf('action:session-archive'));
+
+    const clickItem = async (itemId: string) => {
+      await act(async () => {
+        getHub()?.querySelector<HTMLElement>(`[data-slash-item-id="${itemId}"]`)?.click();
+      });
+    };
+
+    await clickItem('action:session-settle');
+    expect(onSettle).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { key: 'act-copy', initialValue: '/', controller }), testI18n)
+      );
+    });
+    await clickItem('action:session-copy-markdown');
+    expect(onCopyMarkdown).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { key: 'act-rename', initialValue: '/', controller }), testI18n)
+      );
+    });
+    await clickItem('action:session-rename');
+    expect(onRename).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { key: 'act-ai', initialValue: '/', controller }), testI18n)
+      );
+    });
+    await clickItem('action:session-ai-rename');
+    expect(onAiRename).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { key: 'act-parent', initialValue: '/', controller }), testI18n)
+      );
+    });
+    await clickItem('action:session-parent');
+    expect(onOpenParentPicker).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { key: 'act-ad', initialValue: '/', controller }), testI18n)
+      );
+    });
+    await clickItem('action:session-auto-delivery');
+    expect(onOpenAutoDelivery).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(createElement(Harness, { key: 'act-arch', initialValue: '/', controller }), testI18n)
+      );
+    });
+    await clickItem('action:session-archive');
+    expect(onArchive).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { key: 'act-detach', initialValue: '/detach', controller }),
+          testI18n
+        )
+      );
+    });
+    await clickItem('action:session-detach-parent');
+    expect(onDetachParent).toHaveBeenCalledTimes(1);
+
+    const snoozedController = createController({
+      surface: 'session',
+      sessionActions: {
+        ...controller.sessionActions!,
+        statusGroup: 'later',
+        autoDelivery: {
+          enabled: true,
+          onOpenStartDialog: onOpenAutoDelivery,
+          onDisable: onDisableAutoDelivery,
+        },
+      },
+    });
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'act-snooze',
+            initialValue: '/snooze ',
+            controller: snoozedController,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(getHub()?.querySelector('[data-slash-item-id="snooze:cancel"]')).not.toBeNull();
+    expect(getHub()?.querySelector('[data-slash-item-id="snooze:preset:oneHour"]')).not.toBeNull();
+    await clickItem('snooze:preset:oneHour');
+    expect(onSnooze).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'act-snooze-cancel',
+            initialValue: '/snooze ',
+            controller: snoozedController,
+          }),
+          testI18n
+        )
+      );
+    });
+    await clickItem('snooze:cancel');
+    expect(onMoveToFocus).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'act-snooze-custom',
+            initialValue: '/snooze ',
+            controller: snoozedController,
+          }),
+          testI18n
+        )
+      );
+    });
+    await clickItem('snooze:custom');
+    expect(onOpenCustomSnooze).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'act-status',
+            initialValue: '/status ',
+            controller: snoozedController,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(getHub()?.querySelector('[data-slash-item-id="status:focus"]')).not.toBeNull();
+    expect(getHub()?.querySelector('[data-slash-item-id="status:snooze"]')).not.toBeNull();
+    expect(getHub()?.querySelector('[data-slash-item-id="status:settled"]')).not.toBeNull();
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'act-ad-off',
+            initialValue: '/',
+            controller: snoozedController,
+          }),
+          testI18n
+        )
+      );
+    });
+    await clickItem('action:session-auto-delivery');
+    expect(onDisableAutoDelivery).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes live-state Cloud Machine Wake, Sleep, and Shut down controls with permission gating', async () => {
+    const onWake = vi.fn();
+    const onSleep = vi.fn();
+    const onStop = vi.fn();
+
+    const asleepController = createController({
+      surface: 'session',
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'asleep',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake,
+        onSleep,
+        onStop,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { initialValue: '/cloud ', controller: asleepController }),
+          testI18n
+        )
+      );
+    });
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:wake"]')?.getAttribute('aria-disabled')
+    ).toBeNull();
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.getAttribute('aria-disabled')
+    ).toBe('true');
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:stop"]')?.getAttribute('aria-disabled')
+    ).toBe('true');
+    await act(async () => {
+      getHub()?.querySelector<HTMLElement>('[data-slash-item-id="cloud:wake"]')?.click();
+    });
+    expect(onWake).toHaveBeenCalledTimes(1);
+
+    const awakeAdminController = createController({
+      surface: 'session',
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake,
+        onSleep,
+        onStop,
+      },
+    });
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'cloud-awake-admin',
+            initialValue: '/cloud ',
+            controller: awakeAdminController,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:wake"]')?.getAttribute('aria-disabled')
+    ).toBe('true');
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.getAttribute('aria-disabled')
+    ).toBeNull();
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:stop"]')?.getAttribute('aria-disabled')
+    ).toBeNull();
+    await act(async () => {
+      getHub()?.querySelector<HTMLElement>('[data-slash-item-id="cloud:sleep"]')?.click();
+    });
+    expect(onSleep).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'cloud-stop-search',
+            initialValue: '/shutdown',
+            controller: awakeAdminController,
+          }),
+          testI18n
+        )
+      );
+    });
+    await act(async () => {
+      getHub()?.querySelector<HTMLElement>('[data-slash-item-id="cloud:stop"]')?.click();
+    });
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    const awakeMemberController = createController({
+      surface: 'session',
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: false,
+        onWake,
+        onSleep,
+        onStop,
+      },
+    });
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'cloud-awake-member',
+            initialValue: '/cloud ',
+            controller: awakeMemberController,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(
+      getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.getAttribute('aria-disabled')
+    ).toBe('true');
+    expect(getHub()?.querySelector('[data-slash-item-id="cloud:sleep"]')?.textContent).toContain(
+      'Only workspace admins'
+    );
+  });
+
+  it('activates composer and opens Slash Hub on global /, while strictly yielding to inputs, editors, and modals', async () => {
+    const controller = createController();
+
+    function GlobalShortcutHarness() {
+      return (
+        <>
+          <CommandShortcutHost />
+          <input data-testid="other-input" />
+          <div data-testid="editable-div" contentEditable tabIndex={0} />
+          <div className="monaco-editor">
+            <div data-testid="monaco-inner" tabIndex={0} />
+          </div>
+          <div data-today-node="">
+            <div data-testid="today-inner" tabIndex={0} />
+          </div>
+          <Harness initialValue="" controller={controller} />
+        </>
+      );
+    }
+
+    await act(async () => {
+      root.render(withTestI18n(createElement(GlobalShortcutHarness), testI18n));
+    });
+
+    const otherInput = container.querySelector<HTMLInputElement>('[data-testid="other-input"]')!;
+    const editableDiv = container.querySelector<HTMLDivElement>('[data-testid="editable-div"]')!;
+    const monacoInner = container.querySelector<HTMLDivElement>('[data-testid="monaco-inner"]')!;
+    const todayInner = container.querySelector<HTMLDivElement>('[data-testid="today-inner"]')!;
+
+    for (const target of [otherInput, editableDiv, monacoInner, todayInner]) {
+      target.focus();
+      const blockedEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+      await act(async () => {
+        target.dispatchEvent(blockedEvent);
+      });
+      expect(blockedEvent.defaultPrevented).toBe(false);
+      expect(getHub()).toBeNull();
+      expect(getInput().value).toBe('');
+    }
+
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('data-open', '');
+    document.body.appendChild(modal);
+    try {
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      const modalEvent = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+      await act(async () => {
+        document.body.dispatchEvent(modalEvent);
+      });
+      expect(modalEvent.defaultPrevented).toBe(false);
+      expect(getHub()).toBeNull();
+    } finally {
+      modal.remove();
+    }
+
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    const composingEvent = new KeyboardEvent('keydown', {
+      key: '/',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(shouldTriggerGlobalSlashComposer(composingEvent)).toBe(false);
+
+    const modEvent = new KeyboardEvent('keydown', {
+      key: '/',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(shouldTriggerGlobalSlashComposer(modEvent)).toBe(false);
+
+    const globalSlashEvent = new KeyboardEvent('keydown', {
+      key: '/',
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      document.body.dispatchEvent(globalSlashEvent);
+    });
+    expect(globalSlashEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(getInput());
+    expect(getInput().value).toBe('/');
+    expect(getHub()).not.toBeNull();
   });
 
   it('hides ACP Agent Commands when composer has body text while keeping config items and Roles', async () => {

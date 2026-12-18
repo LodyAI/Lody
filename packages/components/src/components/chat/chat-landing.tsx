@@ -80,7 +80,7 @@ import {
   type WorkspaceId,
   deriveDraftSessionTitle,
 } from '@lody/shared';
-import { useCloudQuery, usePlatform } from '@lody/platform/react';
+import { useCloudAction, useCloudQuery, usePlatform } from '@lody/platform/react';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   ArrowUp,
@@ -180,6 +180,7 @@ import {
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineShapeCompactLabel,
   isPendingCloudMachineReadyForAutoSelect,
+  mapCloudMachineOperationError,
   resolveCloudMachineDisplayState,
 } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
@@ -1030,6 +1031,8 @@ function WorkspaceChatLanding({
   } = useWorkspaceCloudMachines();
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const sleepCloudMachineAction = useCloudAction(cloudOperations.cloudMachines.sleep);
+  const canSleepCloudMachine = workspaceRole === 'owner' || workspaceRole === 'admin';
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
   const controlConnectionState = useAtomValue(lodyControlConnectionStateAtom);
   // The durable meta-room first remote sync (which carries machine docs and
@@ -1043,6 +1046,40 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
+  const handleWakeLandingCloudMachine = useCallback(
+    async (machineId: MachineId) => {
+      try {
+        await ensureCloudMachineAwake(machineId, { reason: 'manual', force: true });
+      } catch (error) {
+        toast.error(
+          mapCloudMachineOperationError(
+            error,
+            t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
+            t
+          )
+        );
+      }
+    },
+    [ensureCloudMachineAwake, t]
+  );
+  const handleSleepLandingCloudMachine = useCallback(
+    async (machineId: MachineId) => {
+      if (!workspaceId) return;
+      try {
+        await sleepCloudMachineAction({ workspaceId, lodyMachineId: machineId });
+        toast.info(t('slashHub.cloudMachine.sleepTriggered', 'Putting cloud machine to sleep…'));
+      } catch (error) {
+        toast.error(
+          mapCloudMachineOperationError(
+            error,
+            t('cloudMachines.compute.sleepFailed', 'Could not put cloud machine to sleep.'),
+            t
+          )
+        );
+      }
+    },
+    [sleepCloudMachineAction, t, workspaceId]
+  );
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
   const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
@@ -5432,6 +5469,21 @@ function WorkspaceChatLanding({
       };
     };
 
+    const selectedCloudSummary = desktopSelectedMachineId
+      ? (cloudMachinesById.get(desktopSelectedMachineId) ?? null)
+      : null;
+    const selectedCloudDisplayState = selectedCloudSummary
+      ? resolveCloudMachineDisplayState({
+          cloudMachine: selectedCloudSummary,
+          isRealOnline: desktopSelectedMachineId
+            ? realOnlineMachineIds.has(desktopSelectedMachineId)
+            : false,
+          isWaking: desktopSelectedMachineId
+            ? wakingCloudMachineIds.has(desktopSelectedMachineId)
+            : false,
+        })
+      : null;
+
     return {
       surface: 'new-chat',
       currentMachineId: desktopSelectedMachineId ?? null,
@@ -5439,6 +5491,19 @@ function WorkspaceChatLanding({
       currentMachineResources: desktopSelectedMachineId
         ? (onlineMachineResources.get(desktopSelectedMachineId) ?? null)
         : null,
+      cloudMachine:
+        desktopSelectedMachineId && selectedCloudSummary && selectedCloudDisplayState
+          ? {
+              machineId: desktopSelectedMachineId,
+              machineName: desktopSelectedMachineLabel ?? selectedCloudSummary.displayName,
+              displayState: selectedCloudDisplayState,
+              lifecycleState: selectedCloudSummary.lifecycleState,
+              canSleep: canSleepCloudMachine,
+              onWake: () => handleWakeLandingCloudMachine(desktopSelectedMachineId),
+              onSleep: () => handleSleepLandingCloudMachine(desktopSelectedMachineId),
+              onStop: () => handleSleepLandingCloudMachine(desktopSelectedMachineId),
+            }
+          : undefined,
       machines: {
         options: machineOptions,
         onSelect: handleMachineChange,
@@ -5532,7 +5597,9 @@ function WorkspaceChatLanding({
     branchOptions,
     canAddMoreFiles,
     canAddMoreImages,
+    canSleepCloudMachine,
     chatLandingDraftKey,
+    cloudMachinesById,
     configOptionSelectors,
     configOptionValues,
     contextType,
@@ -5552,12 +5619,15 @@ function WorkspaceChatLanding({
     handleOpenAttachmentPicker,
     handleSelectedLocalBranchChange,
     handleSelectedLocalProjectChange,
+    handleSleepLandingCloudMachine,
+    handleWakeLandingCloudMachine,
     isMobile,
     machines,
     mcpSelection.menu,
     modeOptions,
     modelOptions,
     onlineMachineResources,
+    realOnlineMachineIds,
     refreshQuota,
     repositories,
     resolveAgentRoleAvailability,
@@ -5582,6 +5652,7 @@ function WorkspaceChatLanding({
     t,
     updateLandingRunConfigDraft,
     visibleLocalMachineId,
+    wakingCloudMachineIds,
     workspaceAgentRoles,
   ]);
 

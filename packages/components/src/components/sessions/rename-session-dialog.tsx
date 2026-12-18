@@ -389,7 +389,7 @@ export function RenameSessionDialogView({
   );
 }
 
-const formatGenerateTitleError = (
+export const formatGenerateTitleError = (
   code: SessionGenerateTitleErrorCode,
   t: ReturnType<typeof useTranslation>['t']
 ): string => {

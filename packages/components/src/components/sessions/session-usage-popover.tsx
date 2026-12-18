@@ -322,6 +322,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                     t
                   )}
                   value={window.usedPercent}
+                  tone={window.tone}
                   detail={
                     window.resetsAtEpochSeconds ? (
                       <ResetTime epochSeconds={window.resetsAtEpochSeconds} />
@@ -433,12 +434,14 @@ function UsageRing({ value }: { value: number }) {
 function UsageMeter({
   label,
   value,
+  tone = 'normal',
   detail,
   className,
 }: {
   className?: string;
   label: string;
   value: number;
+  tone?: QuotaTone;
   detail?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -446,16 +449,31 @@ function UsageMeter({
   const valueLabel = t('sessions.usage.usedPercent', '{{percent}}% used', {
     percent: roundedValue,
   });
+  const progressTone =
+    tone === 'critical' ? 'danger' : tone === 'warning' ? 'warning' : 'neutral';
 
   return (
-    <div className={cn(stylex.props(styles.meter).className, className)}>
+    <div
+      className={cn(stylex.props(styles.meter).className, className)}
+      data-usage-tone={tone}
+    >
       <div {...stylex.props(styles.meterRow)}>
         <span {...stylex.props(styles.meterLabel)}>{label}</span>
-        <span {...stylex.props(styles.shrink, styles.mono, styles.muted)}>{valueLabel}</span>
+        <span
+          {...stylex.props(
+            styles.shrink,
+            styles.mono,
+            styles.muted,
+            tone === 'warning' && styles.toneWarning,
+            tone === 'critical' && styles.toneCritical
+          )}
+        >
+          {valueLabel}
+        </span>
       </div>
       <Progress
         value={value}
-        tone="neutral"
+        tone={progressTone}
         aria-label={`${label}: ${valueLabel}`}
         {...stylex.props(styles.progress)}
       />
@@ -497,8 +515,8 @@ const styles = stylex.create({
     lineHeight: '16px',
   },
   stripLabel: {
-    color: colors.tertiaryLabel,
-    fontWeight: 430,
+    color: colors.secondaryLabel,
+    fontWeight: 400,
   },
   stripValue: {
     color: colors.secondaryLabel,

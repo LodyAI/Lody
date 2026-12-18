@@ -1,4 +1,5 @@
 import { GLOBAL_SHORTCUT_DEFAULTS, type GlobalShortcutId } from '@lody/shared';
+import { shouldTriggerGlobalSlashComposer } from '../slash-hub-trigger';
 import type { KeyBinding, Platform, Runtime } from './types';
 
 export type ShortcutCommandId =
@@ -15,6 +16,7 @@ export type ShortcutCommandId =
   | 'session.toggleCurrentPinned'
   | 'session.searchCurrent'
   | 'session.focusInput'
+  | 'session.openSlashHub'
   | 'session.toggleExplorerSidebar'
   | 'session.copyCurrentBranch'
   | 'session.copyUrl'
@@ -81,6 +83,12 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   // Desktop ⌘L focuses the composer. On web the browser owns ⌘L (Open Location),
   // so leave it unbound — the hint chip follows the resolved binding.
   'session.focusInput': [electron('Mod+l')],
+  'session.openSlashHub': [
+    {
+      key: '/',
+      when: (event) => shouldTriggerGlobalSlashComposer(event),
+    },
+  ],
   'session.toggleExplorerSidebar': ['Mod+Alt+b'],
   'session.copyCurrentBranch': ['Alt+Shift+b'],
   'session.copyUrl': ['Alt+Shift+c'],

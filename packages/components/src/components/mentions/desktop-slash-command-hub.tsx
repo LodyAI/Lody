@@ -2,35 +2,51 @@ import * as React from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
 import {
+  AlarmClock,
+  Archive,
+  ArchiveRestore,
+  ArrowUpCircle,
   Bot,
   Box,
   Brain,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  CircleDot,
   Clock,
   Cloud,
+  Copy,
   Folder,
   Gauge,
   GitBranch,
+  GitBranchPlus,
   Lightbulb,
   Monitor,
+  Moon,
   Paperclip,
+  Pencil,
+  Play,
   Plug,
+  Power,
   RefreshCw,
+  Rocket,
   ScrollText,
   Shield,
   SlidersHorizontal,
   Sparkles,
   Terminal,
+  Unlink,
   User,
+  Wand2,
+  X,
   Zap,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { AcpCommandSummary, LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
-import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
+import { corner, space } from '@lody/ui/tokens/scales.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import {
   AgentQuotaHoverCard,
@@ -38,6 +54,7 @@ import {
 } from '@/components/sessions/agent-quota-indicator';
 import type { MentionCategorySources } from '@/components/mentions/mention-registry';
 import { matchedRuns } from '@/components/mentions/mention-two-level-menu';
+import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   detectSlashHubTrigger,
   getScopeSlashToken,
@@ -48,11 +65,7 @@ import {
   type SlashHubScope,
   type SlashTriggerMatch,
 } from '@/lib/slash-hub-trigger';
-import {
-  isWhatsNewUnread,
-  markWhatsNewSeen,
-  WHATS_NEW_DWELL_MS,
-} from '@/lib/slash-hub-whats-new';
+import { isWhatsNewUnread, markWhatsNewSeen } from '@/lib/slash-hub-whats-new';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
 import {
@@ -68,8 +81,8 @@ import {
 } from './slash-hub-items';
 import type { SlashHubController, SlashHubRoleItem } from './slash-hub-types';
 
-const MENU_MAX_HEIGHT_PX = 432;
-const MENU_GAP_PX = 7;
+const MENU_MAX_HEIGHT_PX = 344;
+const MENU_GAP_PX = 6;
 const VIEWPORT_PADDING_PX = 16;
 const HOVER_CARD_WIDTH_PX = 228;
 const HOVER_CARD_GAP_PX = 10;
@@ -83,11 +96,11 @@ const styles = stylex.create({
   menu: {
     boxSizing: 'border-box',
     width: '100%',
-    borderRadius: '15px',
+    borderRadius: popup.radius,
     cornerShape: corner.shape,
     backgroundColor: colors.raisedBackground,
     boxShadow: shadow.popover,
-    padding: '5px',
+    padding: '4px',
     display: 'flex',
     flexDirection: 'column',
     position: 'relative',
@@ -105,19 +118,19 @@ const styles = stylex.create({
     '::-webkit-scrollbar': { display: 'none' },
   },
   scrollFadeBottom: {
-    WebkitMaskImage: 'linear-gradient(to bottom, #000 84%, transparent 100%)',
-    maskImage: 'linear-gradient(to bottom, #000 84%, transparent 100%)',
+    WebkitMaskImage: 'linear-gradient(to bottom, black 86%, transparent 100%)',
+    maskImage: 'linear-gradient(to bottom, black 86%, transparent 100%)',
   },
 
   subHead: {
     display: 'flex',
     alignItems: 'center',
-    gap: '10px',
-    height: '30px',
+    gap: '6px',
+    height: '26px',
     paddingTop: 0,
-    paddingInline: '10px',
+    paddingInline: '8px',
     paddingBottom: '3px',
-    marginBottom: '4px',
+    marginBottom: '3px',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.separator,
@@ -139,9 +152,9 @@ const styles = stylex.create({
     transform: 'translateY(0.5px)',
   },
   subHeadTitle: {
-    fontSize: '13px',
+    fontSize: '12.5px',
     lineHeight: '16px',
-    fontWeight: 560,
+    fontWeight: 500,
     color: colors.label,
     display: 'inline-flex',
     alignItems: 'center',
@@ -151,10 +164,10 @@ const styles = stylex.create({
     marginInlineStart: 'auto',
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '8px',
+    gap: '6px',
     fontSize: '11.5px',
     lineHeight: '16px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -166,10 +179,10 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     display: 'flex',
     alignItems: 'center',
-    gap: '10px',
-    height: '36px',
-    paddingInline: '10px',
-    borderRadius: radius.medium,
+    gap: '8px',
+    height: '29px',
+    paddingInline: '8px',
+    borderRadius: popup.itemRadius,
     cornerShape: corner.shape,
     userSelect: 'none',
     cursor: 'default',
@@ -180,10 +193,10 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     justifyContent: 'center',
-    gap: '3px',
-    paddingBlock: '7px',
-    paddingInline: '10px',
-    borderRadius: radius.medium,
+    gap: '2px',
+    paddingBlock: '5px',
+    paddingInline: '8px',
+    borderRadius: popup.itemRadius,
     cornerShape: corner.shape,
     userSelect: 'none',
     cursor: 'default',
@@ -193,33 +206,33 @@ const styles = stylex.create({
     backgroundColor: popup.highlight,
   },
   rowDim: {
-    opacity: 0.42,
+    opacity: 0.45,
     pointerEvents: 'none',
   },
   rowTop: {
     display: 'flex',
     alignItems: 'center',
-    gap: '10px',
-    height: '20px',
+    gap: '8px',
+    height: '18px',
     minWidth: 0,
   },
   rowText: {
     display: 'flex',
     alignItems: 'baseline',
-    gap: '8px',
+    gap: '6px',
     minWidth: 0,
     flex: '1 1 auto',
-    height: '20px',
-    lineHeight: '20px',
+    height: '18px',
+    lineHeight: '18px',
   },
 
   ico: {
-    width: '16px',
-    height: '16px',
+    width: '15px',
+    height: '15px',
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     flexShrink: 0,
   },
   icoHi: {
@@ -227,25 +240,25 @@ const styles = stylex.create({
   },
   emoji: {
     fontSize: '13px',
-    lineHeight: '16px',
+    lineHeight: '15px',
   },
   name: {
     fontSize: '13px',
-    lineHeight: '20px',
-    fontWeight: 470,
-    color: colors.secondaryLabel,
+    lineHeight: '18px',
+    fontWeight: 400,
+    color: `color-mix(in srgb, ${colors.label} 88%, transparent)`,
     whiteSpace: 'nowrap',
     flexShrink: 0,
   },
   nameHi: {
     color: colors.label,
-    fontWeight: 520,
+    fontWeight: 400,
   },
   desc: {
-    fontSize: '13px',
-    lineHeight: '20px',
+    fontSize: '12.5px',
+    lineHeight: '18px',
     fontWeight: 400,
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
@@ -254,52 +267,53 @@ const styles = stylex.create({
     marginBlock: '-1px',
   },
   descHi: {
-    color: colors.secondaryLabel,
+    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
   },
   matchDim: {
-    color: colors.tertiaryLabel,
-    fontWeight: 430,
+    color: colors.secondaryLabel,
+    fontWeight: 400,
   },
   matchDimHi: {
-    color: colors.secondaryLabel,
+    color: `color-mix(in srgb, ${colors.label} 74%, transparent)`,
+    fontWeight: 400,
   },
   matchHit: {
-    color: colors.secondaryLabel,
-    fontWeight: 560,
+    color: colors.label,
+    fontWeight: 400,
   },
   matchHitHi: {
     color: colors.label,
-    fontWeight: 600,
+    fontWeight: 400,
+    textDecorationLine: 'underline',
+    textUnderlineOffset: '2px',
   },
 
   end: {
     marginInlineStart: 'auto',
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '8px',
-    height: '20px',
+    gap: '6px',
+    height: '18px',
     flexShrink: 0,
-    fontSize: '12px',
-    lineHeight: '20px',
-    color: colors.tertiaryLabel,
+    fontSize: '11.5px',
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
   endHi: {
-    color: colors.label,
+    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
   },
   chev: {
-    width: '14px',
-    height: '14px',
+    width: '13px',
+    height: '13px',
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     color: colors.tertiaryLabel,
-    opacity: 0.65,
     flexShrink: 0,
   },
   chevHi: {
-    color: colors.secondaryLabel,
-    opacity: 1,
+    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
   },
   checkSlot: {
     width: '14px',
@@ -317,37 +331,57 @@ const styles = stylex.create({
     backgroundColor: colors.accent,
     flexShrink: 0,
   },
+  dismissBtn: {
+    width: '18px',
+    height: '18px',
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: '4px',
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': popup.highlight,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
+  },
 
   rowSub: {
-    paddingInlineStart: '26px',
+    paddingInlineStart: '23px',
     display: 'flex',
     alignItems: 'center',
-    gap: '12px',
-    height: '18px',
-    fontSize: '11.5px',
-    lineHeight: '18px',
-    color: colors.tertiaryLabel,
+    gap: '10px',
+    height: '16px',
+    fontSize: '11px',
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
     overflow: 'hidden',
   },
   rowSubHi: {
-    color: colors.secondaryLabel,
+    color: `color-mix(in srgb, ${colors.label} 82%, transparent)`,
   },
   mStat: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: '5px',
-    height: '18px',
-    lineHeight: '18px',
+    gap: '4px',
+    height: '16px',
+    lineHeight: '16px',
     whiteSpace: 'nowrap',
   },
   mLbl: {
     fontSize: '11px',
-    lineHeight: '18px',
-    color: colors.tertiaryLabel,
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
   },
   mBar: {
-    width: '24px',
+    width: '22px',
     height: '4px',
     borderRadius: '999px',
     backgroundColor: colors.trayBackground,
@@ -360,7 +394,7 @@ const styles = stylex.create({
     insetBlock: 0,
     insetInlineStart: 0,
     borderRadius: '999px',
-    backgroundColor: colors.tertiaryLabel,
+    backgroundColor: colors.secondaryLabel,
   },
   mBarFillWidth: (width: string) => ({ width }),
   mBarWarn: { backgroundColor: colors.warning },
@@ -370,11 +404,11 @@ const styles = stylex.create({
   toneCrit: { color: colors.destructive },
 
   empty: {
-    paddingBlock: space[2],
-    paddingInline: '10px',
+    paddingBlock: space[1.5],
+    paddingInline: '8px',
     fontSize: '12.5px',
-    lineHeight: '20px',
-    color: colors.tertiaryLabel,
+    lineHeight: '18px',
+    color: colors.secondaryLabel,
     userSelect: 'none',
   },
 
@@ -427,6 +461,21 @@ function renderItemIcon(item: SlashHubMenuItem): React.ReactNode {
     command: <Terminal {...iconProps} />,
     refresh: <RefreshCw {...iconProps} />,
     config: <SlidersHorizontal {...iconProps} />,
+    settle: <CheckCircle2 {...iconProps} />,
+    focus: <ArrowUpCircle {...iconProps} />,
+    snooze: <AlarmClock {...iconProps} />,
+    status: <CircleDot {...iconProps} />,
+    parent: <GitBranchPlus {...iconProps} />,
+    unlink: <Unlink {...iconProps} />,
+    copy: <Copy {...iconProps} />,
+    archive: <Archive {...iconProps} />,
+    unarchive: <ArchiveRestore {...iconProps} />,
+    rename: <Pencil {...iconProps} />,
+    'ai-rename': <Wand2 {...iconProps} />,
+    'auto-delivery': <Rocket {...iconProps} />,
+    'power-wake': <Play {...iconProps} />,
+    'power-sleep': <Moon {...iconProps} />,
+    'power-stop': <Power {...iconProps} />,
   };
   return map[item.icon] ?? <SlidersHorizontal {...iconProps} />;
 }
@@ -610,13 +659,31 @@ export type DesktopSlashCommandHubProps = {
   onInsertAgentRoleMention?: (item: SlashHubRoleItem, replaceStart: number, replaceEnd: number) => boolean;
   onInsertCommandMention?: (commandToken: string, replaceStart: number, replaceEnd: number) => boolean;
   disabled?: boolean;
+  globalShortcutEnabled?: boolean;
 };
 
 export type DesktopSlashCommandHubHandle = {
   handleKeyDown: (event: React.KeyboardEvent<ComposerInputElement>) => boolean;
   syncSelection: () => void;
+  openViaShortcut: () => boolean;
   isOpen: () => boolean;
 };
+
+function isComposerAcceptingGlobalSlash(element: ComposerInputElement | null): boolean {
+  if (!element || !element.isConnected) return false;
+  if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+  if (
+    element instanceof HTMLTextAreaElement
+      ? element.disabled || element.readOnly
+      : element.hasAttribute('data-disabled') || element.getAttribute('aria-disabled') === 'true'
+  ) {
+    return false;
+  }
+  if (typeof element.checkVisibility === 'function') {
+    return element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true });
+  }
+  return true;
+}
 
 export const DesktopSlashCommandHub = React.forwardRef<
   DesktopSlashCommandHubHandle,
@@ -632,6 +699,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     onInsertAgentRoleMention,
     onInsertCommandMention,
     disabled = false,
+    globalShortcutEnabled = true,
   },
   forwardedRef
 ) {
@@ -803,24 +871,29 @@ export const DesktopSlashCommandHub = React.forwardRef<
     dismissedTriggerKey !== triggerKey &&
     !autoDismissedByZeroMatch;
 
-  const firstEnabledIndex = React.useMemo(
-    () => view.items.findIndex((item) => !item.disabled),
-    [view.items]
-  );
+  const defaultCandidateIndex = React.useMemo(() => {
+    if (effectiveScope === null && effectiveQuery.length === 0) {
+      const firstNormal = view.items.findIndex(
+        (item) => !item.disabled && item.id !== 'cat:whats-new'
+      );
+      if (firstNormal !== -1) return firstNormal;
+    }
+    return view.items.findIndex((item) => !item.disabled);
+  }, [effectiveQuery.length, effectiveScope, view.items]);
 
   const defaultHighlightIndex = React.useMemo(() => {
-    if (firstEnabledIndex === -1) return -1;
+    if (defaultCandidateIndex === -1) return -1;
     const shouldHighlight = shouldDefaultHighlightSlashMatch({
       isMidSentence: triggerMatch?.isMidSentence ?? false,
       query: effectiveQuery,
       topMatchTier: view.topMatchTier,
       inSubScope: effectiveScope !== null,
     });
-    return shouldHighlight ? firstEnabledIndex : -1;
+    return shouldHighlight ? defaultCandidateIndex : -1;
   }, [
+    defaultCandidateIndex,
     effectiveQuery,
     effectiveScope,
-    firstEnabledIndex,
     triggerMatch?.isMidSentence,
     view.topMatchTier,
   ]);
@@ -836,22 +909,16 @@ export const DesktopSlashCommandHub = React.forwardRef<
       ? (view.items[highlightedIndex] ?? null)
       : null;
 
+  const dismissWhatsNew = React.useCallback(() => {
+    markWhatsNewSeen();
+    setWhatsNewUnread(false);
+  }, []);
+
   React.useEffect(() => {
-    if (
-      !open ||
-      !whatsNewUnread ||
-      effectiveScope !== null ||
-      effectiveQuery.length > 0 ||
-      highlightedItem?.id !== 'cat:whats-new'
-    ) {
-      return undefined;
+    if (open && effectiveScope === 'whats-new' && whatsNewUnread) {
+      dismissWhatsNew();
     }
-    const timer = window.setTimeout(() => {
-      markWhatsNewSeen();
-      setWhatsNewUnread(false);
-    }, WHATS_NEW_DWELL_MS);
-    return () => window.clearTimeout(timer);
-  }, [effectiveQuery.length, effectiveScope, highlightedItem?.id, open, whatsNewUnread]);
+  }, [dismissWhatsNew, effectiveScope, open, whatsNewUnread]);
 
   const executeItem = React.useCallback(
     (
@@ -1075,18 +1142,36 @@ export const DesktopSlashCommandHub = React.forwardRef<
     const sel = promptElement
       ? getComposerSelection(promptElement)
       : { start: currentText.length, end: currentText.length };
-    const before = currentText.slice(0, sel.start);
-    const after = currentText.slice(sel.end);
+    const isFocused = Boolean(promptElement && promptElement.ownerDocument?.activeElement === promptElement);
+    const insertAtStart = isFocused ? sel.start : currentText.length;
+    const insertAtEnd = isFocused ? sel.end : currentText.length;
+    const before = currentText.slice(0, insertAtStart);
+    const after = currentText.slice(insertAtEnd);
     const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
     const inserted = needsLeadingSpace ? ' /' : '/';
     const nextValue = before + inserted + after;
     const nextCaret = before.length + inserted.length;
+    promptElement?.focus({ preventScroll: true });
     setDismissedTriggerKey(null);
     setActiveScope(null);
     setOpenedViaShortcut(true);
     applyRewrite(nextValue, nextCaret);
     return true;
   }, [applyRewrite, disabled, promptElement, promptValue]);
+
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => isComposerAcceptingGlobalSlash(promptElement),
+      run: () => {
+        openViaShortcut();
+      },
+    },
+    !disabled && globalShortcutEnabled
+  );
 
   const handleKeyDown = React.useCallback(
     (event: React.KeyboardEvent<ComposerInputElement>): boolean => {
@@ -1258,9 +1343,10 @@ export const DesktopSlashCommandHub = React.forwardRef<
     () => ({
       handleKeyDown,
       syncSelection,
+      openViaShortcut,
       isOpen: () => open,
     }),
-    [handleKeyDown, open, syncSelection]
+    [handleKeyDown, open, openViaShortcut, syncSelection]
   );
 
   const menuRef = React.useRef<HTMLDivElement | null>(null);
@@ -1476,6 +1562,26 @@ export const DesktopSlashCommandHub = React.forwardRef<
                           data-testid="whats-new-unread-dot"
                           aria-hidden="true"
                         />
+                      ) : null}
+                      {item.dismissibleWhatsNew ? (
+                        <button
+                          type="button"
+                          data-testid="whats-new-dismiss"
+                          aria-label={t('slashHub.whatsNew.dismiss', "Dismiss What's New")}
+                          title={t('slashHub.whatsNew.dismiss', "Dismiss What's New")}
+                          {...stylex.props(styles.dismissBtn)}
+                          onMouseDown={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                          }}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            dismissWhatsNew();
+                          }}
+                        >
+                          <X size={12} strokeWidth={1.8} aria-hidden="true" />
+                        </button>
                       ) : null}
                       {item.weeklyQuota ? (
                         <AgentWeeklyQuotaChip

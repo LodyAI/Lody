@@ -1,3 +1,7 @@
+import { hasBlockingOverlay } from './blocking-overlay';
+import { isPreviewFocusCaptured } from './commands/preview-focus-capture';
+import { isImeComposingNativeKeyboardEvent } from './ime';
+
 export type SlashTriggerChar = '/' | '、';
 
 export type SlashHubScope =
@@ -8,10 +12,13 @@ export type SlashHubScope =
   | 'reasoning'
   | 'usage'
   | 'machine'
+  | 'cloud-machine'
   | 'project'
   | 'branch'
   | 'permission'
   | 'mcp'
+  | 'snooze'
+  | 'status'
   | 'prompts'
   | 'commands'
   | `config:${string}`;
@@ -41,11 +48,17 @@ const INLINE_SCOPE_ALIAS_MAP: Readonly<Record<string, SlashHubScope>> = {
   usage: 'usage',
   quota: 'usage',
   machine: 'machine',
+  cloud: 'cloud-machine',
+  'cloud-machine': 'cloud-machine',
+  power: 'cloud-machine',
   project: 'project',
   branch: 'branch',
   permission: 'permission',
   mode: 'permission',
   mcp: 'mcp',
+  snooze: 'snooze',
+  later: 'snooze',
+  status: 'status',
   prompt: 'prompts',
   prompts: 'prompts',
   command: 'commands',
@@ -219,4 +232,65 @@ export function replaceSlashTriggerSpan(
     nextValue: before + replacement + after,
     nextCaret: before.length + replacement.length,
   };
+}
+
+const EDITABLE_ANCESTOR_SELECTOR = [
+  'input',
+  'textarea',
+  'select',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[role="textbox"]',
+  '[role="searchbox"]',
+  '[role="combobox"]',
+  '.monaco-editor',
+  '.cm-editor',
+  '.ProseMirror',
+  '[data-today-node]',
+  '[data-lody-composer-input]',
+  '[data-keyboard-nav="composer"]',
+].join(', ');
+
+const MODAL_ANCESTOR_SELECTOR = [
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[aria-modal="true"]',
+  '[data-lody-dialog-content]',
+  '[cmdk-root]',
+].join(', ');
+
+function isEditableTarget(node: EventTarget | Element | null): boolean {
+  if (!node || typeof (node as Element).tagName !== 'string') return false;
+  const el = node as HTMLElement;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  const attr = el.getAttribute('contenteditable');
+  if (attr !== null && attr.toLowerCase() !== 'false') return true;
+  if (typeof el.closest === 'function') {
+    if (el.closest(EDITABLE_ANCESTOR_SELECTOR) !== null) return true;
+    if (el.closest(MODAL_ANCESTOR_SELECTOR) !== null) return true;
+  }
+  return false;
+}
+
+export function shouldTriggerGlobalSlashComposer(
+  event: KeyboardEvent,
+  doc: Document | null = typeof document !== 'undefined' ? document : null
+): boolean {
+  if (event.defaultPrevented) return false;
+  if (event.key !== '/') return false;
+  if (event.metaKey || event.ctrlKey || event.altKey) return false;
+  if (isImeComposingNativeKeyboardEvent(event)) return false;
+  if (isPreviewFocusCaptured()) return false;
+  if (isEditableTarget(event.target)) return false;
+  const ownerDoc =
+    doc ??
+    (event.target && 'ownerDocument' in event.target
+      ? ((event.target as Node).ownerDocument ?? null)
+      : null);
+  if (ownerDoc) {
+    if (isEditableTarget(ownerDoc.activeElement)) return false;
+    if (hasBlockingOverlay(ownerDoc, { includeMenus: true })) return false;
+  }
+  return true;
 }

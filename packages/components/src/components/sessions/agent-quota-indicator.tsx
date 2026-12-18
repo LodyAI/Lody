@@ -81,7 +81,7 @@ const styles = stylex.create({
   cardPlan: {
     fontSize: '11px',
     lineHeight: '20px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     flexShrink: 0,
     whiteSpace: 'nowrap',
   },
@@ -122,7 +122,7 @@ const styles = stylex.create({
   fill: {
     height: '100%',
     borderRadius: '999px',
-    backgroundColor: colors.tertiaryLabel,
+    backgroundColor: colors.secondaryLabel,
   },
   fillWarning: {
     backgroundColor: colors.warning,
@@ -134,7 +134,7 @@ const styles = stylex.create({
   reset: {
     fontSize: '10.5px',
     lineHeight: '15px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
   },
   cardFoot: {
     paddingTop: '8px',
@@ -147,7 +147,7 @@ const styles = stylex.create({
     gap: space[2],
     fontSize: '11px',
     lineHeight: '16px',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
   cardFootMachine: {
