@@ -39,8 +39,7 @@ import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { canUseRichEffects, jellyfishQuality } from '@site/lib/site-effects';
 import { WaterControls } from './landing-water';
 import { useLandingEgg } from './landing-icon';
-import { MemphisChat, MemphisJelly, MemphisScene } from './landing-memphis';
-import memphisStyles from '../app/landing-memphis.css?raw';
+import type { MemphisTheme } from './landing-memphis';
 import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
 import { LandingPromoBanner } from './promo-banner';
@@ -49,7 +48,7 @@ import { SiteNav } from './site-nav';
 
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
-function ClosingJellyfish({ onSwitch, memphis }: { onSwitch: () => void; memphis: boolean }) {
+function ClosingJellyfish({ onSwitch, memphis }: { onSwitch: () => void; memphis: MemphisTheme }) {
   const { icon, tap } = useLandingEgg(onSwitch);
   const waterRef = useRef<HTMLCanvasElement>(null);
   const ref = useRef<HTMLCanvasElement>(null);
@@ -87,7 +86,7 @@ function ClosingJellyfish({ onSwitch, memphis }: { onSwitch: () => void; memphis
   if (memphis)
     return (
       <>
-        <MemphisJelly onHit={() => tap('jellyfish')} />
+        <memphis.MemphisJelly onHit={() => tap('jellyfish')} />
         {icon}
       </>
     );
@@ -341,7 +340,7 @@ function Feature({
   href: string;
   children: ReactNode;
   command?: ReactNode;
-  memphis?: boolean;
+  memphis?: MemphisTheme;
 }) {
   return (
     <section id={command ? 'connect' : 'dispatch'} className="landing-feature">
@@ -358,7 +357,7 @@ function Feature({
       </div>
       <div className="landing-feature__visual">
         {memphis ? (
-          <MemphisScene cell={15} />
+          <memphis.MemphisScene cell={15} />
         ) : (
           <GlassPanel machine={!!command}>{children}</GlassPanel>
         )}
@@ -374,7 +373,7 @@ function MobileApp({
 }: {
   language: ScreenshotLanguage;
   copy: LandingCopy;
-  memphis: boolean;
+  memphis: MemphisTheme;
 }) {
   const t = copy.mobileApp;
   return (
@@ -413,7 +412,7 @@ function MobileApp({
         </div>
       </div>
       {memphis ? (
-        <MemphisChat language={language} phone />
+        <memphis.MemphisChat language={language} phone />
       ) : (
         <div className="landing-mobile-screen">
           <ThemedCapture
@@ -528,8 +527,12 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
   const home = useRef<HTMLDivElement>(null);
-  const [memphis, setMemphis] = useState(false);
-  const toggleMemphis = useCallback(() => setMemphis((active) => !active), []);
+  const [memphis, setMemphis] = useState<MemphisTheme>(null);
+  const toggleMemphis = useCallback(() => {
+    void import('./landing-memphis')
+      .then((theme) => setMemphis((active) => (active ? null : theme)))
+      .catch(() => {}); // A missing optional chunk leaves the standard homepage usable.
+  }, []);
   useEffect(() => {
     const root = home.current;
     const { connection } = navigator as Navigator & {
@@ -537,24 +540,43 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
     };
     if (!root || connection?.saveData || connection?.effectiveType?.includes('2g')) return;
 
-    // Hidden tabs never approach the viewport. Fetch their posters, not their videos.
-    const light = document.documentElement.classList.contains('light');
-    const theme = light ? 'light' : 'dark';
-    for (const image of root.querySelectorAll<HTMLImageElement>(
-      `#workflow img[data-theme="${theme}"]`
-    )) {
-      image.loading = 'eager';
-    }
+    // Warm hidden tabs well before the gallery, without competing with the hero on phones.
+    const gallery = root.querySelector('#workflow');
+    const warmGallery = () => {
+      const light = document.documentElement.classList.contains('light');
+      for (const theme of light ? ['light', 'dark'] : ['dark', 'light']) {
+        for (const image of gallery?.querySelectorAll<HTMLImageElement>(
+          `img[data-theme="${theme}"]`
+        ) ?? []) {
+          image.loading = 'eager';
+        }
+      }
+    };
+    const deferGallery =
+      gallery && matchMedia('(max-width: 768px)').matches && window.IntersectionObserver;
+    const observer = deferGallery
+      ? new IntersectionObserver(
+          ([entry], view) => {
+            if (!entry.isIntersecting) return;
+            view.disconnect();
+            warmGallery();
+          },
+          { rootMargin: '2200px 0px' }
+        )
+      : null;
+    if (gallery && observer) observer.observe(gallery);
 
     // Keep native picture selection so phones only warm the matching phone image.
-    return scheduleAfterLoadIdle(() => {
+    const cancel = scheduleAfterLoadIdle(() => {
+      if (!observer) warmGallery();
+      const light = document.documentElement.classList.contains('light');
       const other = light ? 'dark' : 'light';
       for (const image of root.querySelectorAll<HTMLImageElement>(
         `picture[data-theme="${other}"] > img, img[data-theme="${other}"]`
       )) {
+        if (gallery?.contains(image)) continue;
         image.fetchPriority = 'low';
         image.loading = 'eager';
-        void image.decode().catch(() => {});
       }
       if (matchMedia('(min-width: 1024px)').matches) {
         const handset = new Image();
@@ -562,6 +584,10 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
         handset.src = `/landing/handset-${language}${light ? '' : '-light'}.webp`;
       }
     });
+    return () => {
+      observer?.disconnect();
+      cancel();
+    };
   }, [language]);
 
   return (
@@ -569,9 +595,9 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
       ref={home}
       className="site-frame landing-home"
       data-locale={locale}
-      data-memphis={memphis || undefined}
+      data-memphis={memphis ? true : undefined}
     >
-      {memphis && <style>{memphisStyles}</style>}
+      {memphis && <style>{memphis.styles}</style>}
       <SiteAnchor className="landing-skip" href="#main-content">
         {t.skipToContent}
       </SiteAnchor>
@@ -597,7 +623,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
             <LandingDownloads locale={locale} hero />
           </div>
           {memphis ? (
-            <MemphisChat language={language} />
+            <memphis.MemphisChat language={language} />
           ) : (
             <Workspace language={language} copy={t} />
           )}

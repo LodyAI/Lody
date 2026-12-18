@@ -141,6 +141,7 @@ function usePrimaryRoutes(locale: SiteLocale) {
       deviceMemory?: number;
     };
     if (
+      matchMedia('(hover: none), (pointer: coarse)').matches ||
       connection?.saveData ||
       /2g|3g/.test(connection?.effectiveType ?? '') ||
       (deviceMemory && deviceMemory <= 4) ||

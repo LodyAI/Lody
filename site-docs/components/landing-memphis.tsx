@@ -2,6 +2,9 @@ import { useEffect, useRef } from 'react';
 import { ArrowUp, GitBranch, Plus, Sparkles, Terminal, Check, Ellipsis } from 'lucide-react';
 import { WaterControls } from './landing-water';
 
+export { default as styles } from '../app/landing-memphis.css?raw';
+export type MemphisTheme = typeof import('./landing-memphis') | null;
+
 // The illustration sheet has slightly unequal gutters. Keep each scene intact at every size.
 const rows = [0, 275, 520, 769, 1024];
 const columns = [

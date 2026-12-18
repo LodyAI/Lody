@@ -32,9 +32,10 @@ Screenshot notes live in
   show the top of the App in the first viewport. Use a native picture source
   for portrait screens so a small phone does not fetch a desktop screenshot.
 - Keep the hero level on load, hover and scroll. Pick the saved theme in
-  first-paint CSS so only the visible picture loads initially. Warm current-theme
-  feature posters after hydration and alternate-theme images after load at idle
-  unless saving data or on 2G. Keep native screenshots,
+  first-paint CSS so only the visible picture loads initially. Warm both themes'
+  gallery posters before the section comes into view on phones and at idle
+  after load on desktop. Skip warming on data saver or 2G. Load the Memphis
+  theme on the first closing icon tap. Keep native screenshots,
   gallery links and the enlarged view in the same theme.
 - Only the machine picker and parent session report tilt toward the mouse.
   Keep touch scrolling native and never request motion sensors. Render the

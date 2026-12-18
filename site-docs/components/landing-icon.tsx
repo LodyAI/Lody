@@ -50,34 +50,47 @@ function SignalBreak() {
 
 export function useLandingEgg(onSwitch: () => void) {
   const trigger = useRef<'icon' | 'jellyfish' | null>(null);
-  const taps = useRef<{ icon: number[]; jellyfish: number[] }>({ icon: [], jellyfish: [] });
+  const taps = useRef({
+    icon: { count: 0, last: 0 },
+    jellyfish: { count: 0, last: 0 },
+  });
   const [sheen, setSheen] = useState(0);
   const [ready, setReady] = useState(false);
   const [phase, setPhase] = useState<'idle' | number>('idle');
 
   const tap = useCallback((target: 'icon' | 'jellyfish') => {
+    if (target === 'icon' && !taps.current.icon.count && !trigger.current) {
+      // Start loading the optional theme on the first tap, before the switch.
+      void import('./landing-memphis').catch(() => {});
+    }
     if (target === 'icon') setSheen((id) => id + 1);
     setReady(true);
-    const now = performance.now();
-    taps.current[target] = [...taps.current[target].filter((t) => now - t < 1500), now];
-    if (taps.current[target].length < 3) return;
-    taps.current[target] = [];
+    // Ignore extra taps during the transition, including ones on the other jellyfish.
     if (trigger.current) return;
+    const now = performance.now();
+    const streak = taps.current[target];
+    streak.count = now - streak.last <= 1200 ? streak.count + 1 : 1;
+    streak.last = now;
+    if (streak.count < 3) return;
+    taps.current.icon.count = taps.current.jellyfish.count = 0;
     trigger.current = target;
     setPhase(0);
   }, []);
 
   useEffect(() => {
     if (phase === 'idle') return;
-    const timer = window.setTimeout(() => {
-      if (phase + 1 < variants.length) {
-        setPhase(phase + 1);
-        return;
-      }
-      if (trigger.current === 'icon') onSwitch();
-      trigger.current = null;
-      setPhase('idle');
-    }, 210);
+    const timer = window.setTimeout(
+      () => {
+        if (phase + 1 < variants.length) {
+          setPhase(phase + 1);
+          return;
+        }
+        if (trigger.current === 'icon') onSwitch();
+        trigger.current = null;
+        setPhase('idle');
+      },
+      trigger.current === 'icon' ? 120 : 210
+    );
     return () => clearTimeout(timer);
   }, [phase, onSwitch]);
 
@@ -86,7 +99,29 @@ export function useLandingEgg(onSwitch: () => void) {
       type="button"
       className="landing-icon"
       aria-label="Lody"
-      onClick={() => tap('icon')}
+      onClick={(event) => {
+        tap('icon');
+        if (phase !== 'idle' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        // Animate only the artwork so repeated taps always hit the same button.
+        const mark = event.currentTarget.querySelector('img');
+        mark?.getAnimations().forEach((animation) => animation.cancel());
+        mark?.animate(
+          [
+            {
+              transform: 'translate(-4px, 1px) skewX(-10deg) scale(.94)',
+              filter: 'drop-shadow(7px 0 cyan)',
+            },
+            {
+              transform: 'translate(4px, -2px) skewX(8deg)',
+              filter: 'drop-shadow(-6px 0 #ff22ac)',
+            },
+            { transform: 'translateX(-2px) scale(1.08)', filter: 'drop-shadow(3px 0 #befc36)' },
+            { transform: 'translateX(1px)', filter: 'none' },
+            { transform: 'none', filter: 'none' },
+          ],
+          { duration: 190, easing: 'steps(5, end)' }
+        );
+      }}
       data-phase={phase}
     >
       <img
