@@ -3,7 +3,11 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { getInstallationProfile, getLodyDataDir } = require('./installation-profile.cjs');
+const {
+  getInstallationProfile,
+  getLocalDaemonRunDir,
+  ensureLocalDaemonRunDir,
+} = require('./installation-profile.cjs');
 
 const HOST_TCP_ADDRESS = '127.0.0.1';
 const HOST_REQUEST_TIMEOUT_MS = 800;
@@ -45,25 +49,6 @@ function getE2eHostPipe(nodePlatform = process.platform) {
     throw new Error(`${E2E_HOST_PIPE_ENV} must use the \\\\.\\pipe\\lody-e2e-<id> namespace`);
   }
   return pipe;
-}
-
-function getLocalDaemonRunDir(platform) {
-  return path.join(getLodyDataDir(platform), 'run');
-}
-
-function ensureHostRunDir(runDir) {
-  const existed = fs.existsSync(runDir);
-  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
-    fs.chmodSync(runDir, 0o700);
-    if (typeof process.getuid === 'function') {
-      const stat = fs.statSync(runDir);
-      const uid = process.getuid();
-      if (stat.uid !== uid) {
-        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
-      }
-    }
-  }
 }
 
 function getLocalCliHostEndpoint(platform) {
@@ -216,8 +201,8 @@ function removeStaleUnixSocket(socketPath) {
 function hostSocketLockIsStale(lockPath) {
   try {
     const stats = fs.lstatSync(lockPath);
-    // The CJS mirror cannot load the ESM process layer; only its bounded
-    // acquisition lock uses this age fallback, never a live process check.
+    // The lock is only held across a bounded local probe and listen; the
+    // acquisition lock uses this age fallback and never signals a PID.
     return Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS;
   } catch (error) {
     if (error && error.code === 'ENOENT') return false;
@@ -360,7 +345,7 @@ async function acquireLocalCliHostLease(options) {
   let releaseSocketLock;
   try {
     if (socketPath !== undefined) {
-      ensureHostRunDir(path.dirname(socketPath));
+      ensureLocalDaemonRunDir(path.dirname(socketPath));
       releaseSocketLock = acquireHostSocketLock(`${socketPath}.lock`);
       if (!releaseSocketLock) {
         return occupiedBy(await probeLocalCliHost(endpoint));

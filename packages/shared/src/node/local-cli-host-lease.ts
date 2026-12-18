@@ -8,9 +8,11 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { getInstallationProfile } from './installation-profile';
-import { ensureLocalDaemonRunDir, getLocalDaemonRunDir } from './local-ipc';
-import { isPidAliveSyncLegacy } from './process';
+import {
+  ensureLocalDaemonRunDir,
+  getInstallationProfile,
+  getLocalDaemonRunDir,
+} from './installation-profile';
 import type { PlatformKind } from '../platform-kind';
 
 const HOST_TCP_ADDRESS = '127.0.0.1';
@@ -279,9 +281,9 @@ function removeStaleUnixSocket(socketPath: string): void {
 function hostSocketLockIsStale(lockPath: string): boolean {
   try {
     const stats = fs.lstatSync(lockPath);
-    if (Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS) return true;
-    const pid = Number(fs.readFileSync(lockPath, 'utf8').trim());
-    return Number.isSafeInteger(pid) && pid > 0 && !isPidAliveSyncLegacy(pid);
+    // The lock is only held across a bounded local probe and listen; the
+    // acquisition lock uses this age fallback and never signals a PID.
+    return Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
