@@ -51,7 +51,11 @@ import { lodyAgentFeatureEnabledAtom } from '@/atoms/settings';
 import type { DesktopOnboardingProviderSelection } from '@/atoms/onboarding';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
-import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
+import {
+  applyRefreshedCapability,
+  hasActiveJoinedMachineFlockRoom,
+  resyncMachineFlockRows,
+} from '@/hooks/use-machine-flock-rows';
 import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
 import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runtime-progress';
 import { AgentIcon } from '@/components/icons/agent-icon';
@@ -1067,13 +1071,20 @@ export function ProvidersScreen({
           response.error || t('agents.acpCapabilities.refreshError', 'Refresh failed')
         );
       }
-      // The machine flock doc only syncs once per session; force a re-sync so
-      // the freshly probed capabilities surface without a reload.
-      await resyncMachineFlockRows(runtime, args.machineId, {
-        refreshedCapability: response.capability
-          ? { configId: response.configId, value: response.capability }
-          : undefined,
-      });
+      const refreshedCapability = response.capability
+        ? { configId: response.configId, value: response.capability }
+        : undefined;
+      if (refreshedCapability) {
+        applyRefreshedCapability(runtime, args.machineId, refreshedCapability);
+      }
+      if (!hasActiveJoinedMachineFlockRoom(runtime, args.machineId)) {
+        const resync = resyncMachineFlockRows(runtime, args.machineId, {
+          refreshedCapability,
+        }).catch(() => undefined);
+        if (!refreshedCapability) {
+          await resync;
+        }
+      }
       return response;
     },
     [localMachineId, runtime, t, workspaceId]

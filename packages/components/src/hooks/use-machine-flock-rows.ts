@@ -866,6 +866,7 @@ export async function resyncMachineFlockRows(
 ): Promise<void> {
   const normalizedMachineId = normalizeMachineId(machineId);
   if (!runtime || !normalizedMachineId) return;
+  applyRefreshedCapability(runtime, normalizedMachineId, options.refreshedCapability);
   const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, normalizedMachineId);
   const handle = await openMachineFlockDoc(runtime, normalizedMachineId);
   const syncResult = await syncMachineFlockRowsOnce(cacheKey, handle, {
@@ -886,7 +887,6 @@ export async function resyncMachineFlockRows(
     syncedRemote: syncResult.syncedRemote,
     version,
   });
-  applyRefreshedCapability(runtime, normalizedMachineId, options.refreshedCapability);
   if (options.requireRemoteSync && !syncResult.syncedRemote) {
     throw new Error(`Failed to sync Machine Flock rows for ${normalizedMachineId}`);
   }
@@ -1372,7 +1372,9 @@ export function useMachineFlockRowsByMachineIdsState(
         continue;
       }
       const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, machineId);
-      if (hasMaterializedMachineFlockFamily(machineFlockRowsStore, runtime, cacheKey, familiesKey)) {
+      if (
+        hasMaterializedMachineFlockFamily(machineFlockRowsStore, runtime, cacheKey, familiesKey)
+      ) {
         loaded.add(machineId);
       }
     }

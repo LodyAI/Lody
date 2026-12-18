@@ -131,6 +131,7 @@ const mounted = vi.hoisted(() => ({
   removeSetup: async (_id: string) => {},
   probe: async () => ({ success: true }),
   authTargets: [] as MachineAcpAuthenticationArgs[],
+  authPromise: null as null | (() => Promise<unknown>),
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
   rowsByMachineId: {} as Record<string, unknown>,
   rowsVersion: 0,
@@ -293,7 +294,10 @@ vi.mock('@/hooks/use-machine-acp-authentication', () => ({
   useMachineAcpAuthentication: () => ({
     startAuthentication: (args: MachineAcpAuthenticationArgs) => {
       mounted.authTargets.push(args);
-      return { requestId: 'pending-auth', promise: new Promise(() => {}) };
+      return {
+        requestId: 'pending-auth',
+        promise: mounted.authPromise ? mounted.authPromise() : new Promise(() => {}),
+      };
     },
     cancelAuthentication: async () => {},
     submitAuthorizationCode: async () => {},
@@ -2632,5 +2636,135 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(container.textContent).toContain(
       'Update Lody on MyMac to scan and configure external Sorbet and Pi plugins.'
     );
+  });
+
+  it('re-reads local store queries after provider sign-in without triggering unfiltered network refresh or a duplicate capability probe', async () => {
+    mounted.machine = machine({
+      protocolCapabilities: {
+        ...PLAINTEXT_DAEMON,
+        acpAuthenticationInteractions: 2,
+        acpAuthenticationMethodSelection: 1,
+      },
+    });
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: mounted.machine } as never);
+    let probeCalls = 0;
+    const prevProbe = mounted.probe;
+    mounted.probe = async () => {
+      probeCalls += 1;
+      return { success: true };
+    };
+    let resolveAuth!: (response: Record<string, unknown>) => void;
+    mounted.authPromise = () =>
+      new Promise((resolve) => {
+        resolveAuth = resolve;
+      });
+    const refreshParams: Array<Record<string, unknown> | undefined> = [];
+    const deepseekMethod = {
+      id: 'sorbet:deepseek:api_key',
+      providerId: 'deepseek',
+      providerName: 'DeepSeek',
+      type: 'api_key' as const,
+      name: 'API key',
+      isCustom: false,
+    };
+    store.set(localMachineIdAtom, machineId);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'local-post-auth-sync-store',
+      requestLocalSorbetCredentials: async (_id: string, request: { method: string }) => {
+        mounted.calls.push(request.method);
+        return {
+          type: 'sorbet/credentials-list',
+          credentials: [],
+          authenticationMethods: [deepseekMethod],
+        };
+      },
+      requestLocalSorbetProviders: async (
+        _id: string,
+        request: { method: string; params?: Record<string, unknown> }
+      ) => {
+        mounted.calls.push(request.method);
+        if (request.method === 'sorbet/providers-refresh') {
+          refreshParams.push(request.params);
+          return { type: 'sorbet/providers-refresh' };
+        }
+        return runtime.requestLocalSorbetProviders(_id, request);
+      },
+    } as never);
+
+    try {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Provider store={store}>
+              <SorbetBridge>
+                <SorbetProbe out={observed} />
+                <ProvidersPanel />
+              </SorbetBridge>
+            </Provider>
+          </QueryClientProvider>
+        );
+      });
+      for (let turn = 0; turn < 10 && observed.state?.status === 'loading'; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      expect(observed.state?.status).toBe('ready');
+
+      const addKeyButton = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Add API key'
+      );
+      expect(addKeyButton).toBeDefined();
+      mounted.calls.length = 0;
+      probeCalls = 0;
+
+      // Verified sign-in: invalidates store & catalog without unfiltered network refresh or reprobe.
+      await act(async () => addKeyButton?.click());
+      await act(async () => {
+        resolveAuth({
+          type: 'machine/acp-authenticate_response',
+          machineId,
+          requestId: 'pending-auth',
+          agentType: 'sorbet',
+          success: true,
+          disposition: 'authenticated',
+          capabilitiesRefreshed: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(mounted.calls).toContain('sorbet/credentials-list');
+      expect(mounted.calls).not.toContain('sorbet/providers-refresh');
+      expect(probeCalls).toBe(0);
+
+      // Sign-in where capability verification failed: refresh is scoped strictly to deepseek.
+      mounted.calls.length = 0;
+      refreshParams.length = 0;
+      const retryButton = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Add API key'
+      );
+      await act(async () => retryButton?.click());
+      await act(async () => {
+        resolveAuth({
+          type: 'machine/acp-authenticate_response',
+          machineId,
+          requestId: 'pending-auth',
+          agentType: 'sorbet',
+          success: true,
+          disposition: 'authenticated',
+          capabilitiesRefreshed: false,
+          error: 'Capability refresh failed',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(refreshParams).toEqual([{ configId: lodyAgent.id, providerId: 'deepseek' }]);
+    } finally {
+      mounted.authPromise = null;
+      mounted.probe = prevProbe;
+    }
   });
 });

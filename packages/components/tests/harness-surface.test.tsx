@@ -146,6 +146,7 @@ vi.mock('../src/components/harness/sorbet', () => {
         ),
       });
     },
+    syncStore: async () => {},
     updateEndpoint: async (
       providerId: string,
       endpoint: Pick<CustomProvider, 'name' | 'protocol' | 'baseUrl'>
