@@ -93,6 +93,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/cli-rs
+          # Only main writes so PR runs do not evict shared caches from the 10 GB quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Pre-existing formatting drift exists in lody-ports, lody-wire, lody-kernel
       # (including crates/kernel/src/loro_runner_fsm.rs), lody-entry, lody-sqlite,
@@ -202,13 +204,24 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+
+      - name: Initialize workspace submodules
+        run: |
+          git submodule update --init --depth 1 --jobs 7 \
+            packages/acp-extension-claude \
+            packages/acp-extension-codex \
+            packages/acp-extension-core \
+            packages/acp-extension-devin \
+            packages/acp-extension-dsh \
+            packages/acp-extension-grok \
+            packages/acp-extension-minimax-code
 
       - name: Check loro-dev App credential availability
         id: loro-app-creds
@@ -249,6 +262,7 @@ jobs:
       - name: Install workspace dependencies
         env:
           LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+          LODY_SKIP_SITE_DOCS_POSTINSTALL: '1'
         run: pnpm install --frozen-lockfile
 
       - name: Set up Rust
@@ -263,6 +277,7 @@ jobs:
         with:
           workspaces: apps/cli-rs
           key: embedded-js-release-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Cache official Node archive for smoke mirror (outside LODY_DATA_DIR)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
