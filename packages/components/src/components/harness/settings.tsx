@@ -245,7 +245,6 @@ function SupportPanel() {
   const { t } = useTranslation();
   const host = useHostSettings();
   const { machine } = useHarnessMachine();
-  const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const label = t('harness.support.feedback', 'Lody Agent tool feedback');
   const isLoading = host.status === 'loading';
@@ -255,14 +254,11 @@ function SupportPanel() {
     (host.settings?.harnessFeedback !== undefined || (isLoading && host.feedbackSupported));
 
   async function change(enabled: boolean) {
-    setSaving(true);
     setFailed(false);
     try {
       await host.update({ harnessFeedback: { enabled } });
     } catch {
       setFailed(true);
-    } finally {
-      setSaving(false);
     }
   }
 
@@ -283,11 +279,11 @@ function SupportPanel() {
               'Allow Lody Agent to report tool or runtime issues from conversations to Lody engineering.'
             )}
           >
-            {isLoading || saving ? <Spinner size={12} /> : null}
+            {isLoading || host.saving ? <Spinner size={12} /> : null}
             <Switch
               label={label}
               checked={host.settings?.harnessFeedback?.enabled === true}
-              disabled={!available || isLoading || saving}
+              disabled={!available || isLoading}
               onChange={(enabled) => void change(enabled)}
             />
           </Row>

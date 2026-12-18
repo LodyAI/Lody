@@ -5,6 +5,7 @@
  * workspace therefore sees a current daemon that serves nobody but itself, which
  * is neither an old daemon nor an empty machine.
  */
+import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
 import { Provider, createStore } from 'jotai';
 import type { MachineAcpAuthenticationArgs } from '../src/hooks/use-machine-acp-authentication';
 import {
@@ -34,15 +35,34 @@ import { Settings } from '../src/components/harness/settings';
 import { ModelsPanel, PermissionsPanel, ProvidersPanel } from '../src/components/harness/panels';
 import {
   SorbetBridge,
-  sorbet,
   sorbetStoreAccess,
   supportsSorbetEndpointEdit,
   supportsSorbetHostSettings,
+  useSorbetActions,
+  useSorbetHostSettings,
+  useSorbetState,
+  type SorbetActions,
+  type SorbetHostSettingsState,
+  type SorbetState,
 } from '../src/components/harness/sorbet';
+import { createTestQueryClient } from '../src/lib/query-client';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { getMachineRoomId } from '@lody/shared';
 import { initI18n } from '../src/i18n';
 import { getHarness, harness } from '../src/components/harness/store';
+
+interface ObservedSorbet {
+  state: SorbetState | null;
+  host: SorbetHostSettingsState | null;
+  actions: SorbetActions | null;
+}
+
+function SorbetProbe({ out }: { out: ObservedSorbet }) {
+  out.state = useSorbetState();
+  out.host = useSorbetHostSettings();
+  out.actions = useSorbetActions();
+  return null;
+}
 
 const machineId = 'e20474f8-cbe8-4541-836c-0dd97332bd46' as MachineId;
 const otherMachineId = 'other-machine' as MachineId;
@@ -307,11 +327,15 @@ describe('sorbetStoreAccess', () => {
 describe('an unreadable machine store', () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
+  let queryClient: QueryClient;
+  let observed: ObservedSorbet;
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    queryClient = createTestQueryClient();
+    observed = { state: null, host: null, actions: null };
     mounted.calls.length = 0;
     mounted.machine = machine();
     mounted.configs = [lodyAgent];
@@ -326,18 +350,19 @@ describe('an unreadable machine store', () => {
   afterEach(async () => {
     if (root) await act(async () => root?.unmount());
     root = null;
+    queryClient.clear();
     container.remove();
     mounted.rowsByMachineId = {};
     mounted.rowsVersion = 0;
   });
 
-  /** Mount and let the bridge's sequential reads settle; `loading` is the only wait signal. */
+  /** Mount and let the bridge's parallel queries settle; `loading` is the only wait signal. */
   const render = async (node: ReactNode) => {
     root = createRoot(container);
     await act(async () => {
-      root?.render(node);
+      root?.render(<QueryClientProvider client={queryClient}>{node}</QueryClientProvider>);
     });
-    for (let turn = 0; turn < 20 && getHarness().status === 'loading'; turn += 1) {
+    for (let turn = 0; turn < 20 && observed.state?.status === 'loading'; turn += 1) {
       await act(async () => {
         await Promise.resolve();
       });
@@ -345,20 +370,27 @@ describe('an unreadable machine store', () => {
   };
 
   /** Mount one button that runs a bridge action and wait until that action settles. */
-  const renderAction = async (label: string, run: () => Promise<void>) => {
+  const renderAction = async (label: string, run: (actions: SorbetActions) => Promise<void>) => {
     const finished = { current: false };
-    await render(
-      <SorbetBridge>
+    function ActionButton() {
+      const actions = useSorbetActions();
+      return (
         <button
           type="button"
           onClick={() => {
-            void run().finally(() => {
+            void run(actions).finally(() => {
               finished.current = true;
             });
           }}
         >
           {label}
         </button>
+      );
+    }
+    await render(
+      <SorbetBridge>
+        <SorbetProbe out={observed} />
+        <ActionButton />
       </SorbetBridge>
     );
     await act(async () => {
@@ -373,24 +405,26 @@ describe('an unreadable machine store', () => {
   it('reports the workspace before reaching for RPC the machine does not answer', async () => {
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <span>surface</span>
       </SorbetBridge>
     );
 
-    expect(getHarness().status).toBe('unreachable');
+    expect(observed.state?.status).toBe('unreachable');
     expect(mounted.calls).toEqual([]);
-    expect(getHarness().credentials).toEqual({});
-    expect(getHarness().customs).toEqual([]);
+    expect(observed.state?.credentials).toEqual({});
+    expect(observed.state?.customs).toEqual([]);
   });
 
   it('reads the same machine from its own host', async () => {
     getDefaultStore().set(localMachineIdAtom, machineId);
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <span>surface</span>
       </SorbetBridge>
     );
-    expect(getHarness().status).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
     expect(mounted.calls).toContain('sorbet/credentials-list');
     expect(mounted.calls).toContain('sorbet/providers-list');
   });
@@ -399,17 +433,19 @@ describe('an unreadable machine store', () => {
     mounted.machine = machine({ protocolCapabilities: ENCRYPTED_DAEMON });
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <span>surface</span>
       </SorbetBridge>
     );
-    expect(getHarness().status).toBe('ready');
-    expect(Object.keys(getHarness().credentials)).toEqual(['anthropic']);
-    expect(getHarness().customs.map((custom) => custom.name)).toEqual(['Acme Gateway']);
+    expect(observed.state?.status).toBe('ready');
+    expect(Object.keys(observed.state?.credentials ?? {})).toEqual(['anthropic']);
+    expect(observed.state?.customs.map((custom) => custom.name)).toEqual(['Acme Gateway']);
   });
 
   it('does not claim an endpoint list it could not read', async () => {
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <ProvidersPanel />
       </SorbetBridge>
     );
@@ -441,7 +477,7 @@ describe('an unreadable machine store', () => {
       },
     } as never);
 
-    await renderAction('delete', () => sorbet.deleteEndpoint('gateway'));
+    await renderAction('delete', (actions) => actions.deleteEndpoint('gateway'));
 
     expect(deleted).toEqual(['gateway']);
     expect(getHarness().profile.mainModel).toBe('');
@@ -466,7 +502,7 @@ describe('an unreadable machine store', () => {
       },
     } as never);
 
-    await renderAction('disconnect', () => sorbet.disconnect('anthropic'));
+    await renderAction('disconnect', (actions) => actions.disconnect('anthropic'));
 
     expect(loggedOut).toEqual(['anthropic']);
     expect(getHarness().profile.mainModel).toBe('anthropic/claude-sonnet');
@@ -601,11 +637,12 @@ describe('an unreadable machine store', () => {
     getDefaultStore().set(localMachineIdAtom, machineId);
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <ProvidersPanel />
       </SorbetBridge>
     );
-    expect(getHarness().status).toBe('ready');
-    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.authenticationStatus).toBe('ready');
     expect(container.textContent).toContain('Anthropic');
     const readsAfterMount = mounted.calls.length;
 
@@ -615,18 +652,21 @@ describe('an unreadable machine store', () => {
     mounted.machine = machine();
     await act(async () => {
       root?.render(
-        <SorbetBridge>
-          <ProvidersPanel />
-        </SorbetBridge>
+        <QueryClientProvider client={queryClient}>
+          <SorbetBridge>
+            <SorbetProbe out={observed} />
+            <ProvidersPanel />
+          </SorbetBridge>
+        </QueryClientProvider>
       );
       await Promise.resolve();
     });
 
     expect(mounted.calls.length).toBe(readsAfterMount);
-    expect(getHarness().status).toBe('ready');
-    expect(getHarness().authenticationStatus).toBe('ready');
-    expect(getHarness().authenticationMethods.length).toBeGreaterThan(0);
-    expect(Object.keys(getHarness().credentials)).toEqual(['anthropic']);
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.authenticationStatus).toBe('ready');
+    expect(observed.state?.authenticationMethods.length).toBeGreaterThan(0);
+    expect(Object.keys(observed.state?.credentials ?? {})).toEqual(['anthropic']);
     expect(container.textContent).toContain('Anthropic');
   });
 
@@ -653,6 +693,8 @@ describe('an unreadable machine store', () => {
 describe('a machine that mirrors its Sorbet store', () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
+  let queryClient: QueryClient;
+  let observed: ObservedSorbet;
 
   const mirroredAt = 1_700_000_000_000;
 
@@ -700,6 +742,8 @@ describe('a machine that mirrors its Sorbet store', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    queryClient = createTestQueryClient();
+    observed = { state: null, host: null, actions: null };
     mounted.calls.length = 0;
     mounted.machine = machine();
     mounted.configs = [lodyAgent];
@@ -713,6 +757,7 @@ describe('a machine that mirrors its Sorbet store', () => {
   afterEach(async () => {
     if (root) await act(async () => root?.unmount());
     root = null;
+    queryClient.clear();
     container.remove();
     mounted.rowsByMachineId = {};
   });
@@ -720,9 +765,9 @@ describe('a machine that mirrors its Sorbet store', () => {
   const render = async (node: ReactNode) => {
     root = createRoot(container);
     await act(async () => {
-      root?.render(node);
+      root?.render(<QueryClientProvider client={queryClient}>{node}</QueryClientProvider>);
     });
-    for (let turn = 0; turn < 20 && getHarness().status === 'loading'; turn += 1) {
+    for (let turn = 0; turn < 20 && observed.state?.status === 'loading'; turn += 1) {
       await act(async () => {
         await Promise.resolve();
       });
@@ -732,11 +777,12 @@ describe('a machine that mirrors its Sorbet store', () => {
   it('draws the machine\u2019s own list without asking RPC it does not answer', async () => {
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <ProvidersPanel />
       </SorbetBridge>
     );
 
-    const state = getHarness();
+    const state = observed.state!;
     expect(state.status).toBe('mirrored');
     expect(state.mirroredAt).toBe(mirroredAt);
     expect(Object.keys(state.credentials)).toEqual(['anthropic', 'gateway']);
@@ -810,12 +856,13 @@ describe('a machine that mirrors its Sorbet store', () => {
 
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <ProvidersPanel />
       </SorbetBridge>
     );
 
-    expect(getHarness().status).toBe('ready');
-    expect(getHarness().mirroredAt).toBeNull();
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.mirroredAt).toBeNull();
     expect(mounted.calls).toContain('sorbet/credentials-list');
   });
 
@@ -825,11 +872,12 @@ describe('a machine that mirrors its Sorbet store', () => {
 
     await render(
       <SorbetBridge>
+        <SorbetProbe out={observed} />
         <ProvidersPanel />
       </SorbetBridge>
     );
 
-    expect(getHarness().status).toBe('unsupported');
+    expect(observed.state?.status).toBe('unsupported');
     expect(container.textContent).toContain(
       'Endpoints on this machine cannot be read from this app.'
     );
@@ -852,9 +900,11 @@ describe('original provider onboarding', () => {
   let container: HTMLDivElement;
   let root: Root;
   let store: ReturnType<typeof createStore>;
+  let queryClient: QueryClient;
   const setupsAtom = getAllProviderSetupsAtom as PrimitiveAtom<ProviderSetupTask[]>;
   beforeEach(async () => {
     await initI18n('en');
+    queryClient = createTestQueryClient();
     mounted.showDevices = true;
     mounted.selected = machineId;
     mounted.machine = machine({
@@ -884,6 +934,7 @@ describe('original provider onboarding', () => {
   });
   afterEach(async () => {
     await act(async () => root.unmount());
+    queryClient.clear();
     container.remove();
     mounted.showDevices = false;
     mounted.selected = '';
@@ -900,9 +951,11 @@ describe('original provider onboarding', () => {
     };
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <Harness />
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        </QueryClientProvider>
       )
     );
     expect(container.textContent).toContain('API key');
@@ -936,14 +989,13 @@ describe('original provider onboarding', () => {
     expect(mounted.authTargets.map(({ machineId, configId }) => ({ machineId, configId }))).toEqual(
       [{ machineId, configId: created!.id }]
     );
-    await act(async () => harness.applyAuthentication([], 'loading'));
-    await act(async () => harness.applyAuthentication(authenticationMethods, 'ready'));
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
     expect(mounted.authTargets).toHaveLength(1);
-    await act(async () =>
-      harness.applyRemote({ credentials: {}, customs: [], models: [], status: 'ready' })
-    );
-    await act(async () => harness.applyAuthentication([], 'loading'));
-    await act(async () => harness.applyAuthentication(authenticationMethods, 'ready'));
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
     expect(mounted.authTargets).toHaveLength(1);
   });
   it('keeps a failed retry on the original row and retries the same pending config', async () => {
@@ -1222,7 +1274,6 @@ describe('original provider onboarding', () => {
       expect(container.textContent).toContain('Connect a model provider');
       expect(container.textContent).not.toContain('DeepSeek');
       expect(reads.some((request) => !request.params?.configId)).toBe(true);
-      expect(getHarness().credentials).toEqual({});
       const label = Array.from(container.querySelectorAll('*')).find(
         (node) => node.childElementCount === 0 && node.textContent === providerId
       );
@@ -1270,8 +1321,6 @@ describe('original provider onboarding', () => {
     unavailable = false;
     await act(async () => retry?.click());
     expect(container.textContent).toContain('xiaomi-token-plan-cn');
-    expect(getHarness().authenticationStatus).toBe('ready');
-    expect(getHarness().credentials).toEqual({});
     expect(mounted.configs).toEqual([]);
   });
   it.each([
@@ -1426,7 +1475,6 @@ describe('original provider onboarding', () => {
           (button) => button.textContent?.trim() === 'Reload sign-in methods'
         );
         await act(async () => retry!.click());
-        expect(getHarness().authenticationStatus).toBe('ready');
         expect(container.textContent).not.toContain('Endpoint saved');
       }
       expect(
@@ -1434,7 +1482,6 @@ describe('original provider onboarding', () => {
           (b) => b.textContent?.trim() === 'Add API key'
         )?.disabled
       ).toBe(false);
-      expect(getHarness().authenticationMethods).toContainEqual(method);
       expect(saved).toHaveLength(scenario === 'create-not-applied' ? 2 : 1);
       await act(async () =>
         store.set(
@@ -1547,6 +1594,8 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
   let container: HTMLDivElement;
   let root: Root;
   let store: ReturnType<typeof createStore>;
+  let queryClient: QueryClient;
+  let observed: ObservedSorbet;
 
   beforeEach(async () => {
     await initI18n('en');
@@ -1555,6 +1604,8 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     harness.reset();
     harness.select(machineId);
     harness.finish();
+    queryClient = createTestQueryClient();
+    observed = { state: null, host: null, actions: null };
     mounted.showDevices = true;
     mounted.selected = machineId;
     mounted.configs = [lodyAgent];
@@ -1575,6 +1626,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
   afterEach(async () => {
     await act(async () => root.unmount());
+    queryClient.clear();
     container.remove();
     mounted.showDevices = false;
     mounted.selected = '';
@@ -1608,15 +1660,18 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     await act(async () => {
       root.render(
-        <Provider store={store}>
-          <SorbetBridge>
-            <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
-          </SorbetBridge>
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
       );
     });
 
-    expect(getHarness().hostSettingsStatus).toBe('loading');
+    expect(observed.host?.status).toBe('loading');
     expect(container.textContent).not.toContain('unavailable on this device');
     expect(container.textContent).not.toContain('Update Lody on MyMac');
 
@@ -1626,7 +1681,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         settings: { harnessFeedback: { enabled: false } },
       });
     });
-    expect(getHarness().hostSettingsStatus).toBe('ready');
+    expect(observed.host?.status).toBe('ready');
     const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]');
     expect(toggle?.disabled).toBe(false);
     expect(toggle?.getAttribute('aria-checked')).toBe('false');
@@ -1649,15 +1704,18 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     await act(async () => {
       harness.select(secondMachineId);
       root.render(
-        <Provider store={store}>
-          <SorbetBridge>
-            <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
-          </SorbetBridge>
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
       );
     });
 
-    expect(getHarness().hostSettingsStatus).toBe('error');
+    expect(observed.host?.status).toBe('error');
     expect(container.textContent).toContain('Could not read settings from this device.');
     expect(container.textContent).not.toContain('unavailable on this device');
     const retry = Array.from(container.querySelectorAll('button')).find(
@@ -1666,7 +1724,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(retry).toBeDefined();
 
     await act(async () => retry?.click());
-    expect(getHarness().hostSettingsStatus).toBe('ready');
+    expect(observed.host?.status).toBe('ready');
     expect(
       container.querySelector<HTMLButtonElement>('[role="switch"]')?.getAttribute('aria-checked')
     ).toBe('true');
@@ -1690,8 +1748,6 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
           });
         }
         reads += 1;
-        // The read that follows a write is the recovery path. Leaving it
-        // unanswered proves the control moved on the write's own answer.
         if (reads > 1) return new Promise(() => {});
         return Promise.resolve({
           type: 'sorbet/host-settings-get',
@@ -1702,19 +1758,22 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     await act(async () => {
       root.render(
-        <Provider store={store}>
-          <SorbetBridge>
-            <PermissionsPanel scope="profile" />
-          </SorbetBridge>
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <PermissionsPanel scope="profile" />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
       );
     });
-    for (let turn = 0; turn < 10 && getHarness().hostSettingsStatus !== 'ready'; turn += 1) {
+    for (let turn = 0; turn < 10 && observed.host?.status !== 'ready'; turn += 1) {
       await act(async () => {
         await Promise.resolve();
       });
     }
-    expect(getHarness().hostSettings?.sandboxMode).toBe('workspace-write');
+    expect(observed.host?.settings?.sandboxMode).toBe('workspace-write');
 
     const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]');
     expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
@@ -1728,9 +1787,10 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     expect(writes).toEqual([
       { method: 'sorbet/host-settings-update', params: { patch: { sandboxMode: 'disabled' } } },
     ]);
-    expect(getHarness().hostSettings?.sandboxMode).toBe('disabled');
+    expect(observed.host?.settings?.sandboxMode).toBe('disabled');
     expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
   });
+
   it('keeps painted providers visible across SorbetBridge remounts while revalidating', async () => {
     let blockRevalidation = false;
     let releaseCatalog!: () => void;
@@ -1749,21 +1809,24 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     const mountSurface = () =>
       root.render(
-        <Provider store={store}>
-          <SorbetBridge>
-            <ProvidersPanel />
-          </SorbetBridge>
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <ProvidersPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
       );
 
     await act(async () => mountSurface());
-    for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
+    for (let turn = 0; turn < 10 && observed.state?.status === 'loading'; turn += 1) {
       await act(async () => {
         await Promise.resolve();
       });
     }
-    expect(getHarness().status).toBe('ready');
-    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.authenticationStatus).toBe('ready');
     expect(container.textContent).toContain('Anthropic');
     expect(container.textContent).toContain('Acme Gateway');
 
@@ -1772,8 +1835,8 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     root = createRoot(container);
     await act(async () => mountSurface());
 
-    expect(getHarness().status).toBe('ready');
-    expect(getHarness().authenticationStatus).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
+    expect(observed.state?.authenticationStatus).toBe('ready');
     expect(container.textContent).toContain('Anthropic');
     expect(container.textContent).toContain('Acme Gateway');
     expect(container.querySelector('[aria-busy="true"]')).toBeNull();
@@ -1794,21 +1857,22 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     await act(async () => {
       root.render(
-        <Provider store={store}>
-          <Harness />
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        </QueryClientProvider>
       );
     });
 
     expect(container.textContent).not.toContain('Connect a model provider');
 
-    for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
+    for (let turn = 0; turn < 10 && !getHarness().setupDone; turn += 1) {
       await act(async () => {
         await Promise.resolve();
       });
     }
 
-    expect(getHarness().status).toBe('ready');
     expect(getHarness().setupDone).toBe(true);
     expect(container.textContent).not.toContain('Connect a model provider');
     expect(container.textContent).toContain('Anthropic');
@@ -1884,19 +1948,22 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
     await act(async () => {
       root.render(
-        <Provider store={store}>
-          <SorbetBridge>
-            <ProvidersPanel />
-          </SorbetBridge>
-        </Provider>
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <ProvidersPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
       );
     });
-    for (let turn = 0; turn < 10 && getHarness().status === 'loading'; turn += 1) {
+    for (let turn = 0; turn < 10 && observed.state?.status === 'loading'; turn += 1) {
       await act(async () => {
         await Promise.resolve();
       });
     }
-    expect(getHarness().status).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
 
     const buttons = () => Array.from(container.querySelectorAll('button'));
     const signInAgain = buttons().find((button) => button.textContent?.trim() === 'Sign in again');
@@ -1932,7 +1999,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       await Promise.resolve();
     });
 
-    expect(getHarness().status).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
     expect(container.contains(gatewayRowBefore!)).toBe(true);
     expect(container.querySelector('[aria-busy="true"]')).toBeNull();
 
@@ -1942,9 +2009,269 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       await Promise.resolve();
     });
 
-    expect(getHarness().status).toBe('ready');
+    expect(observed.state?.status).toBe('ready');
     expect(container.contains(gatewayRowBefore!)).toBe(true);
     expect(container.textContent).toContain('Qwen 3 Coder');
     expect(mounted.calls).not.toContain('sorbet/host-settings-get');
+  });
+
+  it('optimistically updates Host settings on frame 0, serializes rapid clicks in FIFO order, and never triggers unrelated store RPCs', async () => {
+    const wireWrites: Array<{
+      patch: Record<string, unknown>;
+      resolve: (settings: Record<string, unknown>) => void;
+    }> = [];
+    const storeCalls: string[] = [];
+
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-optimistic-fifo',
+      requestLocalSorbetCredentials: async (_id: string, req: { method: string }) => {
+        storeCalls.push(req.method);
+        return runtime.requestLocalSorbetCredentials(_id, req);
+      },
+      requestLocalSorbetProviders: async (_id: string, req: { method: string }) => {
+        storeCalls.push(req.method);
+        return runtime.requestLocalSorbetProviders(_id, req);
+      },
+      requestLocalSorbetHostSettings: (
+        _id: string,
+        request: { method: string; params?: { patch?: Record<string, unknown> } }
+      ) => {
+        if (request.method === 'sorbet/host-settings-get') {
+          return Promise.resolve({
+            type: 'sorbet/host-settings-get',
+            settings: { sandboxMode: 'workspace-write', network: { mode: 'open' } },
+          });
+        }
+        return new Promise((resolve) => {
+          wireWrites.push({
+            patch: request.params?.patch ?? {},
+            resolve: (settings) => resolve({ type: 'sorbet/host-settings-update', settings }),
+          });
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <PermissionsPanel scope="profile" />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && observed.host?.status !== 'ready'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    storeCalls.length = 0;
+
+    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
+    const network = container.querySelector('[role="radiogroup"][aria-label="Network"]')!;
+    const radio = (group: Element, label: string) =>
+      Array.from(group.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+        (btn) => btn.textContent?.trim() === label
+      )!;
+
+    // Click 1: Read only — updates UI immediately before the RPC resolves.
+    await act(async () => {
+      radio(fileAccess, 'Read only').click();
+    });
+    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
+    expect(wireWrites).toHaveLength(1);
+    expect(wireWrites[0]?.patch).toEqual({ sandboxMode: 'workspace-read' });
+
+    // Click 2 while Click 1 is still in flight: Allowlist — NOT dropped, reflects
+    // immediately on UI, and waits in the FIFO scope queue before hitting the wire.
+    await act(async () => {
+      radio(network, 'Allowlist').click();
+    });
+    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
+    expect(wireWrites).toHaveLength(1);
+
+    // Click 1 resolves — UI must NOT flicker Network back to 'Open' while Click 2 is queued.
+    await act(async () => {
+      wireWrites[0]?.resolve({ sandboxMode: 'workspace-read', network: { mode: 'open' } });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
+    expect(wireWrites).toHaveLength(2);
+    expect(wireWrites[1]?.patch).toMatchObject({ network: { mode: 'allowlist' } });
+
+    // Click 2 resolves — settled truth matches both changes, zero store RPC storms.
+    await act(async () => {
+      wireWrites[1]?.resolve({
+        sandboxMode: 'workspace-read',
+        network: { mode: 'allowlist', allowLocalBinding: true },
+      });
+      await Promise.resolve();
+    });
+    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read only');
+    expect(network.querySelector('[aria-checked="true"]')?.textContent).toBe('Allowlist');
+    expect(storeCalls).toEqual([]);
+  });
+
+  it('reverts only a failed optimistic Host settings write and revalidates host settings alone', async () => {
+    let hostReads = 0;
+    let rejectWrite!: (error: Error) => void;
+    const storeCalls: string[] = [];
+
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-rollback',
+      requestLocalSorbetCredentials: async (_id: string, req: { method: string }) => {
+        storeCalls.push(req.method);
+        return runtime.requestLocalSorbetCredentials(_id, req);
+      },
+      requestLocalSorbetProviders: async (_id: string, req: { method: string }) => {
+        storeCalls.push(req.method);
+        return runtime.requestLocalSorbetProviders(_id, req);
+      },
+      requestLocalSorbetHostSettings: (_id: string, request: { method: string }) => {
+        if (request.method === 'sorbet/host-settings-get') {
+          hostReads += 1;
+          return Promise.resolve({
+            type: 'sorbet/host-settings-get',
+            settings: { sandboxMode: 'workspace-write' },
+          });
+        }
+        return new Promise((_resolve, reject) => {
+          rejectWrite = reject;
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <PermissionsPanel scope="profile" />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && observed.host?.status !== 'ready'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    storeCalls.length = 0;
+    expect(hostReads).toBe(1);
+
+    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]')!;
+    const off = Array.from(fileAccess.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (btn) => btn.textContent?.trim() === 'Off'
+    )!;
+
+    await act(async () => {
+      off.click();
+    });
+    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+
+    await act(async () => {
+      rejectWrite(new Error('Daemon busy'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fileAccess.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+    expect(container.textContent).toContain('Could not save this setting.');
+    expect(hostReads).toBe(2);
+    expect(storeCalls).toEqual([]);
+  });
+
+  it('caches per-machine Host settings independently so switching A -> B -> A serves A immediately without leaking B', async () => {
+    const machineB = 'remote-machine-cache-b' as MachineId;
+    const hostGets: string[] = [];
+    let resolveB!: (value: {
+      type: 'sorbet/host-settings-get';
+      settings: { sandboxMode: 'disabled' };
+    }) => void;
+    const cachedClient = createTestQueryClient({ staleTime: 30_000 });
+
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-multi-machine',
+      requestLocalSorbetHostSettings: (targetMachine: string) => {
+        hostGets.push(targetMachine);
+        if (targetMachine === machineId) {
+          return Promise.resolve({
+            type: 'sorbet/host-settings-get',
+            settings: { sandboxMode: 'workspace-read' },
+          });
+        }
+        return new Promise((resolve) => {
+          resolveB = resolve;
+        });
+      },
+    } as never);
+
+    const renderSurface = () =>
+      root.render(
+        <QueryClientProvider client={cachedClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <PermissionsPanel scope="profile" />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+
+    await act(async () => renderSurface());
+    for (let turn = 0; turn < 10 && observed.host?.status !== 'ready'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(observed.host?.settings?.sandboxMode).toBe('workspace-read');
+
+    // Switch to machine B while B's read hangs in flight.
+    mounted.selected = machineB;
+    mounted.machine = machine({
+      id: machineB,
+      name: 'MachineB',
+      protocolCapabilities: { sorbetRemoteRpc: 1, sorbetHostSettings: 2 },
+    });
+    await act(async () => {
+      harness.select(machineB);
+      renderSurface();
+    });
+    expect(observed.host?.status).toBe('loading');
+    expect(observed.host?.settings).toBeNull();
+
+    // Switch back to machine A before B answers: A paints from cache immediately with no new GET.
+    mounted.selected = machineId;
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: { sorbetRemoteRpc: 1, sorbetHostSettings: 2 },
+    });
+    await act(async () => {
+      harness.select(machineId);
+      renderSurface();
+    });
+    expect(observed.host?.status).toBe('ready');
+    expect(observed.host?.settings?.sandboxMode).toBe('workspace-read');
+    expect(hostGets).toEqual([machineId, machineB]);
+
+    // Late answer from B lands in B's cache key and never overwrites A's displayed value.
+    await act(async () => {
+      resolveB({ type: 'sorbet/host-settings-get', settings: { sandboxMode: 'disabled' } });
+      await Promise.resolve();
+    });
+    expect(observed.host?.settings?.sandboxMode).toBe('workspace-read');
+    cachedClient.clear();
   });
 });

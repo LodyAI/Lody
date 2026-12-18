@@ -8,6 +8,7 @@ import {
   isDeviceSetupDone,
   deviceSetupStep,
 } from '../src/components/harness/store';
+import { applySorbetHostSettingsPatch } from '../src/queries/sorbet';
 
 /**
  * The harness config model: one shared profile, per-device overrides that fall
@@ -59,36 +60,16 @@ describe('harness store', () => {
     expect(effectiveConfig(getHarness(), id).autonomy).toBe(getHarness().profile.autonomy);
   });
 
-  it('replaces a model whose provider leaves the machine read', () => {
-    const anthropicModel = {
-      id: 'anthropic/runtime-model',
-      providerId: 'anthropic',
-      modelId: 'runtime-model',
-      displayName: 'Runtime model',
-      selector: 'anthropic/runtime-model',
-    };
-    // What the machine reported last: anthropic had a key, now it is gone.
-    harness.applyRemote({
-      credentials: {
-        anthropic: {
-          provider: 'anthropic',
-          method: 'key',
-          account: 'API key',
-          addedAt: Date.now(),
-        },
-      },
-      customs: [],
-      models: [anthropicModel],
-      status: 'ready',
-    });
-    harness.set('profile', 'mainModel', anthropicModel.id);
+  it('replaces an implicit profile model pick whose provider leaves the machine read', () => {
+    harness.set('profile', 'mainModel', 'anthropic/runtime-model');
+    harness.reconcileProfileModels(['anthropic/runtime-model']);
+    expect(getHarness().profile.mainModel).toBe('anthropic/runtime-model');
 
-    harness.applyRemote({ credentials: {}, customs: [], models: [], status: 'ready' });
+    harness.reconcileProfileModels([]);
 
-    const config = getHarness().profile;
-    // The machine no longer reports the provider, so the pick clears instead
-    // of pointing at a model the agent cannot serve.
-    expect(config.mainModel).toBe('');
+    // The machine no longer reports the model, so the implicit pick clears
+    // instead of pointing at a model the agent cannot serve.
+    expect(getHarness().profile.mainModel).toBe('');
   });
 
   it('clears an explicit profile model pick when its Provider is deleted', () => {
@@ -134,21 +115,35 @@ describe('harness store', () => {
   });
 });
 
-it('retains explicit profile picks across machine loading, failures and empty inventories', () => {
+it('retains explicit profile picks across empty model inventories', () => {
   harness.setProfileDefault('mainModel', 'chosen-model');
-  for (const status of ['loading', 'error', 'ready'] as const) {
-    harness.applyRemote({ credentials: {}, customs: [], models: [], status });
-    expect(getHarness().profile.mainModel).toBe('chosen-model');
-  }
+  harness.reconcileProfileModels([]);
+  expect(getHarness().profile.mainModel).toBe('chosen-model');
 });
 
-it('drops the previous machine host settings before the new machine can be edited', () => {
-  harness.select('machine-a');
-  harness.applyHostSettings({ sandboxMode: 'workspace-write' }, true);
-  harness.select('machine-b');
-  expect(getHarness().hostSettings).toBeNull();
-  expect(getHarness().hostSettingsSupported).toBe(false);
-  expect(getHarness().status).toBe('loading');
+it('merges and clears Host settings patches identically to the daemon store', () => {
+  const initial = {
+    sandboxMode: 'workspace-write' as const,
+    network: {
+      mode: 'allowlist' as const,
+      allowedDomains: ['api.example.com'],
+      allowLocalBinding: true,
+    },
+    approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku' },
+    defaultChildModel: { providerId: 'openai', modelId: 'gpt-5-mini' },
+    harnessFeedback: { enabled: false },
+  };
+  const updated = applySorbetHostSettingsPatch(initial, {
+    sandboxMode: 'workspace-read',
+    approvalReviewer: null,
+    defaultChildModel: null,
+    harnessFeedback: { enabled: true },
+  });
+  expect(updated.sandboxMode).toBe('workspace-read');
+  expect(updated.approvalReviewer).toBeUndefined();
+  expect(updated.defaultChildModel).toBeUndefined();
+  expect(updated.harnessFeedback).toEqual({ enabled: true });
+  expect(updated.network).toEqual(initial.network);
 });
 
 it('tracks setup wizard progress per device so adding a second machine still runs setup', () => {

@@ -37,6 +37,8 @@
       "@/lib/*": ["../../packages/components/src/lib/*"],
       "@/hooks": ["../../packages/components/src/hooks"],
       "@/hooks/*": ["../../packages/components/src/hooks/*"],
+      "@/queries": ["../../packages/components/src/queries"],
+      "@/queries/*": ["../../packages/components/src/queries/*"],
       "@/atoms": ["../../packages/components/src/atoms"],
       "@/atoms/*": ["../../packages/components/src/atoms/*"],
       "@/i18n": ["../../packages/components/src/i18n"],
