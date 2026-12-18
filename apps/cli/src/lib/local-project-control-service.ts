@@ -589,16 +589,6 @@ function compileGitignoreMatcher(content: string): ((relativePath: string) => bo
   };
 }
 
-function buildGitignoreMatcher(rootPath: string): ((relativePath: string) => boolean) | null {
-  let content = '';
-  try {
-    content = fs.readFileSync(path.join(rootPath, '.gitignore'), 'utf8');
-  } catch {
-    return null;
-  }
-  return compileGitignoreMatcher(content);
-}
-
 async function buildGitignoreMatcherAsync(
   rootPath: string
 ): Promise<((relativePath: string) => boolean) | null> {
@@ -1001,6 +991,11 @@ async function addProjectSkillFromDirectory(args: {
   if (skillMd === 'external-symlink') {
     return 'external-symlink';
   }
+  if (
+    isBlockedLocalProjectRelativePath(toProjectRelativePath(args.rootRealPath, skillMd.realPath))
+  ) {
+    return 'missing';
+  }
 
   const relativePath = normalizeProjectRelativePath(`${args.displaySkillDir}/SKILL.md`);
   args.candidates.push({
@@ -1025,11 +1020,10 @@ async function scanProjectSkillGroup(args: {
   scope: ProjectSkillScope;
   skillDir: string;
   singleSkillPath?: string;
-  shouldIgnorePath: ((relativePath: string) => boolean) | null;
   fingerprintParts: SkillFingerprintPart[];
 }): Promise<ScannedSkillGroup | null> {
   const groupDir = normalizeSkillScanDir(args.skillDir);
-  if (shouldExcludeLocalProjectRelativePath(groupDir, args.shouldIgnorePath)) {
+  if (isBlockedLocalProjectRelativePath(groupDir)) {
     return null;
   }
 
@@ -1058,7 +1052,7 @@ async function scanProjectSkillGroup(args: {
     args.rootRealPath,
     resolvedGroup.realPath
   );
-  if (shouldExcludeLocalProjectRelativePath(resolvedGroupRelativePath, args.shouldIgnorePath)) {
+  if (isBlockedLocalProjectRelativePath(resolvedGroupRelativePath)) {
     return null;
   }
 
@@ -1100,7 +1094,7 @@ async function scanProjectSkillGroup(args: {
     }
 
     const displaySkillDir = normalizeProjectRelativePath(`${groupDir}/${name}`);
-    if (shouldExcludeLocalProjectRelativePath(displaySkillDir, args.shouldIgnorePath)) {
+    if (isBlockedLocalProjectRelativePath(displaySkillDir)) {
       continue;
     }
 
@@ -1121,7 +1115,7 @@ async function scanProjectSkillGroup(args: {
       args.rootRealPath,
       resolvedChild.realPath
     );
-    if (shouldExcludeLocalProjectRelativePath(resolvedChildRelativePath, args.shouldIgnorePath)) {
+    if (isBlockedLocalProjectRelativePath(resolvedChildRelativePath)) {
       continue;
     }
 
@@ -1159,7 +1153,7 @@ async function scanProjectSkillGroup(args: {
       const nestedDisplaySkillDir = normalizeProjectRelativePath(
         `${displaySkillDir}/${nestedName}`
       );
-      if (shouldExcludeLocalProjectRelativePath(nestedDisplaySkillDir, args.shouldIgnorePath)) {
+      if (isBlockedLocalProjectRelativePath(nestedDisplaySkillDir)) {
         continue;
       }
 
@@ -1180,9 +1174,7 @@ async function scanProjectSkillGroup(args: {
         args.rootRealPath,
         resolvedNested.realPath
       );
-      if (
-        shouldExcludeLocalProjectRelativePath(resolvedNestedRelativePath, args.shouldIgnorePath)
-      ) {
+      if (isBlockedLocalProjectRelativePath(resolvedNestedRelativePath)) {
         continue;
       }
 
@@ -1350,7 +1342,6 @@ async function listProjectSkillsAtRootPath(
 ): Promise<ProjectSkillsResult> {
   const normalizedRootPath = normalizeRootPath(rootPath);
   const rootRealPath = await fs.promises.realpath(normalizedRootPath);
-  const shouldIgnorePath = buildGitignoreMatcher(rootRealPath);
   const fingerprintParts: SkillFingerprintPart[] = [];
   const uniqueSkillDirs = [
     ...new Set(skillDirs.map((skillDir) => normalizeSkillScanDir(skillDir))),
@@ -1366,7 +1357,6 @@ async function listProjectSkillsAtRootPath(
           rootRealPath,
           scope: 'project',
           skillDir,
-          shouldIgnorePath,
           fingerprintParts,
         });
         return group ? { kind: 'scanned', rootRealPath, group } : null;
@@ -1429,7 +1419,6 @@ async function scanHomeSkillDirs(
           scope,
           skillDir: skillDir.relativeDir,
           singleSkillPath: singleSkillPaths?.get(skillDir.displayDir),
-          shouldIgnorePath: null,
           fingerprintParts,
         });
         return group ? { kind: 'scanned', rootRealPath: homeRealPath, group } : null;
