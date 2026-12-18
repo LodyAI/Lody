@@ -915,9 +915,13 @@ impl TonboHoldEnv {
     }
 }
 
-/// Opt-in for ordinary remote Code Collab v3 reads on a connected host.
+/// Ordinary remote reads default on. An explicit value other than 1 disables them.
 pub fn code_collab_v3_streams_read_enabled() -> bool {
-    std::env::var(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref() == Ok("1")
+    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+}
+
+fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "1")
 }
 
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
@@ -973,6 +977,15 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
+        assert!(streams_read_enabled(None));
+        assert!(streams_read_enabled(Some("1".as_ref())));
+        for value in ["0", "", " 1", "true", "invalid"] {
+            assert!(!streams_read_enabled(Some(value.as_ref())));
+        }
+    }
 
     #[test]
     fn managed_cloud_host_requires_explicit_ts_compatible_opt_in() {

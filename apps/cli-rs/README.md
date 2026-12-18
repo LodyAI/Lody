@@ -40,8 +40,9 @@ handle while the client keeps its draft.
 
 These requests do not start watches or publish FI or FIS. Turn settlement
 refreshes owner and member statistics with a conditional Meta write. The
-ordinary Streams read adapter is off by default. A connected Rust host can
-opt in with `LODY_CODE_COLLAB_V3_STREAMS_READ=1`. It requires an HTTPS grant
+ordinary Streams read adapter is enabled by default on connected Rust hosts.
+Set `LODY_CODE_COLLAB_V3_STREAMS_READ=0` to disable it. Only an unset value
+or an explicit `1` enables it. It requires an HTTPS grant
 verifier and successful registration of the current read-only capability
 snapshot. Older backends can still register the machine without v3.
 The host verifies each signed RPC locally and checks the target and parent
