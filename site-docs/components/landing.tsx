@@ -28,7 +28,7 @@ import {
 import { LandingDownloads } from './landing-hero-download';
 import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interactions';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
-import { canUseRichEffects } from '@site/lib/site-effects';
+import { canUseRichEffects, jellyfishQuality } from '@site/lib/site-effects';
 import { WaterControls } from './landing-water';
 import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
@@ -37,6 +37,38 @@ import { SiteFooter } from './site-footer';
 import { SiteNav } from './site-nav';
 
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
+
+function ClosingJellyfish() {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas || !window.IntersectionObserver || !jellyfishQuality()) return;
+    let cancelled = false;
+    let dispose: (() => void) | undefined;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        void import('./landing-jellyfish')
+          .then(({ mountJellyfish }) => {
+            const quality = jellyfishQuality();
+            if (!cancelled && quality) dispose = mountJellyfish(canvas, quality === 'compact');
+          })
+          .catch(() => {
+            // The closing glow is also the static fallback.
+          });
+      },
+      { rootMargin: '240px' }
+    );
+    observer.observe(canvas);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+      dispose?.();
+    };
+  }, []);
+  return <canvas className="landing-jellyfish" aria-hidden="true" ref={ref} />;
+}
 
 function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
   // Only the saved theme gets priority before hydration.
@@ -565,7 +597,8 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           />
           <Community locale={locale} />
         </div>
-        <section className="landing-close">
+        <section className="landing-close" id="get-started">
+          <ClosingJellyfish />
           <img
             src="/landing/icon-transparent.png"
             alt=""

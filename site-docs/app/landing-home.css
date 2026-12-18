@@ -95,10 +95,6 @@
   .underwater-footer__links a:hover {
     color: white;
   }
-
-  .landing-close {
-    position: relative;
-  }
 }
 
 @media (max-width: 768px) {
@@ -1310,18 +1306,16 @@ html:has(.tool-dialog[open]) {
 
 .landing-home {
   --closing-height: clamp(760px, 90svh, 1100px);
-  --closing-key: 197 100% 72%;
   --closing-fill: 219 100% 68%;
   position: relative;
   isolation: isolate;
 }
 
 html.light .landing-home {
-  --closing-key: 196 92% 54%;
   --closing-fill: 215 95% 58%;
 }
 
-/* Anchor the glow above the desktop footer and behind the transparent mobile footer. */
+/* The static glow also covers devices without animation. */
 .landing-close::before,
 .landing-close::after {
   content: '';
@@ -1333,12 +1327,11 @@ html.light .landing-home {
 }
 
 .landing-close::before {
-  /* A broad pool of light below the page edge instead of distinct cones. */
-  background:
-    radial-gradient(ellipse 32% 19% at 47% 108%, hsl(var(--closing-key) / 0.42), transparent),
-    radial-gradient(ellipse 58% 41% at 56% 108%, hsl(var(--closing-fill) / 0.23), transparent),
-    radial-gradient(ellipse 46% 61% at 34% 102%, hsl(var(--closing-key) / 0.12), transparent),
-    radial-gradient(ellipse 85% 78% at 65% 103%, hsl(var(--closing-fill) / 0.11), transparent);
+  background: radial-gradient(
+    ellipse 70% 65% at 55% 103%,
+    hsl(var(--closing-fill) / 0.095),
+    transparent
+  );
 }
 
 /* A little of the header grain breaks up banding in the darkest transitions. */
@@ -1349,6 +1342,7 @@ html.light .landing-home {
 }
 
 .landing-close {
+  position: relative;
   display: grid;
   align-content: center;
   min-height: var(--closing-height);
@@ -1363,6 +1357,30 @@ html.light .landing-home {
 
   .landing-close::before {
     inset-inline: -18%;
+    bottom: -135px;
+    mask-image: linear-gradient(#000 83%, transparent);
+  }
+}
+
+.landing-jellyfish {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  pointer-events: none;
+  mask-image: radial-gradient(ellipse 235px 210px at center, #0002 40%, #000);
+}
+
+@media (max-width: 768px) {
+  .landing-jellyfish {
+    mask-image: radial-gradient(ellipse 55% 177px at center, #0002 48%, #000);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-jellyfish {
+    display: none;
   }
 }
 

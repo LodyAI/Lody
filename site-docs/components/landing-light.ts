@@ -1,3 +1,5 @@
+import { linkProgram } from './landing-webgl';
+
 // The static poster is the same shader at time zero. Keep the centre dark for
 // the headline and put the fine grain on a separate CSS layer.
 const vertex = `#version 300 es
@@ -116,28 +118,6 @@ function createRipples(gl: WebGL2RenderingContext) {
   return texture;
 }
 
-function link(gl: WebGL2RenderingContext, vert: string, frag: string) {
-  const program = gl.createProgram();
-  if (!program) return;
-  for (const [type, source] of [
-    [gl.VERTEX_SHADER, vert],
-    [gl.FRAGMENT_SHADER, frag],
-  ] as const) {
-    const shader = gl.createShader(type);
-    if (!shader) {
-      gl.deleteProgram(program);
-      return;
-    }
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    gl.attachShader(program, shader);
-    gl.deleteShader(shader);
-  }
-  gl.linkProgram(program);
-  if (gl.getProgramParameter(program, gl.LINK_STATUS)) return program;
-  gl.deleteProgram(program);
-}
-
 // Keep the poster in place until the first frame is ready.
 export function mountLight(host: HTMLElement) {
   const hero = host.closest<HTMLElement>('.landing-hero');
@@ -156,7 +136,7 @@ export function mountLight(host: HTMLElement) {
     failIfMajorPerformanceCaveat: true,
   });
   if (!gl) return;
-  const program = link(gl, vertex, fragment);
+  const program = linkProgram(gl, vertex, fragment);
   if (!program) return;
   const texture = createRipples(gl);
   if (!texture) {
