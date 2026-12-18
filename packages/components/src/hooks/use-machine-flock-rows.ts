@@ -785,11 +785,9 @@ export function applyRefreshedCapability(
   const key = machineFlockKeys.acpCapability(refreshedCapability.configId);
   const rowKey = serializeMachineFlockKey(key);
   const row = { key, value: refreshedCapability.value };
-  const publishedRow = refreshedCapability.runtimeOverrides
-    ? row
-    : projectMachineAgentRow(row);
-  if (!publishedRow) return;
-  const normalizedRow = publishedRow as typeof row;
+  // Legacy configs expose the override and need its exact suffix for selector matching.
+  const normalizedRow = refreshedCapability.runtimeOverrides ? row : projectMachineAgentRow(row);
+  if (!normalizedRow) return;
   recordAppliedCapabilityOverride(runtime, normalizedMachineId, rowKey, normalizedRow);
   notifyMachineFlockRowsCache(cacheKey, {
     rows: { [rowKey]: normalizedRow },
