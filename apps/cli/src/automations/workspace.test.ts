@@ -855,6 +855,236 @@ describe('Automation control authority', () => {
     expect(await backend.getMessageQueue()).toHaveLength(1);
     expect(meta.autoDelivery).toMatchObject({ state: 'merge', prUrl });
   });
+  it('defers a queued mark_ready request when unpushed commits arrive before idle and resumes after push', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://gitlab.com/team/service/-/merge_requests/11';
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceUnpushed: false,
+      pullRequests: [{ url: prUrl, status: 'draft' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await host.recordObservations(
+      meta as never,
+      'team/service',
+      [
+        {
+          provider: 'gitlab',
+          number: 11,
+          url: prUrl,
+          status: 'draft',
+          headSha: 'd'.repeat(40),
+          ciState: 'pending',
+          mergeState: 'unknown',
+          updatedAt: new Date(Date.now()).toISOString(),
+        },
+      ],
+      Date.now()
+    );
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const receiptsBefore = host.ledger
+      .activities()
+      .filter((receipt) => receipt.event.source === 'lody/auto-delivery');
+    expect(receiptsBefore).toHaveLength(1);
+    expect(receiptsBefore[0]).toMatchObject({ state: 'blocked', reason: 'session_work_active' });
+
+    // Agent finishes turn with an unpushed commit before the mark_ready receipt dispatches.
+    meta.workspaceUnpushed = true;
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(receiptsBefore[0].id)).toMatchObject({
+      state: 'blocked',
+      reason: 'guard:delivery_workspace_unpushed',
+    });
+    expect(meta.autoDelivery).toMatchObject({
+      state: 'stalled',
+      reason: 'workspace_unpushed',
+      prUrl,
+    });
+
+    // After pushing, the same mark_ready receipt dispatches without burning a second attempt.
+    meta.workspaceUnpushed = false;
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await backend.getMessageQueue()).toHaveLength(1);
+    expect(
+      host.ledger.activities().filter((receipt) => receipt.event.source === 'lody/auto-delivery')
+    ).toHaveLength(1);
+    expect(meta.autoDelivery).toMatchObject({ state: 'pr', prUrl });
+  });
+  it('re-checks freshness and CI before resuming a deferred merge request after workspace recovery', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://github.com/owner/project/pull/88';
+    const head1 = 'a'.repeat(40);
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceUnpushed: false,
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    const observe = (ciState: 's' | 'p' | 'f', headSha = head1) =>
+      host.recordObservations(
+        meta as never,
+        'owner/project',
+        [
+          {
+            number: 88,
+            url: prUrl,
+            status: 'open',
+            headSha,
+            ciState,
+            mergeState: 'c',
+            updatedAt: new Date(Date.now()).toISOString(),
+          },
+        ],
+        Date.now()
+      );
+
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await observe('s');
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: true, resolveConflicts: true, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const mergeReceipt = required(
+      host.ledger.activities().find((receipt) => receipt.event.source === 'lody/auto-delivery')
+    );
+
+    // Unpushed work appears before idle -> merge defers on guard:delivery_workspace_unpushed.
+    meta.workspaceUnpushed = true;
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
+      state: 'blocked',
+      reason: 'guard:delivery_workspace_unpushed',
+    });
+
+    // 1. Workspace clears with NO fresh PR observation yet -> still must NOT merge stale head1.
+    meta.workspaceUnpushed = false;
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(meta.autoDelivery).toMatchObject({ state: 'ci', prUrl });
+
+    // 2. Fresh observation shows same head1 with CI re-running (pending) -> still must NOT merge.
+    await observe('p');
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
+      state: 'blocked',
+      reason: 'guard:delivery_ci_pending',
+    });
+
+    // 3. Fresh observation shows same head1 with CI failed -> old merge supersedes and fix_ci dispatches instead.
+    await observe('f');
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(host.ledger.receipt(mergeReceipt.id)).toMatchObject({
+      state: 'superseded',
+      reason: 'guard:delivery_pr_changed',
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const queue = await backend.getMessageQueue();
+    expect(queue).toHaveLength(1);
+    expect(queue[0]?.task).not.toContain('Merge');
+    expect(meta.autoDelivery).toMatchObject({ state: 'fix', prUrl });
+  });
+  it('re-issues merge for the same head when an unsent merge was superseded by a temporary block or failed CI rerun', async () => {
+    vi.useFakeTimers();
+    const prUrl = 'https://github.com/owner/project/pull/89';
+    const head1 = 'e'.repeat(40);
+    const meta = {
+      id: 'session-a',
+      machineId: 'machine',
+      userId: 'user',
+      cliType: 'builtin',
+      agentType: 'antigravity',
+      collaborationStopped: false,
+      workspaceUnpushed: false,
+      pullRequests: [{ url: prUrl, status: 'open' as const }],
+      autoDelivery: undefined as Record<string, unknown> | null | undefined,
+    };
+    const host = await workspaceFixture(meta, undefined, undefined, undefined, 'plaintext', true);
+    const observe = (ciState: 's' | 'f', mergeState: 'c' | 'b') =>
+      host.recordObservations(
+        meta as never,
+        'owner/project',
+        [
+          {
+            number: 89,
+            url: prUrl,
+            status: 'open',
+            headSha: head1,
+            ciState,
+            mergeState,
+            updatedAt: new Date(Date.now()).toISOString(),
+          },
+        ],
+        Date.now()
+      );
+
+    // 1. PR is mergeable while agent is busy -> unsent merge waits on session_work_active.
+    host.testSetSettled(async () => ({ value: 'no', reason: 'session_work_active' }));
+    await observe('s', 'c');
+    await host.command({
+      type: 'configure',
+      sessionId: 'session-a',
+      settings: { autoDeliver: { fixCi: false, resolveConflicts: false, merge: true } },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const firstMerge = required(
+      host.ledger.activities().find((receipt) => receipt.event.source === 'lody/auto-delivery')
+    );
+
+    // 2. Approval becomes required (`blocked`) before dispatch -> unsent merge supersedes without burning the head.
+    await observe('s', 'b');
+    host.testSetSettled(async () => ({ value: 'yes', reason: 'group_settled' }));
+    host.testNotifyIdle('session-a' as SessionId);
+    await vi.advanceTimersByTimeAsync(1);
+    const backend = await createSessionBackend(host.testDocument);
+    expect(await backend.getMessageQueue()).toHaveLength(0);
+    expect(host.ledger.receipt(firstMerge.id)).toMatchObject({
+      state: 'superseded',
+      reason: 'guard:delivery_pr_changed',
+    });
+    expect(meta.autoDelivery).toMatchObject({ state: 'stalled', reason: 'merge_blocked', prUrl });
+
+    // 3. Reviewer approves the same head -> fresh merge step dispatches (does NOT stall as merge_failed).
+    await observe('s', 'c');
+    await host.wake();
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await backend.getMessageQueue()).toHaveLength(1);
+    expect(meta.autoDelivery).toMatchObject({ state: 'merge', prUrl });
+  });
   it('enables recovery for the current confirmed failure without replaying a later input', async () => {
     const meta = {
       id: 'session-a',

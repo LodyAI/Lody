@@ -35,7 +35,11 @@ import {
   sessionPolicySettings,
   sessionPullRequestOwnerMeta,
 } from '../policies/session';
-import { startDeliveryEpoch, type DeliveryCoordinator } from '../policies/delivery';
+import {
+  reconcileDeliveryProgressOnConfigure,
+  startDeliveryEpoch,
+  type DeliveryCoordinator,
+} from '../policies/delivery';
 import { readSessionMeta } from '../actions/authorization';
 import { actionActivity, publicActivity, workActivity } from './activities';
 
@@ -247,12 +251,16 @@ export function createAutomationController(deps: AutomationControlDeps) {
         if (command.type === 'configure') {
           const currentTurn =
             command.settings.recoverCapacity === true ? meta.latestUserMsgId : undefined;
+          let cancelledRetunedEventId: string | undefined;
           yield* delivery.withStatusLock(async (lockedNow) => {
             const previous = sessionPolicySettings(ledger, sessionId);
             const wasRecoveryEnabled = previous.recoverCapacity === true;
             const enablesDelivery =
               typeof command.settings.autoDeliver === 'object' &&
               typeof previous.autoDeliver !== 'object';
+            const retunesDelivery =
+              typeof command.settings.autoDeliver === 'object' &&
+              typeof previous.autoDeliver === 'object';
             let policyMeta = meta;
             if (meta.parentSessionId) {
               const ownerRead = await readSessionMeta(lody.documentManager, meta.parentSessionId);
@@ -270,6 +278,14 @@ export function createAutomationController(deps: AutomationControlDeps) {
                   lockedNow,
                   policyMeta
                 );
+                if (retunesDelivery && typeof command.settings.autoDeliver === 'object') {
+                  cancelledRetunedEventId = reconcileDeliveryProgressOnConfigure(
+                    ledger,
+                    policyMeta,
+                    command.settings.autoDeliver,
+                    lockedNow
+                  );
+                }
               },
               sessionId,
               !wasRecoveryEnabled ? currentTurn : undefined,
@@ -284,6 +300,10 @@ export function createAutomationController(deps: AutomationControlDeps) {
           });
           if (command.settings.autoDeliver === false) {
             yield* delivery.cancelOutstandingStep(sessionId, (id) => runtime.cancel(id));
+          } else if (cancelledRetunedEventId) {
+            yield* delivery.cancelStepByEventId(cancelledRetunedEventId, (id) =>
+              runtime.cancel(id)
+            );
           }
         }
         yield* runtime.wake;

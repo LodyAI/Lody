@@ -26,11 +26,7 @@ import { useLocalSessionContinuation } from './use-local-session-continuation';
 import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
 import { SessionContinuationTweaks } from './session-continuation-tweaks';
-import {
-  AutoDeliveryDialog,
-  AutoDeliveryInfoBarSwitch,
-  SessionAutoDeliveryNote,
-} from './session-auto-delivery';
+import { AutoDeliveryDialog, SessionAutoDeliveryNote } from './session-auto-delivery';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
@@ -219,6 +215,7 @@ import {
   machineSupportsScheduledMessagesProtocol,
   machineSupportsMessageQuotes,
   formatPullRequestUrl,
+  formatPullRequestShortLabel,
   parsePullRequestUrl,
   DEFAULT_GITLAB_BASE_URL,
   SESSION_FILE_MAX_COUNT,
@@ -405,11 +402,12 @@ import {
 import {
   mapGitHubCheckRunToPrCiRun,
   type ContextChipAction,
+  type ContextChipAutoDeliveryAction,
   type PrCiRun,
   type WorkspaceLocationKind,
 } from './session-info-chips';
 import {
-  resolveSessionInfoBarAutoDeliveryToggle,
+  resolveSessionInfoBarAutoDeliveryAction,
   resolveSessionInfoBarGitHubActionIds,
   shouldDisableSessionInfoBarGitHubActionForHydration,
 } from './session-info-action-state';
@@ -7438,20 +7436,50 @@ export const SessionChatInterface = memo(
       workspaceUnpushed,
       hasChanges,
     ]);
-    const autoDeliveryToggle = resolveSessionInfoBarAutoDeliveryToggle({
-      hasObservableRemote: canShowGitHubActions,
-      workspaceDirty,
-      workspaceUnpushed,
-      hasExistingPr,
-      prStatus: effectivePrStatus,
-      // While the owning machine is unreachable, the synced status line is the
-      // only evidence that delivery is on.
-      autoDeliveryOn: continuation.value
-        ? continuation.value.autoDeliver
-        : autoDeliveryStatus !== null && autoDeliveryStatus.state !== 'merged',
+    const autoDeliveryOpenPullRequests = useMemo(() => {
+      const ownerSession = workspaceSession ?? session;
+      return resolveSessionPullRequests(ownerSession)
+        .filter((pr) => pr.status === 'open' || pr.status === 'draft')
+        .map((pr) => ({ url: pr.url, label: formatPullRequestShortLabel(pr.url) }));
+    }, [session, workspaceSession]);
+    const autoDeliveryActionState = resolveSessionInfoBarAutoDeliveryAction({
+      canShowRemoteActions: canShowGitHubActions,
+      gitHostProvider,
+      continuationAutoDeliver: continuation.value ? continuation.value.autoDeliver : null,
+      autoDeliveryStatusState: autoDeliveryStatus?.state ?? null,
       isEncryptedWorkspace: runtime?.contentMode === 'e2ee',
-      automationSettingsAvailable: !!continuation.value && !continuation.settingsUnavailable,
+      settingsUnavailable: continuation.settingsUnavailable,
     });
+    const autoDeliveryOn = autoDeliveryActionState?.active ?? false;
+    const autoDeliveryProvider = isGitLabContext ? ('gitlab' as const) : ('github' as const);
+    const infoBarAutoDeliveryAction = useMemo<ContextChipAutoDeliveryAction | null>(() => {
+      if (!autoDeliveryActionState) return null;
+      if (!autoDeliveryActionState.available) {
+        return {
+          active: autoDeliveryActionState.active,
+          disabledReason: autoDeliveryActionState.disabledReason,
+        };
+      }
+      if (autoDeliveryActionState.active) {
+        return {
+          active: true,
+          busy: continuation.busy,
+          onOpen: () => setAutoDeliveryDialogOpen(true),
+        };
+      }
+      return {
+        active: false,
+        hasOpenPr: autoDeliveryOpenPullRequests.length > 0,
+        provider: autoDeliveryProvider,
+        busy: continuation.busy,
+        onOpen: () => setAutoDeliveryDialogOpen(true),
+      };
+    }, [
+      autoDeliveryActionState,
+      autoDeliveryOpenPullRequests.length,
+      autoDeliveryProvider,
+      continuation.busy,
+    ]);
 
     // Bridge the "Resolve conflicts" action to the PR tab (a separate subtree).
     // It is offerable exactly when the info bar would show it, so both buttons
@@ -8676,24 +8704,46 @@ export const SessionChatInterface = memo(
       <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
-          {autoDeliveryDialogOpen ? (
+          {autoDeliveryOn ? (
             <AutoDeliveryDialog
-              open
+              open={autoDeliveryDialogOpen}
+              mode="manage"
+              provider={autoDeliveryProvider}
+              initialOptions={continuation.autoDeliverOptions}
+              openPullRequests={autoDeliveryOpenPullRequests}
               busy={continuation.busy}
-              openPullRequests={resolveSessionPullRequests(session)
-                .filter((pr) => pr.status === 'open' || pr.status === 'draft')
-                .map((pr) => {
-                  const gh = pr.url.match(/\/([^/]+\/[^/]+)\/pull\/(\d+)/i);
-                  const gl = pr.url.match(/\/([^/]+\/[^/]+)\/-\/merge_requests\/(\d+)/i);
-                  return {
-                    url: pr.url,
-                    label: gh ? `${gh[1]}#${gh[2]}` : gl ? `${gl[1]}!${gl[2]}` : pr.url,
-                  };
-                })}
+              onOpenChange={setAutoDeliveryDialogOpen}
+              onSave={(options) => continuation.setAutoDeliver(options)}
+              onTurnOff={() => continuation.setAutoDeliver(false)}
+            />
+          ) : (
+            <AutoDeliveryDialog
+              open={autoDeliveryDialogOpen}
+              mode="start"
+              provider={autoDeliveryProvider}
+              initialOptions={continuation.autoDeliverOptions}
+              prState={
+                autoDeliveryOpenPullRequests.length > 0
+                  ? {
+                      kind: 'linked',
+                      openPullRequests: autoDeliveryOpenPullRequests as [
+                        (typeof autoDeliveryOpenPullRequests)[number],
+                        ...(typeof autoDeliveryOpenPullRequests)[number][],
+                      ],
+                    }
+                  : hasChanges
+                    ? {
+                        kind: 'no-pr-has-changes',
+                        onCreatePrOnly: handleCreatePr,
+                        createPrDisabled: !sessionDocReady || isAgentBusy,
+                      }
+                    : { kind: 'no-pr-no-changes' }
+              }
+              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
               onStart={(options) => continuation.setAutoDeliver(options)}
             />
-          ) : null}
+          )}
           {toolbar?.container &&
             createPortal(
               <SessionConversationPage className={toolbar.className} hideMessageArea>
@@ -9118,21 +9168,8 @@ export const SessionChatInterface = memo(
                         onOpenHistoryPr={openHistoryPr}
                         prLinks={prLinkItems.length > 0 ? prLinks : undefined}
                         contextActions={infoBarContextActions}
+                        autoDeliveryAction={infoBarAutoDeliveryAction}
                         onOpenAllChanges={onOpenAllChanges}
-                        // Opener + every Session/Tab created here: the in-stream
-                        // creation cards scroll away with the conversation.
-                        autoDelivery={
-                          autoDeliveryToggle ? (
-                            <AutoDeliveryInfoBarSwitch
-                              {...autoDeliveryToggle}
-                              busy={continuation.busy}
-                              onCheckedChange={(checked) => {
-                                if (checked) setAutoDeliveryDialogOpen(true);
-                                else void continuation.setAutoDeliver(false);
-                              }}
-                            />
-                          ) : undefined
-                        }
                         projectMembers={
                           sessionProjectRun && projectMemberRows.length > 0 ? (
                             <SessionProjectMembersChip

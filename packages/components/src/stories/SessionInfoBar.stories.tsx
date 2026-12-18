@@ -21,9 +21,8 @@ import {
 } from './SessionPullRequestLinks.stories';
 import {
   resolveSessionInfoBarGitHubActionIds,
-  type SessionInfoBarAutoDeliveryToggle,
+  type SessionInfoBarAutoDeliveryState,
 } from '@/components/sessions/session-info-action-state';
-import { AutoDeliveryInfoBarSwitch } from '@/components/sessions/session-auto-delivery';
 import { SessionInfoBar, type SessionInfoBarProps } from '@/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '@/components/sessions/session-machine-info';
 import type { ContextChipAction, PrCiRun } from '@/components/sessions/session-info-chips';
@@ -210,12 +209,12 @@ function StoryHarness({
   simulatorPreview?: 'ios' | 'android' | 'both';
   actionLabels?: string[];
   mergeAction?: boolean;
-  /** The standing Auto delivery switch; flipping it updates the story locally. */
-  autoDelivery?: SessionInfoBarAutoDeliveryToggle;
+  /** Auto delivery entry inside the right-side More menu. */
+  autoDelivery?: SessionInfoBarAutoDeliveryState;
   syncing?: boolean;
 }) {
   const [currentGoal, setCurrentGoal] = useState(goal);
-  const [autoDeliveryOn, setAutoDeliveryOn] = useState(autoDelivery?.checked ?? false);
+  const [autoDeliveryOn, setAutoDeliveryOn] = useState(autoDelivery?.active ?? false);
   const [mergeMethod, setMergeMethod] = useState<GitHubMergeMethod>('merge');
   // Priority order, highest first: `mergeAction` appends the merge control after
   // any labelled actions, so a story can show it BOTH as the leading split button
@@ -267,6 +266,19 @@ function StoryHarness({
         prLinks={prLinks}
         onOpenHistoryPr={fn()}
         contextActions={contextActions}
+        autoDeliveryAction={
+          autoDelivery
+            ? !autoDelivery.available
+              ? { active: autoDeliveryOn, disabledReason: autoDelivery.disabledReason }
+              : autoDeliveryOn
+                ? { active: true, onOpen: () => setAutoDeliveryOn(false) }
+                : {
+                    active: false,
+                    hasOpenPr: Boolean(pr && pr.status !== 'merged' && pr.status !== 'closed'),
+                    onOpen: () => setAutoDeliveryOn(true),
+                  }
+            : undefined
+        }
         onOpenAllChanges={fn()}
         onOpenBrowser={withPreview ? fn() : undefined}
         onOpenIosSimulator={
@@ -274,15 +286,6 @@ function StoryHarness({
         }
         onOpenAndroidEmulator={
           simulatorPreview === 'android' || simulatorPreview === 'both' ? fn() : undefined
-        }
-        autoDelivery={
-          autoDelivery ? (
-            <AutoDeliveryInfoBarSwitch
-              checked={autoDeliveryOn}
-              disabledReason={autoDelivery.disabledReason}
-              onCheckedChange={setAutoDeliveryOn}
-            />
-          ) : undefined
         }
         diffStat={diffStat}
         syncing={syncing}
@@ -719,32 +722,41 @@ export const DirtyWorktreeOutranksMerge: Story = {
 
 export const CiFailing: Story = { args: { prCiRuns: CI_FAILING } };
 
-/* ── Auto delivery switch ────────────────────────────────────────────── */
+/* ── Auto delivery in the right-side More menu ───────────────────────── */
 
-/** A standing switch in the cluster, apart from the Merge split button on the stage. */
+/** Available inside the Merge split button's dropdown menu. */
 export const AutoDeliveryAvailable: Story = {
   args: {
     prCiRuns: CI_RUNNING,
     mergeAction: true,
-    autoDelivery: { checked: false, disabledReason: null },
+    autoDelivery: { available: true, active: false },
   },
 };
 
-/** On: the in-conversation status line and its Turn off take over the detail. */
+/** On: shows a subtle dot on the trigger and Active badge inside the menu. */
 export const AutoDeliveryOn: Story = {
   args: {
     prCiRuns: CI_RUNNING,
     mergeAction: true,
-    autoDelivery: { checked: true, disabledReason: null },
+    autoDelivery: { available: true, active: true },
   },
 };
 
-/** Encrypted workspaces run no PR poller: shown, disabled, and the tooltip says why. */
+/** Before a PR exists and with no primary action: standalone More button stays reachable. */
+export const AutoDeliveryBeforePr: Story = {
+  args: {
+    pr: null,
+    diffStat: null,
+    autoDelivery: { available: true, active: false },
+  },
+};
+
+/** Encrypted workspaces run no PR poller: disabled inside the menu with its reason. */
 export const AutoDeliveryEncryptedWorkspace: Story = {
   args: {
     pr: null,
     actionLabels: ['Create PR', 'Commit & Push'],
-    autoDelivery: { checked: false, disabledReason: 'encrypted-workspace' },
+    autoDelivery: { available: false, active: false, disabledReason: 'encrypted-workspace' },
   },
 };
 
@@ -754,17 +766,17 @@ export const AutoDeliveryMachineUnreachable: Story = {
     status: { kind: 'machine-offline', machineName: 'zx MacBook-Pro.local' },
     prCiRuns: CI_PASSING,
     mergeAction: true,
-    autoDelivery: { checked: false, disabledReason: 'machine-unreachable' },
+    autoDelivery: { available: false, active: false, disabledReason: 'machine-unreachable' },
   },
 };
 
-/** Narrow bars keep the switch and drop its word first. */
+/** Narrow bars keep the right-side action and More menu compact. */
 export const AutoDeliveryNarrow: Story = {
   args: {
     width: 420,
     prCiRuns: CI_PASSING,
     mergeAction: true,
-    autoDelivery: { checked: false, disabledReason: null },
+    autoDelivery: { available: true, active: false },
   },
 };
 
