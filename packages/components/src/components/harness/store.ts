@@ -1,7 +1,6 @@
 /*
- * Harness local preferences: active machine selection, shared profile defaults,
- * per-device overrides, and onboarding step progress. Persisted to localStorage
- * and read via `useSyncExternalStore`.
+ * Harness local preferences: active machine selection and per-device onboarding
+ * step progress. Persisted to localStorage and read via `useSyncExternalStore`.
  *
  * Remote Sorbet state (credentials, custom endpoints, models, auth catalog,
  * Host settings) belongs exclusively to TanStack Query (`queries/sorbet.ts`)
@@ -9,19 +8,7 @@
  */
 import { useSyncExternalStore } from 'react';
 
-import { type Autonomy, type Effort, type FsScope, type Network, type AuthMethod } from './catalog';
-
-export interface HarnessConfig {
-  mainModel: string;
-  subModel: string;
-  effort: Effort;
-  autonomy: Autonomy;
-  fsScope: FsScope;
-  network: Network;
-  guarded: string[];
-}
-
-export type ConfigKey = keyof HarnessConfig;
+import type { AuthMethod } from './catalog';
 
 export interface Credential {
   provider: string;
@@ -77,39 +64,16 @@ export interface HarnessState {
    * them — pairing surfaces a real machine rather than minting a fake row.
    */
   activeDevice: string | null;
-  profile: HarnessConfig;
-  /**
-   * Profile keys someone set through "Profile · all devices". Only these mark
-   * a device that differs as an override; until then the profile shows the
-   * selected device's own value.
-   */
-  profileKeys?: ConfigKey[];
-  overrides: Record<string, Partial<HarnessConfig>>;
   deviceSetup?: Record<string, { done?: boolean; step?: number }>;
   setupDone: boolean;
   setupStep: number;
 }
 
-/** Where an edit lands: the shared profile, or one device. */
-export type Scope = 'profile' | { device: string };
-
 const KEY = 'lody-harness-v1';
-
-const DEFAULT_PROFILE: HarnessConfig = {
-  mainModel: '',
-  subModel: '',
-  effort: 'medium',
-  autonomy: 'smart',
-  fsScope: 'workspace',
-  network: 'on',
-  guarded: ['push', 'delete', 'send', 'spend', 'deploy'],
-};
 
 const initial = (): HarnessState => ({
   version: 1,
   activeDevice: null,
-  profile: DEFAULT_PROFILE,
-  overrides: {},
   setupDone: false,
   setupStep: 0,
 });
@@ -134,9 +98,6 @@ function hydrate() {
       state = {
         ...initial(),
         activeDevice: parsed.activeDevice ?? null,
-        profile: parsed.profile ? { ...DEFAULT_PROFILE, ...parsed.profile } : DEFAULT_PROFILE,
-        ...(parsed.profileKeys ? { profileKeys: parsed.profileKeys } : {}),
-        overrides: parsed.overrides ?? {},
         ...(migratedDeviceSetup ? { deviceSetup: migratedDeviceSetup } : {}),
         setupDone: parsed.setupDone ?? false,
         setupStep: parsed.setupStep ?? 0,
@@ -189,14 +150,6 @@ export const storeMirrored = (s: { status: HarnessRemoteStatus }): boolean =>
 export const storeLocked = (s: { status: HarnessRemoteStatus }): boolean => s.status !== 'ready';
 
 /* ── derived ───────────────────────────────────────────────────────────── */
-
-export function effectiveConfig(s: HarnessState, device: string | null): HarnessConfig {
-  return device ? { ...s.profile, ...s.overrides[device] } : s.profile;
-}
-
-export function overriddenKeys(s: HarnessState, device: string | null): ConfigKey[] {
-  return device ? (Object.keys(s.overrides[device] ?? {}) as ConfigKey[]) : [];
-}
 
 export function isDeviceSetupDone(s: HarnessState, device: string | null): boolean {
   if (!device) return s.setupDone;
@@ -254,94 +207,16 @@ export const harness = {
   },
 
   /**
-   * Clears implicit (non-`profileKeys`) model picks when the selected machine's
-   * latest verified model pool no longer contains them. Explicit profile picks
-   * survive because another device may still serve them; deleting a Provider
-   * drops them via `forgetProviderModels`.
-   */
-  reconcileProfileModels(validModelIds: readonly string[]) {
-    const valid = new Set(validModelIds);
-    const clearMain =
-      !state.profileKeys?.includes('mainModel') &&
-      Boolean(state.profile.mainModel) &&
-      !valid.has(state.profile.mainModel);
-    const clearSub =
-      !state.profileKeys?.includes('subModel') &&
-      Boolean(state.profile.subModel) &&
-      !valid.has(state.profile.subModel);
-    if (!clearMain && !clearSub) return;
-    commit({
-      ...state,
-      profile: {
-        ...state.profile,
-        ...(clearMain ? { mainModel: '' } : {}),
-        ...(clearSub ? { subModel: '' } : {}),
-      },
-    });
-  },
-
-  /**
-   * Per-device overrides are keyed by `MachineId`; the machine doc owns the
-   * name and the row. Call this when a machine leaves the workspace so its
-   * overrides do not linger under an id another surface can no longer scope.
+   * Drop local setup progress and selection for a departed machine.
    */
   forgetDevice(device: string) {
-    const { [device]: _gone, ...overrides } = state.overrides;
     const nextDeviceSetup = state.deviceSetup ? { ...state.deviceSetup } : undefined;
     if (nextDeviceSetup) delete nextDeviceSetup[device];
     commit({
       ...state,
-      overrides,
       ...(nextDeviceSetup ? { deviceSetup: nextDeviceSetup } : {}),
       activeDevice: state.activeDevice === device ? null : state.activeDevice,
     });
-  },
-
-  /**
-   * A deleted Provider cannot serve its model selectors again. Unlike a
-   * machine read that may be partial, this is final, so an explicit profile
-   * pick must not survive it and shadow every device's own selection.
-   */
-  forgetProviderModels(providerId: string) {
-    const profile = { ...state.profile };
-    const cleared: ConfigKey[] = [];
-    if (modelSelectorUsesProvider(profile.mainModel, providerId)) {
-      profile.mainModel = '';
-      cleared.push('mainModel');
-    }
-    if (modelSelectorUsesProvider(profile.subModel, providerId)) {
-      profile.subModel = '';
-      cleared.push('subModel');
-    }
-    if (!cleared.length) return;
-    const profileKeys = state.profileKeys?.filter((key) => !cleared.includes(key));
-    commit({ ...state, profile, ...(profileKeys ? { profileKeys } : {}) });
-  },
-
-  set<K extends ConfigKey>(scope: Scope, key: K, value: HarnessConfig[K]) {
-    if (scope === 'profile') {
-      commit({ ...state, profile: { ...state.profile, [key]: value } });
-      return;
-    }
-    const current = { ...state.overrides[scope.device] };
-    // Writing the profile's own value back clears the override.
-    if (JSON.stringify(state.profile[key]) === JSON.stringify(value)) delete current[key];
-    else current[key] = value;
-    commit({ ...state, overrides: { ...state.overrides, [scope.device]: current } });
-  },
-
-  /** A profile value that was also written to every device's Lody Agent. */
-  setProfileDefault<K extends ConfigKey>(key: K, value: HarnessConfig[K]) {
-    const profileKeys = state.profileKeys?.includes(key)
-      ? state.profileKeys
-      : [...(state.profileKeys ?? []), key];
-    commit({ ...state, profile: { ...state.profile, [key]: value }, profileKeys });
-  },
-
-  resetOverride(device: string, keys: ConfigKey[]) {
-    const current = { ...state.overrides[device] };
-    keys.forEach((key) => delete current[key]);
-    commit({ ...state, overrides: { ...state.overrides, [device]: current } });
   },
 
   step(index: number, device: string | null = state.activeDevice) {

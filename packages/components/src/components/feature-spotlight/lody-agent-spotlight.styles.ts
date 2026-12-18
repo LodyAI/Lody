@@ -220,43 +220,6 @@ export const lodyAgentSpotlightStyles = stylex.create({
     whiteSpace: 'nowrap',
   },
 
-  overridePill: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: '20px',
-    padding: '0 8px',
-    borderRadius: '999px',
-    fontSize: '12px',
-    fontWeight: 520,
-    color: hx.accent,
-    backgroundColor: hx.accentSoft,
-    whiteSpace: 'nowrap',
-  },
-
-  scopeBar: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '10px',
-    padding: '7px 11px 7px 13px',
-    borderRadius: '10px',
-    backgroundColor: hx.panel,
-    boxShadow: '0 0 0 0.5px hsl(var(--foreground) / 0.1), 0 1px 2px hsl(0 0% 0% / 0.05)',
-  },
-
-  scopeLabel: {
-    fontSize: '12px',
-    fontWeight: 550,
-    color: hx.muted,
-    whiteSpace: 'nowrap',
-  },
-
-  scopeMeta: {
-    marginInlineStart: 'auto',
-    fontSize: '12px',
-    color: hx.muted,
-    whiteSpace: 'nowrap',
-  },
-
   settingRow: {
     display: 'flex',
     alignItems: 'center',
