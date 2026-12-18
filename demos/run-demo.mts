@@ -175,9 +175,19 @@ function runCommandAsync(
   });
 }
 
+function formatLocalDate(offsetDays = 0): string {
+  const target = new Date(Date.now() + offsetDays * 86_400_000);
+  const yyyy = target.getFullYear();
+  const mm = String(target.getMonth() + 1).padStart(2, '0');
+  const dd = String(target.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 function computePresetHash(scenario: DemoScenario): string {
   const hash = createHash('sha256');
-  hash.update('lody-demo-preset-v1\0');
+  hash.update('lody-demo-preset-v2\0');
+  hash.update(formatLocalDate(0));
+  hash.update('\0');
   hash.update(JSON.stringify(scenario));
   hash.update('\0');
   hash.update(readFileSync(MOCK_ACP_SCRIPT));
@@ -450,6 +460,56 @@ async function loadFlockClass(): Promise<{
   return mod.Flock;
 }
 
+type LoroDocLike = {
+  commit(): void;
+  export(options: { mode: 'update' }): Uint8Array;
+};
+
+async function loadLoroDocClass(): Promise<new () => LoroDocLike> {
+  const pkgAnchors = [
+    join(REPO_ROOT, 'packages/shared/package.json'),
+    join(REPO_ROOT, 'apps/cli/package.json'),
+    join(REPO_ROOT, 'apps/electron/package.json'),
+  ];
+  for (const anchor of pkgAnchors) {
+    try {
+      const req = createRequire(anchor);
+      const mod = req('loro-crdt') as { LoroDoc: new () => LoroDocLike };
+      if (mod?.LoroDoc) return mod.LoroDoc;
+    } catch {
+      // Try next anchor
+    }
+  }
+  const mod = (await import('loro-crdt')) as { LoroDoc: new () => LoroDocLike };
+  return mod.LoroDoc;
+}
+
+type TodayHelpers = {
+  getTodayDocId: (userId: string, date: string) => string;
+  openTodayOutline: (doc: LoroDocLike, options?: { origin?: string }) => { dispose: () => void };
+  addTodayOutlineNodes: (
+    outline: { dispose: () => void },
+    input: { text: string; workspaceId: string; markdown?: boolean; todo?: boolean }
+  ) => unknown;
+};
+
+async function loadTodayHelpers(): Promise<TodayHelpers> {
+  const sharedTodayTypes = await import(
+    pathToFileURL(join(REPO_ROOT, 'packages/shared/src/today-types.ts')).href
+  );
+  const sharedTodayOutline = await import(
+    pathToFileURL(join(REPO_ROOT, 'packages/shared/src/today-outline.ts')).href
+  );
+  const sharedTodayOps = await import(
+    pathToFileURL(join(REPO_ROOT, 'packages/shared/src/today-outline-ops.ts')).href
+  );
+  return {
+    getTodayDocId: sharedTodayTypes.getTodayDocId,
+    openTodayOutline: sharedTodayOutline.openTodayOutline,
+    addTodayOutlineNodes: sharedTodayOps.addTodayOutlineNodes,
+  };
+}
+
 class LocalMetaDataPlaneWriter {
   private readonly socket: net.Socket;
   private readonly workspaceId: string;
@@ -536,13 +596,21 @@ class LocalMetaDataPlaneWriter {
   }
 
   async publishSessionMeta(sessionId: string, meta: Record<string, unknown>): Promise<void> {
+    await this.publishMetaBatch([{ docId: `session-${sessionId}`, meta }]);
+  }
+
+  async publishMetaBatch(
+    entries: Array<{ docId: string; meta: Record<string, unknown> }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
     const Flock = await loadFlockClass();
     const flock = new Flock();
-    const docId = `session-${sessionId}`;
-    flock.set(['e', docId], true);
-    for (const [key, value] of Object.entries(meta)) {
-      if (value !== undefined) {
-        flock.set(['m', docId, key], value);
+    for (const { docId, meta } of entries) {
+      flock.set(['e', docId], true);
+      for (const [key, value] of Object.entries(meta)) {
+        if (value !== undefined) {
+          flock.set(['m', docId, key], value);
+        }
       }
     }
     const bundle = flock.exportJson();
@@ -556,8 +624,35 @@ class LocalMetaDataPlaneWriter {
         payload: { kind: 'flock-json', bundle },
       })}\n`
     );
-    // Allow daemon's room chain to import the flock update
     await sleep(150);
+  }
+
+  async publishDocUpdate(docId: string, updateBytes: Uint8Array): Promise<void> {
+    await this.sendAndWait(
+      {
+        type: 'join',
+        protocolVersion: 7,
+        requestId: randomUUID(),
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: { scope: 'doc', docId },
+      },
+      (msg) => msg.type === 'joined'
+    );
+    this.socket.write(
+      `${JSON.stringify({
+        type: 'update',
+        protocolVersion: 7,
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: { scope: 'doc', docId },
+        payload: {
+          kind: 'doc-update',
+          dataBase64: Buffer.from(updateBytes).toString('base64'),
+        },
+      })}\n`
+    );
+    await sleep(60);
   }
 
   close(): void {
@@ -609,7 +704,12 @@ async function seedPresetIntoCache(
 
   const daemon = spawn(
     process.execPath,
-    [BUNDLED_CLI_ENTRY, 'start', '--machine-name', 'MacBook Pro (Demo)'],
+    [
+      BUNDLED_CLI_ENTRY,
+      'start',
+      '--machine-name',
+      scenario.primaryMachineName ?? 'MacBook Pro (Demo)',
+    ],
     {
       cwd: REPO_ROOT,
       env: cliEnv,
@@ -781,16 +881,44 @@ async function seedPresetIntoCache(
     };
 
     try {
-      for (const session of scenario.sessions) {
-        if (session.turns.length === 0) continue;
-        const sessionId = randomUUID();
+      // 3a. Seed extra built-in machines into Workspace Meta Flock
+      if (scenario.extraMachines?.length) {
+        await metaWriter.publishMetaBatch(
+          scenario.extraMachines.map((m) => ({
+            docId: `machine-${m.id}`,
+            meta: {
+              id: m.id,
+              name: m.name,
+              ownerUserId: localUserId,
+              hostType: m.hostType ?? 'user',
+              cliVersion: m.cliVersion ?? '0.113.1',
+              os: m.os,
+              sessions: [],
+              raceLimits: {},
+            },
+          }))
+        );
+        console.log(
+          `[demo:seed] Registered ${scenario.extraMachines.length} extra machines (${scenario.extraMachines.map((m) => m.name).join(', ')})`
+        );
+      }
+
+      // 3b. Seed live interactive sessions (real ACP + git worktree + Code Collab diffs)
+      const liveSessions = scenario.sessions.filter((s) => s.mode === 'live');
+      const fastSessions = scenario.sessions.filter((s) => s.mode !== 'live');
+
+      const buildSessionMetaRecord = (
+        session: (typeof scenario.sessions)[number],
+        sessionId: string
+      ) => {
         const repoInfo = session.repoId ? reposById[session.repoId] : undefined;
         if (session.repoId && !repoInfo?.localProjectId) {
           throw new Error(
             `Session "${session.key}" references repoId "${session.repoId}" with no localProjectId`
           );
         }
-        const nowIso = new Date().toISOString();
+        const offsetMs = (session.createdAtOffsetHours ?? 0) * 3_600_000;
+        const createdMs = Date.now() - offsetMs;
         const projectRef = repoInfo?.localProjectId
           ? {
               type: 'local',
@@ -800,23 +928,29 @@ async function seedPresetIntoCache(
               worktree: true,
             }
           : undefined;
-
-        await metaWriter.publishSessionMeta(sessionId, {
+        return {
           id: sessionId,
           machineId,
           userId: localUserId,
-          createdAt: nowIso,
-          lastMessageAt: Date.now(),
-          lastReadAt: Date.now(),
+          createdAt: new Date(createdMs).toISOString(),
+          lastMessageAt: createdMs + 60_000,
+          lastReadAt: createdMs + 60_000,
           title: session.title,
           titleSource: 'user',
           cliType: 'custom',
           agentType: `custom-${session.agentId}`,
           agentConfigId: session.agentId,
           historyBackend: 'roost',
+          ...(session.isPinned ? { isPinned: true } : {}),
+          ...(session.isArchived ? { isArchived: true } : {}),
           ...(projectRef ? { project: projectRef } : {}),
-        });
+        };
+      };
 
+      for (const session of liveSessions) {
+        if (session.turns.length === 0) continue;
+        const sessionId = randomUUID();
+        await metaWriter.publishSessionMeta(sessionId, buildSessionMetaRecord(session, sessionId));
         sessionsByKey[session.key] = sessionId;
 
         for (const turn of session.turns) {
@@ -875,8 +1009,138 @@ async function seedPresetIntoCache(
         }
 
         console.log(
-          `[demo:seed] Seeded session "${session.title}" (${sessionId}, ${session.turns.length} turns)`
+          `[demo:seed] Seeded live session "${session.title}" (${sessionId}, ${session.turns.length} turns)`
         );
+      }
+
+      // 3c. Batch-seed fast historical sessions (Meta Flock batch + concurrent Roost appends)
+      if (fastSessions.length > 0) {
+        const fastMetaBatch: Array<{ docId: string; meta: Record<string, unknown> }> = [];
+        const fastTargets: Array<{
+          session: (typeof scenario.sessions)[number];
+          sessionId: string;
+          baseMs: number;
+        }> = [];
+        for (const session of fastSessions) {
+          const sessionId = randomUUID();
+          const meta = buildSessionMetaRecord(session, sessionId);
+          sessionsByKey[session.key] = sessionId;
+          fastMetaBatch.push({ docId: `session-${sessionId}`, meta });
+          fastTargets.push({
+            session,
+            sessionId,
+            baseMs: (meta.lastMessageAt as number) - 60_000,
+          });
+        }
+        await metaWriter.publishMetaBatch(fastMetaBatch);
+
+        const concurrency = 8;
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < fastTargets.length) {
+            const target = fastTargets[cursor++];
+            if (!target) break;
+            const { session, sessionId, baseMs } = target;
+            for (let t = 0; t < session.turns.length; t += 1) {
+              const turn = session.turns[t]!;
+              const userTurnId = randomUUID();
+              const assistantTurnId = randomUUID();
+              const turnMs = baseMs + t * 20_000;
+
+              await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
+                type: 'session/history-write',
+                machineId,
+                workspaceId,
+                sessionId,
+                operation: 'append',
+                payload: {
+                  entry: {
+                    id: userTurnId,
+                    role: 'user',
+                    timestamp: new Date(turnMs).toISOString(),
+                    status: 'handled',
+                    items: [{ type: 'text', text: turn.user }],
+                    userId: localUserId,
+                    author: {
+                      v: 1,
+                      kind: 'human',
+                      userId: localUserId,
+                      name: 'Demo User',
+                    },
+                    inputOrigin: 'human',
+                    inputConfig: {
+                      agentConfigId: session.agentId,
+                      cliType: 'custom',
+                      agentType: `custom-${session.agentId}`,
+                    },
+                  },
+                },
+              });
+
+              await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
+                type: 'session/history-write',
+                machineId,
+                workspaceId,
+                sessionId,
+                operation: 'append',
+                payload: {
+                  entry: {
+                    id: assistantTurnId,
+                    role: 'assistant',
+                    userTurnId,
+                    timestamp: new Date(turnMs + 4_000).toISOString(),
+                    startedAt: turnMs + 500,
+                    endedAt: turnMs + 4_000,
+                    status: 'handled',
+                    items: [{ type: 'text', text: turn.reply }],
+                  },
+                },
+              });
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        console.log(`[demo:seed] Seeded ${fastSessions.length} historical sessions into Roost`);
+      }
+
+      // 3d. Seed Today daily notes (last 7 days) via LoroDoc + Data Plane
+      if (scenario.today?.length) {
+        const LoroDoc = await loadLoroDocClass();
+        const { getTodayDocId, openTodayOutline, addTodayOutlineNodes } = await loadTodayHelpers();
+        const todayMetaBatch: Array<{ docId: string; meta: Record<string, unknown> }> = [];
+        for (const entry of scenario.today) {
+          const date = formatLocalDate(entry.dateOffsetDays ?? 0);
+          const docId = getTodayDocId(localUserId, date);
+          const doc = new LoroDoc();
+          const outline = openTodayOutline(doc, { origin: 'demo:seed' });
+          try {
+            if (entry.markdown?.trim()) {
+              addTodayOutlineNodes(outline, {
+                text: entry.markdown.trim(),
+                workspaceId,
+                markdown: true,
+              });
+            }
+            for (const item of entry.items ?? []) {
+              addTodayOutlineNodes(outline, {
+                text: item,
+                workspaceId,
+                todo: true,
+              });
+            }
+          } finally {
+            outline.dispose();
+          }
+          doc.commit();
+          const updateBytes = doc.export({ mode: 'update' });
+          await metaWriter.publishDocUpdate(docId, updateBytes);
+          todayMetaBatch.push({
+            docId,
+            meta: { userId: localUserId, date },
+          });
+        }
+        await metaWriter.publishMetaBatch(todayMetaBatch);
+        console.log(`[demo:seed] Seeded ${scenario.today.length} days of Today daily notes`);
       }
     } finally {
       metaWriter.close();

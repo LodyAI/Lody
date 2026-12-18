@@ -12,6 +12,14 @@ export type DemoRepoSpec = {
   uncommittedFiles?: Record<string, string>;
 };
 
+export type DemoMachineSpec = {
+  id: string;
+  name: string;
+  os: 'darwin' | 'linux' | 'win32';
+  cliVersion?: string;
+  hostType?: 'user' | 'cloud';
+};
+
 export type DemoAcpWriteFile = {
   path: string;
   content: string;
@@ -80,13 +88,28 @@ export type DemoSessionSpec = {
   agentId: string;
   /** Optional DemoRepoSpec.id. Omit for general chat sessions. */
   repoId?: string;
+  /**
+   * - `'live'`: runs through the real ACP agent & git worktree during seeding (produces real Code Collab diffs).
+   * - `'fast'`: writes Meta Flock + Roost history directly (seeds 100+ sessions in ~1-2s).
+   * Defaults to `'fast'`.
+   */
+  mode?: 'live' | 'fast';
+  /** Pin this session to the top of the sidebar. */
+  isPinned?: boolean;
+  /** Mark this session as archived. */
+  isArchived?: boolean;
+  /** Hours before now for realistic timeline ordering. */
+  createdAtOffsetHours?: number;
   turns: DemoSessionTurn[];
 };
 
 export type DemoTodayEntry = {
-  /** 0 = today, -1 = yesterday, etc. Defaults to 0. */
+  /** 0 = today, -1 = yesterday, ..., -6 = 6 days ago. Defaults to 0. */
   dateOffsetDays?: number;
-  items: string[];
+  /** Rich Markdown outline content (headings, nested bullets, todos, code blocks). */
+  markdown?: string;
+  /** Simple todo items (appended if provided). */
+  items?: string[];
 };
 
 export type DemoScheduleSpec = {
@@ -101,6 +124,10 @@ export type DemoScenario = {
   id: string;
   name: string;
   description: string;
+  /** Display name for the primary local connected machine. */
+  primaryMachineName?: string;
+  /** Additional built-in machines seeded into workspace metadata. */
+  extraMachines?: DemoMachineSpec[];
   /**
    * Initial route on launch. Supports:
    * - `'session:<key>'` -> resolves to `/local/sessions/<seededSessionId>`
