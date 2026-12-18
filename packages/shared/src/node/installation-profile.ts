@@ -60,6 +60,29 @@ export function getLodyDataDir(platform?: PlatformKind, homeDir: string = os.hom
   return path.join(homeDir, getInstallationProfile(platform).dataDirectoryName);
 }
 
+export function getLocalDaemonRunDir(platform?: PlatformKind): string {
+  return path.join(getLodyDataDir(platform), 'run');
+}
+
+export function ensureLocalDaemonRunDir(runDir: string = getLocalDaemonRunDir()): void {
+  const existed = fs.existsSync(runDir);
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
+    fs.chmodSync(runDir, 0o700);
+    // The 0700 mode only isolates the run dir if WE own it. On shared/network
+    // home dirs another user could have pre-created the path — sockets and the
+    // run-file inside would then be theirs to squat/replace. Refuse to use a
+    // run dir owned by someone else rather than silently trusting it (S1).
+    if (typeof process.getuid === 'function') {
+      const stat = fs.statSync(runDir);
+      const uid = process.getuid();
+      if (stat.uid !== uid) {
+        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
+      }
+    }
+  }
+}
+
 export const getLoroRepoStorageBaseDir = (workspaceId: string, platform?: PlatformKind) =>
   path.join(getLodyDataDir(platform), 'loro-repo', workspaceId);
 

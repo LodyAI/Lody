@@ -67,7 +67,12 @@ import {
   LocalSessionControlResponseSchema,
 } from '../message-schemas';
 import { LOCAL_PROJECT_CONTROL_PATH } from './local-project-control';
-import { getInstallationProfile, getLodyDataDir } from './installation-profile';
+import {
+  getInstallationProfile,
+  getLocalDaemonRunDir,
+  ensureLocalDaemonRunDir,
+} from './installation-profile';
+export { getLocalDaemonRunDir, ensureLocalDaemonRunDir } from './installation-profile';
 import type { PlatformKind } from '../platform-kind';
 
 import { LOCAL_IPC_TOKEN_HEADER, makeWindowsLocalPipePath } from './local-ipc-auth';
@@ -354,35 +359,12 @@ export function getLocalLoroDataPlaneSocketPath(
   );
 }
 
-export function getLocalDaemonRunDir(platform?: PlatformKind): string {
-  return path.join(getLodyDataDir(platform), 'run');
-}
-
 export function getLocalDaemonRunFilePath(platform?: PlatformKind): string {
   return path.join(getLocalDaemonRunDir(platform), 'daemon.json');
 }
 
 export function getLocalDaemonLockFilePath(platform?: PlatformKind): string {
   return path.join(getLocalDaemonRunDir(platform), 'daemon.lock');
-}
-
-export function ensureLocalDaemonRunDir(runDir: string = getLocalDaemonRunDir()): void {
-  const existed = fs.existsSync(runDir);
-  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
-    fs.chmodSync(runDir, 0o700);
-    // The 0700 mode only isolates the run dir if WE own it. On shared/network
-    // home dirs another user could have pre-created the path — sockets and the
-    // run-file inside would then be theirs to squat/replace. Refuse to use a
-    // run dir owned by someone else rather than silently trusting it (S1).
-    if (typeof process.getuid === 'function') {
-      const stat = fs.statSync(runDir);
-      const uid = process.getuid();
-      if (stat.uid !== uid) {
-        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
-      }
-    }
-  }
 }
 
 function mapRunFileReadError(filePath: string, error: unknown): LocalDaemonRunFileError {
