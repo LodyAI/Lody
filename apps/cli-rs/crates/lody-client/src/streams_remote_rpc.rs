@@ -471,6 +471,8 @@ struct EncryptedCall {
     epoch: u32,
     response_key: Zeroizing<[u8; 32]>,
     digest: [u8; 32],
+    direct_unpaged: bool,
+    expected_dispatch_target: Option<(String, String)>,
     total: Option<usize>,
     pages: std::collections::BTreeMap<usize, Zeroizing<Vec<u8>>>,
 }
@@ -484,7 +486,12 @@ impl EncryptedCall {
         use lody_core::e2ee::rpc_secret::{
             E2eeFeatureTarget, E2eeRpcLane, e2ee_feature_target, e2ee_rpc_policy,
         };
-        let policy = e2ee_rpc_policy(call.method).ok_or_else(rejected)?;
+        let is_direct_dispatch = call.method == "session/dispatch-turn";
+        let policy = if is_direct_dispatch {
+            None
+        } else {
+            Some(e2ee_rpc_policy(call.method).ok_or_else(rejected)?)
+        };
         // This is an admission gate only. Never append its returned bytes.
         drop(engine.seal_outbound_bytes(call.ws, &[]).await?);
         let genesis: [u8; 32] = hex::decode(genesis)
@@ -518,11 +525,13 @@ impl EncryptedCall {
         let target = peers.next().ok_or_else(rejected)?;
         if peers.next().is_some()
             || (target.membership_id != local.membership_id
-                && (policy.owner_only
-                    || matches!(
-                        e2ee_feature_target(call.method, &call.params),
-                        E2eeFeatureTarget::Machine
-                    )))
+                && policy.is_some_and(|p| {
+                    p.owner_only
+                        || matches!(
+                            e2ee_feature_target(call.method, &call.params),
+                            E2eeFeatureTarget::Machine
+                        )
+                }))
         {
             return Err(rejected());
         }
@@ -575,11 +584,133 @@ impl EncryptedCall {
         let response_key = derive(ContentPurpose::RpcResponse)?;
         let id_bytes = crate::util::random_bytes::<16>()?;
         let id = hex::encode(id_bytes);
-        // The machine re-derives this claim from the request it decrypts.
+
+        if is_direct_dispatch {
+            let sid = call
+                .params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?
+                .to_string();
+            let turn_id = call
+                .params
+                .get("userTurnId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?
+                .to_string();
+            let user_id = call
+                .params
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?
+                .to_string();
+            let timestamp = call
+                .params
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?
+                .to_string();
+            let input_config = call
+                .params
+                .get("inputConfig")
+                .filter(|v| v.is_object())
+                .ok_or_else(invalid)?
+                .clone();
+            // Match `e2ee-client.ts:301-325` and `e2ee_gateway.rs:1335-1346`:
+            // direct `session/dispatch-turn` uses unpaged framing with `expiresAt = 0`
+            // and a `MemberMessage` intent over `turn_execution_content(inputConfig)` bound
+            // to `userTurnId`.
+            let intent_reply = engine
+                .execute_s5_rpc(
+                    crate::e2ee_runtime::SIGN_MEMBER_TURN,
+                    json!({
+                        "workspaceId": call.ws.0,
+                        "targetMachineId": call.mid.0,
+                        "sessionId": sid,
+                        "messageId": turn_id,
+                        "inputConfig": input_config,
+                    }),
+                )
+                .await?;
+            let e2ee_intent = intent_reply
+                .get("e2eeIntent")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(rejected)?;
+            let params_bytes = Zeroizing::new(
+                serde_json::to_vec(&json!({
+                    "sessionId": sid,
+                    "userTurnId": turn_id,
+                    "userId": user_id,
+                    "timestamp": timestamp,
+                    "inputConfig": input_config,
+                    "e2eeIntent": e2ee_intent,
+                }))
+                .map_err(|_| invalid())?,
+            );
+            let mut body = Zeroizing::new(vec![0]);
+            body.extend(id_bytes);
+            body.extend(0u64.to_be_bytes());
+            body.extend((call.method.len() as u16).to_be_bytes());
+            body.extend(call.method.as_bytes());
+            body.extend((params_bytes.len() as u32).to_be_bytes());
+            body.extend(&*params_bytes);
+            let frame = content::seal_content_v1_with_nonce(
+                &request_key,
+                &genesis,
+                epoch,
+                &resource,
+                ContentPurpose::RpcRequest,
+                None,
+                &sender,
+                &signer,
+                &[],
+                &body,
+                &crate::util::random_bytes()?,
+            )
+            .map_err(|_| rejected())?;
+            let digest: [u8; 32] = Sha256::digest(&frame).into();
+            let frames = vec![json!({"id": id, "frame": hex::encode(&frame)})];
+            return Ok((
+                Self {
+                    id,
+                    genesis,
+                    sender,
+                    peer: target.device_id,
+                    pk: target
+                        .key_bundle
+                        .signing_public_key()
+                        .try_into()
+                        .map_err(|_| rejected())?,
+                    resource,
+                    epoch,
+                    response_key,
+                    digest,
+                    direct_unpaged: true,
+                    expected_dispatch_target: Some((sid, turn_id)),
+                    total: None,
+                    pages: Default::default(),
+                },
+                frames,
+            ));
+        }
+
+        // Only `sorbet/*` feature writes admit/require `params.e2eeIntent`; non-sorbet feature
+        // RPCs (e.g. `session/steer`) validate against TS `.strict()` schemas that forbid it,
+        // and Rust `e2ee_gateway.rs:1289` does not require it for non-sorbet `JournaledFeature`.
         let mut params = call.params.clone();
-        if let Some(intent) = engine
-            .sign_rpc_intent(call.ws, &call.mid.0, &id, call.method, &params)
-            .await?
+        if call.method.starts_with("sorbet/")
+            && let Some(intent) = engine
+                .sign_rpc_intent(call.ws, &call.mid.0, &id, call.method, &params)
+                .await?
         {
             params["e2eeIntent"] = json!(intent);
         }
@@ -595,7 +726,7 @@ impl EncryptedCall {
         if count > 128 {
             return Err(remote_error(Some("e2ee_feature_size")));
         }
-        let expires = now.saturating_add(if policy.lane == E2eeRpcLane::Read {
+        let expires = now.saturating_add(if policy.is_some_and(|p| p.lane == E2eeRpcLane::Read) {
             660_000
         } else {
             1_500_000
@@ -645,6 +776,8 @@ impl EncryptedCall {
                 epoch,
                 response_key,
                 digest: digest.finalize().into(),
+                direct_unpaged: false,
+                expected_dispatch_target: None,
                 total: None,
                 pages: Default::default(),
             },
@@ -696,6 +829,46 @@ impl EncryptedCall {
         )
         .map_err(|_| rejected())?;
         let bytes = Zeroizing::new(plain);
+        if self.direct_unpaged {
+            if bytes.len() < 58
+                || bytes[0] != 0
+                || hex::encode(&bytes[1..17]) != self.id
+                || bytes[17..49] != self.digest
+            {
+                return Err(rejected());
+            }
+            let kind = bytes[49];
+            let seq = u32::from_be_bytes(bytes[50..54].try_into().map_err(|_| invalid())?);
+            let payload_len =
+                u32::from_be_bytes(bytes[54..58].try_into().map_err(|_| invalid())?) as usize;
+            if payload_len != bytes.len() - 58 {
+                return Err(invalid());
+            }
+            let payload = &bytes[58..];
+            if kind == 2 {
+                if payload.len() < 2 {
+                    return Err(invalid());
+                }
+                let code_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                if code_len == 0 || payload.len() < 2 + code_len {
+                    return Err(invalid());
+                }
+                let code = std::str::from_utf8(&payload[2..2 + code_len]).map_err(|_| invalid())?;
+                return Err(remote_error(Some(code)));
+            }
+            if !matches!(kind, 0 | 1) || seq != 0 {
+                return Err(invalid());
+            }
+            let value: Value = serde_json::from_slice(payload).map_err(|_| invalid())?;
+            if let Some((ref exp_sid, ref exp_tid)) = self.expected_dispatch_target
+                && (value["type"] != "session/dispatch-turn_response"
+                    || value["sessionId"].as_str() != Some(exp_sid.as_str())
+                    || value["userTurnId"].as_str() != Some(exp_tid.as_str()))
+            {
+                return Err(rejected());
+            }
+            return Ok(Some(value));
+        }
         if bytes.len() < 67
             || bytes[0] != 0
             || hex::encode(&bytes[1..17]) != self.id
@@ -763,6 +936,8 @@ mod tests {
             epoch: 7,
             response_key: Zeroizing::new([4; 32]),
             digest: [6; 32],
+            direct_unpaged: false,
+            expected_dispatch_target: None,
             total: None,
             pages: Default::default(),
         };
@@ -799,5 +974,74 @@ mod tests {
             call.open(&response(call.digest, call.peer, 3)).unwrap(),
             Some(json!({"accepted":true}))
         );
+    }
+
+    #[test]
+    fn direct_unpaged_dispatch_response_binds_session_turn_and_error_body() {
+        let (signer, pk) = content::parse_p384_signing_key(&[8; 48]).unwrap();
+        let mut call = EncryptedCall {
+            id: hex::encode([9; 16]),
+            genesis: [1; 32],
+            sender: [2; 32],
+            peer: [3; 32],
+            pk,
+            resource: "rpc:bQ".into(),
+            epoch: 3,
+            response_key: Zeroizing::new([4; 32]),
+            digest: [7; 32],
+            direct_unpaged: true,
+            expected_dispatch_target: Some(("s-1".to_string(), "u-1".to_string())),
+            total: None,
+            pages: Default::default(),
+        };
+        let seal_unpaged = |kind: u8, payload: &[u8], nonce: u8| {
+            let mut body = vec![0u8];
+            body.extend([9u8; 16]);
+            body.extend([7u8; 32]);
+            body.push(kind);
+            body.extend(0u32.to_be_bytes());
+            body.extend((payload.len() as u32).to_be_bytes());
+            body.extend(payload);
+            let frame = content::seal_content_v1_with_nonce(
+                &[4; 32],
+                &[1; 32],
+                3,
+                "rpc:bQ",
+                ContentPurpose::RpcResponse,
+                None,
+                &[3; 32],
+                &signer,
+                &[],
+                &body,
+                &[nonce; content::CONTENT_NONCE_BYTES],
+            )
+            .unwrap();
+            json!({"id":hex::encode([9; 16]),"frame":hex::encode(frame)})
+        };
+
+        // Wrong sessionId/userTurnId binding must be rejected.
+        let wrong_ack = br#"{"type":"session/dispatch-turn_response","sessionId":"s-other","userTurnId":"u-1","accepted":true,"disposition":"accepted"}"#;
+        assert!(call.open(&seal_unpaged(0, wrong_ack, 1)).is_err());
+
+        // Matching progress (kind=0) dispatch ACK succeeds.
+        let ok_ack = br#"{"type":"session/dispatch-turn_response","sessionId":"s-1","userTurnId":"u-1","accepted":true,"disposition":"accepted"}"#;
+        assert_eq!(
+            call.open(&seal_unpaged(0, ok_ack, 2)).unwrap(),
+            Some(json!({
+                "type": "session/dispatch-turn_response",
+                "sessionId": "s-1",
+                "userTurnId": "u-1",
+                "accepted": true,
+                "disposition": "accepted",
+            }))
+        );
+
+        // Purpose-9 error body (kind=2) surfaces its bounded ASCII error code.
+        let mut err_payload = Vec::new();
+        err_payload.extend((15u16).to_be_bytes());
+        err_payload.extend(b"e2ee_rpc_denied");
+        err_payload.extend(0u32.to_be_bytes());
+        let err = call.open(&seal_unpaged(2, &err_payload, 3)).unwrap_err();
+        assert_eq!(err.message, "e2ee_rpc_denied");
     }
 }

@@ -1031,6 +1031,7 @@ impl LodyClientRuntime {
             }
             other => {
                 if self.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+                    && !matches!(other, "sendTurn" | "manageMessageQueue")
                     && RuntimeRpcMethod::parse(other).is_some_and(|rpc| {
                         rpc.access_class(&normalized_params)
                             == RuntimeRpcAccessClass::WorkspaceWrite

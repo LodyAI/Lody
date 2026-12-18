@@ -38,5 +38,8 @@ tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+loro-repo-engine.workspace = true
+
 [lints]
 workspace = true

@@ -12,10 +12,12 @@ use lody_mobile_projection::{FlockRow, doc_fields_from_meta};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use serde_json::Value;
 
+use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::E2eeStateV2;
 use crate::port::WorkspaceRolePolicy;
 use crate::rpc::read_machine_rows;
 use crate::runtime::LodyClientRuntime;
+use loro_repo_client::loro_repo_types::RoomKey;
 
 /// Minimum `protocolCapabilities.sessionHistory` version required for Roost session history.
 pub(crate) const SESSION_HISTORY_ROOST_MIN_PROTOCOL_VERSION: u64 = 5;
@@ -23,7 +25,6 @@ pub(crate) const SESSION_HISTORY_ROOST_MIN_PROTOCOL_VERSION: u64 = 5;
 pub(crate) const E2EE_ROOST_STREAMS_MIN_PROTOCOL_VERSION: u64 = 1;
 
 /// Returns `true` when session metadata marks this session as backed by Roost streams.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_roost_session(meta_fields: &BTreeMap<String, Value>) -> bool {
     meta_fields
         .get("historyBackend")
@@ -171,7 +172,6 @@ pub(crate) fn resolve_new_session_history_backend(
     "roost"
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn classify_e2ee_error_reason(err: &PortError) -> &'static str {
     let lower = err.message.to_ascii_lowercase();
     if lower.contains("upgrade_required") || lower.contains("upgrade required") {
@@ -184,10 +184,37 @@ fn classify_e2ee_error_reason(err: &PortError) -> &'static str {
     }
 }
 
+/// Resolves the `historyBackend` for a newly created session or tab from separate machine-flock
+/// and `:meta` rows, letting fresher `machine_rows` capabilities override stale `:meta` rows.
+pub(crate) fn resolve_new_session_history_backend_from_sources(
+    machine_rows: Option<&[FlockRow]>,
+    meta_rows: &[FlockRow],
+    machine_id: &str,
+    prefer_roost: bool,
+    encrypted: bool,
+) -> &'static str {
+    if !prefer_roost {
+        return "loro";
+    }
+    let mut merged: Option<BTreeMap<String, Value>> = None;
+    if let Some(fields) = machine_fields_from_rows(meta_rows, machine_id) {
+        merge_machine_fields(&mut merged, fields, false);
+    }
+    if let Some(mrows) = machine_rows
+        && let Some(fields) = machine_fields_from_rows(mrows, machine_id)
+    {
+        merge_machine_fields(&mut merged, fields, true);
+    }
+    if fields_satisfy_roost_requirements(merged.as_ref(), encrypted) {
+        "roost"
+    } else {
+        "loro"
+    }
+}
+
 /// Pure admission decision helper enforcing exact error precedence:
 /// `e2ee_upgrade_required` -> `e2ee_device_revoked` -> `e2ee_workspace_locked` ->
 /// `workspace_read_only` -> `roost_input_unsupported`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn evaluate_roost_write_admission(
     security_mode: &WorkspaceSecurityMode,
     e2ee_state: Option<&E2eeStateV2>,
@@ -298,7 +325,6 @@ pub(crate) fn evaluate_roost_write_admission(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn merge_machine_fields(
     target: &mut Option<BTreeMap<String, Value>>,
     incoming: BTreeMap<String, Value>,
@@ -412,7 +438,6 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
 /// Checks E2EE custody state first (guaranteeing `e2ee_upgrade_required` is never downgraded to
 /// `workspace_read_only`), then `WorkspaceRolePolicy::ReadOnlyRole`, then target machine
 /// `protocolCapabilities` (`sessionHistory >= 5`, and `e2eeRoostStreams >= 1` when encrypted).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn assert_roost_write_allowed(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -462,6 +487,15 @@ pub(crate) async fn assert_roost_write_allowed(
             }
         }
         if !fields_satisfy_roost_requirements(resolved_machine_fields.as_ref(), encrypted)
+            && meta_rows.is_none()
+            && let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
+        {
+            let live_meta = map_to_flock_rows(&scan.rows);
+            if let Some(fields) = machine_fields_from_rows(&live_meta, mid) {
+                merge_machine_fields(&mut resolved_machine_fields, fields, true);
+            }
+        }
+        if !fields_satisfy_roost_requirements(resolved_machine_fields.as_ref(), encrypted)
             && let Some(rows) = read_machine_rows(runtime, ws, mid).await
         {
             if let Some(fields) = machine_fields_from_rows(&rows, mid) {
@@ -472,11 +506,13 @@ pub(crate) async fn assert_roost_write_allowed(
         }
     }
 
+    // Fail closed when target machine metadata is absent or missing `machineId`.
+    let empty_fields = BTreeMap::new();
     evaluate_roost_write_admission(
         &security_mode,
         None,
         runtime.role_policy(),
-        resolved_machine_fields.as_ref(),
+        Some(resolved_machine_fields.as_ref().unwrap_or(&empty_fields)),
     )
 }
 

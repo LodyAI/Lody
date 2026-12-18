@@ -273,6 +273,10 @@ impl WorkspaceSessionCoordinator {
         coord
     }
 
+    pub(crate) fn is_remote_configured(&self) -> bool {
+        self.remote_configured.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_encrypted_workspace(&self) -> bool {
         matches!(
             self.e2ee_engine.workspace_security_mode(&self.workspace_id),
@@ -1059,9 +1063,11 @@ impl WorkspaceSessionCoordinator {
                         e2ee_state.as_ref(),
                         read_only_role,
                         report.blocked_rooms,
-                        true,
+                        encrypted,
+                        false,
                     );
                     match decision {
+                        RoostBlockedSyncDecision::UnrelatedRoomsOnly => {}
                         RoostBlockedSyncDecision::Terminal { reason, sync_state } => {
                             let force_offline = matches!(
                                 reason.as_str(),
@@ -1148,7 +1154,13 @@ impl WorkspaceSessionCoordinator {
                                             read_only_role,
                                             retry_report.blocked_rooms,
                                             false,
+                                            false,
                                         ) {
+                                            RoostBlockedSyncDecision::UnrelatedRoomsOnly => {
+                                                resolved_sync_state =
+                                                    healthy_roost_sync_state(true, write_blocked);
+                                                resolved_reason = None;
+                                            }
                                             RoostBlockedSyncDecision::Terminal {
                                                 reason: retry_reason,
                                                 sync_state: retry_sync,

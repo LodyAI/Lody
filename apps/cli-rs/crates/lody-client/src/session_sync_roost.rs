@@ -42,7 +42,7 @@ pub(crate) struct RoostVisiblePage {
     pub non_empty: bool,
 }
 
-/// 3-way classification of a `sync_rooms` `blocked_rooms > 0` outcome.
+/// Classification of a `sync_rooms` `blocked_rooms > 0` outcome for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoostBlockedSyncDecision {
     /// Terminal refusal (`e2ee_upgrade_required`, `e2ee_device_revoked`, `e2ee_workspace_locked`,
@@ -58,6 +58,9 @@ pub(crate) enum RoostBlockedSyncDecision {
         should_refresh_e2ee: bool,
         sync_state: RoostHistorySyncState,
     },
+    /// Only unrelated rooms in the workspace were reported in `blocked_rooms`; this session's
+    /// rooms are unaffected (cross-session failure containment).
+    UnrelatedRoomsOnly,
 }
 
 /// Maximum raw `Headers` / `Turns` batch size accepted by `loro-repo-engine` (`roost_ops.rs`).
@@ -383,10 +386,15 @@ fn classify_single_blocked_room(
 ///
 /// Precedence:
 /// 1. Terminal E2EE custody states (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`).
-/// 2. Matching `BlockedRoomStatus` entries for this session's rooms (terminal failures dominate transient ones;
-///    unrelated sessions' blocked rooms are never blamed on this session).
-/// 3. Remote health (`AuthRequired` / `Retrying` transient vs `WriteDenied` terminal).
-/// 4. Fail-closed `Terminal` when `remote_status` is unavailable or yields no transient cause.
+/// 2. Matching `BlockedRoomStatus` entries for this session's rooms (`roost_room`, `doc_room`,
+///    and `RoomKey::meta()` when `include_meta == true`). Terminal failures dominate transient ones.
+/// 3. If `remote_status.blocked_rooms` is non-empty and NONE match this session's rooms:
+///    - Workspace-wide `AuthRequired` still returns `TransientRetrying`.
+///    - Otherwise returns `UnrelatedRoomsOnly` so one stuck session never fails healthy siblings.
+/// 4. Remote health (`AuthRequired` / `Retrying` / `ProtectionBlocked` transient vs `WriteDenied` terminal)
+///    when no per-room breakdown is present.
+/// 5. Fail-closed `Terminal` when `remote_status` is unavailable or yields no transient cause.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_blocked_sync_decision(
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
@@ -395,6 +403,7 @@ pub(crate) fn classify_blocked_sync_decision(
     read_only_role: bool,
     blocked_rooms: usize,
     allow_unauthorized_refresh: bool,
+    include_meta: bool,
 ) -> RoostBlockedSyncDecision {
     if let Some((reason, sync_state, _purge)) = terminal_e2ee_sync_state(e2ee_state) {
         return RoostBlockedSyncDecision::Terminal { reason, sync_state };
@@ -414,15 +423,18 @@ pub(crate) fn classify_blocked_sync_decision(
             session_roost_id(workspace_id, session_id),
         );
         let doc_room = RoomKey::doc(session_doc_id(session_id));
+        let meta_room = RoomKey::meta();
 
         let matching_rooms: Vec<&BlockedRoomStatus> = remote_status
             .blocked_rooms
             .iter()
-            .filter(|b| b.room == roost_room || b.room == doc_room)
+            .filter(|b| {
+                b.room == roost_room || b.room == doc_room || (include_meta && b.room == meta_room)
+            })
             .collect();
 
         let mut first_transient: Option<RoostBlockedSyncDecision> = None;
-        for room_status in matching_rooms {
+        for room_status in &matching_rooms {
             match classify_single_blocked_room(
                 room_status,
                 e2ee_state,
@@ -435,10 +447,26 @@ pub(crate) fn classify_blocked_sync_decision(
                         first_transient = Some(transient);
                     }
                 }
+                RoostBlockedSyncDecision::UnrelatedRoomsOnly => {}
             }
         }
         if let Some(transient) = first_transient {
             return transient;
+        }
+        // Per-room status is present and every blocked room belongs to another session.
+        // Only treat this as unrelated when remote health itself is NOT a workspace-wide
+        // failure (AuthRequired / WriteDenied / Retrying / Paused).
+        if !remote_status.blocked_rooms.is_empty()
+            && matching_rooms.is_empty()
+            && matches!(
+                remote_status.health,
+                RemoteHealthState::ProtectionBlocked
+                    | RemoteHealthState::Current
+                    | RemoteHealthState::Idle
+                    | RemoteHealthState::CatchingUp
+            )
+        {
+            return RoostBlockedSyncDecision::UnrelatedRoomsOnly;
         }
 
         match remote_status.health {
@@ -476,6 +504,16 @@ pub(crate) fn classify_blocked_sync_decision(
                         .last_error
                         .clone()
                         .unwrap_or_else(|| "sync_retrying".to_string()),
+                    should_refresh_e2ee: false,
+                    sync_state: retrying_roost_sync_state(write_blocked, None),
+                };
+            }
+            RemoteHealthState::Paused => {
+                return RoostBlockedSyncDecision::TransientRetrying {
+                    reason: remote_status
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "sync_paused".to_string()),
                     should_refresh_e2ee: false,
                     sync_state: retrying_roost_sync_state(write_blocked, None),
                 };
@@ -807,6 +845,7 @@ mod tests {
             true,
             1,
             true,
+            false,
         );
         assert!(matches!(
             dec,
@@ -815,8 +854,16 @@ mod tests {
         ));
 
         // 2. UnknownKey while unlocked/rotating -> TransientRetrying with should_refresh_e2ee=true
-        let dec =
-            classify_blocked_sync_decision(&ws, &sid, &[status_unknown_key], None, false, 1, true);
+        let dec = classify_blocked_sync_decision(
+            &ws,
+            &sid,
+            &[status_unknown_key],
+            None,
+            false,
+            1,
+            true,
+            false,
+        );
         assert!(matches!(
             dec,
             RoostBlockedSyncDecision::TransientRetrying {
@@ -860,6 +907,7 @@ mod tests {
             false,
             1,
             true,
+            false,
         );
         assert!(matches!(
             dec,
@@ -897,6 +945,7 @@ mod tests {
             false,
             1,
             false,
+            false,
         );
         assert!(matches!(
             dec,
@@ -907,8 +956,16 @@ mod tests {
         ));
 
         // 5. Same Seal Unauthorized under ReadOnlyRole -> Terminal workspace_read_only (403)
-        let dec =
-            classify_blocked_sync_decision(&ws, &sid, &[status_seal_hold], None, true, 1, true);
+        let dec = classify_blocked_sync_decision(
+            &ws,
+            &sid,
+            &[status_seal_hold],
+            None,
+            true,
+            1,
+            true,
+            false,
+        );
         assert!(matches!(
             dec,
             RoostBlockedSyncDecision::Terminal { ref reason, ref sync_state }
@@ -930,7 +987,8 @@ mod tests {
             blocked_rooms: Vec::new(),
             last_error: Some("token expired".to_string()),
         };
-        let dec = classify_blocked_sync_decision(&ws, &sid, &[status_auth], None, false, 1, true);
+        let dec =
+            classify_blocked_sync_decision(&ws, &sid, &[status_auth], None, false, 1, true, false);
         assert!(matches!(
             dec,
             RoostBlockedSyncDecision::TransientRetrying {
@@ -941,11 +999,118 @@ mod tests {
         ));
 
         // 7. Empty RemoteStatus (unavailable / unsupported) -> fail-closed Terminal
-        let dec = classify_blocked_sync_decision(&ws, &sid, &[], None, false, 1, true);
+        let dec = classify_blocked_sync_decision(&ws, &sid, &[], None, false, 1, true, false);
         assert!(matches!(
             dec,
             RoostBlockedSyncDecision::Terminal { ref sync_state, .. }
                 if sync_state.phase == "refused"
+        ));
+
+        // 8. Unrelated session room ProtectionBlocked -> UnrelatedRoomsOnly (cross-session containment),
+        //    while workspace-wide WriteDenied is NEVER masked by an unrelated blocked room.
+        let status_other_prot = RemoteStatus {
+            namespace: ws.0.clone(),
+            remote_id: DEFAULT_REMOTE_ID.to_string(),
+            health: RemoteHealthState::ProtectionBlocked,
+            paused: false,
+            pending_outbox: 1,
+            unsealed_outbox: 1,
+            sealed_outbox: 0,
+            blocked_rooms: vec![BlockedRoomStatus {
+                room: RoomKey::new(RoomKind::RoostStream, format!("{}:sh:other-session", ws.0)),
+                direction: BlockedDirection::Seal,
+                writer: None,
+                kind: ProtectFailureKind::Unauthorized,
+                message: "other session blocked".to_string(),
+                open_failures: 0,
+            }],
+            last_error: Some("other session blocked".to_string()),
+        };
+        assert_eq!(
+            classify_blocked_sync_decision(
+                &ws,
+                &sid,
+                &[status_other_prot],
+                None,
+                false,
+                1,
+                false,
+                false
+            ),
+            RoostBlockedSyncDecision::UnrelatedRoomsOnly
+        );
+
+        let status_other_plus_403 = RemoteStatus {
+            namespace: ws.0.clone(),
+            remote_id: DEFAULT_REMOTE_ID.to_string(),
+            health: RemoteHealthState::WriteDenied,
+            paused: false,
+            pending_outbox: 1,
+            unsealed_outbox: 0,
+            sealed_outbox: 1,
+            blocked_rooms: vec![BlockedRoomStatus {
+                room: RoomKey::new(RoomKind::RoostStream, format!("{}:sh:other-session", ws.0)),
+                direction: BlockedDirection::Open,
+                writer: None,
+                kind: ProtectFailureKind::UnknownKey,
+                message: "other session missing key".to_string(),
+                open_failures: 1,
+            }],
+            last_error: Some("HTTP 403 workspace write denied".to_string()),
+        };
+        assert!(matches!(
+            classify_blocked_sync_decision(
+                &ws,
+                &sid,
+                &[status_other_plus_403],
+                None,
+                false,
+                1,
+                false,
+                false
+            ),
+            RoostBlockedSyncDecision::Terminal {
+                ref sync_state,
+                ..
+            } if sync_state.http_status == Some(403)
+        ));
+
+        // 9. Paused remote (`health == Paused`, e.g. key-rotation drain) with unrelated blocked
+        //    room must classify as TransientRetrying (never Terminal HTTP 403 refused).
+        let status_paused_with_other = RemoteStatus {
+            namespace: ws.0.clone(),
+            remote_id: DEFAULT_REMOTE_ID.to_string(),
+            health: RemoteHealthState::Paused,
+            paused: true,
+            pending_outbox: 1,
+            unsealed_outbox: 0,
+            sealed_outbox: 1,
+            blocked_rooms: vec![BlockedRoomStatus {
+                room: RoomKey::new(RoomKind::RoostStream, format!("{}:sh:other-session", ws.0)),
+                direction: BlockedDirection::Seal,
+                writer: None,
+                kind: ProtectFailureKind::UnknownKey,
+                message: "other session key pending".to_string(),
+                open_failures: 0,
+            }],
+            last_error: Some("key rotation drain".to_string()),
+        };
+        assert!(matches!(
+            classify_blocked_sync_decision(
+                &ws,
+                &sid,
+                &[status_paused_with_other],
+                None,
+                false,
+                1,
+                false,
+                false
+            ),
+            RoostBlockedSyncDecision::TransientRetrying {
+                should_refresh_e2ee: false,
+                ref sync_state,
+                ..
+            } if sync_state.phase == "retrying" && sync_state.http_status.is_none()
         ));
     }
 
