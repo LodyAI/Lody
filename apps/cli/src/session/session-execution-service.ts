@@ -176,6 +176,7 @@ import {
   resolveBaseBranchPreference,
   resolvePendingAgentSwitchHandover,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
   normalizeSessionInputBlocks,
@@ -5304,6 +5305,7 @@ export class SessionExecutionService {
     const { sessionId, session, sessionDoc, turnId, project } = ctx;
     const isTurnCancelled = ctx.isTurnCancelled ?? (() => false);
     const githubProject = resolveProjectGitHubRepo(project);
+    const hasObservableRemote = Boolean(resolveProjectRemoteRepo(project));
     const stopIfTurnCancelled = async (stage: string): Promise<boolean> => {
       if (!isTurnCancelled() && !ctx.abortSignal?.aborted) {
         return false;
@@ -5364,7 +5366,9 @@ export class SessionExecutionService {
       if (await stopIfTurnCancelled('PR detection')) {
         return;
       }
+    }
 
+    if (hasObservableRemote) {
       // No post-turn PR-poll hook: the reconciler's activity rule
       // (`lastMessageAt` within 10 min → high lane) already keeps this
       // session on the fast refresh cadence after a turn ends

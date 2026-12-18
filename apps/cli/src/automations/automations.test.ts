@@ -32,6 +32,7 @@ import {
 import {
   advanceDelivery,
   deliveryStepCurrent,
+  reconcileDeliveryProgressOnConfigure,
   readDeliveryProgress,
   readPullRequestSnapshot,
   startDeliveryEpoch,
@@ -2557,6 +2558,95 @@ describe('Auto delivery', () => {
     const opened = advanceDelivery({ ledger, meta: linked, options, now: 121 });
     expect(opened.step?.step).toBe('merge');
     expect(opened.status).toMatchObject({ state: 'merge', prUrl });
+  });
+
+  it('reconciles deselected PRs and withdraws disallowed pending steps when options are retuned', () => {
+    const firstUrl = 'https://github.com/owner/project/pull/42';
+    const secondUrl = 'https://github.com/owner/project/pull/43';
+    const multiMeta = sessionMeta([
+      { url: firstUrl, status: 'open' },
+      { url: secondUrl, status: 'open' },
+    ]);
+    const head1 = 'a'.repeat(40);
+    const head2 = 'b'.repeat(40);
+    const ledger = enabled(options);
+
+    // 1. Track both #42 and #43 while waiting on CI, then deselect #42.
+    observePullRequests(
+      ledger,
+      multiMeta,
+      'owner/project',
+      [
+        { ...pr(head1, 'p', 'c'), number: 42, url: firstUrl },
+        { ...pr(head2, 'p', 'c'), number: 43, url: secondUrl },
+      ],
+      100
+    );
+    const initial = advanceDelivery({ ledger, meta: multiMeta, options, now: 101 });
+    expect(initial.status).toMatchObject({ state: 'ci', prUrl: firstUrl, prIndex: 1, prTotal: 2 });
+
+    const onlySecond = { ...options, prUrls: [secondUrl] };
+    configureSessionPolicies(ledger, 'session', 'user', { autoDeliver: onlySecond }, 105);
+    expect(
+      reconcileDeliveryProgressOnConfigure(ledger, multiMeta, onlySecond, 105)
+    ).toBeUndefined();
+
+    // #42 passes CI, #43 still pending -> must NOT merge #42; stays waiting on #43.
+    observePullRequests(
+      ledger,
+      multiMeta,
+      'owner/project',
+      [{ ...pr(head1, 's', 'c'), number: 42, url: firstUrl }],
+      110
+    );
+    const afterDeselect = advanceDelivery({
+      ledger,
+      meta: multiMeta,
+      options: onlySecond,
+      now: 111,
+    });
+    expect(afterDeselect.step).toBeUndefined();
+    expect(afterDeselect.status).toMatchObject({ state: 'ci', prUrl: secondUrl });
+
+    // 2. #43 passes CI -> merge step queued, then user disables `merge` before dispatch.
+    observePullRequests(
+      ledger,
+      multiMeta,
+      'owner/project',
+      [{ ...pr(head2, 's', 'c'), number: 43, url: secondUrl }],
+      115
+    );
+    const mergeStep = advanceDelivery({ ledger, meta: multiMeta, options: onlySecond, now: 116 });
+    expect(mergeStep.step?.step).toBe('merge');
+    const mergeReceipt = required(deliver(ledger, 117)[0]);
+    expect(deliveryStepCurrent(ledger, 'session', mergeReceipt.event.id)).toEqual({
+      value: 'yes',
+      reason: 'delivery_current',
+    });
+
+    const mergeOff = { ...onlySecond, merge: false };
+    configureSessionPolicies(ledger, 'session', 'user', { autoDeliver: mergeOff }, 120);
+    // Even before reconcile runs, the admission guard rejects the disabled step.
+    expect(deliveryStepCurrent(ledger, 'session', mergeReceipt.event.id)).toEqual({
+      value: 'no',
+      reason: 'delivery_option_disabled',
+    });
+
+    const cancelledEventId = reconcileDeliveryProgressOnConfigure(ledger, multiMeta, mergeOff, 120);
+    expect(cancelledEventId).toBe(mergeReceipt.event.id);
+    ledger.update(mergeReceipt.id, 'accepted', { state: 'cancelled' }, 121);
+
+    // Next pass transitions cleanly to `ready` (does NOT stall as `stopped` or merge).
+    const readyDecision = advanceDelivery({ ledger, meta: multiMeta, options: mergeOff, now: 122 });
+    expect(readyDecision.step).toBeUndefined();
+    expect(readyDecision.status).toMatchObject({ state: 'ready', prUrl: secondUrl });
+
+    // Re-enabling `merge: true` for the same head issues a fresh merge step (undelivered head was withdrawn).
+    configureSessionPolicies(ledger, 'session', 'user', { autoDeliver: onlySecond }, 125);
+    reconcileDeliveryProgressOnConfigure(ledger, multiMeta, onlySecond, 125);
+    const reenabled = advanceDelivery({ ledger, meta: multiMeta, options: onlySecond, now: 126 });
+    expect(reenabled.step?.step).toBe('merge');
+    expect(deliver(ledger, 127)).toHaveLength(1);
   });
 
   it('acts immediately on an already-observed new head after a superseded step', () => {

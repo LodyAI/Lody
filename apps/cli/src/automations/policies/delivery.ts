@@ -28,6 +28,7 @@ import {
 import {
   autoDeliverMergeMethodSchema,
   autoDeliverOptionsSchema,
+  type AutoDeliverMergeMethod,
   type AutoDeliverOptions,
   type AutomationEvent,
   type AutomationReceipt,
@@ -46,7 +47,7 @@ import {
   type PullRequestCheckStatus,
   type PullRequestMergeability,
 } from '../sources/pull-requests';
-import { configureSessionPolicies } from './session';
+import { configureSessionPolicies, sessionPolicySettings } from './session';
 
 /**
  * Auto delivery: after the user turns it on, the Host requests the next step for
@@ -105,12 +106,14 @@ export type DeliveryLastStep = DeliveryLastStepBase &
     | { step: 'create_pr' }
     | { step: 'mark_ready'; prUrl: string }
     | { step: 'fix_ci' | 'resolve_conflicts'; prUrl: string; headSha: string; attempt: number }
-    | { step: 'merge'; prUrl: string; headSha: string }
+    | { step: 'merge'; prUrl: string; headSha: string; mergeMethod?: AutoDeliverMergeMethod }
   );
 
 /** Durable progress of one enablement. A new enablement starts a new epoch. */
 export type DeliveryProgress = {
   epoch: number;
+  /** Incremented only when a user retune withdraws a disallowed step so a later reissue gets a fresh event id. */
+  retuneSeq?: number;
   prUrl?: string;
   prUrls?: string[];
   prAttempts?: Record<string, DeliveryPrAttempts>;
@@ -210,6 +213,70 @@ function stepStatusPayload(
 const lastStepPrUrl = (step: DeliveryLastStep | undefined): string | undefined =>
   step && step.step !== 'create_pr' ? step.prUrl : undefined;
 
+const normalizePrUrlKey = (url: string): string => url.trim().toLowerCase();
+
+/** Reconcile a tracked PR queue against an explicit user-selected subset (`options.prUrls`). */
+function reconcileSelectedPrUrls(
+  tracked: readonly string[],
+  candidates: readonly string[],
+  selectedUrls: readonly string[]
+): string[] {
+  const known = new Map<string, string>();
+  for (const url of tracked) {
+    const key = normalizePrUrlKey(url);
+    if (key && !known.has(key)) known.set(key, url);
+  }
+  for (const url of candidates) {
+    const key = normalizePrUrlKey(url);
+    if (key && !known.has(key)) known.set(key, url);
+  }
+  const next: string[] = [];
+  const seen = new Set<string>();
+  for (const selected of selectedUrls) {
+    const key = normalizePrUrlKey(selected);
+    const match = known.get(key);
+    if (match && !seen.has(key)) {
+      seen.add(key);
+      next.push(match);
+    }
+  }
+  return next;
+}
+
+/** Whether a pending or last delivery step is still permitted by the current Auto delivery options. */
+export function isDeliveryStepAllowedByOptions(
+  step: DeliveryLastStep,
+  options: AutoDeliverOptions
+):
+  | { allowed: true }
+  | { allowed: false; reason: 'delivery_option_disabled' | 'delivery_pr_changed' } {
+  if (step.step !== 'create_pr' && options.prUrls?.length) {
+    const wanted = new Set(options.prUrls.map(normalizePrUrlKey));
+    if (!wanted.has(normalizePrUrlKey(step.prUrl))) {
+      return { allowed: false, reason: 'delivery_pr_changed' };
+    }
+  }
+  switch (step.step) {
+    case 'create_pr':
+    case 'mark_ready':
+      return { allowed: true };
+    case 'fix_ci':
+      return options.fixCi
+        ? { allowed: true }
+        : { allowed: false, reason: 'delivery_option_disabled' };
+    case 'resolve_conflicts':
+      return options.resolveConflicts
+        ? { allowed: true }
+        : { allowed: false, reason: 'delivery_option_disabled' };
+    case 'merge':
+      if (!options.merge) return { allowed: false, reason: 'delivery_option_disabled' };
+      if (step.mergeMethod !== undefined && (options.mergeMethod ?? 'auto') !== step.mergeMethod) {
+        return { allowed: false, reason: 'delivery_option_disabled' };
+      }
+      return { allowed: true };
+  }
+}
+
 /** Pure decision from durable progress and the latest provider-neutral observations. */
 export function decideDelivery(input: {
   options: AutoDeliverOptions;
@@ -299,6 +366,16 @@ export function decideDelivery(input: {
       return emit(undefined, { state: 'stalled', reason: 'pr_not_created' });
     } else {
       return emit(undefined, { state: 'pr' });
+    }
+  }
+
+  if (progress.prUrls?.length && options.prUrls?.length) {
+    const reconciled = reconcileSelectedPrUrls(progress.prUrls, input.candidates, options.prUrls);
+    if (reconciled.length > 0) {
+      progress.prUrls = reconciled;
+      if (!progress.prUrl || !reconciled.includes(progress.prUrl)) {
+        progress.prUrl = reconciled[0];
+      }
     }
   }
 
@@ -429,6 +506,92 @@ function writeDeliveryProgress(
 /** A new enablement forgets the previous one's attempts and pull request. */
 export function startDeliveryEpoch(ledger: AutomationLedger, sessionId: string, now: number) {
   writeDeliveryProgress(ledger, sessionId, emptyDeliveryProgress(now), now);
+}
+
+/**
+ * Reconcile in-flight Auto delivery progress after the user retunes options while
+ * enabled: updates `prUrls`/`prUrl` to the newly selected PRs and clears a
+ * disallowed `lastStep` (returning its event id so the caller can cancel any
+ * unsent receipt outside `statusLock`).
+ */
+export function reconcileDeliveryProgressOnConfigure(
+  ledger: AutomationLedger,
+  meta: SessionMeta,
+  options: AutoDeliverOptions,
+  now: number
+): string | undefined {
+  const existing = readDeliveryProgress(ledger, meta.id);
+  if (!existing) return undefined;
+
+  const progress: DeliveryProgress = {
+    ...existing,
+    ...(existing.prUrls ? { prUrls: [...existing.prUrls] } : {}),
+    ...(existing.prAttempts ? { prAttempts: { ...existing.prAttempts } } : {}),
+  };
+  const candidates = deliveryCandidates(ledger, meta, options.prUrls);
+  const tracked = progress.prUrls?.length
+    ? progress.prUrls
+    : progress.prUrl
+      ? [progress.prUrl]
+      : [];
+
+  if (tracked.length > 0) {
+    if (options.prUrls?.length) {
+      const reconciled = reconcileSelectedPrUrls(tracked, candidates, options.prUrls);
+      if (reconciled.length > 0) {
+        progress.prUrls = reconciled;
+        if (!progress.prUrl || !reconciled.includes(progress.prUrl)) {
+          progress.prUrl = reconciled[0];
+        }
+      }
+    } else {
+      // User re-selected all open PRs: retain tracked PRs and adopt any re-checked candidate.
+      const seen = new Set(tracked.map(normalizePrUrlKey));
+      const merged = [...tracked];
+      for (const candidate of candidates) {
+        const key = normalizePrUrlKey(candidate);
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(candidate);
+        }
+      }
+      progress.prUrls = merged;
+      if (!progress.prUrl || !merged.includes(progress.prUrl)) {
+        progress.prUrl = merged[0];
+      }
+    }
+  }
+
+  let cancelledEventId: string | undefined;
+  const last = progress.lastStep;
+  if (last && !isDeliveryStepAllowedByOptions(last, options).allowed) {
+    cancelledEventId = last.eventId;
+    const receipts = ledger.eventReceipts(DELIVERY_EVENT_SOURCE, last.eventId);
+    const hasDeliveredReceipt = receipts.some(
+      (receipt) =>
+        receipt.state === 'running' || receipt.state === 'settled' || receipt.state === 'unknown'
+    );
+    if (!hasDeliveredReceipt && last.step !== 'create_pr') {
+      const attempts = readPrAttempts(progress, last.prUrl);
+      if (last.step === 'mark_ready') {
+        delete attempts.readyRequested;
+      } else if (last.step === 'merge') {
+        attempts.mergeHeads = attempts.mergeHeads.filter((sha) => sha !== last.headSha);
+      } else if (last.step === 'fix_ci') {
+        attempts.fixHeads = attempts.fixHeads.filter((sha) => sha !== last.headSha);
+      } else if (last.step === 'resolve_conflicts') {
+        attempts.conflictHeads = attempts.conflictHeads.filter((sha) => sha !== last.headSha);
+      }
+      writePrAttempts(progress, last.prUrl, attempts);
+    }
+    delete progress.lastStep;
+    progress.retuneSeq = (progress.retuneSeq ?? 0) + 1;
+  }
+
+  if (JSON.stringify(progress) !== JSON.stringify(existing)) {
+    writeDeliveryProgress(ledger, meta.id, progress, now);
+  }
+  return cancelledEventId;
 }
 
 const isCheckStatus = (value: unknown): value is PullRequestCheckStatus =>
@@ -586,6 +749,7 @@ export function advanceDelivery(input: {
       workspaceId: ledger.workspaceId,
       meta,
       epoch: decision.progress.epoch,
+      retuneSeq: decision.progress.retuneSeq,
       stepDecision: decision.step,
       options,
       now,
@@ -605,6 +769,7 @@ function buildDeliveryStepEvent({
   workspaceId,
   meta,
   epoch,
+  retuneSeq,
   stepDecision,
   options,
   now,
@@ -612,6 +777,7 @@ function buildDeliveryStepEvent({
   workspaceId: string;
   meta: SessionMeta;
   epoch: number;
+  retuneSeq?: number;
   stepDecision: DeliveryStepDecision;
   options: AutoDeliverOptions;
   now: number;
@@ -626,6 +792,7 @@ function buildDeliveryStepEvent({
   const eventId = [
     sessionId,
     epoch,
+    ...(retuneSeq ? [`r${retuneSeq}`] : []),
     prKey,
     stepDecision.step,
     pr?.headSha ?? 'none',
@@ -656,6 +823,7 @@ function buildDeliveryStepEvent({
         step: 'merge',
         prUrl: stepDecision.pr.url,
         headSha: stepDecision.pr.headSha,
+        mergeMethod: options.mergeMethod ?? 'auto',
       };
       break;
   }
@@ -706,6 +874,10 @@ export function deliveryStepCurrent(
 ): ConditionObservation {
   const step = readDeliveryProgress(ledger, sessionId)?.lastStep;
   if (step?.eventId !== eventId) return { value: 'no', reason: 'delivery_step_replaced' };
+  const autoDeliver = sessionPolicySettings(ledger, sessionId).autoDeliver;
+  if (typeof autoDeliver !== 'object') return { value: 'no', reason: 'delivery_option_disabled' };
+  const allowed = isDeliveryStepAllowedByOptions(step, autoDeliver);
+  if (!allowed.allowed) return { value: 'no', reason: allowed.reason };
   if (step.step === 'create_pr') return { value: 'yes', reason: 'delivery_current' };
   if (!step.prUrl) return { value: 'no', reason: 'delivery_pr_changed' };
   const pr = readPullRequestSnapshot(ledger, sessionId, step.prUrl);
@@ -971,11 +1143,19 @@ export class DeliveryCoordinator {
     sessionId: string,
     cancelReceipt: (id: string) => Effect.Effect<void, unknown>
   ): Effect.Effect<void, unknown> {
+    const lastStep = readDeliveryProgress(this.deps.ledger, sessionId)?.lastStep;
+    if (!lastStep) return Effect.void;
+    return this.cancelStepByEventId(lastStep.eventId, cancelReceipt);
+  }
+
+  /** Cancel unsent receipts for a specific withdrawn delivery event id; runs outside `withStatusLock`. */
+  cancelStepByEventId(
+    eventId: string,
+    cancelReceipt: (id: string) => Effect.Effect<void, unknown>
+  ): Effect.Effect<void, unknown> {
     const { ledger } = this.deps;
     return Effect.gen(function* () {
-      const lastStep = readDeliveryProgress(ledger, sessionId)?.lastStep;
-      if (!lastStep) return;
-      for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, lastStep.eventId)) {
+      for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, eventId)) {
         if (CANCELLABLE_DELIVERY_STATES.has(receipt.state)) {
           yield* cancelReceipt(receipt.id);
         }
