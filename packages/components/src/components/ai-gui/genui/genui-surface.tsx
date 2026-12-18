@@ -8,7 +8,7 @@
  * write bumps the version, `useSyncExternalStore` re-renders, and every
  * expression re-evaluates against the latest scope — no dependency tracking.
  */
-import stylex from '@stylexjs/stylex';
+import * as stylex from '@stylexjs/stylex';
 import {
   callValue,
   compileSurface,
@@ -76,7 +76,7 @@ const styles = stylex.create({
 function GenuiErrorView({ diagnostics }: { diagnostics: GenuiDiagnostic[] }) {
   const { t } = useTranslation();
   return (
-    <div {...stylex.props(styles.error)} role="alert">
+    <div {...stylex.props(styles.error)} role="alert" data-genui-error="">
       {t('sessions.genui.error', 'This block could not be rendered.')}
       {diagnostics.map((diagnostic, index) => (
         <div key={index}>

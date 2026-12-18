@@ -13,6 +13,7 @@ import {
   type ReactNode,
   Children,
   createContext,
+  Fragment,
   lazy,
   useState,
   useContext,
@@ -103,8 +104,12 @@ import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
 import { GenuiSurface } from './genui/genui-surface';
-import { GENUI_CATALOG } from './genui/genui-catalog';
-import { remarkGenuiInline } from './genui/remark-genui-inline';
+import {
+  GENUI_CATALOG,
+  GENUI_INLINE_CONTAINER_SUBTREES,
+  GENUI_INLINE_LEAF_TAGS,
+} from './genui/genui-catalog';
+import { remarkGenuiInline, type InlineGenuiTree } from './genui/remark-genui-inline';
 import { MarkdownDiffBlock } from './markdown-diff-block';
 import { MarkdownMermaidBlock } from './markdown-mermaid-block';
 import {
@@ -1863,9 +1868,43 @@ const createMarkdownComponents = ({
   picture: (props: MarkdownPictureProps) => <>{props.children}</>,
   ...({
     'genui-inline': ({ node: hastNode }: { node?: { properties?: Record<string, unknown> } }) => {
+      const renderTree = (
+        item: InlineGenuiTree,
+        allowedDescendants: ReadonlySet<string>,
+        isRoot: boolean,
+        key?: number
+      ): ReactNode => {
+        if (!isRoot && !allowedDescendants.has(item.tag)) return null;
+        const renderer = GENUI_CATALOG[item.tag];
+        if (!renderer) return null;
+        const renderedChildren = item.children?.map((child, idx) =>
+          typeof child === 'string'
+            ? child
+            : renderTree(child, allowedDescendants, false, idx)
+        );
+        const element = renderer({ ...item.props, children: renderedChildren });
+        return key === undefined ? element : <Fragment key={key}>{element}</Fragment>;
+      };
+
+      const rawTree = hastNode?.properties?.['dataGenuiTree'];
+      if (typeof rawTree === 'string') {
+        try {
+          const tree = JSON.parse(rawTree) as InlineGenuiTree;
+          const allowed =
+            tree && typeof tree.tag === 'string'
+              ? GENUI_INLINE_CONTAINER_SUBTREES[tree.tag]
+              : undefined;
+          if (!allowed || typeof tree.props !== 'object' || tree.props === null) return null;
+          return <>{renderTree(tree, allowed, true)}</>;
+        } catch {
+          return null;
+        }
+      }
+
       const tag = hastNode?.properties?.['dataGenuiTag'];
       const raw = hastNode?.properties?.['dataGenuiProps'];
-      const renderer = typeof tag === 'string' ? GENUI_CATALOG[tag] : undefined;
+      const renderer =
+        typeof tag === 'string' && GENUI_INLINE_LEAF_TAGS.has(tag) ? GENUI_CATALOG[tag] : undefined;
       let props: Record<string, unknown> | undefined;
       try {
         const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
