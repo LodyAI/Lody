@@ -30,7 +30,7 @@ import { parts } from './parts';
 import { panelStyles as panel } from './panels.styles';
 import { useActiveDevice } from './machines';
 import { useSessionDefaults } from './session-defaults';
-import { useSorbetTarget } from './sorbet';
+import { useSorbetState, useSorbetTarget } from './sorbet';
 import { deviceSetupStep, harness, storeMirrored, useHarness } from './store';
 import { setupStyles as s } from './setup.styles';
 
@@ -96,13 +96,12 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   const { t } = useTranslation();
   const reducedMotion = useReducedMotion();
   const state = useHarness();
+  const sorbet = useSorbetState();
   const { device } = useActiveDevice();
   const activeDeviceId = device?.id ?? state.activeDevice;
   const steps = setupSteps(t);
   const rawStep = deviceSetupStep(state, activeDeviceId);
-  const step = Number.isInteger(rawStep)
-    ? Math.max(0, Math.min(rawStep, steps.length - 1))
-    : 0;
+  const step = Number.isInteger(rawStep) ? Math.max(0, Math.min(rawStep, steps.length - 1)) : 0;
   const [dir, setDir] = useState(1);
   const checks = useSetupChecks();
   const [reviewRevealed, setReviewRevealed] = useState(false);
@@ -111,9 +110,9 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
   const foot = useFootShape();
 
   const publishedTarget = useSorbetTarget();
-  const connectedCount = Object.keys(state.credentials).length;
+  const connectedCount = Object.keys(sorbet.credentials).length;
   const connected = connectedCount > 0;
-  const answered = state.status === 'ready' || storeMirrored(state);
+  const answered = sorbet.status === 'ready' || storeMirrored(sorbet);
   const canContinue =
     current.id === 'providers'
       ? !!publishedTarget && connected && answered
@@ -270,9 +269,9 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
                   ? t('harness.setup.connectedCount', '{{count}} connected', {
                       count: connectedCount,
                     })
-                  : storeMirrored(state)
+                  : storeMirrored(sorbet)
                     ? t('harness.setup.hintMirrored', 'Read-only view · connect on that machine')
-                    : answered || state.status === 'no-agent'
+                    : answered || sorbet.status === 'no-agent'
                       ? t('harness.setup.hintConnectOne', 'Connect one to continue')
                       : t(
                           'harness.setup.hintUnreadable',
@@ -376,7 +375,7 @@ type SetupCheck = { id: string; label: string; ok: boolean; unknown?: boolean; r
 
 function useSetupChecks(): SetupCheck[] {
   const { t } = useTranslation();
-  const state = useHarness();
+  const sorbet = useSorbetState();
   const { device } = useActiveDevice();
   const target = useSorbetTarget();
   const capabilities = useDeviceCapabilities();
@@ -386,7 +385,7 @@ function useSetupChecks(): SetupCheck[] {
     capabilities.models.length > 0 &&
     (!defaults.values.mainModel ||
       capabilities.models.some((model) => model.id === defaults.values.mainModel));
-  const answered = state.status === 'ready' || storeMirrored(state);
+  const answered = sorbet.status === 'ready' || storeMirrored(sorbet);
   return [
     {
       id: 'online',
@@ -402,7 +401,7 @@ function useSetupChecks(): SetupCheck[] {
       ? {
           id: 'provider',
           label: t('harness.review.checkProvider', 'A provider is connected'),
-          ok: Object.keys(state.credentials).length > 0,
+          ok: Object.keys(sorbet.credentials).length > 0,
         }
       : {
           id: 'provider-readable',
@@ -444,7 +443,7 @@ function Review({
   deviceName?: string;
 }) {
   const { t } = useTranslation();
-  const state = useHarness();
+  const sorbet = useSorbetState();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults('profile');
   const { servers } = useWorkspaceMcpCatalog();
@@ -464,17 +463,17 @@ function Review({
 
   const providers = [
     ...providerRows(
-      state.authenticationMethods,
-      Object.keys(state.credentials),
-      state.customs.map((custom) => custom.id)
+      sorbet.authenticationMethods,
+      Object.keys(sorbet.credentials),
+      sorbet.customs.map((custom) => custom.id)
     )
-      .filter((p) => state.credentials[p.id])
+      .filter((p) => sorbet.credentials[p.id])
       .map((p) => p.name),
-    ...state.customs.filter((c) => state.credentials[c.id]).map((c) => c.name),
+    ...sorbet.customs.filter((c) => sorbet.credentials[c.id]).map((c) => c.name),
   ];
   const providersValue = providers.length
     ? providers.join(', ')
-    : state.status === 'ready' || storeMirrored(state)
+    : sorbet.status === 'ready' || storeMirrored(sorbet)
       ? t('harness.review.noneConnected', 'None connected')
       : t('harness.review.notReadable', 'Not readable from this app');
   const agentDefaultLabel = t('harness.review.agentDefault', 'Agent default');

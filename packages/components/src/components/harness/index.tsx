@@ -24,7 +24,7 @@ import { DeviceGlyph, NoticeBanner, StatusDot, spring } from './primitives';
 import { parts } from './parts';
 import { Settings, type HarnessPage, type HarnessStage } from './settings';
 import { Setup, type SetupProps } from './setup';
-import { SorbetBridge, useHarnessMachine } from './sorbet';
+import { SorbetBridge, useHarnessMachine, useSorbetState } from './sorbet';
 import { useAtomValue } from 'jotai';
 import { getAllAgentConfigAtom, getAllProviderSetupsAtom } from '@/atoms/agents';
 import { useSessionDefaults } from './session-defaults';
@@ -34,7 +34,16 @@ import { shell } from './shell.styles';
 export type { HarnessPage } from './settings';
 
 export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+  return (
+    <SorbetBridge>
+      <HarnessSurface onFinish={onFinish} />
+    </SorbetBridge>
+  );
+}
+
+function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   const state = useHarness();
+  const sorbetState = useSorbetState();
   const { devices, isLoading: devicesLoading } = useHarnessDevices();
   const [page, setPage] = useState<HarnessPage>('providers');
   const [setupOpen, setSetupOpen] = useState(false);
@@ -54,7 +63,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
       setup.config.cliType === 'builtin' &&
       setup.config.agentType === 'sorbet'
   );
-  const hasCredentials = Object.keys(state.credentials).length > 0;
+  const hasCredentials = Object.keys(sorbetState.credentials).length > 0;
   const setupDone = isDeviceSetupDone(state, machineId);
   const setupStep = deviceSetupStep(state, machineId);
 
@@ -62,33 +71,33 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   // Step 1 keeps the wizard open through Steps 2–5, while opening a fresh
   // browser / Web session against an already-configured machine enters Settings
   // directly once its connected credentials arrive.
-  const wizardSessionRef = useRef<{ machineId: string | null; active: boolean }>({
-    machineId: null,
-    active: false,
-  });
-  if (wizardSessionRef.current.machineId !== (machineId ?? null)) {
-    wizardSessionRef.current = {
-      machineId: machineId ?? null,
-      active: false,
-    };
-  }
-  if (
+  const [latchedWizardMachineId, setLatchedWizardMachineId] = useState<string | null>(null);
+  const shouldStartWizard =
     !setupDone &&
     (setupStep > 0 ||
       hasPendingSetup ||
       !configured ||
-      (configured && state.status !== 'loading' && state.status !== 'no-agent' && !hasCredentials))
-  ) {
-    wizardSessionRef.current.active = true;
-  }
+      (configured &&
+        sorbetState.status !== 'loading' &&
+        sorbetState.status !== 'no-agent' &&
+        !hasCredentials));
 
-  const wizardActive = wizardSessionRef.current.active;
+  useEffect(() => {
+    if (shouldStartWizard && machineId && latchedWizardMachineId !== machineId) {
+      setLatchedWizardMachineId(machineId);
+    } else if (setupDone && machineId && latchedWizardMachineId === machineId) {
+      setLatchedWizardMachineId(null);
+    }
+  }, [latchedWizardMachineId, machineId, setupDone, shouldStartWizard]);
+
+  const wizardActive =
+    shouldStartWizard || (Boolean(machineId) && latchedWizardMachineId === machineId);
   const checkingExistingMachine =
     !setupDone &&
     !wizardActive &&
     configured &&
     !hasCredentials &&
-    (state.status === 'loading' || state.status === 'no-agent');
+    (sorbetState.status === 'loading' || sorbetState.status === 'no-agent');
   const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
 
   useEffect(() => {
@@ -114,42 +123,40 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   }, [stage, machineId]);
 
   return (
-    <SorbetBridge>
-      <div {...stylex.props(shell.surface)}>
-        {/*
-         * Which device the surface is scoped to is a page-level target, so it
-         * sits in the settings pane's own header beside the page title — not in
-         * the harness's tab row, where it competed with the pages.
-         */}
-        <SettingsPageActions>
-          {devices.length ? (
-            // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
-            <div>
-              <DeviceSwitcher onManage={() => setPage('devices')} />
-            </div>
-          ) : null}
-        </SettingsPageActions>
+    <div {...stylex.props(shell.surface)}>
+      {/*
+       * Which device the surface is scoped to is a page-level target, so it
+       * sits in the settings pane's own header beside the page title — not in
+       * the harness's tab row, where it competed with the pages.
+       */}
+      <SettingsPageActions>
+        {devices.length ? (
+          // Outside the harness surface, the switcher's menu uses the sheet's module-scoped tokens.
+          <div>
+            <DeviceSwitcher onManage={() => setPage('devices')} />
+          </div>
+        ) : null}
+      </SettingsPageActions>
 
-        <div {...stylex.props(shell.body)}>
-          {stage === 'setup' && setupOpen ? (
-            <SetupPage
-              onFinish={onFinish}
-              onSkip={() => {
-                setSetupOpen(false);
-              }}
-            />
-          ) : (
-            <Settings
-              stage={stage}
-              page={page}
-              onPage={setPage}
-              onResumeSetup={() => setSetupOpen(true)}
-              renderEmpty={() => <Empty />}
-            />
-          )}
-        </div>
+      <div {...stylex.props(shell.body)}>
+        {stage === 'setup' && setupOpen ? (
+          <SetupPage
+            onFinish={onFinish}
+            onSkip={() => {
+              setSetupOpen(false);
+            }}
+          />
+        ) : (
+          <Settings
+            stage={stage}
+            page={page}
+            onPage={setPage}
+            onResumeSetup={() => setSetupOpen(true)}
+            renderEmpty={() => <Empty />}
+          />
+        )}
       </div>
-    </SorbetBridge>
+    </div>
   );
 }
 
