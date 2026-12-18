@@ -72,6 +72,7 @@ import {
   seedCliAccount,
 } from './e2ee-e2e-lib.mts';
 import { startFakeE2eeCloud } from './fake-e2ee-cloud.mts';
+import { handleTodayAssetPlaintext, parseTodayAssetRoute } from './today-asset-routes.mts';
 import {
   Flock,
   LoroDoc,
@@ -550,6 +551,8 @@ export interface MobileSelfhostReadyInfo {
   agentConfigId: string;
   agentType: string;
   daemonPid: number | null;
+  /** Local control endpoint of the plaintext-workspace Rust daemon (MCP via `/mcp-control`). */
+  daemonControl: { controlSocketPath: string; token: string; workdir: string } | null;
 }
 
 export interface MobileSelfhostServer {
@@ -3615,6 +3618,22 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        const todayAssetRoute = parseTodayAssetRoute(pathname);
+        if (todayAssetRoute && todayAssetRoute.kind !== 'chunk') {
+          if (!resolveAuthorizedUser(req)) {
+            sendJson(res, 401, { error: 'unauthorized' });
+            return;
+          }
+          await handleTodayAssetPlaintext(
+            fakeE2eeCloud.todayAssets,
+            todayAssetRoute,
+            req,
+            res,
+            method === 'POST' ? await readRequestBody(req) : Buffer.alloc(0)
+          );
+          return;
+        }
+
         const imgUploadMatch = pathname.match(
           /^\/api\/workspaces\/([^/]+)\/session-images\/upload$/
         );
@@ -4157,6 +4176,13 @@ export async function startMobileSelfhostServer(
       agentConfigId,
       agentType,
       daemonPid: daemon?.runInfo.pid ?? null,
+      daemonControl: daemon
+        ? {
+            controlSocketPath: daemon.runInfo.controlSocketPath,
+            token: daemon.runInfo.token,
+            workdir: daemon.tmpRoot,
+          }
+        : null,
     };
 
     if (options.readyFile) {
