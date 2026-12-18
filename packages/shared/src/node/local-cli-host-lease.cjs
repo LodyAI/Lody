@@ -213,21 +213,12 @@ function removeStaleUnixSocket(socketPath) {
   }
 }
 
-function isProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return Boolean(error && error.code === 'EPERM');
-  }
-}
-
 function hostSocketLockIsStale(lockPath) {
   try {
     const stats = fs.lstatSync(lockPath);
-    if (Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS) return true;
-    const pid = Number(fs.readFileSync(lockPath, 'utf8').trim());
-    return Number.isSafeInteger(pid) && pid > 0 && !isProcessAlive(pid);
+    // The CJS mirror cannot load the ESM process layer; only its bounded
+    // acquisition lock uses this age fallback, never a live process check.
+    return Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS;
   } catch (error) {
     if (error && error.code === 'ENOENT') return false;
     throw error;

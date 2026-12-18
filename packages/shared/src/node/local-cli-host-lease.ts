@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getInstallationProfile } from './installation-profile';
 import { ensureLocalDaemonRunDir, getLocalDaemonRunDir } from './local-ipc';
+import { isPidAliveSyncLegacy } from './process';
 import type { PlatformKind } from '../platform-kind';
 
 const HOST_TCP_ADDRESS = '127.0.0.1';
@@ -275,21 +276,12 @@ function removeStaleUnixSocket(socketPath: string): void {
   }
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
 function hostSocketLockIsStale(lockPath: string): boolean {
   try {
     const stats = fs.lstatSync(lockPath);
     if (Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS) return true;
     const pid = Number(fs.readFileSync(lockPath, 'utf8').trim());
-    return Number.isSafeInteger(pid) && pid > 0 && !isProcessAlive(pid);
+    return Number.isSafeInteger(pid) && pid > 0 && !isPidAliveSyncLegacy(pid);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
