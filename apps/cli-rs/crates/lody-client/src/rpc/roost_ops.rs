@@ -142,7 +142,7 @@ fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(a, _)| *a);
             let mut out = Map::with_capacity(map.len());
             for (k, v) in entries {
                 out.insert(k.clone(), canonicalize_json(v));
