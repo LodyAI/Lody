@@ -1,6 +1,6 @@
 use lody_core::{
-    canonicalize_permission_response_prompt, is_member_signable_input, permission_prompt_binding,
-    permission_response_content, turn_execution_content,
+    canonicalize_permission_response_prompt, is_js_whitespace, is_member_signable_input,
+    permission_prompt_binding, permission_response_content, turn_execution_content,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,7 +19,10 @@ struct NormalizationVectors {
 #[serde(rename_all = "camelCase")]
 struct TurnCase {
     name: String,
-    input_config: Value,
+    #[serde(default)]
+    input_config: Option<Value>,
+    #[serde(default)]
+    input_config_json: Option<String>,
     #[serde(default)]
     derived_from: Option<Value>,
     #[serde(default)]
@@ -68,19 +71,27 @@ fn lody_core_matches_ts_e2ee_execution_intent_golden_vectors_byte_for_byte() {
         vectors.generated_from,
         "packages/shared/src/e2ee-execution-intent.ts"
     );
-    assert!(vectors.turn_cases.len() >= 15);
-    assert!(vectors.permission_cases.len() >= 3);
+    assert!(vectors.turn_cases.len() >= 31);
+    assert!(vectors.permission_cases.len() >= 6);
     assert!(vectors.rejected_permission_cases.len() >= 4);
 
     for tc in &vectors.turn_cases {
+        let input_config: Value = if let Some(ref raw_json) = tc.input_config_json {
+            serde_json::from_str(raw_json)
+                .unwrap_or_else(|e| panic!("parse raw inputConfigJson for {}: {e}", tc.name))
+        } else {
+            tc.input_config
+                .clone()
+                .unwrap_or_else(|| panic!("missing inputConfig for {}", tc.name))
+        };
         assert_eq!(
-            is_member_signable_input(&tc.input_config),
+            is_member_signable_input(&input_config),
             tc.is_member_signable,
             "is_member_signable_input mismatch for {}",
             tc.name
         );
         let got = turn_execution_content(
-            &tc.input_config,
+            &input_config,
             tc.derived_from.as_ref(),
             tc.schedule_run.as_ref(),
         );
@@ -179,4 +190,28 @@ fn lody_core_matches_ts_e2ee_execution_intent_golden_vectors_byte_for_byte() {
         assert!(!is_member_signable_input(&bad_cfg));
         assert!(turn_execution_content(&bad_cfg, None, None).is_err());
     }
+}
+
+#[test]
+fn is_js_whitespace_matches_exact_25_ecmascript_scalars_across_all_unicode() {
+    const EXPECTED: [u32; 25] = [
+        0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x00A0, 0x1680, 0x2000, 0x2001, 0x2002,
+        0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F,
+        0x205F, 0x3000, 0xFEFF,
+    ];
+    let mut matched = Vec::new();
+    for ch in '\u{0000}'..=char::MAX {
+        if is_js_whitespace(ch) {
+            matched.push(ch as u32);
+        }
+    }
+    assert_eq!(matched, EXPECTED);
+    assert!(
+        !is_js_whitespace('\u{0085}'),
+        "U+0085 NEL must NOT be treated as JS whitespace"
+    );
+    assert!(
+        is_js_whitespace('\u{FEFF}'),
+        "U+FEFF BOM MUST be treated as JS whitespace"
+    );
 }

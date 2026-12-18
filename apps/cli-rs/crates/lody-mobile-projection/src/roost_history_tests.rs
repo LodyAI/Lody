@@ -1619,3 +1619,536 @@ fn classify_raw_roost_turn_distinguishes_primary_aux_and_invalid() {
         }
     );
 }
+
+#[test]
+fn chained_deep_state_patches_and_oversized_deltas_reject_cleanly_on_ios_512kb_stack() {
+    // Run on a 512 KiB stack matching iOS worker threads (C1-3 SIGABRT DoS regression).
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let pid = "0123456789abcdef0123456789abcdef";
+            let primary = json!({ "id": "u-dos", "role": "assistant", "items": [] });
+
+            // Build 50-deep nested JSON object {"a":{"a":...{"a":{}}}}
+            let mut deep_chunk = json!({});
+            for _ in 0..50 {
+                deep_chunk = json!({ "a": deep_chunk });
+            }
+            let chunk_str = deep_chunk.to_string();
+
+            // Chain 120 Set patches (each descending another 50 levels -> 6000 depth if uncapped).
+            let mut patches = Vec::with_capacity(120);
+            let mut path = vec![json!({ "key": "payload" })];
+            for _ in 0..120 {
+                patches.push(json!({
+                    "kind": "set",
+                    "path": path.clone(),
+                    "contentJson": chunk_str,
+                }));
+                for _ in 0..50 {
+                    path.push(json!({ "key": "a" }));
+                }
+            }
+            let dos_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": patches,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &dos_delta).is_none(),
+                "chained deep Set patches exceeding MAX_PATCH_PATH_DEPTH must fail cleanly"
+            );
+
+            // Chained 3x 50-deep patches starting from root (depth 1 -> 51 -> 101 -> 151 > 128).
+            let mut p3 = Vec::new();
+            let mut cur_path = vec![json!({ "key": "x" })];
+            for _ in 0..3 {
+                p3.push(json!({
+                    "kind": "set",
+                    "path": cur_path.clone(),
+                    "contentJson": chunk_str,
+                }));
+                for _ in 0..50 {
+                    cur_path.push(json!({ "key": "a" }));
+                }
+            }
+            let triple_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": p3,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &triple_delta).is_none(),
+                "3x50-deep Set chain (depth 151 > 128) must be rejected"
+            );
+
+            // >4096 patches rejected.
+            let too_many: Vec<Value> = (0..4097)
+                .map(|i| {
+                    json!({
+                        "kind": "set",
+                        "path": [{ "key": format!("k{i}") }],
+                        "contentJson": "1"
+                    })
+                })
+                .collect();
+            let many_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": too_many,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &many_delta).is_none(),
+                "delta with >4096 patches must be rejected"
+            );
+
+            // SpliceArray inserting deep nesting past MAX_PATCH_PATH_DEPTH rejected.
+            let mut deep_arr_root = json!([]);
+            for _ in 0..90 {
+                deep_arr_root = json!({ "n": deep_arr_root });
+            }
+            let arr_primary = json!({ "id": "u-arr", "role": "assistant", "root": deep_arr_root });
+            let mut arr_path = vec![json!({ "key": "root" })];
+            for _ in 0..90 {
+                arr_path.push(json!({ "key": "n" }));
+            }
+            let splice_dos = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": [{
+                    "kind": "spliceArray",
+                    "path": arr_path,
+                    "index": 0,
+                    "delete": 0,
+                    "valuesJson": Value::Array(vec![deep_chunk]).to_string(),
+                }],
+            });
+            assert!(
+                apply_roost_message_state(&arr_primary, pid, &splice_dos).is_none(),
+                "SpliceArray pushing tree depth past 128 must be rejected"
+            );
+        })
+        .expect("spawn 512KB worker thread");
+    handle.join().expect("512KB thread must not overflow stack");
+}
+
+#[test]
+fn l1_roost_history_matches_ts_semantics_on_whitespace_emoji_neg_zero_permission_and_local_blocks()
+{
+    let owner = "aa".repeat(32);
+
+    // C2-1b: U+0085 NEL is NOT JS whitespace (accepted as businessId), U+FEFF BOM IS (rejected).
+    let nel_primary = make_raw_turn(
+        "00000000000000000000000000000010",
+        &owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "\u{0085}turn-1", "segmentId": "primary" },
+            "content": { "id": "\u{0085}turn-1", "role": "user", "timestamp": "2026-01-01T00:00:00Z", "items": [] }
+        }),
+    );
+    assert_eq!(
+        classify_raw_roost_turn(&nel_primary),
+        RoostTurnClassification::Primary {
+            business_id: Some("\u{0085}turn-1".to_string())
+        }
+    );
+    let bom_primary = make_raw_turn(
+        "00000000000000000000000000000011",
+        &owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "\u{FEFF}turn-1", "segmentId": "primary" },
+            "content": { "id": "\u{FEFF}turn-1", "role": "user", "timestamp": "2026-01-01T00:00:00Z", "items": [] }
+        }),
+    );
+    assert_eq!(
+        classify_raw_roost_turn(&bom_primary),
+        RoostTurnClassification::Invalid
+    );
+
+    // C2-2 & C2-1b: memory/automation with emojis (scalar count <= limit, UTF-16 > limit) & NEL preserved!
+    let emoji_memory = json!({
+        "providerId": "😀".repeat(60),
+        "memoryId": "😀".repeat(110),
+    });
+    let nel_memory = json!({ "providerId": "\u{0085}", "memoryId": "\u{0085}" });
+    let emoji_auto = json!({
+        "invocationId": "😀".repeat(300),
+        "ruleId": "r1",
+        "ruleRevision": 1,
+        "eventRef": "e1",
+        "authorizationUserId": "u1",
+    });
+    let primary_with_valid_emoji = json!({
+        "id": "u-emoji",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "hi",
+            "memory": emoji_memory,
+            "_lodyAutomation": emoji_auto,
+        }
+    });
+    let hostile_drop_memory = json!({
+        "id": "u-emoji",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "hi",
+            "_lodyAutomation": emoji_auto,
+        }
+    });
+    assert!(
+        !preserves_immutable_encrypted_user_fields(&primary_with_valid_emoji, &hostile_drop_memory),
+        "valid 60-emoji memory (120 UTF-16) must NOT be treated as invalid and strippable"
+    );
+    let primary_nel_mem = json!({
+        "id": "u-nel",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": { "cliType": "builtin", "agentType": "claude-code", "prompt": "hi", "memory": nel_memory }
+    });
+    let hostile_drop_nel_mem = json!({
+        "id": "u-nel",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": { "cliType": "builtin", "agentType": "claude-code", "prompt": "hi" }
+    });
+    assert!(
+        !preserves_immutable_encrypted_user_fields(&primary_nel_mem, &hostile_drop_nel_mem),
+        "NEL memory providerId is valid in TS and must NOT be stripped by hostile state:*"
+    );
+
+    // C2-7: full has_invalid_local_attachment_blocks_l1 validates sibling blocks + UUID localImageId!
+    let primary_bad_sibling = json!({
+        "id": "u-sib",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "hi",
+            "inputBlocks": [
+                {
+                    "type": "local_attachment",
+                    "machineId": "m-1",
+                    "path": "/tmp/a.txt",
+                    "kind": "file",
+                    "fileName": "a.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 10
+                },
+                {
+                    "type": "text",
+                    "text": "ok",
+                    "unexpectedStrictKey": true
+                }
+            ]
+        }
+    });
+    let daemon_stripped_blocks = json!({
+        "id": "u-sib",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "hi"
+        }
+    });
+    assert!(
+        preserves_immutable_encrypted_user_fields(&primary_bad_sibling, &daemon_stripped_blocks),
+        "invalid sibling block alongside local_attachment must cause inputBlocks sanitization"
+    );
+
+    // Non-UUID localImageId on transport="local" image must also be sanitized.
+    let primary_bad_uuid_img = json!({
+        "id": "u-uuid",
+        "role": "user",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "items": [],
+        "inputConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "hi",
+            "inputBlocks": [{
+                "type": "image",
+                "imageId": "not-a-uuid",
+                "localImageId": "not-a-uuid",
+                "transport": "local",
+                "machineId": "m-1",
+                "mimeType": "image/png",
+                "sizeBytes": 100
+            }]
+        }
+    });
+    assert!(
+        preserves_immutable_encrypted_user_fields(&primary_bad_uuid_img, &daemon_stripped_blocks),
+        "non-UUID localImageId must be treated as invalid local attachment block"
+    );
+
+    // C2-9: Object.is(-0.0, 0.0) is false, while 1 == 1.0 is true!
+    let neg_zero_val: Value = serde_json::from_str("-0.0").unwrap();
+    let pos_zero_val: Value = serde_json::from_str("0").unwrap();
+    let one_int: Value = serde_json::from_str("1").unwrap();
+    let one_float: Value = serde_json::from_str("1.0").unwrap();
+    assert!(!roost_values_equal(&neg_zero_val, &pos_zero_val));
+    assert!(roost_values_equal(&one_int, &one_float));
+    let p_neg = json!({ "id": "u-z", "role": "user", "timestamp": "t", "items": [], "inputConfig": { "n": neg_zero_val } });
+    let c_pos = json!({ "id": "u-z", "role": "user", "timestamp": "t", "items": [], "inputConfig": { "n": pos_zero_val } });
+    assert!(!preserves_immutable_encrypted_user_fields(&p_neg, &c_pos));
+
+    // C2-1b on schedule_proposal scheduleId: NEL accepted, BOM rejected.
+    let prop_prim = json!({
+        "id": "s-1",
+        "role": "system",
+        "items": [{ "type": "system_notice", "name": "schedule_proposal", "meta": { "title": "t" } }]
+    });
+    let prop_nel = json!({
+        "id": "s-1",
+        "role": "system",
+        "items": [{ "type": "system_notice", "name": "schedule_proposal", "meta": { "title": "t", "outcome": "created", "scheduleId": "\u{0085}" } }]
+    });
+    let prop_bom = json!({
+        "id": "s-1",
+        "role": "system",
+        "items": [{ "type": "system_notice", "name": "schedule_proposal", "meta": { "title": "t", "outcome": "created", "scheduleId": "\u{FEFF}" } }]
+    });
+    assert!(is_valid_encrypted_proposal_outcome_update(
+        &prop_prim, &prop_nel
+    ));
+    assert!(!is_valid_encrypted_proposal_outcome_update(
+        &prop_prim, &prop_bom
+    ));
+
+    // C2-4, C2-5, C2-6: optionId: "" accepted, untrimmed assistantBusinessId/requestId exact match,
+    // and existing `"outcome": null` is NOT overwritten!
+    let asst_primary = make_raw_turn(
+        "00000000000000000000000000000020",
+        &owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "asst-exact", "segmentId": "primary" },
+            "content": {
+                "id": "asst-exact",
+                "role": "assistant",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "items": [
+                    {
+                        "type": "tool_call",
+                        "toolCallId": "tc-1",
+                        "permissionRequest": { "requestId": "req-empty-opt", "options": [] }
+                    },
+                    {
+                        "type": "tool_call",
+                        "toolCallId": "tc-2",
+                        "permissionRequest": { "requestId": "req-null-oc", "options": [], "outcome": null }
+                    },
+                    {
+                        "type": "tool_call",
+                        "toolCallId": "tc-3",
+                        "permissionRequest": { "requestId": "req-untrimmed", "options": [] }
+                    }
+                ]
+            }
+        }),
+    );
+    let resp_empty_opt = make_raw_turn(
+        "00000000000000000000000000000021",
+        &owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-empty-opt", "segmentId": format!("response:{owner}") },
+            "content": { "assistantBusinessId": "asst-exact", "outcome": { "outcome": "selected", "optionId": "" } }
+        }),
+    );
+    let resp_null_oc = make_raw_turn(
+        "00000000000000000000000000000022",
+        &owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-null-oc", "segmentId": format!("response:{owner}") },
+            "content": { "assistantBusinessId": "asst-exact", "outcome": { "outcome": "selected", "optionId": "allow" } }
+        }),
+    );
+    let resp_padded_asst = make_raw_turn(
+        "00000000000000000000000000000023",
+        &owner,
+        true,
+        true,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-untrimmed", "segmentId": format!("response:{owner}") },
+            "content": { "assistantBusinessId": "  asst-exact  ", "outcome": { "outcome": "selected", "optionId": "allow" } }
+        }),
+    );
+    let entries =
+        reconstruct_roost_entries(&[asst_primary, resp_empty_opt, resp_null_oc, resp_padded_asst]);
+    assert_eq!(entries.len(), 1);
+    let items = entries[0]["items"].as_array().unwrap();
+    assert_eq!(
+        items[0]["permissionRequest"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "" }),
+        "C2-4: empty string optionId must be overlaid"
+    );
+    assert_eq!(
+        items[1]["permissionRequest"]["outcome"],
+        Value::Null,
+        "C2-6: explicit outcome: null must NOT be overwritten"
+    );
+    assert!(
+        items[2]["permissionRequest"].get("outcome").is_none(),
+        "C2-5: padded assistantBusinessId must NOT match untrimmed entry.id"
+    );
+}
+
+#[test]
+fn normalize_history_entry_records_preserves_all_fields_merges_permissions_and_never_fabricates() {
+    let raw = json!({
+        "lodyTurnId": "turn-c4",
+        "userPrompt": "Check everything",
+        "userInputBlocks": [
+            { "type": "text", "text": "Check everything" },
+            { "type": "local_attachment", "machineId": "m1", "path": "/a.png", "kind": "image", "fileName": "a.png", "mimeType": "image/png", "sizeBytes": 12 },
+            { "type": "comment_reference", "source": "lody", "path": "a.rs", "lineNumber": 1, "side": "additions", "commentBody": "hi", "authorName": "bob" },
+            { "type": "image_group", "images": [{ "imageId": "i1" }] }
+        ],
+        "assistantBlocks": [
+            { "kind": "text", "text": "Hello", "spans": [{ "start": 0, "end": 5, "kind": "file", "label": "Hello" }], "messagePhase": "final" },
+            { "type": "thinking", "text": "hmm" },
+            {
+                "kind": "tool_call",
+                "toolCallId": "tc-full",
+                "toolKind": "execute",
+                "status": "pending",
+                "locations": [{ "path": "src/main.rs", "line": 42 }],
+                "activityKind": "context_compaction",
+                "schedulingTimeZone": "UTC",
+                "recordedAtMs": 1000,
+                "startedAtMs": 1001,
+                "endedAtMs": 1002
+            },
+            {
+                "type": "permission_request",
+                "requestId": "req-full",
+                "toolCallId": "tc-full",
+                "title": "Backfilled Title",
+                "kind": "execute",
+                "content": [{ "type": "text", "text": "preview" }],
+                "rawInput": { "cmd": "ls" },
+                "options": [{ "optionId": "allow", "name": "Allow" }],
+                "_meta": { "source": "acp" }
+            },
+            {
+                "type": "permission_request",
+                "requestId": "req-orphan",
+                "toolCallId": "tc-orphan",
+                "options": [{ "optionId": "ok", "name": "OK" }]
+            },
+            { "type": "local_attachment", "machineId": "m1", "path": "/b.png", "kind": "image", "fileName": "b.png", "mimeType": "image/png", "sizeBytes": 9 },
+            { "type": "proposed_plan", "turnId": "turn-c4", "markdown": "# Plan", "status": "completed" },
+            { "type": "worktree_script", "phase": "setup", "status": "completed", "steps": [] },
+            { "type": "operation_progress", "operation": { "id": "op1" } }
+        ]
+    });
+
+    let records = normalize_history_entry_records(raw);
+    assert_eq!(records.len(), 2);
+    // User items preserve local_attachment, comment_reference, image_group (C4-7).
+    let user_types: Vec<&str> = records[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["type"].as_str())
+        .collect();
+    assert_eq!(
+        user_types,
+        vec![
+            "text",
+            "local_attachment",
+            "comment_reference",
+            "image_group"
+        ]
+    );
+
+    let asst_items = records[1]["items"].as_array().unwrap();
+    // Text preserves spans + messagePhase (C4-7).
+    assert_eq!(asst_items[0]["type"], json!("text"));
+    assert!(asst_items[0]["spans"].is_array());
+    assert_eq!(asst_items[0]["messagePhase"], json!("final"));
+    // "thinking" alias maps to "thought".
+    assert_eq!(asst_items[1]["type"], json!("thought"));
+    assert_eq!(asst_items[1]["text"], json!("hmm"));
+
+    // Matched tool_call preserves locations (C4-1), toolKind (C4-2), activityKind/timestamps (C4-7),
+    // AND backfills missing title/content/rawInput from matched permission_request (C4-5)!
+    let tc_full = &asst_items[2];
+    assert_eq!(tc_full["kind"], json!("execute"));
+    assert_eq!(tc_full["title"], json!("Backfilled Title"));
+    assert_eq!(
+        tc_full["locations"],
+        json!([{ "path": "src/main.rs", "line": 42 }])
+    );
+    assert_eq!(tc_full["rawInput"], json!({ "cmd": "ls" }));
+    assert_eq!(
+        tc_full["content"],
+        json!([{ "type": "text", "text": "preview" }])
+    );
+    assert_eq!(tc_full["activityKind"], json!("context_compaction"));
+    assert_eq!(tc_full["schedulingTimeZone"], json!("UTC"));
+    assert_eq!(tc_full["recordedAtMs"], json!(1000));
+    assert_eq!(tc_full["permissionRequest"]["requestId"], json!("req-full"));
+    assert_eq!(
+        tc_full["permissionRequest"]["_meta"],
+        json!({ "source": "acp" })
+    );
+
+    // Local attachment pass-through MUST NOT strip payload `"kind": "image"` (C4-7)!
+    let local_att = asst_items
+        .iter()
+        .find(|i| i["type"] == "local_attachment")
+        .expect("local_attachment kept");
+    assert_eq!(local_att["kind"], json!("image"));
+    assert!(asst_items.iter().any(|i| i["type"] == "proposed_plan"));
+    assert!(asst_items.iter().any(|i| i["type"] == "worktree_script"));
+    assert!(asst_items.iter().any(|i| i["type"] == "operation_progress"));
+
+    // Orphan permission_request MUST NOT fabricate kind="other" or title="Permission" (C4-3, C4-4)!
+    let tc_orphan = asst_items
+        .iter()
+        .find(|i| i["toolCallId"] == "tc-orphan")
+        .expect("orphan folded tool_call");
+    assert!(
+        tc_orphan.get("kind").is_none(),
+        "orphan permission_request must not fabricate kind"
+    );
+    assert!(
+        tc_orphan.get("title").is_none(),
+        "orphan permission_request must not fabricate title"
+    );
+}

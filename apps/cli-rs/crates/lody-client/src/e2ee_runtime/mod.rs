@@ -188,6 +188,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     pub(super) seed_lock: AsyncMutex<()>,
     pub(super) last_bound_account_id: RwLock<Option<String>>,
+    pub(super) pending_seed_delete_accounts: RwLock<BTreeSet<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
@@ -247,6 +248,7 @@ impl LoroE2eeRuntimeEngine {
             cached_recovery_vault: AsyncMutex::new(None),
             seed_lock: AsyncMutex::new(()),
             last_bound_account_id: RwLock::new(None),
+            pending_seed_delete_accounts: RwLock::new(BTreeSet::new()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
@@ -780,6 +782,81 @@ mod tests {
         assert!(typed_calls > 0);
     }
 
+    fn spawn_test_repo_client(
+        fail_keyring_clear_ns: Option<String>,
+    ) -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, KEYRING_SECRET_FRAME_TAG, RepoError, RpcResult,
+            ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame,
+            encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if body.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                    if let Ok((k_env, _secret)) = decode_keyring_secret_frame(&body) {
+                        let reply = ServerMessage::Ok {
+                            req_id: k_env.req_id,
+                            data: RpcResult::Ack {
+                                tx_id: TxId(0),
+                                room_tx_id: TxId(0),
+                            },
+                        };
+                        if let Ok(frame) = encode_length_prefixed(&reply)
+                            && (writer.write_all(&frame).await.is_err()
+                                || writer.flush().await.is_err())
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    continue;
+                };
+                let msg = match &env.request {
+                    ClientRequest::KeyringClear { namespace }
+                        if fail_keyring_clear_ns.as_deref() == Some(namespace.as_str()) =>
+                    {
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage(format!(
+                                "injected keyring clear failure for {namespace}"
+                            )),
+                        }
+                    }
+                    _ => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(0),
+                            room_tx_id: TxId(0),
+                        },
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&msg)
+                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+                {
+                    break;
+                }
+            }
+        });
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        (repo_client, srv)
+    }
+
     #[tokio::test]
     async fn roost_writer_seed_is_deleted_only_on_logout_lock_and_preserved_on_single_workspace_lock()
      {
@@ -794,7 +871,6 @@ mod tests {
             VirtualClock,
         };
         use loro_e2ee::MemE2eeStore;
-        use loro_repo_client::{ClientOptions, FramedStreamTransport};
         use serde_json::json;
 
         struct NoopBackend(ServerProfile);
@@ -878,12 +954,7 @@ mod tests {
             },
             network: BackendNetworkPolicy::default(),
         };
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        drop(server_io);
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
+        let (repo_client, _srv) = spawn_test_repo_client(None);
         let engine = LoroE2eeRuntimeEngine::new(
             repo_client,
             Arc::new(NoopBackend(profile)),
@@ -922,19 +993,23 @@ mod tests {
             ServerId::official_cloud().as_str(),
             "u-logout-test",
         ));
+        let in_logout_phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let locked_sink = Arc::clone(&locked_events);
         let seed_path_for_sink = seed_path.clone();
         let pre_logout_for_sink = Arc::clone(&pre_logout_count);
+        let in_logout_for_sink = Arc::clone(&in_logout_phase);
         *engine.event_sink.write() = Some(Arc::new(move |ev| {
             if let E2eeState::Locked { workspace_id } = ev {
-                assert!(
-                    !seed_path_for_sink.exists(),
-                    "scoped roost_writer_seed MUST be deleted strictly before E2eeState::Locked fires"
-                );
-                assert!(
-                    pre_logout_for_sink.load(std::sync::atomic::Ordering::SeqCst) > 0,
-                    "pre_logout_hook MUST execute strictly before E2eeState::Locked fires"
-                );
+                if in_logout_for_sink.load(std::sync::atomic::Ordering::SeqCst) {
+                    assert!(
+                        !seed_path_for_sink.exists(),
+                        "scoped roost_writer_seed MUST be deleted strictly before E2eeState::Locked fires"
+                    );
+                    assert!(
+                        pre_logout_for_sink.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                        "pre_logout_hook MUST execute strictly before E2eeState::Locked fires"
+                    );
+                }
                 locked_sink.lock().expect("lock").push(workspace_id);
             }
         }));
@@ -969,6 +1044,7 @@ mod tests {
 
         // Logout with empty workspaceId succeeds, removes scoped seed, and emits
         // `E2eeState::Locked` for every mounted encrypted workspace.
+        in_logout_phase.store(true, std::sync::atomic::Ordering::SeqCst);
         locked_events.lock().expect("lock").clear();
         let reply = engine
             .execute_e2ee_command(
@@ -1040,11 +1116,10 @@ mod tests {
         assert!(seed_path.exists());
 
         locked_events.lock().expect("lock").clear();
-        drop(
-            engine
-                .execute_e2ee_command(&ws_enc, "lock", json!({ "reason": "logout" }))
-                .await,
-        );
+        engine
+            .execute_e2ee_command(&ws_enc, "lock", json!({ "reason": "logout" }))
+            .await
+            .expect("encrypted-target logout succeeds when keyring clears cleanly");
         assert!(
             !seed_path.exists(),
             "encrypted-target logout must delete scoped roost_writer_seed"
@@ -1161,8 +1236,7 @@ mod tests {
         };
 
         // 1. Remote authenticated context with missing account_id MUST fail closed (REQ-E2EE-10)
-        let (c_io, s_io) = tokio::io::duplex(1024);
-        drop(s_io);
+        let (repo_client, _srv_iso) = spawn_test_repo_client(None);
         let remote_backend = Arc::new(SwitchableBackend {
             profile: make_profile(true),
             current_user: RwLock::new(None),
@@ -1170,10 +1244,7 @@ mod tests {
         let remote_bridge = Arc::new(TokenBridge(RwLock::new(Some("tok-present".to_string()))));
         let store = Arc::new(MemE2eeStore::default());
         let engine = LoroE2eeRuntimeEngine::new(
-            RepoClient::new(
-                Box::new(FramedStreamTransport::new(c_io)),
-                ClientOptions::default(),
-            ),
+            repo_client,
             Arc::clone(&remote_backend) as Arc<dyn LodyControlBackend>,
             Arc::clone(&remote_bridge) as Arc<dyn ClientHostBridge>,
             Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
@@ -1385,12 +1456,14 @@ mod tests {
             CustodyContainer, CustodyScope, E2eeStore as _, GroupLocalState, KekCustody as _,
             LedgerCheckpointPayload, MemE2eeStore,
         };
-        use loro_repo_client::{ClientOptions, FramedStreamTransport};
         use serde_json::json;
         use std::collections::BTreeMap;
         use zeroize::Zeroizing;
 
-        struct StaticBackend(ServerProfile);
+        struct StaticBackend {
+            profile: ServerProfile,
+            user: RwLock<Option<String>>,
+        }
         #[async_trait]
         impl AuthAndAccessPort for StaticBackend {
             async fn verify_machine_access(
@@ -1409,7 +1482,7 @@ mod tests {
                 Ok(())
             }
             async fn current_user_id(&self) -> PortResult<Option<UserId>> {
-                Ok(Some(UserId("u-rpc-intent".to_string())))
+                Ok(self.user.read().clone().map(UserId))
             }
         }
         #[async_trait]
@@ -1430,7 +1503,7 @@ mod tests {
         }
         impl LodyControlBackend for StaticBackend {
             fn profile(&self) -> &ServerProfile {
-                &self.0
+                &self.profile
             }
             fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
                 self
@@ -1517,17 +1590,17 @@ mod tests {
             },
             network: BackendNetworkPolicy::default(),
         };
-        let (c_io, s_io) = tokio::io::duplex(1024);
-        drop(s_io);
+        let (repo_client, _srv_sign) = spawn_test_repo_client(None);
         let store = Arc::new(MemE2eeStore::default());
         let kek = Arc::new(MemKek::default());
+        let static_backend = Arc::new(StaticBackend {
+            profile: profile.clone(),
+            user: RwLock::new(Some("u-rpc-intent".to_string())),
+        });
         let engine = LoroE2eeRuntimeEngine::new(
-            RepoClient::new(
-                Box::new(FramedStreamTransport::new(c_io)),
-                ClientOptions::default(),
-            ),
-            Arc::new(StaticBackend(profile)),
-            Arc::new(KekBridge(kek)),
+            repo_client,
+            Arc::clone(&static_backend) as Arc<dyn LodyControlBackend>,
+            Arc::new(KekBridge(Arc::clone(&kek))),
             Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
             Arc::new(VirtualClock::new(1_000)),
         );
@@ -1654,6 +1727,7 @@ mod tests {
         let p384 = derive_device_p384_key(&secrets.signature_seed, &proto);
         let signing_pk = p384.public_key();
 
+        assert!(engine.last_bound_account_id.read().is_none());
         for (label, params) in [
             ("clean", &clean_params),
             ("camel", &camel_params),
@@ -1683,5 +1757,415 @@ mod tests {
                     panic!("ExecutionIntentSubject::verify_signature({label}) failed: {e}")
                 });
         }
+        // C3-4: sign_execution_intent caches `last_bound_account_id`.
+        assert_eq!(
+            engine.last_bound_account_id.read().as_deref(),
+            Some("u-rpc-intent")
+        );
+
+        // C3-4: Cold-start `handle_unlock` (without ever calling ROOST_WRITER_SEED or signing)
+        // binds `last_bound_account_id`, so pre-cleared-token logout without payload accountId
+        // still deletes a pre-existing on-disk seed from a prior launch!
+        let cold_dir = std::env::temp_dir().join(format!(
+            "lody-c34-unlock-{}",
+            hex::encode(crate::util::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        let cold_seed = cold_dir.join(intent::scoped_roost_writer_seed_filename(
+            ServerId::official_cloud().as_str(),
+            "u-rpc-intent",
+        ));
+        std::fs::write(&cold_seed, [0x66u8; 32]).unwrap();
+
+        let cold_ws = WorkspaceId("ws-c34-cold-unlock".to_string());
+        let cold_cloud = Arc::new(loro_e2ee::SimControlCloud::default());
+        let cold_store = Arc::new(MemE2eeStore::default());
+        let (repo_init, _srv_init) = spawn_test_repo_client(None);
+        let init_engine = LoroE2eeRuntimeEngine::new(
+            repo_init,
+            Arc::clone(&static_backend) as Arc<dyn LodyControlBackend>,
+            Arc::new(KekBridge(Arc::clone(&kek))),
+            Arc::clone(&cold_store) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(1_500)),
+        )
+        .with_blind_backend(Arc::clone(&cold_cloud) as Arc<dyn E2eeBackend>);
+        let created = init_engine
+            .handle_create_group(
+                &cold_ws,
+                &json!({
+                    "userId": "0123456789abcdefghjkmnpqrstvwxyz",
+                    "membershipId": hex::encode([0x55u8; 16]),
+                }),
+            )
+            .await
+            .expect("create real encrypted group");
+        let cold_genesis_hex = created["genesisHash"]
+            .as_str()
+            .expect("genesisHash")
+            .to_string();
+
+        // Simulate app restart: fresh engine sharing persisted custody store + KEK, `last_bound_account_id == None`.
+        let (repo_unlock, _srv_unlock) = spawn_test_repo_client(None);
+        let cold_engine = LoroE2eeRuntimeEngine::new(
+            repo_unlock,
+            Arc::clone(&static_backend) as Arc<dyn LodyControlBackend>,
+            Arc::new(KekBridge(kek)),
+            cold_store,
+            Arc::new(VirtualClock::new(2_000)),
+        )
+        .with_blind_backend(cold_cloud as Arc<dyn E2eeBackend>);
+        cold_engine.set_legacy_ts_data_dir(&cold_dir);
+        cold_engine
+            .verify_and_pin_mode(
+                &cold_ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: cold_genesis_hex,
+                },
+            )
+            .expect("pin cold ws");
+        assert!(cold_engine.last_bound_account_id.read().is_none());
+        cold_engine
+            .execute_e2ee_command(&cold_ws, "unlock", json!({}))
+            .await
+            .expect("cold-start unlock succeeds");
+        assert_eq!(
+            cold_engine.last_bound_account_id.read().as_deref(),
+            Some("u-rpc-intent"),
+            "C3-4: handle_unlock must bind last_bound_account_id on cold start"
+        );
+        // Clear auth token before logout and omit payload["accountId"].
+        *static_backend.user.write() = None;
+        cold_engine
+            .execute_e2ee_command(&cold_ws, "lock", json!({ "reason": "logout" }))
+            .await
+            .expect("tokenless logout succeeds after cold unlock");
+        assert!(
+            !cold_seed.exists(),
+            "C3-4: pre-existing seed must be deleted on tokenless logout after cold unlock"
+        );
+        drop(std::fs::remove_dir_all(&cold_dir));
+    }
+
+    #[tokio::test]
+    async fn logout_seed_cleanup_failure_injection_preserves_retry_state_does_not_short_circuit_and_surfaces_sibling_keyring_error()
+     {
+        use crate::e2ee::ClientE2eeEngine;
+        use async_trait::async_trait;
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile,
+            StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+        use loro_e2ee::MemE2eeStore;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MutableUserBackend {
+            profile: ServerProfile,
+            user: RwLock<Option<String>>,
+        }
+        #[async_trait]
+        impl AuthAndAccessPort for MutableUserBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(self.user.read().clone().map(UserId))
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for MutableUserBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+            async fn mint_streams_sync_token_with_host_auth(
+                &self,
+                _: &WorkspaceId,
+                _: &str,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for MutableUserBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.profile
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct NoopBridge;
+        #[async_trait]
+        impl ClientHostBridge for NoopBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let dir_primary = std::env::temp_dir().join(format!(
+            "lody-c3-primary-{}",
+            hex::encode(crate::util::random_bytes::<8>().unwrap())
+        ));
+        let dir_legacy = std::env::temp_dir().join(format!(
+            "lody-c3-legacy-{}",
+            hex::encode(crate::util::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir_primary).unwrap();
+        std::fs::create_dir_all(&dir_legacy).unwrap();
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-c3-fi".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let srv = ServerId::official_cloud();
+
+        // --- Part 1 (C3-1a, C3-1b, C3-2): Real I/O failure on acct-fail must NOT short-circuit
+        // remaining files/dirs AND must retain last_bound_account_id + pending_seed_delete_accounts!
+        let (repo_ok, _srv_ok) = spawn_test_repo_client(None);
+        let backend = Arc::new(MutableUserBackend {
+            profile: profile.clone(),
+            user: RwLock::new(Some("acct-bound".to_string())),
+        });
+        let engine = LoroE2eeRuntimeEngine::new(
+            repo_ok,
+            Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+            Arc::new(NoopBridge),
+            Arc::new(MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(1_000)),
+        );
+        // Set legacy dir directly and test sweeping distinct dirs via `legacy_ts_data_dir` + `pins` dir.
+        engine.set_legacy_ts_data_dir(&dir_legacy);
+        let bound_seed_legacy = dir_legacy.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "acct-bound",
+        ));
+        let fail_seed_legacy = dir_legacy.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "acct-fail",
+        ));
+        let legacy_bin = dir_legacy.join("roost_writer_seed.bin");
+        let stray_tmp = dir_legacy.join("roost_writer_seed.stray.tmp");
+
+        // Create real seed for acct-bound, then place a DIRECTORY at acct-fail's path so
+        // `std::fs::remove_file` fails with real OS I/O error (EISDIR/EPERM)!
+        drop(
+            engine
+                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .await
+                .expect("create acct-bound seed"),
+        );
+        assert!(bound_seed_legacy.exists());
+        std::fs::create_dir_all(&fail_seed_legacy).unwrap();
+        std::fs::write(&legacy_bin, [0x11u8; 32]).unwrap();
+        std::fs::write(&stray_tmp, [0x22u8; 32]).unwrap();
+
+        // Clear auth token before logout; supply "acct-fail" only in payload["accountId"].
+        *backend.user.write() = None;
+        let err = engine
+            .execute_e2ee_command(
+                &WorkspaceId(String::new()),
+                "lock",
+                json!({ "reason": "logout", "accountId": "acct-fail" }),
+            )
+            .await
+            .expect_err("directory at seed path must surface I/O error");
+        assert!(err.message.contains("roost_writer_seed_io"));
+        // Non-short-circuit (C3-2): acct-bound, legacy, and .tmp MUST still have been deleted!
+        assert!(
+            !bound_seed_legacy.exists(),
+            "must not short-circuit acct-bound"
+        );
+        assert!(!legacy_bin.exists(), "must not short-circuit legacy seed");
+        assert!(!stray_tmp.exists(), "must not short-circuit .tmp cleanup");
+        // C3-1a + C3-1b: last_bound_account_id AND pending_seed_delete_accounts MUST be retained!
+        assert_eq!(
+            engine.last_bound_account_id.read().as_deref(),
+            Some("acct-bound")
+        );
+        assert!(
+            engine
+                .pending_seed_delete_accounts
+                .read()
+                .contains("acct-fail")
+        );
+
+        // Unblock I/O: remove directory and put a real seed file at acct-fail's path.
+        // Retry logout with NO token AND NO payload["accountId"] — retry MUST delete acct-fail
+        // and clear both tracking structures!
+        std::fs::remove_dir(&fail_seed_legacy).unwrap();
+        std::fs::write(&fail_seed_legacy, [0x33u8; 32]).unwrap();
+        engine
+            .execute_e2ee_command(
+                &WorkspaceId(String::new()),
+                "lock",
+                json!({ "reason": "logout" }),
+            )
+            .await
+            .expect("retry logout succeeds once unblocked");
+        assert!(
+            !fail_seed_legacy.exists(),
+            "retained pending_seed_delete_accounts must delete acct-fail on tokenless retry"
+        );
+        assert!(engine.last_bound_account_id.read().is_none());
+        assert!(engine.pending_seed_delete_accounts.read().is_empty());
+
+        // --- Part 2 (C3-3): Sibling encrypted workspace keyring failure MUST surface on logout
+        // while still executing pre_logout_hook, seed deletion, and broadcasts!
+        let ws_target = WorkspaceId("ws-target-ok".to_string());
+        let ws_sibling = WorkspaceId("ws-sibling-fail".to_string());
+        let (repo_fail_sib, _srv_fail_sib) = spawn_test_repo_client(Some(ws_sibling.0.clone()));
+        let backend_sib = Arc::new(MutableUserBackend {
+            profile: profile.clone(),
+            user: RwLock::new(Some("acct-sib".to_string())),
+        });
+        let engine_sib = LoroE2eeRuntimeEngine::new(
+            repo_fail_sib,
+            Arc::clone(&backend_sib) as Arc<dyn LodyControlBackend>,
+            Arc::new(NoopBridge),
+            Arc::new(MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(2_000)),
+        );
+        engine_sib.set_legacy_ts_data_dir(&dir_primary);
+        for (ws, byte) in [(&ws_target, 0xaa_u8), (&ws_sibling, 0xbb_u8)] {
+            engine_sib
+                .verify_and_pin_mode(
+                    ws,
+                    &WorkspaceSecurityMode::Encrypted {
+                        genesis_hash: hex::encode([byte; 32]),
+                    },
+                )
+                .unwrap();
+            drop(
+                engine_sib
+                    .resolve_runtime_for_command(ws, Some([byte; 32]))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let sib_seed = dir_primary.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "acct-sib",
+        ));
+        drop(
+            engine_sib
+                .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
+                .await
+                .unwrap(),
+        );
+        assert!(sib_seed.exists());
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hook_hits_c = Arc::clone(&hook_hits);
+        engine_sib.attach_pre_logout_hook(Arc::new(move || {
+            hook_hits_c.fetch_add(1, Ordering::SeqCst);
+        }));
+        let locked_seen: Arc<std::sync::Mutex<Vec<WorkspaceId>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let locked_seen_c = Arc::clone(&locked_seen);
+        *engine_sib.event_sink.write() = Some(Arc::new(move |ev| {
+            if let E2eeState::Locked { workspace_id } = ev {
+                locked_seen_c.lock().unwrap().push(workspace_id);
+            }
+        }));
+
+        let sib_err = engine_sib
+            .execute_e2ee_command(&ws_target, "lock", json!({ "reason": "logout" }))
+            .await
+            .expect_err("sibling keyring failure MUST NOT be swallowed on logout");
+        assert!(
+            sib_err.message.contains("injected keyring clear failure"),
+            "unexpected err: {}",
+            sib_err.message
+        );
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            1,
+            "pre_logout_hook still ran"
+        );
+        assert!(
+            !sib_seed.exists(),
+            "seed deletion still ran despite sibling keyring error"
+        );
+        let seen = locked_seen.lock().unwrap().clone();
+        assert!(seen.contains(&ws_target) && seen.contains(&ws_sibling));
+
+        // --- Part 3 (C3-4): Cold-start `refresh_bound_account_id` (via sign_execution_intent /
+        // handle_unlock) binds account without calling ROOST_WRITER_SEED so pre-cleared-token
+        // logout without payload["accountId"] still deletes pre-existing on-disk seed!
+        let cold_seed = dir_primary.join(intent::scoped_roost_writer_seed_filename(
+            srv.as_str(),
+            "acct-cold",
+        ));
+        std::fs::write(&cold_seed, [0x77u8; 32]).unwrap();
+        let (repo_cold, _srv_cold) = spawn_test_repo_client(None);
+        let backend_cold = Arc::new(MutableUserBackend {
+            profile,
+            user: RwLock::new(Some("acct-cold".to_string())),
+        });
+        let engine_cold = LoroE2eeRuntimeEngine::new(
+            repo_cold,
+            Arc::clone(&backend_cold) as Arc<dyn LodyControlBackend>,
+            Arc::new(NoopBridge),
+            Arc::new(MemE2eeStore::default()),
+            Arc::new(VirtualClock::new(3_000)),
+        );
+        engine_cold.set_legacy_ts_data_dir(&dir_primary);
+        assert!(engine_cold.last_bound_account_id.read().is_none());
+        engine_cold.refresh_bound_account_id().await;
+        assert_eq!(
+            engine_cold.last_bound_account_id.read().as_deref(),
+            Some("acct-cold")
+        );
+        *backend_cold.user.write() = None;
+        engine_cold
+            .execute_e2ee_command(
+                &WorkspaceId(String::new()),
+                "lock",
+                json!({ "reason": "logout" }),
+            )
+            .await
+            .expect("cold-start logout deletes pre-existing seed without payload accountId");
+        assert!(
+            !cold_seed.exists(),
+            "cold-start seed must be deleted on tokenless logout"
+        );
+
+        drop(std::fs::remove_dir_all(&dir_primary));
+        drop(std::fs::remove_dir_all(&dir_legacy));
     }
 }

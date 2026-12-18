@@ -43,10 +43,10 @@ pub use e2ee::{
     e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_feature_target, e2ee_rpc_policy,
     encrypt_rpc_secret_v2, encrypt_rpc_secret_v2_with_max_chars, has_unsafe_proto_key,
     is_code_collab_v3_e2ee_method, is_e2ee_feature_method, is_e2ee_local_only_method,
-    is_member_signable_input, machine_sharing_resource, open_machine_sharing_frame_v1,
-    open_xwing_sealed_box, permission_prompt_binding, permission_response_content,
-    seal_machine_sharing_frame_v1_with_nonce, seal_xwing_sealed_box, strip_mirror_metadata,
-    turn_execution_content, update_machine_sharing_state,
+    is_js_whitespace, is_member_signable_input, js_trim, js_trim_start, machine_sharing_resource,
+    open_machine_sharing_frame_v1, open_xwing_sealed_box, permission_prompt_binding,
+    permission_response_content, seal_machine_sharing_frame_v1_with_nonce, seal_xwing_sealed_box,
+    strip_mirror_metadata, turn_execution_content, update_machine_sharing_state,
 };
 pub use profile::{
     AuthIssuerUrl, BackendCapabilities, BackendNetworkPolicy, ControlApiUrl, MAX_SERVER_ID_LENGTH,

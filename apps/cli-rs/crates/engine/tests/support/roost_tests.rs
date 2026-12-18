@@ -1663,3 +1663,62 @@ fn engine_roost_proto_guard_allows_constructor_and_prototype_payloads_while_bloc
         .is_err()
     );
 }
+
+#[test]
+fn engine_roost_chained_deep_set_patches_reject_cleanly_on_512kb_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let pid = "0123456789abcdef0123456789abcdef";
+            let primary = json!({ "id": "u-dos", "role": "assistant", "items": [] });
+            let mut deep_chunk = json!({});
+            for _ in 0..50 {
+                deep_chunk = json!({ "a": deep_chunk });
+            }
+            let chunk_str = deep_chunk.to_string();
+            let mut patches = Vec::with_capacity(120);
+            let mut path = vec![json!({ "key": "payload" })];
+            for _ in 0..120 {
+                patches.push(json!({
+                    "kind": "set",
+                    "path": path.clone(),
+                    "contentJson": chunk_str,
+                }));
+                for _ in 0..50 {
+                    path.push(json!({ "key": "a" }));
+                }
+            }
+            let dos_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": patches,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &dos_delta).is_err(),
+                "engine apply_roost_message_state must cleanly reject 120x50-deep Set patches"
+            );
+
+            let too_many: Vec<Value> = (0..4097)
+                .map(|i| {
+                    json!({
+                        "kind": "set",
+                        "path": [{ "key": format!("k{i}") }],
+                        "contentJson": "1"
+                    })
+                })
+                .collect();
+            let many_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": too_many,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &many_delta).is_err(),
+                "engine apply_roost_message_state must reject >4096 patches"
+            );
+        })
+        .expect("spawn 512KB worker thread");
+    handle.join().expect("512KB thread must not overflow stack");
+}

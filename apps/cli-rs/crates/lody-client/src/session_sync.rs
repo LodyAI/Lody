@@ -296,6 +296,7 @@ impl WorkspaceSessionCoordinator {
         if !self.is_encrypted_workspace() || self.local_owner_hex.read().is_some() {
             return;
         }
+        let halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
         if let Ok(reply) = self
             .e2ee_engine
             .execute_s5_rpc(
@@ -310,7 +311,12 @@ impl WorkspaceSessionCoordinator {
                 .filter(|s| !s.is_empty())
             && let Ok(owner_hex) = crate::rpc::derive_owner_hex_from_seed(seed_b64)
         {
-            *self.local_owner_hex.write() = Some(owner_hex);
+            // Fence against concurrent `halt_for_logout` / `halt_for_e2ee` so an in-flight
+            // foreground refresh cannot write a stale/deleted owner key back after logout.
+            let mut slot = self.local_owner_hex.write();
+            if self.workspace_halt_gen.load(Ordering::Acquire) == halt_gen {
+                *slot = Some(owner_hex);
+            }
         }
     }
 

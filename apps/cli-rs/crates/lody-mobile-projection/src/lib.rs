@@ -7,8 +7,10 @@
 //! dependencies; aligns camelCase wire shapes with `packages/cloud-runtime/src/contract/`.
 
 pub mod catalog;
+mod js_text;
 pub mod publication;
 pub mod roost_history;
+mod roost_history_blocks;
 pub mod s1;
 pub mod s3_s4;
 pub mod s5;

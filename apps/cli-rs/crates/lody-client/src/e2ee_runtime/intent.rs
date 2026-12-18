@@ -80,7 +80,8 @@ pub(crate) fn scoped_roost_writer_seed_filename(server_id: &str, account_id: &st
     hasher.update(b"\0");
     hasher.update(account_id.as_bytes());
     let digest_hex = hex::encode(hasher.finalize());
-    format!("{ROOST_WRITER_SEED_PREFIX}{}.bin", &digest_hex[..32])
+    let prefix = digest_hex.get(..32).unwrap_or(&digest_hex);
+    format!("{ROOST_WRITER_SEED_PREFIX}{prefix}.bin")
 }
 
 fn sha256(content: &str) -> [u8; 32] {
@@ -130,6 +131,10 @@ impl LoroE2eeRuntimeEngine {
         binding: IntentBinding<'_>,
     ) -> PortResult<String> {
         let custody = self.unseal_workspace_custody(ws).await?;
+        let needs_account_bind = self.last_bound_account_id.read().is_none();
+        if needs_account_bind {
+            self.refresh_bound_account_id().await;
+        }
         let genesis =
             lody_core::GenesisHash::parse_lowercase_hex(&custody.genesis_hash)?.into_bytes();
         let (head, length) = custody.checkpoint.ok_or_else(|| {
@@ -271,6 +276,36 @@ impl LoroE2eeRuntimeEngine {
             .or_else(|| self.legacy_ts_data_dir.read().clone())
     }
 
+    fn all_seed_data_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(scoped) = self.scoped_dir() {
+            dirs.push(scoped);
+        }
+        if let Some(legacy) = self.legacy_ts_data_dir.read().clone()
+            && !dirs.iter().any(|d| d == &legacy)
+        {
+            dirs.push(legacy);
+        }
+        dirs
+    }
+
+    /// Best-effort cache of the currently authenticated account ID so a cold-started session
+    /// that unlocks or signs without invoking `ROOST_WRITER_SEED` still knows which scoped
+    /// writer seed to delete if the host clears auth tokens before `e2ee.lock(logout)`.
+    pub(super) async fn refresh_bound_account_id(&self) {
+        if let Ok(Some(uid)) = self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+        {
+            let trimmed = uid.0.trim();
+            if !trimmed.is_empty() {
+                *self.last_bound_account_id.write() = Some(trimmed.to_string());
+            }
+        }
+    }
+
     async fn is_authenticated_remote_context(&self) -> bool {
         if self
             .control_backend
@@ -345,7 +380,9 @@ impl LoroE2eeRuntimeEngine {
 
     /// Removes candidate per-`(serverId, accountId)` Roost writer seed files, legacy
     /// `roost_writer_seed.bin`, and any `roost_writer_seed*.tmp` files while the caller
-    /// holds `self.seed_lock`. Ignores `NotFound` and surfaces real I/O errors.
+    /// holds `self.seed_lock`. Ignores `NotFound`, sweeps all configured data dirs without
+    /// short-circuiting, surfaces the first real I/O error, and retains failed account IDs
+    /// (plus `last_bound_account_id`) on `Err` so subsequent retries converge deterministically.
     pub(super) async fn delete_roost_writer_seeds_under_lock(
         &self,
         payload_account_id: Option<&str>,
@@ -368,6 +405,12 @@ impl LoroE2eeRuntimeEngine {
                 candidate_accounts.insert(trimmed.to_string());
             }
         }
+        for pending in self.pending_seed_delete_accounts.read().iter() {
+            let trimmed = pending.trim();
+            if !trimmed.is_empty() {
+                candidate_accounts.insert(trimmed.to_string());
+            }
+        }
         if let Some(raw) = payload_account_id {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -375,15 +418,34 @@ impl LoroE2eeRuntimeEngine {
             }
         }
 
-        let dir = self.seed_data_dir();
-        let result = if let Some(ref dir) = dir {
-            let server_id = self.control_backend.profile().server_id.as_str();
-            remove_scoped_seed_files(dir, server_id, &candidate_accounts)
-        } else {
-            Ok(())
-        };
-        *self.last_bound_account_id.write() = None;
-        result
+        let dirs = self.all_seed_data_dirs();
+        let server_id = self.control_backend.profile().server_id.as_str();
+        let mut first_err: Option<PortError> = None;
+        let mut failed_accounts: BTreeSet<String> = BTreeSet::new();
+        for dir in &dirs {
+            remove_scoped_seed_files_in_dir(
+                dir,
+                server_id,
+                &candidate_accounts,
+                &mut first_err,
+                &mut failed_accounts,
+            );
+        }
+        match first_err {
+            None => {
+                *self.last_bound_account_id.write() = None;
+                self.pending_seed_delete_accounts.write().clear();
+                Ok(())
+            }
+            Some(err) => {
+                // Retain every failed account (and keep `last_bound_account_id`) so a retry
+                // after tokens have been cleared still deletes every remaining seed file.
+                let mut pending = self.pending_seed_delete_accounts.write();
+                pending.clear();
+                pending.extend(failed_accounts);
+                Err(err)
+            }
+        }
     }
 
     /// Removes the bound account's Ed25519 Roost writer seed and any stale temp files
@@ -391,6 +453,12 @@ impl LoroE2eeRuntimeEngine {
     pub async fn delete_roost_writer_seed(&self) -> PortResult<()> {
         let _guard = self.seed_lock.lock().await;
         self.delete_roost_writer_seeds_under_lock(None).await
+    }
+}
+
+fn record_first_err(first_err: &mut Option<PortError>, err: PortError) {
+    if first_err.is_none() {
+        *first_err = Some(err);
     }
 }
 
@@ -405,42 +473,63 @@ fn remove_file_ignoring_not_found(path: &Path) -> PortResult<()> {
     }
 }
 
-fn remove_scoped_seed_files(
+fn remove_scoped_seed_files_in_dir(
     dir: &Path,
     server_id: &str,
     candidate_accounts: &BTreeSet<String>,
-) -> PortResult<()> {
+    first_err: &mut Option<PortError>,
+    failed_accounts: &mut BTreeSet<String>,
+) {
     for account_id in candidate_accounts {
         let filename = scoped_roost_writer_seed_filename(server_id, account_id);
-        remove_file_ignoring_not_found(&dir.join(filename))?;
+        if let Err(err) = remove_file_ignoring_not_found(&dir.join(filename)) {
+            failed_accounts.insert(account_id.clone());
+            record_first_err(first_err, err);
+        }
     }
-    remove_file_ignoring_not_found(&dir.join(LEGACY_ROOST_WRITER_SEED_FILE))?;
+    if let Err(err) = remove_file_ignoring_not_found(&dir.join(LEGACY_ROOST_WRITER_SEED_FILE)) {
+        record_first_err(first_err, err);
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // Preserve any earlier `first_err`; do not short-circuit it away on NotFound.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("roost_writer_seed_io: {err}"),
-            ));
+            record_first_err(
+                first_err,
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("roost_writer_seed_io: {err}"),
+                ),
+            );
+            return;
         }
     };
     for entry in entries {
-        let entry = entry.map_err(|err| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                format!("roost_writer_seed_io: {err}"),
-            )
-        })?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                record_first_err(
+                    first_err,
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("roost_writer_seed_io: {err}"),
+                    ),
+                );
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with("roost_writer_seed") && name_str.ends_with(".tmp") {
-            remove_file_ignoring_not_found(&entry.path())?;
+        if name_str.starts_with("roost_writer_seed")
+            && name_str.ends_with(".tmp")
+            && let Err(err) = remove_file_ignoring_not_found(&entry.path())
+        {
+            record_first_err(first_err, err);
         }
     }
-    Ok(())
 }
 
 fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
@@ -488,11 +577,14 @@ fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp).map_err(io_err)?;
+        // Construct guard BEFORE opening `file` so `file` is guaranteed closed before
+        // `TempFileGuard::drop` unlinks `tmp` on any write/sync error (Windows-safe).
         let guard = TempFileGuard::new(tmp.clone());
-        std::io::Write::write_all(&mut file, &seed).map_err(io_err)?;
-        file.sync_all().map_err(io_err)?;
-        drop(file);
+        {
+            let mut file = options.open(&tmp).map_err(io_err)?;
+            std::io::Write::write_all(&mut file, &seed).map_err(io_err)?;
+            file.sync_all().map_err(io_err)?;
+        }
 
         // Atomic placement: a concurrent first use keeps whichever seed linked first.
         match std::fs::hard_link(&tmp, path) {
@@ -651,7 +743,17 @@ mod tests {
 
         let mut candidates = BTreeSet::new();
         candidates.insert(acct_a.to_string());
-        remove_scoped_seed_files(&dir, server_id, &candidates).unwrap();
+        let mut first_err = None;
+        let mut failed_accounts = BTreeSet::new();
+        remove_scoped_seed_files_in_dir(
+            &dir,
+            server_id,
+            &candidates,
+            &mut first_err,
+            &mut failed_accounts,
+        );
+        assert!(first_err.is_none());
+        assert!(failed_accounts.is_empty());
         assert!(!path_a.exists());
         assert!(!legacy.exists());
         assert!(!stale_tmp.exists());
@@ -660,7 +762,14 @@ mod tests {
             "other account's scoped seed must remain isolated"
         );
         // Idempotent when already deleted.
-        remove_scoped_seed_files(&dir, server_id, &candidates).unwrap();
+        remove_scoped_seed_files_in_dir(
+            &dir,
+            server_id,
+            &candidates,
+            &mut first_err,
+            &mut failed_accounts,
+        );
+        assert!(first_err.is_none());
 
         let rotated = load_or_create_seed(&path_a).unwrap();
         drop(std::fs::remove_dir_all(&dir));
@@ -699,7 +808,12 @@ mod tests {
             }
             let expected = tc["canonicalContent"].as_str().expect("canonicalContent");
             let expected_hex = tc["digestHex"].as_str().expect("digestHex");
-            let actual = turn_execution_content(&tc["inputConfig"])
+            let input_cfg: Value = if let Some(raw_json) = tc["inputConfigJson"].as_str() {
+                serde_json::from_str(raw_json).expect("parse inputConfigJson")
+            } else {
+                tc["inputConfig"].clone()
+            };
+            let actual = turn_execution_content(&input_cfg)
                 .unwrap_or_else(|e| panic!("client turn_execution_content failed for {name}: {e}"));
             assert_eq!(actual, expected, "client turn JSON mismatch for {name}");
             assert_eq!(

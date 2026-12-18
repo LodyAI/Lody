@@ -839,4 +839,105 @@ fn plan_mq_save_strips_stale_agent_role_revision_and_snapshot_when_role_changes_
     assert_eq!(same_cfg["agentRoleId"], json!("role-old"));
     assert_eq!(same_cfg["agentRoleRevision"], json!(4));
     assert_eq!(same_cfg["agentRoleSnapshot"]["id"], json!("role-old"));
+
+    // C2-1b, C4-10, C4-11: retained attachments strip optional null keys, configOptionValues
+    // strips "$cid", orphan revision/snapshot cleared when agentRoleId is already null,
+    // and js_trim preserves U+0085 NEL while clearing U+FEFF BOM.
+    let dirty_mq = vec![json!({
+        "id": "q-dirty",
+        "task": "dirty task",
+        "acpSessionConfig": {
+            "cliType": "builtin",
+            "agentType": "claude-code",
+            "prompt": "dirty task",
+            "agentRoleId": null,
+            "agentRoleRevision": 9,
+            "agentRoleSnapshot": { "id": "orphan", "revision": 9, "name": "Orphan", "emoji": "!" },
+            "configOptionValues": { "$cid": "loro:cid:1" },
+            "inputBlocks": [
+                { "type": "text", "text": "dirty task" },
+                {
+                    "type": "image",
+                    "imageId": "img-ret",
+                    "mimeType": "image/png",
+                    "sizeBytes": 128,
+                    "fileName": null,
+                    "width": null,
+                    "height": null,
+                    "machineId": null
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-ret",
+                    "fileName": "a.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 0,
+                    "machineId": null,
+                    "sourcePath": null
+                }
+            ]
+        }
+    })];
+    let dirty_root = json!({ "mq": dirty_mq });
+    let params_keep: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-dirty",
+        "userId": "u-1",
+        "text": "updated dirty task"
+    }))
+    .expect("parse dirty save");
+    let (ops_dirty, _, _, _) =
+        plan_mq_mutation(&params_keep, &extras, &dirty_mq, 1_000, &dirty_root).expect("dirty save");
+    let clean_cfg = &ops_dirty[1]["value"];
+    assert!(
+        clean_cfg.get("configOptionValues").is_none(),
+        "$cid-only configOptionValues omitted"
+    );
+    assert!(
+        clean_cfg.get("agentRoleRevision").is_none(),
+        "orphan revision cleared when role is null"
+    );
+    assert!(
+        clean_cfg.get("agentRoleSnapshot").is_none(),
+        "orphan snapshot cleared when role is null"
+    );
+    let blocks = clean_cfg["inputBlocks"].as_array().unwrap();
+    let ret_img = blocks.iter().find(|b| b["type"] == "image").unwrap();
+    for k in ["fileName", "width", "height", "machineId"] {
+        assert!(ret_img.get(k).is_none(), "retained image null {k} stripped");
+    }
+    let ret_file = blocks.iter().find(|b| b["type"] == "file").unwrap();
+    for k in ["machineId", "sourcePath"] {
+        assert!(ret_file.get(k).is_none(), "retained file null {k} stripped");
+    }
+
+    let params_nel: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-dirty",
+        "userId": "u-1",
+        "text": "nel role",
+        "agentRoleId": "\u{0085}"
+    }))
+    .expect("parse nel role");
+    let (ops_nel, _, _, _) =
+        plan_mq_mutation(&params_nel, &extras, &dirty_mq, 1_000, &dirty_root).expect("nel save");
+    assert_eq!(ops_nel[1]["value"]["agentRoleId"], json!("\u{0085}"));
+
+    let params_bom: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-dirty",
+        "userId": "u-1",
+        "text": "bom role",
+        "agentRoleId": "\u{FEFF}"
+    }))
+    .expect("parse bom role");
+    let (ops_bom, _, _, _) =
+        plan_mq_mutation(&params_bom, &extras, &dirty_mq, 1_000, &dirty_root).expect("bom save");
+    assert_eq!(ops_bom[1]["value"]["agentRoleId"], Value::Null);
 }

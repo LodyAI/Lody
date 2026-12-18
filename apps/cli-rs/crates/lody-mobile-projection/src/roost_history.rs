@@ -9,8 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+use crate::js_text::js_trim;
+use crate::roost_history_blocks::sanitize_roost_input_config_value;
+
 const MAX_IDENTITY_TEXT_BYTES: usize = 1024;
 const MAX_SUPERSESSION_TARGETS: usize = 4096;
+const MAX_PATCH_PATH_DEPTH: usize = 128;
+const MAX_PATCHES_PER_DELTA: usize = 4096;
 
 fn default_next_seq() -> u64 {
     1
@@ -188,17 +193,66 @@ fn parse_response_segment_id(segment_id: &str) -> Option<&str> {
     is_hex_bytes(owner_hex, 32).then_some(owner_hex)
 }
 
-/// Recursively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
+/// Iteratively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
 /// Legitimate data keys `"constructor"` / `"prototype"` are allowed on payloads and only
 /// blocked on state-patch traversal segments (`PatchSegment::Key`).
 fn has_unsafe_proto_keys(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| k.as_str() == "__proto__" || has_unsafe_proto_keys(v)),
-        Value::Array(arr) => arr.iter().any(has_unsafe_proto_keys),
-        _ => false,
+    let mut stack = vec![value];
+    while let Some(curr) = stack.pop() {
+        match curr {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k.as_str() == "__proto__" {
+                        return true;
+                    }
+                    stack.push(v);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
     }
+    false
+}
+
+/// Computes the JSON container nesting depth of `value` iteratively (0 for primitives,
+/// 1 for flat `{}` / `[]`, etc.) so chained `Set`/`SpliceArray` patches cannot build
+/// unboundedly deep trees and overflow the thread stack.
+fn value_nesting_depth(value: &Value) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack = vec![(value, 0usize)];
+    while let Some((curr, depth)) = stack.pop() {
+        match curr {
+            Value::Object(map) => {
+                let next = depth.saturating_add(1);
+                if next > max_depth {
+                    max_depth = next;
+                }
+                for v in map.values() {
+                    if v.is_object() || v.is_array() {
+                        stack.push((v, next));
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                let next = depth.saturating_add(1);
+                if next > max_depth {
+                    max_depth = next;
+                }
+                for v in arr {
+                    if v.is_object() || v.is_array() {
+                        stack.push((v, next));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    max_depth
 }
 
 fn entry_business_id(entry: &Value) -> Option<&str> {
@@ -206,7 +260,7 @@ fn entry_business_id(entry: &Value) -> Option<&str> {
         .get("id")
         .or_else(|| entry.get("lodyTurnId"))
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(js_trim)
         .filter(|s| !s.is_empty())
 }
 
@@ -356,6 +410,9 @@ fn parse_safe_index(v: &Value) -> Option<usize> {
 
 fn parse_patch_path(val: &Value) -> Option<Vec<PatchSegment>> {
     let arr = val.as_array()?;
+    if arr.len() > MAX_PATCH_PATH_DEPTH {
+        return None;
+    }
     let mut out = Vec::with_capacity(arr.len());
     for seg in arr {
         let obj = seg.as_object()?;
@@ -430,105 +487,147 @@ fn parse_state_patch(val: &Value) -> Option<StatePatch> {
     }
 }
 
-fn apply_state_patch_visit(
+fn apply_state_patch_at_leaf(
     node: &mut Value,
+    path_depth: usize,
+    patch: &StatePatch,
+) -> Result<(), ()> {
+    match patch {
+        StatePatch::Set { content_json, .. } => {
+            let val: Value = serde_json::from_str(content_json).map_err(|_| ())?;
+            if path_depth
+                .checked_add(value_nesting_depth(&val))
+                .is_none_or(|d| d > MAX_PATCH_PATH_DEPTH)
+            {
+                return Err(());
+            }
+            *node = val;
+            Ok(())
+        }
+        StatePatch::Remove { .. } => Err(()),
+        StatePatch::SpliceArray {
+            index,
+            delete,
+            values_json,
+            ..
+        } => {
+            let arr = node.as_array_mut().ok_or(())?;
+            let replacement: Value = serde_json::from_str(values_json).map_err(|_| ())?;
+            if path_depth
+                .checked_add(value_nesting_depth(&replacement))
+                .is_none_or(|d| d > MAX_PATCH_PATH_DEPTH)
+            {
+                return Err(());
+            }
+            let rep_arr = replacement.as_array().ok_or(())?;
+            let end = index.checked_add(*delete).ok_or(())?;
+            if *index > arr.len() || end > arr.len() {
+                return Err(());
+            }
+            arr.splice(*index..end, rep_arr.iter().cloned());
+            Ok(())
+        }
+        StatePatch::AppendText { text, .. } => {
+            let s = node.as_str().ok_or(())?;
+            let cap = s.len().checked_add(text.len()).ok_or(())?;
+            let mut updated = String::with_capacity(cap);
+            updated.push_str(s);
+            updated.push_str(text);
+            *node = Value::String(updated);
+            Ok(())
+        }
+        StatePatch::SpliceText {
+            index,
+            delete,
+            text,
+            ..
+        } => {
+            let s = node.as_str().ok_or(())?;
+            // Offsets in lody-message-state count Unicode scalar values.
+            let scalar_len = s.chars().count();
+            let end_scalar = index.checked_add(*delete).ok_or(())?;
+            if *index > scalar_len || end_scalar > scalar_len {
+                return Err(());
+            }
+            let start_byte = s
+                .char_indices()
+                .nth(*index)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len());
+            let end_byte = s
+                .char_indices()
+                .nth(end_scalar)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len());
+            let prefix = s.get(..start_byte).ok_or(())?;
+            let suffix = s.get(end_byte..).ok_or(())?;
+            let cap = prefix
+                .len()
+                .saturating_add(text.len())
+                .saturating_add(suffix.len());
+            let mut updated = String::with_capacity(cap);
+            updated.push_str(prefix);
+            updated.push_str(text);
+            updated.push_str(suffix);
+            *node = Value::String(updated);
+            Ok(())
+        }
+    }
+}
+
+fn apply_state_patch_iterative(
+    root: &mut Value,
     path: &[PatchSegment],
     patch: &StatePatch,
 ) -> Result<(), ()> {
-    if path.is_empty() {
-        match patch {
-            StatePatch::Set { content_json, .. } => {
-                *node = serde_json::from_str(content_json).map_err(|_| ())?;
-                return Ok(());
-            }
-            StatePatch::Remove { .. } => return Err(()),
-            StatePatch::SpliceArray {
-                index,
-                delete,
-                values_json,
-                ..
-            } => {
-                let arr = node.as_array_mut().ok_or(())?;
-                let replacement: Value = serde_json::from_str(values_json).map_err(|_| ())?;
-                let rep_arr = replacement.as_array().ok_or(())?;
-                if *index > arr.len() || *delete > arr.len().saturating_sub(*index) {
+    let Some((last, parents)) = path.split_last() else {
+        return apply_state_patch_at_leaf(root, 0, patch);
+    };
+    let mut curr = root;
+    for seg in parents {
+        curr = match (curr, seg) {
+            (Value::Object(map), PatchSegment::Key(key)) => {
+                if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
                     return Err(());
                 }
-                arr.splice(*index..(*index + *delete), rep_arr.iter().cloned());
-                return Ok(());
+                map.get_mut(key).ok_or(())?
             }
-            StatePatch::AppendText { text, .. } => {
-                let s = node.as_str().ok_or(())?;
-                let mut updated = String::with_capacity(s.len() + text.len());
-                updated.push_str(s);
-                updated.push_str(text);
-                *node = Value::String(updated);
-                return Ok(());
-            }
-            StatePatch::SpliceText {
-                index,
-                delete,
-                text,
-                ..
-            } => {
-                let s = node.as_str().ok_or(())?;
-                let scalar_len = s.chars().count();
-                if *index > scalar_len || *delete > scalar_len.saturating_sub(*index) {
-                    return Err(());
-                }
-                let start_byte = s
-                    .char_indices()
-                    .nth(*index)
-                    .map(|(b, _)| b)
-                    .unwrap_or(s.len());
-                let end_byte = s
-                    .char_indices()
-                    .nth(*index + *delete)
-                    .map(|(b, _)| b)
-                    .unwrap_or(s.len());
-                let mut updated =
-                    String::with_capacity(s.len() - (end_byte - start_byte) + text.len());
-                updated.push_str(&s[..start_byte]);
-                updated.push_str(text);
-                updated.push_str(&s[end_byte..]);
-                *node = Value::String(updated);
-                return Ok(());
-            }
-        }
+            (Value::Array(arr), PatchSegment::Index(idx)) => arr.get_mut(*idx).ok_or(())?,
+            _ => return Err(()),
+        };
     }
-
-    let (head, tail) = (&path[0], &path[1..]);
-    match (node, head) {
+    match (curr, last) {
         (Value::Object(map), PatchSegment::Key(key)) => {
             if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
                 return Err(());
             }
-            if tail.is_empty() && matches!(patch, StatePatch::Remove { .. }) {
-                if !map.contains_key(key) {
-                    return Err(());
-                }
-                map.remove(key);
-                return Ok(());
+            if matches!(patch, StatePatch::Remove { .. }) {
+                return map.remove(key).map(|_| ()).ok_or(());
             }
             if !map.contains_key(key) {
-                if tail.is_empty()
-                    && let StatePatch::Set { content_json, .. } = patch
-                {
+                if let StatePatch::Set { content_json, .. } = patch {
                     let val: Value = serde_json::from_str(content_json).map_err(|_| ())?;
+                    if path
+                        .len()
+                        .checked_add(value_nesting_depth(&val))
+                        .is_none_or(|d| d > MAX_PATCH_PATH_DEPTH)
+                    {
+                        return Err(());
+                    }
                     map.insert(key.clone(), val);
                     return Ok(());
                 }
                 return Err(());
             }
             let child = map.get_mut(key).ok_or(())?;
-            apply_state_patch_visit(child, tail, patch)
+            apply_state_patch_at_leaf(child, path.len(), patch)
         }
         (Value::Array(arr), PatchSegment::Index(idx)) => {
-            if tail.is_empty() && matches!(patch, StatePatch::Remove { .. }) {
+            if matches!(patch, StatePatch::Remove { .. }) {
                 return Err(());
             }
             let child = arr.get_mut(*idx).ok_or(())?;
-            apply_state_patch_visit(child, tail, patch)
+            apply_state_patch_at_leaf(child, path.len(), patch)
         }
         _ => Err(()),
     }
@@ -558,6 +657,9 @@ fn apply_roost_message_state(
         return None;
     }
     let raw_patches = obj.get("patches").and_then(Value::as_array)?;
+    if raw_patches.len() > MAX_PATCHES_PER_DELTA {
+        return None;
+    }
     let mut current = primary.clone();
     for raw_patch in raw_patches {
         let patch = parse_state_patch(raw_patch)?;
@@ -568,7 +670,7 @@ fn apply_roost_message_state(
             | StatePatch::SpliceText { path, .. }
             | StatePatch::SpliceArray { path, .. } => path.as_slice(),
         };
-        apply_state_patch_visit(&mut current, path, &patch).ok()?;
+        apply_state_patch_iterative(&mut current, path, &patch).ok()?;
     }
     Some(current)
 }
@@ -713,12 +815,11 @@ fn base64url_char_value(byte: u8) -> Option<u8> {
 
 fn encode_base64url_unpadded(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
     let mut i = 0;
-    while i < bytes.len() {
-        let a = bytes[i];
-        let b = bytes.get(i + 1).copied();
-        let c = bytes.get(i + 2).copied();
+    while let Some(&a) = bytes.get(i) {
+        let b = bytes.get(i.saturating_add(1)).copied();
+        let c = bytes.get(i.saturating_add(2)).copied();
         out.push(ALPHABET[(a >> 2) as usize] as char);
         out.push(ALPHABET[(((a & 0x03) << 4) | (b.unwrap_or(0) >> 4)) as usize] as char);
         if let Some(bv) = b {
@@ -727,7 +828,7 @@ fn encode_base64url_unpadded(bytes: &[u8]) -> String {
         if let Some(cv) = c {
             out.push(ALPHABET[(cv & 0x3f) as usize] as char);
         }
-        i += 3;
+        i = i.saturating_add(3);
     }
     out
 }
@@ -743,38 +844,35 @@ fn decode_e2ee_intent_v2_kind(text: &str) -> Option<u8> {
     }
     let raw = text.as_bytes();
     let mut vals = [0u8; E2EE_INTENT_RECORD_CHARS];
-    for (idx, &ch) in raw.iter().enumerate() {
-        vals[idx] = base64url_char_value(ch)?;
+    for (slot, &ch) in vals.iter_mut().zip(raw.iter()) {
+        *slot = base64url_char_value(ch)?;
     }
     let mut out = Vec::with_capacity(E2EE_INTENT_RECORD_BYTES);
     let mut i = 0;
-    while i < vals.len() {
-        let a = vals[i];
-        let b = *vals.get(i + 1)?;
+    while let Some(&a) = vals.get(i) {
+        let b = *vals.get(i.saturating_add(1))?;
         out.push((a << 2) | (b >> 4));
-        if let Some(&c) = vals.get(i + 2) {
+        if let Some(&c) = vals.get(i.saturating_add(2)) {
             out.push(((b & 0x0f) << 4) | (c >> 2));
-            if let Some(&d) = vals.get(i + 3) {
+            if let Some(&d) = vals.get(i.saturating_add(3)) {
                 out.push(((c & 0x03) << 6) | d);
             }
         }
-        i += 4;
+        i = i.saturating_add(4);
     }
-    if out.len() != E2EE_INTENT_RECORD_BYTES {
-        return None;
-    }
+    let decoded: [u8; E2EE_INTENT_RECORD_BYTES] = out.try_into().ok()?;
     // Canonical check rejects non-zero trailing unused base64url bits.
-    if encode_base64url_unpadded(&out) != text {
+    if encode_base64url_unpadded(&decoded) != text {
         return None;
     }
-    if out[0] != E2EE_INTENT_RECORD_VERSION {
+    if decoded[0] != E2EE_INTENT_RECORD_VERSION {
         return None;
     }
-    let kind = out[1];
+    let kind = decoded[1];
     if !(1..=4).contains(&kind) {
         return None;
     }
-    let pos_bytes: [u8; 8] = out[34..42].try_into().ok()?;
+    let pos_bytes: [u8; 8] = decoded.get(34..42)?.try_into().ok()?;
     let ledger_pos = u64::from_be_bytes(pos_bytes);
     if ledger_pos > E2EE_INTENT_MAX_LEDGER_POS {
         return None;
@@ -783,7 +881,7 @@ fn decode_e2ee_intent_v2_kind(text: &str) -> Option<u8> {
 }
 
 fn is_valid_roost_business_id(business_id: &str) -> bool {
-    !business_id.is_empty() && business_id.trim() == business_id
+    !business_id.is_empty() && js_trim(business_id) == business_id
 }
 
 fn is_valid_roost_primary_content(
@@ -839,10 +937,7 @@ fn is_valid_permission_outcome(outcome: &Value) -> bool {
     }
     match obj.get("outcome").and_then(Value::as_str) {
         Some("cancelled") => true,
-        Some("selected") => obj
-            .get("optionId")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty()),
+        Some("selected") => obj.get("optionId").is_some_and(Value::is_string),
         _ => false,
     }
 }
@@ -946,34 +1041,49 @@ fn is_valid_state_candidate_fields(primary: &Value, candidate: &Value, encrypted
     true
 }
 
+/// Iteratively compares JSON values matching JS `Object.is` for finite numbers
+/// (`-0.0` != `0.0` via IEEE-754 bit comparison, while `1` == `1.0`).
 fn roost_values_equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::String(a), Value::String(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => {
-            if a == b {
-                true
-            } else {
-                match (a.as_f64(), b.as_f64()) {
-                    (Some(fa), Some(fb)) if fa.is_finite() && fb.is_finite() => fa == fb,
-                    _ => false,
+    let mut stack = vec![(left, right)];
+    while let Some((l, r)) = stack.pop() {
+        match (l, r) {
+            (Value::Null, Value::Null) => {}
+            (Value::Bool(a), Value::Bool(b)) if a == b => {}
+            (Value::String(a), Value::String(b)) if a == b => {}
+            (Value::Number(a), Value::Number(b)) => {
+                let eq = match (a.as_f64(), b.as_f64()) {
+                    (Some(fa), Some(fb)) if fa.is_finite() && fb.is_finite() => {
+                        fa.to_bits() == fb.to_bits()
+                    }
+                    _ => a == b,
+                };
+                if !eq {
+                    return false;
                 }
             }
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for (la, rb) in a.iter().zip(b.iter()) {
+                    stack.push((la, rb));
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                for (k, v) in a {
+                    let Some(rv) = b.get(k) else {
+                        return false;
+                    };
+                    stack.push((v, rv));
+                }
+            }
+            _ => return false,
         }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(la, rb)| roost_values_equal(la, rb))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|rv| roost_values_equal(v, rv)))
-        }
-        _ => false,
     }
+    true
 }
 
 fn roost_opt_values_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
@@ -982,227 +1092,6 @@ fn roost_opt_values_equal(left: Option<&Value>, right: Option<&Value>) -> bool {
         (Some(a), Some(b)) => roost_values_equal(a, b),
         _ => false,
     }
-}
-
-fn is_valid_memory_binding_l1(value: &Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    if obj.len() != 2 {
-        return false;
-    }
-    let valid_field = |key: &str, max_utf16: usize| {
-        obj.get(key).and_then(Value::as_str).is_some_and(|s| {
-            let trimmed = s.trim();
-            !trimmed.is_empty() && trimmed.encode_utf16().count() <= max_utf16
-        })
-    };
-    valid_field("providerId", 100) && valid_field("memoryId", 200)
-}
-
-fn is_valid_automation_id_l1(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| {
-        let len = s.encode_utf16().count();
-        (1..=512).contains(&len)
-    })
-}
-
-fn is_valid_automation_origin_l1(value: &Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    const ALLOWED: [&str; 9] = [
-        "invocationId",
-        "ruleId",
-        "ruleRevision",
-        "eventRef",
-        "authorizationUserId",
-        "expectedHeads",
-        "workIntentId",
-        "nativeSessionId",
-        "maintenance",
-    ];
-    if obj.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
-        return false;
-    }
-    for req in ["invocationId", "ruleId", "eventRef", "authorizationUserId"] {
-        if !obj.get(req).is_some_and(is_valid_automation_id_l1) {
-            return false;
-        }
-    }
-    if obj
-        .get("ruleRevision")
-        .and_then(parse_safe_index)
-        .is_none_or(|n| n < 1)
-    {
-        return false;
-    }
-    if let Some(heads) = obj.get("expectedHeads") {
-        let Some(arr) = heads.as_array() else {
-            return false;
-        };
-        for head in arr {
-            let Some(h_obj) = head.as_object() else {
-                return false;
-            };
-            if h_obj.len() != 2
-                || !h_obj
-                    .get("repository")
-                    .is_some_and(is_valid_automation_id_l1)
-                || !h_obj
-                    .get("headSha")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| {
-                        (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-            {
-                return false;
-            }
-        }
-    }
-    for opt_id in ["workIntentId", "nativeSessionId"] {
-        if let Some(v) = obj.get(opt_id)
-            && !is_valid_automation_id_l1(v)
-        {
-            return false;
-        }
-    }
-    if let Some(maint) = obj.get("maintenance") {
-        let Some(m_obj) = maint.as_object() else {
-            return false;
-        };
-        if m_obj.len() != 3
-            || m_obj.get("kind").and_then(Value::as_str) != Some("compact")
-            || !m_obj
-                .get("idleTurnId")
-                .is_some_and(is_valid_automation_id_l1)
-            || m_obj.get("expiresAt").and_then(parse_safe_index).is_none()
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn has_invalid_local_attachment_blocks_l1(input_blocks: &Value) -> bool {
-    let Some(arr) = input_blocks.as_array() else {
-        return false;
-    };
-    let has_local_candidate = arr.iter().any(|b| {
-        b.as_object().is_some_and(|obj| {
-            let ty = obj.get("type").and_then(Value::as_str);
-            ty == Some("local_attachment")
-                || (ty == Some("image")
-                    && obj.get("transport").and_then(Value::as_str) == Some("local"))
-        })
-    });
-    if !has_local_candidate {
-        return false;
-    }
-    let mut image_count = 0usize;
-    let mut file_count = 0usize;
-    for block in arr {
-        let Some(obj) = block.as_object() else {
-            return true;
-        };
-        match obj.get("type").and_then(Value::as_str) {
-            Some("local_attachment") => {
-                const ALLOWED: [&str; 7] = [
-                    "type",
-                    "machineId",
-                    "path",
-                    "kind",
-                    "fileName",
-                    "mimeType",
-                    "sizeBytes",
-                ];
-                if obj.keys().any(|k| !ALLOWED.contains(&k.as_str()))
-                    || !obj.get("machineId").is_some_and(Value::is_string)
-                    || obj
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    || obj
-                        .get("fileName")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    || obj
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
-                    || obj.get("sizeBytes").and_then(parse_safe_index).is_none()
-                {
-                    return true;
-                }
-                match obj.get("kind").and_then(Value::as_str) {
-                    Some("image") => image_count += 1,
-                    Some("file") => file_count += 1,
-                    _ => return true,
-                }
-            }
-            Some("image") => {
-                image_count += 1;
-                if obj.get("transport").and_then(Value::as_str) == Some("local") {
-                    let image_id = obj.get("imageId").and_then(Value::as_str);
-                    let local_id = obj.get("localImageId").and_then(Value::as_str);
-                    let machine_id = obj.get("machineId").and_then(Value::as_str);
-                    let mime_ok = matches!(
-                        obj.get("mimeType").and_then(Value::as_str),
-                        Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
-                    );
-                    let size_ok = obj
-                        .get("sizeBytes")
-                        .and_then(parse_safe_index)
-                        .is_some_and(|s| s > 0 && s <= 5 * 1024 * 1024);
-                    if machine_id.is_none_or(str::is_empty)
-                        || local_id.is_none()
-                        || image_id != local_id
-                        || obj.contains_key("encryption")
-                        || !mime_ok
-                        || !size_ok
-                    {
-                        return true;
-                    }
-                }
-            }
-            Some("file") => {
-                file_count += 1;
-            }
-            Some("text" | "comment_reference" | "visual_annotation_reference") => {}
-            _ => return true,
-        }
-    }
-    image_count > 8 || file_count > 8
-}
-
-/// Pure-L1 mirror of `sanitizeRoostInputConfigValue` (`roost-message-state.ts:321-353`).
-/// Strips invalid `memory`, `_lodyAutomation`, and invalid local-attachment `inputBlocks`
-/// so inherited invalid fields on `primary` do not poison legitimate `state:*` updates.
-fn sanitize_roost_input_config_value(value: &Value) -> Option<Value> {
-    let obj = value.as_object()?;
-    let bad_memory = obj
-        .get("memory")
-        .is_some_and(|m| !is_valid_memory_binding_l1(m));
-    let bad_automation = obj
-        .get("_lodyAutomation")
-        .is_some_and(|a| !is_valid_automation_origin_l1(a));
-    let bad_blocks = obj
-        .get("inputBlocks")
-        .is_some_and(has_invalid_local_attachment_blocks_l1);
-    if !bad_memory && !bad_automation && !bad_blocks {
-        return Some(value.clone());
-    }
-    let mut sanitized = obj.clone();
-    if bad_memory {
-        sanitized.remove("memory");
-    }
-    if bad_automation {
-        sanitized.remove("_lodyAutomation");
-    }
-    if bad_blocks {
-        sanitized.remove("inputBlocks");
-    }
-    Some(Value::Object(sanitized))
 }
 
 /// Strips `_lodyDeliveryKind` ONLY when its value is `"steer"`, preventing arbitrary
@@ -1412,7 +1301,7 @@ pub fn is_valid_encrypted_proposal_outcome_update(primary: &Value, candidate: &V
                     && next_meta
                         .get("scheduleId")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
+                        .is_some_and(|s| !js_trim(s).is_empty())
                 {
                     continue;
                 }
@@ -1443,13 +1332,8 @@ fn overlay_permission_responses(entry: &mut Value, responses: &HashMap<(String, 
     if obj.get("role").and_then(Value::as_str) != Some("assistant") {
         return;
     }
-    let Some(assistant_id) = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-    else {
+    // Exact untrimmed string equality matching `roost-message-state.ts:222,230,248,251`.
+    let Some(assistant_id) = obj.get("id").and_then(Value::as_str).map(ToOwned::to_owned) else {
         return;
     };
     let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) else {
@@ -1460,15 +1344,10 @@ fn overlay_permission_responses(entry: &mut Value, responses: &HashMap<(String, 
             continue;
         };
         if item_obj.get("type").and_then(Value::as_str) == Some("permission_request") {
-            if item_obj.get("outcome").is_some_and(|v| !v.is_null()) {
+            if item_obj.contains_key("outcome") {
                 continue;
             }
-            let Some(req_id) = item_obj
-                .get("requestId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(req_id) = item_obj.get("requestId").and_then(Value::as_str) else {
                 continue;
             };
             if let Some(outcome) = responses.get(&(assistant_id.clone(), req_id.to_string())) {
@@ -1485,15 +1364,10 @@ fn overlay_permission_responses(entry: &mut Value, responses: &HashMap<(String, 
         else {
             continue;
         };
-        if pr_obj.get("outcome").is_some_and(|v| !v.is_null()) {
+        if pr_obj.contains_key("outcome") {
             continue;
         }
-        let Some(req_id) = pr_obj
-            .get("requestId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(req_id) = pr_obj.get("requestId").and_then(Value::as_str) else {
             continue;
         };
         if let Some(outcome) = responses.get(&(assistant_id.clone(), req_id.to_string())) {
@@ -1652,7 +1526,7 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
         .get("lodyTurnId")
         .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(js_trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let Some(turn_id) = turn_id else {
@@ -1719,7 +1593,17 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
             .filter(|b| {
                 matches!(
                     b.get("type").and_then(Value::as_str),
-                    Some("image" | "file" | "audio" | "resource_link" | "resource")
+                    Some(
+                        "image"
+                            | "image_group"
+                            | "file"
+                            | "local_attachment"
+                            | "comment_reference"
+                            | "visual_annotation_reference"
+                            | "audio"
+                            | "resource_link"
+                            | "resource"
+                    )
                 )
             })
             .cloned(),
@@ -1744,23 +1628,40 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
             meta: Option<Value>,
             title: Option<String>,
             kind: Option<String>,
+            status: Option<String>,
             content: Option<Value>,
             locations: Option<Value>,
             raw_input: Option<Value>,
         }
         let mut pending_permissions: Vec<PendingPermissionBlock> = Vec::new();
         for block in blocks {
+            // Check `"type"` BEFORE `"kind"` so canonical `MessageContent` blocks carrying a
+            // payload `"kind"` field (e.g. `local_attachment.kind`, `tool_call.kind`,
+            // `permission_request.kind`) are never misclassified or dropped.
             let kind = block
-                .get("kind")
-                .or_else(|| block.get("type"))
+                .get("type")
+                .or_else(|| block.get("kind"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             match kind {
                 "text" => {
                     let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                    items.push(json!({ "type": "text", "text": text }));
+                    let mut text_obj = Map::new();
+                    text_obj.insert("type".to_string(), json!("text"));
+                    text_obj.insert("text".to_string(), json!(text));
+                    if let Some(spans) = block.get("spans").filter(|v| !v.is_null()) {
+                        text_obj.insert("spans".to_string(), spans.clone());
+                    }
+                    if let Some(phase) = block
+                        .get("messagePhase")
+                        .or_else(|| block.get("message_phase"))
+                        .and_then(Value::as_str)
+                    {
+                        text_obj.insert("messagePhase".to_string(), json!(phase));
+                    }
+                    items.push(Value::Object(text_obj));
                 }
-                "thought" => {
+                "thought" | "thinking" => {
                     let text = block.get("text").and_then(Value::as_str).unwrap_or("");
                     items.push(json!({ "type": "thought", "text": text }));
                 }
@@ -1770,7 +1671,6 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         .or_else(|| block.get("toolCallId"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let title = block.get("title").and_then(Value::as_str).unwrap_or("");
                     let status = block
                         .get("status")
                         .and_then(Value::as_str)
@@ -1778,10 +1678,13 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                     let mut tc = Map::new();
                     tc.insert("type".to_string(), json!("tool_call"));
                     tc.insert("toolCallId".to_string(), json!(tool_call_id));
-                    tc.insert("title".to_string(), json!(title));
+                    if let Some(title) = block.get("title").and_then(Value::as_str) {
+                        tc.insert("title".to_string(), json!(title));
+                    }
                     tc.insert("status".to_string(), json!(status));
                     if let Some(tk) = block
                         .get("tool_kind")
+                        .or_else(|| block.get("toolKind"))
                         .or_else(|| block.get("kind"))
                         .and_then(Value::as_str)
                         .filter(|s| *s != "tool_call")
@@ -1805,6 +1708,9 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                     if let Some(ct) = block.get("content").filter(|v| !v.is_null()) {
                         tc.insert("content".to_string(), ct.clone());
                     }
+                    if let Some(locs) = block.get("locations").filter(|v| !v.is_null()) {
+                        tc.insert("locations".to_string(), locs.clone());
+                    }
                     if let Some(mt) = block
                         .get("meta")
                         .or_else(|| block.get("_meta"))
@@ -1818,6 +1724,40 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         .and_then(Value::as_str)
                     {
                         tc.insert("toolName".to_string(), json!(tn));
+                    }
+                    if let Some(ak) = block
+                        .get("activityKind")
+                        .or_else(|| block.get("activity_kind"))
+                        .and_then(Value::as_str)
+                    {
+                        tc.insert("activityKind".to_string(), json!(ak));
+                    }
+                    if let Some(tz) = block
+                        .get("schedulingTimeZone")
+                        .or_else(|| block.get("scheduling_time_zone"))
+                        .and_then(Value::as_str)
+                    {
+                        tc.insert("schedulingTimeZone".to_string(), json!(tz));
+                    }
+                    for (camel, snake) in [
+                        ("recordedAtMs", "recorded_at_ms"),
+                        ("startedAtMs", "started_at_ms"),
+                        ("endedAtMs", "ended_at_ms"),
+                    ] {
+                        if let Some(ts) = block
+                            .get(camel)
+                            .or_else(|| block.get(snake))
+                            .filter(|v| !v.is_null())
+                        {
+                            tc.insert(camel.to_string(), ts.clone());
+                        }
+                    }
+                    if let Some(pr) = block
+                        .get("permissionRequest")
+                        .or_else(|| block.get("permission_request"))
+                        .filter(|v| v.is_object())
+                    {
+                        tc.insert("permissionRequest".to_string(), pr.clone());
                     }
                     items.push(Value::Object(tc));
                 }
@@ -1853,10 +1793,19 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                     let tool_kind = block
                         .get("tool_kind")
                         .or_else(|| block.get("toolKind"))
+                        .or_else(|| block.get("kind"))
+                        .and_then(Value::as_str)
+                        .filter(|s| *s != "permission_request")
+                        .map(ToOwned::to_owned);
+                    let status = block
+                        .get("status")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
                     let content = block.get("content").filter(|v| !v.is_null()).cloned();
-                    let locations = block.get("locations").filter(|v| !v.is_null()).cloned();
+                    let locations = block
+                        .get("locations")
+                        .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                        .cloned();
                     let raw_input = block
                         .get("raw_input")
                         .or_else(|| block.get("rawInput"))
@@ -1871,17 +1820,38 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         meta,
                         title,
                         kind: tool_kind,
+                        status,
                         content,
                         locations,
                         raw_input,
                     });
                 }
-                // Every other transcript item kind is kept as written, so a reader never
-                // loses plans, sub-agent tasks, notices, errors or media.
-                "plan" | "subagent_task" | "system_notice" | "error" | "image" | "file"
-                | "audio" | "resource_link" | "resource" => {
+                // Every other valid `MessageContent` variant is kept as written so a reader never
+                // loses plans, goals, sub-agent tasks, notices, operations, attachments or media.
+                "plan"
+                | "proposed_plan"
+                | "goal"
+                | "subagent_task"
+                | "system_notice"
+                | "worktree_script"
+                | "operation_progress"
+                | "operation_completion"
+                | "operation_completion_batch"
+                | "available_commands"
+                | "error"
+                | "image"
+                | "image_group"
+                | "file"
+                | "local_attachment"
+                | "comment_reference"
+                | "visual_annotation_reference"
+                | "audio"
+                | "resource_link"
+                | "resource" => {
                     let mut item = block.as_object().cloned().unwrap_or_default();
-                    item.remove("kind");
+                    if block.get("type").is_none() {
+                        item.remove("kind");
+                    }
                     item.insert("type".to_string(), json!(kind));
                     items.push(Value::Object(item));
                 }
@@ -1911,20 +1881,54 @@ pub fn normalize_history_entry_records(entry: Value) -> Vec<Value> {
                         == Some(pending.tool_call_id.as_str())
             }) && let Some(tc_obj) = target_tc.as_object_mut()
             {
+                // Backfill missing/null tool_call metadata from permission_request matching TS
+                // `mergeToolCallWithPermission` (`packages/shared/src/session-data/permission-request.ts`).
+                if tc_obj.get("title").is_none_or(Value::is_null)
+                    && let Some(t) = pending.title
+                {
+                    tc_obj.insert("title".to_string(), json!(t));
+                }
+                if tc_obj.get("kind").is_none_or(Value::is_null)
+                    && let Some(k) = pending.kind
+                {
+                    tc_obj.insert("kind".to_string(), json!(k));
+                }
+                let effective_kind = tc_obj.get("kind").and_then(Value::as_str);
+                let is_pending_switch_mode = effective_kind == Some("switch_mode")
+                    && pr.get("outcome").is_none_or(Value::is_null);
+                if (is_pending_switch_mode || tc_obj.get("content").is_none_or(Value::is_null))
+                    && let Some(ct) = pending.content
+                {
+                    tc_obj.insert("content".to_string(), ct);
+                }
+                if tc_obj.get("locations").is_none_or(Value::is_null)
+                    && let Some(locs) = pending.locations
+                {
+                    tc_obj.insert("locations".to_string(), locs);
+                }
+                if tc_obj.get("rawInput").is_none_or(Value::is_null)
+                    && let Some(ri) = pending.raw_input
+                {
+                    tc_obj.insert("rawInput".to_string(), ri);
+                }
                 tc_obj.insert("permissionRequest".to_string(), Value::Object(pr));
             } else {
+                // Never fabricate `kind: "other"` or `title: "Permission"` at the storage/reconstruction
+                // layer (matches TS `buildToolCallFromPermissionRequest`); display defaults belong
+                // exclusively in `session_items.rs`.
                 let mut tc = Map::new();
                 tc.insert("type".to_string(), json!("tool_call"));
                 tc.insert("toolCallId".to_string(), json!(pending.tool_call_id));
+                if let Some(k) = pending.kind {
+                    tc.insert("kind".to_string(), json!(k));
+                }
+                if let Some(t) = pending.title {
+                    tc.insert("title".to_string(), json!(t));
+                }
                 tc.insert(
-                    "kind".to_string(),
-                    json!(pending.kind.as_deref().unwrap_or("other")),
+                    "status".to_string(),
+                    json!(pending.status.as_deref().unwrap_or("pending")),
                 );
-                tc.insert(
-                    "title".to_string(),
-                    json!(pending.title.as_deref().unwrap_or("Permission")),
-                );
-                tc.insert("status".to_string(), json!("pending"));
                 if let Some(ct) = pending.content {
                     tc.insert("content".to_string(), ct);
                 }
@@ -2027,7 +2031,9 @@ fn select_authoritative_primary_indices(
             chosen.push(local_non_asst);
             continue;
         }
-        let first_idx = candidates[0];
+        let Some(&first_idx) = candidates.first() else {
+            continue;
+        };
         let first = &primaries[first_idx];
         let first_is_user = first.primary_entry.get("role").and_then(Value::as_str) == Some("user");
         let picked = if first_is_user && !has_valid_user_e2ee_intent(&first.primary_entry) {
@@ -2122,8 +2128,7 @@ pub fn reconstruct_roost_entries_detailed_with_options(
                         && let Some(asst_id) = obj
                             .get("assistantBusinessId")
                             .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !js_trim(s).is_empty())
                         && let Some(outcome) = obj.get("outcome").filter(|v| v.is_object())
                         && !has_unsafe_proto_keys(outcome)
                         && is_valid_permission_outcome(outcome)

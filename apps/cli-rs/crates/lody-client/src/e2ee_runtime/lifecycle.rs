@@ -814,9 +814,15 @@ impl LoroE2eeRuntimeEngine {
                     self.workspace_security_mode(workspace_id),
                     WorkspaceSecurityMode::Encrypted { .. }
                 );
+            let mut first_lock_err: Option<PortError> = None;
             for (ws, rt) in &mounted {
                 if !target_is_encrypted || ws != workspace_id {
-                    drop(rt.lock().await);
+                    if let Err(err) = rt.lock().await {
+                        let mapped = self.handle_runtime_err(ws, err);
+                        if first_lock_err.is_none() {
+                            first_lock_err = Some(mapped);
+                        }
+                    }
                     self.mark_workspace_unlocked(ws, false);
                 }
             }
@@ -844,9 +850,10 @@ impl LoroE2eeRuntimeEngine {
             }
 
             // Step 3: Collect candidate accounts (current `current_user_id()`, cached
-            // `last_bound_account_id`, and `payload["accountId"]`) and remove all scoped seed
-            // files, legacy `roost_writer_seed.bin`, and `roost_writer_seed*.tmp` strictly
-            // BEFORE broadcasting any Locked state event. Never deletes E2EE custody.
+            // `last_bound_account_id`, retained `pending_seed_delete_accounts`, and
+            // `payload["accountId"]`) and remove all scoped seed files, legacy
+            // `roost_writer_seed.bin`, and `roost_writer_seed*.tmp` strictly BEFORE
+            // broadcasting any Locked state event. Never deletes E2EE custody.
             let payload_account = payload.get("accountId").and_then(Value::as_str);
             let seed_res = self
                 .delete_roost_writer_seeds_under_lock(payload_account)
@@ -860,14 +867,16 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
             if !target_is_encrypted {
-                seed_res?;
+                if let Some(err) = first_lock_err.or(seed_res.err()) {
+                    return Err(err);
+                }
                 return Ok(json!({
                     "workspaceId": workspace_id.0,
                     "locked": true,
                 }));
             }
-            let lock_res = target_lock_res.unwrap_or(Ok(()));
-            let state_res = if lock_res.is_ok() {
+            let target_lock_err = target_lock_res.and_then(Result::err);
+            let state_res = if target_lock_err.is_none() {
                 self.emit_logout_locked_workspace(workspace_id).await
             } else {
                 self.emit_state(E2eeState::Locked {
@@ -876,8 +885,9 @@ impl LoroE2eeRuntimeEngine {
                 self.emit_logout_locked_fallback(workspace_id).await;
                 Ok(Value::Null)
             };
-            lock_res?;
-            seed_res?;
+            if let Some(err) = first_lock_err.or(target_lock_err).or(seed_res.err()) {
+                return Err(err);
+            }
             let state = state_res?;
             return Ok(json!({
                 "workspaceId": workspace_id.0,
@@ -886,11 +896,13 @@ impl LoroE2eeRuntimeEngine {
             }));
         }
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        rt.lock()
+        let lock_res = rt
+            .lock()
             .await
-            .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+            .map_err(|e| self.handle_runtime_err(workspace_id, e));
         self.mark_workspace_unlocked(workspace_id, false);
         *self.cached_recovery_vault.lock().await = None;
+        lock_res?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
         Ok(json!({
             "workspaceId": workspace_id.0,
@@ -921,6 +933,7 @@ impl LoroE2eeRuntimeEngine {
                     ))?;
                 }
                 self.finish_workspace_unlock(workspace_id).await?;
+                self.refresh_bound_account_id().await;
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,

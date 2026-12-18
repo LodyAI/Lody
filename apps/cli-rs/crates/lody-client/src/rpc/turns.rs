@@ -1038,6 +1038,7 @@ fn apply_full_run_config(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    cov.remove("$cid");
     if let Some(incoming) = config_option_values {
         for (k, v) in incoming {
             if v.is_null() {
@@ -1485,7 +1486,7 @@ pub(super) fn plan_mq_mutation(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let effective_attachments = match &save_extras.retained_ids {
+            let mut effective_attachments = match &save_extras.retained_ids {
                 Some(retained) => {
                     let mut kept = retain_queued_attachments(original_attachments, retained)?;
                     kept.extend(validated_att);
@@ -1496,6 +1497,9 @@ pub(super) fn plan_mq_mutation(
                 }
                 None => validated_att,
             };
+            for blk in &mut effective_attachments {
+                lody_mobile_projection::strip_null_optional_attachment_keys(blk);
+            }
             if composed.is_empty() && effective_attachments.is_empty() {
                 return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
             }
@@ -1519,7 +1523,7 @@ pub(super) fn plan_mq_mutation(
             if let Some(role) = agent_role_id {
                 let next_role = role
                     .as_deref()
-                    .map(str::trim)
+                    .map(lody_core::js_trim)
                     .filter(|s| !s.is_empty())
                     .map_or(Value::Null, |id| Value::String(id.to_string()));
                 let role_changed = cfg.get("agentRoleId") != Some(&next_role);
@@ -1528,6 +1532,10 @@ pub(super) fn plan_mq_mutation(
                     cfg.remove("agentRoleRevision");
                     cfg.remove("agentRoleSnapshot");
                 }
+            }
+            if cfg.get("agentRoleId").is_none_or(Value::is_null) {
+                cfg.remove("agentRoleRevision");
+                cfg.remove("agentRoleSnapshot");
             }
             apply_full_run_config(
                 &mut cfg,
@@ -1933,13 +1941,13 @@ pub(super) async fn handle_create_session(
     if let Some(ref role_id) = parsed
         .agent_role_id
         .as_deref()
-        .map(str::trim)
+        .map(lody_core::js_trim)
         .filter(|s| !s.is_empty())
     {
         meta_map.push(("agentRoleId", json!(role_id)));
-    }
-    if let Some(rev) = parsed.agent_role_revision {
-        meta_map.push(("agentRoleRevision", json!(rev)));
+        if let Some(rev) = parsed.agent_role_revision {
+            meta_map.push(("agentRoleRevision", json!(rev)));
+        }
     }
     let is_roost_backend = history_backend == "roost";
     if let Some(ref tid) = initial_turn_id

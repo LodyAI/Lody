@@ -8,9 +8,10 @@ use lody_mobile_projection::{
     SessionBackgroundWorkState, SessionCacheEventPayload, SessionEventPayload, SessionLiveDetail,
     SessionLiveReason, SessionLiveSource, SessionLiveState, SessionLiveStatusParams,
     SessionProjectionInput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
-    build_item_detail, inspect_session_live_status, next_older_window_start,
-    project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
-    session_event_envelope, session_subscriptions_envelope,
+    build_item_detail, build_item_detail_with_options, inspect_session_live_status,
+    next_older_window_start, present_message_text, project_session_snapshot,
+    resolve_session_presence_detail, session_cache_event_envelope, session_event_envelope,
+    session_subscriptions_envelope, split_message_quotes,
 };
 use serde_json::json;
 
@@ -304,8 +305,7 @@ fn reconstructs_roost_history_turn_records_patches_and_permission_responses() {
                                 "title": "Run ls -la?",
                                 "options": [
                                     { "optionId": "allow", "name": "Allow", "kind": "allow_once" }
-                                ],
-                                "outcome": null
+                                ]
                             }
                         }
                     ]
@@ -645,4 +645,109 @@ fn inspects_live_status_and_emits_swift_matching_runtime_envelopes() {
         "sessionId": "s1"
     }))
     .unwrap();
+}
+
+#[test]
+fn overlapping_58b_message_quote_never_panics_and_standalone_permission_projects_without_fabricating_title()
+ {
+    // C1-2 / C4-12: 58-byte overlapping header/footer quote must not panic in session_items.
+    let overlapping = "<message-quote>\nQuoted message (context):\n</message-quote>";
+    assert_eq!(overlapping.len(), 58);
+    let spans = json!([{
+        "start": 0,
+        "end": overlapping.len(),
+        "kind": "message_quote",
+        "label": "Quote",
+        "quoteVersion": 1,
+    }]);
+    let (body, quotes) = split_message_quotes(overlapping, Some(&spans));
+    assert!(quotes.is_empty());
+    assert_eq!(body, overlapping);
+    let (presented, refs, _) = present_message_text(overlapping, Some(&spans));
+    assert_eq!(presented, overlapping);
+    assert!(refs.is_empty());
+
+    // Standalone `permission_request` item AND sparse `tool_call` (no title/kind) projection:
+    // - `session_items.rs` emits `"kind": "other"`, `"title": ""` (matching TS `project.ts:728-729`,
+    //   NEVER fabricating English `"Permission"` so Swift localization works!)
+    // - Standalone `permission_request` projects display `tool_call` with `permission`, triggers
+    //   `entry_has_segment_blocker`, and resolves options/outcome in `build_item_detail_with_options`.
+    let doc = json!({
+        "history": [
+            {
+                "id": "asst-perm",
+                "role": "assistant",
+                "finished": false,
+                "items": [
+                    {
+                        "type": "permission_request",
+                        "requestId": "req-standalone",
+                        "toolCallId": "tc-standalone",
+                        "options": [
+                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }
+                        ],
+                        "rawInput": { "cmd": "ls" }
+                    }
+                ]
+            }
+        ]
+    });
+    let mut tracker = SessionProjectionTracker::default();
+    let steer = HashMap::new();
+    let rpc = HashSet::new();
+    let out = project_session_snapshot(
+        &mut tracker,
+        SessionProjectionInput {
+            doc: Some(&doc),
+            roost_turns: &[],
+            roost_options: RoostProjectionOptions::default(),
+            session_meta: None,
+            presence_live_status: None,
+            status: "live",
+            reason: None,
+            synced: true,
+            history_loading: false,
+            roost_has_more: None,
+            history_sync: None,
+            history_start: None,
+            history_anchor_id: None,
+            steer_receipts: &steer,
+            rpc_delivered_turns: &rpc,
+            context_window: None,
+            model_id: None,
+            model_label: None,
+        },
+    );
+    assert_eq!(out.envelope.entries.len(), 1);
+    let item = &out.envelope.entries[0]["items"][0];
+    assert_eq!(item["itemId"], json!("tc-standalone"));
+    assert_eq!(item["type"], json!("tool_call"));
+    assert_eq!(item["kind"], json!("other"));
+    assert_eq!(
+        item["title"],
+        json!(""),
+        "must emit empty title (never hardcoded English 'Permission')"
+    );
+    assert_eq!(item["permission"]["requestId"], json!("req-standalone"));
+    assert_eq!(item["permission"]["pending"], json!(true));
+    assert_eq!(
+        item["permission"]["options"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let detail = build_item_detail_with_options(
+        Some(&doc),
+        &[],
+        &RoostProjectionOptions::default(),
+        &tracker,
+        &ItemDetailParams {
+            session_id: "s1".to_string(),
+            entry_id: "asst-perm".to_string(),
+            item_id: "tc-standalone".to_string(),
+            cursor: None,
+        },
+    )
+    .expect("standalone permission_request detail");
+    assert_eq!(detail.options.as_ref().map(Vec::len), Some(1));
+    assert!(detail.outcome.is_none());
 }

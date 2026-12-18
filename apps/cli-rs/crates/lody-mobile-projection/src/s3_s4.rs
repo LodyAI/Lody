@@ -1085,6 +1085,52 @@ const FILE_ATTACHMENT_ALLOWED_KEYS: [&str; 13] = [
 /// Normalizes attachment blocks from `attachmentBlocks` / `attachments` / `images` / `files`,
 /// stripping `null` optional keys (`fileName`/`width`/`height`/`machineId`), rejecting unknown
 /// keys on strict image/file blocks, and enforcing structural & count limits.
+const MAX_SAFE_INTEGER_U64: u64 = (1u64 << 53) - 1;
+const MAX_IMAGE_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_FILE_SIZE_BYTES: u64 = 100 * 1024 * 1024;
+
+fn parse_safe_nonneg_size_bytes(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return (u <= MAX_SAFE_INTEGER_U64).then_some(u);
+    }
+    if let Some(i) = v.as_i64() {
+        return (i >= 0 && (i as u64) <= MAX_SAFE_INTEGER_U64).then_some(i as u64);
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f <= MAX_SAFE_INTEGER_U64 as f64 && f.fract() == 0.0 {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+/// Strips explicit JSON `null` values on optional keys of `"image"` and `"file"`
+/// attachment blocks while leaving all other block kinds untouched.
+pub fn strip_null_optional_attachment_keys(block: &mut Value) {
+    let Some(obj) = block.as_object_mut() else {
+        return;
+    };
+    let opt_keys: &[&str] = match obj.get("type").and_then(Value::as_str) {
+        Some("image") => &[
+            "fileName",
+            "width",
+            "height",
+            "machineId",
+            "transport",
+            "localImageId",
+            "encryption",
+            "storageSessionId",
+        ],
+        Some("file") => &["machineId", "sourcePath", "encryption", "storageSessionId"],
+        _ => return,
+    };
+    for key in opt_keys {
+        if obj.get(*key).is_some_and(Value::is_null) {
+            obj.remove(*key);
+        }
+    }
+}
+
 pub fn normalize_and_validate_attachments(
     attachment_blocks: Option<&[Value]>,
     attachments: Option<&[Value]>,
@@ -1122,8 +1168,7 @@ pub fn normalize_and_validate_attachments(
         let Some(obj) = block.as_object_mut() else {
             return Err("invalid_attachment");
         };
-        let kind = obj.get("type").and_then(Value::as_str);
-        match kind {
+        let is_image = match obj.get("type").and_then(Value::as_str) {
             Some("image") => {
                 image_count += 1;
                 if obj
@@ -1132,14 +1177,7 @@ pub fn normalize_and_validate_attachments(
                 {
                     return Err("invalid_attachment");
                 }
-                for opt_key in ["fileName", "width", "height", "machineId"] {
-                    if obj.get(opt_key).is_some_and(Value::is_null) {
-                        obj.remove(opt_key);
-                    }
-                }
-                if trimmed_non_empty(obj.get("imageId")).is_none() {
-                    return Err("invalid_attachment");
-                }
+                true
             }
             Some("file") => {
                 file_count += 1;
@@ -1149,28 +1187,34 @@ pub fn normalize_and_validate_attachments(
                 {
                     return Err("invalid_attachment");
                 }
-                if obj.get("machineId").is_some_and(Value::is_null) {
-                    obj.remove("machineId");
-                }
-                if trimmed_non_empty(obj.get("fileId")).is_none() {
-                    return Err("invalid_attachment");
-                }
+                false
             }
             _ => return Err("invalid_attachment"),
+        };
+        strip_null_optional_attachment_keys(block);
+        let Some(obj) = block.as_object() else {
+            return Err("invalid_attachment");
+        };
+        if is_image {
+            if crate::js_text::js_trimmed_non_empty(obj.get("imageId")).is_none() {
+                return Err("invalid_attachment");
+            }
+        } else if crate::js_text::js_trimmed_non_empty(obj.get("fileId")).is_none() {
+            return Err("invalid_attachment");
         }
-        if trimmed_non_empty(obj.get("mimeType")).is_none() {
+        if crate::js_text::js_trimmed_non_empty(obj.get("mimeType")).is_none() {
             return Err("invalid_attachment");
         }
         let valid_size = obj
             .get("sizeBytes")
-            .and_then(|v| {
-                v.as_u64().or_else(|| {
-                    v.as_f64()
-                        .filter(|f| *f > 0.0 && f.fract() == 0.0)
-                        .map(|f| f as u64)
-                })
-            })
-            .is_some_and(|s| s > 0);
+            .and_then(parse_safe_nonneg_size_bytes)
+            .is_some_and(|s| {
+                if is_image {
+                    (1..=MAX_IMAGE_SIZE_BYTES).contains(&s)
+                } else {
+                    s <= MAX_FILE_SIZE_BYTES
+                }
+            });
         if !valid_size {
             return Err("invalid_attachment");
         }
@@ -1554,8 +1598,9 @@ pub fn build_replacement_input(
     }
     let validated_added = normalize_and_validate_attachments(Some(added), None, None, None)?;
     let mut attachments = Vec::new();
-    for (idx, blk) in original_blocks.into_iter().enumerate() {
+    for (idx, mut blk) in original_blocks.into_iter().enumerate() {
         if seen_retained.contains(format!("original:{idx}").as_str()) {
+            strip_null_optional_attachment_keys(&mut blk);
             attachments.push(blk);
         }
     }
@@ -2061,5 +2106,88 @@ mod tests {
             normalize_and_validate_attachments(Some(&bad_file), None, None, None),
             Err("invalid_attachment")
         );
+
+        // C2-8 / C4-9: 0-byte file accepted, 0-byte image rejected, 1e20 & over-cap rejected,
+        // NEL accepted / BOM rejected on IDs, optional null keys stripped.
+        let zero_byte_file = vec![json!({
+            "type": "file",
+            "fileId": "\u{0085}f0",
+            "fileName": "empty.txt",
+            "mimeType": "text/plain",
+            "sizeBytes": 0,
+            "sourcePath": null,
+            "encryption": null,
+            "storageSessionId": null,
+        })];
+        let norm_zero = normalize_and_validate_attachments(Some(&zero_byte_file), None, None, None)
+            .expect("0-byte file must be accepted");
+        assert!(norm_zero[0].get("sourcePath").is_none());
+        assert!(norm_zero[0].get("encryption").is_none());
+        assert!(norm_zero[0].get("storageSessionId").is_none());
+
+        for rejected_block in [
+            json!({ "type": "image", "imageId": "i0", "mimeType": "image/png", "sizeBytes": 0 }),
+            json!({ "type": "image", "imageId": "i-big", "mimeType": "image/png", "sizeBytes": 5 * 1024 * 1024 + 1 }),
+            json!({ "type": "file", "fileId": "f-big", "mimeType": "text/plain", "sizeBytes": 100 * 1024 * 1024 + 1 }),
+            json!({ "type": "file", "fileId": "f-sci", "mimeType": "text/plain", "sizeBytes": 1e20 }),
+            json!({ "type": "file", "fileId": "f-unsafe", "mimeType": "text/plain", "sizeBytes": (1u64 << 53) }),
+            json!({ "type": "image", "imageId": "\u{FEFF}", "mimeType": "image/png", "sizeBytes": 10 }),
+        ] {
+            assert_eq!(
+                normalize_and_validate_attachments(Some(&[rejected_block]), None, None, None),
+                Err("invalid_attachment")
+            );
+        }
+
+        // C4-10: build_replacement_input strips null optional keys on retained image/file blocks.
+        let edit_turn = json!({
+            "id": "u-edit",
+            "role": "user",
+            "items": [
+                {
+                    "type": "image",
+                    "imageId": "img-old",
+                    "mimeType": "image/png",
+                    "sizeBytes": 128,
+                    "fileName": null,
+                    "width": null,
+                    "height": null,
+                    "machineId": null,
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-old",
+                    "fileName": "old.txt",
+                    "mimeType": "text/plain",
+                    "sizeBytes": 0,
+                    "machineId": null,
+                    "sourcePath": null,
+                }
+            ],
+            "inputConfig": { "cliType": "builtin", "agentType": "claude-code", "prompt": "old" }
+        });
+        let cfg = build_replacement_input(
+            &edit_turn,
+            "new prompt",
+            &["original:0".to_string(), "original:1".to_string()],
+            &[],
+            &[],
+        )
+        .expect("build_replacement_input");
+        let blocks = cfg["inputBlocks"].as_array().unwrap();
+        let ret_img = blocks.iter().find(|b| b["type"] == "image").unwrap();
+        for k in ["fileName", "width", "height", "machineId"] {
+            assert!(
+                ret_img.get(k).is_none(),
+                "retained image null {k} must be stripped"
+            );
+        }
+        let ret_file = blocks.iter().find(|b| b["type"] == "file").unwrap();
+        for k in ["machineId", "sourcePath"] {
+            assert!(
+                ret_file.get(k).is_none(),
+                "retained file null {k} must be stripped"
+            );
+        }
     }
 }

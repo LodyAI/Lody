@@ -82,8 +82,14 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(raw).expect("parse TS golden vectors");
         for tc in parsed["turnCases"].as_array().expect("turnCases") {
             let name = tc["name"].as_str().unwrap_or("");
+            let input_cfg: serde_json::Value =
+                if let Some(raw_json) = tc["inputConfigJson"].as_str() {
+                    serde_json::from_str(raw_json).expect("parse inputConfigJson")
+                } else {
+                    tc["inputConfig"].clone()
+                };
             assert_eq!(
-                is_member_signable_input(&tc["inputConfig"]),
+                is_member_signable_input(&input_cfg),
                 tc["isMemberSignable"].as_bool().unwrap(),
                 "runtime is_member_signable_input mismatch for {name}"
             );
@@ -91,7 +97,7 @@ mod tests {
                 continue;
             }
             let expected = tc["canonicalContent"].as_str().expect("canonicalContent");
-            let actual = turn_execution_content(&tc["inputConfig"]).unwrap_or_else(|e| {
+            let actual = turn_execution_content(&input_cfg).unwrap_or_else(|e| {
                 panic!("runtime turn_execution_content failed for {name}: {e}")
             });
             assert_eq!(actual, expected, "runtime turn JSON mismatch for {name}");
