@@ -78,8 +78,13 @@ actions remain available in every mode: rename, pin, archive, copy URL, copy
 branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
 to the corresponding row lists.
 
-The sidebar filter menu is one flat list: the View and Tasks pickers open submenus that carry the current
-value beside their labels, and each second-line segment has a switch row —
+The sidebar filter menu is one flat list: the View, Tasks, and (when a workspace has
+two or more online or session-bearing machines) Machine pickers open submenus that
+carry the current value beside their labels. Machine selections persist per workspace
+(`taskMachineSelectionAtom`), auto-prune removed machines, narrow every organize mode
+and pinned section (counting hidden pinned rows under `scopeHiddenCounts`), and render
+a clearable `SidebarMachineFilterBar` above the desktop list beside
+`SidebarOwnerFilterBar`. Each second-line segment has a switch row —
 `Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay
 interactive in every organize mode — each segment appears on the rows that
