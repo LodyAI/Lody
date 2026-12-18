@@ -1609,6 +1609,8 @@
   "inbox.collab.reviewDraft": "Voir le brouillon",
   "inbox.detail.backToList": "Retour à l’Inbox",
   "inbox.detail.openSource": "Ouvrir",
+  "inbox.detail.loadFailed": "Impossible de charger les détails pour le moment.",
+  "inbox.detail.resolved": "Déjà traité ou n’attend plus votre action.",
   "inbox.empty.filteredTitle": "Rien dans cette vue",
   "inbox.empty.subtitle": "Les décisions Bot, approbations, demandes de session, réponses non lues et tâches Today apparaîtront ici.",
   "inbox.empty.title": "Rien ne demande votre attention",

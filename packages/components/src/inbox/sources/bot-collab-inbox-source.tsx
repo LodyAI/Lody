@@ -8,7 +8,7 @@ import {
 } from '@lody/shared';
 import { useLocation, useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
-import { useCallback, useMemo } from 'react';
+import { lazy, Suspense, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
@@ -19,13 +19,22 @@ import {
   cancelBotCollabRequest,
   sendBotCollabRequestAction,
 } from '@/components/bot/bot-collab-shared';
+import { useSessionActions } from '@/hooks/use-session-actions';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { useRegisterInboxSource } from '../inbox-context';
+import { useInboxActions, useRegisterInboxSource } from '../inbox-context';
 import type { InboxAction, InboxItem } from '../types';
 import { extractActiveSessionIdFromPathname, firstMarkdownLine } from './shared';
+
+const LazyCollabIncomingDetailView = lazy(() =>
+  import('./collab-inbox-detail-view').then((m) => ({ default: m.CollabIncomingDetailView }))
+);
+
+const LazyCollabOutcomeDetailView = lazy(() =>
+  import('./collab-inbox-detail-view').then((m) => ({ default: m.CollabOutcomeDetailView }))
+);
 
 /**
  * Workspace-level Inbox source for cross-member Bot `@` collaboration requests:
@@ -51,6 +60,8 @@ export function BotCollabInboxSource() {
   const { allBots, bots, primaryBot } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
   const { currentUserId } = useMySessionScope();
+  const { focusItem } = useInboxActions();
+  const { markSessionRead } = useSessionActions();
 
   const currentRouteTarget = useMemo(
     () => extractActiveSessionIdFromPathname(pathname),
@@ -130,6 +141,7 @@ export function BotCollabInboxSource() {
               });
             };
 
+            const itemId = `bot-collab:${req.id}:${req.status}`;
             const actions: InboxAction[] =
               req.status === 'pending'
                 ? [
@@ -174,7 +186,7 @@ export function BotCollabInboxSource() {
                       id: 'review-draft',
                       label: t('inbox.collab.reviewDraft', 'Review draft'),
                       tone: 'primary',
-                      onExecute: openBot,
+                      onExecute: () => focusItem(itemId),
                     },
                     {
                       id: 'discard-draft',
@@ -195,7 +207,7 @@ export function BotCollabInboxSource() {
                 : t('bot.collab.toastEyebrow', 'Approval request');
 
             out.push({
-              id: `bot-collab:${req.id}:${req.status}`,
+              id: itemId,
               sourceId: 'bot:collab',
               category: 'collab',
               urgency: 'action',
@@ -212,6 +224,20 @@ export function BotCollabInboxSource() {
               suppressedFromPeek: isViewingBot,
               actions,
               onOpen: openBot,
+              ...(workspaceId
+                ? {
+                    renderDetail: () => (
+                      <Suspense fallback={null}>
+                        <LazyCollabIncomingDetailView
+                          bot={ownedBot}
+                          workspaceId={workspaceId}
+                          request={req}
+                          requesterName={senderLabel}
+                        />
+                      </Suspense>
+                    ),
+                  }
+                : {}),
             });
           }
           continue;
@@ -299,6 +325,10 @@ export function BotCollabInboxSource() {
                   )
               : req.error || t('bot.collab.failedDefault', 'The request could not be completed.');
 
+        const markOutcomeRead = primaryBotSession
+          ? () => markSessionRead(primaryBotSession.id, settledAt)
+          : undefined;
+
         out.push({
           id: `bot-collab-out:${req.id}:${visibleStatus}`,
           sourceId: 'bot:collab',
@@ -311,7 +341,33 @@ export function BotCollabInboxSource() {
           visual,
           isCurrentContext: isViewingPrimaryBot,
           suppressedFromPeek: isViewingPrimaryBot,
+          actions: markOutcomeRead
+            ? [
+                {
+                  id: 'mark-read',
+                  label: t('inbox.session.markRead', 'Mark read'),
+                  tone: 'ghost',
+                  onExecute: markOutcomeRead,
+                },
+              ]
+            : undefined,
           onOpen: openPrimaryBot,
+          renderDetail: ({ backToList }) => (
+            <Suspense fallback={null}>
+              <LazyCollabOutcomeDetailView
+                request={req}
+                targetOwnerName={targetOwnerName}
+                onMarkRead={
+                  markOutcomeRead
+                    ? async () => {
+                        await markOutcomeRead();
+                        backToList();
+                      }
+                    : undefined
+                }
+              />
+            </Suspense>
+          ),
         });
       }
     }
@@ -325,12 +381,15 @@ export function BotCollabInboxSource() {
     cancelOutgoingRequest,
     currentRouteTarget,
     currentUserId,
+    focusItem,
+    markSessionRead,
     members,
     primaryBot,
     router,
     runtime,
     sendCollabAction,
     t,
+    workspaceId,
     workspaceSlug,
   ]);
 

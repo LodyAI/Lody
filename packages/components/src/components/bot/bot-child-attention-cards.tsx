@@ -32,12 +32,14 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
 import { ConversationColumn } from '@/components/shared/conversation-column';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import { usePermissionResponse } from '@/hooks/use-permission-response';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail } from '@/hooks/use-conversation-view';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
 import {
   resolveDismissOptionId,
   resolvePermissionHeading,
@@ -457,7 +459,8 @@ function findPendingChildPermissions(
 }
 
 function findLatestChildAssistantQuestion(
-  turns: readonly (SessionHistory | null)[]
+  turns: readonly (SessionHistory | null)[],
+  maxChars: number | null = 360
 ): string | null {
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     const turn = turns[i];
@@ -467,10 +470,12 @@ function findLatestChildAssistantQuestion(
       const item = items[j];
       if (!item) continue;
       if (item.type === 'text' && item.text.trim().length > 0) {
-        return item.text.trim().slice(0, 360);
+        const trimmed = item.text.trim();
+        return maxChars === null ? trimmed : trimmed.slice(0, maxChars);
       }
       if (item.type === 'bot_message' && item.body.trim().length > 0) {
-        return item.body.trim().slice(0, 360);
+        const trimmed = item.body.trim();
+        return maxChars === null ? trimmed : trimmed.slice(0, maxChars);
       }
     }
   }
@@ -504,6 +509,7 @@ function AttentionCardHeader({
         <button
           type="button"
           title={taskTitle}
+          disabled={!onOpenTask}
           onClick={onOpenTask}
           {...stylex.props(styles.taskBtn)}
         >
@@ -791,19 +797,28 @@ function PermissionCardContent({
   );
 }
 
-function LiveChildAttentionCard({
+export function LiveChildAttentionCard({
   session,
   taskNumber,
   onOpenTask,
+  embedded = false,
+  maxQuestionChars = 360,
+  loadingFallback = null,
+  emptyFallback = null,
 }: {
   session: NonNullable<BotTaskBoardRow['session']>;
   taskNumber: number | null;
-  onOpenTask: (sessionId: string) => void;
+  onOpenTask?: (sessionId: string) => void;
+  embedded?: boolean;
+  maxQuestionChars?: number | null;
+  loadingFallback?: ReactNode;
+  emptyFallback?: ReactNode;
 }) {
   const { t } = useTranslation();
   const currentUserId = useWorkspaceLocalAccountId();
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
   const childSessionId = session.id;
-  const { history, addHistory } = useSessionDoc(childSessionId);
+  const { history, addHistory, ready, syncState, loadError } = useSessionDoc(childSessionId);
   const { requestSessionDispatch, touchSessionActivity } = useSessionActions();
   const { availableTurns } = useConversationTail(history, { extendToLastUserTurn: true });
   const { respondToPermission, isReady } = usePermissionResponse();
@@ -821,9 +836,9 @@ function LiveChildAttentionCard({
   const awaitingTextExcerpt = useMemo(
     () =>
       !activePermission && typeof session.awaitingUserSince === 'number'
-        ? findLatestChildAssistantQuestion(availableTurns)
+        ? findLatestChildAssistantQuestion(availableTurns, maxQuestionChars)
         : null,
-    [activePermission, availableTurns, session.awaitingUserSince]
+    [activePermission, availableTurns, maxQuestionChars, session.awaitingUserSince]
   );
   const activeAttentionKey = activePermission
     ? `perm:${activePermission.turnId}:${activePermission.permission.requestId}`
@@ -831,18 +846,26 @@ function LiveChildAttentionCard({
       ? `await:${String(session.awaitingUserSince)}`
       : null;
 
+  if (
+    !loadError &&
+    (!ready || (isSyncingRoomSyncState(syncState) && !activePermission && !awaitingTextExcerpt))
+  ) {
+    return <>{loadingFallback}</>;
+  }
+
   if (activeAttentionKey && dismissedKey === activeAttentionKey) {
     return null;
   }
 
   const taskTitle = session.title?.trim() || t('sessions.untitled', 'Untitled session');
-  const openChildTask = () => onOpenTask(childSessionId);
-  const dismissAttention = () => setDismissedKey(activeAttentionKey);
+  const openChildTask = !embedded && onOpenTask ? () => onOpenTask(childSessionId) : undefined;
+  const dismissAttention = !embedded ? () => setDismissedKey(activeAttentionKey) : undefined;
 
   const dispatchMessageToChild = async (prompt: string) => {
     const trimmed = prompt.trim();
     const userId = currentUserId ?? session.userId;
     if (!trimmed || !userId) return;
+    void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
     await dispatchTextToChildSession({
       sessionId: childSessionId,
       targetMeta: session,
@@ -898,6 +921,7 @@ function LiveChildAttentionCard({
               if (!answerOptionId) return;
               setQuestionError(null);
               setQuestionSendingOptionId(answerOptionId);
+              void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
               void respondToPermission(
                 childSessionId,
                 activePermission.permission.requestId,
@@ -913,6 +937,7 @@ function LiveChildAttentionCard({
               if (!cancelOptionId) return;
               setQuestionError(null);
               setQuestionSendingOptionId(cancelOptionId);
+              void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
               void respondToPermission(
                 childSessionId,
                 activePermission.permission.requestId,
@@ -938,17 +963,19 @@ function LiveChildAttentionCard({
         toolCall={activePermission.toolCall}
         permission={activePermission.permission}
         isReady={isReady}
-        onOpenTask={() => onOpenTask(childSessionId)}
-        onDismiss={() => setDismissedKey(activeAttentionKey)}
-        onSelectOption={(optionId) =>
-          respondToPermission(
+        onOpenTask={openChildTask}
+        onDismiss={dismissAttention}
+        onSelectOption={(optionId) => {
+          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+          return respondToPermission(
             childSessionId,
             activePermission.permission.requestId,
             { outcome: 'selected', optionId },
             { turnId: activePermission.turnId }
-          )
-        }
+          );
+        }}
         onRejectWithFeedback={async (dismissOptionId, feedback) => {
+          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
           if (dismissOptionId) {
             await respondToPermission(
               childSessionId,
@@ -1023,7 +1050,7 @@ function LiveChildAttentionCard({
     );
   }
 
-  return null;
+  return <>{emptyFallback}</>;
 }
 
 /**

@@ -1732,6 +1732,8 @@
   "inbox.collab.reviewDraft": "Review draft",
   "inbox.detail.backToList": "Back to Inbox",
   "inbox.detail.openSource": "Open",
+  "inbox.detail.loadFailed": "Could not load details right now.",
+  "inbox.detail.resolved": "Already handled or no longer waiting for you.",
   "inbox.empty.filteredTitle": "Nothing in this view",
   "inbox.empty.subtitle": "Bot decisions, approval requests, session prompts, unread replies, and Today to-dos will appear here.",
   "inbox.empty.title": "Nothing needs your attention",

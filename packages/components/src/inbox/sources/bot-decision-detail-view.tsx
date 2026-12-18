@@ -128,6 +128,7 @@ export function ActiveBotDecisionDetailView({
   onSubmitFeedback,
   onResolved,
   preserveDraftsByKey = false,
+  prefill,
   children,
 }: {
   item: PendingBotDecisionItem | null;
@@ -136,6 +137,7 @@ export function ActiveBotDecisionDetailView({
   onSubmitFeedback?: (feedback: string) => Promise<boolean> | boolean;
   onResolved: () => void;
   preserveDraftsByKey?: boolean;
+  prefill?: { readonly id: number; readonly text: string } | null;
   children?: ReactNode;
 }) {
   const { t } = useTranslation();
@@ -151,6 +153,7 @@ export function ActiveBotDecisionDetailView({
   }
   const [isSubmittingReply, setIsSubmittingReply] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastPrefillIdRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -159,6 +162,13 @@ export function ActiveBotDecisionDetailView({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!prefill || !itemKey || prefill.id === lastPrefillIdRef.current) return;
+    lastPrefillIdRef.current = prefill.id;
+    setDraftByKey((prev) => ({ ...prev, [itemKey]: prefill.text }));
+    textareaRef.current?.focus();
+  }, [itemKey, prefill]);
 
   const draft = itemKey ? (draftByKey[itemKey] ?? '') : '';
 

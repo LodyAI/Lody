@@ -976,9 +976,9 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
   }, [detailItems, focusedItem]);
 
   const handleOpenFromCapsule = () => {
-    // When a single current-context item has an inline detail view and nothing
-    // else waits, jump straight into its detail view for 1-click ergonomics.
-    if (totalCount === 1 && items[0]?.renderDetail && items[0].isCurrentContext) {
+    // When a single item has an inline detail view and nothing else waits,
+    // jump straight into its detail panel in place for 1-click ergonomics.
+    if (totalCount === 1 && items[0]?.renderDetail) {
       open({ itemId: items[0].id });
       return;
     }
@@ -1031,12 +1031,7 @@ export function GlobalInboxIslandView({ controller, shortcutHint }: GlobalInboxI
           open({ itemId: peekItem.id });
           return;
         }
-        dismissPeek();
-        if (peekItem.onOpen) {
-          peekItem.onOpen();
-        } else {
-          open();
-        }
+        open();
       };
       return (
         <div ref={rootRef} {...stylex.props(styles.anchorOverlay)} data-global-inbox-anchor="">

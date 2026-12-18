@@ -1841,6 +1841,8 @@
   "inbox.collab.reviewDraft": "檢視草稿",
   "inbox.detail.backToList": "返回 Inbox 清單",
   "inbox.detail.openSource": "定位原文",
+  "inbox.detail.loadFailed": "暫時無法載入詳情。",
+  "inbox.detail.resolved": "這項內容已處理，或不再需要你操作。",
   "inbox.empty.filteredTitle": "此分類下暫無事項",
   "inbox.empty.subtitle": "Bot 決策提議、協作審批、對話等待、未讀回覆與今日待辦都會彙總於此。",
   "inbox.empty.title": "目前沒有需要你處理的事項",

@@ -1732,6 +1732,8 @@
   "inbox.collab.reviewDraft": "查看草稿",
   "inbox.detail.backToList": "返回 Inbox 列表",
   "inbox.detail.openSource": "定位原文",
+  "inbox.detail.loadFailed": "暂时无法加载详情。",
+  "inbox.detail.resolved": "这项内容已处理，或不再需要你操作。",
   "inbox.empty.filteredTitle": "该分类下暂无事项",
   "inbox.empty.subtitle": "Bot 决策提议、协作审批、对话等待、未读回复与今日待办都会汇总在这里。",
   "inbox.empty.title": "当前没有需要你处理的事项",

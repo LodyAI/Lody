@@ -1609,6 +1609,8 @@
   "inbox.collab.reviewDraft": "Проверить черновик",
   "inbox.detail.backToList": "Назад к списку",
   "inbox.detail.openSource": "Открыть",
+  "inbox.detail.loadFailed": "Не удалось загрузить подробности.",
+  "inbox.detail.resolved": "Уже обработано или больше не требует вашего ответа.",
   "inbox.empty.filteredTitle": "В этом разделе пусто",
   "inbox.empty.subtitle": "Решения ботов, запросы на одобрение, ожидания в сессиях, непрочитанные ответы и задачи Today появятся здесь.",
   "inbox.empty.title": "Нет задач, требующих внимания",

@@ -130,7 +130,7 @@ interface BotCollabApprovalBannerProps {
   readonly bot: WorkspaceBot | null | undefined;
 }
 
-function IncomingRequestItem({
+export function BotCollabIncomingRequestCard({
   bot,
   workspaceId,
   request,
@@ -428,7 +428,7 @@ export function BotCollabApprovalBanner({ bot }: BotCollabApprovalBannerProps) {
           req.fromUserName?.trim() ||
           req.fromUserId;
         return (
-          <IncomingRequestItem
+          <BotCollabIncomingRequestCard
             key={req.id}
             bot={bot}
             workspaceId={workspaceId}

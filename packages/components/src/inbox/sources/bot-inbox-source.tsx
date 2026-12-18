@@ -16,6 +16,18 @@ const LazyActiveBotDecisionDetailView = lazy(() =>
   import('./bot-decision-detail-view').then((m) => ({ default: m.ActiveBotDecisionDetailView }))
 );
 
+const LazyOffscreenBotDecisionDetailView = lazy(() =>
+  import('./offscreen-bot-decision-detail-view').then((m) => ({
+    default: m.OffscreenBotDecisionDetailView,
+  }))
+);
+
+const LazyOffscreenSessionAttentionDetailView = lazy(() =>
+  import('./offscreen-session-attention-detail-view').then((m) => ({
+    default: m.OffscreenSessionAttentionDetailView,
+  }))
+);
+
 /**
  * Route-level bridge used inside `BotChatSurface` to contribute the active
  * Bot's full-history interactive decision cards into the Global Inbox,
@@ -168,6 +180,13 @@ export function BotMetadataInboxSource() {
       if (pendingDecision.at <= lastReadAt) continue;
 
       const isCurrent = currentRouteTarget === bot.id || currentRouteTarget === botSession.id;
+      const decisionTitle = pendingDecision.title || botSession.title?.trim() || bot.name;
+      const openBot = () => {
+        void router.navigate({
+          to: '/$workspaceName/bots/$botId',
+          params: { workspaceName: workspaceSlug, botId: bot.id },
+        });
+      };
       out.push({
         id: `bot-decision-meta:${bot.id}:${pendingDecision.at}`,
         sourceId: 'bot:metadata',
@@ -176,7 +195,7 @@ export function BotMetadataInboxSource() {
         dedupeKey: `bot-decision:${bot.id}`,
         priority: 0,
         eyebrow: `${bot.name} · ${t('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`,
-        title: pendingDecision.title || botSession.title?.trim() || bot.name,
+        title: decisionTitle,
         timestamp: pendingDecision.at,
         visual: {
           kind: 'avatar',
@@ -185,12 +204,24 @@ export function BotMetadataInboxSource() {
         },
         isCurrentContext: isCurrent,
         suppressedFromPeek: isCurrent,
-        onOpen: () => {
-          void router.navigate({
-            to: '/$workspaceName/bots/$botId',
-            params: { workspaceName: workspaceSlug, botId: bot.id },
-          });
-        },
+        onOpen: openBot,
+        detailTitle: decisionTitle,
+        renderDetail: ({ backToList, close }) => (
+          <Suspense fallback={null}>
+            <LazyOffscreenBotDecisionDetailView
+              bot={bot}
+              session={botSession}
+              pendingDecisionAt={pendingDecision.at}
+              workspaceSlug={workspaceSlug}
+              onOpenBot={() => {
+                close();
+                openBot();
+              }}
+              onDone={backToList}
+              onClose={close}
+            />
+          </Suspense>
+        ),
       });
     }
 
@@ -227,6 +258,20 @@ export function BotMetadataInboxSource() {
       const targetBot = ownerBot.bot;
       const isBotMainSession = session.id === ownerBot.session.id;
 
+      const openTarget = () => {
+        if (isBotMainSession) {
+          void router.navigate({
+            to: '/$workspaceName/bots/$botId',
+            params: { workspaceName: workspaceSlug, botId: targetBot.id },
+          });
+          return;
+        }
+        void router.navigate({
+          to: '/$workspaceName/sessions/$sessionId',
+          params: { workspaceName: workspaceSlug, sessionId: session.id },
+        });
+      };
+
       out.push({
         id: isFailed
           ? `bot-task-failed:${session.id}`
@@ -250,19 +295,22 @@ export function BotMetadataInboxSource() {
         },
         isCurrentContext: isViewingTask || isViewingBot,
         suppressedFromPeek: isViewingTask,
-        onOpen: () => {
-          if (isBotMainSession) {
-            void router.navigate({
-              to: '/$workspaceName/bots/$botId',
-              params: { workspaceName: workspaceSlug, botId: targetBot.id },
-            });
-            return;
-          }
-          void router.navigate({
-            to: '/$workspaceName/sessions/$sessionId',
-            params: { workspaceName: workspaceSlug, sessionId: session.id },
-          });
-        },
+        onOpen: openTarget,
+        ...(!isFailed
+          ? {
+              renderDetail: ({ close }) => (
+                <Suspense fallback={null}>
+                  <LazyOffscreenSessionAttentionDetailView
+                    session={session}
+                    onOpenSession={() => {
+                      close();
+                      openTarget();
+                    }}
+                  />
+                </Suspense>
+              ),
+            }
+          : {}),
       });
     }
 

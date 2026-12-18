@@ -1609,6 +1609,8 @@
   "inbox.collab.reviewDraft": "下書きを確認",
   "inbox.detail.backToList": "Inbox 一覧に戻る",
   "inbox.detail.openSource": "開く",
+  "inbox.detail.loadFailed": "現在詳細を読み込めませんでした。",
+  "inbox.detail.resolved": "対応済みか、すでに確認待ちではありません。",
   "inbox.empty.filteredTitle": "このカテゴリに項目はありません",
   "inbox.empty.subtitle": "Bot の提案、承認リクエスト、セッションの待機、未読返信、Today の ToDo がここにまとまります。",
   "inbox.empty.title": "対応が必要な項目はありません",

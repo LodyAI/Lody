@@ -1609,6 +1609,8 @@
   "inbox.collab.reviewDraft": "Revisar borrador",
   "inbox.detail.backToList": "Volver al Inbox",
   "inbox.detail.openSource": "Abrir",
+  "inbox.detail.loadFailed": "No se pudieron cargar los detalles en este momento.",
+  "inbox.detail.resolved": "Ya fue atendido o dejó de esperar tu respuesta.",
   "inbox.empty.filteredTitle": "Nada en esta vista",
   "inbox.empty.subtitle": "Las decisiones de Bot, aprobaciones, solicitudes de sesión, respuestas sin leer y tareas de Today aparecerán aquí.",
   "inbox.empty.title": "Nada requiere tu atención",

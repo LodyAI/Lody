@@ -1,6 +1,6 @@
 import { resolveProjectRepoLabel, type SessionMeta } from '@lody/shared';
 import { useRouter } from '@tanstack/react-router';
-import { useMemo } from 'react';
+import { lazy, Suspense, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -10,6 +10,12 @@ import type { InboxItem } from '../types';
 import { useWorkspaceBotSessionIndex } from './shared';
 
 const MAX_UNREAD_SESSION_NOTICES = 20;
+
+const LazyOffscreenSessionAttentionDetailView = lazy(() =>
+  import('./offscreen-session-attention-detail-view').then((m) => ({
+    default: m.OffscreenSessionAttentionDetailView,
+  }))
+);
 
 /**
  * Workspace-level Inbox source for ordinary (non-Bot) Sessions:
@@ -97,6 +103,21 @@ export function SessionInboxSource() {
           isCurrentContext: isViewingSession,
           suppressedFromPeek: isViewingSession,
           onOpen: openSession,
+          ...(!isFailed
+            ? {
+                renderDetail: ({ close }) => (
+                  <Suspense fallback={null}>
+                    <LazyOffscreenSessionAttentionDetailView
+                      session={session}
+                      onOpenSession={() => {
+                        close();
+                        openSession();
+                      }}
+                    />
+                  </Suspense>
+                ),
+              }
+            : {}),
         });
         continue;
       }
