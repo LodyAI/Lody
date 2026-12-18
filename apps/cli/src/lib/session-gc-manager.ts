@@ -59,10 +59,11 @@ import type {
  *   and they consequently report pressure on perfectly healthy machines.
  * - **Linux** keeps the byte thresholds. There the limits are real and hard — a cgroup
  *   `memory.max` overrun is an OOM kill — so refusing early is correct.
- * - **Windows** refuses only on COMMIT, and only once the commit limit can no longer move.
- *   Low available physical memory is not fatal on Windows (the Memory Manager trims working
- *   sets and pages out), and the commit limit itself grows with a system-managed page file, so
- *   neither raw number is grounds for failing a user's turn on its own.
+ * - **Windows** refuses only on COMMIT, only once the commit limit can no longer move, and only
+ *   below a fixed 200 MB floor. Low available physical memory is not fatal on Windows (the
+ *   Memory Manager trims working sets and pages out), and the commit limit itself grows with a
+ *   system-managed page file, so neither raw number is grounds for failing a user's turn on its
+ *   own. The percentage threshold above the floor only reclaims idle sessions.
  */
 
 export interface SessionGCConfig {
@@ -188,7 +189,10 @@ export interface MemoryPressureEvictionResult {
   cgroup?: CgroupMemoryState;
   hostAvailableBytes?: number;
   availableCommitBytes?: number;
+  /** Windows only; commit headroom below which idle sessions are reclaimed. */
   commitThresholdBytes?: number;
+  /** Windows only; commit headroom below which the turn is refused. */
+  commitRefusalFloorBytes?: number;
   commitLimitBytes?: number;
   committedBytes?: number;
   /** Windows only; what the page file can still add to the commit limit. */
@@ -207,6 +211,13 @@ function readEnvNumber(key: string, fallback: number): number {
 const GIB = 1024 * 1024 * 1024;
 const WINDOWS_COMMIT_THRESHOLD_FLOOR_BYTES = 512 * 1024 * 1024;
 const WINDOWS_COMMIT_THRESHOLD_CEILING_BYTES = 2 * GIB;
+/**
+ * Effective commit headroom below which a Windows turn is refused. Firefox's
+ * `browser.low_commit_space_threshold_mb` default (bug 1711610): its crash telemetry put most
+ * commit-exhaustion OOMs below 100-300 MB free. A percentage of RAM refused healthy 16 GB
+ * machines that had a fixed page file and most of a gigabyte of commit left.
+ */
+const WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES = 200 * 1024 * 1024;
 const DEFAULT_MAX_EVICTIONS_PER_CALL = 3;
 const DEFAULT_PRESSURE_RECHECK_ATTEMPTS = 2;
 const DEFAULT_PRESSURE_RECHECK_DELAY_MS = 500;
@@ -278,7 +289,10 @@ function getWindowsCommitThresholdBytes(memoryThresholdBytes: number): number {
 export interface MemoryPressureThresholds {
   platform: NodeJS.Platform;
   thresholdBytes: number;
+  /** Windows: commit headroom below which idle sessions are reclaimed. */
   commitThresholdBytes: number;
+  /** Windows: effective commit headroom below which a turn is refused. */
+  commitRefusalFloorBytes: number;
   /**
    * `memory.pressure` "some avg10" at or above which the cgroup counts as genuinely stalled.
    * 10 means ~10% of the last ten seconds was spent waiting on reclaim.
@@ -293,7 +307,9 @@ export interface MemoryPressureThresholds {
 
 /**
  * Windows: reclaim on either byte term, but refuse ONLY when commit is exhausted and the commit
- * limit itself has nowhere left to go.
+ * limit itself has nowhere left to go. "Exhausted" is the fixed `commitRefusalFloorBytes`, not the
+ * reclaim threshold: like Firefox and Chromium, pressure above the floor sheds idle work and never
+ * blocks the user's action.
  *
  * `CommitLimit - CommitCharge` is not headroom on this platform. With the default system-managed
  * page file the limit grows on demand, so a healthy machine sits permanently a few hundred MB
@@ -312,7 +328,7 @@ function evaluateWindowsMemoryPressure(
     snapshot.availableCommitBytes < thresholds.commitThresholdBytes;
   const commitExhausted =
     snapshot.effectiveAvailableCommitBytes !== undefined &&
-    snapshot.effectiveAvailableCommitBytes < thresholds.commitThresholdBytes;
+    snapshot.effectiveAvailableCommitBytes < thresholds.commitRefusalFloorBytes;
 
   if (commitExhausted) {
     return { evict: true, block: true, reason: physicalLow ? 'physical_and_commit' : 'commit' };
@@ -575,6 +591,7 @@ export class SessionGCManager {
       platform: this.platform,
       thresholdBytes,
       commitThresholdBytes,
+      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
       psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
       cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
     };
@@ -608,6 +625,7 @@ export class SessionGCManager {
       platform: this.platform,
       thresholdBytes,
       commitThresholdBytes,
+      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
       psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
       cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
     };
@@ -763,6 +781,7 @@ export class SessionGCManager {
         ? {
             availableCommitBytes: snapshot.availableCommitBytes,
             commitThresholdBytes,
+            commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
             commitLimitBytes: snapshot.commitLimitBytes,
             committedBytes: snapshot.committedBytes,
             // Both stay absent when page file growth could not be determined.
@@ -816,7 +835,8 @@ export class SessionGCManager {
     const commitText =
       snapshot.availableCommitBytes !== undefined
         ? `, commit headroom ${mb(snapshot.availableCommitBytes)}MB + ${growthText} ` +
-          `(threshold: ${mb(commitThresholdBytes)}MB)`
+          `(reclaim threshold: ${mb(commitThresholdBytes)}MB, refusal floor: ` +
+          `${mb(WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES)}MB)`
         : '';
     return (
       `${Math.round(snapshot.availableMemoryBytes / 1024 / 1024)}MB available ` +
