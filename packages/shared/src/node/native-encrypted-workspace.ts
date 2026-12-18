@@ -780,7 +780,11 @@ export async function attachNativeEncryptedWorkspace(
     }
     if (remoteConfigured) {
       const myLiveEpoch = liveRoomEpoch;
-      void holdLiveRooms(myLiveEpoch).catch(() => {});
+      await holdLiveRooms(myLiveEpoch).catch(() => {});
+      if (!closed && (isEffectivelyHalted() || myEpoch !== syncEpoch)) {
+        await applyHalt(false, isEffectivelyHalted());
+        return;
+      }
     }
   };
   const stopServing = () => {
