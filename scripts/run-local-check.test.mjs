@@ -18,6 +18,7 @@ import {
   GENERATED_FILES,
 } from '../site-docs/scripts/prepare-typecheck.mjs';
 import { runTypechecks as runElectronTypechecks } from '../apps/electron/scripts/run-typecheck.mjs';
+import { runTsgoConfigs } from './run-tsgo-parallel.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prepareAdapters, ADAPTERS } from './prepare-acp-adapters.mjs';
@@ -671,6 +672,27 @@ test('Electron typecheck joins both configurations before reporting failure', as
   assert.deepEqual(seen, ['tsconfig.node.json', 'tsconfig.web.json']);
   release(true);
   assert.equal(await result, false);
+});
+
+test('runTsgoConfigs runs tsconfig passes in parallel and settles all before reporting failure', async () => {
+  let releaseFirst;
+  const held = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const started = [];
+  const pending = runTsgoConfigs(['tsconfig.a.json', 'tsconfig.b.json'], {
+    run: async (config) => {
+      started.push(config);
+      return config === 'tsconfig.a.json' ? held : false;
+    },
+  });
+  assert.deepEqual(started, ['tsconfig.a.json', 'tsconfig.b.json']);
+  releaseFirst(true);
+  assert.equal(await pending, false);
+  assert.equal(
+    await runTsgoConfigs(['tsconfig.a.json', 'tsconfig.b.json'], { run: async () => true }),
+    true
+  );
 });
 
 test('resolvePnpmInvocation prefers npm_execpath, then pnpm on PATH, then corepack', () => {
