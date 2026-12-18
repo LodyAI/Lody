@@ -105,16 +105,31 @@ export function internalPolicy({ rule, event }: Delivery): AutomationContinuatio
         typeof event.data.turnId !== 'string'
       )
         return [];
+      // Prefer the agent-reported cache deadline (Sorbet usage metadata) over
+      // the operator-estimated TTL: the estimate can be wrong about both the
+      // provider TTL and when the cache last refreshed. The deadline anchors
+      // both the schedule and the admission guard to the same clock, so the
+      // compaction either lands before expiry or is dropped as expired.
+      const promptCache = event.data.promptCache;
+      const reportedExpiresAt =
+        promptCache !== null &&
+        typeof promptCache === 'object' &&
+        !Array.isArray(promptCache) &&
+        typeof (promptCache as { expiresAtUnixMs?: unknown }).expiresAtUnixMs === 'number' &&
+        Number.isFinite((promptCache as { expiresAtUnixMs: number }).expiresAtUnixMs)
+          ? (promptCache as { expiresAtUnixMs: number }).expiresAtUnixMs
+          : undefined;
+      const expiresAt = reportedExpiresAt ?? event.observedAt + cacheTtlMs;
       return [
         {
           key: event.id,
-          notBefore: event.observedAt + cacheTtlMs - leadTimeMs,
+          notBefore: expiresAt - leadTimeMs,
           action: {
             kind: 'session.compact',
             parameters: {
               sessionId,
               idleTurnId: event.data.turnId,
-              expiresAt: event.observedAt + cacheTtlMs,
+              expiresAt,
             },
           },
         },

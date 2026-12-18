@@ -58,6 +58,7 @@ export async function observeSessionTurnLegacy(
       released: fact.released,
       finalized: fact.finalized,
       ...(fact.context ? { context: fact.context } : {}),
+      ...(fact.promptCache ? { promptCache: fact.promptCache } : {}),
     },
     provenance: 'callback',
     completeness: 'observed',
