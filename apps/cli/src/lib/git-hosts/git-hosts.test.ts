@@ -7,6 +7,7 @@ import {
   classifyGitLabCiStatus,
   classifyGitLabMergeability,
   parseGraphQlMrNode,
+  parseResetOrRetryAfterMs,
   parseRestMrItem,
 } from './gitlab-protocol';
 import { GitLabTransport } from './gitlab-transport';
@@ -156,16 +157,21 @@ hosts:
 
 describe('GitLabTransport batching, fallback, and disposal', () => {
   it('batches status and branch discovery via GraphQL and parses rate limit headers', async () => {
-    const requests: Array<{ url: string; body: string }> = [];
+    const requests: Array<{ url: string; body: string; auth: string | null }> = [];
     const transport = track(
       new GitLabTransport({
         nowMs: () => 1_700_000_000_000,
         fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-          requests.push({ url: String(url), body: String(init?.body ?? '') });
+          requests.push({
+            url: String(url),
+            body: String(init?.body ?? ''),
+            auth: new Headers(init?.headers).get('Authorization'),
+          });
           return new Response(
             JSON.stringify({
               data: {
                 project: {
+                  id: 'gid://gitlab/Project/77',
                   fullPath: 'org/sub/app',
                   statusMrs: {
                     nodes: [
@@ -184,7 +190,7 @@ describe('GitLabTransport batching, fallback, and disposal', () => {
                       },
                     ],
                   },
-                  dOpen0: {
+                  dOpen: {
                     nodes: [
                       {
                         iid: '15',
@@ -201,8 +207,8 @@ describe('GitLabTransport batching, fallback, and disposal', () => {
                       },
                     ],
                   },
-                  dMerged0: { nodes: [] },
-                  dClosed0: { nodes: [] },
+                  dMerged: { nodes: [] },
+                  dClosed: { nodes: [] },
                 },
               },
             }),
@@ -230,6 +236,7 @@ describe('GitLabTransport batching, fallback, and disposal', () => {
 
     expect(requests).toHaveLength(1);
     expect(requests[0]!.url).toBe('https://git.corp.com/gitlab/api/graphql');
+    expect(requests[0]!.auth).toBe('Bearer glpat-test');
     expect(outcome.kind).toBe('success');
     if (outcome.kind === 'success') {
       expect(outcome.batch.pullRequests).toEqual([
@@ -973,5 +980,462 @@ Host corp-gl
         queuedForMerge: true,
       });
     }
+  });
+
+  it('handles locked MRs, GraphQL enum drift, merged-results pipelines, stale branch SHAs, and Retry-After', () => {
+    // `locked` state maps to open + queuedForMerge (mid-merge commit transaction).
+    expect(
+      parseGraphQlMrNode({
+        iid: '21',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/21',
+        state: 'locked',
+        draft: false,
+        sourceBranch: 'feat/locked',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'aaa111',
+        conflicts: false,
+        detailedMergeStatus: 'mergeable',
+      })
+    ).toMatchObject({ number: 21, status: 'open', queuedForMerge: true });
+
+    // `commits_status` with `hasConflicts: true` must classify as blocked, not conflicts.
+    expect(
+      classifyGitLabMergeability({
+        detailedMergeStatus: 'commits_status',
+        hasConflicts: true,
+      })
+    ).toEqual({ mergeable: false, mergeableState: 'blocked', compactState: 'b' });
+
+    // GraphQL enum names and transient `approvals_syncing`.
+    for (const blocked of [
+      'JIRA_ASSOCIATION',
+      'SECURITY_POLICIES_VIOLATIONS',
+      'TITLE_NOT_MATCHING',
+      'security_policy_pipeline_check',
+      'missing_linked_work_item',
+    ]) {
+      expect(classifyGitLabMergeability({ detailedMergeStatus: blocked }).compactState).toBe('b');
+    }
+    expect(classifyGitLabMergeability({ detailedMergeStatus: 'approvals_syncing' })).toEqual({
+      mergeable: null,
+      mergeableState: 'unknown',
+      compactState: null,
+    });
+
+    // CI edge states: canceling, waiting_for_callback, manual(allowFailure), canceled.
+    expect(classifyGitLabCiStatus('canceling')?.compactState).toBe('p');
+    expect(classifyGitLabCiStatus('waiting_for_callback')?.compactState).toBe('p');
+    expect(classifyGitLabCiStatus('canceled')).toEqual({
+      status: 'completed',
+      conclusion: 'cancelled',
+      compactState: null,
+    });
+    expect(classifyGitLabCiStatus('manual', true)).toEqual({
+      status: 'completed',
+      conclusion: 'neutral',
+      compactState: null,
+    });
+
+    // Blocking manual pipeline sets mergeState='b' to prevent unreported-CI auto-merge.
+    expect(
+      parseGraphQlMrNode({
+        iid: '22',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/22',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/manual',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'abc',
+        conflicts: false,
+        detailedMergeStatus: 'mergeable',
+        headPipeline: { status: 'MANUAL', sha: 'abc' },
+      })
+    ).toMatchObject({ ciState: null, mergeState: 'b' });
+
+    // Merged-results synthetic SHA is NOT discarded as stale; ordinary branch pipeline stale SHA IS discarded.
+    expect(
+      parseGraphQlMrNode({
+        iid: '23',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/23',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/mrp',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'branch-head-sha',
+        conflicts: false,
+        detailedMergeStatus: 'mergeable',
+        headPipeline: {
+          status: 'SUCCESS',
+          sha: 'synthetic-merge-commit-sha',
+          ref: 'refs/merge-requests/23/merge',
+          mergeRequestEventType: 'MERGED_RESULT',
+        },
+      })?.ciState
+    ).toBe('s');
+    expect(
+      parseGraphQlMrNode({
+        iid: '24',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/24',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/stale',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'new-head-sha',
+        conflicts: false,
+        detailedMergeStatus: 'mergeable',
+        headPipeline: {
+          status: 'SUCCESS',
+          sha: 'old-head-sha',
+          ref: 'feat/stale',
+        },
+      })?.ciState
+    ).toBeNull();
+
+    // `autoMergeEnabled` with failed CI or conflicts must NOT report `queuedForMerge`;
+    // `autoMergeStrategy: 'merge_train'` reports `queuedForMerge`.
+    expect(
+      parseGraphQlMrNode({
+        iid: '25',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/25',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/failed-mwps',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'aaa',
+        conflicts: false,
+        autoMergeEnabled: true,
+        detailedMergeStatus: 'ci_must_pass',
+        headPipeline: { status: 'FAILED', sha: 'aaa' },
+      })?.queuedForMerge
+    ).toBeUndefined();
+    expect(
+      parseGraphQlMrNode({
+        iid: '26',
+        webUrl: 'https://gitlab.com/org/app/-/merge_requests/26',
+        state: 'opened',
+        draft: false,
+        sourceBranch: 'feat/train',
+        updatedAt: '2026-01-01T00:00:00Z',
+        diffHeadSha: 'bbb',
+        conflicts: false,
+        autoMergeEnabled: true,
+        autoMergeStrategy: 'merge_train',
+        detailedMergeStatus: 'ci_still_running',
+        headPipeline: { status: 'RUNNING', sha: 'synthetic', ref: 'refs/merge-requests/26/train' },
+      })?.queuedForMerge
+    ).toBe(true);
+
+    // `Retry-After` takes precedence over `RateLimit-Reset` to resist clock skew.
+    const now = 1_700_000_000_000;
+    const headers = new Headers({
+      'retry-after': '45',
+      'ratelimit-reset': '1700000999',
+    });
+    expect(parseResetOrRetryAfterMs(headers, now)).toBe(now + 45_000);
+  });
+
+  it('strips unsupported optional GraphQL fields, splits on complexity errors, caches numeric project IDs, and bounds unchecked rechecks', async () => {
+    let now = 1_700_000_000_000;
+    const graphqlQueries: string[] = [];
+    const restUrls: string[] = [];
+    let complexityTriggered = false;
+
+    const transport = track(
+      new GitLabTransport({
+        nowMs: () => now,
+        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+          const href = String(url);
+          if (href.endsWith('/api/graphql')) {
+            const payload = JSON.parse(String(init?.body ?? '{}')) as {
+              query: string;
+              variables: { statusIids?: string[]; discoveryBranches?: string[] };
+            };
+            graphqlQueries.push(payload.query);
+            // First query rejects optional `autoMergeStrategy` field (older self-hosted GitLab).
+            if (payload.query.includes('autoMergeStrategy')) {
+              return new Response(
+                JSON.stringify({
+                  errors: [
+                    { message: "Field 'autoMergeStrategy' doesn't exist on type 'MergeRequest'" },
+                  ],
+                }),
+                { status: 200 }
+              );
+            }
+            // Second query triggers complexity overflow when both status & discovery are combined.
+            if (
+              !complexityTriggered &&
+              payload.variables.statusIids?.length &&
+              payload.variables.discoveryBranches?.length
+            ) {
+              complexityTriggered = true;
+              return new Response(
+                JSON.stringify({
+                  errors: [
+                    { message: 'Query has complexity of 280, which exceeds max complexity of 250' },
+                  ],
+                }),
+                { status: 200 }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                data: {
+                  project: {
+                    id: 'gid://gitlab/Project/909',
+                    fullPath: 'org/nested/app',
+                    ...(payload.variables.statusIids?.length
+                      ? {
+                          statusMrs: {
+                            nodes: [
+                              {
+                                iid: '31',
+                                webUrl:
+                                  'https://git.corp.internal/org/nested/app/-/merge_requests/31',
+                                state: 'opened',
+                                draft: false,
+                                sourceBranch: 'feat/unchecked',
+                                updatedAt: '2026-01-01T00:00:00Z',
+                                diffHeadSha: 'sha-31',
+                                conflicts: false,
+                                mergeStatus: 'unchecked',
+                                detailedMergeStatus: 'unchecked',
+                                headPipeline: { status: 'SUCCESS', sha: 'sha-31' },
+                              },
+                            ],
+                          },
+                        }
+                      : {}),
+                    ...(payload.variables.discoveryBranches?.length
+                      ? {
+                          dOpen: { nodes: [] },
+                          dMerged: { nodes: [] },
+                          dClosed: { nodes: [] },
+                        }
+                      : {}),
+                  },
+                },
+              }),
+              {
+                status: 200,
+                headers: { 'ratelimit-limit': '2000', 'ratelimit-remaining': '1990' },
+              }
+            );
+          }
+          restUrls.push(href);
+          return new Response(
+            JSON.stringify({
+              iid: 31,
+              web_url: 'https://git.corp.internal/org/nested/app/-/merge_requests/31',
+              state: 'opened',
+              draft: false,
+              source_branch: 'feat/unchecked',
+              updated_at: '2026-01-01T00:00:01Z',
+              sha: 'sha-31',
+              has_conflicts: false,
+              detailed_merge_status: 'mergeable',
+              head_pipeline: { status: 'success', sha: 'sha-31' },
+            }),
+            { status: 200 }
+          );
+        }) as typeof fetch,
+      })
+    );
+
+    const instance = { id: 'gitlab:git.corp.internal', baseUrl: 'https://git.corp.internal' };
+    const outcome = await transport.executeBatch({
+      instance,
+      repoPath: 'org/nested/app',
+      token: 'glpat-test',
+      statusIids: [31],
+      discoveryBranches: ['feat/other'],
+    });
+
+    expect(outcome.kind).toBe('success');
+    // Stripped optional field + split on complexity + cached numeric project ID for nudge.
+    expect(graphqlQueries).toHaveLength(4);
+    expect(graphqlQueries[1]).not.toContain('autoMergeStrategy');
+    expect(restUrls).toEqual([
+      'https://git.corp.internal/api/v4/projects/909/merge_requests/31?with_merge_status_recheck=true',
+    ]);
+    expect(transport.resolveProjectApiBase(instance, 'org/nested/app')).toBe(
+      'https://git.corp.internal/api/v4/projects/909'
+    );
+    if (outcome.kind === 'success') {
+      expect(outcome.batch.pullRequests[0]?.pr).toMatchObject({
+        number: 31,
+        mergeState: 'c',
+      });
+    }
+
+    // Immediate second poll within cooldown must NOT fire another recheck nudge.
+    now += 30_000;
+    await transport.executeBatch({
+      instance,
+      repoPath: 'org/nested/app',
+      token: 'glpat-test',
+      statusIids: [31],
+      discoveryBranches: [],
+    });
+    expect(restUrls).toHaveLength(1);
+  });
+
+  it('handles Fork MR branch checks/deletes, Merge Train 405 auto_merge retry, external commit statuses, and 403 insufficient_scope', async () => {
+    const requests: Array<{ method: string; url: string; body?: unknown }> = [];
+    let mergeAttempts = 0;
+
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ method, url: href, body });
+
+      if (href.endsWith('/api/v4/version')) {
+        return new Response(JSON.stringify({ version: '17.6.0' }), { status: 200 });
+      }
+      if (href.endsWith('/api/v4/user')) {
+        const auth = new Headers(init?.headers).get('Authorization');
+        if (auth === 'Bearer bad-scope-token') {
+          return new Response(JSON.stringify({ error: 'insufficient_scope' }), {
+            status: 403,
+            headers: { 'www-authenticate': 'Bearer error="insufficient_scope"' },
+          });
+        }
+        return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
+      }
+      if (href.endsWith('/merge_requests/9')) {
+        return new Response(
+          JSON.stringify({
+            id: 900,
+            iid: 9,
+            title: 'Fork MR',
+            state: 'merged',
+            source_branch: 'feat/from-fork',
+            target_branch: 'main',
+            source_project_id: 777,
+            target_project_id: 100,
+            diff_refs: { base_sha: 'b0', head_sha: 'h9' },
+            head_pipeline: { id: 55, status: 'failed' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/pipelines/55/jobs')) {
+        return new Response(JSON.stringify([{ id: 1, name: 'unit', status: 'success' }]), {
+          status: 200,
+        });
+      }
+      if (href.includes('/repository/commits/h9/statuses')) {
+        return new Response(
+          JSON.stringify([
+            { id: 1, name: 'unit', status: 'success' }, // duplicate of native job
+            { id: 200, name: 'jenkins/e2e', status: 'failed', target_url: 'https://ci.corp/200' },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/api/v4/projects/777/repository/branches/feat%2Ffrom-fork')) {
+        return new Response(method === 'DELETE' ? null : '{}', {
+          status: method === 'DELETE' ? 204 : 200,
+        });
+      }
+      if (href.endsWith('/merge_requests/9/merge') && method === 'PUT') {
+        mergeAttempts += 1;
+        if (mergeAttempts === 1) {
+          return new Response(JSON.stringify({ message: 'Method Not Allowed' }), { status: 405 });
+        }
+        return new Response(JSON.stringify({ iid: 9, state: 'opened', auto_merge_enabled: true }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        store: { readGlabConfigText: () => null, env: {} },
+        transport: { fetchImpl },
+      })
+    );
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal',
+      token: 'glpat-ok',
+    });
+
+    // Insufficient scope 403 maps to unauthenticated with scope guidance.
+    const badScope = await handleMachineGitHostControl(
+      {
+        action: 'test',
+        input: { kind: 'gitlab', baseUrl: 'https://git.corp.internal', token: 'bad-scope-token' },
+      },
+      service
+    );
+    expect(badScope.ok).toBe(true);
+    if (badScope.ok) {
+      expect(badScope.testResult?.status).toBe('unauthenticated');
+      expect(badScope.testResult?.error).toContain('scopes');
+    }
+
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal',
+      repoPath: 'org/app',
+    };
+
+    // Fork MR details check branch existence on source_project_id (777) and surface external CI checks.
+    const details = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 9 },
+      service
+    );
+    expect(details.ok).toBe(true);
+    if (details.ok) {
+      expect(details.mrDetails?.branchExists).toBe(true);
+      expect(details.mrDetails?.checkRuns.runs.map((r) => r.name)).toEqual(['unit', 'jenkins/e2e']);
+      expect(details.mrDetails?.checkRuns.conclusion).toBe('failure');
+    }
+
+    // Fork MR delete-branch targets source_project_id (777), never target repo.
+    const deleted = await handleMachineGitHostControl(
+      {
+        action: 'mr-action',
+        remoteRepo,
+        mrNumber: 9,
+        mrAction: { kind: 'delete-branch', branch: 'feat/from-fork' },
+      },
+      service
+    );
+    expect(deleted.ok).toBe(true);
+    expect(
+      requests.some(
+        (r) =>
+          r.method === 'DELETE' &&
+          r.url ===
+            'https://git.corp.internal/api/v4/projects/777/repository/branches/feat%2Ffrom-fork'
+      )
+    ).toBe(true);
+
+    // Merge Train 405 triggers automatic `auto_merge: true` retry and reports `merged: false`.
+    const merged = await handleMachineGitHostControl(
+      {
+        action: 'mr-action',
+        remoteRepo,
+        mrNumber: 9,
+        mrAction: { kind: 'merge', method: 'merge' },
+      },
+      service
+    );
+    expect(merged.ok).toBe(true);
+    if (merged.ok) {
+      expect(merged.mrAction?.merged).toBe(false);
+    }
+    const mergeCalls = requests.filter((r) => r.url.endsWith('/merge_requests/9/merge'));
+    expect(mergeCalls).toHaveLength(2);
+    expect(mergeCalls[0]?.body).toEqual({});
+    expect(mergeCalls[1]?.body).toEqual({
+      auto_merge: true,
+      merge_when_pipeline_succeeds: true,
+    });
   });
 });

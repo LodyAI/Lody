@@ -25,15 +25,12 @@ import {
   classifyGitLabMergeability,
   type GitLabInstanceConfig,
 } from './gitlab-protocol';
-import {
-  buildGitLabProjectApiBase,
-  GitLabHttpError,
-  type GitLabTransport,
-} from './gitlab-transport';
+import { GitLabHttpError, type GitLabTransport } from './gitlab-transport';
 
 const MAX_FILE_PATCH_BYTES = 256 * 1024;
 const MAX_CHANGES_TOTAL_BYTES = 1_500_000;
 const MAX_RAW_FILE_BYTES = 512 * 1024;
+const MAX_PIPELINE_JOB_PAGES = 5;
 const DRAFT_PREFIX_RE = /^(?:draft:\s*|wip:\s*|\[draft\]\s*|\(draft\)\s*|\[wip\]\s*)+/i;
 
 type ApiAuth = {
@@ -69,16 +66,69 @@ function mapJobToCheckRun(raw: unknown): GitHubCheckRun | null {
     status: 'completed' as const,
     conclusion: 'neutral' as const,
   };
+  const downstream =
+    j.downstream_pipeline && typeof j.downstream_pipeline === 'object'
+      ? (j.downstream_pipeline as Record<string, unknown>)
+      : null;
+  const htmlUrl =
+    (typeof j.web_url === 'string' && j.web_url) ||
+    (typeof downstream?.web_url === 'string' && downstream.web_url) ||
+    null;
   return {
     id,
     name,
     status: classified.status,
     conclusion: classified.conclusion,
-    htmlUrl: typeof j.web_url === 'string' ? j.web_url : null,
+    htmlUrl,
     startedAt: typeof j.started_at === 'string' ? j.started_at : null,
     completedAt: typeof j.finished_at === 'string' ? j.finished_at : null,
     appName: typeof j.stage === 'string' && j.stage.trim() ? j.stage.trim() : null,
   };
+}
+
+function mapCommitStatusToCheckRun(raw: unknown): GitHubCheckRun | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Record<string, unknown>;
+  const id = typeof s.id === 'number' ? s.id : Number(s.id);
+  const name = typeof s.name === 'string' ? s.name : '';
+  if (!Number.isFinite(id) || !name) return null;
+  const rawStatus = typeof s.status === 'string' ? s.status : '';
+  const allowFailure = s.allow_failure === true;
+  const classified = classifyGitLabCiStatus(rawStatus, allowFailure) ?? {
+    status: 'completed' as const,
+    conclusion: 'neutral' as const,
+  };
+  return {
+    id,
+    name,
+    status: classified.status,
+    conclusion: classified.conclusion,
+    htmlUrl: typeof s.target_url === 'string' && s.target_url ? s.target_url : null,
+    startedAt: typeof s.started_at === 'string' ? s.started_at : null,
+    completedAt: typeof s.finished_at === 'string' ? s.finished_at : null,
+    appName:
+      typeof s.description === 'string' && s.description.trim() ? s.description.trim() : null,
+  };
+}
+
+function resolvePositiveProjectId(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return raw;
+  return null;
+}
+
+function resolveSourceProjectApiBase(
+  instance: Pick<GitLabInstanceConfig, 'baseUrl'>,
+  defaultBase: string,
+  rawSourceProjectId: unknown,
+  rawTargetProjectId?: unknown
+): string | null {
+  // Explicit `null` means the source fork project was deleted.
+  if (rawSourceProjectId === null) return null;
+  const sourceId = resolvePositiveProjectId(rawSourceProjectId);
+  if (sourceId === null) return defaultBase;
+  const targetId = resolvePositiveProjectId(rawTargetProjectId);
+  if (targetId !== null && sourceId === targetId) return defaultBase;
+  return `${instance.baseUrl}/api/v4/projects/${sourceId}`;
 }
 
 async function optionalRestJson<T>(
@@ -113,7 +163,7 @@ function summarizeCheckRuns(
   }
   const hasInProgress = runs.some((r) => r.status === 'in_progress');
   const hasQueued = runs.some((r) => r.status === 'queued');
-  const status: GitHubCheckRunsSummary['status'] = hasInProgress
+  let status: GitHubCheckRunsSummary['status'] = hasInProgress
     ? 'in_progress'
     : hasQueued
       ? 'queued'
@@ -125,7 +175,7 @@ function summarizeCheckRuns(
   const hasFailure = pool.some((r) => r.conclusion === 'failure' || r.conclusion === 'timed_out');
   const hasActionRequired = pool.some((r) => r.conclusion === 'action_required');
   const hasCancelled = pool.some((r) => r.conclusion === 'cancelled');
-  const conclusion: GitHubCheckRunConclusion =
+  let conclusion: GitHubCheckRunConclusion =
     status !== 'completed'
       ? null
       : hasFailure
@@ -135,6 +185,25 @@ function summarizeCheckRuns(
           : hasCancelled
             ? 'cancelled'
             : 'success';
+
+  // Reconcile against authoritative pipeline status so truncated job pages or
+  // failing child/downstream pipelines never falsely summarize as `success`.
+  const pipelineClass = classifyGitLabCiStatus(fallbackPipelineStatus);
+  if (pipelineClass) {
+    if (
+      status === 'completed' &&
+      (pipelineClass.status === 'in_progress' || pipelineClass.status === 'queued')
+    ) {
+      status = pipelineClass.status;
+      conclusion = null;
+    } else if (
+      status === 'completed' &&
+      conclusion === 'success' &&
+      (pipelineClass.conclusion === 'failure' || pipelineClass.conclusion === 'action_required')
+    ) {
+      conclusion = pipelineClass.conclusion;
+    }
+  }
   return { status, conclusion, total: runs.length, runs };
 }
 
@@ -289,7 +358,7 @@ export async function fetchGitLabMrDetails(
   transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; mrNumber: number }
 ): Promise<GitHostMrDetailsPayload> {
-  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
+  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
 
   const [mrRes, discussionsRes, approvalsRes, commitsRes] = await Promise.all([
@@ -321,38 +390,82 @@ export async function fetchGitLabMrDetails(
       : null;
 
   const headRef = typeof mr.source_branch === 'string' ? mr.source_branch : '';
+  const commitSha =
+    (typeof diffRefs?.head_sha === 'string' && diffRefs.head_sha) ||
+    (typeof mr.sha === 'string' && mr.sha) ||
+    '';
   const [checkRuns, branchExists] = await Promise.all([
     (async (): Promise<GitHubCheckRunsSummary> => {
       const fallbackStatus = typeof headPipeline?.status === 'string' ? headPipeline.status : null;
-      if (!headPipelineId) return summarizeCheckRuns([], fallbackStatus);
-      const [jobsRes, bridgesRes] = await Promise.all([
-        optionalRestJson<unknown[]>(
-          transport,
-          args,
-          `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`,
-          []
-        ),
-        optionalRestJson<unknown[]>(
-          transport,
-          args,
-          `${base}/pipelines/${encodeURIComponent(headPipelineId)}/bridges?per_page=50`,
-          []
-        ),
+      const [jobsAndBridges, externalStatusesRes] = await Promise.all([
+        (async (): Promise<GitHubCheckRun[]> => {
+          if (!headPipelineId) return [];
+          const fetchAllJobs = async (): Promise<unknown[]> => {
+            const allJobs: unknown[] = [];
+            let page: number | undefined = 1;
+            for (
+              let fetched = 0;
+              page !== undefined && fetched < MAX_PIPELINE_JOB_PAGES;
+              fetched++
+            ) {
+              const pageUrl =
+                page === 1
+                  ? `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`
+                  : `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100&page=${page}`;
+              const res = await optionalRestJson<unknown[]>(transport, args, pageUrl, []);
+              if (Array.isArray(res.data)) allJobs.push(...res.data);
+              page = parseNextPageHeader(res.headers, page);
+            }
+            return allJobs;
+          };
+          const [rawJobs, bridgesRes] = await Promise.all([
+            fetchAllJobs(),
+            optionalRestJson<unknown[]>(
+              transport,
+              args,
+              `${base}/pipelines/${encodeURIComponent(headPipelineId)}/bridges?per_page=50`,
+              []
+            ),
+          ]);
+          return [...rawJobs, ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : [])]
+            .map(mapJobToCheckRun)
+            .filter((r): r is GitHubCheckRun => r !== null);
+        })(),
+        commitSha
+          ? optionalRestJson<unknown[]>(
+              transport,
+              args,
+              `${base}/repository/commits/${encodeURIComponent(commitSha)}/statuses?per_page=100`,
+              []
+            )
+          : Promise.resolve({ data: [] as unknown[], headers: new Headers(), status: 200 }),
       ]);
-      const runs = [
-        ...(Array.isArray(jobsRes.data) ? jobsRes.data : []),
-        ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : []),
-      ]
-        .map(mapJobToCheckRun)
-        .filter((r): r is GitHubCheckRun => r !== null);
-      return summarizeCheckRuns(runs, fallbackStatus);
+      const seenIds = new Set(jobsAndBridges.map((r) => r.id));
+      const seenNames = new Set(jobsAndBridges.map((r) => r.name.toLowerCase()));
+      const externalRuns = (Array.isArray(externalStatusesRes.data) ? externalStatusesRes.data : [])
+        .map(mapCommitStatusToCheckRun)
+        .filter((r): r is GitHubCheckRun => {
+          if (!r) return false;
+          if (seenIds.has(r.id) || seenNames.has(r.name.toLowerCase())) return false;
+          seenIds.add(r.id);
+          seenNames.add(r.name.toLowerCase());
+          return true;
+        });
+      return summarizeCheckRuns([...jobsAndBridges, ...externalRuns], fallbackStatus);
     })(),
     (async (): Promise<boolean | null> => {
       if (!merged || !headRef) return null;
+      const sourceBase = resolveSourceProjectApiBase(
+        args.instance,
+        base,
+        mr.source_project_id,
+        mr.target_project_id
+      );
+      if (!sourceBase) return false;
       try {
         const res = await transport.restRaw(
           args,
-          `${base}/repository/branches/${encodeURIComponent(headRef)}`
+          `${sourceBase}/repository/branches/${encodeURIComponent(headRef)}`
         );
         if (res.status === 200) return true;
         if (res.status === 404) return false;
@@ -394,7 +507,7 @@ export async function fetchGitLabMrDetails(
     nodeId: String(mr.id ?? args.mrNumber),
     title: typeof mr.title === 'string' ? mr.title : `!${args.mrNumber}`,
     body: typeof mr.description === 'string' ? mr.description : '',
-    state: rawState === 'opened' ? 'open' : 'closed',
+    state: rawState === 'opened' || rawState === 'locked' ? 'open' : 'closed',
     merged,
     draft,
     htmlUrl: mrUrl,
@@ -468,7 +581,7 @@ export async function fetchGitLabMrChanges(
     selection?: GitHostMrCommitSelection;
   }
 ): Promise<GitHostMrChangesPayload> {
-  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
+  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
 
   const [mrRes, commitsRes] = await Promise.all([
@@ -608,7 +721,7 @@ export async function fetchGitLabFilePair(
     status: GitHubPullRequestFile['status'];
   }
 ): Promise<GitHostMrFileContentPayload> {
-  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
+  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
   const oldPath = args.previousPath ?? args.path;
   const [oldRes, newRes] = await Promise.all([
     args.status === 'added'
@@ -627,7 +740,7 @@ export async function performGitLabMrAction(
   transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; mrNumber: number; mrAction: GitHostMrActionInput }
 ): Promise<GitHostMrActionResult> {
-  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
+  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
   const action = args.mrAction;
 
@@ -668,20 +781,50 @@ export async function performGitLabMrAction(
         await transport.restJson(args, `${mrBase}/rebase`, { method: 'PUT' });
         return { ok: true, merged: false, message: 'Rebase scheduled on GitLab.' };
       }
-      const { data } = await transport.restJson<Record<string, unknown>>(args, `${mrBase}/merge`, {
-        method: 'PUT',
-        jsonBody: {
-          squash: action.method === 'squash',
-          ...(action.sha ? { sha: action.sha } : {}),
-        },
-      });
+      const mergeBody: Record<string, unknown> = {
+        ...(action.method === 'squash' ? { squash: true } : {}),
+        ...(action.sha ? { sha: action.sha } : {}),
+      };
+      let data: Record<string, unknown> | undefined;
+      try {
+        const res = await transport.restJson<Record<string, unknown>>(args, `${mrBase}/merge`, {
+          method: 'PUT',
+          jsonBody: mergeBody,
+        });
+        data = res.data;
+      } catch (error) {
+        // GitLab returns 405 when a Merge Train or auto-merge strategy is required instead of immediate merge.
+        if (!(error instanceof GitLabHttpError) || error.status !== 405) {
+          throw error;
+        }
+        const retryRes = await transport.restJson<Record<string, unknown>>(
+          args,
+          `${mrBase}/merge`,
+          {
+            method: 'PUT',
+            jsonBody: {
+              ...mergeBody,
+              auto_merge: true,
+              merge_when_pipeline_succeeds: true,
+            },
+          }
+        );
+        data = retryRes.data;
+      }
+      const rawState = typeof data?.state === 'string' ? data.state.toLowerCase() : '';
+      const isMerged = rawState ? rawState === 'merged' : true;
       const mergeSha =
         typeof data?.merge_commit_sha === 'string'
           ? data.merge_commit_sha
           : typeof data?.squash_commit_sha === 'string'
             ? data.squash_commit_sha
             : undefined;
-      return { ok: true, merged: true, ...(mergeSha ? { sha: mergeSha } : {}) };
+      return {
+        ok: true,
+        merged: isMerged,
+        ...(mergeSha ? { sha: mergeSha } : {}),
+        ...(!isMerged ? { message: 'Merge queued on GitLab (auto-merge / merge train).' } : {}),
+      };
     }
     case 'set-state': {
       await transport.restJson(args, mrBase, {
@@ -701,9 +844,19 @@ export async function performGitLabMrAction(
       return { ok: true };
     }
     case 'delete-branch': {
+      const mrRes = await transport.restJson<Record<string, unknown>>(args, mrBase);
+      const sourceBase = resolveSourceProjectApiBase(
+        args.instance,
+        base,
+        mrRes.data?.source_project_id,
+        mrRes.data?.target_project_id
+      );
+      if (!sourceBase) {
+        throw new Error('Source fork project for this merge request no longer exists.');
+      }
       await transport.restJson(
         args,
-        `${base}/repository/branches/${encodeURIComponent(action.branch)}`,
+        `${sourceBase}/repository/branches/${encodeURIComponent(action.branch)}`,
         { method: 'DELETE' }
       );
       return { ok: true };
@@ -766,7 +919,7 @@ export async function listGitLabBranches(
   transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; query?: string; page?: number; perPage?: number }
 ): Promise<GitHostBranchListResult> {
-  const base = buildGitLabProjectApiBase(args.instance, args.repoPath);
+  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
   const page = args.page ?? 1;
   const params = new URLSearchParams({
     page: String(page),

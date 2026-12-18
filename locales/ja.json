@@ -8475,6 +8475,7 @@
   "settings.gitHosts.clearToken": "Clear stored token",
   "settings.gitHosts.configure": "設定",
   "settings.gitHosts.connect": "接続",
+  "settings.gitHosts.createTokenLink": "GitLab でトークンを作成",
   "settings.gitHosts.customCa": "Custom CA",
   "settings.gitHosts.details": "詳細",
   "settings.gitHosts.dialogDescription": "Stored locally on this machine. Credentials never sync to the cloud or leave the machine.",

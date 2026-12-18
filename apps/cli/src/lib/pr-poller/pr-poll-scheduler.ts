@@ -969,7 +969,7 @@ export class PrPollScheduler {
       // charged to the scope that actually made the call.
       provider.invalidateCredential(batch, runtime.handle, credential);
       const retried = await provider.resolveCredential(batch, runtime.handle);
-      if (retried) {
+      if (retried && retried.token !== credential.token) {
         this.rememberRepoScope(batch, retried.credentialScope, this.nowMs());
         const retryGate = this.preflightScope(retried, repoId, deferredHints);
         if (!retryGate) {

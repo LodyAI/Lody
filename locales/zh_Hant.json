@@ -8475,6 +8475,7 @@
   "settings.gitHosts.clearToken": "清除已存權杖",
   "settings.gitHosts.configure": "設定",
   "settings.gitHosts.connect": "連線",
+  "settings.gitHosts.createTokenLink": "在 GitLab 上建立 Token",
   "settings.gitHosts.customCa": "自訂 CA",
   "settings.gitHosts.details": "詳細資料",
   "settings.gitHosts.dialogDescription": "僅儲存在此機器本機。憑證不會同步到雲端或離開目前機器。",
