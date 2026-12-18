@@ -492,6 +492,8 @@ impl RuntimePhase {
 /// monotonic [`ClientEvent`] notifications, and exposes a pure-bytes
 /// [`LodyExternalDocBridge`].
 pub struct LodyClientRuntime {
+    pub(crate) plain_reads: Option<crate::streams_remote_rpc::plain_reads::PlainReads>,
+    pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
     repo_client: Arc<RepoClient>,
     control_backend: Arc<dyn LodyControlBackend>,
     host_bridge: Arc<dyn ClientHostBridge>,
@@ -613,6 +615,8 @@ impl LodyClientRuntime {
             drop(bus_for_e2ee_v1.emit(ClientEventKind::E2ee(state)));
         }));
         let runtime = Self {
+            plain_reads: None,
+            mobile_cursor_key: std::sync::OnceLock::new(),
             repo_client,
             control_backend,
             host_bridge,
@@ -964,6 +968,9 @@ impl LodyClientRuntime {
                     ));
                 }
                 if let Some(generation) = hello_params.generation {
+                    if let Some(reads) = &self.plain_reads {
+                        reads.set_generation(generation);
+                    }
                     self.catalog_sync.set_generation(generation);
                     self.session_sync.set_generation(generation);
                 }
@@ -1140,6 +1147,10 @@ impl LodyClientRuntime {
     /// Returns whether write operations are blocked by a read-only workspace role.
     pub fn workspace_read_only(&self) -> bool {
         self.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+    }
+
+    pub(crate) fn verified_plain_workspace(&self, workspace_id: &WorkspaceId) -> bool {
+        self.e2ee_engine.workspace_security_mode(workspace_id) == WorkspaceSecurityMode::Plaintext
     }
 
     pub(crate) fn is_workspace_e2ee(&self, workspace_id: &WorkspaceId) -> bool {
@@ -1641,6 +1652,7 @@ impl LodyClientRuntime {
             {
                 workspaces.remove(workspace_id);
                 if active_workspace.as_ref() == Some(workspace_id) {
+                    self.close_plain_reads();
                     *active_workspace = None;
                     self.doc_bridge.set_active_workspace(None);
                 }
@@ -1673,6 +1685,9 @@ impl LodyClientRuntime {
             active_workspace, ..
         } = &mut *self.state.lock()
         {
+            if active_workspace != &workspace_id {
+                self.close_plain_reads();
+            }
             *active_workspace = workspace_id.clone();
         }
         self.doc_bridge.set_active_workspace(workspace_id.clone());
@@ -1759,6 +1774,7 @@ impl LodyClientPort for LodyClientRuntime {
 
     async fn stop(&self) -> PortResult<()> {
         let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
+        self.close_plain_reads();
         let was_started = prev.is_running();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();

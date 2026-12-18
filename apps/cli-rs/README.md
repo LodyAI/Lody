@@ -63,6 +63,30 @@ current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
 underlying comparison before returning blocks. Remote v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
 
+### Native mobile reads
+
+For ordinary workspaces, the Rust mobile client checks the authenticated
+machine directory for a unique owner entry with read capabilities. It shares
+that result across machines and pages for up to two minutes within one
+workspace and login. It signs each request with an ephemeral device key and
+accepts only a reply bound to the signature and target machine. Switching
+workspaces or accounts discards the cached directory and credentials.
+
+The client uses the signed E2EE read methods when both the
+machine and the active encrypted worker advertise the matching version.
+`listDir` and `workspaceChanges` accept a limit of 1–128 entries. Follow
+`nextCursor` even on an empty page. A `limited` result cannot establish a
+complete total. A stale cursor requires reopening the first page.
+
+`fileDiff` and `turnDiff` return appendable UTF-8 windows for each side.
+The client verifies v3 block digests and checks each completed side.
+`readFile` never reports a prefix as a complete file. Larger previews use
+`readFileChunk` with the same revision. For hosts with only DiffBlobs v1,
+the client reads the selected file in 64 KiB ranges and verifies a whole
+side before display, with a 1 MiB limit per side. Legacy methods remain
+available on older hosts. Verification failures never select a weaker
+protocol. These reads do not subscribe to file-index streams.
+
 ## Single-file CLI and Web preview
 
 After installing the workspace dependencies and initializing the ACP submodules,
