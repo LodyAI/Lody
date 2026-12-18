@@ -502,8 +502,26 @@ export function selectCiScope(input) {
     base: input.baseSha,
   };
 
-  if (eventName !== 'pull_request') {
+  if (eventName !== 'pull_request' && eventName !== 'merge_group') {
     return fullScope({ ...meta, reason: `event:${eventName}` });
+  }
+  if (eventName === 'merge_group') {
+    if (input.gitError) {
+      return fullScope({ ...meta, reason: 'git_diff_failed' });
+    }
+    if (input.workspaceError || !input.workspace) {
+      return fullScope({ ...meta, reason: 'workspace_parse_failed' });
+    }
+    if (changedFiles.length === 0) {
+      return fullScope({ ...meta, reason: 'merge_group_empty_diff' });
+    }
+    for (const filePath of changedFiles) {
+      const classified = classifyPath(filePath, input.workspace);
+      if (classified.kind !== 'skippable') {
+        return fullScope({ ...meta, reason: `merge_group:${filePath}` });
+      }
+    }
+    return skipScope({ ...meta, reason: 'docs_only' });
   }
   if (labelsIncludeCiFull(input.labels)) {
     return fullScope({ ...meta, reason: 'ci-full' });
@@ -776,7 +794,7 @@ export function runSelectCiScopeCli(argv, io = {}) {
   let gitError;
   if (options.filesJson) {
     files = JSON.parse(readFileSync(options.filesJson, 'utf8'));
-  } else if (options.event === 'pull_request') {
+  } else if (options.event === 'pull_request' || options.event === 'merge_group') {
     try {
       files = listChangedFiles({
         baseSha: options.baseSha,

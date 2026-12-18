@@ -26,14 +26,17 @@ jobs:
   static:
     name: Static checks
     if: github.event_name != 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+
+      - name: Initialize submodules
+        run: git submodule update --init --recursive --depth 1 --jobs 8
 
       - name: Set up workspace toolchain
         uses: ./.github/actions/setup-workspace
@@ -43,12 +46,12 @@ jobs:
       - name: Select CI scope
         id: scope
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           node .github/scripts/select-ci-scope.mjs \
             --event "${{ github.event_name }}" \
-            --base-sha "${PR_BASE_SHA}" \
+            --base-sha "${BASE_SHA}" \
             --head-sha "${{ github.sha }}" \
             --workspace-root . \
             --labels "${PR_LABELS}" \
@@ -57,14 +60,15 @@ jobs:
       - name: YAML fail-open override
         id: override
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Identical block in Static checks and Plan tests (do not move this floor
           # into select-ci-scope.mjs — that script is untrusted).
           force=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if (git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA") \
-              && git diff -z --no-renames --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
+          if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
+            if [ -n "$BASE_SHA" ] \
+              && (git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA") \
+              && git diff -z --no-renames --name-only "$BASE_SHA" HEAD >/tmp/ci-changed-files; then
               force=false
               while IFS= read -r -d '' f; do
                 [ -z "$f" ] && continue
@@ -113,21 +117,21 @@ jobs:
         run: pnpm format:check
 
       - name: Typecheck (forced full)
-        if: steps.override.outputs.force_full == 'true'
+        if: steps.override.outputs.force_full == 'true' || (github.event_name == 'merge_group' && steps.scope.outputs.mode != 'skip-tests')
         run: pnpm typecheck
 
       - name: Typecheck
-        if: steps.override.outputs.force_full != 'true' && steps.scope.outputs.run_typecheck != 'false'
+        if: steps.override.outputs.force_full != 'true' && github.event_name != 'merge_group' && steps.scope.outputs.run_typecheck != 'false'
         run: node .github/scripts/run-ci-typecheck.mjs --scope "$RUNNER_TEMP/ci-scope.json"
 
       - name: Lint and check repository boundaries
-        if: steps.override.outputs.force_full == 'true' || steps.scope.outputs.run_check_quick != 'false'
+        if: steps.override.outputs.force_full == 'true' || (github.event_name == 'merge_group' && steps.scope.outputs.mode != 'skip-tests') || (github.event_name != 'merge_group' && steps.scope.outputs.run_check_quick != 'false')
         run: pnpm check:quick
 
   plan:
     name: Plan tests
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
       groups: ${{ steps.matrix.outputs.groups }}
@@ -151,14 +155,14 @@ jobs:
           fi
 
       - name: Select CI scope
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           node .github/scripts/select-ci-scope.mjs \
             --event "${{ github.event_name }}" \
-            --base-sha "${PR_BASE_SHA}" \
+            --base-sha "${BASE_SHA}" \
             --head-sha "${{ github.sha }}" \
             --workspace-root . \
             --labels "${PR_LABELS}" \
@@ -167,14 +171,15 @@ jobs:
       - name: YAML fail-open override
         id: override
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
           # Identical block in Static checks and Plan tests (do not move this floor
           # into select-ci-scope.mjs — that script is untrusted).
           force=true
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if (git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA") \
-              && git diff -z --no-renames --name-only "$PR_BASE_SHA" HEAD >/tmp/ci-changed-files; then
+          if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.event_name }}" = "merge_group" ]; then
+            if [ -n "$BASE_SHA" ] \
+              && (git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA") \
+              && git diff -z --no-renames --name-only "$BASE_SHA" HEAD >/tmp/ci-changed-files; then
               force=false
               while IFS= read -r -d '' f; do
                 [ -z "$f" ] && continue
@@ -197,10 +202,14 @@ jobs:
           groups="$(jq -sec '
             select(length == 1) | .[0]
             | select(type == "array" and length == (unique | length))
-            | select(all(.[]; IN("components 1/2", "components 2/2", "cli 1/2", "cli 2/2", "rest", "e2ee-lab", "electron")))
+            | select(all(.[]; IN("components 1/2", "components 2/2", "cli 1/2", "cli 2/2", "rest", "electron-e2ee")))
             | select((index("components 1/2") == null) == (index("components 2/2") == null))
             | select((index("cli 1/2") == null) == (index("cli 2/2") == null))
           ' <<< "$groups")"
+          # Merge queue only fast-paths strict docs-only diffs; any non-empty group list stays full.
+          if [ "${{ github.event_name }}" = "merge_group" ] && [ "$groups" != "[]" ]; then
+            exit 0
+          fi
           scope="$(jq -ec . "$RUNNER_TEMP/ci-scope.json")"
           # Leave oversized scopes on the full path instead of exporting a large environment variable.
           if [ "$(printf '%s' "$scope" | wc -c)" -le 32768 ]; then
@@ -216,12 +225,12 @@ jobs:
       ${{ !cancelled() && github.event_name != 'push' &&
           !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
           !(needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON((needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups) || '["components 1/2","components 2/2","cli 1/2","cli 2/2","rest","e2ee-lab","electron"]') }}
+        group: ${{ fromJSON((needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups) || '["components 1/2","components 2/2","cli 1/2","cli 2/2","rest","electron-e2ee"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -262,6 +271,18 @@ jobs:
           else
             pnpm --filter acp-extension-dsh build
           fi
+
+      # Read-only restore of main's content-addressed Vitest fsModuleCache for
+      # `@lody/components`, avoiding cold StyleX/JSX transforms across shards.
+      - name: Restore Vitest module cache
+        if: startsWith(matrix.group, 'components ')
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules/.vitest-cache
+          key: vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-${{ github.sha }}
+          restore-keys: |
+            vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'packages/components/vitest.config.ts', 'packages/components/stylex-options.ts') }}-
+            vitest-fs-cache-v1-${{ runner.os }}-${{ runner.arch }}-
 
       # Read-only restore of the main-built e2ee_xcheck binaries keyed on the exact
       # lody-core Rust dependency closure. Exact hits skip Rust setup and compilation;
@@ -443,7 +464,7 @@ jobs:
     name: Tests
     needs: [plan, test-groups]
     if: ${{ !cancelled() && github.event_name != 'push' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Require every test group

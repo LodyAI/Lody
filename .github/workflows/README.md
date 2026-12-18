@@ -1,15 +1,22 @@
 # Code validation
 
 [`ci.yml`](ci.yml) runs static checks and affected package tests on ready PRs,
-and full required checks on merge groups and manual dispatch. The `ready_for_review`
-event starts that PR validation even without a new commit. Drafts run static checks
+full required checks on code merge groups and manual dispatch, and a strict
+docs-only fast path on merge groups when every changed file against
+`merge_group.base_sha` is pure documentation (failing open to full for any code,
+test, config, site-docs content, or unreadable diff). Core JS/TS CI jobs and
+[`rust-lody-rs.yml`](rust-lody-rs.yml) run on `ubuntu-24.04-arm`. The `ready_for_review`
+event starts PR validation even without a new commit. Drafts run static checks
 and report a successful `Tests` aggregate without test runners. `Plan tests` selects
-the [runner groups](../../.agents/notes/implemented/testing/2026-09-26-ci-test-groups-and-pnpm-store-cache.md)
-once per ready PR. Empty plans still report `Tests`, and uncertain plans run all groups.
+the six [runner groups](../../.agents/notes/implemented/testing/2026-09-26-ci-test-groups-and-pnpm-store-cache.md)
+(`components 1/2`, `components 2/2`, `cli 1/2`, `cli 2/2`, `rest`, `electron-e2ee`)
+once per ready PR or merge group. Empty plans still report `Tests`, and uncertain plans run all groups.
 [Merge admission](../workflow-security.md#merge-admission) uses both required
 checks on each queued commit without cancelling in-flight merge groups. See the
 [queue and test planning decision](../../.agents/notes/implemented/testing/2026-12-05-merge-queue-ci.md).
 Every Lody typecheck uses tsgo ([typecheck decision](../../.agents/notes/implemented/testing/2026-11-23-ci-typecheck-tsgo.md)).
+`Tests (components 1/2)` and `Tests (components 2/2)` restore `main`'s content-addressed
+Vitest `fsModuleCache` read-only (populated by [`pnpm-store-cache.yml`](pnpm-store-cache.yml)).
 
 The queue replaces repeated static checks and test groups on main pushes. Main
 keeps additional coverage rather than rerunning the required checks. Linux iroh

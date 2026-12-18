@@ -513,3 +513,42 @@ void test('plugin SDK and its dependents schedule repository script tests', () =
   assert.equal(select(['README.md']).runScriptTests, false);
   assert.equal(select(['pnpm-lock.yaml']).runScriptTests, true);
 });
+
+void test('merge_group skips tests only for strict docs-only diffs and fails open to full otherwise', () => {
+  const selectMerge = (files, extra = {}) =>
+    selectCiScope({
+      eventName: 'merge_group',
+      labels: [],
+      files,
+      workspace,
+      ...extra,
+    });
+
+  const docs = selectMerge(['README.md', 'specs/foo.md', '.agents/notes/implemented/x.md']);
+  assert.equal(docs.mode, 'skip-tests');
+  assert.equal(docs.runTests, false);
+  assert.equal(docs.runTypecheck, false);
+  assert.equal(docs.runCheckQuick, false);
+
+  // Any code, test, site-docs content, runtime prompt, or unknown file fails open to full (never affected).
+  for (const files of [
+    ['apps/cli/src/index.ts'],
+    ['packages/ignore/test/gitignore.test.ts'],
+    ['site-docs/content/docs/en/index.mdx'],
+    ['packages/code-review-helper/prompts/review.md'],
+    ['README.md', 'unknown-top-level.txt'],
+    [],
+  ]) {
+    const scope = selectMerge(files);
+    assert.equal(scope.mode, 'full', JSON.stringify(files));
+    assert.equal(scope.runTests, true, JSON.stringify(files));
+    assert.equal(scope.runTypecheck, true, JSON.stringify(files));
+    assert.equal(scope.runCheckQuick, true, JSON.stringify(files));
+  }
+
+  assert.equal(selectMerge(['README.md'], { gitError: new Error('diff failed') }).mode, 'full');
+  assert.equal(
+    selectMerge(['README.md'], { workspaceError: new Error('parse failed') }).mode,
+    'full'
+  );
+});
