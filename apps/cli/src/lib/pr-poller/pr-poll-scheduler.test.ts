@@ -1788,7 +1788,7 @@ describe('PrPollScheduler', () => {
           if (body?.variables?.fullPath) {
             graphqlRequests.push({
               url: href,
-              token: headers.get('PRIVATE-TOKEN'),
+              token: headers.get('Authorization'),
               fullPath: body.variables.fullPath,
             });
           }
@@ -1796,8 +1796,9 @@ describe('PrPollScheduler', () => {
             JSON.stringify({
               data: {
                 project: {
+                  id: 'gid://gitlab/Project/101',
                   fullPath: 'org/team/app',
-                  dOpen0: {
+                  dOpen: {
                     nodes: [
                       {
                         iid: '19',
@@ -1814,8 +1815,8 @@ describe('PrPollScheduler', () => {
                       },
                     ],
                   },
-                  dMerged0: { nodes: [] },
-                  dClosed0: { nodes: [] },
+                  dMerged: { nodes: [] },
+                  dClosed: { nodes: [] },
                 },
               },
             }),
@@ -1859,7 +1860,7 @@ describe('PrPollScheduler', () => {
           expect(graphqlRequests).toEqual([
             {
               url: 'https://git.corp.internal/gitlab/api/graphql',
-              token: 'glpat-internal-1',
+              token: 'Bearer glpat-internal-1',
               fullPath: 'org/team/app',
             },
           ]);
@@ -1953,7 +1954,7 @@ describe('PrPollScheduler', () => {
               data: {
                 project: {
                   fullPath: 'org/app',
-                  dOpen0: {
+                  dOpen: {
                     nodes: [
                       {
                         iid: '19',
@@ -1970,8 +1971,8 @@ describe('PrPollScheduler', () => {
                       },
                     ],
                   },
-                  dMerged0: { nodes: [] },
-                  dClosed0: { nodes: [] },
+                  dMerged: { nodes: [] },
+                  dClosed: { nodes: [] },
                 },
               },
             }),

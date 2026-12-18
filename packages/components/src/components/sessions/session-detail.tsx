@@ -6249,13 +6249,17 @@ const SessionDetail = ({
   const sessionWindowContextTitle =
     activeSession?.title?.trim() || t('sessions.untitled', 'Untitled session');
   const sessionWindowRepoName =
-    (resolveProjectGitHubRepo(activeSession?.project) ?? activeSession?.repoFullName)?.trim() ||
-    null;
+    resolveProjectRepoLabel(activeSession?.project, activeSession?.repoFullName) ?? null;
 
   const resolveDetachedWindowTitle = useCallback(
     (kind: SidePanelKind, panelTitle: string, detail?: string | null): string => {
       const resolvedDetail =
-        detail ?? (kind === 'pr' && activePrTab ? `#${activePrTab.prNumber}` : null);
+        detail ??
+        (kind === 'pr' && activePrTab
+          ? activePrTab.provider === 'gitlab'
+            ? `!${activePrTab.prNumber}`
+            : `#${activePrTab.prNumber}`
+          : null);
       const resolvedRepo =
         kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName;
       return formatDetachedPanelWindowTitle({

@@ -52,7 +52,7 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   machineSupportsLocalProjectRemovalProtocol,
-  resolveProjectGitHubRepo,
+  resolveProjectRepoLabel,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -862,7 +862,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   const prInfo = getLatestPullRequestInfo(session);
   const prStatus: PrDisplayStatus = prInfo.status ?? 'open';
   const showPr = Boolean(prInfo.url);
-  const prRepoFullName = resolveProjectGitHubRepo(session.project) ?? null;
+  const prRepoFullName = resolveProjectRepoLabel(session.project) ?? null;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
   const openParentPicker = useOpenParentConversationPicker();
   const canRename = !readOnly && typeof onRename === 'function';
@@ -3272,7 +3272,7 @@ export function LoroAppSidebar({
             title,
             sectionLabel,
             subtitle: project.name,
-            repoFullName: resolveProjectGitHubRepo(session.project) ?? null,
+            repoFullName: resolveProjectRepoLabel(session.project) ?? null,
             branchName: session.branchName,
             machineName: section.machineDisplayName,
             historyBackend: resolveSessionHistoryBackendKind(session),

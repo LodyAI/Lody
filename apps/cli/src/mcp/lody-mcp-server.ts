@@ -44,7 +44,8 @@ import { getLogger } from '@/utils/logger';
 import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  parseGitHubPullRequestUrl,
+  knownGitHostInstancesFromSession,
+  parsePullRequestUrl,
 } from '@lody/shared';
 import { prepareSessionInputAttachments } from '@/lib/session-input-attachments';
 import { createCommandAttachmentTransfer, createCommandTodayCloud } from '@/lib/cloud-cli-port';
@@ -126,6 +127,7 @@ import {
   normalizeSessionPullRequestMeta,
   resolveActiveAssistantTurnId,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   type LodyOperationItemResult,
   type LodyOperationSnapshot,
   type SessionTurnInputConfig,
@@ -2768,17 +2770,20 @@ const matchesSessionListFilters = (
       .filter((item): item is NonNullable<typeof item> => item !== null);
     if (prFilter.exists === false) return prs.length === 0;
     if (prFilter.url !== undefined || prFilter.number !== undefined) {
+      const knownInstances = knownGitHostInstancesFromSession(session);
       const wanted =
-        prFilter.url === undefined ? undefined : parseGitHubPullRequestUrl(prFilter.url);
+        prFilter.url === undefined ? undefined : parsePullRequestUrl(prFilter.url, knownInstances);
       if (prFilter.url !== undefined && !wanted) return false;
       const matches = prs.some((pr) => {
-        const parsed = parseGitHubPullRequestUrl(pr.url);
+        const parsed = parsePullRequestUrl(pr.url, knownInstances);
         return (
           parsed !== null &&
           (wanted == null ||
-            (parsed.prNumber === wanted.prNumber &&
+            (parsed.provider === wanted.provider &&
+              parsed.baseUrl.toLowerCase() === wanted.baseUrl.toLowerCase() &&
+              parsed.number === wanted.number &&
               parsed.repoFullName.toLowerCase() === wanted.repoFullName.toLowerCase())) &&
-          (prFilter.number === undefined || parsed.prNumber === prFilter.number)
+          (prFilter.number === undefined || parsed.number === prFilter.number)
         );
       });
       if (!matches) return false;
@@ -4090,12 +4095,15 @@ const buildSessionWorkContext = async (
 ): Promise<
   | { kind: 'chat' }
   | { kind: 'github'; repo: string }
+  | { kind: 'gitlab'; repo: string; baseUrl: string }
   | {
       kind: 'local';
       projectId: string;
       localProjectName?: string;
       rootPath?: string;
       githubRepo?: string;
+      gitlabRepo?: string;
+      gitlabBaseUrl?: string;
       worktree?: boolean;
     }
 > => {
@@ -4121,18 +4129,27 @@ const buildSessionWorkContext = async (
       );
     }
     const githubRepo = resolveProjectGitHubRepo(project);
+    const remoteRepo = resolveProjectRemoteRepo(project);
+    const gitlabRepo = remoteRepo?.provider === 'gitlab' ? remoteRepo : undefined;
     return {
       kind: 'local',
       projectId: project.localProjectId,
       ...(localProject?.name ? { localProjectName: localProject.name } : {}),
       ...(localProject?.rootPath ? { rootPath: localProject.rootPath } : {}),
-      // Reported so an Agent can tell a local Session that carries an authorized
-      // GitHub identity (PR actions available) from a purely local one. It is
+      // Reported so an Agent can tell a local Session that carries a GitHub or
+      // GitLab identity (PR/MR actions available) from a purely local one. It is
       // deliberately absent from `summarizeProjectRefForMcp`, whose output must
       // stay a valid `workContext` create input.
       ...(githubRepo ? { githubRepo } : {}),
+      ...(gitlabRepo ? { gitlabRepo: gitlabRepo.repoPath, gitlabBaseUrl: gitlabRepo.baseUrl } : {}),
       ...(project.useWorktree === true || session.isWorktree === true ? { worktree: true } : {}),
     };
+  }
+  if (project?.kind === 'gitlab') {
+    const gitlabRepo = resolveProjectRemoteRepo(project);
+    if (gitlabRepo?.provider === 'gitlab') {
+      return { kind: 'gitlab', repo: gitlabRepo.repoPath, baseUrl: gitlabRepo.baseUrl };
+    }
   }
   const repo =
     project?.kind === 'github' ? project.repoFullName : normalizeCliValue(session.repoFullName);

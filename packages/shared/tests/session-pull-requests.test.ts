@@ -470,4 +470,43 @@ describe('explicit session PR links', () => {
       planPullRequestLinkCheck(meta, 'https://github.com/example/api/pull/404', 3_500)
     ).toBeNull();
   });
+
+  it('preserves subpath self-hosted GitLab baseUrl and repoFullName from session project metadata', () => {
+    const subpathUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/19';
+    const pendingUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/20';
+    let meta: Record<string, unknown> = {
+      project: {
+        kind: 'gitlab',
+        branch: 'main',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'org/team/app',
+        },
+      },
+      pullRequests: [{ url: subpathUrl, status: 'open' }],
+      pullRequestState: { [subpathUrl]: { s: 's', m: 'q', t: 1 } },
+    };
+    meta = apply(meta, planSessionPullRequestLink(meta, pendingUrl, 'user', 2_000));
+
+    const primary = resolveSessionPrimaryPullRequest(meta as SessionMeta);
+    expect(primary).toMatchObject({
+      provider: 'gitlab',
+      baseUrl: 'https://git.corp.internal/gitlab',
+      repoFullName: 'org/team/app',
+      number: 19,
+      queued: true,
+    });
+
+    const list = resolveSessionPullRequestLinkList(meta as SessionMeta);
+    expect(list).toEqual([
+      expect.objectContaining({ kind: 'associated', url: subpathUrl, primary: true }),
+      expect.objectContaining({
+        kind: 'pending',
+        url: pendingUrl,
+        repoFullName: 'org/team/app',
+        number: 20,
+      }),
+    ]);
+  });
 });

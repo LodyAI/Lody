@@ -423,7 +423,7 @@ export function useGitLabMrDetails({
   );
 
   const mergePullRequest = useCallback(
-    (method: GitHubMergeMethod): Promise<boolean> =>
+    (method: GitHubMergeMethod): Promise<boolean | 'enqueued'> =>
       runWithPending('merge', async () => {
         const targetKey = cacheKey;
         if (sessionId && mrNumber && method !== 'rebase') {
@@ -438,6 +438,10 @@ export function useGitLabMrDetails({
             method,
             sha: payload?.pullRequest.headSha,
           });
+          if (actionResult?.queued) {
+            if (sessionId) clearSessionPrMergeStatus(store, sessionId, 'merging');
+            return 'enqueued';
+          }
           const actuallyMerged = actionResult?.merged !== false;
           if (!actuallyMerged) {
             if (sessionId) clearSessionPrMergeStatus(store, sessionId, 'merging');

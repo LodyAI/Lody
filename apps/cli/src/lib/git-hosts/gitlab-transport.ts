@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import tls from 'node:tls';
 import { Data, Effect, Exit, Option, Scope, Semaphore } from 'effect';
 import { Agent, ProxyAgent, type Dispatcher } from 'undici';
 import {
@@ -19,8 +20,11 @@ import type {
 import {
   buildGitLabBatchGraphQlQuery,
   classifyGitLabHttpError,
+  extractMissingGraphQlOptionalFields,
+  isGraphQlComplexityError,
   isGraphQlSchemaIncompatibility,
   isTlsError,
+  parseGitLabProjectGid,
   parseGitLabRateLimitHeaders,
   parseGraphQlMrNode,
   parseRestMrItem,
@@ -32,6 +36,13 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_POLL_CONCURRENCY = 2;
 const DEFAULT_INTERACTIVE_CONCURRENCY = 4;
 const DISPATCHER_CLOSE_TIMEOUT = '5 seconds';
+const MAX_PROJECT_ID_CACHE_ENTRIES = 500;
+const PROJECT_ID_CACHE_TTL_MS = 10 * 60_000;
+const MAX_RECHECK_STATE_ENTRIES = 500;
+const MAX_RECHECK_NUDGES_PER_BATCH = 2;
+const RECHECK_COOLDOWN_MS = 2 * 60_000;
+const MAX_RECHECK_ATTEMPTS_PER_SHA = 3;
+const MAX_GRAPHQL_COMPLEXITY_SPLIT_DEPTH = 3;
 
 export class GitLabHttpError extends Data.TaggedError('GitLabHttpError')<{
   readonly status: number;
@@ -58,7 +69,8 @@ function gitlabHeaders(
 ): Record<string, string> {
   return {
     Accept: 'application/json',
-    ...(token ? { 'PRIVATE-TOKEN': token } : {}),
+    // Bearer works uniformly for PATs, Project/Group Access Tokens, and OAuth2 tokens (`glab auth login`).
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...extra,
   };
 }
@@ -89,6 +101,18 @@ async function readGitLabHttpErrorMessage(res: Response): Promise<string> {
     : `GitLab HTTP ${res.status}`;
 }
 
+function normalizeProjectPath(repoPath: string): string {
+  const segments = normalizeRepoPathSegments(repoPath);
+  return (
+    segments
+      ? segments.join('/')
+      : repoPath
+          .trim()
+          .replace(/^\/+|\/+$/g, '')
+          .replace(/\.git$/i, '')
+  ).toLowerCase();
+}
+
 export function buildGitLabProjectApiBase(
   instance: Pick<GitHostInstanceConfig, 'baseUrl'>,
   repoPath: string
@@ -105,20 +129,63 @@ export function buildGitLabProjectApiBase(
 
 function computeTlsCacheKey(
   baseUrl: string,
-  tls: GitHostTlsConfig | undefined
+  tlsConfig: GitHostTlsConfig | undefined
 ): { key: string; proxyUrl: string | null } | null {
-  if (!tls || (!tls.caFile && !tls.insecureSkipVerify)) return null;
-  const mtimeMs = tls.caFile ? fs.statSync(tls.caFile).mtimeMs : null;
+  if (!tlsConfig || (!tlsConfig.caFile && !tlsConfig.insecureSkipVerify)) return null;
+  let mtimeMs: number | null = null;
+  if (tlsConfig.caFile) {
+    try {
+      mtimeMs = fs.statSync(tlsConfig.caFile).mtimeMs;
+    } catch (error) {
+      throw new Error(
+        `Custom GitLab CA file is not readable (${tlsConfig.caFile}): ${formatErrorMessage(error)}`
+      );
+    }
+  }
   const proxyUrl = resolveProxyUrl(baseUrl).proxyUrl ?? null;
   return {
     key: JSON.stringify({
-      caFile: tls.caFile ?? null,
+      caFile: tlsConfig.caFile ?? null,
       mtimeMs,
-      insecureSkipVerify: tls.insecureSkipVerify === true,
+      insecureSkipVerify: tlsConfig.insecureSkipVerify === true,
       proxyUrl,
     }),
     proxyUrl,
   };
+}
+
+function getDefaultCaCertificates(): readonly string[] {
+  const getCa = (tls as { getCACertificates?: (type: 'default') => readonly string[] })
+    .getCACertificates;
+  if (typeof getCa === 'function') {
+    try {
+      const certs = getCa('default');
+      if (certs.length > 0) return certs;
+    } catch {}
+  }
+  return tls.rootCertificates;
+}
+
+function isUncheckedMergeStatus(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const rec = raw as Record<string, unknown>;
+  const detailed =
+    typeof rec.detailedMergeStatus === 'string'
+      ? rec.detailedMergeStatus
+      : typeof rec.detailed_merge_status === 'string'
+        ? rec.detailed_merge_status
+        : '';
+  const candidate = (
+    detailed ||
+    (typeof rec.mergeStatus === 'string'
+      ? rec.mergeStatus
+      : typeof rec.merge_status === 'string'
+        ? rec.merge_status
+        : '')
+  )
+    .trim()
+    .toLowerCase();
+  return candidate === 'unchecked' || candidate === 'cannot_be_merged_recheck';
 }
 
 export type GitLabTransportDeps = {
@@ -144,6 +211,15 @@ export class GitLabTransport {
   private disposed = false;
   /** Instances where GraphQL failed due to schema incompatibility / disabled endpoint fall back to REST v4. */
   private readonly restFallbackInstances = new Set<string>();
+  /** Optional MR GraphQL fields rejected by an older self-hosted instance, omitted on subsequent polls. */
+  private readonly omittedGraphQlFields = new Map<string, Set<string>>();
+  /** Cached numeric GitLab project IDs keyed by `${instanceId}|${normalizedRepoPath}` for read paths (bounded TTL). */
+  private readonly projectIdCache = new Map<string, { id: number; cachedAtMs: number }>();
+  /** Bounded cooldown/attempt tracker for `with_merge_status_recheck=true` nudges per MR. */
+  private readonly recheckState = new Map<
+    string,
+    { headSha: string; lastNudgedAtMs: number; attempts: number }
+  >();
 
   constructor(private readonly deps: GitLabTransportDeps = {}) {
     this.fetchImpl = deps.fetchImpl ?? globalThis.fetch;
@@ -170,11 +246,53 @@ export class GitLabTransport {
 
   clearInstanceState(instanceId: string): void {
     this.restFallbackInstances.delete(instanceId);
+    this.omittedGraphQlFields.delete(instanceId);
+    const prefix = `${instanceId}|`;
+    for (const key of this.projectIdCache.keys()) {
+      if (key.startsWith(prefix)) this.projectIdCache.delete(key);
+    }
+    for (const key of this.recheckState.keys()) {
+      if (key.startsWith(prefix)) this.recheckState.delete(key);
+    }
     const cached = this.dispatchers.get(instanceId);
     if (cached) {
       this.dispatchers.delete(instanceId);
       this.releaseCachedDispatcher(cached);
     }
+  }
+
+  /** Returns numeric `/api/v4/projects/:id` when cached and fresh, avoiding reverse-proxy `%2F` issues on nested subgroups. */
+  resolveProjectApiBase(
+    instance: Pick<GitHostInstanceConfig, 'baseUrl'> & { id?: string },
+    repoPath: string
+  ): string {
+    if (instance.id) {
+      const key = `${instance.id}|${normalizeProjectPath(repoPath)}`;
+      const cached = this.projectIdCache.get(key);
+      if (cached !== undefined) {
+        if (this.nowMs() - cached.cachedAtMs < PROJECT_ID_CACHE_TTL_MS) {
+          return `${instance.baseUrl}/api/v4/projects/${cached.id}`;
+        }
+        this.projectIdCache.delete(key);
+      }
+    }
+    return buildGitLabProjectApiBase(instance, repoPath);
+  }
+
+  private rememberProjectId(
+    instanceId: string | undefined,
+    repoPath: string,
+    rawId: unknown
+  ): void {
+    if (!instanceId) return;
+    const projectId = parseGitLabProjectGid(rawId);
+    if (projectId === null) return;
+    const key = `${instanceId}|${normalizeProjectPath(repoPath)}`;
+    if (!this.projectIdCache.has(key) && this.projectIdCache.size >= MAX_PROJECT_ID_CACHE_ENTRIES) {
+      const oldest = this.projectIdCache.keys().next().value;
+      if (oldest !== undefined) this.projectIdCache.delete(oldest);
+    }
+    this.projectIdCache.set(key, { id: projectId, cachedAtMs: this.nowMs() });
   }
 
   private getDispatcherForInstance(
@@ -203,10 +321,17 @@ export class GitLabTransport {
       this.releaseCachedDispatcher(existing);
     }
 
-    const connect: { ca?: string; rejectUnauthorized?: boolean; autoSelectFamily: boolean } = {
+    const connect: {
+      ca?: string[];
+      rejectUnauthorized?: boolean;
+      autoSelectFamily: boolean;
+    } = {
       autoSelectFamily: true,
     };
-    if (instance.tls?.caFile) connect.ca = fs.readFileSync(instance.tls.caFile, 'utf8');
+    if (instance.tls?.caFile) {
+      const customCa = fs.readFileSync(instance.tls.caFile, 'utf8');
+      connect.ca = [...getDefaultCaCertificates(), customCa];
+    }
     if (instance.tls?.insecureSkipVerify === true) connect.rejectUnauthorized = false;
 
     const agent: Dispatcher = resolved.proxyUrl
@@ -214,6 +339,7 @@ export class GitLabTransport {
           uri: resolved.proxyUrl,
           proxyTunnel: true,
           requestTls: connect,
+          proxyTls: connect,
         })
       : new Agent({ connect });
 
@@ -297,7 +423,7 @@ export class GitLabTransport {
       {
         method: options?.method ?? 'GET',
         headers: {
-          'PRIVATE-TOKEN': auth.token,
+          Authorization: `Bearer ${auth.token}`,
           ...(options?.accept ? { Accept: options.accept } : {}),
         },
         signal: auth.signal,
@@ -347,7 +473,7 @@ export class GitLabTransport {
     timeoutMs?: number;
   }): Promise<
     | { ok: true; viewer: GitLabViewerInfo }
-    | { ok: false; status?: number; error: string; tlsError: boolean }
+    | { ok: false; status?: number; insufficientScope?: boolean; error: string; tlsError: boolean }
   > {
     try {
       const res = await this.apiRequest(
@@ -362,7 +488,15 @@ export class GitLabTransport {
         'interactive'
       );
       if (!res.ok) {
-        return { ok: false, status: res.status, error: `HTTP ${res.status}`, tlsError: false };
+        const wwwAuth = res.headers.get('www-authenticate') ?? '';
+        const insufficientScope = res.status === 403 && /insufficient_scope/i.test(wwwAuth);
+        return {
+          ok: false,
+          status: res.status,
+          ...(insufficientScope ? { insufficientScope: true } : {}),
+          error: `HTTP ${res.status}`,
+          tlsError: false,
+        };
       }
       const data = (await res.json()) as { id?: unknown; username?: unknown; name?: unknown };
       const id = typeof data.id === 'number' || typeof data.id === 'string' ? String(data.id) : '';
@@ -437,6 +571,14 @@ export class GitLabTransport {
           error: 'GitLab rejected the token (401 Unauthorized).',
         };
       }
+      if (viewer.insufficientScope) {
+        return {
+          status: 'unauthenticated',
+          reason: 'rejected-token',
+          ...(serverVersion ? { serverVersion } : {}),
+          error: 'GitLab token is missing required API scopes (grant api or read_api).',
+        };
+      }
       return {
         status: 'unreachable',
         tlsError: viewer.tlsError,
@@ -445,6 +587,40 @@ export class GitLabTransport {
           ? `GitLab API returned HTTP ${viewer.status}. Verify the instance URL and subpath.`
           : viewer.error,
       };
+    }
+
+    // Verify PAT scopes via `/personal_access_tokens/self` (GitLab 16.0+) so a
+    // `read_user`-only token fails fast instead of reporting Connected and 403-ing on polls.
+    try {
+      const patRes = await this.apiRequest(
+        args.instance,
+        `${args.instance.baseUrl}/api/v4/personal_access_tokens/self`,
+        {
+          method: 'GET',
+          headers: gitlabHeaders(args.token),
+          signal: args.signal,
+        },
+        args.timeoutMs,
+        'interactive'
+      );
+      if (patRes.ok) {
+        const patBody = (await patRes.json().catch(() => null)) as { scopes?: unknown } | null;
+        if (Array.isArray(patBody?.scopes)) {
+          const scopes = patBody.scopes
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.trim().toLowerCase());
+          if (!scopes.includes('api') && !scopes.includes('read_api')) {
+            return {
+              status: 'unauthenticated',
+              reason: 'rejected-token',
+              ...(serverVersion ? { serverVersion } : {}),
+              error: `GitLab token is missing required API scopes (grant api or read_api; current: ${scopes.join(', ') || 'none'}).`,
+            };
+          }
+        }
+      }
+    } catch {
+      // Endpoint unavailable on GitLab < 16.0 or non-PAT OAuth2 tokens; continue.
     }
 
     let graphqlSupported = false;
@@ -506,6 +682,79 @@ export class GitLabTransport {
     return await this.executeBatchRest(args);
   }
 
+  private async nudgeUncheckedMrs(args: {
+    instance: Pick<GitHostInstanceConfig, 'id' | 'baseUrl' | 'tls'>;
+    repoPath: string;
+    token: string;
+    candidates: ReadonlyArray<{ iid: number; headSha: string }>;
+    statusByIid: Map<number, PrObservation>;
+    signal?: AbortSignal;
+  }): Promise<number> {
+    if (args.candidates.length === 0) return 0;
+    const now = this.nowMs();
+    const normRepo = normalizeProjectPath(args.repoPath);
+    const toNudge: Array<{ iid: number; headSha: string; key: string; nextAttempts: number }> = [];
+
+    for (const candidate of args.candidates) {
+      if (toNudge.length >= MAX_RECHECK_NUDGES_PER_BATCH) break;
+      const key = `${args.instance.id}|${normRepo}#${candidate.iid}`;
+      const prev = this.recheckState.get(key);
+      if (prev && prev.headSha === candidate.headSha) {
+        if (
+          prev.attempts >= MAX_RECHECK_ATTEMPTS_PER_SHA ||
+          now - prev.lastNudgedAtMs < RECHECK_COOLDOWN_MS
+        ) {
+          continue;
+        }
+        toNudge.push({ ...candidate, key, nextAttempts: prev.attempts + 1 });
+      } else {
+        toNudge.push({ ...candidate, key, nextAttempts: 1 });
+      }
+    }
+
+    let requestsMade = 0;
+    const baseApi = `${this.resolveProjectApiBase(args.instance, args.repoPath)}/merge_requests`;
+    const headers = gitlabHeaders(args.token);
+
+    for (const item of toNudge) {
+      if (!this.recheckState.has(item.key) && this.recheckState.size >= MAX_RECHECK_STATE_ENTRIES) {
+        const oldest = this.recheckState.keys().next().value;
+        if (oldest !== undefined) this.recheckState.delete(oldest);
+      }
+      this.recheckState.set(item.key, {
+        headSha: item.headSha,
+        lastNudgedAtMs: now,
+        attempts: item.nextAttempts,
+      });
+      requestsMade += 1;
+      try {
+        const res = await this.apiRequest(
+          args.instance,
+          `${baseApi}/${item.iid}?with_merge_status_recheck=true`,
+          { method: 'GET', headers, signal: args.signal },
+          this.timeoutMs,
+          'poll'
+        );
+        if (res.status === 401 || res.status === 429) break;
+        if (!res.ok) continue;
+        const data = (await res.json().catch(() => null)) as unknown;
+        const parsed = parseRestMrItem(data);
+        if (parsed) {
+          const prevObs = args.statusByIid.get(parsed.number);
+          args.statusByIid.set(parsed.number, {
+            ...parsed,
+            ...(prevObs?.headRepository && !parsed.headRepository
+              ? { headRepository: prevObs.headRepository }
+              : {}),
+          });
+        }
+      } catch {
+        // Non-fatal background nudge; keep the primary observation.
+      }
+    }
+    return requestsMade;
+  }
+
   private async executeBatchGraphQl(args: {
     instance: Pick<GitHostInstanceConfig, 'id' | 'baseUrl' | 'tls'>;
     repoPath: string;
@@ -513,10 +762,14 @@ export class GitLabTransport {
     statusIids: readonly number[];
     discoveryBranches: readonly string[];
     signal?: AbortSignal;
+    retriedOmit?: boolean;
+    splitDepth?: number;
   }): Promise<PrPollQueryOutcome | 'fallback-to-rest'> {
+    const omitFields = this.omittedGraphQlFields.get(args.instance.id);
     const { query, variables } = buildGitLabBatchGraphQlQuery({
       statusIids: args.statusIids,
       discoveryBranches: args.discoveryBranches,
+      omitFields,
     });
     variables.fullPath = args.repoPath;
 
@@ -527,11 +780,7 @@ export class GitLabTransport {
         `${args.instance.baseUrl}/api/graphql`,
         {
           method: 'POST',
-          headers: {
-            'PRIVATE-TOKEN': args.token,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
+          headers: gitlabHeaders(args.token, { 'Content-Type': 'application/json' }),
           body: JSON.stringify({ query, variables }),
           signal: args.signal,
         },
@@ -561,6 +810,65 @@ export class GitLabTransport {
     }
 
     if (Array.isArray(body.errors) && body.errors.length > 0) {
+      const missingOptional = extractMissingGraphQlOptionalFields(body.errors);
+      if (missingOptional.length > 0 && !args.retriedOmit) {
+        let omitted = this.omittedGraphQlFields.get(args.instance.id);
+        if (!omitted) {
+          omitted = new Set();
+          this.omittedGraphQlFields.set(args.instance.id, omitted);
+        }
+        for (const field of missingOptional) omitted.add(field);
+        return await this.executeBatchGraphQl({ ...args, retriedOmit: true });
+      }
+      if (isGraphQlComplexityError(body.errors)) {
+        const splitDepth = args.splitDepth ?? 0;
+        if (
+          splitDepth < MAX_GRAPHQL_COMPLEXITY_SPLIT_DEPTH &&
+          args.statusIids.length + args.discoveryBranches.length > 1
+        ) {
+          let left: { statusIids: readonly number[]; discoveryBranches: readonly string[] };
+          let right: { statusIids: readonly number[]; discoveryBranches: readonly string[] };
+          if (args.statusIids.length > 0 && args.discoveryBranches.length > 0) {
+            left = { statusIids: args.statusIids, discoveryBranches: [] };
+            right = { statusIids: [], discoveryBranches: args.discoveryBranches };
+          } else if (args.statusIids.length > 1) {
+            const mid = Math.ceil(args.statusIids.length / 2);
+            left = { statusIids: args.statusIids.slice(0, mid), discoveryBranches: [] };
+            right = { statusIids: args.statusIids.slice(mid), discoveryBranches: [] };
+          } else {
+            const mid = Math.ceil(args.discoveryBranches.length / 2);
+            left = { statusIids: [], discoveryBranches: args.discoveryBranches.slice(0, mid) };
+            right = { statusIids: [], discoveryBranches: args.discoveryBranches.slice(mid) };
+          }
+          const first = await this.executeBatchGraphQl({
+            ...args,
+            ...left,
+            splitDepth: splitDepth + 1,
+          });
+          if (first === 'fallback-to-rest' || first.kind !== 'success') return first;
+          const second = await this.executeBatchGraphQl({
+            ...args,
+            ...right,
+            splitDepth: splitDepth + 1,
+          });
+          if (second === 'fallback-to-rest' || second.kind !== 'success') return second;
+          const mergedRateLimit = second.batch.rateLimit ?? first.batch.rateLimit;
+          return {
+            kind: 'success',
+            batch: {
+              pullRequests: [...first.batch.pullRequests, ...second.batch.pullRequests],
+              discoveries: [...first.batch.discoveries, ...second.batch.discoveries],
+              rateLimit: mergedRateLimit
+                ? {
+                    ...mergedRateLimit,
+                    cost: (first.batch.rateLimit?.cost ?? 1) + (second.batch.rateLimit?.cost ?? 1),
+                  }
+                : null,
+            },
+          };
+        }
+        return 'fallback-to-rest';
+      }
       if (isGraphQlSchemaIncompatibility(body.errors)) return 'fallback-to-rest';
       const firstMsg = String(body.errors[0]?.message ?? 'GitLab GraphQL error');
       if (/unauthorized|invalid token|not logged in/i.test(firstMsg)) {
@@ -578,8 +886,10 @@ export class GitLabTransport {
         message: `GitLab project not found or inaccessible: ${args.repoPath}`,
       };
     }
+    this.rememberProjectId(args.instance.id, args.repoPath, project.id);
 
     const statusByIid = new Map<number, PrObservation>();
+    const uncheckedCandidates: Array<{ iid: number; headSha: string }> = [];
     let statusBatchOk = true;
     if (args.statusIids.length > 0) {
       const statusNodes = (project.statusMrs as { nodes?: unknown } | undefined)?.nodes;
@@ -588,10 +898,27 @@ export class GitLabTransport {
       } else {
         for (const node of statusNodes) {
           const parsed = parseGraphQlMrNode(node);
-          if (parsed) statusByIid.set(parsed.number, parsed);
+          if (parsed) {
+            statusByIid.set(parsed.number, parsed);
+            if (parsed.status === 'open' && isUncheckedMergeStatus(node)) {
+              uncheckedCandidates.push({
+                iid: parsed.number,
+                headSha: parsed.headSha ?? parsed.updatedAt,
+              });
+            }
+          }
         }
       }
     }
+
+    const nudgeRequests = await this.nudgeUncheckedMrs({
+      instance: args.instance,
+      repoPath: args.repoPath,
+      token: args.token,
+      candidates: uncheckedCandidates,
+      statusByIid,
+      signal: args.signal,
+    });
 
     const pullRequests = args.statusIids.map((iid) =>
       statusBatchOk
@@ -599,34 +926,57 @@ export class GitLabTransport {
         : { prNumber: iid, pr: null, ok: false }
     );
 
-    const discoveries = args.discoveryBranches.map((branch, index) => {
-      const openNodes = (project[`dOpen${index}`] as { nodes?: unknown } | undefined)?.nodes;
-      const mergedNodes = (project[`dMerged${index}`] as { nodes?: unknown } | undefined)?.nodes;
-      const closedNodes = (project[`dClosed${index}`] as { nodes?: unknown } | undefined)?.nodes;
+    let discoveries: ParsedPrPollBatch['discoveries'] = [];
+    if (args.discoveryBranches.length > 0) {
+      const openNodes = (project.dOpen as { nodes?: unknown } | undefined)?.nodes;
+      const mergedNodes = (project.dMerged as { nodes?: unknown } | undefined)?.nodes;
+      const closedNodes = (project.dClosed as { nodes?: unknown } | undefined)?.nodes;
       if (!Array.isArray(openNodes) || !Array.isArray(mergedNodes) || !Array.isArray(closedNodes)) {
-        return { branch, prs: [], ok: false };
+        discoveries = args.discoveryBranches.map((branch) => ({ branch, prs: [], ok: false }));
+      } else {
+        const expectedRepoPath = normalizeProjectPath(args.repoPath);
+        const matchesSameRepo = (obs: PrObservation): boolean =>
+          !obs.headRepository || obs.headRepository === expectedRepoPath;
+        const openByBranch = new Map<string, PrObservation[]>();
+        for (const node of openNodes) {
+          const parsed = parseGraphQlMrNode(node);
+          if (!parsed || !matchesSameRepo(parsed)) continue;
+          const list = openByBranch.get(parsed.headRefName);
+          if (list) list.push(parsed);
+          else openByBranch.set(parsed.headRefName, [parsed]);
+        }
+        const terminalByBranch = new Map<string, PrObservation[]>();
+        for (const node of [...mergedNodes, ...closedNodes]) {
+          const parsed = parseGraphQlMrNode(node);
+          if (!parsed || !matchesSameRepo(parsed)) continue;
+          const list = terminalByBranch.get(parsed.headRefName);
+          if (list) list.push(parsed);
+          else terminalByBranch.set(parsed.headRefName, [parsed]);
+        }
+        discoveries = args.discoveryBranches.map((branch) => {
+          const openList = (openByBranch.get(branch) ?? []).sort(
+            (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+          );
+          const openPr = openList[0];
+          const terminalCandidates = (terminalByBranch.get(branch) ?? []).sort(
+            (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+          );
+          const prs: PrObservation[] = [];
+          if (openPr) prs.push(openPr);
+          if (terminalCandidates[0] && terminalCandidates[0].url !== openPr?.url) {
+            prs.push(terminalCandidates[0]);
+          }
+          return { branch, prs, ok: true };
+        });
       }
-      const openPr = openNodes
-        .map(parseGraphQlMrNode)
-        .find((item): item is PrObservation => item !== null);
-      const terminalCandidates = [...mergedNodes, ...closedNodes]
-        .map(parseGraphQlMrNode)
-        .filter((item): item is PrObservation => item !== null)
-        .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
-      const prs: PrObservation[] = [];
-      if (openPr) prs.push(openPr);
-      if (terminalCandidates[0] && terminalCandidates[0].url !== openPr?.url) {
-        prs.push(terminalCandidates[0]);
-      }
-      return { branch, prs, ok: true };
-    });
+    }
 
     return {
       kind: 'success',
       batch: {
         pullRequests,
         discoveries,
-        rateLimit: parseGitLabRateLimitHeaders(res.headers, now),
+        rateLimit: parseGitLabRateLimitHeaders(res.headers, now, 1 + nudgeRequests),
       },
     };
   }
@@ -639,9 +989,10 @@ export class GitLabTransport {
     discoveryBranches: readonly string[];
     signal?: AbortSignal;
   }): Promise<PrPollQueryOutcome> {
-    const baseApi = `${buildGitLabProjectApiBase(args.instance, args.repoPath)}/merge_requests`;
+    const baseApi = `${this.resolveProjectApiBase(args.instance, args.repoPath)}/merge_requests`;
     const headers = gitlabHeaders(args.token);
-    let latestRateLimit: ParsedPrPollBatch['rateLimit'] = null;
+    const rateLimitRef: { current: ParsedPrPollBatch['rateLimit'] } = { current: null };
+    let httpRequestCount = 0;
 
     const restGet = async (
       url: string
@@ -649,6 +1000,7 @@ export class GitLabTransport {
       | { ok: true; data: unknown }
       | { ok: false; outcome: Exclude<PrPollQueryOutcome, { kind: 'success' }> }
     > => {
+      httpRequestCount += 1;
       let res: Response;
       try {
         res = await this.apiRequest(
@@ -669,7 +1021,7 @@ export class GitLabTransport {
         };
       }
       const now = this.nowMs();
-      latestRateLimit = parseGitLabRateLimitHeaders(res.headers, now) ?? latestRateLimit;
+      rateLimitRef.current = parseGitLabRateLimitHeaders(res.headers, now) ?? rateLimitRef.current;
       if (!res.ok) {
         const classified = classifyGitLabHttpError(
           res.status,
@@ -700,6 +1052,7 @@ export class GitLabTransport {
     };
 
     const statusByIid = new Map<number, PrObservation>();
+    const uncheckedCandidates: Array<{ iid: number; headSha: string }> = [];
     if (args.statusIids.length > 0) {
       const params = new URLSearchParams({ scope: 'all', per_page: '100' });
       for (const iid of args.statusIids) params.append('iids[]', String(iid));
@@ -710,11 +1063,24 @@ export class GitLabTransport {
       }
       const openIidsNeedingPipeline: number[] = [];
       for (const item of listRes.data) {
+        if (item && typeof item === 'object') {
+          this.rememberProjectId(
+            args.instance.id,
+            args.repoPath,
+            (item as Record<string, unknown>).project_id
+          );
+        }
         const parsed = parseRestMrItem(item);
         if (parsed) {
           statusByIid.set(parsed.number, parsed);
-          if ((parsed.status === 'open' || parsed.status === 'draft') && parsed.ciState === null) {
+          const lacksPipelineField = !(item && typeof item === 'object' && 'head_pipeline' in item);
+          if ((parsed.status === 'open' || parsed.status === 'draft') && lacksPipelineField) {
             openIidsNeedingPipeline.push(parsed.number);
+          } else if (parsed.status === 'open' && isUncheckedMergeStatus(item)) {
+            uncheckedCandidates.push({
+              iid: parsed.number,
+              headSha: parsed.headSha ?? parsed.updatedAt,
+            });
           }
         }
       }
@@ -731,11 +1097,30 @@ export class GitLabTransport {
           continue;
         }
         const parsed = parseRestMrItem(detail.data);
-        if (parsed) statusByIid.set(parsed.number, parsed);
+        if (parsed) {
+          statusByIid.set(parsed.number, parsed);
+          if (parsed.status === 'open' && isUncheckedMergeStatus(detail.data)) {
+            uncheckedCandidates.push({
+              iid: parsed.number,
+              headSha: parsed.headSha ?? parsed.updatedAt,
+            });
+          }
+        }
       }
     }
 
+    const nudgeRequests = await this.nudgeUncheckedMrs({
+      instance: args.instance,
+      repoPath: args.repoPath,
+      token: args.token,
+      candidates: uncheckedCandidates,
+      statusByIid,
+      signal: args.signal,
+    });
+    httpRequestCount += nudgeRequests;
+
     const discoveries: ParsedPrPollBatch['discoveries'] = [];
+    const discoveryIidsNeedingPipeline = new Set<number>();
     for (const branch of args.discoveryBranches) {
       const makeParams = (state: 'opened' | 'all', perPage: string) =>
         new URLSearchParams({
@@ -759,13 +1144,53 @@ export class GitLabTransport {
       const prs: PrObservation[] = [];
       const seen = new Set<string>();
       for (const item of [...openRes.data, ...allRes.data]) {
+        if (item && typeof item === 'object') {
+          this.rememberProjectId(
+            args.instance.id,
+            args.repoPath,
+            (item as Record<string, unknown>).project_id
+          );
+        }
         const parsed = parseRestMrItem(item);
         if (parsed && !seen.has(parsed.url)) {
           seen.add(parsed.url);
-          prs.push(parsed);
+          const resolved = statusByIid.get(parsed.number) ?? parsed;
+          prs.push(resolved);
+          const lacksPipelineField = !(item && typeof item === 'object' && 'head_pipeline' in item);
+          if (
+            (resolved.status === 'open' || resolved.status === 'draft') &&
+            lacksPipelineField &&
+            !statusByIid.has(resolved.number)
+          ) {
+            discoveryIidsNeedingPipeline.add(resolved.number);
+          }
         }
       }
       discoveries.push({ branch, prs, ok: true });
+    }
+
+    if (discoveryIidsNeedingPipeline.size > 0) {
+      const enriched = new Map<number, PrObservation>();
+      const details = await mapWithConcurrency(
+        [...discoveryIidsNeedingPipeline],
+        DEFAULT_POLL_CONCURRENCY,
+        (iid) => restGet(`${baseApi}/${iid}`)
+      );
+      for (const detail of details) {
+        if (!detail.ok) {
+          if (detail.outcome.kind === 'rate-limited' || detail.outcome.kind === 'token-invalid') {
+            return detail.outcome;
+          }
+          continue;
+        }
+        const parsed = parseRestMrItem(detail.data);
+        if (parsed) enriched.set(parsed.number, parsed);
+      }
+      if (enriched.size > 0) {
+        for (const entry of discoveries) {
+          entry.prs = entry.prs.map((pr) => enriched.get(pr.number) ?? pr);
+        }
+      }
     }
 
     return {
@@ -777,7 +1202,9 @@ export class GitLabTransport {
           ok: true,
         })),
         discoveries,
-        rateLimit: latestRateLimit,
+        rateLimit: rateLimitRef.current
+          ? { ...rateLimitRef.current, cost: Math.max(1, httpRequestCount) }
+          : null,
       },
     };
   }
@@ -787,6 +1214,9 @@ export class GitLabTransport {
     this.disposed = true;
     this.dispatchers.clear();
     this.restFallbackInstances.clear();
+    this.omittedGraphQlFields.clear();
+    this.projectIdCache.clear();
+    this.recheckState.clear();
     this.disposePromise = (async () => {
       await Promise.all([
         Effect.runPromise(Scope.close(this.scope, Exit.void)).catch(() => undefined),

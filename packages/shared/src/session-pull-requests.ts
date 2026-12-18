@@ -1,3 +1,9 @@
+import {
+  deriveGitHostInstanceId,
+  normalizeGitHostBaseUrl,
+  type GitHostInstanceDescriptor,
+  type RemoteRepoRef,
+} from './git-host';
 import { resolveProjectGitHubRepo, resolveProjectRemoteRepo } from './project';
 import { isPullRequestUnlinked, readSessionPullRequestLinks } from './session-pull-request-links';
 import { parsePullRequestUrl, type PullRequestProvider } from './pull-request-url';
@@ -137,12 +143,44 @@ export type SessionPullRequestView = {
 export type SessionPullRequestViewSource = SessionPullRequestSource &
   Partial<Pick<SessionMeta, 'pullRequestState' | 'project' | 'projectRun' | 'repoFullName'>>;
 
+/**
+ * Extract GitLab host descriptors already recorded on a Session's `project` or
+ * `projectRun` so renderer and daemon URL parsing preserve subpath self-hosted
+ * base URLs (e.g. `https://git.corp.internal/gitlab`) without extra host plumbing.
+ */
+export function knownGitHostInstancesFromSession(
+  meta: Pick<SessionPullRequestViewSource, 'project' | 'projectRun'> | null | undefined
+): GitHostInstanceDescriptor[] {
+  if (!meta) return [];
+  const byBaseUrl = new Map<string, GitHostInstanceDescriptor>();
+  const addRemote = (remote: RemoteRepoRef | undefined) => {
+    if (!remote || remote.provider !== 'gitlab') return;
+    const baseUrl = normalizeGitHostBaseUrl(remote.baseUrl);
+    if (!baseUrl) return;
+    const key = baseUrl.toLowerCase();
+    if (byBaseUrl.has(key)) return;
+    byBaseUrl.set(key, {
+      id: deriveGitHostInstanceId('gitlab', baseUrl),
+      kind: 'gitlab',
+      baseUrl,
+    });
+  };
+  addRemote(resolveProjectRemoteRepo(meta.project));
+  if (meta.projectRun?.members) {
+    for (const member of Object.values(meta.projectRun.members)) {
+      addRemote(member.remoteRepo);
+    }
+  }
+  return [...byBaseUrl.values()];
+}
+
 export function resolveSessionPullRequestViews(
   meta: SessionPullRequestViewSource | null | undefined
 ): SessionPullRequestView[] {
   const prs = resolveSessionPullRequests(meta);
+  const knownInstances = knownGitHostInstancesFromSession(meta);
   const identities = prs.map((pr) => {
-    const parts = parsePullRequestUrl(pr.url);
+    const parts = parsePullRequestUrl(pr.url, knownInstances);
     const legacy = getSessionPullRequestLegacyFields(pr);
     return {
       provider: parts?.provider ?? null,
@@ -340,9 +378,10 @@ export function resolveSessionPullRequestLinkList(
     view,
     primary: view.url === primary?.url,
   }));
+  const knownInstances = knownGitHostInstancesFromSession(meta);
   for (const record of readSessionPullRequestLinks(meta)) {
     if (record.state !== 'linked' || associatedKeys.has(record.key)) continue;
-    const parts = parsePullRequestUrl(record.url);
+    const parts = parsePullRequestUrl(record.url, knownInstances);
     items.push({
       kind: 'pending',
       url: record.url,
