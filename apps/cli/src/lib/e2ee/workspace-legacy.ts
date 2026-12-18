@@ -1,3 +1,4 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { decodeE2eeIntentRecord } from '@lody/shared';
@@ -33,7 +34,10 @@ import { e2eeRpcResource } from '@lody/loro-streams-rpc/e2ee-resource';
 import { getLogger } from '../../utils/logger';
 import { encryptedMemberRequester, lazyExecutionJournal } from './agent-execution';
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '@lody/loro-streams-rpc/e2ee-native';
-import { createLoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
+import {
+  createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+} from '@lody/loro-streams-rpc';
 import {
   makeEncryptedRpcListener,
   makeEncryptedStreamsChannel,
@@ -99,6 +103,7 @@ import {
 } from '@lody/e2ee-core/services';
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
+import { readTimeoutEnv } from '../loro/timeout-utils';
 import {
   attachNativeEncryptedWorkspace,
   nativeLocalIdentities,
@@ -116,7 +121,7 @@ import {
   type WorkspaceEpochPhase,
   type WorkspaceStreamsContent,
 } from '@lody/shared/workspace-streams-content';
-import { makeCliE2eeCustody, type MachineKeyring } from './custody';
+import { makeCliE2eeCustody } from './custody';
 import {
   eraseRemovedWorkspace,
   readRemoval,
@@ -174,7 +179,6 @@ async function retireRevokedMachineIdentity(
     accountId: string;
     workspaceId: string;
     genesisHash: string;
-    keyring?: MachineKeyring;
     cloud?: Pick<CloudE2eePort, 'getContentToken'>;
   },
   exclusive: boolean
@@ -185,16 +189,12 @@ async function retireRevokedMachineIdentity(
   const cloud = options.cloud;
   const receipt = await readRevokedDevice(directory);
   const matchingReceipt = receipt?.genesisHash === options.genesisHash ? receipt : null;
-  // Offline local-agent preparation needs no second OS-keyring subprocess when no
-  // revocation receipt exists for this workspace.
   if (!matchingReceipt && !cloud) return;
   const revoked = await Effect.runPromise(
     Effect.scoped(
       Effect.gen(function* () {
         const custody = yield* makeCliE2eeCustody({
           directory: join(directory, 'custody'),
-          requireOsProtection: existsSync(`${directory}.require-os`),
-          keyring: options.keyring,
         });
         const { Bytes } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
         const genesis = yield* Effect.fromResult(Bytes.genesisHash(bytes(options.genesisHash)));
@@ -446,11 +446,7 @@ export async function prepareCliE2eeMachineLegacy(
 
 /** Build the retained machine identity, possession proof and fixed credential
  * binding for the desktop-generated pairing session. No admission or cloud I/O. */
-async function prepareMachine(
-  options: Omit<LocalE2eePrepareRequestV2, 'type' | 'version'> & {
-    keyring?: MachineKeyring;
-  }
-) {
+async function prepareMachine(options: Omit<LocalE2eePrepareRequestV2, 'type' | 'version'>) {
   const binding = Binding.parse({
     workspaceId: options.workspaceId,
     genesisHash: options.genesisHash,
@@ -463,8 +459,6 @@ async function prepareMachine(
         const journal = yield* openMachinePairingJournal(directory);
         const custody = makeCliE2eeCustody({
           directory: join(directory, 'custody'),
-          requireOsProtection: existsSync(`${directory}.require-os`),
-          keyring: options.keyring,
         });
         return yield* journal
           .prepare(
@@ -522,7 +516,6 @@ type CliE2eeWorkspaceOptions = {
   onRemoved?: (reason: 'member-removed' | 'device-revoked', recorded: boolean) => Promise<void>;
   /** The durable `upgrade-required` halt was recorded; cancel running turns. */
   onUpgradeRequired?: () => void;
-  keyring?: MachineKeyring;
   signal?: AbortSignal;
 };
 const Activation = z
@@ -1120,8 +1113,6 @@ async function openWorkspaceOwned(
     Effect.gen(function* () {
       const custody = yield* makeCliE2eeCustody({
         directory: join(directory, 'custody'),
-        requireOsProtection: existsSync(`${directory}.require-os`),
-        keyring: options.keyring,
       });
       const { Bytes, hashRecordBytes } = yield* Effect.promise(
         () => import('@lody/e2ee-core/protocol')
@@ -1694,6 +1685,7 @@ async function openWorkspaceOwned(
         credential,
         custody,
         signingPublicKey: hex(device.publicKey.toBytes()),
+        deviceId: hex(device.deviceId),
         preConfirmedPairing,
         preConfirmedTip,
         preConfirmedReadStartedAt,
@@ -1866,6 +1858,7 @@ async function openWorkspaceOwned(
           return yield* makeEncryptedStreamsChannel<FeatureCall, LocalMachineRpcResponse>({
             workspaceId: options.workspaceId,
             requesterDevice: opened.signingPublicKey,
+            requesterDeviceId: opened.deviceId,
             client,
             acceptResponse: async (_prepared, call, frame) =>
               (await run(dispatchNative.acceptFeatureResponse(call.input, frame))) ?? undefined,
@@ -2032,7 +2025,12 @@ async function openWorkspaceOwned(
         undefined,
         process.env.LODY_LORO_STREAMS_WS_ENABLED
       );
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       return createLoroStreamsJsonStreamClient({
+        host: cliStreamsHost,
         bucketId,
         getBaseUrl: provider.getGatewayBaseUrl,
         getToken: () => Effect.runPromise(provider.getToken()),
@@ -2043,6 +2041,7 @@ async function openWorkspaceOwned(
           `${options.workspaceId}:e2ee-rpc:${opened.signingPublicKey}`,
           createPresenceWebSocketAuthLegacy(authCallback)
         ),
+        timeout: { connectTimeoutMs: rpcConnectTimeoutMs },
         ...(signal
           ? {
               fetchImpl: (url: string, init?: RequestInit) => {
@@ -3434,7 +3433,6 @@ export type CliE2eeRemoteActivation = {
  * shows key installation. The pending record lets a daemon or restart finish that pairing. */
 export async function retainCliE2eeMachineBootstrapLegacy(
   input: z.infer<typeof MachineBootstrapV2DataSchema>,
-  keyring?: MachineKeyring,
   options: { pendingPairingSessionId?: string } = {}
 ) {
   const value = MachineBootstrapV2DataSchema.parse(input);
@@ -3452,7 +3450,7 @@ export async function retainCliE2eeMachineBootstrapLegacy(
         CLI_E2EE_REMOTE_ACTIVATION_FILE,
         JSON.stringify(pointer)
       );
-    await retainMachineBootstrap(value, keyring);
+    await retainMachineBootstrap(value);
   });
 }
 
@@ -3489,10 +3487,7 @@ async function readRemoteActivationPointer(directory: string) {
     await file.close();
   }
 }
-async function retainMachineBootstrap(
-  input: z.infer<typeof MachineBootstrapV2DataSchema>,
-  keyring?: MachineKeyring
-) {
+async function retainMachineBootstrap(input: z.infer<typeof MachineBootstrapV2DataSchema>) {
   const unsigned = MachineBootstrapV2DataSchema.parse(input);
   const value = await Effect.runPromise(
     Effect.scoped(
@@ -3502,10 +3497,6 @@ async function retainMachineBootstrap(
             cliE2eeIdentityDirectory(unsigned.accountId, unsigned.workspaceId),
             'custody'
           ),
-          requireOsProtection: existsSync(
-            `${cliE2eeIdentityDirectory(unsigned.accountId, unsigned.workspaceId)}.require-os`
-          ),
-          keyring,
         });
         const { Bytes } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
         const device = yield* custody.openDevice(
@@ -3526,24 +3517,16 @@ async function retainMachineBootstrap(
 }
 /** Reopen existing protected credentials only. The leased temporary owner closes before Fleet opens.
  * An admitted machine still waiting for its key returns `pendingActivation`; the daemon finishes it. */
-export async function loadCliE2eeMachineBootstrapLegacy(
-  reference: string,
-  machineId: string,
-  keyring?: MachineKeyring
-) {
+export async function loadCliE2eeMachineBootstrapLegacy(reference: string, machineId: string) {
   const [accountId, workspaceId, extra] = reference.split('/');
   if (!accountId || !workspaceId || extra !== undefined) throw new Error('e2ee_pairing_required');
-  if (await eraseRemovedWorkspace({ accountId, workspaceId, keyring }))
+  if (await eraseRemovedWorkspace({ accountId, workspaceId }))
     throw new Error('e2ee_member_removed');
   return withMachineBootstrapLease(accountId, workspaceId, () =>
-    loadMachineBootstrap(reference, machineId, keyring)
+    loadMachineBootstrap(reference, machineId)
   );
 }
-async function loadMachineBootstrap(
-  reference: string,
-  machineId: string,
-  keyring?: MachineKeyring
-) {
+async function loadMachineBootstrap(reference: string, machineId: string) {
   const [accountId, workspaceId, extra] = reference.split('/');
   if (!accountId || !workspaceId || extra !== undefined) throw new Error('e2ee_pairing_required');
   const directory = cliE2eeIdentityDirectory(accountId, workspaceId);
@@ -3585,8 +3568,6 @@ async function loadMachineBootstrap(
       Effect.gen(function* () {
         const custody = yield* makeCliE2eeCustody({
           directory: join(directory, 'custody'),
-          requireOsProtection: existsSync(`${directory}.require-os`),
-          keyring,
         });
         const { Bytes } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
         const genesis = Result.getOrThrow(Bytes.genesisHash(bytes(bootstrap.genesisHash)));

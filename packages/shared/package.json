@@ -24,6 +24,7 @@
     "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
     "./e2ee-local-pairing": "./src/e2ee-local-pairing.ts",
     "./workspace-streams-persistence": "./src/workspace-streams-persistence.ts",
+    "./streams-attribution": "./src/streams-attribution.ts",
     "./streams-crdt-factory": "./src/streams-crdt-factory.ts",
     "./streams-transport-diagnostics": "./src/streams-transport-diagnostics.ts",
     "./workspace-streams-content": "./src/workspace-streams-content.ts",
@@ -177,6 +178,7 @@
       "types": "./src/plugins/instabox.ts",
       "import": "./src/plugins/instabox.ts"
     },
+    "./code-collab": "./src/code-collab.ts",
     "./local-machine-rpc": {
       "types": "./src/local-machine-rpc.ts",
       "import": "./src/local-machine-rpc.ts"
@@ -312,6 +314,7 @@
     "mdast-util-from-markdown": "^2.0.2",
     "immer": "^10.2.0",
     "fzstd": "0.1.1",
+    "@loro-dev/streams-client": "catalog:",
     "@loro-dev/streams-crdt": "catalog:",
     "acp-extension-dsh": "workspace:*",
     "better-auth": "catalog:",

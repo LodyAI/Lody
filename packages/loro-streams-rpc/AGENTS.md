@@ -28,13 +28,12 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   `e2ee_member_removed`; never as generic `e2ee_rpc_denied`.
 - Encrypted dispatch retains exact frames across retry/fallback. Receipt ACK never
   completes the shared execution claim. [Ownership/close](README.md#encrypted-dispatch).
-- Request stream ids are workspace/machine scoped:
-  `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
+- Encrypted Streams replies use the verified request signer’s ledger device ID.
+- Ordinary `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
   `<workspaceId>:rpc:req:<machineId>`.
-- New Web runtime clients share one workspace-level response stream per runtime:
-  `getLoroWorkspaceRpcResponseStreamId(workspaceId)` returns `<workspaceId>:rpc:res`,
-  and the runtime appends `:<uuid>` before sending that exact stream id in each
-  request `replyTo`.
+- Web runtimes share one response stream per workspace. Append `:<uuid>` to
+  `getLoroWorkspaceRpcResponseStreamId(workspaceId)` (`<workspaceId>:rpc:res`)
+  and send that exact ID in each request’s `replyTo`.
 - `getLoroMachineRpcResponseStreamId(workspaceId, machineId)` remains the legacy
   response stream base for direct `LoroStreamsMachineRpcClient` construction and
   old clients. Servers must continue to append to the request's `replyTo` and accept
@@ -43,19 +42,20 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   methods are on `LoroStreamsMachineRpcClient`.
 - `createLoroStreamsJsonStreamClient` append must select its shard **stably** per stream
   id (`selectStableShardUrl`), never randomly.
-- JSON append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 10000`; keep
+- JSON connect/append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 30000`; keep
   RPC deadlines independent of bulk uploads.
 - `readJsonLive` keeps `liveIdleTimeoutMs` (default 120s; `0` disables) and aborts
   with plain `AbortError`, so `runResponseLoop` / `runLoop` resume saved offsets.
-- Web Machine RPC responses are **SSE-first with a bounded long-poll fallback**, owned by
-  `LoroStreamsLiveModePolicy` (`src/live-mode-policy.ts`) and passed to
-  `LoroStreamsRpcResponseDispatcher` as `liveModePolicy`; it picks the mode per read, so do
-  **not** re-pin a static `liveMode` on the web json stream client. It falls back on
-  unsupported SSE, failed reads and response starvation. Appended Roost input writes
-  renew the shared response read once after 2s; retain offsets, pending calls and
-  deadlines, never replay the write or infer acceptance. Stop/cancel removes that
-  recovery; explicit pins disable it. Read the linked Machine RPC map before changes.
+- Pass `LoroStreamsLiveModePolicy` to the web response dispatcher for SSE-first reads
+  with bounded long-poll fallback. Keep selection per read and preserve the
+  [foreground renewal contract](../../.agents/docs/rpc-loro-streams-rpc.md#foreground-input-and-control-receipt-recovery).
   CLI request reads keep static `'sse'` plus the watchdog.
+- Only the response dispatcher owns [response retries](README.md#request-deadlines).
+  Retain backoff across transport changes. Bound early reads on wake or while
+  awaiting receipts after append. Share deadline probes across pending calls
+  and preserve the regular retry schedule when a probe fails.
+  Exclude idle subscriptions and honor server retry hints. Advance only after
+  handling replies and suppress replayed notifications within a partial page.
 - The CLI owns/listens to the request stream via `src/machine-rpc-server.ts`
   `LoroStreamsMachineRpcServer`.
 - Handler permits wait inside tracked tasks, never behind ordinary intake. Bound
@@ -70,9 +70,9 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   Stop fences queued handlers; retain started work until its raw completion.
 - Ordinary history proofs require both proxy principals; encrypted reads retain exact-session fences through sending. Writes require intent-bound editing proofs and durable claims until proof expiry; uncertain outcomes never replay. Recheck cancellation and deadlines after authorization and persistence.
 - Keep precondition refusals until expiry. Conflicting IDs and unavailable request state fail closed. Details: [history readiness](../../.agents/docs/rpc-loro-streams-rpc.md#history-readiness-and-error-provenance).
-- Session orchestration authorization is checked source-side with the source CLI
+- Session orchestration authorization uses the source CLI
   token because workspace RPC cannot authenticate a claimed requester identity.
-  Automation controls require target-verified operation-bound proof.
+  [Session](../../.agents/docs/rpc-loro-streams-rpc.md#ordinary-session-control) and automation controls require target-verified operation-bound proof.
   `session/live-status` reads the target
   daemon's active-presence controller and must not infer liveness from durable
   `SessionMeta.status` or message pointers.

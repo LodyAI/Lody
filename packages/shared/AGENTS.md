@@ -4,6 +4,9 @@
 
 Discover archive/restore/delete from one ready Repo snapshot, never UI caches.
 Archive uses `collectSessionArchiveTargets`; restore/delete keep direct containment.
+Keep Flock, `listDoc`, and `resolveSessionOperationTargetsFromMetas` in parity;
+use `readRepoArchiveTreeTargets` only for immediate no-dialog archive reuse (never post-modal
+or UI-cache snapshots), and restrict `readWarmArchiveTreeTargets` to status-view/undo flows.
 Exact deletion bypasses discovery: [relations](../../specs/session-relations.md),
 [parent/unread contracts](src/AGENTS.md#session-relations-and-unread).
 

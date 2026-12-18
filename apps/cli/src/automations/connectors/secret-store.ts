@@ -1,6 +1,7 @@
-import { createSystemKeyringVault } from '@/lib/keyring-vault';
-
-const KEYRING_SERVICE = 'Lody Bot Connectors';
+import path from 'node:path';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { PrivateSecretStore, redactedStorageErrorDetails } from '@/lib/private-secret-store';
+import { getLogger } from '@/utils/logger';
 
 export interface ConnectorSecretStore {
   get(connectionId: string): Promise<Record<string, string> | null>;
@@ -44,30 +45,40 @@ function parseSecretPayload(raw: string | undefined | null): Record<string, stri
 }
 
 /**
- * Machine-local credential vault for Bot Connector Connections.
- *
- * Uses the OS credential store (`@napi-rs/keyring`; Linux requires durable
- * Secret Service) and fails closed when unavailable or locked. Secrets never
- * enter plaintext files, SQLite tables, or synced Workspace Flock documents.
+ * Machine-local private owner-only file-backed credential vault for Bot
+ * Connector Connections (`<LodyDataDir>/bot-connectors`, `0700` dir / `0600`
+ * atomic files). Fails closed when unavailable or misconfigured; secrets never
+ * enter SQLite tables, logs, or synced Workspace Flock documents.
  */
 export class SystemConnectorSecretStore implements ConnectorSecretStore {
   private readonly scopeKey: string;
-  private readonly vault = createSystemKeyringVault(KEYRING_SERVICE);
+  private readonly store: PrivateSecretStore;
 
-  constructor(options: { machineId: string; workspaceId: string }) {
+  constructor(options: {
+    machineId: string;
+    workspaceId: string;
+    directory?: string | (() => string);
+  }) {
     this.scopeKey = `${options.machineId}:${options.workspaceId}`;
+    this.store = new PrivateSecretStore(
+      options.directory ?? (() => path.join(getLodyDataDir(), 'bot-connectors'))
+    );
   }
 
-  private keyringAccount(connectionId: string): string {
+  private secretKey(connectionId: string): string {
     return `${this.scopeKey}:${connectionId}`;
   }
 
   async get(connectionId: string): Promise<Record<string, string> | null> {
     let raw: string | undefined;
     try {
-      raw = await this.vault.get(this.keyringAccount(connectionId));
-    } catch {
-      throw new Error('The system credential store is unavailable or locked');
+      raw = await this.store.read(this.secretKey(connectionId));
+    } catch (error) {
+      getLogger().error(
+        'Connector credential store read failed',
+        redactedStorageErrorDetails(error)
+      );
+      throw new Error('The local credential store is unavailable', { cause: error });
     }
     return parseSecretPayload(raw);
   }
@@ -75,17 +86,29 @@ export class SystemConnectorSecretStore implements ConnectorSecretStore {
   async set(connectionId: string, secrets: Readonly<Record<string, string>>): Promise<void> {
     const serialized = JSON.stringify(secrets);
     try {
-      await this.vault.set(this.keyringAccount(connectionId), serialized);
-    } catch {
-      throw new Error('Could not save the connector credential in the system credential store');
+      await this.store.write(this.secretKey(connectionId), serialized);
+    } catch (error) {
+      getLogger().error(
+        'Connector credential store write failed',
+        redactedStorageErrorDetails(error)
+      );
+      throw new Error('Could not save the connector credential in the local credential store', {
+        cause: error,
+      });
     }
   }
 
   async delete(connectionId: string): Promise<void> {
     try {
-      await this.vault.delete(this.keyringAccount(connectionId));
-    } catch {
-      throw new Error('Could not remove the connector credential from the system credential store');
+      await this.store.remove(this.secretKey(connectionId));
+    } catch (error) {
+      getLogger().error(
+        'Connector credential store delete failed',
+        redactedStorageErrorDetails(error)
+      );
+      throw new Error('Could not remove the connector credential from the local credential store', {
+        cause: error,
+      });
     }
   }
 }

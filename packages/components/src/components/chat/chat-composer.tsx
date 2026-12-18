@@ -53,6 +53,7 @@ import {
   CombinedMentionTextarea,
   type CombinedMentionTextareaHandle,
 } from '@/components/mentions/combined-mention-textarea';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
 import {
   getComposerMentionChip,
   wrapPastedTextChipLabel,
@@ -805,6 +806,8 @@ export interface ChatComposerProps {
   extraAttachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   /** Per-turn MCP selection, rendered as a second level of the "+" menu. */
   mcp?: AttachmentAddMenuMcp;
+  /** Desktop Composer Slash Command Hub controller. */
+  slashHub?: SlashHubController;
   /** Comment reference items attached to this message */
   commentReferenceItems?: CommentReferenceChipItem[];
   /** Remove a comment reference by localId */
@@ -930,6 +933,7 @@ export function ChatComposer({
   onFileRetry,
   extraAttachmentMentionItems,
   mcp,
+  slashHub,
   commentReferenceItems = [],
   onCommentReferenceRemove,
   onCommentReferenceClick,
@@ -2062,6 +2066,7 @@ export function ChatComposer({
                   mentionActionsRef={composedMentionActionsRef}
                   attachmentMentionItems={attachmentMentionItems}
                   pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
+                  slashHub={!isMobile && !isSheet ? slashHub : undefined}
                   onCopy={handlePromptCopy}
                   rows={effectivePromptRows}
                   enterKeyHint={promptEnterKeyHint}

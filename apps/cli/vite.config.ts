@@ -91,7 +91,6 @@ const bundledNodeBuiltins = new Set([
 const explicitlyExternal = new Set([
   '@loro-dev/roost-node',
   '@loro-dev/loro-repo-engine',
-  '@napi-rs/keyring',
   'better-sqlite3',
   'loro-crdt',
   '@lydell/node-pty',

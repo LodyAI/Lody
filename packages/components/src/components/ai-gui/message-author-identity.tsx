@@ -6,7 +6,6 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   formatAgentAuthorModelDisplayName,
-  formatExternalMessageAuthorName,
   getAgentRoleEmoji,
   type AgentMessageAuthor,
   type ExternalMessageAuthor,
@@ -273,26 +272,35 @@ export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
   );
 });
 
-type ExternalAuthorTranslator = (
-  key: 'sessions.messageAuthor.fromExternal',
-  defaultValue: 'From {{source}}',
-  options: { source: string }
-) => string;
+type ExternalAuthorTranslator = {
+  (
+    key: 'sessions.messageAuthor.fromExternal',
+    defaultValue: 'From {{source}}',
+    options: { source: string }
+  ): string;
+  (key: 'sessions.messageAuthor.externalMessage', defaultValue: 'External message'): string;
+};
 
 export function formatExternalAuthorOrigin(
   t: ExternalAuthorTranslator,
   author: Pick<ExternalMessageAuthor, 'source' | 'label' | 'artifact'>
 ): {
+  hasExplicitLabel: boolean;
   sourceName: string;
   originLabel: string;
   sourceWithArtifact: string;
   originWithArtifact: string;
 } {
-  const sourceName = formatExternalMessageAuthorName(author);
-  const originLabel = t('sessions.messageAuthor.fromExternal', 'From {{source}}', {
-    source: sourceName,
-  });
+  const explicitLabel = author.label?.trim() || undefined;
+  const sourceName =
+    explicitLabel ?? t('sessions.messageAuthor.externalMessage', 'External message');
+  const originLabel = explicitLabel
+    ? t('sessions.messageAuthor.fromExternal', 'From {{source}}', {
+        source: explicitLabel,
+      })
+    : sourceName;
   return {
+    hasExplicitLabel: Boolean(explicitLabel),
     sourceName,
     originLabel,
     sourceWithArtifact: author.artifact ? `${sourceName} · ${author.artifact}` : sourceName,
@@ -307,7 +315,7 @@ export const ExternalMessageAuthorIdentity = memo(function ExternalMessageAuthor
   author: ExternalMessageAuthor;
 }) {
   const { t } = useTranslation();
-  const { sourceName, originLabel } = formatExternalAuthorOrigin(t, author);
+  const { hasExplicitLabel, sourceName, originLabel } = formatExternalAuthorOrigin(t, author);
 
   return (
     <Popover.Root>
@@ -317,11 +325,16 @@ export const ExternalMessageAuthorIdentity = memo(function ExternalMessageAuthor
             variant="ghost"
             size="small"
             icon
-            aria-label={t(
-              'sessions.messageAuthor.externalDetails',
-              'View external source: {{source}}',
-              { source: sourceName }
-            )}
+            aria-label={
+              hasExplicitLabel
+                ? t('sessions.messageAuthor.externalDetails', 'View external source: {{source}}', {
+                    source: sourceName,
+                  })
+                : t(
+                    'sessions.messageAuthor.externalDefaultDetails',
+                    'View external message details'
+                  )
+            }
           >
             <span {...stylex.props(styles.icon)} aria-hidden="true">
               <MessageSquare className={stylex.props(styles.glyph).className} strokeWidth={1.75} />

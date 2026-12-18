@@ -32,6 +32,8 @@
 
 Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时提供侧栏和命令面板入口。项目页使用独立地址和切换器。Session 面板用 `?panel=<pluginId>:<panelId>` 打开，宽屏与会话并列，窄屏使用抽屉。`lody.screens.setParams` 更新当前 screen 查询参数。
 
+用 `lody.files.registerEditor({ extensions: ['.excalidraw'], Component: CanvasEditor })` 注册文本编辑器。文件后缀匹配忽略大小写。原有查看器通过 `FileEditorProps` 传入 `session`、`path`、完整的 `text` 和 `active`。仅在提供 `onChange` 时可编辑，调用它并传入修改后的全文即可沿用宿主的保存流程。可预览的文本附件只读，`path` 为文件名。二进制、分页和截断内容保留原有查看器。预览开关可切回源码。
+
 离线界面优先使用 `lodyQueries`。`sessionSetAnnotation` 和 `projectSetAnnotation` 接受 `{ value }`，限制为 4 KiB UTF-8 JSON。宿主选择扩展命名空间；摘要通过 `annotations[pluginId]` 暴露值。
 
 规范化的 workspace 读取由 [`workspace-client.ts`](workspace-client.ts) 接收工作区存储推送的每次变化，因此其 `refresh` 回调无需执行操作。

@@ -9,6 +9,7 @@ const original = (requestId: string) => ({
   requestId,
   targetMachineId: 'machine-1',
   requesterDevice: '22'.repeat(32),
+  requesterDeviceId: '45'.repeat(32),
   expiresAt: 4_102_444_800_000,
   frameHex: 'ab'.repeat(200),
 });

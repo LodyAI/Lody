@@ -1467,11 +1467,19 @@ export const LoroSidebar = memo(function LoroSidebar({
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
   const { canGoBack } = useNavigationAvailability();
+  const mergedFilterLabels = useMemo(
+    () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
+    [labels?.filter]
+  );
+  const mergedUpdatedLabels = useMemo(
+    () => ({ ...defaultLabels.updated, ...(labels?.updated ?? {}) }),
+    [labels?.updated]
+  );
   const mergedLabels: LoroSidebarLabels = {
     ...defaultLabels,
     ...labels,
-    filter: { ...defaultLabels.filter, ...(labels?.filter ?? {}) },
-    updated: { ...defaultLabels.updated, ...(labels?.updated ?? {}) },
+    filter: mergedFilterLabels,
+    updated: mergedUpdatedLabels,
   };
   const localNow = useStableNow();
   const now = statusNow ?? localNow;

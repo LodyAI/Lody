@@ -1,0 +1,803 @@
+//! Machine RPC over JSON Durable Streams. Repo's document transport cannot append
+//! JSON messages. Use the same engine, scoped grants and custody as its RepoClient.
+use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
+use crate::{ClientE2eeEngine, LoroE2eeRuntimeEngine, RemoteFeatureRpcReply, RemoteMachineRpcPort};
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use lody_ports::{
+    MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+    encode_uri_component,
+};
+use loro_e2ee::{
+    CustodyContainer, KekCustody,
+    custody::{open_device_secrets, open_installed_epoch},
+    custody_kek_aad,
+};
+use loro_e2ee_core::{
+    ProtocolProfile,
+    content::{self, ContentPurpose},
+    pq_sig::derive_device_p384_key,
+    protocol::{epoch::custody::NodeDeviceKind, ledger::types::DeviceKind},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+/// The only methods this client can put on either Streams lane. The integration
+/// test checks this admission boundary against the TypeScript method enum.
+pub const FEATURE_METHODS: &[&str] = &[
+    "machine/ping",
+    "local-project/control",
+    "local-project/git-state",
+    "file/list-dir",
+    "file/preview",
+    "file/download-chunk",
+    "code-collab/open-turn-diff",
+    "code-collab/open-current-diff",
+    "code-collab/open-all-changes-diff",
+    "session/cancel",
+    "session/steer",
+    "session/dispatch-turn",
+    "session/fork",
+    "session/generate-title",
+    "session/edit-and-resend",
+    "session/preview-status",
+    "session/preview-revoke",
+    "session/preview-create",
+    "session/live-status",
+    "session/automation-control",
+    "machine/agent-config",
+    "machine/acp-capabilities-refresh",
+    "machine/acp-capabilities-refresh-cancel",
+    "machine/acp-authenticate",
+    "machine/acp-binary-status",
+    "machine/acp-binary-install",
+    "machine/provider-rate-limits-refresh",
+    "machine/pi-extensions",
+    "machine/git-host-control",
+    "machine/preview-control",
+    "machine/automation-control",
+    "ios-simulator/control",
+    "android-emulator/control",
+    "local-project/list-branches",
+    "project/probe-local-member",
+];
+
+/// Host-owned HTTP adapter. No request replay, including after an ambiguous POST.
+#[async_trait]
+pub trait RpcStreamsHttp: Send + Sync {
+    /// Create an application/json stream if absent.
+    async fn ensure(&self, url: &str, token: &str) -> PortResult<()>;
+    /// Capture the current response tail before submitting to a shared channel.
+    async fn tail(&self, url: &str, token: &str) -> PortResult<String>;
+    /// Append exactly one JSON object.
+    async fn append(&self, url: &str, token: &str, body: &Value) -> PortResult<()>;
+    /// Long-poll from the previous opaque offset.
+    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<Value>)>;
+}
+
+/// Weak ownership breaks the engine -> host -> RPC -> engine cycle at shutdown.
+pub struct StreamsRemoteMachineRpc {
+    engine: Weak<LoroE2eeRuntimeEngine>,
+    http: Arc<dyn RpcStreamsHttp>,
+    timeout: Duration,
+}
+
+fn rejected() -> PortError {
+    PortError::new(PortErrorKind::Forbidden, "remote_rpc_authority_invalid")
+}
+fn invalid() -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "invalid_remote_rpc_response")
+}
+
+fn remote_error(code: Option<&str>) -> PortError {
+    let code = code
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        })
+        .unwrap_or("remote_rpc_failed");
+    let kind = match code {
+        "permission_denied" | "forbidden" | "e2ee_rpc_denied" => PortErrorKind::Forbidden,
+        "invalid_params" | "invalid_request" => PortErrorKind::InvalidInput,
+        "not_found" => PortErrorKind::NotFound,
+        "unsupported_method" | "method_not_found" => PortErrorKind::CapabilityUnavailable,
+        "timeout" | "rpc_timeout" => PortErrorKind::Timeout,
+        "conflict" => PortErrorKind::Conflict,
+        _ => PortErrorKind::Unavailable,
+    };
+    PortError::new(kind, code)
+}
+
+struct Call<'a> {
+    ws: &'a WorkspaceId,
+    mid: &'a MachineId,
+    method: &'a str,
+    id: &'a str,
+    params: Value,
+    owner: Option<String>,
+}
+
+impl StreamsRemoteMachineRpc {
+    /// Uses the production engine's authenticated control backend and clock.
+    pub fn new(engine: &Arc<LoroE2eeRuntimeEngine>, http: Arc<dyn RpcStreamsHttp>) -> Self {
+        Self {
+            engine: Arc::downgrade(engine),
+            http,
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Configure the overall deadline, including grant acquisition and append.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Whole-call budget, including grant acquisition, append and the machine's work.
+    /// Long machine operations get the budgets their senders use; everything else
+    /// keeps the configured default.
+    fn deadline(&self, method: &str) -> Duration {
+        match method {
+            "session/fork" | "session/edit-and-resend" | "local-project/control" => {
+                Duration::from_secs(120)
+            }
+            "session/generate-title" => Duration::from_secs(70),
+            // The sender's own budget for starting a preview tunnel (WebView `createPreview`).
+            "session/preview-create" => Duration::from_secs(290),
+            "session/dispatch-turn" => Duration::from_secs(3).min(self.timeout),
+            _ => self.timeout,
+        }
+    }
+
+    async fn send(
+        &self,
+        call: Call<'_>,
+        encrypted_only: bool,
+    ) -> PortResult<RemoteFeatureRpcReply> {
+        let engine = self.engine.upgrade().ok_or_else(rejected)?;
+        let ws = call.ws;
+        let mode = engine.workspace_security_mode(ws);
+        let (grant, bucket) = match &mode {
+            WorkspaceSecurityMode::Plaintext if !encrypted_only => (
+                engine
+                    .control_backend
+                    .streams_tokens()
+                    .mint_streams_sync_token(ws)
+                    .await?,
+                LODY_STREAMS_BUCKET_ID,
+            ),
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => (
+                engine.content_grant(ws, genesis_hash).await?,
+                LODY_E2EE_STREAMS_BUCKET_ID,
+            ),
+            _ => return Err(rejected()),
+        };
+        let now = engine.clock.now_epoch_ms().as_u64();
+        let base = url::Url::parse(&grant.sync_url).map_err(|_| rejected())?;
+        if grant.token.trim().is_empty()
+            || grant.expires_at_epoch_ms <= now
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || !(base.scheme() == "https"
+                || (base.scheme() == "http"
+                    && matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+        {
+            return Err(rejected());
+        }
+        let stream = |id: &str| {
+            format!(
+                "{}/ds/{bucket}/{}",
+                base.as_str().trim_end_matches('/'),
+                encode_uri_component(id)
+            )
+        };
+        let token = &grant.token;
+        let mut crypto = None;
+        let (req, res, frames) = if let WorkspaceSecurityMode::Encrypted { genesis_hash } = &mode {
+            let sealed = EncryptedCall::prepare(&engine, &call, genesis_hash, now).await?;
+            let req = format!("{}:e2ee-rpc:req:{}", ws.0, B64.encode(&call.mid.0));
+            let res = format!("{}:e2ee-rpc:res:{}", ws.0, hex::encode(sealed.0.sender));
+            crypto = Some(sealed.0);
+            (req, res, sealed.1)
+        } else {
+            let res = format!(
+                "{}:rpc:res:{}",
+                ws.0,
+                hex::encode(crate::util::random_bytes::<16>()?)
+            );
+            let params = if let Some(owner) = &call.owner {
+                OwnerCipher::new(owner)?.seal(&call.params)?
+            } else {
+                call.params.clone()
+            };
+            let expires =
+                now.saturating_add(self.deadline(call.method).as_millis().min(300_000) as u64);
+            let frame = json!({"jsonrpc":"2.0","rpcVersion":"1","id":call.id,"method":call.method,
+                "workspaceId":ws.0,"machineId":call.mid.0,"replyTo":res,"params":params,"sentAt":now,"expiresAt":expires});
+            (format!("{}:rpc:req:{}", ws.0, call.mid.0), res, vec![frame])
+        };
+        let (req, res) = (stream(&req), stream(&res));
+        self.http.ensure(&res, token).await?;
+        self.http.ensure(&req, token).await?;
+        let mut offset = if crypto.is_some() {
+            self.http.tail(&res, token).await?
+        } else {
+            "-1".to_owned()
+        };
+        for frame in frames {
+            if engine.workspace_security_mode(ws) != mode {
+                return Err(rejected());
+            }
+            if let Some(c) = &crypto {
+                c.recheck(&engine, ws).await?;
+            }
+            self.http.append(&req, token, &frame).await?;
+        }
+        loop {
+            let (next, batch) = self.http.read(&res, token, &offset).await?;
+            if engine.workspace_security_mode(ws) != mode {
+                return Err(rejected());
+            }
+            for reply in batch {
+                let (responder, mut result) = if let Some(c) = crypto.as_mut() {
+                    if reply["id"] != c.id {
+                        continue;
+                    }
+                    let Some(result) = c.open(&reply)? else {
+                        continue;
+                    };
+                    c.recheck(&engine, ws).await?;
+                    (hex::encode(c.peer), result)
+                } else {
+                    if reply["id"] != call.id {
+                        continue;
+                    }
+                    if reply["machineId"] != call.mid.0
+                        || reply["rpcVersion"] != "1"
+                        || reply["jsonrpc"] != "2.0"
+                        || reply["method"] != call.method
+                        || reply.get("error").is_some() == reply.get("result").is_some()
+                    {
+                        return Err(invalid());
+                    }
+                    if let Some(error) = reply.get("error") {
+                        return Err(remote_error(error["code"].as_str()));
+                    }
+                    let result = if let Some(owner) = &call.owner {
+                        OwnerCipher::new(owner)?.open(&reply["result"])?
+                    } else {
+                        reply["result"].clone()
+                    };
+                    (String::new(), result)
+                };
+                if call.method == "local-project/control" {
+                    if result["ok"] != true {
+                        return Err(remote_error(result["code"].as_str()));
+                    }
+                    if result["type"] != call.params["request"]["type"]
+                        || result.get("result").is_none()
+                    {
+                        return Err(invalid());
+                    }
+                    result = result["result"].take();
+                }
+                return Ok(RemoteFeatureRpcReply {
+                    responder_device_id: responder,
+                    result,
+                });
+            }
+            if next.is_empty() {
+                return Err(invalid());
+            }
+            offset = next;
+        }
+    }
+}
+
+#[async_trait]
+impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
+    async fn send_feature_rpc(
+        &self,
+        ws: &WorkspaceId,
+        mid: &MachineId,
+        id: &str,
+        method: &str,
+        mut params: Value,
+        intent: Option<String>,
+    ) -> PortResult<RemoteFeatureRpcReply> {
+        if !FEATURE_METHODS.contains(&method) {
+            return Err(remote_error(Some("unsupported_method")));
+        }
+        if ws.0.is_empty()
+            || ws.0.len() > 128
+            || !ws
+                .0
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || mid.0.trim().is_empty()
+            || mid.0.len() > 256
+            || mid.0.contains(['/', ':', '\0'])
+            || mid.0.contains("..")
+            || id.trim().is_empty()
+            || !params.is_object()
+        {
+            return Err(remote_error(Some("invalid_request")));
+        }
+        // Turn control supplies a durable request id and the send queue calls
+        // the assistant turn targetTurnId. Normalize only these known fields.
+        if method == "session/cancel" {
+            let cancel = params.as_object_mut().and_then(|p| p.remove("requestId"));
+            if let Some(id) = cancel.filter(|v| v.is_string()) {
+                params["cancelId"] = id;
+            }
+        }
+        if method == "session/steer" && params.get("expectedTurnId").is_none() {
+            let target = params
+                .get("targetTurnId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| remote_error(Some("invalid_request")))?;
+            let engine = self.engine.upgrade().ok_or_else(rejected)?;
+            params = json!({"sessionId":params["sessionId"],"userTurnId":params["userTurnId"],
+                "expectedTurnId":target,"userId":params["userId"],"inputConfig":params["inputConfig"],
+                "timestamp":engine.clock.now_iso_utc()});
+        }
+        let owner = if method.starts_with("file/") || method.starts_with("code-collab/") {
+            let owner = params
+                .as_object_mut()
+                .and_then(|p| p.remove("ownerSessionId"));
+            Some(
+                owner
+                    .as_ref()
+                    .unwrap_or(&params["sessionId"])
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(rejected)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let call = Call {
+            ws,
+            mid,
+            method,
+            id,
+            params,
+            owner,
+        };
+        let timeout = self.deadline(method);
+        tokio::time::timeout(timeout, Box::pin(self.send(call, intent.is_some())))
+            .await
+            .map_err(|_| remote_error(Some("rpc_timeout")))?
+    }
+}
+
+/// Ordinary file and diff RPCs still require the TS owner-session envelope.
+struct OwnerCipher<'a> {
+    owner: &'a str,
+    key_id: String,
+    aad: Vec<u8>,
+    cipher: Aes256Gcm,
+}
+impl<'a> OwnerCipher<'a> {
+    fn new(owner: &'a str) -> PortResult<Self> {
+        let derive = |label: &str| {
+            Sha256::digest(format!(
+                "lody-code-collab-v2-bootstrap-content-{label}-v1\0lody-code-collab-v2-bootstrap-salt-v1\0{owner}"
+            ))
+        };
+        let key_id = format!("ccv2:{}", &hex::encode(derive("key-id"))[..24]);
+        let aad = format!("lody-code-collab-v2-machine-rpc-payload-v1\0{owner}\0{key_id}\x001")
+            .into_bytes();
+        Ok(Self {
+            owner,
+            key_id,
+            aad,
+            cipher: Aes256Gcm::new_from_slice(&derive("key")).map_err(|_| rejected())?,
+        })
+    }
+    fn seal(&self, value: &Value) -> PortResult<Value> {
+        let iv = crate::util::random_bytes::<12>()?;
+        let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| invalid())?);
+        let encrypted = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: &bytes,
+                    aad: &self.aad,
+                },
+            )
+            .map_err(|_| rejected())?;
+        Ok(
+            json!({"type":"code-collab-v2-content-envelope","algorithm":"AES-256-GCM","keyVersion":1,
+            "ownerSessionId":self.owner,"keyId":self.key_id,"iv":B64.encode(iv),"ciphertext":B64.encode(encrypted)}),
+        )
+    }
+    fn open(&self, v: &Value) -> PortResult<Value> {
+        if v["type"] != "code-collab-v2-content-envelope"
+            || v["algorithm"] != "AES-256-GCM"
+            || v["keyVersion"] != 1
+            || v["keyId"] != self.key_id
+            || v["ownerSessionId"] != self.owner
+        {
+            return Err(rejected());
+        }
+        let decode = |field: &str| {
+            B64.decode(v[field].as_str().ok_or_else(invalid)?)
+                .map_err(|_| invalid())
+        };
+        let iv: [u8; 12] = decode("iv")?.try_into().map_err(|_| invalid())?;
+        let bytes = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    Nonce::from_slice(&iv),
+                    Payload {
+                        msg: &decode("ciphertext")?,
+                        aad: &self.aad,
+                    },
+                )
+                .map_err(|_| rejected())?,
+        );
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+}
+
+// e2ee-feature-client.ts uses content-v1 purposes 8 and 9. rpc-secret v2
+// protects individual secret fields upstream, never the outer Streams frame.
+const PAGE: usize = 256 * 1024;
+struct EncryptedCall {
+    id: String,
+    genesis: [u8; 32],
+    sender: [u8; 32],
+    peer: [u8; 32],
+    pk: [u8; content::P384_PUBLIC_KEY_BYTES],
+    resource: String,
+    epoch: u32,
+    response_key: Zeroizing<[u8; 32]>,
+    digest: [u8; 32],
+    total: Option<usize>,
+    pages: std::collections::BTreeMap<usize, Zeroizing<Vec<u8>>>,
+}
+impl EncryptedCall {
+    async fn prepare(
+        engine: &LoroE2eeRuntimeEngine,
+        call: &Call<'_>,
+        genesis: &str,
+        now: u64,
+    ) -> PortResult<(Self, Vec<Value>)> {
+        use lody_core::e2ee::rpc_secret::{
+            E2eeFeatureTarget, E2eeRpcLane, e2ee_feature_target, e2ee_rpc_policy,
+        };
+        let policy = e2ee_rpc_policy(call.method).ok_or_else(rejected)?;
+        // This is an admission gate only. Never append its returned bytes.
+        drop(engine.seal_outbound_bytes(call.ws, &[]).await?);
+        let genesis: [u8; 32] = hex::decode(genesis)
+            .map_err(|_| rejected())?
+            .try_into()
+            .map_err(|_| rejected())?;
+        let rt = engine
+            .resolve_runtime_for_command(call.ws, Some(genesis))
+            .await?;
+        let ledger = rt.inspect_verified_ledger().await.map_err(|_| rejected())?;
+        let epoch = ledger.epoch;
+        let snapshot = rt.status_snapshot().await.map_err(|_| rejected())?;
+        let scope = snapshot.scope.ok_or_else(rejected)?;
+        if !snapshot.can_seal_writes
+            || snapshot.active_epoch != Some(epoch)
+            || ledger.rotation_required
+            || scope.group_id != genesis
+            || ledger.genesis != genesis
+        {
+            return Err(rejected());
+        }
+        let sender = rt.device_id().await.ok_or_else(rejected)?;
+        let local = ledger
+            .devices
+            .get(&sender)
+            .filter(|d| d.kind == DeviceKind::Personal)
+            .ok_or_else(rejected)?;
+        let mut peers = ledger.devices.values().filter(|d| {
+            d.kind == DeviceKind::Machine && d.machine_id.as_deref() == Some(&call.mid.0)
+        });
+        let target = peers.next().ok_or_else(rejected)?;
+        if peers.next().is_some()
+            || (target.membership_id != local.membership_id
+                && (policy.owner_only
+                    || matches!(
+                        e2ee_feature_target(call.method, &call.params),
+                        E2eeFeatureTarget::Machine
+                    )))
+        {
+            return Err(rejected());
+        }
+        let stored = engine
+            .store
+            .load(&scope)
+            .await
+            .map_err(|_| rejected())?
+            .ok_or_else(rejected)?;
+        let container = CustodyContainer::decode(&stored.custody_blob).map_err(|_| rejected())?;
+        if container.wiped
+            || container.device_id != sender
+            || container.member_id != local.membership_id
+        {
+            return Err(rejected());
+        }
+        let aad = custody_kek_aad(&scope, &sender).map_err(|_| rejected())?;
+        let dek = engine
+            .kek_adapter(call.ws, "lody-host-kek")
+            .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+            .await
+            .map_err(|_| rejected())?;
+        let entry = container
+            .installed_epochs
+            .iter()
+            .find(|e| e.epoch == epoch && e.commitment == ledger.epoch_commitment)
+            .ok_or_else(rejected)?;
+        let key = open_installed_epoch(&dek, &genesis, &sender, entry).map_err(|_| rejected())?;
+        let profile = &ProtocolProfile::LODY_V1;
+        let (secrets, _) = open_device_secrets(
+            &dek,
+            &genesis,
+            NodeDeviceKind::Personal,
+            profile,
+            &container.encrypted_device_blob,
+        )
+        .map_err(|_| rejected())?;
+        let p384 = derive_device_p384_key(&secrets.signature_seed, profile);
+        let (signer, pk) =
+            content::parse_p384_signing_key(p384.private_scalar()).map_err(|_| rejected())?;
+        if local.key_bundle.signing_public_key() != pk {
+            return Err(rejected());
+        }
+        let resource = format!("rpc:{}", B64.encode(&call.mid.0));
+        let derive = |purpose| {
+            content::derive_content_key_v1(&key, &genesis, epoch, &resource, purpose)
+                .map_err(|_| rejected())
+        };
+        let request_key = derive(ContentPurpose::RpcRequest)?;
+        let response_key = derive(ContentPurpose::RpcResponse)?;
+        let id_bytes = crate::util::random_bytes::<16>()?;
+        let id = hex::encode(id_bytes);
+        // The machine re-derives this claim from the request it decrypts.
+        let mut params = call.params.clone();
+        if let Some(intent) = engine
+            .sign_rpc_intent(call.ws, &call.mid.0, &id, call.method, &params)
+            .await?
+        {
+            params["e2eeIntent"] = json!(intent);
+        }
+        let mut request = json!({"workspaceId":call.ws.0,"machineId":call.mid.0,"method":call.method,"params":params});
+        if let Some(owner) = &call.owner {
+            request["ownerSessionId"] = json!(owner);
+        }
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&json!({"requestId":id,"request":request}))
+                .map_err(|_| invalid())?,
+        );
+        let count = bytes.len().div_ceil(PAGE);
+        if count > 128 {
+            return Err(remote_error(Some("e2ee_feature_size")));
+        }
+        let expires = now.saturating_add(if policy.lane == E2eeRpcLane::Read {
+            660_000
+        } else {
+            1_500_000
+        });
+        let mut frames = Vec::with_capacity(count);
+        let mut digest = Sha256::new();
+        for (i, chunk) in bytes.chunks(PAGE).enumerate() {
+            let mut body = Zeroizing::new(vec![0]);
+            body.extend(id_bytes);
+            body.extend(expires.to_be_bytes());
+            body.extend((call.method.len() as u16).to_be_bytes());
+            body.extend(call.method.as_bytes());
+            body.extend(((8 + chunk.len()) as u32).to_be_bytes());
+            body.extend((i as u32).to_be_bytes());
+            body.extend((count as u32).to_be_bytes());
+            body.extend(chunk);
+            let frame = content::seal_content_v1_with_nonce(
+                &request_key,
+                &genesis,
+                epoch,
+                &resource,
+                ContentPurpose::RpcRequest,
+                None,
+                &sender,
+                &signer,
+                &[],
+                &body,
+                &crate::util::random_bytes()?,
+            )
+            .map_err(|_| rejected())?;
+            digest.update((frame.len() as u32).to_be_bytes());
+            digest.update(&frame);
+            frames.push(json!({"id":id,"frame":hex::encode(frame)}));
+        }
+        Ok((
+            Self {
+                id,
+                genesis,
+                sender,
+                peer: target.device_id,
+                pk: target
+                    .key_bundle
+                    .signing_public_key()
+                    .try_into()
+                    .map_err(|_| rejected())?,
+                resource,
+                epoch,
+                response_key,
+                digest: digest.finalize().into(),
+                total: None,
+                pages: Default::default(),
+            },
+            frames,
+        ))
+    }
+
+    async fn recheck(&self, engine: &LoroE2eeRuntimeEngine, ws: &WorkspaceId) -> PortResult<()> {
+        drop(engine.seal_outbound_bytes(ws, &[]).await?);
+        let rt = engine
+            .resolve_runtime_for_command(ws, Some(self.genesis))
+            .await?;
+        let ledger = rt.inspect_verified_ledger().await.map_err(|_| rejected())?;
+        if ledger.epoch != self.epoch
+            || ledger.rotation_required
+            || rt.device_id().await != Some(self.sender)
+            || !ledger.devices.contains_key(&self.sender)
+            || !ledger.devices.contains_key(&self.peer)
+        {
+            return Err(rejected());
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, envelope: &Value) -> PortResult<Option<Value>> {
+        let raw = envelope["frame"]
+            .as_str()
+            .filter(|v| v.len() <= 2 * 1024 * 1024 && v.len() >= 286)
+            .ok_or_else(invalid)?;
+        let frame = hex::decode(raw).map_err(|_| invalid())?;
+        let (plain, _) = content::open_content_v1(
+            &frame,
+            &self.genesis,
+            &self.resource,
+            ContentPurpose::RpcResponse,
+            None,
+            &[],
+            |epoch, signer| {
+                if epoch == self.epoch && *signer == self.peer {
+                    Ok(self.pk)
+                } else {
+                    Err(content::ContentError {
+                        kind: content::ContentErrorKind::Unauthorized,
+                        message: "wrong RPC signer".into(),
+                    })
+                }
+            },
+            |_| Ok(self.response_key.clone()),
+        )
+        .map_err(|_| rejected())?;
+        let bytes = Zeroizing::new(plain);
+        if bytes.len() < 67
+            || bytes[0] != 0
+            || hex::encode(&bytes[1..17]) != self.id
+            || bytes[17..49] != self.digest
+        {
+            return Err(rejected());
+        }
+        let field = |start: usize| -> PortResult<usize> {
+            Ok(
+                u32::from_be_bytes(bytes[start..start + 4].try_into().map_err(|_| invalid())?)
+                    as usize,
+            )
+        };
+        let seq = field(50)?;
+        let count = field(58)?;
+        let total = field(62)?;
+        if !(1..=16 * 1024 * 1024).contains(&total)
+            || total.div_ceil(PAGE) != count
+            || seq >= count
+            || field(54)? != bytes.len() - 58
+            || bytes[49] != u8::from(seq + 1 == count)
+            || bytes.len() - 66 != PAGE.min(total - seq * PAGE)
+            || self.total.is_some_and(|t| t != total)
+        {
+            return Err(invalid());
+        }
+        self.total = Some(total);
+        if self
+            .pages
+            .get(&seq)
+            .is_some_and(|page| page.as_slice() != &bytes[66..])
+        {
+            return Err(invalid());
+        }
+        self.pages.insert(seq, Zeroizing::new(bytes[66..].to_vec()));
+        if self.pages.len() != count {
+            return Ok(None);
+        }
+        let mut all = Zeroizing::new(Vec::with_capacity(total));
+        for page in self.pages.values() {
+            all.extend_from_slice(page);
+        }
+        let mut value: Value = serde_json::from_slice(&all).map_err(|_| invalid())?;
+        if value["ok"] != true {
+            return Err(remote_error(value["code"].as_str()));
+        }
+        Ok(Some(value.get_mut("result").ok_or_else(invalid)?.take()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_response_must_bind_the_selected_machine_and_request() {
+        let (signer, pk) = content::parse_p384_signing_key(&[7; 48]).unwrap();
+        let mut call = EncryptedCall {
+            id: hex::encode([5; 16]),
+            genesis: [1; 32],
+            sender: [2; 32],
+            peer: [3; 32],
+            pk,
+            resource: "rpc:bQ".into(),
+            epoch: 7,
+            response_key: Zeroizing::new([4; 32]),
+            digest: [6; 32],
+            total: None,
+            pages: Default::default(),
+        };
+        let response = |digest: [u8; 32], peer: [u8; 32], nonce: u8| {
+            let json = br#"{"ok":true,"result":{"accepted":true}}"#;
+            let mut body = vec![0u8];
+            body.extend([5u8; 16]);
+            body.extend(digest);
+            body.push(1);
+            body.extend(0u32.to_be_bytes());
+            body.extend(((json.len() + 8) as u32).to_be_bytes());
+            body.extend(1u32.to_be_bytes());
+            body.extend((json.len() as u32).to_be_bytes());
+            body.extend(json);
+            let frame = content::seal_content_v1_with_nonce(
+                &[4; 32],
+                &[1; 32],
+                7,
+                "rpc:bQ",
+                ContentPurpose::RpcResponse,
+                None,
+                &peer,
+                &signer,
+                &[],
+                &body,
+                &[nonce; content::CONTENT_NONCE_BYTES],
+            )
+            .unwrap();
+            json!({"id":hex::encode([5; 16]),"frame":hex::encode(frame)})
+        };
+        assert!(call.open(&response([9; 32], call.peer, 1)).is_err());
+        assert!(call.open(&response(call.digest, [9; 32], 2)).is_err());
+        assert_eq!(
+            call.open(&response(call.digest, call.peer, 3)).unwrap(),
+            Some(json!({"accepted":true}))
+        );
+    }
+}

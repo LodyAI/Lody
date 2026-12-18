@@ -37,7 +37,6 @@ const require = createRequire(import.meta.url)
 // declares them (.pnpm/<pkg>/node_modules/<dep>), not under apps/cli.
 const CLI_RUNTIME_PACKAGE_CHAIN = [
   { name: '@loro-dev/roost-node', from: 'cli', entry: '@loro-dev/roost-node/native' },
-  { name: '@napi-rs/keyring', from: 'cli' },
   { name: '@loro-dev/loro-repo-engine', from: 'cli' },
   { name: 'better-sqlite3', from: 'cli' },
   { name: 'loro-crdt', from: 'cli' },
@@ -171,10 +170,6 @@ export function nodePtyBinaryPackageName({ platform, arch }) {
 const napiTargetSuffix = ({ platform, arch }) =>
   `${platform}-${arch}${platform === 'linux' ? '-gnu' : platform === 'win32' ? '-msvc' : ''}`
 
-export function keyringBinaryPackageName(target) {
-  return `@napi-rs/keyring-${napiTargetSuffix(target)}`
-}
-
 export function nativeRepoEngineBinaryPackageName(target) {
   return `@loro-dev/loro-repo-engine-${napiTargetSuffix(target)}`
 }
@@ -243,10 +238,6 @@ export function stageEsbuildBinary(
   } finally {
     downloaded?.cleanup()
   }
-}
-
-export function installEmbeddedKeyringBinding(target) {
-  installEmbeddedNapiBinding('@napi-rs/keyring', keyringBinaryPackageName(target), target)
 }
 
 export function installEmbeddedNativeRepoEngineBinding(target) {

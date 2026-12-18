@@ -768,6 +768,18 @@ export type SessionImageResolveLocalRequest = import('zod').infer<
 export type SessionImageResolveLocalResponse = import('zod').infer<
   typeof import('./message-schemas').SessionImageResolveLocalResponseSchema
 >;
+export type TodayAssetStoreLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetStoreLocalRequestSchema
+>;
+export type TodayAssetStoreLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetStoreLocalResponseSchema
+>;
+export type TodayAssetResolveLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetResolveLocalRequestSchema
+>;
+export type TodayAssetResolveLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetResolveLocalResponseSchema
+>;
 
 export type SessionAttachmentPrepareRequest = {
   type: 'session/attachment-prepare';
@@ -1046,6 +1058,8 @@ export type LocalSessionControlRequest =
   | SessionFileSendLocalRequest
   | SessionImagePrepareLocalRequest
   | SessionImageResolveLocalRequest
+  | TodayAssetStoreLocalRequest
+  | TodayAssetResolveLocalRequest
   | SessionAttachmentPrepareRequest
   | SessionHistoryReadRequest
   | SessionHistorySubscriptionRequest
@@ -1194,6 +1208,8 @@ export type LocalSessionControlResponse =
   | SessionFileSendLocalResponse
   | SessionImagePrepareLocalResponse
   | SessionImageResolveLocalResponse
+  | TodayAssetStoreLocalResponse
+  | TodayAssetResolveLocalResponse
   | SessionAttachmentPrepareResponse
   | SessionHistoryReadResponse
   | SessionHistorySubscriptionResponse

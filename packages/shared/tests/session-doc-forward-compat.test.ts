@@ -446,4 +446,90 @@ describe('createSessionControlPlaneMirror', () => {
       forkTurnId: 'acp-turn-2',
     });
   });
+
+  it('validates and persists session_settled system notices through HistoryWriter', () => {
+    const doc = new Loro();
+    const mirror = createSessionMirror(doc);
+    mirror.setState((state) => ({
+      ...state,
+      history: [
+        {
+          id: 'session-settled:parent:turn-1',
+          role: 'system',
+          timestamp: '2026-12-17T04:00:00.000Z',
+          read: true,
+          fileDiff: [],
+          finished: true,
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [
+                  {
+                    sessionId: 'child-1' as SessionId,
+                    title: 'Audit PR #2799',
+                    settledAt: 1797480200000,
+                    deferred: true,
+                  },
+                ],
+                sourceSession: {
+                  sessionId: 'parent-1' as SessionId,
+                  title: 'Orchestrator',
+                },
+                sourceTurnId: 'turn-1',
+              },
+            },
+          ],
+        },
+      ],
+    }));
+
+    const reopened = new Loro();
+    reopened.import(doc.export({ mode: 'snapshot' }));
+    const reopenedMirror = createSessionMirror(reopened);
+    expect(reopenedMirror.getState().history[0]?.items?.[0]).toEqual({
+      type: 'system_notice',
+      name: 'session_settled',
+      meta: {
+        targets: [
+          {
+            sessionId: 'child-1',
+            title: 'Audit PR #2799',
+            settledAt: 1797480200000,
+            deferred: true,
+          },
+        ],
+        sourceSession: {
+          sessionId: 'parent-1',
+          title: 'Orchestrator',
+        },
+        sourceTurnId: 'turn-1',
+      },
+    });
+
+    expect(() =>
+      reopenedMirror.setState((state) => ({
+        ...state,
+        history: [
+          ...state.history,
+          {
+            id: 'session-settled:bad',
+            role: 'system',
+            timestamp: '2026-12-17T04:01:00.000Z',
+            items: [
+              {
+                type: 'system_notice',
+                name: 'session_settled',
+                meta: { targets: [] },
+              } as never,
+            ],
+          },
+        ],
+      }))
+    ).toThrow();
+    expect(reopenedMirror.getState().history).toHaveLength(1);
+    reopenedMirror.dispose();
+    mirror.dispose();
+  });
 });

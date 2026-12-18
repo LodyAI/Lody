@@ -2,20 +2,13 @@
 
 `CLAUDE.md` aliases this; CLI rules apply.
 
-- Lazy machine-only; ordinary startup never probes keyring.
-- Creation reads, or writes and reads back, the KEK keyring entry in one helper process;
-  never replace an existing entry. It fixes OS/file protection permanently.
-  Reopen: original selector/KEK; no re-probe/switch.
-- File protection: owner-only dirs/files, no symlinks. Windows: owner/DACL via official
-  process Layer, never Unix mode bits.
-- Core node-custody owns blobs; no personal management, private exports/plaintext device files
-  or silent keyring downgrade.
+- Lazy machine-only; CLI custody selects `file` protection directly (`0700` dirs, `0600` files,
+  `O_NOFOLLOW`/no symlinks, Windows owner/DACL via official process Layer, never Unix mode bits).
+  Existing on-disk `os-keystore` custody directories fail closed (`identity-lost`) without
+  modifying or replacing originals; reset and re-pair to recreate under `file` protection.
+- Core node-custody owns blobs; no personal management, private exports, or plaintext device files.
 - Disclose file protection pre-approval.
-
-- Keyring: 10s timeout, stdin secrets; confirm termination before fallback, retain failed owners.
-  A read KEK is remembered per process, never absence; opens still check disk.
-- Batch Windows ACL checks; bound async SQLite BUSY retries. No blocking busy_timeout in keyring work.
-
+- Batch Windows ACL checks; bound async SQLite BUSY retries.
 - Resume first Windows ACL setup only with empty custody; otherwise validate.
 - `runtime.ts` composes Feed/VerifiedLedger, installed keys and optional receiver.
   Offline open/status; cloud I/O stays in cloud-cli-port.
@@ -70,7 +63,7 @@
 - Fleet/Lody/one-shot commands load `workspace-legacy` only in the encrypted branch; keep custody/core off the ordinary entry graph so CLI plus maps fit in 2 GiB.
 
 - Runtime journals are signing-key-scoped: retain old evidence and never reuse old KEK blobs. Hints follow replacements only after verified admission and install. Pairing waits raise no startup issue, timer, or global offline state; `LodyFleet` parks `e2ee_device_revoked` in `waitingForPairing` too. Activation binds the approved key, drains other identities, and retains its cleanup retry owner.
-- Only `activation.json`, `binding.json`, or device-original ENOENT means pairing wait. Check originals before custody init so stale hints never probe keyrings. Other errors retain Fleet retry; never cache transient I/O as missing pairing.
+- Only `activation.json`, `binding.json`, or device-original ENOENT means pairing wait. Check originals before custody init. Other errors retain Fleet retry; never cache transient I/O as missing pairing.
 - Ingest failure fences new seals until verified refresh while keeping the last verified view and healthy readers. Retries double up to 5 min and never stop while open; explicit refresh restarts backoff. Seal may request retry but never await it in the SDK save queue. Never skip rejected records or reset pins; close cancels pending retry timers.
 - The native engine (`attachNativeEngine`) receives the derived P-384 device key only through custody's purpose-limited `withEngineDeviceKey`, never a general export. Device revocation retires this writer and, when the verified ledger shows no other recorded identity of this installation current, wipes as member removal does; recorded member removal writes the pending-wipe marker before the drain, and the start-up refusal finishes the wipe. An engine failure (host down, drop busy) never stops erasing the removed identity.
 - Each encrypted workspace keeps one bounded background authority check (credential plus verified-ledger refresh) joined to the single-flight owner. Exact member/device refusal stops it via durable receipt; generic failures keep the last verified view. Inbound machine-control frames request it; transient history and `waiting-key` retries double from 1 s to 5 min without fencing seals. Never depend on token expiry, and keep the read-only client-loss probe I/O-free.
@@ -87,7 +80,7 @@
 - Same-context `creating=-1` means `prepare-superseded`; other errors stay errors. Main archives only matching all-null unsigned attempts before fresh consent; keep CLI originals.
 - Readable `binding.json` outranks listed mode: contradicting rows never start, relabel, revoke, or rewrite cache; unreadable bindings block opens and retry (`retained-binding.ts`).
 - Never cache unimplemented content modes. `export` decrypts locally; `export` and `sync` include encrypted Schedule documents and Registry ([note](../../../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-cli-review-fixes.md)).
-- Reset runs over same-user socket: drain, exclusive sibling lease, archive whole dir, require fresh approval/KEK; OS/unknown stays OS.
+- Reset runs over same-user socket: drain, exclusive sibling lease, archive whole dir, require fresh approval/KEK.
 - Verify member removal and persist `removed.json` before custody release. Drain execution/sync; erase under identity lease and fail-closed `pairing-mutex.sqlite` (`busy` never swallowed), deleting `roost/` and `custody/` before `remote-bootstrap.json`/`activation.json`/`binding.json` and unlinking corrupt journals. Replay `removed.json` before `openWorkspace` and `loadCliE2eeMachineBootstrapLegacy`, preserve projects, and rejoin with fresh keys ([Roost cleanup](../../session/README.md#encrypted-roost-history)).
 - `client-loss-observer.ts` is read-only E2E diagnostics (nonrelease opt-in + `LODY_E2E=1`): bind baseline requester to verified ledger, never trigger refresh/stop, and track raw watcher/ACP promises after cancellation/map clearing (timeout never means drained).
 - Do not exclude encrypted or local workspace stores from OS system backups (e.g. Time Machine): E2EE protects against cloud compromise and MITM, not compromised user devices, and local backup availability takes precedence (owner decision 2026-12-06).

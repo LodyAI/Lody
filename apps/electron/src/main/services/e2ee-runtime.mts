@@ -1328,10 +1328,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           round = done
           roundMode = mode
           roundRecipients = recipients ? new Set(recipients) : undefined
-          currentRoundMailbox = mailbox(networkAbort.signal)
           const result = yield* Effect.exit(
             Effect.uninterruptible(
               Effect.gen(function* () {
+                currentRoundMailbox = mailbox(networkAbort.signal)
                 // Delegate mailbox calls to the active round so per-round abort signals
                 // take effect without rebuilding journals across rounds.
                 const ports = Effect.fnUntraced(function* () {

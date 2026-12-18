@@ -26,7 +26,7 @@ import { initCliAnalytics, setCliAnalyticsUserId } from '@/lib/analytics/posthog
 import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
-import { listAliveSessionMetas } from '@/lib/command-runtime';
+import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
 import { watchTonboResume } from '@/lib/tonbo-resume';
@@ -1293,25 +1293,28 @@ export class LodyFleet {
       else await this.stopWorkspace(workspaceId);
     }
 
-    // Workspace repos are independent SQLite databases. Start a small bounded
-    // batch concurrently so one slow workspace does not serialize fleet readiness.
+    // Workspace repos are independent SQLite databases. Start up to
+    // FLEET_WORKSPACE_START_CONCURRENCY workspaces via a sliding worker pool so
+    // one slow workspace never head-of-line blocks remaining workspaces from
+    // starting and registering machine access.
     const workspacesToStart = next.filter(
       (workspace) =>
         !this.runtimes.has(workspace.id) &&
         !this.waitingForPairing.has(workspace.id) &&
         !this.quarantinedWorkspaceIds.has(workspace.id)
     );
-    for (
-      let index = 0;
-      index < workspacesToStart.length;
-      index += FLEET_WORKSPACE_START_CONCURRENCY
-    ) {
-      await Promise.all(
-        workspacesToStart
-          .slice(index, index + FLEET_WORKSPACE_START_CONCURRENCY)
-          .map(async (workspace) => await this.startWorkspace(workspace))
-      );
-    }
+    let nextWorkspaceIndex = 0;
+    const workerCount = Math.min(FLEET_WORKSPACE_START_CONCURRENCY, workspacesToStart.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!this.stopped && nextWorkspaceIndex < workspacesToStart.length) {
+          const workspace = workspacesToStart[nextWorkspaceIndex++];
+          if (workspace) {
+            await this.startWorkspace(workspace);
+          }
+        }
+      })
+    );
 
     this.runtimeStateReporter.clearIssue('workspace_list_apply_failed');
     this.refreshRuntimeState();
@@ -2716,6 +2719,36 @@ export class LodyFleet {
     }
 
     const isLocalTarget = message.request.machineId === this.machineId;
+    if (message.verifiedSessionControl) {
+      const runtime = this.runtimes.get(message.request.workspaceId);
+      const access = this.readWorkspaceAccess(message.request.workspaceId);
+      if (
+        this.localPlatform ||
+        isLocalTarget ||
+        !runtime ||
+        runtime.workspace.contentMode === 'e2ee' ||
+        access.status !== 'authorized' ||
+        access.workspace.contentMode === 'e2ee' ||
+        signal?.aborted
+      )
+        return { ok: false, error: 'session_control_denied' };
+      try {
+        return await sendDesktopSessionControl(
+          {
+            token: this.cliToken,
+            userId: this.userId,
+            userName: '',
+            userEmail: '',
+            machineId: this.machineId,
+            machineName: this.machineName,
+          },
+          runtime.lody.documentManager,
+          message.request
+        );
+      } catch {
+        return { ok: false, error: 'session_control_unconfirmed' };
+      }
+    }
     if (isLocalTarget) {
       const pendingStart = this.startInFlight.get(message.request.workspaceId);
       if (pendingStart) {

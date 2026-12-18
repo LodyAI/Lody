@@ -977,6 +977,7 @@ describe('SessionBrowserPanel controller', () => {
     };
     const t = mkRt({
       plane: 'local',
+      preview: { candidate: reported.candidate },
       createPreview: async () =>
         ({
           type: 'session/preview-create_response',
@@ -986,11 +987,13 @@ describe('SessionBrowserPanel controller', () => {
           connection: failedConn,
         }) as S.SessionPreviewCreateResponse,
     });
-    const el = await mountPanel(t.runtime);
-    await enterAddr(el, DASH);
+    const el = await mountPanel(t.runtime, { reqId: 1 });
+    const localFrame = mgd(el);
     expect(viewer(el)).toBe(localEp.viewerUrl);
+    expect(t.create).not.toHaveBeenCalled();
 
     await clickBtn(el, 'Share preview');
+    expect(mgd(el)).toBe(localFrame);
     expect(viewer(el)).toBe(localEp.viewerUrl);
 
     const bannerText = q(el, '[role="alert"] [data-text-selectable]');

@@ -39,7 +39,19 @@ export const EncryptedAttachmentSchema = z
   });
 export type EncryptedAttachment = z.infer<typeof EncryptedAttachmentSchema>;
 type Manifest = Omit<EncryptedAttachment, 'parts'>;
-export type AttachmentContext = { workspaceId: string; sessionId: string };
+export type SessionAttachmentContext = { workspaceId: string; sessionId: string; purpose?: never };
+/** Today assets bind ciphertext to the workspace and asset, not to a session. */
+export type TodayAssetAttachmentContext = {
+  purpose: 'today-asset';
+  workspaceId: string;
+  assetId: string;
+};
+export type AttachmentContext = SessionAttachmentContext | TodayAssetAttachmentContext;
+
+const contextAssociatedData = (context: AttachmentContext): unknown[] =>
+  context.purpose === 'today-asset'
+    ? ['today-asset', context.workspaceId, context.assetId]
+    : [context.workspaceId, context.sessionId];
 
 /** Stored references must match their authenticated attachment kind and first part. */
 export function assertEncryptedAttachmentReference(
@@ -74,8 +86,7 @@ const parameters = (context: AttachmentContext, manifest: Manifest, index: numbe
     additionalData: new TextEncoder().encode(
       JSON.stringify([
         'lody-encrypted-attachment-v1',
-        context.workspaceId,
-        context.sessionId,
+        ...contextAssociatedData(context),
         manifest.resourceId,
         manifest.kind,
         manifest.sizeBytes,

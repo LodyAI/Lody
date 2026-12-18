@@ -145,7 +145,7 @@ function nowRow(
   id: string,
   title: string,
   minutesAgo: number,
-  state: Partial<Pick<HomeNowRow, 'working' | 'waiting' | 'unread' | 'pr'>> = {}
+  state: Partial<Pick<HomeNowRow, 'working' | 'waiting' | 'unread' | 'settled' | 'pr'>> = {}
 ): HomeNowRow {
   return {
     id,
@@ -156,6 +156,7 @@ function nowRow(
     working: false,
     waiting: false,
     unread: false,
+    settled: false,
     pr: null,
     ...state,
   };
@@ -190,6 +191,15 @@ export function homeNowFixture(
     nowRow('s-ci-2', 'Fix the desktop bootstrap race', 55, pr(819, 'open', 'fail')),
     nowRow('s-ci-3', 'Repair session sync on wake', 70, pr(823, 'open', 'fail')),
     nowRow('s-ci-4', 'Resolve type errors in chat landing', 95, pr(827, 'open', 'fail')),
+    // Needs you: settled before its pull request landed.
+    nowRow('s-settled-1', 'Show the merge queue state', 4 * 24 * 60, {
+      settled: true,
+      ...pr(4107, 'queued', 'pass'),
+    }),
+    nowRow('s-settled-2', 'Fix false agent_no_output', 7 * 24 * 60, {
+      settled: true,
+      ...pr(4100, 'open', 'pending'),
+    }),
     // Needs you: a draft waiting to be sent.
     nowRow('s-draft-1', 'Week tiles on the new-chat page', 90, pr(820, 'draft', 'pass')),
     nowRow('s-draft-2', 'Paste precedence for images', 300, pr(821, 'draft', 'pending')),

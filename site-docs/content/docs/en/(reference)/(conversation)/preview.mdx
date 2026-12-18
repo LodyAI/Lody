@@ -17,10 +17,11 @@ Ask the agent to start the dev server and use Lody Preview, for example:
 Start the Vite dev server and use Lody Preview to check the page.
 ```
 
-When Lody detects a preview candidate for the session, open the **Preview** tab. For a local desktop
-session, turn on **Design mode** to open the local preview directly; it does not need a tunnel or a
-shareable remote URL. For a remote session or when sharing a preview, use **Preview Remote** and
-click **Create connection**. The preview can be shut down from the power button in the preview header.
+Open **Browser** after the agent reports the dev server. On the same desktop machine,
+Lody connects locally. Reporting an address does not create a public link.
+
+Lody creates a Quick Tunnel when you open the preview remotely or select **Share preview**.
+If the tunnel fails, you can keep using the local preview.
 
 ## Inspect Layouts
 
@@ -43,7 +44,7 @@ Visual annotations work best for concrete UI feedback, such as spacing, alignmen
 
 ## Notes
 
-- A local Design mode preview needs the local dev server to keep running. Remote previews also need
+- A local preview needs the local dev server to keep running. Remote previews also need
   the session's machine to be online.
 - Some apps may block embedded previews or require browser features that work better in an external tab.
 - If the preview is stale, reload the preview or ask the agent to restart the dev server.

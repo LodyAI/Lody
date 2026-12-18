@@ -349,7 +349,7 @@ lody project delete --help
 在 **设置 → MCP** 点 **添加服务器**，会看到两个标签页：**集成** 列出 Lody 官方精选的 MCP 服务器，
 **自定义** 用来添加任意 stdio 或 Streamable HTTP 服务器。添加官方服务器后会成为普通的工作区服务器，并由你
 决定新会话是否默认选中它。所有已添加的服务器都在同一个列表里；官方服务器那一行会显示本机状态（工具数量，
-或仍需的登录授权、令牌）以及在你的哪些机器上已就绪。登录授权和令牌只保存在各台机器的系统凭据库中；机器之间
+或仍需的登录授权、令牌）以及在你的哪些机器上已就绪。登录授权和令牌只保存在各台机器的本地私有凭据存储中；机器之间
 只共享不含凭据的就绪摘要，绝不共享令牌。
 
 CLI 提供同样的目录，并支持在没有桌面的机器（SSH、容器、远程主机）上登录授权：
@@ -924,7 +924,7 @@ lody agent-config refresh-capabilities --help
 
 ## Today 命令
 
-`lody today` 用于读取、搜索、导出、打开和编辑每日 Today 大纲笔记。跨模块唯一节点地址为 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<workspaceId>&focus=<treeId>`（单页操作也接受裸 Loro `TreeID`）。
+`lody today` 用于读取、搜索、导出、打开和编辑每日 Today 大纲笔记。跨模块唯一节点地址为 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<workspaceId>&focus=<treeId>`（单页操作也接受裸 Loro `TreeID`）。云端工作区的每个节点还有一个 https 地址（JSON 输出中的 `webUrl`，也就是**复制链接**放进剪贴板的地址），所有接受节点引用的命令同样接受它。
 
 | 命令                | 作用                                                | 帮助命令                   |
 | ------------------- | --------------------------------------------------- | -------------------------- |
@@ -933,6 +933,8 @@ lody agent-config refresh-capabilities --help
 | `lody today search` | 按文本、待办状态或会话提及搜索 Today 节点           | `lody today search --help` |
 | `lody today add`    | 追加或插入节点（`--outline` 支持多级缩进列表）      | `lody today add --help`    |
 | `lody today edit`   | 修改节点正文（支持 `--expect-text` 与提及丢失保护） | `lody today edit --help`   |
+| `lody today cell`   | 改写表格的一个单元格（第 0 行是表头）               | `lody today cell --help`   |
+| `lody today image`  | 上传、修改、移除或下载节点图片                      | `lody today image --help`  |
 | `lody today todo`   | 设置待办状态（`done`、`open`、`clear`）             | `lody today todo --help`   |
 | `lody today move`   | 在同一天页面内重排或调整父子节点                    | `lody today move --help`   |
 | `lody today rm`     | 删除节点（含子节点时需 `--recursive`）              | `lody today rm --help`     |
@@ -946,7 +948,15 @@ lody today search --todo open --json
 lody today export --from 2026-12-01 --to 2026-12-07 ./notes
 ```
 
-`lody export` 默认也会将工作区的 Today 笔记导出到 `<workspace>/today/`（传入 `--no-today` 可跳过）。在 Lody 会话中，Agent 也可以直接通过内置的 `lody_today` 和 `lody_today_edit` MCP 工具读写 Today。
+节点不只是文字：
+
+- **代码块**：`lody today add --kind code --lang ts "const a = 1;"` 把正文原样存为代码节点。`--markdown` 则把 Markdown 解析成子树：标题按级别嵌套，列表按缩进嵌套，围栏代码成为代码节点。`lody today edit --kind text|code` 可切换节点形式。
+- **图片**：`lody today image upload <ref> ./screenshot.png`（或 `https://` 链接）在节点下方附加 PNG、JPEG、WebP 或 GIF 图片，可选 `--alt` 和 `--display-width`。单张图片上限 10 MB。Node 版 CLI 没有图片编码器，上传前需要压缩的静态图片（超过 5 MB、任一边超过 4096 px 或超过 1600 万像素）会被拒绝；Rust 守护进程会压缩这类图片。从链接下载只访问公网 http(s) 地址，并使用 CLI 的代理设置（`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`）。加密工作区的图片以端到端加密方式上传。`lody today image get <ref> -o out.png` 下载原图，`lody today image edit <ref> --alt <文字> --display-width <px|auto>` 修改已有图片的替代文字或宽度（`--alt ""` 清除替代文字），`lody today image remove <ref>` 移除图片。仅本地工作区的图片保存在本机 Lody 数据目录下。
+- **表格**：`--markdown` 输入中的 GFM 表格会成为表格节点。`lody today cell <ref> <row> <col> "文字"` 改写一个单元格（第 0 行是表头）；`lody today edit <ref>` 传入整张 GFM 表格会替换表格，行和列按位置保留。多人同时修改不同单元格会自动合并。
+
+读取和导出的 Markdown 中，代码写成围栏代码块，表格写成 GFM，图片写成 `![alt](https://…)`，都缩进在所属列表项下。代码和表格节点按节点缩进直接写出代码块或表格，不加列表符号；数学公式写成 `$$` 块。JSON 输出为每个节点提供 `kind`（`text`、`code` 或 `table`）、代码节点的 `lang`、表格节点的 `table`（`header`、`align`、`rows`），以及 `image`（`assetId`、`mime`、`width`、`height`，可选 `displayWidth`、`displayHeight`、`alt`）。
+
+`lody export` 默认也会将工作区的 Today 笔记导出到 `<workspace>/today/`（传入 `--no-today` 可跳过）。在 Lody 会话中，Agent 也可以直接通过内置的 `lody_today` 和 `lody_today_edit` MCP 工具读写 Today，包括代码节点、Markdown 和图片（`uploadImage`、修改替代文字和宽度的 `editImage`、`removeImage`，以及只读的 `getImage`，不超过 1 MB 且长边不超过 1568 px 的图片会同时返回给 Agent）。CLI 和 MCP 工具中的所有节点引用都会跟随被移到另一天的节点：针对单个节点的回复带 `moved: true` 和节点当前的链接；涉及多个引用的回复用 `movedRefs`（`ref`、`link`）列出被移动过的引用。
 
 ## 常见示例
 

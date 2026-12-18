@@ -19,7 +19,11 @@ import {
   linkedPullRequestsMeta,
   useStoryPullRequestLinks,
 } from './SessionPullRequestLinks.stories';
-import { resolveSessionInfoBarGitHubActionIds } from '@/components/sessions/session-info-action-state';
+import {
+  resolveSessionInfoBarGitHubActionIds,
+  type SessionInfoBarAutoDeliveryToggle,
+} from '@/components/sessions/session-info-action-state';
+import { AutoDeliveryInfoBarSwitch } from '@/components/sessions/session-auto-delivery';
 import { SessionInfoBar, type SessionInfoBarProps } from '@/components/sessions/session-info-bar';
 import type { SessionMachineInfo } from '@/components/sessions/session-machine-info';
 import type { ContextChipAction, PrCiRun } from '@/components/sessions/session-info-chips';
@@ -178,6 +182,7 @@ function StoryHarness({
   simulatorPreview,
   actionLabels,
   mergeAction = false,
+  autoDelivery,
   syncing = false,
 }: {
   status?: SessionStatusStripState | null;
@@ -205,9 +210,12 @@ function StoryHarness({
   simulatorPreview?: 'ios' | 'android' | 'both';
   actionLabels?: string[];
   mergeAction?: boolean;
+  /** The standing Auto delivery switch; flipping it updates the story locally. */
+  autoDelivery?: SessionInfoBarAutoDeliveryToggle;
   syncing?: boolean;
 }) {
   const [currentGoal, setCurrentGoal] = useState(goal);
+  const [autoDeliveryOn, setAutoDeliveryOn] = useState(autoDelivery?.checked ?? false);
   const [mergeMethod, setMergeMethod] = useState<GitHubMergeMethod>('merge');
   // Priority order, highest first: `mergeAction` appends the merge control after
   // any labelled actions, so a story can show it BOTH as the leading split button
@@ -266,6 +274,15 @@ function StoryHarness({
         }
         onOpenAndroidEmulator={
           simulatorPreview === 'android' || simulatorPreview === 'both' ? fn() : undefined
+        }
+        autoDelivery={
+          autoDelivery ? (
+            <AutoDeliveryInfoBarSwitch
+              checked={autoDeliveryOn}
+              disabledReason={autoDelivery.disabledReason}
+              onCheckedChange={setAutoDeliveryOn}
+            />
+          ) : undefined
         }
         diffStat={diffStat}
         syncing={syncing}
@@ -701,6 +718,55 @@ export const DirtyWorktreeOutranksMerge: Story = {
 };
 
 export const CiFailing: Story = { args: { prCiRuns: CI_FAILING } };
+
+/* ── Auto delivery switch ────────────────────────────────────────────── */
+
+/** A standing switch in the cluster, apart from the Merge split button on the stage. */
+export const AutoDeliveryAvailable: Story = {
+  args: {
+    prCiRuns: CI_RUNNING,
+    mergeAction: true,
+    autoDelivery: { checked: false, disabledReason: null },
+  },
+};
+
+/** On: the in-conversation status line and its Turn off take over the detail. */
+export const AutoDeliveryOn: Story = {
+  args: {
+    prCiRuns: CI_RUNNING,
+    mergeAction: true,
+    autoDelivery: { checked: true, disabledReason: null },
+  },
+};
+
+/** Encrypted workspaces run no PR poller: shown, disabled, and the tooltip says why. */
+export const AutoDeliveryEncryptedWorkspace: Story = {
+  args: {
+    pr: null,
+    actionLabels: ['Create PR', 'Commit & Push'],
+    autoDelivery: { checked: false, disabledReason: 'encrypted-workspace' },
+  },
+};
+
+/** The Session's machine cannot be reached, so its automation settings cannot change. */
+export const AutoDeliveryMachineUnreachable: Story = {
+  args: {
+    status: { kind: 'machine-offline', machineName: 'zx MacBook-Pro.local' },
+    prCiRuns: CI_PASSING,
+    mergeAction: true,
+    autoDelivery: { checked: false, disabledReason: 'machine-unreachable' },
+  },
+};
+
+/** Narrow bars keep the switch and drop its word first. */
+export const AutoDeliveryNarrow: Story = {
+  args: {
+    width: 420,
+    prCiRuns: CI_PASSING,
+    mergeAction: true,
+    autoDelivery: { checked: false, disabledReason: null },
+  },
+};
 
 export const CiFailingWithActions: Story = {
   args: {

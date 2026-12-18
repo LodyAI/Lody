@@ -43,6 +43,32 @@ export type AgentRateLimitWindow = {
   resetsAtEpochSeconds: number | null;
 };
 
+export type QuotaTone = 'normal' | 'warning' | 'critical';
+
+export type QuotaWindowSummary = AgentRateLimitWindow & {
+  tone: QuotaTone;
+};
+
+export type AgentQuotaSummary = {
+  entry: AgentRateLimitEntry;
+  planName: string | null;
+  limitName: string | null;
+  fiveHour: QuotaWindowSummary | null;
+  weekly: QuotaWindowSummary | null;
+  windows: QuotaWindowSummary[];
+  isGemini: boolean;
+};
+
+export const QUOTA_WARNING_REMAINING_PERCENT = 25;
+export const QUOTA_CRITICAL_REMAINING_PERCENT = 10;
+
+export function getQuotaRemainingTone(remainingPercent: number): QuotaTone {
+  if (!Number.isFinite(remainingPercent)) return 'normal';
+  if (remainingPercent < QUOTA_CRITICAL_REMAINING_PERCENT) return 'critical';
+  if (remainingPercent < QUOTA_WARNING_REMAINING_PERCENT) return 'warning';
+  return 'normal';
+}
+
 const clampPercentage = (value: number): number => clamp(value, [0, 100]);
 
 export function normalizeRateLimitUsedPercent(value: number | null | undefined): number | null {
@@ -239,4 +265,106 @@ export function resolveAgentRateLimitForModel({
   // Once a model is selected, avoid showing a model-specific tier that did not
   // match it (for example, Spark quota beside a standard Codex model).
   return normalizedModelId ? null : (entries[0] ?? null);
+}
+
+function isGeminiRateLimitContext({
+  agentType,
+  modelId,
+  entry,
+}: {
+  agentType: string;
+  modelId?: string | null;
+  entry: AgentRateLimitEntry;
+}): boolean {
+  const loweredAgent = agentType.toLowerCase();
+  if (loweredAgent.includes('gemini')) return true;
+  const loweredModel = modelId?.toLowerCase() ?? '';
+  if (loweredModel.includes('gemini')) return true;
+  const loweredProvider = entry.limits.scope?.providerId?.toLowerCase() ?? '';
+  if (loweredProvider.includes('gemini')) return true;
+  return false;
+}
+
+function selectQuotaWindowByDuration(
+  windows: readonly QuotaWindowSummary[],
+  durationSeconds: number,
+  preferGeminiLabel: boolean
+): QuotaWindowSummary | null {
+  const matches = windows.filter((window) => window.windowDurationSeconds === durationSeconds);
+  if (matches.length === 0) return null;
+  if (preferGeminiLabel) {
+    const geminiMatch = matches.find((window) => window.label?.toLowerCase().includes('gemini'));
+    if (geminiMatch) return geminiMatch;
+  }
+  const unlabeled = matches.find((window) => !window.label);
+  return unlabeled ?? matches[0] ?? null;
+}
+
+export function resolveAgentQuotaSummary({
+  rateLimits,
+  agentType,
+  agentConfigId,
+  modelId,
+}: {
+  rateLimits: MachineRateLimits | null | undefined;
+  agentType: string;
+  agentConfigId?: AgentConfigId | null;
+  modelId?: string | null;
+}): AgentQuotaSummary | null {
+  const entry = resolveAgentRateLimitForModel({
+    rateLimits,
+    agentType,
+    agentConfigId,
+    modelId,
+  });
+  if (!entry) return null;
+
+  const windows: QuotaWindowSummary[] = getAgentRateLimitWindows(entry.limits).map((window) => ({
+    ...window,
+    tone: getQuotaRemainingTone(window.remainingPercent),
+  }));
+  const isGemini = isGeminiRateLimitContext({ agentType, modelId, entry });
+  const fiveHour = selectQuotaWindowByDuration(windows, FIVE_HOUR_WINDOW_SECONDS, isGemini);
+  const weekly = selectQuotaWindowByDuration(windows, SEVEN_DAY_WINDOW_SECONDS, isGemini);
+
+  return {
+    entry,
+    planName: entry.limits.planName?.trim() || null,
+    limitName: entry.limits.limitName?.trim() || null,
+    fiveHour,
+    weekly,
+    windows,
+    isGemini,
+  };
+}
+
+export function resolveAgentConfigQuotaSummary({
+  config,
+  machine,
+  modelId,
+}: {
+  config: Pick<
+    AgentConfigMeta,
+    'id' | 'cliType' | 'agentType' | 'brandId' | 'env' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl'
+  >;
+  machine: Pick<MachineViewMeta, 'acpCapabilities' | 'raceLimits'> | null | undefined;
+  modelId?: string | null;
+}): AgentQuotaSummary | null {
+  if (!machine) return null;
+  if (
+    !canShowSubscriptionRateLimits({
+      cliType: config.cliType,
+      agentType: config.agentType,
+      config,
+      capability: machine.acpCapabilities?.[config.id]?.rateLimits,
+    })
+  ) {
+    return null;
+  }
+  return resolveAgentQuotaSummary({
+    rateLimits: machine.raceLimits,
+    agentType: config.agentType,
+    agentConfigId: config.id,
+    modelId,
+  });
 }

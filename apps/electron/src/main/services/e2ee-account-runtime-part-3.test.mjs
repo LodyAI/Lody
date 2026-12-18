@@ -136,12 +136,10 @@ void test(
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'delivering' }
     ])
-    // The only renderer window goes away while the key round is still running.
     f.owner().readers.get('team').delete(1)
     assert.deepEqual(f.closed, [])
     f.keyGate.resolve()
     await f.ipc.keyDeliveryIdle('A', 'team')
-    // Main's own reader kept the workspace open, then released it after delivery.
     assert.deepEqual(f.closed, ['original-A'])
     f.owner().readers.set('team', new Map([[1, 1]]))
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
@@ -161,11 +159,9 @@ void test(
     const clock = fakeKeyDeliveryTimers()
     f.ipc.keyDeliveryTimers = clock.timers
     const requestId = `account-device-${randomUUID()}`
-    // What the account-pairing host calls once the admission commits.
     f.ipc.trackKeyDelivery('A', 'team', requestId, approvalDevice)
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.equal(keyDeliveryState(f, requestId).state, 'failed')
-    // Main scheduled the next round at the failure's backoff.
     assert.deepEqual(
       clock.pending.map((timer) => timer.ms),
       [KEY_DELIVERY_RETRY_DELAYS[0]]
@@ -274,12 +270,10 @@ void test(
     let started = round()
     f.ipc.trackKeyDelivery('A', 'team', first, approvalDevice)
     await started
-    // Admitted during pass one: covered by the follow-up pass.
     f.ipc.trackKeyDelivery('A', 'team', second, approvalDevice)
     started = round()
     gates[0].resolve()
     await started
-    // Admitted during pass two, the last pass of this run.
     f.ipc.trackKeyDelivery('A', 'team', third, approvalDevice)
     gates[1].resolve()
     await f.ipc.keyDeliveryIdle('A', 'team')
@@ -1584,13 +1578,20 @@ void test(
   async (t) => {
     let path
     const calls = []
-    const f = await rotatedTeam(t, (name, { device }) => {
-      if (!path || device !== 'owner' || !name.startsWith('mailbox.')) return Effect.void
-      calls.push(name)
-      // A relay call suspends its fiber, as a network round trip does.
-      return Effect.andThen(path.call(), Effect.yieldNow)
-    })
-    path = criticalPath(t)
+    const f = await rotatedTeam(
+      t,
+      (name, { device }) => {
+        if (!path || device !== 'owner' || !name.startsWith('mailbox.')) return Effect.void
+        calls.push(name)
+        // A relay call suspends its fiber, as a network round trip does.
+        return Effect.andThen(path.call(), Effect.yieldNow)
+      },
+      {
+        beforeRotate: () => {
+          path = criticalPath(t)
+        }
+      }
+    )
     await f.approver.refresh('team')
     const tally = Object.entries(
       calls.reduce((counts, name) => ({ ...counts, [name]: (counts[name] ?? 0) + 1 }), {})
@@ -1609,17 +1610,23 @@ void test(
     let refusing = true
     let refused
     const puts = []
-    const f = await rotatedTeam(t, (name, { device, args }) => {
-      if (!watching || device !== 'owner' || name !== 'mailbox.put') return Effect.void
-      const [slot, frame] = args
-      puts.push({ slot, frame: Buffer.from(frame).toString('hex') })
-      refused ??= puts.at(-1)
-      return refusing && slot === refused.slot
-        ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'conflict' }))
-        : Effect.yieldNow
-    })
-    watching = true
-    await f.approver.refresh('team')
+    const f = await rotatedTeam(
+      t,
+      (name, { device, args }) => {
+        if (!watching || device !== 'owner' || name !== 'mailbox.put') return Effect.void
+        const [slot, frame] = args
+        puts.push({ slot, frame: Buffer.from(frame).toString('hex') })
+        refused ??= puts.at(-1)
+        return refusing && slot === refused.slot
+          ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'conflict' }))
+          : Effect.yieldNow
+      },
+      {
+        beforeRotate: () => {
+          watching = true
+        }
+      }
+    )
     refusing = false
     assert.equal(new Set(puts.map((put) => put.slot)).size, 5)
     // The next round re-sends only the refused task, with its exact original ciphertext.

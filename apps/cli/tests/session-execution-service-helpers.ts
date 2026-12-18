@@ -719,9 +719,6 @@ const runProductionSignedTurn = async (
     mode === 'other-member' ||
     mode === 'other-member-closed';
   const identity = cliE2eeIdentityDirectory(accountId, workspaceId);
-  const noKeyring = async () => {
-    throw new Error('synthetic missing keyring');
-  };
   const wrapKey = Buffer.alloc(32, 7);
   let lody: Lody | undefined;
   const { LoroDoc, LoroMap } = await import('loro-crdt');
@@ -774,7 +771,6 @@ const runProductionSignedTurn = async (
         const owner = yield* ownerCustody.retainDevice(genesis.genesis, prepared);
         const custody = yield* makeCliE2eeCustody({
           directory: path.join(identity, 'custody'),
-          keyring: noKeyring,
         });
         const machine = yield* custody.createDevice(genesis.genesis);
         let view = Result.getOrThrow(

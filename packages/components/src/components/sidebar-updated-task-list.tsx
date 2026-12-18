@@ -275,8 +275,7 @@ const updatedStyles = stylex.create({
   anchorMetrics: { zIndex: 20 },
 });
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
   SessionPrIcon,
@@ -294,7 +293,7 @@ import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import {
   parsePullRequestUrl,
   type LocalProjectHistoryProvider,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionPullRequestCiState,
   type SessionPullRequestReadiness,
 } from '@lody/shared';
@@ -337,7 +336,7 @@ export type SidebarUpdatedItem = {
   hasUnreadMessages?: boolean;
   isOffline?: boolean;
   isWaitingPermission?: boolean;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   prNumber?: number | null;
@@ -816,7 +815,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       : prUrl
         ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
-  const prStatus: PrStatus = item.prStatus ?? 'open';
+  const prStatus: PrDisplayStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
   // Local-project sessions can carry one too: their repo identity lives on
   // `session.project`, not the legacy `repoFullName` field that `kind` derives from.
@@ -828,7 +827,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // be noise. Workspace mode reaches the same conclusion structurally because
   // only github rows pass through TaskList's diff path.
   const hasChanges = item.kind === 'github' && (addedLines !== 0 || deletedLines !== 0);
-  const isMergeable = showPr && item.prReadiness === 'y';
+  const isMergeable =
+    showPr &&
+    item.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !selected;
   const branchName =
     typeof item.branchName === 'string' && item.branchName.trim() ? item.branchName.trim() : null;
@@ -1012,6 +1016,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           isWaitingPermission={item.isWaitingPermission}
           isWorking={item.isWorking}
           hasUnreadMessages={item.hasUnreadMessages}
+          prStatus={showPr ? prStatus : null}
           fadeClassName={stylex.props(updatedStyles.fade).className}
           restIcon={
             showPr || showMergeablePill || isMobile || item.sharing?.visibility === 'private' ? (

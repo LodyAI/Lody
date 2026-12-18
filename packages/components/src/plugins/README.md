@@ -32,6 +32,8 @@ Machine queries and mutations select the enabled target machine's catalog genera
 
 Screens use `/$workspaceName/p/$pluginId/$screenId`; `nav: "sidebar"` adds sidebar and Command Palette entries. Project pages have their own routes and switcher. Session panels use `?panel=<pluginId>:<panelId>`, beside the conversation or in a compact drawer. `lody.screens.setParams` changes active-screen search parameters.
 
+Register a text editor with `lody.files.registerEditor({ extensions: ['.excalidraw'], Component: CanvasEditor })`. Suffix matching ignores case. The existing viewer passes `FileEditorProps` with `session`, `path`, the complete `text` and `active`. When `onChange` is present, call it with the full updated text to use the host’s save flow. Previewable text attachments are read-only and use their file name as `path`. Binary, paged and truncated content keeps its built-in viewer. The preview toggle returns to source.
+
 Prefer normalized `lodyQueries` for offline UI. `sessionSetAnnotation` and `projectSetAnnotation` accept `{ value }`, limited to 4 KiB UTF-8 JSON. The host chooses the extension namespace; summaries expose `annotations[pluginId]`.
 
 For normalized workspace reads, [`workspace-client.ts`](workspace-client.ts) receives every change from the workspace store; their `refresh` callback is therefore a no-op.

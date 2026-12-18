@@ -1558,7 +1558,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             ? { waitForContentAdmission }
             : {}),
           ...(encryptedAccess
-            ? { e2ee: encryptedAccess.e2ee, e2eeLocalIdentity: localIdentity }
+            ? {
+                e2ee: encryptedAccess.e2ee,
+                e2eeLocalIdentity: localIdentity,
+                ...(nativeLedgerStatus?.deviceId
+                  ? { e2eeDeviceId: nativeLedgerStatus.deviceId }
+                  : {}),
+              }
             : {}),
           signal: initializationAbort.signal,
           accountId,

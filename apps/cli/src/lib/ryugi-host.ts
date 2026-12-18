@@ -73,7 +73,12 @@ function resolveUserRyugiConfigPath(
   }
   const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
   const configBase = xdgConfigHome ? xdgConfigHome : path.join(homeDir, '.config');
-  return path.join(configBase, 'ryugi', 'config.json');
+  const legacyPath = path.join(configBase, 'ryugi', 'config.json');
+  if (fs.existsSync(legacyPath)) {
+    return legacyPath;
+  }
+  const artideckPath = path.join(configBase, 'artideck', 'config.json');
+  return fs.existsSync(artideckPath) ? artideckPath : legacyPath;
 }
 
 /**
@@ -91,7 +96,7 @@ function resolveRyugiDeliveryCommand(options: ApplyRyugiHostsConfigOptions): str
     'inbox',
     'deliver',
     '--source',
-    'ryugi',
+    'artideck',
     ...(socketPath ? ['--socket', socketPath] : []),
   ];
 
@@ -147,10 +152,11 @@ function writeHostsFileIfChanged(filePath: string, content: string): void {
 }
 
 /**
- * Prepare Lody's managed Ryugi host file and set `RYUGI_HOSTS_CONFIG` in `sessionEnv`.
- * Invariants: never modify the user's Ryugi config; yield without writing if the user
- * already defines `hosts.lody` or another custom host whose `env` is set in `sessionEnv`;
- * ignore `managedPath` itself in `RYUGI_HOSTS_CONFIG` so nested sessions do not self-conflict.
+ * Transitional compatibility shim: prepare Lody's managed Artideck/Ryugi host file and set
+ * `RYUGI_HOSTS_CONFIG` in `sessionEnv` until upstream natively supports Lody sessions.
+ * Invariants: never modify the user's config; yield without writing if the user already
+ * defines `hosts.lody` or another custom host whose `env` is set in `sessionEnv`; ignore
+ * `managedPath` itself in `RYUGI_HOSTS_CONFIG` so nested sessions do not self-conflict.
  */
 export function applyRyugiHostsConfigEnv(
   sessionEnv: NodeJS.ProcessEnv,

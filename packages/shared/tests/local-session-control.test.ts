@@ -123,6 +123,40 @@ describe('local session control node validators', () => {
     }
   });
 
+  it('admits local Today asset store and resolve in both validators and the schema', () => {
+    const scope = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      assetId: 'ta_01JF0000000000000000000000',
+    };
+    const store = {
+      ...scope,
+      type: 'today/asset-store-local',
+      mime: 'image/png',
+      base64: 'iVBORw0KGgo=',
+    };
+    const resolve = { ...scope, type: 'today/asset-resolve-local' };
+    for (const validate of [isLocalSessionControlRequest, isLocalSessionControlRequestCjs]) {
+      expect(validate(store)).toBe(true);
+      expect(validate(resolve)).toBe(true);
+      expect(validate({ ...store, mime: 'image/svg+xml' })).toBe(false);
+      expect(validate({ ...store, base64: '' })).toBe(false);
+      expect(validate({ ...resolve, assetId: '../escape' })).toBe(false);
+      expect(validate({ ...resolve, workspaceId: '' })).toBe(false);
+    }
+    expect(LocalSessionControlRequestSchema.safeParse(store).success).toBe(true);
+    expect(
+      LocalSessionControlRequestSchema.safeParse({ ...resolve, assetId: 'ta_x' }).success
+    ).toBe(false);
+    for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
+      expect(validate({ type: 'today/asset-store-local_response', success: true })).toBe(true);
+      expect(
+        validate({ type: 'today/asset-resolve-local_response', success: true, path: '/x/ta' })
+      ).toBe(true);
+      expect(validate({ type: 'today/asset-resolve-local_response', success: true })).toBe(false);
+    }
+  });
+
   it('accepts a selected authentication method only on start in both validators', () => {
     const base = {
       type: 'machine/acp-authenticate',

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
-import { access, mkdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REGISTRY_URL = 'https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json';
-const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = new Set([
+const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = [
   'antigravity-acp',
   'claude-acp',
   'claude-p',
@@ -17,7 +17,8 @@ const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = new Set([
   'kimi',
   'kimi-code',
   'minimax-code',
-]);
+];
+const EXCLUDED_REMOTE_REGISTRY_AGENT_ID_SET = new Set(EXCLUDED_REMOTE_REGISTRY_AGENT_IDS);
 const OFFICIAL_NPM_REGISTRY = 'https://registry.npmjs.org/';
 const SVG_11_DOCTYPE =
   '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">';
@@ -59,6 +60,109 @@ const INTERACTIVE_CLAUDE_REGISTRY_AGENT = {
     },
   },
 };
+
+// Keep existing providers and stored turns runnable until their owner chooses
+// migration. These compatibility entries are deliberately absent from the catalog.
+export const COMPAT_REGISTRY_ACP_AGENTS = [
+  {
+    id: 'antigravity-acp',
+    name: 'Antigravity ACP (Legacy)',
+    version: '1.5.0',
+    description: 'Google’s AI coding agent',
+    icon: 'https://cdn.agentclientprotocol.com/registry/v1/latest/antigravity-acp.svg',
+    distribution: {
+      binary: {
+        'darwin-aarch64': {
+          archive:
+            'https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.0-darwin-arm64.zip',
+          cmd: './agy_acp_server.par',
+        },
+        'darwin-x86_64': {
+          archive:
+            'https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.5.0-darwin-x86_64.zip',
+          cmd: './agy_acp_server.par',
+        },
+        'linux-x86_64': {
+          archive:
+            'https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.0-linux-x86_64.zip',
+          cmd: './agy_acp_server.par',
+          args: ['--uid='],
+        },
+        'linux-aarch64': {
+          archive:
+            'https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.0-linux-arm64.zip',
+          cmd: './agy_acp_server.par',
+          args: ['--uid='],
+        },
+        'windows-x86_64': {
+          archive:
+            'https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.0-windows-x86_64.zip',
+          cmd: './agy_acp_server.exe',
+        },
+        'windows-aarch64': {
+          archive:
+            'https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.5.0-windows-arm64.zip',
+          cmd: './agy_acp_server.exe',
+        },
+      },
+    },
+  },
+  {
+    id: 'pi-acp',
+    name: 'Pi ACP (legacy)',
+    version: '0.0.33',
+    distribution: { npx: { package: 'pi-acp@0.0.33' } },
+  },
+  {
+    id: 'kimi',
+    name: 'Kimi CLI',
+    version: 'local',
+    distribution: { local: { command: 'kimi', args: ['acp'], versionArgs: ['-V'] } },
+  },
+  {
+    id: 'kimi-code',
+    name: 'Kimi Code CLI',
+    version: 'local',
+    distribution: { local: { command: 'kimi', args: ['acp'], versionArgs: ['-V'] } },
+  },
+  {
+    id: 'dimcode',
+    name: 'DimCode',
+    version: '0.5.12',
+    distribution: { npx: { package: 'dimcode@0.5.12', args: ['acp'] } },
+  },
+  {
+    id: 'minimax-code',
+    name: 'MiniMax Code',
+    version: '0.7.9',
+    distribution: { npx: { package: '@minimax-ai/code-acp@0.7.9', args: ['acp'] } },
+  },
+  {
+    id: 'devin',
+    name: 'Devin',
+    version: '3000.12.28',
+    distribution: {
+      binary: Object.fromEntries(
+        [
+          ['darwin-aarch64', 'aarch64-apple-darwin'],
+          ['darwin-x86_64', 'x86_64-apple-darwin'],
+          ['linux-aarch64', 'aarch64-unknown-linux'],
+          ['linux-x86_64', 'x86_64-unknown-linux'],
+          ['windows-aarch64', 'aarch64-pc-windows'],
+          ['windows-x86_64', 'x86_64-pc-windows'],
+        ].map(([platform, target]) => [
+          platform,
+          {
+            archive: `https://static.devin.ai/cli/3000.12.28/devin-3000.12.28-${target}.${platform.startsWith('windows-') ? 'zip' : 'tar.gz'}`,
+            cmd: platform.startsWith('windows-') ? './bin/devin.exe' : './bin/devin',
+            args: ['acp'],
+          },
+        ])
+      ),
+    },
+  },
+];
+
 const LOCAL_REGISTRY_AGENTS = {
   cursor: {
     command: 'cursor-agent',
@@ -115,10 +219,27 @@ const LOCAL_REGISTRY_AGENT_FALLBACKS = {
   },
 };
 
+const REQUIRED_BUILTIN_AGENT_TYPES = [
+  'antigravity',
+  'kimi',
+  'pi',
+  'codex',
+  'claude',
+  'grok',
+  'devin',
+  'deepseek',
+  'minimax',
+  'sorbet',
+  'bub',
+  'dimcode',
+];
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
-const outputPath = path.join(repoRoot, 'packages/shared/src/acp/registry-generated.ts');
+const outputJsonPath = path.join(repoRoot, 'packages/shared/src/acp/registry-generated.json');
+const outputTsPath = path.join(repoRoot, 'packages/shared/src/acp/registry-generated.ts');
+const builtinJsonPath = path.join(repoRoot, 'packages/shared/src/acp/builtin-acp-launch.json');
 const registryIconDirectory = path.join(
   repoRoot,
   'packages/components/src/components/icons/registry-assets'
@@ -130,6 +251,22 @@ const registryIconModulePath = path.join(
 
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stripUndefined(value) {
+  if (Array.isArray(value)) {
+    return value.map(stripUndefined);
+  }
+  if (isRecord(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[k] = stripUndefined(v);
+      }
+    }
+    return out;
+  }
+  return value;
 }
 
 function toStringArray(value) {
@@ -201,7 +338,7 @@ function normalizeRegistryAgent(agent) {
     !id ||
     !name ||
     !version ||
-    EXCLUDED_REMOTE_REGISTRY_AGENT_IDS.has(id) ||
+    EXCLUDED_REMOTE_REGISTRY_AGENT_ID_SET.has(id) ||
     LOCAL_REGISTRY_AGENT_IDS.has(id)
   ) {
     return null;
@@ -263,30 +400,6 @@ function normalizeLocalAgent(raw, id) {
     icon: typeof rawRecord.icon === 'string' ? rawRecord.icon : fallback.icon,
     distribution,
   };
-}
-
-function toTsObjectLiteral(value, indent = 0) {
-  const space = '  '.repeat(indent);
-  if (Array.isArray(value)) {
-    if (value.length === 0) return '[]';
-    return `[\n${value
-      .map((item) => `${'  '.repeat(indent + 1)}${toTsObjectLiteral(item, indent + 1)}`)
-      .join(',\n')}\n${space}]`;
-  }
-  if (isRecord(value)) {
-    const entries = Object.entries(value).filter(([, v]) => v !== undefined);
-    if (entries.length === 0) return '{}';
-    return `{\n${entries
-      .map(([k, v]) => {
-        const key = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? k : `'${k.replace(/'/g, "\\'")}'`;
-        return `${'  '.repeat(indent + 1)}${key}: ${toTsObjectLiteral(v, indent + 1)}`;
-      })
-      .join(',\n')}\n${space}}`;
-  }
-  if (typeof value === 'string') {
-    return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-  }
-  return String(value);
 }
 
 function toTsPropertyKey(value) {
@@ -437,7 +550,156 @@ export function normalizeRegistryAgents(agentsRaw) {
   return [...normalizedRemote, ...normalizedLocal].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-async function main({ iconsOnly = false } = {}) {
+export function buildRegistryJsonPayload({ generatedAt, remoteAgents }) {
+  return stripUndefined({
+    sourceUrl: REGISTRY_URL,
+    generatedAt,
+    excludedRemoteRegistryAgentIds: [...EXCLUDED_REMOTE_REGISTRY_AGENT_IDS],
+    hardcodedAgents: [INTERACTIVE_CLAUDE_REGISTRY_AGENT],
+    remoteAgents,
+    compatAgents: COMPAT_REGISTRY_ACP_AGENTS,
+  });
+}
+
+export function renderRegistryTsWrapper() {
+  return `/* eslint-disable */
+// This file is auto-generated by scripts/generate-acp-registry.mjs
+// Single source of truth: ./registry-generated.json
+
+import type { RegistryAcpAgent } from '../ai';
+import registryData from './registry-generated.json' with { type: 'json' };
+
+export const ACP_REGISTRY_SOURCE_URL = registryData.sourceUrl;
+export const ACP_REGISTRY_GENERATED_AT = registryData.generatedAt;
+export const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = ${JSON.stringify(EXCLUDED_REMOTE_REGISTRY_AGENT_IDS)} as const;
+
+export const HARDCODED_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] =
+  registryData.hardcodedAgents as RegistryAcpAgent[];
+
+const REMOTE_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] =
+  registryData.remoteAgents as RegistryAcpAgent[];
+
+export const COMPAT_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] =
+  registryData.compatAgents as RegistryAcpAgent[];
+
+export const REGISTRY_ACP_AGENTS: RegistryAcpAgent[] = [
+  ...HARDCODED_REGISTRY_ACP_AGENTS,
+  ...REMOTE_REGISTRY_ACP_AGENTS,
+];
+`;
+}
+
+function hasValidDistribution(dist) {
+  if (!isRecord(dist)) return false;
+  return (
+    (isRecord(dist.local) && typeof dist.local.command === 'string' && dist.local.command.length > 0) ||
+    (isRecord(dist.npx) && typeof dist.npx.package === 'string' && dist.npx.package.length > 0) ||
+    (isRecord(dist.uvx) && typeof dist.uvx.package === 'string' && dist.uvx.package.length > 0) ||
+    (isRecord(dist.binary) && Object.keys(dist.binary).length > 0)
+  );
+}
+
+export async function verifyAcpLaunchSingleSourceOfTruth({
+  registryJsonPath = outputJsonPath,
+  registryTsPath = outputTsPath,
+  builtinPath = builtinJsonPath,
+} = {}) {
+  const [registryJsonRaw, registryTsRaw, builtinJsonRaw] = await Promise.all([
+    readFile(registryJsonPath, 'utf8'),
+    readFile(registryTsPath, 'utf8'),
+    readFile(builtinPath, 'utf8'),
+  ]);
+
+  const registryJson = JSON.parse(registryJsonRaw);
+  if (!isRecord(registryJson)) {
+    throw new Error('registry-generated.json must be a JSON object');
+  }
+  if (registryJson.sourceUrl !== REGISTRY_URL) {
+    throw new Error(`registry-generated.json sourceUrl mismatch: ${String(registryJson.sourceUrl)}`);
+  }
+  if (typeof registryJson.generatedAt !== 'string' || !registryJson.generatedAt.trim()) {
+    throw new Error('registry-generated.json generatedAt must be a non-empty string');
+  }
+  if (
+    JSON.stringify(registryJson.excludedRemoteRegistryAgentIds) !==
+    JSON.stringify(EXCLUDED_REMOTE_REGISTRY_AGENT_IDS)
+  ) {
+    throw new Error('registry-generated.json excludedRemoteRegistryAgentIds drifted from generator');
+  }
+  if (
+    JSON.stringify(registryJson.hardcodedAgents) !==
+    JSON.stringify([stripUndefined(INTERACTIVE_CLAUDE_REGISTRY_AGENT)])
+  ) {
+    throw new Error('registry-generated.json hardcodedAgents drifted from generator');
+  }
+  if (
+    JSON.stringify(registryJson.compatAgents) !==
+    JSON.stringify(stripUndefined(COMPAT_REGISTRY_ACP_AGENTS))
+  ) {
+    throw new Error('registry-generated.json compatAgents drifted from generator');
+  }
+
+  if (!Array.isArray(registryJson.remoteAgents) || registryJson.remoteAgents.length === 0) {
+    throw new Error('registry-generated.json remoteAgents must be a non-empty array');
+  }
+
+  const seenRemote = new Set();
+  let previousId = '';
+  for (const agent of registryJson.remoteAgents) {
+    if (!isRecord(agent) || typeof agent.id !== 'string' || !agent.id.trim()) {
+      throw new Error('registry-generated.json remoteAgents contains an invalid entry');
+    }
+    if (seenRemote.has(agent.id)) {
+      throw new Error(`registry-generated.json contains duplicate remote agent '${agent.id}'`);
+    }
+    if (EXCLUDED_REMOTE_REGISTRY_AGENT_ID_SET.has(agent.id)) {
+      throw new Error(`registry-generated.json remoteAgents contains excluded agent '${agent.id}'`);
+    }
+    if (previousId && previousId.localeCompare(agent.id) > 0) {
+      throw new Error(`registry-generated.json remoteAgents is not sorted at '${agent.id}'`);
+    }
+    if (!hasValidDistribution(agent.distribution)) {
+      throw new Error(`registry-generated.json agent '${agent.id}' has invalid distribution`);
+    }
+    seenRemote.add(agent.id);
+    previousId = agent.id;
+  }
+
+  const expectedWrapper = renderRegistryTsWrapper();
+  if (registryTsRaw !== expectedWrapper) {
+    throw new Error('registry-generated.ts drifted from scripts/generate-acp-registry.mjs wrapper');
+  }
+
+  const builtinJson = JSON.parse(builtinJsonRaw);
+  if (!isRecord(builtinJson) || !Array.isArray(builtinJson.builtins)) {
+    throw new Error('builtin-acp-launch.json must contain a builtins array');
+  }
+  const seenBuiltin = new Set();
+  for (const entry of builtinJson.builtins) {
+    if (!isRecord(entry) || typeof entry.agentType !== 'string' || !entry.agentType.trim()) {
+      throw new Error('builtin-acp-launch.json contains an entry without agentType');
+    }
+    if (seenBuiltin.has(entry.agentType)) {
+      throw new Error(`builtin-acp-launch.json contains duplicate '${entry.agentType}'`);
+    }
+    seenBuiltin.add(entry.agentType);
+  }
+  for (const required of REQUIRED_BUILTIN_AGENT_TYPES) {
+    if (!seenBuiltin.has(required)) {
+      throw new Error(`builtin-acp-launch.json is missing required builtin '${required}'`);
+    }
+  }
+}
+
+async function main({ iconsOnly = false, check = false } = {}) {
+  if (check) {
+    await verifyAcpLaunchSingleSourceOfTruth();
+    process.stdout.write(
+      'Verified registry-generated.json, registry-generated.ts, and builtin-acp-launch.json\n'
+    );
+    return;
+  }
+
   const response = await fetch(REGISTRY_URL);
   if (!response.ok) {
     throw new Error(`Failed to fetch ACP registry: HTTP ${response.status}`);
@@ -484,41 +746,25 @@ async function main({ iconsOnly = false } = {}) {
   if (iconsOnly) return;
 
   const generatedAt = new Date().toISOString();
-  const fileContent = `/* eslint-disable */
-// This file is auto-generated by scripts/generate-acp-registry.mjs
-// Source: ${REGISTRY_URL}
-// Generated at: ${generatedAt}
-
-import type { RegistryAcpAgent } from '../ai';
-
-export const ACP_REGISTRY_SOURCE_URL = '${REGISTRY_URL}';
-export const ACP_REGISTRY_GENERATED_AT = '${generatedAt}';
-export const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = ${JSON.stringify([...EXCLUDED_REMOTE_REGISTRY_AGENT_IDS])} as const;
-
-export const HARDCODED_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] = ${toTsObjectLiteral([
-    INTERACTIVE_CLAUDE_REGISTRY_AGENT,
-  ])};
-
-const REMOTE_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] = ${toTsObjectLiteral(normalized)};
-
-export const REGISTRY_ACP_AGENTS: RegistryAcpAgent[] = [
-  ...HARDCODED_REGISTRY_ACP_AGENTS,
-  ...REMOTE_REGISTRY_ACP_AGENTS
-];
-`;
-
-  await writeFile(outputPath, fileContent, 'utf8');
-  process.stdout.write(`Generated ${outputPath} with ${normalized.length} agents\n`);
+  const jsonPayload = buildRegistryJsonPayload({ generatedAt, remoteAgents: normalized });
+  await writeFile(outputJsonPath, `${JSON.stringify(jsonPayload, null, 2)}\n`, 'utf8');
+  await writeFile(outputTsPath, renderRegistryTsWrapper(), 'utf8');
+  process.stdout.write(
+    `Generated ${outputJsonPath} and ${outputTsPath} with ${normalized.length} remote agents\n`
+  );
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const args = process.argv.slice(2);
-  const unknownArgs = args.filter((arg) => arg !== '--icons-only');
+  const unknownArgs = args.filter((arg) => arg !== '--icons-only' && arg !== '--check');
   if (unknownArgs.length > 0) {
     process.stderr.write(`Unknown argument(s): ${unknownArgs.join(', ')}\n`);
     process.exitCode = 1;
   } else {
-    main({ iconsOnly: args.includes('--icons-only') }).catch((error) => {
+    main({
+      iconsOnly: args.includes('--icons-only'),
+      check: args.includes('--check'),
+    }).catch((error) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;
     });

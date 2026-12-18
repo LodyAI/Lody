@@ -82,6 +82,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   Opener Session", `SessionHeaderMenu.openedByRelations`, and conversation cards for
   successful create Operations / the precise opener. Mobile lists use the same two
   fields and per-bucket tree without disclosure, per [mobile/AGENTS.md](mobile/AGENTS.md).
+- Row idle badges subscribe per row via `sidebarIdleSessionIdsAtom` and
+  `SidebarIdleSessionsSync`, never a sidebar-wide React Context.
 - Follow the [Session relation Spec](../../../../specs/session-relations.md): archive includes
   contained Tabs; opened Sessions only via `useArchiveSessionWithConfirmation`'s explicit choice.
   Restore and permanent delete include direct child Tabs only.

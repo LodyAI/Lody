@@ -1,7 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import type { SessionPullRequestMetaWithLegacy } from '@lody/shared';
+import type { PrDisplayStatus, SessionPullRequestMetaWithLegacy } from '@lody/shared';
 import { PullRequestBadge } from '@/components/sessions/pull-request-badge';
+
+type StoryPullRequest = Omit<SessionPullRequestMetaWithLegacy, 'status'> & {
+  status: PrDisplayStatus;
+};
 const badgePreview = stylex.create({
   root: {
     fontSize: 'var(--text-base)',
@@ -62,8 +66,9 @@ const basePr: SessionPullRequestMetaWithLegacy = {
   reportedAt: new Date().toISOString(),
 };
 
-const variants: Array<{ label: string; pr: SessionPullRequestMetaWithLegacy }> = [
+const variants: Array<{ label: string; pr: StoryPullRequest }> = [
   { label: 'Open', pr: { ...basePr } },
+  { label: 'Queued', pr: { ...basePr, status: 'queued' } },
   { label: 'Draft', pr: { ...basePr, status: 'draft' } },
   { label: 'Closed', pr: { ...basePr, status: 'closed' } },
   { label: 'Merged', pr: { ...basePr, status: 'merged' } },

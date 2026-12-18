@@ -26,6 +26,13 @@ import { TODAY_INDENT_PX, type TodayEditorController } from './editor/today-edit
 import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
 import { findTodayLinks, todayEmbedFor } from './today-links';
+import { TodayImageView } from './today-image-view';
+import {
+  TodayCodeBlock,
+  TodayTableView,
+  todayCodeEditorProps,
+  type TodayTableEditing,
+} from './today-rich-blocks';
 import {
   openTodayLink,
   TodayEmbedView,
@@ -541,10 +548,20 @@ function TodayStaticOutline(props: {
         }}
       />
     ) : null;
+  const last = snapshot.visible.at(-1)!;
+  // Desktop: a "+" where the next node would go, once the last node holds something.
+  const appendRow =
+    !mobile && controller && (last.text || last.block || last.image || last.todo) ? (
+      <TodayAddRow
+        label={t('today.addNode', 'Add a node')}
+        onAdd={() => controller.appendNode(store)}
+      />
+    ) : null;
   if (snapshot.visible.length >= TODAY_VIRTUALIZE_FROM) {
     return (
       <>
         <TodayVirtualOutline store={store} />
+        {appendRow}
         {appendZone}
       </>
     );
@@ -558,6 +575,7 @@ function TodayStaticOutline(props: {
           {...rowState(controller, store, snapshot.visible, index)}
         />
       ))}
+      {appendRow}
       {appendZone}
     </div>
   );
@@ -627,14 +645,26 @@ function TodayAddChild(props: { store: TodayPageStore; parentId: TodayNodeId }) 
   const { t } = useTranslation();
   const controller = useTodayEditor();
   return (
+    <TodayAddRow
+      label={t('today.addChild', 'Add a child')}
+      child
+      onAdd={() => controller?.startPage(props.store, props.parentId)}
+    />
+  );
+}
+
+/** A "+" in a bullet's place, shown while the surface is hovered; a click adds that node. */
+function TodayAddRow(props: { label: string; child?: boolean; onAdd: () => void }) {
+  return (
     <button
       type="button"
       {...stylex.props(styles.row, styles.addChild)}
-      aria-label={t('today.addChild', 'Add a child')}
+      aria-label={props.label}
       tabIndex={-1}
-      data-today-add-child
+      data-today-add-child={props.child ? '' : undefined}
+      data-today-add-node={props.child ? undefined : ''}
       onPointerDown={(event) => event.preventDefault()}
-      onClick={() => controller?.startPage(props.store, props.parentId)}
+      onClick={props.onAdd}
     >
       <span {...stylex.props(styles.foldSpace)} />
       <span {...stylex.props(styles.bullet)}>
@@ -792,12 +822,69 @@ const TodayRow = memo(function TodayRow(props: {
   const moreAtEnd = useContext(TodayMoreAtEndContext);
   const mobile = useContext(TodayMobileContext);
   const done = node?.todo === 'done';
-  const blank = !!node && !node.text.trim() && !node.hasChildren && !node.todo;
+  const block = title ? undefined : node?.block;
+  const blank =
+    !!node && !node.text.trim() && !node.hasChildren && !node.todo && !block && !node.image;
   const nodeText = node?.text;
   const embed = useMemo(
-    () => (mobile || title || !nodeText ? null : todayEmbedFor(nodeText)),
-    [mobile, title, nodeText]
+    () => (mobile || title || block || !nodeText ? null : todayEmbedFor(nodeText)),
+    [mobile, title, block, nodeText]
   );
+  const nodeId = node?.id;
+  const tableEditing = useMemo<TodayTableEditing | undefined>(
+    () =>
+      controller && nodeId && block?.kind === 'table' && !mobile
+        ? {
+            begin: () => controller.beginTableCell(),
+            commit: (cell, value, move) =>
+              controller.commitTableCell(store, nodeId, cell, value, move),
+            edit: (edit) => {
+              controller.editTable(store, nodeId, edit);
+            },
+            takePendingCell: () => controller.takePendingTableCell(store, nodeId),
+          }
+        : undefined,
+    [controller, nodeId, block?.kind, mobile, store]
+  );
+  const onLangChange = useMemo(
+    () =>
+      controller && nodeId && block?.kind === 'code' && !mobile
+        ? (lang: string) => controller.setCodeLang(store, nodeId, lang)
+        : undefined,
+    [controller, nodeId, block?.kind, mobile, store]
+  );
+  const image = title ? undefined : node?.image;
+  const imageEnv = controller?.imageEnv ?? null;
+  const imageView =
+    node && image ? (
+      <TodayImageView
+        image={image}
+        env={imageEnv}
+        touch={mobile}
+        onResize={
+          controller ? (width) => controller.setNodeImageWidth(store, node.id, width) : undefined
+        }
+        onAltChange={
+          controller ? (alt) => controller.setNodeImageAlt(store, node.id, alt) : undefined
+        }
+        onReplace={
+          controller?.imageEnv
+            ? (file) => void controller.replaceNodeImage(store, node.id, file)
+            : undefined
+        }
+        onRemove={controller ? () => controller.removeNodeImage(store, node.id) : undefined}
+      />
+    ) : null;
+  // Mobile rows put the text beside the gutter; an image needs a column under it.
+  const wrapMobileImage = (content: ReactNode) =>
+    imageView ? (
+      <div {...stylex.props(styles.body)}>
+        {content}
+        {imageView}
+      </div>
+    ) : (
+      content
+    );
   const selectionMode = mobile && !!props.selecting;
   const dropIndicator = mobile ? controller?.getDropIndicator() : null;
   const highlightedParentId = dropIndicator?.kind === 'line' ? dropIndicator.parentId : null;
@@ -1005,7 +1092,7 @@ const TodayRow = memo(function TodayRow(props: {
           </button>
         )}
 
-        {!title && node?.todo ? (
+        {!title && node?.todo && !block ? (
           <span
             {...stylex.props(styles.mobileGutterBtn, styles.mobileTodoSlot)}
             role="checkbox"
@@ -1023,55 +1110,121 @@ const TodayRow = memo(function TodayRow(props: {
           </span>
         ) : null}
 
-        {active && controller ? (
-          <>
+        {wrapMobileImage(
+          active && controller ? (
+            <>
+              {block?.kind === 'code' ? (
+                <div {...stylex.props(styles.text, styles.mobileText)}>
+                  <TodayCodeBlock
+                    code={node?.text ?? ''}
+                    lang={block.lang}
+                    editor={
+                      <div
+                        key="editor"
+                        ref={controller.attachRoot}
+                        contentEditable
+                        suppressContentEditableWarning
+                        spellCheck={false}
+                        role="textbox"
+                        aria-multiline
+                        data-today-code-editor=""
+                        {...todayCodeEditorProps()}
+                      />
+                    }
+                  />
+                </div>
+              ) : (
+                <div
+                  key="editor"
+                  ref={controller.attachRoot}
+                  contentEditable
+                  suppressContentEditableWarning
+                  spellCheck={false}
+                  role="textbox"
+                  aria-multiline
+                  {...stylex.props(
+                    styles.text,
+                    styles.mobileText,
+                    styles.editable,
+                    title && styles.mobileHeroText,
+                    done && styles.textDone,
+                    done && styles.mobileTextDone
+                  )}
+                />
+              )}
+              <TodayMentionDecorators controller={controller} />
+            </>
+          ) : (
             <div
-              key="editor"
-              ref={controller.attachRoot}
-              contentEditable
-              suppressContentEditableWarning
-              spellCheck={false}
-              role="textbox"
-              aria-multiline
+              key="static"
               {...stylex.props(
                 styles.text,
                 styles.mobileText,
-                styles.editable,
                 title && styles.mobileHeroText,
+                (!node || !node.text) && styles.placeholder,
                 done && styles.textDone,
                 done && styles.mobileTextDone
               )}
-            />
-            <TodayMentionDecorators controller={controller} />
-          </>
-        ) : (
-          <div
-            key="static"
-            {...stylex.props(
-              styles.text,
-              styles.mobileText,
-              title && styles.mobileHeroText,
-              (!node || !node.text) && styles.placeholder,
-              done && styles.textDone,
-              done && styles.mobileTextDone
-            )}
-            onClick={(event) => {
-              if (consumeHoldClick()) return;
-              if (selectionMode && node) {
-                controller?.toggleBlockSelection(store, node.id);
-                return;
-              }
-              activateSync(event.currentTarget, event.clientX, event.clientY);
-            }}
-          >
-            {node ? <TodayStaticText node={node} /> : t('today.empty', 'Write something…')}
-            {node?.text.endsWith('\n') ? '\n' : null}
-          </div>
+              onClick={(event) => {
+                if (consumeHoldClick()) return;
+                if (selectionMode && node) {
+                  controller?.toggleBlockSelection(store, node.id);
+                  return;
+                }
+                activateSync(event.currentTarget, event.clientX, event.clientY);
+              }}
+            >
+              {node && block?.kind === 'code' ? (
+                <TodayCodeBlock code={node.text} lang={block.lang} />
+              ) : node && block?.kind === 'table' ? (
+                <TodayTableView text={node.text} />
+              ) : node ? (
+                <TodayStaticText node={node} />
+              ) : (
+                t('today.empty', 'Write something…')
+              )}
+              {!block && node?.text.endsWith('\n') ? '\n' : null}
+            </div>
+          )
         )}
       </div>
     );
   }
 
+  const editorElement =
+    active && controller ? (
+      <div
+        key="editor"
+        ref={controller.attachRoot}
+        contentEditable
+        suppressContentEditableWarning
+        spellCheck={false}
+        role="textbox"
+        aria-multiline
+        data-today-code-editor={block?.kind === 'code' ? '' : undefined}
+        {...(block?.kind === 'code'
+          ? todayCodeEditorProps()
+          : stylex.props(
+              styles.text,
+              styles.editable,
+              title && styles.titleText,
+              done && styles.textDone
+            ))}
+        onPointerDown={(event) => {
+          if (event.button === 0 && (event.metaKey || event.ctrlKey)) {
+            const href = controller.linkAtPoint(event.clientX, event.clientY);
+            if (href) {
+              event.preventDefault();
+              openTodayLink(href);
+            }
+            return;
+          }
+          if (!node || event.button !== 0) return;
+          if (event.shiftKey || event.altKey || event.detail > 1) return;
+          controller.pointerDownInEditor(store, node.id, event.currentTarget);
+        }}
+      />
+    ) : null;
   return (
     <div
       {...stylex.props(
@@ -1161,7 +1314,7 @@ const TodayRow = memo(function TodayRow(props: {
           </span>
         </span>
       )}
-      {node?.todo ? (
+      {node?.todo && !block ? (
         <span
           {...stylex.props(styles.check)}
           role="checkbox"
@@ -1178,34 +1331,19 @@ const TodayRow = memo(function TodayRow(props: {
       <div {...stylex.props(styles.body)}>
         {active && controller ? (
           <>
-            <div
-              key="editor"
-              ref={controller.attachRoot}
-              contentEditable
-              suppressContentEditableWarning
-              spellCheck={false}
-              role="textbox"
-              aria-multiline
-              {...stylex.props(
-                styles.text,
-                styles.editable,
-                title && styles.titleText,
-                done && styles.textDone
-              )}
-              onPointerDown={(event) => {
-                if (event.button === 0 && (event.metaKey || event.ctrlKey)) {
-                  const href = controller.linkAtPoint(event.clientX, event.clientY);
-                  if (href) {
-                    event.preventDefault();
-                    openTodayLink(href);
-                  }
-                  return;
-                }
-                if (!node || event.button !== 0) return;
-                if (event.shiftKey || event.altKey || event.detail > 1) return;
-                controller.pointerDownInEditor(store, node.id, event.currentTarget);
-              }}
-            />
+            {block?.kind === 'code' ? (
+              // The static row's box, so focusing moves nothing.
+              <div {...stylex.props(styles.text)}>
+                <TodayCodeBlock
+                  code={node?.text ?? ''}
+                  lang={block.lang}
+                  onLangChange={onLangChange}
+                  editor={editorElement}
+                />
+              </div>
+            ) : (
+              editorElement
+            )}
             <TodayMentionDecorators controller={controller} />
           </>
         ) : (
@@ -1220,16 +1358,41 @@ const TodayRow = memo(function TodayRow(props: {
             onPointerDown={(event) => {
               if (!controller || event.button !== 0 || event.metaKey || event.ctrlKey) return;
               if (event.altKey) return;
+              // A block's controls (copy, "Show all") handle their own presses.
+              if (block && (event.target as Element).closest('button')) return;
+              // Presses in a block's portaled popups (cell menu, language list) arrive
+              // here through the React tree; a table cell edits itself (TodayTableView).
+              if (!event.currentTarget.contains(event.target as Node)) return;
+              if (tableEditing && (event.target as Element).closest('[data-today-table-cell]')) {
+                return;
+              }
               event.preventDefault();
               if (!event.shiftKey && todayLinkTarget(event.target)) return;
-              if (!node) controller.startPage(store);
-              else controller.pointerDown(store, node.id, event.currentTarget, event);
+              if (!node) {
+                controller.startPage(store);
+                return;
+              }
+              // In a code block the caret is measured within the code, not its header.
+              const code =
+                block?.kind === 'code'
+                  ? event.currentTarget.querySelector<HTMLElement>('pre')
+                  : null;
+              controller.pointerDown(store, node.id, code ?? event.currentTarget, event);
             }}
           >
-            {node ? <TodayStaticText node={node} /> : t('today.empty', 'Write something…')}
-            {node?.text.endsWith('\n') ? '\n' : null}
+            {node && block?.kind === 'code' ? (
+              <TodayCodeBlock code={node.text} lang={block.lang} onLangChange={onLangChange} />
+            ) : node && block?.kind === 'table' ? (
+              <TodayTableView text={node.text} editing={tableEditing} />
+            ) : node ? (
+              <TodayStaticText node={node} />
+            ) : (
+              t('today.empty', 'Write something…')
+            )}
+            {!block && node?.text.endsWith('\n') ? '\n' : null}
           </div>
         )}
+        {imageView}
         {embed ? <TodayEmbedView embed={embed} /> : null}
       </div>
     </div>

@@ -347,6 +347,7 @@ export interface CloudUsageUpdateInput {
 export interface CloudUsagePort {
   recordSessionUsageUpdate(input: CloudUsageUpdateInput): void;
   flushSessionUsage(sessionId: string): Promise<void>;
+  flushWorkspaceUsage(workspaceId: WorkspaceId): Promise<void>;
 }
 
 export interface CloudPrAssociationInput {

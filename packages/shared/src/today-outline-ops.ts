@@ -13,6 +13,17 @@ import {
   type TodayTodoState,
 } from './today-outline';
 import { encodeTodayUserId, parseTodayDate, type TodayDate } from './today-types';
+import { todayNodeMarkdownLines } from './today-markdown';
+import { parseTodayMarkdown } from './today-markdown';
+import {
+  normalizeTodayCodeLang,
+  parseTodayTable,
+  serializeTodayTable,
+  type TodayImageRef,
+  type TodayNodeBlock,
+  type TodayNodeKind,
+  type TodayTable,
+} from './today-rich-node';
 
 /**
  * Shared headless operations over a Today outline (used by both CLI and MCP).
@@ -33,6 +44,8 @@ export type TodayNodeSummary = {
   text: string;
   mentions: readonly TodayMention[];
   todo?: TodayTodoState;
+  block?: TodayNodeBlock;
+  image?: TodayImageRef;
   collapsed: boolean;
   childCount: number;
   descendantCount: number;
@@ -119,9 +132,7 @@ export function resolveTodayDateInput(
   }
   const exact = parseTodayDate(input!.trim());
   if (!exact) {
-    throw new Error(
-      `Invalid date "${input}". Use YYYY-MM-DD, today, yesterday, or tomorrow.`
-    );
+    throw new Error(`Invalid date "${input}". Use YYYY-MM-DD, today, yesterday, or tomorrow.`);
   }
   return { date: exact, timeZone };
 }
@@ -285,7 +296,11 @@ export function hydrateTodayText(input: string, hydrate: TodayMentionHydrator): 
         out += line.replaceAll(TODAY_MENTION_CHAR, '');
         continue;
       }
-      if (activeFence.char === char && token.length >= activeFence.length && line.trim() === token) {
+      if (
+        activeFence.char === char &&
+        token.length >= activeFence.length &&
+        line.trim() === token
+      ) {
         activeFence = null;
         out += line.replaceAll(TODAY_MENTION_CHAR, '');
         continue;
@@ -311,6 +326,9 @@ function hydrateFragments(
   hydrate: TodayMentionHydrator
 ): TodayFragment[] {
   return fragments.map((fragment) => {
+    if (fragment.block) {
+      return { ...fragment, children: hydrateFragments(fragment.children, hydrate) };
+    }
     const rich = hydrateTodayText(fragment.text, hydrate);
     return {
       ...fragment,
@@ -321,19 +339,40 @@ function hydrateFragments(
   });
 }
 
-/** Serialize outline fragments to clean Markdown (2-space indent, `- ` bullets, `- [ ]`/`- [x]`). */
+/**
+ * Serialize outline fragments to clean Markdown (2-space indent, `- ` bullets, `- [ ]`/`- [x]`).
+ * Code blocks and tables are written as Markdown blocks under their bullet, and
+ * images as `![alt](url)` when `imageUrl` gives them an address
+ * (.agents/docs/today-rich-nodes.md §5).
+ */
 export function serializeTodayOutlineMarkdown(
   fragments: readonly TodayFragment[],
   formatMention: TodayMentionDisplay,
-  depth = 0
+  depth = 0,
+  imageUrl?: (image: TodayImageRef) => string
 ): string {
   return fragments
     .map((fragment) => {
-      const label = renderTodayRichText(fragment, formatMention);
       const indent = '  '.repeat(depth);
       const marker = fragment.todo ? (fragment.todo === 'done' ? '[x] ' : '[ ] ') : '';
-      const line = `${indent}- ${marker}${label.replace(/\n/g, `\n${indent}  `)}`;
-      const children = serializeTodayOutlineMarkdown(fragment.children, formatMention, depth + 1);
+      const body = todayNodeMarkdownLines(
+        {
+          ...fragment,
+          text: fragment.block ? fragment.text : renderTodayRichText(fragment, formatMention),
+        },
+        imageUrl
+      );
+      // A block is its fenced code or table at the node's indent, without a
+      // bullet, so the parser nests it under the list item above it again.
+      const line = fragment.block
+        ? body.map((text) => `${indent}${text}`).join('\n')
+        : `${indent}- ${marker}${body.join(`\n${indent}  `)}`;
+      const children = serializeTodayOutlineMarkdown(
+        fragment.children,
+        formatMention,
+        depth + 1,
+        imageUrl
+      );
       return children ? `${line}\n${children}` : line;
     })
     .join('\n');
@@ -377,6 +416,8 @@ function toSummary(node: TodayNodeView, index: TreeIndex, depthOffset = 0): Toda
     text: node.text,
     mentions: node.mentions,
     ...(node.todo ? { todo: node.todo } : {}),
+    ...(node.block ? { block: node.block } : {}),
+    ...(node.image ? { image: node.image } : {}),
     collapsed: node.collapsed,
     childCount: children.length,
     descendantCount: index.descendantCount.get(node.id) ?? 0,
@@ -551,6 +592,37 @@ function resolveInsertionTarget(
   };
 }
 
+/** A GFM table's text parsed for a table node; anything else is refused. */
+function requireTodayTable(text: string): TodayTable {
+  const table = parseTodayTable(text);
+  if (!table) {
+    throw new Error(
+      'Text for a table node must be a GFM table: a header row, a delimiter row such as | --- | --- |, then body rows.'
+    );
+  }
+  return table;
+}
+
+/** A code node's stored form: the code verbatim, without mention characters. */
+function codeContent(
+  text: string,
+  lang: string | undefined
+): { text: string; block: TodayNodeBlock } {
+  const plain = text.replace(/\r\n?/g, '\n').replaceAll(TODAY_MENTION_CHAR, '');
+  return { text: plain, block: { kind: 'code', lang: normalizeTodayCodeLang(lang) } };
+}
+
+/** The single node an edit's Markdown describes: one fragment without children. */
+function singleMarkdownFragment(text: string): TodayFragment {
+  const parsed = parseTodayMarkdown(text);
+  if (parsed.length !== 1 || parsed[0]!.children.length > 0) {
+    throw new Error(
+      `Markdown for an edit must describe exactly one node without children (got ${parsed.length} top-level node(s)); use add for a subtree.`
+    );
+  }
+  return parsed[0]!;
+}
+
 /**
  * Add one node (default, preserving newlines) or an indented Markdown outline (`outline: true`).
  * Returns the newly created root node IDs.
@@ -566,20 +638,49 @@ export function addTodayOutlineNodes(
     after?: TodayNodeId;
     todo?: boolean;
     outline?: boolean;
+    /** Parse `text` as Markdown (headings, lists, code fences, GFM tables) into a subtree. */
+    markdown?: boolean;
+    kind?: TodayNodeKind;
+    lang?: string;
   }
 ): TodayNodeId[] {
   const hydrate = createTodayMentionHydrator(input.workspaceId);
   const target = resolveInsertionTarget(outline, input);
   let fragments: TodayFragment[];
+  const modes = [input.outline, input.markdown, input.kind && input.kind !== 'text'].filter(
+    Boolean
+  ).length;
+  if (modes > 1) throw new Error('Pass at most one of outline, markdown, or a non-text kind.');
+  if (input.lang !== undefined && input.kind !== 'code') {
+    throw new Error('lang applies only to kind "code".');
+  }
 
-  if (input.outline) {
+  if (input.kind === 'code') {
+    fragments = [{ ...codeContent(input.text, input.lang), children: [] }];
+  } else if (input.kind === 'table') {
+    const table = requireTodayTable(input.text);
+    fragments = [{ text: serializeTodayTable(table), block: { kind: 'table' }, children: [] }];
+  } else if (input.markdown) {
+    const parsed = parseTodayMarkdown(input.text);
+    if (parsed.length === 0) {
+      throw new Error('Input Markdown is empty.');
+    }
+    fragments = hydrateFragments(parsed, hydrate);
+    if (input.todo) {
+      fragments = fragments.map((fragment) =>
+        fragment.todo || fragment.block ? fragment : { ...fragment, todo: 'todo' }
+      );
+    }
+  } else if (input.outline) {
     const parsed = parseTodayPasteText(input.text);
     if (parsed.length === 0) {
       throw new Error('Input outline is empty.');
     }
     fragments = hydrateFragments(parsed, hydrate);
     if (input.todo) {
-      fragments = fragments.map((fragment) => (fragment.todo ? fragment : { ...fragment, todo: 'todo' }));
+      fragments = fragments.map((fragment) =>
+        fragment.todo ? fragment : { ...fragment, todo: 'todo' }
+      );
     }
   } else {
     const rich = hydrateTodayText(input.text, hydrate);
@@ -619,6 +720,11 @@ export function editTodayOutlineNode(
     expectText?: string;
     formatMentionForExpect?: TodayMentionDisplay;
     allowDropMentions?: boolean;
+    /** Parse `text` as Markdown describing this one node (a fence makes it a code node). */
+    markdown?: boolean;
+    /** Change the node's form; omitted keeps it. A table node's text is a whole GFM table. */
+    kind?: TodayNodeKind;
+    lang?: string;
   }
 ): TodayNodeView {
   const existing = outline.getNode(input.id);
@@ -636,7 +742,35 @@ export function editTodayOutlineNode(
   }
 
   const hydrate = createTodayMentionHydrator(input.workspaceId);
-  const nextRich = hydrateTodayText(input.text, hydrate);
+  if (input.markdown && input.kind !== undefined) {
+    throw new Error('Pass either markdown or kind, not both.');
+  }
+  let nextBlock: TodayNodeBlock | undefined;
+  let nextRich: TodayRichText;
+  if (input.markdown) {
+    const fragment = singleMarkdownFragment(input.text);
+    nextBlock = fragment.block;
+    nextRich = nextBlock
+      ? { text: fragment.text, mentions: [] }
+      : hydrateTodayText(fragment.text, hydrate);
+  } else {
+    const kind = input.kind ?? existing.block?.kind ?? 'text';
+    if (input.lang !== undefined && kind !== 'code') {
+      throw new Error('lang applies only to kind "code".');
+    }
+    if (kind === 'table') {
+      nextBlock = { kind: 'table' };
+      nextRich = { text: input.text, mentions: [] };
+    } else if (kind === 'code') {
+      const lang =
+        input.lang ?? (existing.block?.kind === 'code' ? existing.block.lang : undefined);
+      const content = codeContent(input.text, lang);
+      nextBlock = content.block;
+      nextRich = { text: content.text, mentions: [] };
+    } else {
+      nextRich = hydrateTodayText(input.text, hydrate);
+    }
+  }
 
   if (!input.allowDropMentions && existing.mentions.length > 0) {
     const beforeCounts = mentionMultiset(existing.mentions);
@@ -652,10 +786,66 @@ export function editTodayOutlineNode(
     }
   }
 
-  if (!outline.replaceText(input.id, nextRich)) {
+  if (nextBlock?.kind === 'table') {
+    const table = requireTodayTable(nextRich.text);
+    if (existing.block?.kind === 'table') {
+      outline.editTable(input.id, { type: 'replace', table });
+    } else {
+      // The structure is built from the projection when the node becomes a table.
+      if (!outline.replaceText(input.id, { text: serializeTodayTable(table), mentions: [] })) {
+        throw new Error(`Node not found: ${input.id}`);
+      }
+      outline.setBlock(input.id, nextBlock);
+    }
+    return outline.getNode(input.id)!;
+  }
+
+  outline.setBlock(input.id, nextBlock);
+  const written =
+    nextBlock && existing.mentions.length === 0
+      ? outline.updatePlainText(input.id, nextRich.text)
+      : outline.replaceText(input.id, nextRich);
+  if (!written) {
     throw new Error(`Node not found: ${input.id}`);
   }
   return outline.getNode(input.id)!;
+}
+
+/** Set one cell of a table node (row 0 is the header). */
+export function setTodayOutlineTableCell(
+  outline: TodayOutline,
+  input: { id: TodayNodeId; row: number; col: number; text: string }
+): { node: TodayNodeView; changed: boolean } {
+  const existing = outline.getNode(input.id);
+  if (!existing) throw new Error(`Node not found: ${input.id}`);
+  if (existing.block?.kind !== 'table') throw new Error(`Node ${input.id} is not a table.`);
+  const table = parseTodayTable(existing.text);
+  const height = (table?.rows.length ?? 0) + 1;
+  const width = table?.header.length ?? 0;
+  if (!Number.isInteger(input.row) || input.row < 0 || input.row >= height) {
+    throw new Error(`row must be an integer from 0 (header) to ${height - 1}.`);
+  }
+  if (!Number.isInteger(input.col) || input.col < 0 || input.col >= width) {
+    throw new Error(`col must be an integer from 0 to ${width - 1}.`);
+  }
+  const changed = outline.editTable(input.id, {
+    type: 'cell',
+    row: input.row,
+    col: input.col,
+    value: input.text.replace(/\r\n?/g, '\n'),
+  });
+  return { node: outline.getNode(input.id)!, changed };
+}
+
+/** Attach, replace or (with `undefined`) remove a node's image. */
+export function setTodayOutlineImage(
+  outline: TodayOutline,
+  id: TodayNodeId,
+  image: TodayImageRef | undefined
+): { node: TodayNodeView; changed: boolean } {
+  if (!outline.getNode(id)) throw new Error(`Node not found: ${id}`);
+  const changed = outline.setImage(id, image);
+  return { node: outline.getNode(id)!, changed };
 }
 
 export function updateTodayOutlineTodos(
@@ -756,9 +946,7 @@ export function removeTodayOutlineNodes(
 
   const topLevel = topLevelTodaySelection(index.all, existing);
   if (!options.recursive) {
-    const withChildren = topLevel.filter(
-      (id) => (index.childrenByParent.get(id)?.length ?? 0) > 0
-    );
+    const withChildren = topLevel.filter((id) => (index.childrenByParent.get(id)?.length ?? 0) > 0);
     if (withChildren.length > 0) {
       throw new Error(
         `Refusing to delete node(s) with children without -r/--recursive: ${withChildren.join(', ')}`

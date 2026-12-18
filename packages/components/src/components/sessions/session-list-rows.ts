@@ -12,7 +12,7 @@ import {
 import type {
   LocalProjectHistoryProvider,
   MachineId,
-  PrStatus,
+  PrDisplayStatus,
   SessionId,
   SessionPullRequestCiState,
   SessionPullRequestReadiness,
@@ -349,7 +349,7 @@ export function planSidebarMarkAllRead(
 export type LatestPullRequestInfo = {
   url: string | null;
   number: number | null;
-  status: PrStatus | null;
+  status: PrDisplayStatus | null;
   ciState: SessionPullRequestCiState | null;
   readiness: SessionPullRequestReadiness | null;
 };
@@ -375,7 +375,7 @@ function computeLatestPullRequestInfo(session: SessionMeta): LatestPullRequestIn
   return {
     url: view?.url ?? null,
     number: view?.number ?? null,
-    status: view?.status ?? null,
+    status: view?.displayStatus ?? null,
     ciState: view?.ci ?? null,
     readiness: view?.readiness ?? null,
   };

@@ -1,3 +1,4 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { PluginTurnEvents } from '../plugins/session-turn-events';
 import { bindDaemonCommands } from '../plugins/workflow/daemon-command-runtime';
 import {
@@ -46,6 +47,7 @@ import {
   writeLocalSessionImageReceipt,
   listLocalSessionImages,
 } from './session-file-blob-store';
+import { resolveTodayAsset, storeTodayAsset } from './today/today-asset-store';
 import {
   prepareLocalAttachment,
   resolveLocalAttachment,
@@ -131,6 +133,7 @@ import { v4 as uuidV4 } from 'uuid';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   getLoroWorkspaceRpcResponseStreamId,
   LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
@@ -1063,6 +1066,7 @@ export class MessageHandler {
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
+  private detachUsageOnlineFlushListener: (() => void) | null = null;
   private localProjectWorktreeRemovalInFlight = 0;
   private readonly deleteLocalProjectInFlight = new Set<LocalProjectId>();
   private machineFlockCommandWatcher: MachineFlockCommandWatcher;
@@ -1099,6 +1103,7 @@ export class MessageHandler {
   // presence scope, so an unbounded Convex call keeps the UI "thinking" after
   // the agent finished (specs/local-first-two-plane.md).
   private static readonly TURN_CLOUD_SIDE_EFFECT_WAIT_MS = 10_000;
+  private static readonly CLEANUP_USAGE_FLUSH_WAIT_MS = 2_000;
 
   private static readonly ACP_INITIAL_UPDATE_BATCH_WINDOW_MS = 10;
   private static readonly ACP_SUBSEQUENT_UPDATE_BATCH_WINDOW_MS = 100;
@@ -1120,8 +1125,13 @@ export class MessageHandler {
     Map<string, Set<(toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void>>
   >;
   private static readonly MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS = 20 * 60_000;
+  private static readonly MACHINE_ACCESS_REGISTRATION_RETRY_INITIAL_DELAY_MS = 2_000;
+  private static readonly MACHINE_ACCESS_REGISTRATION_RETRY_MAX_DELAY_MS = 60_000;
   private machineAccessRegistrationInFlight: Promise<void> | null = null;
   private machineAccessRegistrationExpiresAtMs = 0;
+  private machineAccessRegistrationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private machineAccessRegistrationRetryAttempt = 0;
+  private machineAccessRegistrationEnabled = false;
   /** Late-bound memory pressure eviction, set by MachineRuntime after GC init */
   private evictForMemoryPressureFn: (
     excludeSessionId?: SessionId
@@ -1200,6 +1210,7 @@ export class MessageHandler {
   private machineRpcServerStartPromise: Promise<void> | null = null;
   private machineRpcServerRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private machineRpcServerStartAttempt = 0;
+  private machineRpcServerStarted = false;
   private cleanedUp = false;
   private readonly codeCollabV2DiffStore: CodeCollabV2DiffStore;
   private readonly codeCollabV2TurnDiffs = new Map<string, CodeCollabV2PendingDiffStoreEvent[]>();
@@ -1447,11 +1458,62 @@ export class MessageHandler {
     }
 
     // Skipped/failed flushes keep the usage staged in the tracking service;
-    // the next flush (later turn or shutdown, once online) sends the merged
-    // totals.
+    // the next flush (later turn, Streams reconnect, or shutdown) sends the
+    // merged totals.
     await this.runTurnCloudSideEffect(sessionId, 'session usage flush', async () => {
       await usageTrackingService.flushSessionUsage(sessionId);
     });
+  }
+
+  private startUsageOnlineFlush(): void {
+    if (!this.usageTrackingService) return;
+    this.detachUsageOnlineFlushListener = this.workspaceDocument.onStreamsOnline(() => {
+      void this.flushWorkspaceUsageOnOnline();
+    });
+  }
+
+  private async flushWorkspaceUsageOnOnline(): Promise<void> {
+    if (this.cleanedUp || !this.usageTrackingService) return;
+    if (!this.workspaceDocument.isTransportConnected()) return;
+    try {
+      await this.usageTrackingService.flushWorkspaceUsage(this.workspaceId);
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Workspace usage flush on online did not complete: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  private async drainPendingUsageHandlers(): Promise<void> {
+    for (;;) {
+      const pending = this.store
+        .sessionIds()
+        .flatMap((sessionId) => [...this.store.get(sessionId).pendingUsageHandlers]);
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+  }
+
+  private async flushWorkspaceUsageForCleanup(): Promise<void> {
+    if (!this.usageTrackingService) return;
+    if (!this.workspaceDocument.isTransportConnected()) return;
+    const usageTrackingService = this.usageTrackingService;
+    const flushPromise = (async () => {
+      await this.drainPendingUsageHandlers();
+      await usageTrackingService.flushWorkspaceUsage(this.workspaceId);
+    })();
+    void flushPromise.catch(() => {});
+    try {
+      await withTimeout(
+        flushPromise,
+        MessageHandler.CLEANUP_USAGE_FLUSH_WAIT_MS,
+        `Timed out waiting for workspace usage flush during cleanup (workspace=${this.workspaceId})`
+      );
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Workspace usage flush during cleanup did not complete: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   /**
@@ -4641,7 +4703,10 @@ export class MessageHandler {
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
     if (streamsTokens || config.encryptedWorkspace) {
       const cliHttpFetch = getCliHttpFetch({ logger: this.logger });
-      const rpcConnectTimeoutMs = readTimeoutEnv('LODY_LORO_RPC_CONNECT_TIMEOUT_MS', 30_000);
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       this.logger.debug(
         `[rpc-server:${this.machineId}] using Loro Streams RPC connect timeout ${rpcConnectTimeoutMs}ms`
       );
@@ -4656,6 +4721,7 @@ export class MessageHandler {
       const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
+            host: cliStreamsHost,
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
             ...(authCallback ? { auth: authCallback } : {}),
@@ -5339,6 +5405,7 @@ export class MessageHandler {
     // This prevents dispatch from racing ahead of local session startup prerequisites.
     this.setupSessionLifecycleWatchers();
     this.startWorktreeGc();
+    this.startUsageOnlineFlush();
     void this.machineFlockCommandWatcher.start();
     void this.discardLegacySessionCommands();
   }
@@ -5364,6 +5431,12 @@ export class MessageHandler {
 
       if (hasMeta) {
         await this.publishMachineDotlodyPath();
+        if (
+          this.machineAccessRegistrationEnabled &&
+          this.machineAccessRegistrationExpiresAtMs <= Date.now()
+        ) {
+          void this.attemptMachineAccessRegistration();
+        }
         this.logger.debug('Machine already registered in machine meta after reconnect');
         return;
       }
@@ -8144,19 +8217,69 @@ export class MessageHandler {
     );
   }
 
+  private clearMachineAccessRegistrationRetryTimer(): void {
+    if (this.machineAccessRegistrationRetryTimer) {
+      clearTimeout(this.machineAccessRegistrationRetryTimer);
+      this.machineAccessRegistrationRetryTimer = null;
+    }
+  }
+
+  pauseMachineAccessRegistration(): void {
+    this.machineAccessRegistrationEnabled = false;
+    this.machineAccessRegistrationRetryAttempt = 0;
+    this.clearMachineAccessRegistrationRetryTimer();
+  }
+
+  private scheduleMachineAccessRegistrationRetry(): void {
+    if (
+      this.cleanedUp ||
+      !this.machineAccessRegistrationEnabled ||
+      this.machineAccessRegistrationRetryTimer ||
+      this.machineAccessRegistrationInFlight
+    ) {
+      return;
+    }
+    const attempt = this.machineAccessRegistrationRetryAttempt + 1;
+    this.machineAccessRegistrationRetryAttempt = attempt;
+    const delayMs = Math.min(
+      MessageHandler.MACHINE_ACCESS_REGISTRATION_RETRY_INITIAL_DELAY_MS *
+        2 ** Math.min(attempt - 1, 5),
+      MessageHandler.MACHINE_ACCESS_REGISTRATION_RETRY_MAX_DELAY_MS
+    );
+    this.logger.debug(
+      `[machine:${this.machineId}] Scheduling backend machine access registration retry attempt=${attempt} delayMs=${delayMs}`
+    );
+    const timer = setTimeout(() => {
+      if (this.machineAccessRegistrationRetryTimer === timer) {
+        this.machineAccessRegistrationRetryTimer = null;
+      }
+      void this.attemptMachineAccessRegistration();
+    }, delayMs);
+    timer.unref?.();
+    this.machineAccessRegistrationRetryTimer = timer;
+  }
+
   private async registerMachineAccess(): Promise<void> {
     await this.ensureMachineAccessRegistered();
   }
 
   private async attemptMachineAccessRegistration(): Promise<void> {
+    if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+      return;
+    }
+    this.clearMachineAccessRegistrationRetryTimer();
     try {
       await this.registerMachineAccess();
     } catch (error) {
+      if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+        return;
+      }
       this.logger.warn(
         `Failed to register backend machine access: ${formatErrorMessage(error, {
           includeStack: true,
         })}`
       );
+      this.scheduleMachineAccessRegistrationRetry();
     }
   }
 
@@ -8175,8 +8298,13 @@ export class MessageHandler {
         machineId: this.machineId,
       })
       .then(() => {
+        if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+          return;
+        }
         this.machineAccessRegistrationExpiresAtMs =
           Date.now() + MessageHandler.MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS;
+        this.machineAccessRegistrationRetryAttempt = 0;
+        this.clearMachineAccessRegistrationRetryTimer();
         // Note: registration success is NOT a canUseMachine verdict; access
         // snapshots are written only from real canUseMachine results.
         this.logCodeCollabDebug(
@@ -10628,6 +10756,36 @@ export class MessageHandler {
         }
         break;
       }
+      case 'today/asset-store-local':
+      case 'today/asset-resolve-local': {
+        const responseType =
+          message.type === 'today/asset-store-local'
+            ? ('today/asset-store-local_response' as const)
+            : ('today/asset-resolve-local_response' as const);
+        try {
+          if (
+            context.source !== 'local' ||
+            message.machineId !== this.machineId ||
+            message.workspaceId !== this.workspaceId
+          )
+            throw new Error('Local Today assets are unavailable for this target');
+          const target = { workspaceId: message.workspaceId, assetId: message.assetId };
+          if (message.type === 'today/asset-store-local') {
+            await storeTodayAsset({ ...target, bytes: Buffer.from(message.base64, 'base64') });
+            context.send({ type: 'today/asset-store-local_response', success: true });
+          } else {
+            const assetPath = await resolveTodayAsset(target);
+            context.send({
+              type: 'today/asset-resolve-local_response',
+              success: true,
+              path: assetPath,
+            });
+          }
+        } catch (error) {
+          context.send({ type: responseType, success: false, error: formatErrorMessage(error) });
+        }
+        break;
+      }
       case 'session/attachment-prepare': {
         try {
           if (
@@ -11569,14 +11727,7 @@ export class MessageHandler {
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
     this.touchSession(message.sessionId);
-    // An encrypted shared member's display account is not an identity to attribute.
-    const invokingUserId =
-      dispatchContext.source === 'local' &&
-      (!this.encryptedExecution ||
-        this.executionService.getEncryptedControlPrincipal(message.sessionId)?.kind === 'owner')
-        ? this.executionService.getActiveInvocationContext(message.sessionId)?.requesterUserId
-        : undefined;
-    const response = await this.previewService.reportCandidate(message, invokingUserId);
+    const response = await this.previewService.reportCandidate(message);
     dispatchContext.send(response);
   }
 
@@ -14156,6 +14307,7 @@ export class MessageHandler {
   }
 
   async activateRemoteServices(): Promise<void> {
+    this.machineAccessRegistrationEnabled = true;
     this.startMachineRpcServer();
     await this.attemptMachineAccessRegistration();
   }
@@ -14164,6 +14316,7 @@ export class MessageHandler {
     if (
       this.cleanedUp ||
       !this.machineRpcServer ||
+      this.machineRpcServerStarted ||
       this.machineRpcServerStartPromise ||
       this.machineRpcServerRetryTimer
     ) {
@@ -14190,6 +14343,7 @@ export class MessageHandler {
         if (this.cleanedUp) {
           return;
         }
+        this.machineRpcServerStarted = true;
         this.machineRpcServerStartAttempt = 0;
         this.logger.debug(
           `[startup] Machine RPC listener ready durationMs=${Date.now() - startedAt} attempt=${attempt}`
@@ -14879,10 +15033,12 @@ export class MessageHandler {
     this.liveActivitySyncCoordinator.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
+    this.pauseMachineAccessRegistration();
     if (this.machineRpcServerRetryTimer) {
       clearTimeout(this.machineRpcServerRetryTimer);
       this.machineRpcServerRetryTimer = null;
     }
+    this.machineRpcServerStarted = false;
     // Stop scheduling/retrying local-file backfill; in-flight uploads finish but
     // no new attempts start. Pending blobs are recovered on next startup scan.
     this.sessionFileBackfillStopped = true;
@@ -14904,6 +15060,8 @@ export class MessageHandler {
     }
     this.detachWorktreeGcSyncListener?.();
     this.detachWorktreeGcSyncListener = null;
+    this.detachUsageOnlineFlushListener?.();
+    this.detachUsageOnlineFlushListener = null;
     this.machineFlockCommandWatcher.stop();
     this.providerSetupManager.stop();
     // Terminating sessions is the producer barrier: agent callbacks may still
@@ -14922,6 +15080,7 @@ export class MessageHandler {
       .filter((p): p is Promise<void> => p !== null);
     await Promise.all(inFlightPromises);
     await this.drainCodeCollabTurnPersistenceForCleanup();
+    await this.flushWorkspaceUsageForCleanup();
     const cleanupErrors: unknown[] = [];
     for (const close of [
       async () => await this.diffBlobStoreReader?.close(),

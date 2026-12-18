@@ -34,9 +34,11 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/embed-frames.test.mjs',
       'src/main/context-menu-template.test.mjs',
       'src/main/window-persistence-core.test.mjs',
+      'src/main/window-runtime-policy.test.mjs',
       'src/main/window-theme.test.mjs',
       'src/main/desktop-channel.test.mjs',
       'src/main/desktop-startup.test.mjs',
+      'src/main/services/cli-service.test.mjs',
       'src/main/services/desktop-exclusion.test.mjs',
       'src/main/ipc/ipc-channel-list.test.mjs',
       'src/main/ipc/local-project-dispatch.test.mjs',
@@ -63,6 +65,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/renderer/src/app-server-doc-bridge.test.mjs',
       'src/renderer/renderer-csp.test.mjs',
       'src/renderer/src/auth-callback-transaction.test.mjs',
+      'src/renderer/src/local-e2ee-repair-wizard.test.mjs',
       'src/renderer/src/renderer-error-reporting.test.mjs'
     ]
   },
@@ -74,7 +77,7 @@ export const ELECTRON_TEST_GROUPS = [
       '--import',
       './scripts/node-test-ts-resolve.mjs'
     ],
-    files: ['scripts/cli-native-deps.test.mjs']
+    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
   },
   ...['e2ee-runtime', 'e2ee-account-runtime'].flatMap((name) =>
     ['', '-part-2', '-part-3'].map((suffix) => ({

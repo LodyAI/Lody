@@ -288,8 +288,10 @@ export type CommandCase = {
 
 const tree = [
   session('root', { orderKey: K2 }),
-  session('child', { openedById: 'root', snoozedUntil: NOW + HOUR }),
+  session('child', { openedById: 'root' }),
   session('grandchild', { openedById: 'child', lastMessageAt: NOW + 5 * MINUTE }),
+  session('later-child', { openedById: 'root', snoozedUntil: NOW + HOUR }),
+  session('settled-child', { openedById: 'root', settledAt: NOW - HOUR }),
   session('unrelated', { orderKey: K3 }),
 ];
 const treeState = state(tree, {
@@ -333,7 +335,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'snooze-opened-tree',
     description:
-      'Including opened sub-conversations reaches every descendant, also ones the list does not show.',
+      'Including opened sub-conversations reaches only visible descendants in the same Status partition, leaving other tiers and hidden rows alone.',
     state: treeState,
     command: { type: 'snooze', sessionId: 'root', until: NOW + DAY, includeOpened: true },
   },
@@ -351,7 +353,8 @@ export const COMMAND_CASES: CommandCase[] = [
   },
   {
     name: 'settle-tree-tolerates-clock-skew',
-    description: 'settledAt is max(now, lastMessageAt) per target, and clears snoozedUntil.',
+    description:
+      'settledAt is max(now, lastMessageAt) per visible same-partition target, leaving other tiers and hidden rows alone.',
     state: treeState,
     command: { type: 'settle', sessionId: 'root', includeOpened: true },
   },
@@ -359,7 +362,7 @@ export const COMMAND_CASES: CommandCase[] = [
     name: 'move-to-focus-only-this',
     description: 'Move to Focus clears snooze and settle and records focusRestoredAt.',
     state: treeState,
-    command: { type: 'moveToFocus', sessionId: 'child', includeOpened: false },
+    command: { type: 'moveToFocus', sessionId: 'later-child', includeOpened: false },
   },
   {
     name: 'pin-goes-to-top-of-default-section',
@@ -654,5 +657,53 @@ export const COMMAND_CASES: CommandCase[] = [
       session('opened', { openedById: 'opener' }),
     ]),
     command: { type: 'newSessionOrder', sessionId: 'opened' },
+  },
+  {
+    name: 'settle-skips-other-tier-and-hidden-children',
+    description:
+      'When a Focus parent has no visible children in Focus (only Later, Settled, hidden, or a Focus grandchild behind a Later parent), settling with includeOpened touches only the parent.',
+    state: state(
+      [
+        session('root', { orderKey: K2 }),
+        session('later-child', { openedById: 'root', snoozedUntil: NOW + HOUR }),
+        session('focus-grandchild-behind-later', { openedById: 'later-child' }),
+        session('settled-child', { openedById: 'root', settledAt: NOW - HOUR }),
+      ],
+      {
+        related: [session('hidden-focus-child', { openedById: 'root' })],
+      }
+    ),
+    command: { type: 'settle', sessionId: 'root', includeOpened: true },
+  },
+  {
+    name: 'snooze-later-parent-only-affects-later-children',
+    description:
+      'Snoozing a Later parent with includeOpened affects only children visible under it in Later, leaving Focus and Settled children alone.',
+    state: state([
+      session('later-root', { snoozedUntil: NOW + HOUR }),
+      session('later-child', { openedById: 'later-root', snoozedUntil: NOW + 2 * HOUR }),
+      session('focus-child', { openedById: 'later-root' }),
+      session('settled-child', { openedById: 'later-root', settledAt: NOW - HOUR }),
+    ]),
+    command: { type: 'snooze', sessionId: 'later-root', until: NOW + DAY, includeOpened: true },
+  },
+  {
+    name: 'settle-pinned-parent-only-affects-same-section-children',
+    description:
+      'Settling a Pinned parent with includeOpened affects only sub-conversations rendered under it in the same pin section.',
+    state: state(
+      [
+        session('pin-work', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
+        session('carried-child', { openedById: 'pin-work' }),
+        session('other-section-child', {
+          isPinned: true,
+          pinSectionId: 'home',
+          openedById: 'pin-work',
+          orderKey: K2,
+        }),
+      ],
+      { sections: [section('work', K2, 'Work'), section('home', K3, 'Home')] }
+    ),
+    command: { type: 'settle', sessionId: 'pin-work', includeOpened: true },
   },
 ];

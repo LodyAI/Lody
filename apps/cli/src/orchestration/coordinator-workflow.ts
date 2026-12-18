@@ -42,7 +42,7 @@ import {
   TargetCatchUpTimeoutError,
   type CoordinatorHistory,
 } from './coordinator-ports';
-import type { DepthLimitedIntent } from './inbox/model';
+import type { DepthLimitedIntent, InboxBatch } from './inbox/model';
 import { OperationRepository } from './operation-repository';
 
 /** Where a delegated target's work stands after following applied steer handoffs. */
@@ -65,6 +65,8 @@ export class CoordinatorWorkflow {
   recoverSubscriptions = () =>
     Effect.forEach([...this.subscriptions.values()], (detach) => detach, { discard: true });
   private readonly projectedBatches = new Set<string>();
+  private readonly receiptFailureWarnings = new Map<string, string>();
+  private readonly operationFailureWarnings = new Map<string, string>();
   private readonly subscriptions = new Map<string, Effect.Effect<void>>();
   private readonly materializationRetryAttempts = new Map<string, number>();
   constructor(
@@ -132,7 +134,21 @@ export class CoordinatorWorkflow {
       const activeKeys = new Set(active.map((operation) => this.operationKey(operation)));
       yield* this.dropInactiveResources(activeKeys);
       for (const operation of active) {
-        yield* this.reconcileOperation(operation);
+        if (!this.started) return;
+        const key = this.operationKey(operation);
+        yield* this.reconcileOperation(operation).pipe(
+          Effect.tap(() => Effect.sync(() => this.operationFailureWarnings.delete(key))),
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterrupts(cause)) return Effect.failCause(cause);
+            const summary = String(Cause.squash(cause));
+            if (this.operationFailureWarnings.get(key) === summary) return Effect.void;
+            this.operationFailureWarnings.set(key, summary);
+            return this.ports.warn(
+              `[orchestration] Operation reconciliation failed for ${operation.operationId} (requester ${operation.requesterSessionId}): ${summary}`,
+              cause
+            );
+          })
+        );
       }
       const pendingProgress = yield* this.operations.listPendingProgress(
         this.options.workspaceId,
@@ -362,25 +378,48 @@ export class CoordinatorWorkflow {
       );
       for (const key of this.projectedBatches)
         if (!retained.has(key)) this.projectedBatches.delete(key);
+      for (const key of this.receiptFailureWarnings.keys())
+        if (!retained.has(key)) this.receiptFailureWarnings.delete(key);
       for (const batch of batches) {
+        if (!this.started) return;
         const key = JSON.stringify([batch.batchId, batch.state]);
         if (this.projectedBatches.has(key)) continue;
-        const meta = yield* this.ports.metadata(batch.sessionId as SessionId);
-        if (!meta?.meta) continue;
-        const doc = yield* this.ports.session(batch.sessionId as SessionId);
-        const backend = doc;
-        if (!this.started) return;
-        yield* backend.applyHistoryAction({
-          kind: 'operation-batch-status',
-          batchId: batch.batchId,
-          turnId: batch.kind === 'automatic' ? batch.inputId : `operation-batch:${batch.batchId}`,
-          status:
-            batch.state === 'superseded'
-              ? 'not_submitted'
-              : (batch.state as 'submitted' | 'unknown' | 'settled'),
-        });
-        this.projectedBatches.add(key);
+        yield* this.projectInboxReceipt(batch, key).pipe(
+          Effect.tap(() => Effect.sync(() => this.receiptFailureWarnings.delete(key))),
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterrupts(cause)) return Effect.failCause(cause);
+            const summary = String(Cause.squash(cause));
+            if (this.receiptFailureWarnings.get(key) === summary) return Effect.void;
+            this.receiptFailureWarnings.set(key, summary);
+            return this.ports.warn(
+              `[inbox] Receipt projection failed for batch ${batch.batchId} (session ${batch.sessionId}): ${summary}`,
+              cause
+            );
+          })
+        );
       }
+    }.bind(this)
+  );
+  private projectInboxReceipt = Effect.fnUntraced(
+    function* (
+      this: CoordinatorWorkflow,
+      batch: InboxBatch,
+      key: string
+    ): Effect.fn.Return<void, unknown> {
+      const meta = yield* this.ports.metadata(batch.sessionId as SessionId);
+      if (!meta?.meta) return;
+      const doc = yield* this.ports.session(batch.sessionId as SessionId);
+      if (!this.started) return;
+      yield* doc.applyHistoryAction({
+        kind: 'operation-batch-status',
+        batchId: batch.batchId,
+        turnId: batch.kind === 'automatic' ? batch.inputId : `operation-batch:${batch.batchId}`,
+        status:
+          batch.state === 'superseded'
+            ? 'not_submitted'
+            : (batch.state as 'submitted' | 'unknown' | 'settled'),
+      });
+      this.projectedBatches.add(key);
     }.bind(this)
   );
   reportDepthLimitedResults = Effect.fnUntraced(
@@ -1026,6 +1065,9 @@ export class CoordinatorWorkflow {
       }
       for (const key of this.materializationRetryAttempts.keys()) {
         if (isInactiveMaterialKey(key)) this.materializationRetryAttempts.delete(key);
+      }
+      for (const key of this.operationFailureWarnings.keys()) {
+        if (!keys.has(key)) this.operationFailureWarnings.delete(key);
       }
     }.bind(this)
   );

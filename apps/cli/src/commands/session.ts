@@ -5426,8 +5426,7 @@ export async function sendSessionChatResult(
       });
       return withDelivery(result, deliveryFromSteerResponse(response));
     }
-    // Bound setup separately: cold connections must not consume the offer's
-    // five-second response budget. Late setup must never send after fallback.
+    // Bound setup separately. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const inputConfig = steerInputConfig;
@@ -5438,7 +5437,12 @@ export async function sendSessionChatResult(
       }, REMOTE_STEER_CONNECT_TIMEOUT_MS);
     });
     const request = withMachineRpcClient(
-      { auth, workspaceId: workspace.id as WorkspaceId, machineId: session.machineId },
+      {
+        auth,
+        workspaceId: workspace.id as WorkspaceId,
+        control: { session, manager },
+        machineId: session.machineId,
+      },
       async (client) => {
         if (!accepting) return null;
         clearTimeout(timer);
@@ -5450,7 +5454,7 @@ export async function sendSessionChatResult(
           userId: requesterUserId,
           timestamp: userTurn.timestamp,
           inputConfig,
-          timeoutMs: 5_000,
+          timeoutMs: client.sessionSteerTimeoutMs ?? 5_000,
         });
       }
     );
@@ -6464,7 +6468,7 @@ export async function cancelSessionTurn(args: {
           })
         )
       : await withMachineRpcClient(
-          { auth, workspaceId, machineId: session.machineId },
+          { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
           async (client) =>
             await client.requestSessionCancel({
               sessionId,

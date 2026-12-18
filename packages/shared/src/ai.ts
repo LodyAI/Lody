@@ -488,6 +488,12 @@ export type AcpCapabilityCacheEntry = {
    * capability row itself; see `acp-model-config-options.ts`.
    */
   observedModelConfigOptions?: Record<string, AcpConfigOptionSummary[]>;
+  /**
+   * The source version that recorded each `observedModelConfigOptions` list.
+   * Attached beside it, so destructive maintenance can ignore an answer an
+   * older runtime gave; absent when the lists came from the probe itself.
+   */
+  observedModelConfigOptionSourceVersions?: Record<string, string>;
   /** Probe commands shown before a session reports its own list; [] confirms an empty probe. */
   availableCommands?: AcpCommandSummary[];
   /**
@@ -1089,6 +1095,7 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'agent-full-access':
     case 'danger-full-access':
+    case 'full-access':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
     // Claude (CLAUDE_STATIC_MODES), including Antigravity's kebab-case spellings
     case 'auto':
@@ -1459,7 +1466,7 @@ export function computeTitleGenerationDefaults(
       continue;
     }
 
-    if (opt.category === 'mode') {
+    if (opt.category === 'mode' || opt.category === '_permission') {
       defaults[opt.id] =
         selectByLowestRank(opt.options, leastPermissionModeRank) ?? opt.currentValue;
     } else if (opt.id === 'reasoning_effort' || opt.category === 'thought_level') {
@@ -1535,7 +1542,8 @@ export type SystemNoticeName =
   | 'session_fork_origin'
   | 'agent_switched'
   | 'bot_trigger_receipt'
-  | 'bot_collab_request';
+  | 'bot_collab_request'
+  | 'session_settled';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1651,6 +1659,24 @@ export type SessionForkOriginMeta = {
   sourceSessionId: SessionId;
   sourceTurnId: string;
   sourceTitle: string;
+};
+
+export type SessionSettledTarget = {
+  sessionId: SessionId;
+  title?: string;
+  settledAt: number;
+  deferred?: boolean;
+};
+
+export type SessionSettledSourceSession = {
+  sessionId: SessionId;
+  title?: string;
+};
+
+export type SessionSettledMeta = {
+  targets: SessionSettledTarget[];
+  sourceSession?: SessionSettledSourceSession;
+  sourceTurnId?: string;
 };
 
 /**
@@ -1811,6 +1837,7 @@ export type SystemNoticeMeta = {
   agent_switched: AgentSwitchedMeta;
   bot_trigger_receipt: BotTriggerReceiptMeta;
   bot_collab_request: BotCollabRequestNoticeMeta;
+  session_settled: SessionSettledMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;

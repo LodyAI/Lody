@@ -26,7 +26,6 @@ const workspacePackageNames = new Set();
 const requiredPublishedRuntimeDependencies = [
   '@loro-dev/roost-node',
   '@loro-dev/loro-repo-engine',
-  '@napi-rs/keyring',
   'esbuild',
   'zod',
   'better-sqlite3',

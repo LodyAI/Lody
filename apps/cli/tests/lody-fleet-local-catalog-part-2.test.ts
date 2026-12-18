@@ -1,6 +1,7 @@
 import { createLocalCloudPort, type CloudPort } from '@lody/platform';
 import {
   githubRemoteRepoRef,
+  getSessionRoomId,
   machineFlockKeys,
   type AgentConfigId,
   type LocalSessionControlRequest,
@@ -491,6 +492,59 @@ describe('LodyFleet local session control streaming', () => {
     createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))))
       .fleet as unknown as FleetControlInternals;
 
+  it('admits desktop control only for the active ordinary workspace and matching daemon identity', async () => {
+    const fleet = createControlFleet() as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      runtimes: Map<string, unknown>;
+      dispatchLocalMachineRpcProxy(request: unknown): Promise<unknown>;
+    };
+    const workspace = { id: 'ws', contentMode: 'plaintext' };
+    const send = (
+      requesterUserId = 'user-1',
+      requesterMachineId = 'machine-1',
+      machineId = 'remote'
+    ) =>
+      fleet.dispatchLocalMachineRpcProxy({
+        verifiedSessionControl: true,
+        requesterMachineId,
+        requesterUserId,
+        request: {
+          method: 'session/cancel',
+          workspaceId: 'ws',
+          machineId,
+          params: { sessionId: 's', turnId: 't' },
+        },
+      });
+    const inspected: string[] = [];
+    fleet.runtimes.set('ws', {
+      workspace,
+      lody: {
+        documentManager: {
+          isEncryptedWorkspace: () => false,
+          repo: {
+            getDocMeta: async (id: string) => {
+              inspected.push(id);
+              return undefined;
+            },
+          },
+        },
+      },
+    });
+    expect(await send('other')).toMatchObject({ code: 'daemon_identity_mismatch' });
+    expect(await send('user-1', 'other')).toMatchObject({ code: 'daemon_identity_mismatch' });
+    expect(await send()).toMatchObject({ error: 'session_control_denied' });
+    fleet.desiredWorkspaces.set('ws', workspace);
+    workspace.contentMode = 'e2ee';
+    expect(await send()).toMatchObject({ error: 'session_control_denied' });
+    workspace.contentMode = 'plaintext';
+    expect(await send('user-1', 'machine-1', 'machine-1')).toMatchObject({
+      error: 'session_control_denied',
+    });
+    expect(inspected).toEqual([]);
+    expect(await send()).toMatchObject({ error: 'session_control_denied' });
+    expect(inspected).toEqual([getSessionRoomId('s')]);
+  });
+
   it('streams the response when an upload session cannot be found', async () => {
     const fleet = createControlFleet();
     const onResponse = vi.fn();
@@ -735,9 +789,6 @@ it.each(['e2ee_pairing_required', 'e2ee_device_revoked'] as const)(
         genesisHash: workspace.genesisHash,
         cloud: {} as never,
         onUnavailable: () => {},
-        keyring: async () => {
-          throw new Error('missing custody must not probe the keyring');
-        },
       });
       throw new Error('missing original must not open a runtime');
     });
@@ -1530,3 +1581,42 @@ it.each(['corrupt', 'incompatible'] as const)(
     }
   }
 );
+
+it('starts queued workspaces beyond the concurrency cap while an earlier workspace is still pending', async () => {
+  const harness = createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))));
+  const fleet = harness.fleet as unknown as {
+    applyWorkspaceList(next: unknown[]): Promise<void>;
+    startWorkspace(workspace: { id: string }): Promise<void>;
+    stopped: boolean;
+  };
+  let releaseFirst!: () => void;
+  const firstBlocked = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let notifyFifthStarted!: () => void;
+  const fifthStarted = new Promise<void>((resolve) => {
+    notifyFifthStarted = resolve;
+  });
+  const started: string[] = [];
+  fleet.startWorkspace = async (workspace) => {
+    started.push(workspace.id);
+    if (workspace.id === 'ws-1') {
+      await firstBlocked;
+    }
+    if (workspace.id === 'ws-5') {
+      notifyFifthStarted();
+    }
+  };
+  const workspaces = ['ws-1', 'ws-2', 'ws-3', 'ws-4', 'ws-5'].map((id) => ({
+    id,
+    name: id,
+    slug: id,
+    role: 'owner',
+  }));
+  const apply = fleet.applyWorkspaceList(workspaces);
+  await fifthStarted;
+  expect(started).toEqual(['ws-1', 'ws-2', 'ws-3', 'ws-4', 'ws-5']);
+  releaseFirst();
+  await apply;
+  fleet.stopped = true;
+});

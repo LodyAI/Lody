@@ -16,7 +16,6 @@ import {
   type CliE2eeRemoteActivation,
 } from './workspace-legacy';
 import type { CloudE2eePort } from '@lody/platform';
-import type { MachineKeyring } from './custody';
 
 const POLL_MS = 1500;
 const KEY_RETRY_MAX_MS = 15_000;
@@ -166,7 +165,6 @@ export async function pairRemoteMachineLegacy(options: {
   cloud: CloudE2eePort;
   signal: AbortSignal;
   claim: (originalBody: string, signal: AbortSignal) => Promise<unknown>;
-  keyring?: MachineKeyring;
   show: (value: {
     summary: string;
     protection: 'os-keystore' | 'file';
@@ -190,7 +188,6 @@ export async function pairRemoteMachineLegacy(options: {
     checkpointHash: offer.checkpointHash,
     membershipId: offer.membershipId,
     pairingSessionId: offer.pairingSessionId,
-    keyring: options.keyring,
     cloud: options.cloud,
   });
   if ('superseded' in prepared)
@@ -282,7 +279,6 @@ export async function pairRemoteMachineLegacy(options: {
                   deploymentUrl: offer.deploymentUrl,
                   ingressUrl: offer.ingressUrl,
                 },
-                options.keyring,
                 { pendingPairingSessionId: offer.pairingSessionId }
               ),
             catch: (cause) => cause,
@@ -305,7 +301,6 @@ export async function pairRemoteMachineLegacy(options: {
                       checkpointHash: offer.checkpointHash,
                       cloud: options.cloud,
                       onUnavailable: () => undefined,
-                      keyring: options.keyring,
                       signal: options.signal,
                       timeoutMs: remainingMs,
                       now,
@@ -369,7 +364,6 @@ export async function finishRemoteMachineActivation(options: {
   activation: CliE2eeRemoteActivation;
   cloud: CloudE2eePort;
   signal: AbortSignal;
-  keyring?: MachineKeyring;
   onRetry?: (code: string, delayMs: number) => void;
   wait?: (signal: AbortSignal, delayMs: number) => Promise<void>;
   now?: () => number;
@@ -383,7 +377,6 @@ export async function finishRemoteMachineActivation(options: {
         ...options.activation,
         cloud: options.cloud,
         onUnavailable: () => undefined,
-        keyring: options.keyring,
         signal: options.signal,
         timeoutMs: BACKGROUND_KEY_ROUND_MS,
         ...(options.now ? { now: options.now } : {}),

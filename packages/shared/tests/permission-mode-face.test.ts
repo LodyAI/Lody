@@ -6,6 +6,7 @@ describe('classifyPermissionModeFace', () => {
   it('hides the normal/default working mode of each built-in agent', () => {
     expect(classifyPermissionModeFace('agent')).toEqual({ kind: 'hidden' }); // Codex plain working mode
     expect(classifyPermissionModeFace('default')).toEqual({ kind: 'hidden' }); // Claude default
+    expect(classifyPermissionModeFace('ask')).toEqual({ kind: 'hidden' }); // Pi / Grok ask default
   });
 
   it('hides unknown / third-party modes so long names never hit the button face', () => {
@@ -24,6 +25,11 @@ describe('classifyPermissionModeFace', () => {
       render: 'icon',
     });
     expect(classifyPermissionModeFace('danger-full-access')).toEqual({
+      kind: 'full-access',
+      tone: 'warning',
+      render: 'icon',
+    });
+    expect(classifyPermissionModeFace('full-access')).toEqual({
       kind: 'full-access',
       tone: 'warning',
       render: 'icon',

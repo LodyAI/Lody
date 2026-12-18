@@ -6,6 +6,8 @@ import {
   formatRateLimitWindowShortLabel,
   getAgentRateLimitWindows,
   getContextWindowUsageData,
+  getQuotaRemainingTone,
+  resolveAgentQuotaSummary,
   resolveAgentRateLimitForModel,
   type MachineRateLimits,
 } from '../src/lib/session-usage';
@@ -211,5 +213,65 @@ describe('session usage', () => {
         capability,
       })
     ).toBe(true);
+  });
+
+  it('resolves remaining 5h and weekly quota summaries with warning/critical tones and Gemini preference', () => {
+    expect(getQuotaRemainingTone(78)).toBe('normal');
+    expect(getQuotaRemainingTone(24.9)).toBe('warning');
+    expect(getQuotaRemainingTone(14)).toBe('warning');
+    expect(getQuotaRemainingTone(9.9)).toBe('critical');
+    expect(getQuotaRemainingTone(0)).toBe('critical');
+
+    const codexSummary = resolveAgentQuotaSummary({
+      agentType: 'codex',
+      rateLimits: {
+        [getRateLimitEntryKey('codex', 'codex')]: usage({
+          planName: 'ChatGPT Pro',
+          windows: [
+            { usedPercent: 72, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: 1_900_000_000 },
+            { usedPercent: 86, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: 1_900_100_000 },
+          ],
+        }),
+      },
+    });
+    expect(codexSummary).toMatchObject({
+      planName: 'ChatGPT Pro',
+      isGemini: false,
+      fiveHour: { remainingPercent: 28, tone: 'normal' },
+      weekly: { remainingPercent: 14, tone: 'warning' },
+    });
+
+    const geminiSummary = resolveAgentQuotaSummary({
+      agentType: 'antigravity',
+      modelId: 'gemini-3.1-pro',
+      rateLimits: {
+        [getRateLimitEntryKey('antigravity', 'antigravity')]: usage({
+          scope: { providerId: 'antigravity' },
+          windows: [
+            { label: 'Claude and GPT models', usedPercent: 60, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+            { label: 'Gemini Models', usedPercent: 5, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+            { label: 'Claude and GPT models', usedPercent: 50, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+            { label: 'Gemini Models', usedPercent: 8, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+          ],
+        }),
+      },
+    });
+    expect(geminiSummary).toMatchObject({
+      isGemini: true,
+      fiveHour: { label: 'Gemini Models', remainingPercent: 95, tone: 'normal' },
+      weekly: { label: 'Gemini Models', remainingPercent: 92, tone: 'normal' },
+    });
+
+    const weeklyOnlySummary = resolveAgentQuotaSummary({
+      agentType: 'kimi',
+      rateLimits: {
+        [getRateLimitEntryKey('kimi', 'kimi')]: usage({
+          scope: { providerId: 'kimi' },
+          windows: [{ usedPercent: 92, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null }],
+        }),
+      },
+    });
+    expect(weeklyOnlySummary?.fiveHour).toBeNull();
+    expect(weeklyOnlySummary?.weekly).toMatchObject({ remainingPercent: 8, tone: 'critical' });
   });
 });

@@ -95,6 +95,7 @@ mac:
     NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
     NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
     NSCameraUsageDescription: Lody uses the camera only when you scan another member's ledger verification QR code.
+    NSLocalNetworkUsageDescription: Lody and the agents it runs connect to devices and services on your local network.
     NSUserNotificationAlertStyle: banner
     # package-electron.mjs must replace this fail-closed value from the selected environment.
     SUFeedURL: https://invalid.invalid/appcast.xml

@@ -275,6 +275,21 @@ machines act after metadata sync; this is not an instantaneous cross-machine sto
 The scope follows creation/containment edges, not every unrelated session that
 has exchanged a message. See the [decision](../notes/implemented/feature/2026-10-11-stop-conversation-tree.md).
 
+## Auto delivery switch
+
+`AutoDeliveryInfoBarSwitch` (`session-auto-delivery.tsx`) arrives through the bar's
+`autoDelivery` slot as a plain cluster control after the preview actions. It is never
+staged and never joins the repository action menu, so it does not compete with Merge
+or the other stage actions. `resolveSessionInfoBarAutoDeliveryToggle`
+(`session-info-action-state.ts`) decides it: shown with an observable hosted remote
+plus uncommitted work, unpushed commits, or an open or draft PR, and kept while on.
+Unlike agent-driven actions it ignores agent busyness, because the Host queues
+delivery requests until the Session is idle. An encrypted workspace or an unreachable
+automation owner leaves it visible and disabled, with the reason in its tooltip and
+accessible description. Turning it on opens `AutoDeliveryDialog`; turning it off
+clears the setting. Its label yields below a 520px bar before any chip does.
+Intent: [Spec](../../specs/session-auto-delivery.md).
+
 ## Repositories panel and the active repository
 
 `session-project-members-chip.tsx` renders a multi-repository conversation's

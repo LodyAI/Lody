@@ -1,5 +1,5 @@
+import path from 'node:path';
 import { Cause, Effect } from 'effect';
-import { createSystemKeyringVault } from '../../lib/keyring-vault';
 import {
   assertPublicMcpServer,
   mcpConnectionFingerprint,
@@ -12,6 +12,9 @@ import {
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import { makeApplicationRuntime } from '@lody/shared/node/application-runtime';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { PrivateSecretStore, redactedStorageErrorDetails } from '@/lib/private-secret-store';
+import { getLogger } from '@/utils/logger';
 import {
   McpAuthentication,
   McpAuthenticationError,
@@ -21,19 +24,27 @@ import {
 import { makeMcpAuthenticationIO, type McpAuthenticationIO } from './io';
 import { listMcpTools } from '../list-mcp-tools';
 
-export function systemMcpCredentialStore(): McpCredentialStore {
-  const vault = createSystemKeyringVault('Lody MCP Authentication');
-  const operation = <A>(action: (signal: AbortSignal) => Promise<A>) =>
+export function systemMcpCredentialStore(
+  directory: string | (() => string) = () => path.join(getLodyDataDir(), 'mcp-auth')
+): McpCredentialStore {
+  const store = new PrivateSecretStore(directory);
+  const operation = <A>(op: 'read' | 'write' | 'remove', run: () => Promise<A>) =>
     Effect.tryPromise({
-      try: action,
-      catch: () => new McpAuthenticationError({ reason: 'storage_unavailable' }),
+      try: run,
+      catch: (error) => {
+        getLogger().error('MCP local credential store operation failed', {
+          operation: op,
+          ...redactedStorageErrorDetails(error),
+        });
+        return new McpAuthenticationError({ reason: 'storage_unavailable' });
+      },
     });
   return {
-    read: (key) => operation((signal) => vault.get(key, signal)),
-    write: (key, value) => operation((signal) => vault.set(key, value, signal)),
+    read: (key) => operation('read', () => store.read(key)),
+    write: (key, value) => operation('write', () => store.write(key, value)),
     remove: (key) =>
-      operation(async (signal) => {
-        await vault.delete(key, signal);
+      operation('remove', async () => {
+        await store.remove(key);
       }),
   };
 }

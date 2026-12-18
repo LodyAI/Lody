@@ -1,6 +1,8 @@
+import path from 'node:path';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { PrivateSecretStore } from '@/lib/private-secret-store';
 import { z } from 'zod';
-import { createSystemKeyringVault } from '../lib/keyring-vault';
 
 type Field = NonNullable<PluginManifest['config']>[string];
 type Value = string | number | boolean;
@@ -12,14 +14,20 @@ export interface MachineConfigVault {
   write(key: string, value: string): Promise<void>;
 }
 
-const vault = createSystemKeyringVault('Lody Plugin Configuration');
+export function createFileMachineConfigVault(
+  directory: string | (() => string) = () => path.join(getLodyDataDir(), 'plugin-config')
+): MachineConfigVault & { remove(key: string): Promise<boolean> } {
+  const store = new PrivateSecretStore(directory);
+  return {
+    remove: (key) => store.remove(key),
+    read: (key) => store.read(key),
+    write: (key, value) => store.write(key, value),
+  };
+}
+
 export const systemMachineConfigVault: MachineConfigVault & {
   remove(key: string): Promise<boolean>;
-} = {
-  remove: (key) => vault.delete(key),
-  read: (key) => vault.get(key),
-  write: (key, value) => vault.set(key, value),
-};
+} = createFileMachineConfigVault();
 
 export function valueFor(field: Field, value: unknown): Value {
   switch (field.type) {

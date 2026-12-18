@@ -749,6 +749,25 @@ function isLocalSessionControlRequest(value) {
     );
   }
 
+  if (value.type === 'today/asset-store-local' || value.type === 'today/asset-resolve-local') {
+    if (
+      !['machineId', 'workspaceId'].every(
+        (key) => typeof value[key] === 'string' && value[key].trim().length > 0
+      ) ||
+      typeof value.assetId !== 'string' ||
+      !/^ta_[0-9A-HJKMNP-TV-Z]{26}$/.test(value.assetId)
+    )
+      return false;
+    if (value.type === 'today/asset-resolve-local') return true;
+    return (
+      typeof value.mime === 'string' &&
+      SESSION_IMAGE_ALLOWED_MIME_TYPES.has(value.mime) &&
+      typeof value.base64 === 'string' &&
+      value.base64.length > 0 &&
+      value.base64.length <= 13981016
+    );
+  }
+
   if (value.type === 'session/attachment-prepare') {
     if (
       !['machineId', 'workspaceId', 'sessionId'].every(
@@ -1269,6 +1288,19 @@ function isLocalSessionControlResponse(value) {
   if (value.type === 'session/image-resolve-local_response') {
     return (
       typeof value.sessionId === 'string' &&
+      typeof value.success === 'boolean' &&
+      isOptionalString(value.error) &&
+      isOptionalString(value.path) &&
+      (!value.success || (typeof value.path === 'string' && value.path.trim().length > 0))
+    );
+  }
+
+  if (value.type === 'today/asset-store-local_response') {
+    return typeof value.success === 'boolean' && isOptionalString(value.error);
+  }
+
+  if (value.type === 'today/asset-resolve-local_response') {
+    return (
       typeof value.success === 'boolean' &&
       isOptionalString(value.error) &&
       isOptionalString(value.path) &&

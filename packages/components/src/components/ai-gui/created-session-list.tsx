@@ -1,7 +1,9 @@
 import { useId, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { button } from '@lody/ui/button/button.tokens.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { control, space } from '@lody/ui/tokens/scales.stylex';
 import { styles as taskStyles } from './subagent-task-panel.stylex';
 import { ChevronRight, GitBranchPlus, MessageSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -70,6 +72,28 @@ export function getOperationProgressGroup(
 
 const styles = stylex.create({
   header: { display: 'grid', minWidth: 0 },
+  headerStatic: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: '100%',
+    height: control.small,
+    margin: 0,
+    paddingInline: button.paddingXSmall,
+    fontFamily: 'inherit',
+    fontSize: button.text,
+    lineHeight: 1,
+    textAlign: 'start',
+    userSelect: 'none',
+    color: colors.secondaryLabel,
+    cursor: 'default',
+  },
+  headerGlyph: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
+    transform: 'translateY(-0.5px)',
+  },
   headerLabel: { flexGrow: 1, textAlign: 'start' },
   list: { minWidth: 0, scrollbarGutter: 'stable' },
   bounded: {
@@ -131,8 +155,8 @@ export function CreatedSessionList({
           </Button>
         </div>
       ) : (
-        <div {...stylex.props(taskStyles.header)}>
-          <HeaderIcon aria-hidden="true" {...stylex.props(taskStyles.glyph)} />
+        <div {...stylex.props(styles.headerStatic)}>
+          <HeaderIcon aria-hidden="true" {...stylex.props(styles.headerGlyph)} />
           <span>{countLabel}</span>
         </div>
       )}

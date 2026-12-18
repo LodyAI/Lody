@@ -1,3 +1,4 @@
+import { withMcpStreamsSource } from '@/utils/streams-attribution';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import {
   actionOfCall,
@@ -40,7 +41,7 @@ export function createSessionToolRegistrar(
     }
     const { executeLocally, ...toolConfig } = config;
     const invoke = async (parsed: z.output<T>, extra?: LodyToolExtra): Promise<CallToolResult> => {
-      const result = await callback(parsed, extra);
+      const result = await withMcpStreamsSource(name, () => callback(parsed, extra));
       return afterExecute ? afterExecute(name, result) : result;
     };
     handlers?.set(name, async (args) => {

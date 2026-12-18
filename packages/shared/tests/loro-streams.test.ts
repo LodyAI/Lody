@@ -1,8 +1,21 @@
+import { createServer, type Server } from 'node:http';
+import { once } from 'node:events';
+import { createStreamsAttribution, type StreamsHost } from '../src/streams-attribution';
+import {
+  StreamsClient,
+  type DsWebSocketLike,
+  type WsClientFrame,
+  type WsServerFrame,
+  decodeClientFrame,
+  encodeServerFrame,
+  formatWsOffset,
+  WS_LEFT_REASON,
+} from '@loro-dev/streams-client';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
 import { StreamsCrdt, createLoroDocAdapter } from '@loro-dev/streams-crdt/loro';
 
@@ -284,5 +297,337 @@ describe('createStreamsCrdt factory and HTTP fallback diagnostics', () => {
     await enabledTransport.close();
     docA.free();
     docB.free();
+  });
+});
+
+describe('Lody requests across Streams transports', () => {
+  const target = 'https://gw.example.test/ds/lody/private';
+  const host = {
+    version: '0.122.0',
+    platform: 'web',
+    runtime: 'renderer',
+    sharingRevision: () => 1,
+    source: () => ({ entry: 'ui', action: 'sync' }),
+  } as const satisfies StreamsHost;
+  it('rechecks sharing on retries and never reuses pre-opt-out context for machine RPC', async () => {
+    let revision: number | null = 2;
+    const sent: Request[] = [];
+    const source = vi.fn(host.source);
+    const attribution = createStreamsAttribution(
+      { ...host, sharingRevision: () => revision, source },
+      {
+        target,
+        action: 'machine_rpc',
+        fetch: async (url, init) => {
+          sent.push(new Request(url, init));
+          if (sent.length === 1) {
+            revision = null;
+            return new Response(null, { status: 401 });
+          }
+          return new Response(null, {
+            headers: { 'Stream-Next-Offset': '1', 'Content-Type': 'application/octet-stream' },
+          });
+        },
+      }
+    );
+    const send = attribution.fetch.forLoroStream(target);
+    const client = new StreamsClient({
+      url: target,
+      fetch: send as typeof fetch,
+      auth: (ctx) => (ctx?.reason === 'unauthorized' ? 'fresh' : 'old'),
+    });
+    attribution.cursor(target, 'pending');
+    expect((await client.head()).ok).toBe(true);
+    const original = sent[0].headers.get('X-Loro-Context')!;
+    expect(original).toContain('action=machine_rpc');
+    expect(sent[1].headers.get('Authorization')).toBe('Bearer fresh');
+    expect(sent[1].headers.get('X-Loro-Client')).toContain('sdk=js');
+    expect(sent[1].headers.has('X-Loro-Context')).toBe(false);
+    attribution.cursor(target, 'empty_store');
+    await send(target + '/bootstrap', { headers: { 'X-Loro-Context': original } });
+    expect(sent[2].headers.has('X-Loro-Context')).toBe(false);
+    expect(source).toHaveBeenCalledTimes(1);
+    revision = 3;
+    await send(target + '/bootstrap');
+    const resumed = sent[3].headers.get('X-Loro-Context')!;
+    expect(resumed).toMatch(
+      /action=machine_rpc;phase=bootstrap;instance=[a-f0-9]{16};sync=[a-f0-9]{16};attempt=1$/u
+    );
+    for (const key of ['instance', 'sync']) {
+      const token = new URLSearchParams(original.replaceAll(';', '&')).get(key)!;
+      expect(resumed).not.toContain(token);
+    }
+  });
+
+  it('follows the latest snapshot 307 without forwarding diagnostics across origins', async () => {
+    const listen = async (server: Server) => {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw Error('No loopback port');
+      return 'http://127.0.0.1:' + address.port;
+    };
+    const seen: Array<{
+      path?: string;
+      auth?: string;
+      context?: string | string[];
+      client?: string | string[];
+    }> = [];
+    let location = '/ds/lody/test/snapshot/123';
+    const server = () =>
+      createServer((req, res) => {
+        seen.push({
+          path: req.url,
+          auth: req.headers.authorization,
+          context: req.headers['x-loro-context'],
+          client: req.headers['x-loro-client'],
+        });
+        if (req.url?.endsWith('/snapshot')) {
+          res.writeHead(307, { Location: location }).end();
+        } else {
+          res
+            .writeHead(200, {
+              'Content-Type': 'application/octet-stream',
+              'Stream-Snapshot-Offset': '123',
+              'Stream-Next-Offset': '124',
+            })
+            .end('snapshot');
+        }
+      });
+    const first = server(),
+      second = server();
+    try {
+      const url = (await listen(first)) + '/ds/lody/test';
+      const other = await listen(second);
+      const sdk = new StreamsClient({
+        url,
+        auth: 'synthetic',
+        fetch: createStreamsAttribution(host, { target: url }).fetch as typeof fetch,
+      });
+      for (const prefix of ['', other]) {
+        location = prefix + '/ds/lody/test/snapshot/123';
+        expect(await sdk.readLatestSnapshot()).toMatchObject({
+          ok: true,
+          result: { snapshotOffset: '123' },
+        });
+      }
+      expect(seen.map((item) => item.path)).toEqual([
+        '/ds/lody/test/snapshot',
+        '/ds/lody/test/snapshot/123',
+        '/ds/lody/test/snapshot',
+        '/ds/lody/test/snapshot/123',
+      ]);
+      expect(seen.map((item) => item.auth)).toEqual([
+        'Bearer synthetic',
+        'Bearer synthetic',
+        'Bearer synthetic',
+        undefined,
+      ]);
+      for (const entry of seen) {
+        expect(entry.context).toBeUndefined();
+        expect(entry.client).toBeUndefined();
+      }
+    } finally {
+      for (const instance of [first, second]) {
+        instance.close();
+        instance.closeAllConnections();
+      }
+    }
+  });
+
+  it('keeps the WS URL clean, catches up via HTTP and rejoins at the confirmed offset', async () => {
+    const requests: Request[] = [];
+    const attribution = createStreamsAttribution(host, {
+      target,
+      fetch: async (url, init) => {
+        requests.push(new Request(url, init));
+        if (url.endsWith('/ds/ws'))
+          return new Response(null, {
+            status: 426,
+            headers: { 'Sec-WebSocket-Protocol': 'loro-ds-v1.1' },
+          });
+        return new Response('[{"ok":true}]', {
+          headers: {
+            'Content-Type': 'application/json',
+            'Stream-Next-Offset': formatWsOffset(100n),
+            'Stream-Up-To-Date': 'true',
+          },
+        });
+      },
+    });
+    const resumed = Promise.withResolvers<bigint>();
+    const joins: WsClientFrame[] = [];
+    let upgrade: string | undefined;
+    const reply = (frame: WsServerFrame) =>
+      queueMicrotask(() => socket.onmessage?.({ data: encodeServerFrame(frame, true).buffer }));
+    const socket: DsWebSocketLike = {
+      binaryType: '',
+      protocol: 'loro-ds-v1.1',
+      onopen: null,
+      onerror: null,
+      onmessage: null,
+      onclose: null,
+      close() {},
+      send(data) {
+        const frame = decodeClientFrame(data, true);
+        if (frame.type === 'auth')
+          reply({ type: 'auth_ok', reqId: frame.reqId, expiresAtUnixSec: 0n });
+        if (frame.type === 'join') {
+          joins.push(frame);
+          if (joins.length === 1) {
+            reply({
+              type: 'join_ok',
+              alias: frame.alias,
+              startOffset: 10n,
+              streamClosed: false,
+              contentType: 'application/json',
+              tailOffset: 100n,
+            });
+            reply({
+              type: 'left',
+              alias: frame.alias,
+              serverInitiated: true,
+              reason: WS_LEFT_REASON.CATCHUP_REQUIRED,
+              resumeOffset: 10n,
+            });
+          } else if (frame.offsetMode === 'numeric') resumed.resolve(frame.offset);
+        }
+      },
+    };
+    const client = new StreamsClient({
+      url: target,
+      auth: () => 'secret',
+      fetch: attribution.fetch as typeof fetch,
+      webSocket: {
+        enabled: true,
+        authPoolKey: 'synthetic',
+        webSocketFactory(url) {
+          upgrade = url;
+          queueMicrotask(() => socket.onopen?.({}));
+          return socket;
+        },
+      },
+    });
+    const sub = client.live({ offset: formatWsOffset(10n), maxInlineBytes: 1024 });
+    try {
+      await sub.ready;
+      expect((await sub.next()).value).toMatchObject({
+        type: 'data',
+        mode: 'ws',
+        nextOffset: formatWsOffset(100n),
+      });
+      expect(await resumed.promise).toBe(100n);
+      expect(upgrade).toBe('wss://gw.example.test/ds/ws');
+      expect(requests.map((r) => r.headers.get('X-Loro-Context'))).toEqual([
+        expect.stringContaining('phase=ws_probe'),
+        expect.stringContaining('phase=ws_catchup'),
+      ]);
+      expect(requests[1].headers.get('Authorization')).toBe('Bearer secret');
+    } finally {
+      await sub.return?.();
+    }
+  });
+  it('preserves the auth refresh and rotates the correlation id on a long-lived stream', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const sent: Request[] = [];
+      const { fetch } = createStreamsAttribution(host, {
+        target,
+        fetch: async (url, init) => {
+          const request = new Request(url, init);
+          sent.push(request);
+          return request.headers.get('Authorization') === 'Bearer stale'
+            ? new Response(null, { status: 401 })
+            : new Response(null, {
+                headers: {
+                  'Content-Type': 'application/octet-stream',
+                  'Stream-Next-Offset': '100',
+                },
+              });
+        },
+      });
+      const client = new StreamsClient({
+        url: target,
+        auth: (context) =>
+          context?.reason === 'unauthorized' || sent.length >= 2 ? 'fresh' : 'stale',
+        fetch: fetch as typeof globalThis.fetch,
+      });
+      expect((await client.head()).ok).toBe(true);
+      vi.setSystemTime(Date.now() + 900_000);
+      expect((await client.head()).ok).toBe(true);
+      expect(sent.map((req) => req.headers.get('Authorization'))).toEqual([
+        'Bearer stale',
+        'Bearer fresh',
+        'Bearer fresh',
+      ]);
+      const tags = sent.map((req) => req.headers.get('X-Loro-Context')!);
+      expect(tags[0]).toMatch(/sync=[0-9a-f]{16};attempt=1$/u);
+      expect(tags[1]).toBe(tags[0].replace('attempt=1', 'attempt=2'));
+      expect(tags[2]).toMatch(/sync=[0-9a-f]{16};attempt=1$/u);
+      const ids = tags.map((tag) => tag.match(/;instance=([0-9a-f]{16});sync=([0-9a-f]{16});/u));
+      expect(ids[0]).toBeTruthy();
+      expect(ids[2]).toBeTruthy();
+      expect(ids[2]?.[1]).not.toBe(ids[0]?.[1]);
+      expect(ids[2]?.[2]).not.toBe(ids[0]?.[2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('scopes metadata to the configured gateway and exact shards, rotates by room, and preserves request fields', async () => {
+    const sent: Request[] = [];
+    const attribution = createStreamsAttribution(
+      { ...host, version: '1.2.3-private' },
+      {
+        target,
+        shardUrls: { largePost: ['https://write.example.test'] },
+        fetch: async (url, init) => {
+          sent.push(new Request(url, init));
+          return new Response(null);
+        },
+      }
+    );
+    const room = attribution.fetch.forLoroStream(target);
+    await room('https://write.example.test/ds/lody/private', {
+      method: 'POST',
+      body: 'content',
+      headers: { 'Producer-Seq': '9', 'X-Lody-Client': 'legacy' },
+    });
+    await room(target + '?live=sse');
+    const other = createStreamsAttribution(host, {
+      target,
+      fetch: async (url, init) => {
+        sent.push(new Request(url, init));
+        return new Response(null);
+      },
+    });
+    await other.fetch.forLoroStream(target + '2')(target + '2');
+    await room('https://write.example.test.other.test/ds/lody/private');
+    await room('https://gw.example.test/api/token');
+    expect(await sent[0].text()).toBe('content');
+    expect(sent[0].headers.get('Producer-Seq')).toBe('9');
+    expect(sent[0].headers.get('X-Lody-Client')).toBe('legacy');
+    expect(sent[0].redirect).toBe('error');
+    expect(sent[0].headers.get('X-Loro-Client')).toBe(
+      'v=1;app=lody;runtime=renderer;platform=web;sdk=js;sdk_version=0.17.2;crdt_version=0.26.2'
+    );
+    const tags = sent.map((request) => request.headers.get('X-Loro-Context'));
+    const id = tags[0]?.match(/sync=([0-9a-f]{16});attempt=1$/u)?.[1];
+    expect(id).toBeDefined();
+    const instance = tags[0]?.match(/;instance=([0-9a-f]{16});/u)?.[1];
+    expect(instance).toBeDefined();
+    expect(instance).not.toBe(id);
+    expect(tags[1]).toBe(
+      'entry=ui;action=sync;phase=live;instance=' + instance + ';sync=' + id + ';attempt=2'
+    );
+    expect(tags[2]).toContain(';instance=' + instance + ';');
+    for (const request of sent.slice(0, 3)) {
+      for (const name of ['X-Loro-Client', 'X-Loro-Context']) {
+        const value = request.headers.get(name)!;
+        expect(value).toMatch(/^[ -~]{1,512}$/u);
+        expect(value).not.toMatch(/private|content|example|secret/u);
+      }
+    }
+    expect(tags[2]).not.toContain(id);
+    expect(tags.slice(3)).toEqual([null, null]);
   });
 });
