@@ -1172,6 +1172,7 @@ fn overlay_permission_responses(entry: &mut Value, responses: &HashMap<(String, 
 
 #[derive(Clone, Debug)]
 struct StateTurnCandidate {
+    turn_id: String,
     owner_hex: String,
     content: Value,
 }
@@ -1195,7 +1196,7 @@ fn apply_latest_valid_state<'a>(
     expected_role: Option<&str>,
     opts: &RoostProjectionOptions,
     states_newest_first: impl Iterator<Item = &'a StateTurnCandidate>,
-) -> Value {
+) -> (Value, Option<String>) {
     let expected_business_id = primary.business_id.as_deref();
     let same_owner_only = requires_same_owner_states(primary, expected_role, opts.encrypted);
     for state in states_newest_first {
@@ -1245,9 +1246,9 @@ fn apply_latest_valid_state<'a>(
                 continue;
             }
         }
-        return candidate;
+        return (candidate, Some(state.turn_id.to_ascii_lowercase()));
     }
-    primary.primary_entry.clone()
+    (primary.primary_entry.clone(), None)
 }
 
 /// Normalizes a `HistoryTurnRecord`-shaped JSON object (written by `engine/src/history.rs`)
@@ -1583,13 +1584,24 @@ pub fn reconstruct_roost_entries(raw_turns: &[RawRoostTurn]) -> Vec<Value> {
     reconstruct_roost_entries_with_options(raw_turns, &RoostProjectionOptions::default())
 }
 
+/// Reconstructed Roost transcript entry paired with its authoritative `primary` turn metadata.
+#[derive(Debug, Clone)]
+pub struct ProjectedRoostEntry {
+    pub primary_turn_id: String,
+    pub primary_owner_hex: String,
+    pub latest_state_turn_id: Option<String>,
+    pub business_id: Option<String>,
+    pub primary_entry: Value,
+    pub entry: Value,
+}
+
 /// Reconstructs ordered visible transcript entries from raw Roost turns
-/// (ordered oldest-to-newest), applying encrypted immutability, proposal, and
-/// permission-intent guards when `opts.encrypted` is `true`.
-pub fn reconstruct_roost_entries_with_options(
+/// (ordered oldest-to-newest) along with their authoritative `primary` turn
+/// identifiers/owners and the full set of superseded turn IDs.
+pub fn reconstruct_roost_entries_detailed_with_options(
     raw_turns: &[RawRoostTurn],
     opts: &RoostProjectionOptions,
-) -> Vec<Value> {
+) -> (Vec<ProjectedRoostEntry>, HashSet<String>) {
     let mut superseded_turn_ids: HashSet<String> = HashSet::new();
     let mut states_by_primary: HashMap<String, Vec<StateTurnCandidate>> = HashMap::new();
     let mut permission_responses: HashMap<(String, String), Value> = HashMap::new();
@@ -1672,6 +1684,7 @@ pub fn reconstruct_roost_entries_with_options(
                             .entry(primary_hex.to_string())
                             .or_default()
                             .push(StateTurnCandidate {
+                                turn_id: turn.turn_id.clone(),
                                 owner_hex: turn.owner_hex.clone(),
                                 content,
                             });
@@ -1698,7 +1711,7 @@ pub fn reconstruct_roost_entries_with_options(
             .get("role")
             .and_then(Value::as_str)
             .filter(|r| matches!(*r, "user" | "assistant" | "system"));
-        let mut projected =
+        let (mut projected, latest_state_turn_id) =
             apply_latest_valid_state(primary, primary_role, opts, states.iter().rev());
         overlay_permission_responses(&mut projected, &permission_responses);
         if primary.uses_lody_envelope
@@ -1707,9 +1720,32 @@ pub fn reconstruct_roost_entries_with_options(
         {
             obj.insert("id".to_string(), json!(biz_id));
         }
-        out.extend(normalize_history_entry_records(projected));
+        for normalized in normalize_history_entry_records(projected) {
+            out.push(ProjectedRoostEntry {
+                primary_turn_id: primary.turn_id.to_ascii_lowercase(),
+                primary_owner_hex: primary.owner_hex.to_ascii_lowercase(),
+                latest_state_turn_id: latest_state_turn_id.clone(),
+                business_id: primary.business_id.clone(),
+                primary_entry: primary.primary_entry.clone(),
+                entry: normalized,
+            });
+        }
     }
-    out
+    (out, superseded_turn_ids)
+}
+
+/// Reconstructs ordered visible transcript entries from raw Roost turns
+/// (ordered oldest-to-newest), applying encrypted immutability, proposal, and
+/// permission-intent guards when `opts.encrypted` is `true`.
+pub fn reconstruct_roost_entries_with_options(
+    raw_turns: &[RawRoostTurn],
+    opts: &RoostProjectionOptions,
+) -> Vec<Value> {
+    reconstruct_roost_entries_detailed_with_options(raw_turns, opts)
+        .0
+        .into_iter()
+        .map(|item| item.entry)
+        .collect()
 }
 
 /// Merges Loro `history` entries and Roost `{ws}:sh:{sid}` entries into a

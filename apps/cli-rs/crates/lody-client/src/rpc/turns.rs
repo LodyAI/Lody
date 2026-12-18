@@ -22,14 +22,18 @@ use lody_mobile_projection::{
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::RoostWriteBatchOpts;
 use loro_repo_client::loro_repo_types::repo_meta::{set_doc_meta_field, upsert_doc};
-use loro_repo_client::loro_repo_types::{RoomKey, RoostBatchWrite, WritePrecondition};
+use loro_repo_client::loro_repo_types::{RoomKey, WritePrecondition};
 use serde_json::{Map, Value, json};
 
 use super::roost_access::{
-    assert_roost_write_allowed, check_encrypted_e2ee_write_gate, is_roost_session,
+    assert_roost_write_allowed, check_encrypted_e2ee_write_gate,
+    check_workspace_e2ee_write_pregate, is_roost_session,
     resolve_new_session_history_backend_from_sources,
+};
+use super::roost_ops::{
+    RoostRespondPermissionArgs, map_roost_read_error, meta_marks_missing_history,
+    respond_roost_permission, retry_roost_pending_input,
 };
 use super::roost_write::{
     RoostSendTurnContext, dispatch_roost_initial_turn_rpc, hydrate_roost_turns_if_cold,
@@ -42,16 +46,16 @@ use super::steer::{
 };
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    decode_params, derive_owner_hex_from_seed, encode_result, load_session_meta_fields_cas,
-    now_epoch_ms, now_iso, read_machine_rows, read_mode, read_session_doc_root, require_user_id,
-    require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    decode_params, encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
+    read_machine_rows, read_mode, read_session_doc_root, require_user_id, require_writable,
+    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
-use crate::e2ee_runtime::{ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE};
+use crate::e2ee_runtime::{SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE};
 use crate::error::map_client_err;
-use crate::rooms::{session_doc, session_doc_id, session_roost_id, wire_value_from_json};
+use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::util::random_uuid_v4;
 
@@ -94,7 +98,7 @@ pub(super) async fn handle_check_turn_quota(
     encode_result("checkTurnQuota", result)
 }
 
-async fn load_session_meta_for_write(
+pub(super) async fn load_session_meta_for_write(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     sid: &SessionId,
@@ -105,10 +109,10 @@ async fn load_session_meta_for_write(
     match load_session_meta_fields_cas(runtime, ws, sid).await {
         Ok(loaded) => Ok(loaded),
         Err(err) => {
-            if is_encrypted_workspace(runtime, ws) {
-                check_encrypted_e2ee_write_gate(runtime, ws).await?;
-            }
-            if runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole {
+            check_workspace_e2ee_write_pregate(runtime, ws).await?;
+            if runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole
+                || runtime.read_only_offline()
+            {
                 require_writable(runtime)?;
             }
             Err(err)
@@ -307,7 +311,7 @@ pub(super) async fn handle_send_turn(
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
-    let effective_roost = hydrate_roost_turns_if_cold(
+    let effective_roost = match hydrate_roost_turns_if_cold(
         &ns,
         &ws,
         &sid,
@@ -317,7 +321,20 @@ pub(super) async fn handle_send_turn(
         roost_opts.encrypted,
         mode,
     )
-    .await;
+    .await
+    {
+        Ok(turns) => turns,
+        Err(err) => {
+            let mapped = map_roost_read_error(runtime, &ws, err).await;
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::NotSent {
+                    reason: mapped.message,
+                    id: Some(turn_id),
+                },
+            );
+        }
+    };
 
     let active_target = if parsed.guide == Some(true) {
         find_active_assistant_turn_id(tracked_doc.as_ref(), &effective_roost, &roost_opts)
@@ -696,7 +713,6 @@ pub(super) async fn handle_retry_pending_input(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: ForgetPendingInputParams = decode_params("retryPendingInput", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let input_id = parsed.input_id.trim().to_string();
     if input_id.is_empty() {
@@ -705,12 +721,55 @@ pub(super) async fn handle_retry_pending_input(
             "invalid_params: inputId must not be empty",
         ));
     }
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
+    require_writable(runtime)?;
     let (ws, ns, _catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
-    let (_meta_tx, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let is_roost = is_roost_session(&meta_fields);
+    let encrypted = is_encrypted_workspace(runtime, &ws);
+    if is_roost {
+        assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+    } else if encrypted {
+        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+    }
+    require_writable(runtime)?;
+
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
+    }
+
+    if meta_marks_missing_history(&meta_fields, &input_id) {
+        session_coord.clear_uncertain_input(&sid, &input_id);
+        session_coord.flush_session_now(&sid);
+        return encode_result(
+            "retryPendingInput",
+            RetryPendingInputResult {
+                state: RetryPendingInputState::Terminal,
+            },
+        );
+    }
+
+    if is_roost {
+        let state = retry_roost_pending_input(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &session_coord,
+            &meta_fields,
+            &input_id,
+            encrypted,
+        )
+        .await?;
+        return encode_result("retryPendingInput", RetryPendingInputResult { state });
     }
 
     let doc = session_doc(&ns, &sid);
@@ -839,9 +898,18 @@ pub(super) async fn handle_forget_pending_input(
 ) -> PortResult<Value> {
     let parsed: ForgetPendingInputParams = decode_params("forgetPendingInput", params)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
-    let (_ws, _ns, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    session_coord.clear_uncertain_input(&sid, parsed.input_id.trim());
-    session_coord.flush_session_now(&sid);
+    let ws = effective_workspace.ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "workspaceId is required for forgetPendingInput",
+        )
+    })?;
+    // Local-only cleanup must stay permitted even when the workspace is locked, revoked,
+    // upgrade_required, or unpinned so stuck iOS outbox items can always be dismissed (#202).
+    if let Some(session_coord) = runtime.get_s2_workspace(&ws) {
+        session_coord.clear_uncertain_input(&sid, parsed.input_id.trim());
+        session_coord.flush_session_now(&sid);
+    }
     Ok(json!({}))
 }
 
@@ -2192,6 +2260,14 @@ pub(super) async fn handle_control_turn(
 ) -> PortResult<Value> {
     let parsed: ControlTurnParams = decode_params("controlTurn", params)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
+    require_writable(runtime)?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -2216,7 +2292,7 @@ pub(super) async fn handle_control_turn(
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
-    let effective_roost = hydrate_roost_turns_if_cold(
+    let effective_roost = match hydrate_roost_turns_if_cold(
         &ns,
         &ws,
         &sid,
@@ -2226,7 +2302,11 @@ pub(super) async fn handle_control_turn(
         roost_opts.encrypted,
         mode,
     )
-    .await;
+    .await
+    {
+        Ok(turns) => turns,
+        Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+    };
     let active_turn_id = Some(parsed.turn_id.trim())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -2342,7 +2422,6 @@ pub(super) async fn handle_respond_permission(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: RespondPermissionParams = decode_params("respondPermission", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let request_id = parsed.request_id.trim().to_string();
     if request_id.is_empty() {
@@ -2359,13 +2438,62 @@ pub(super) async fn handle_respond_permission(
             "invalid_params: optionId must not be empty",
         ));
     }
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
+    require_writable(runtime)?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
+    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let is_roost = is_roost_session(&meta_fields);
+    let encrypted = is_encrypted_workspace(runtime, &ws);
+    if is_roost {
+        assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+    } else if encrypted {
+        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
+    }
+    require_writable(runtime)?;
+
     let answers_val = parsed.answers.map(Value::Object);
     let has_explicit_outcome = parsed.outcome.as_ref().is_some_and(Value::is_object);
     let explicit_outcome = parsed.outcome.filter(|v| v.is_object());
+    let target_machine_id = trimmed_str(meta_fields.get("machineId")).unwrap_or_default();
+    let entry_trimmed = parsed.entry_id.trim().to_string();
+    let target_entry_id = (!entry_trimmed.is_empty()).then_some(entry_trimmed.as_str());
+    let item_trimmed = parsed.item_id.trim().to_string();
+    let target_item_id = (!item_trimmed.is_empty()).then_some(item_trimmed.as_str());
+
+    if is_roost {
+        let state = respond_roost_permission(RoostRespondPermissionArgs {
+            runtime,
+            ws: &ws,
+            ns: &ns,
+            sid: &sid,
+            catalog_coord: &catalog_coord,
+            session_coord: &session_coord,
+            encrypted,
+            target_machine_id: &target_machine_id,
+            target_entry_id,
+            target_item_id,
+            request_id: &request_id,
+            option_id: &option_id,
+            cancelled,
+            has_explicit_outcome,
+            explicit_outcome: explicit_outcome.as_ref(),
+            answers_val: answers_val.as_ref(),
+            writer_seed_b64: parsed.writer_seed_b64.as_deref(),
+            owner_hex: parsed.owner_hex.as_deref(),
+        })
+        .await?;
+        return encode_result("respondPermission", RespondPermissionResult { state });
+    }
+
     // The answer shape follows the request it answers, so it is built once found.
     let outcome_for = |request: &Value| -> Value {
         if let Some(explicit) = &explicit_outcome {
@@ -2375,13 +2503,6 @@ pub(super) async fn handle_respond_permission(
         } else {
             build_permission_outcome(&option_id, answers_val.as_ref(), request.get("_meta"))
         }
-    };
-    let encrypted = is_encrypted_workspace(runtime, &ws);
-    let target_machine_id = if encrypted {
-        let (_tx, meta) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-        trimmed_str(meta.get("machineId")).unwrap_or_default()
-    } else {
-        String::new()
     };
     let sign_outcome = async |item: &Value, mut outcome: Value| -> PortResult<Value> {
         if !encrypted {
@@ -2408,10 +2529,6 @@ pub(super) async fn handle_respond_permission(
     };
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
-    let entry_trimmed = parsed.entry_id.trim().to_string();
-    let target_entry_id = (!entry_trimmed.is_empty()).then_some(entry_trimmed.as_str());
-    let item_trimmed = parsed.item_id.trim().to_string();
-    let target_item_id = (!item_trimmed.is_empty()).then_some(item_trimmed.as_str());
 
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
@@ -2475,122 +2592,6 @@ pub(super) async fn handle_respond_permission(
             }
         }
         break;
-    }
-
-    // Roost fallback: check tracked roost turns if permission request lives in Roost stream.
-    let (_synced, _doc, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
-        .unwrap_or((false, None, Vec::new()));
-    let roost_opts = session_coord.roost_projection_options();
-    if let Some((assistant_id, item)) = find_roost_permission_turn(
-        &tracked_roost,
-        target_entry_id,
-        target_item_id,
-        &request_id,
-        &roost_opts,
-    ) {
-        let request = &item["permissionRequest"];
-        let outcome_val = outcome_for(request);
-        if let Some(existing) = request.get("outcome").filter(|v| !v.is_null()) {
-            let state = if same_permission_outcome(existing, &outcome_val) {
-                RespondPermissionResultState::Accepted
-            } else {
-                RespondPermissionResultState::Conflict
-            };
-            return encode_result("respondPermission", RespondPermissionResult { state });
-        }
-
-        // Native hosts never hold a Roost writer key; the client keeps one per installation.
-        let seed_b64 = match parsed
-            .writer_seed_b64
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(seed) => seed.to_string(),
-            None => {
-                let reply = runtime
-                    .e2ee_engine()
-                    .execute_s5_rpc(ROOST_WRITER_SEED, json!({}))
-                    .await?;
-                trimmed_str(reply.get("seedB64")).ok_or_else(|| {
-                    PortError::new(PortErrorKind::Internal, "roost_writer_seed_unavailable")
-                })?
-            }
-        };
-        let seed_b64 = seed_b64.as_str();
-        let owner_hex = match parsed
-            .owner_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(hex_str) => hex_str.to_string(),
-            None => derive_owner_hex_from_seed(seed_b64)?,
-        };
-        let outcome_val = sign_outcome(&item, outcome_val).await?;
-
-        let envelope = json!({
-            "lodyHistory": {
-                "version": "1",
-                "kind": "permission_response",
-                "businessId": request_id,
-                "segmentId": format!("response:{owner_hex}"),
-            },
-            "content": {
-                "assistantBusinessId": assistant_id,
-                "outcome": outcome_val,
-            },
-        });
-        let content_json = serde_json::to_string(&envelope).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("encode roost permission: {err}"),
-            )
-        })?;
-        let roost = ns.roost(session_roost_id(&ws, &sid));
-        let create_res = roost
-            .write_batch(
-                vec![RoostBatchWrite::Create {
-                    parents: Vec::new(),
-                    content_json,
-                }],
-                RoostWriteBatchOpts {
-                    writer_seed_b64: seed_b64.to_string(),
-                    ..RoostWriteBatchOpts::default()
-                },
-            )
-            .await
-            .map_err(map_client_err)?;
-        // The machine reads only sealed responses, so an unsealed answer is no answer.
-        // `seq` names the create's own update; the seal is the next one.
-        let created = create_res.updates.first().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Internal,
-                "roost permission write returned no turn",
-            )
-        })?;
-        roost
-            .write_batch(
-                vec![RoostBatchWrite::Seal {
-                    turn_id_hex: created.turn_id_hex.clone(),
-                    expected_next_seq: created.seq.saturating_add(1),
-                }],
-                RoostWriteBatchOpts {
-                    writer_seed_b64: seed_b64.to_string(),
-                    ..RoostWriteBatchOpts::default()
-                },
-            )
-            .await
-            .map_err(map_client_err)?;
-        drop(catalog_coord.flush_after_mutation().await);
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "respondPermission",
-            RespondPermissionResult {
-                state: RespondPermissionResultState::Accepted,
-            },
-        );
     }
 
     encode_result(
@@ -2813,7 +2814,7 @@ fn resolve_active_turn_id_for_cancel(
 /// them (`createAskUserQuestionPermissionOutcome`): Core `_meta.lody.elicitation`,
 /// Codex `_meta.codex.requestUserInput` (each answer a list), else Claude
 /// `_meta.claudeCode.askUserQuestion`.
-fn build_permission_outcome(
+pub(super) fn build_permission_outcome(
     option_id: &str,
     answers: Option<&Value>,
     request_meta: Option<&Value>,
@@ -2847,7 +2848,7 @@ fn build_permission_outcome(
     outcome
 }
 
-fn same_permission_outcome(a: &Value, b: &Value) -> bool {
+pub(super) fn same_permission_outcome(a: &Value, b: &Value) -> bool {
     a.get("outcome") == b.get("outcome")
         && a.get("optionId") == b.get("optionId")
         && a.get("answers") == b.get("answers")
@@ -2856,7 +2857,7 @@ fn same_permission_outcome(a: &Value, b: &Value) -> bool {
 
 // The mobile projection uses toolCallId for daemon tool calls. Older items may
 // carry itemId or id instead. The enclosing entry and request must also match.
-fn permission_item_matches(item: &Value, id: &str) -> bool {
+pub(super) fn permission_item_matches(item: &Value, id: &str) -> bool {
     ["toolCallId", "itemId", "id"]
         .iter()
         .any(|key| item.get(key).and_then(Value::as_str) == Some(id))
@@ -2887,42 +2888,6 @@ fn find_loro_permission_item<'a>(
                 && perm.get("requestId").and_then(Value::as_str) == Some(request_id)
             {
                 return Some((h_idx, i_idx, perm));
-            }
-        }
-    }
-    None
-}
-
-fn find_roost_permission_turn(
-    roost_turns: &[RawRoostTurn],
-    target_entry_id: Option<&str>,
-    target_item_id: Option<&str>,
-    request_id: &str,
-    roost_opts: &RoostProjectionOptions,
-) -> Option<(String, Value)> {
-    let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
-    for entry in &entries {
-        let Some(entry_id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(expected_eid) = target_entry_id
-            && entry_id != expected_eid
-        {
-            continue;
-        }
-        let Some(items) = entry.get("items").and_then(Value::as_array) else {
-            continue;
-        };
-        for item in items {
-            if let Some(expected_iid) = target_item_id
-                && !permission_item_matches(item, expected_iid)
-            {
-                continue;
-            }
-            if let Some(perm) = item.get("permissionRequest")
-                && perm.get("requestId").and_then(Value::as_str) == Some(request_id)
-            {
-                return Some((entry_id.to_string(), item.clone()));
             }
         }
     }

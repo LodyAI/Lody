@@ -248,8 +248,9 @@ pub(crate) async fn resolve_promoted_mq_turn_identity(
 }
 
 /// Hydrates the newest visible Roost turns when a session has not yet been opened/synced
-/// in `session_coord` (cold session send/control path). Uses `mode` (`PullOnce` when online)
-/// so cold sends see active remote turns before choosing direct vs queued delivery.
+/// in `session_coord` (cold session send/control/edit path). Uses `mode` (`PullOnce` when online)
+/// so cold operations see active remote turns, while propagating `RoostReadError::ReceiveHalted`
+/// fail-closed instead of silently downgrading to `LocalOnly`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hydrate_roost_turns_if_cold(
     ns: &Namespace,
@@ -260,7 +261,7 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
     tracked_roost: Vec<RawRoostTurn>,
     encrypted: bool,
     mode: ReadMode,
-) -> Vec<RawRoostTurn> {
+) -> Result<Vec<RawRoostTurn>, crate::session_sync_roost::RoostReadError> {
     if is_roost && !tracked_synced && tracked_roost.is_empty() {
         let empty_set = HashSet::new();
         match crate::session_sync_roost::read_visible_roost_page(
@@ -268,9 +269,12 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
         )
         .await
         {
-            Ok(page) => page.turns,
+            Ok(page) => Ok(page.turns),
+            Err(crate::session_sync_roost::RoostReadError::ReceiveHalted) => {
+                Err(crate::session_sync_roost::RoostReadError::ReceiveHalted)
+            }
             Err(_) if mode != ReadMode::LocalOnly => {
-                crate::session_sync_roost::read_visible_roost_page(
+                match crate::session_sync_roost::read_visible_roost_page(
                     ns,
                     ws,
                     sid,
@@ -282,13 +286,18 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
                     &empty_set,
                 )
                 .await
-                .map(|p| p.turns)
-                .unwrap_or_default()
+                {
+                    Ok(page) => Ok(page.turns),
+                    Err(crate::session_sync_roost::RoostReadError::ReceiveHalted) => {
+                        Err(crate::session_sync_roost::RoostReadError::ReceiveHalted)
+                    }
+                    Err(_) => Ok(Vec::new()),
+                }
             }
-            Err(_) => Vec::new(),
+            Err(_) => Ok(Vec::new()),
         }
     } else {
-        tracked_roost
+        Ok(tracked_roost)
     }
 }
 

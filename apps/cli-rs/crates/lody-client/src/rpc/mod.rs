@@ -3,6 +3,7 @@
 mod catalog;
 mod collab;
 pub(crate) mod roost_access;
+pub(crate) mod roost_ops;
 pub(crate) mod roost_write;
 mod session;
 mod session_preview;
