@@ -51,6 +51,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import type { SessionPullRequestLinksProps } from './session-pr-links';
+import type { SessionAssociatedSchedule } from './session-associated-schedules';
 
 export type InfoBarItemKey = 'status' | 'goal' | 'schedule' | 'scheduleSource' | 'context';
 
@@ -77,6 +78,8 @@ export type SessionInfoBarProps = {
   onGoalDismiss?: (goal: SessionGoalMessage) => void;
   /** Pending cron/wakeup tasks (derived from history); countdown chip. */
   scheduledTasks?: readonly PendingScheduledTask[];
+  /** Workspace scheduled tasks that will send future messages into this session. */
+  associatedSchedules?: readonly SessionAssociatedSchedule[];
   /** CI check runs for the session's PR; cluster-only verdict chip (click = popover). */
   prCiRuns?: readonly PrCiRun[];
   onOpenPrCiRun?: (run: PrCiRun) => void;
@@ -297,6 +300,7 @@ export function SessionInfoBar({
   onGoalDismiss,
   scheduleSource,
   scheduledTasks,
+  associatedSchedules,
   prCiRuns,
   onOpenPrCiRun,
   prCiState,
@@ -338,7 +342,7 @@ export function SessionInfoBar({
     !!autoDeliveryAction;
   const goalObjective = goal ? sanitizeGoalObjective(goal.objective) : '';
   const hasGoal = !!goal && !!goalObjective;
-  const scheduleSignature = useScheduledTaskSignature(scheduledTasks);
+  const scheduleSignature = useScheduledTaskSignature(scheduledTasks, associatedSchedules);
   const hasSchedule = scheduleSignature !== null;
   const hasStatus = !!status;
 
@@ -471,8 +475,13 @@ export function SessionInfoBar({
           />
         ) : null;
       case 'schedule':
-        return hasSchedule && scheduledTasks ? (
-          <ScheduleChip key={key} tasks={scheduledTasks} {...itemMode} />
+        return hasSchedule ? (
+          <ScheduleChip
+            key={key}
+            tasks={scheduledTasks}
+            associatedSchedules={associatedSchedules}
+            {...itemMode}
+          />
         ) : null;
       case 'scheduleSource':
         return scheduleSource ? (

@@ -127,10 +127,7 @@ import {
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
 } from '@lody/shared';
-import {
-  buildLocalizedSnoozePresets,
-  resolveSessionStatusGroup,
-} from '@/lib/sidebar-status-group';
+import { buildLocalizedSnoozePresets, resolveSessionStatusGroup } from '@/lib/sidebar-status-group';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useOrganization } from '@/hooks/useOrganization';
 import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from '../sidebar-status-snooze-dialog';
@@ -390,10 +387,7 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
-import {
-  formatAiTitleCatchError,
-  resolveSessionAiTitleAction,
-} from '@/lib/session-ai-title';
+import { formatAiTitleCatchError, resolveSessionAiTitleAction } from '@/lib/session-ai-title';
 import type { SlashHubSessionActions } from '@/components/mentions/slash-hub-types';
 import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
 import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
@@ -404,7 +398,12 @@ import {
 import { useResolvedTheme } from '../../theme-provider';
 import { PullRequestBadge } from './pull-request-badge';
 import { SessionInfoDialog, type SessionInfoPullRequest } from './session-info-dialog';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { SessionInfoBar } from './session-info-bar';
+import {
+  resolveSessionScheduleSource,
+  selectSessionAssociatedSchedules,
+} from './session-associated-schedules';
 import { SessionPreviewPreload } from './session-preview-preload';
 import { CurrentSessionRelationsChip, useHasSessionRelations } from './session-relations-chip';
 import { SessionProjectMembersChip } from './session-project-members-chip';
@@ -1610,14 +1609,14 @@ export function resolveSessionInfoFields({
   );
   const hasSessionInfo = Boolean(
     (isRemoteRepo && repoFullName) ||
-      currentBranch ||
-      baseBranch ||
-      hasPullRequest ||
-      machineName ||
-      trimmedWorkspacePath ||
-      localPath ||
-      hasSharing ||
-      hasOwner
+    currentBranch ||
+    baseBranch ||
+    hasPullRequest ||
+    machineName ||
+    trimmedWorkspacePath ||
+    localPath ||
+    hasSharing ||
+    hasOwner
   );
   return {
     project,
@@ -2215,10 +2214,7 @@ export function SessionHeaderMenu({
                     </Menu.SubmenuTrigger>
                     <Menu.Content xstyle={themeStyles.glyph2}>
                       {buildLocalizedSnoozePresets(statusNow, t).map((preset) => (
-                        <Menu.Item
-                          key={preset.id}
-                          onClick={() => void onSnooze(preset.timestamp)}
-                        >
+                        <Menu.Item key={preset.id} onClick={() => void onSnooze(preset.timestamp)}>
                           <span {...stylex.props(themeStyles.row)}>
                             <span>{preset.label}</span>
                             <span {...stylex.props(themeStyles.hint)}>{preset.countdown}</span>
@@ -6962,7 +6958,48 @@ export const SessionChatInterface = memo(
 
     const router = useRouter();
     const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+    const machineMetaMap = useAtomValue(getMachineMetaMapAtom);
     const scheduleRegistry = useSchedules();
+    const handleOpenSchedule = useCallback(
+      (scheduleId: string) => {
+        if (!workspaceSlug) return;
+        void router.navigate({
+          to: '/$workspaceName/schedules/$scheduleId',
+          params: { workspaceName: workspaceSlug, scheduleId },
+        });
+      },
+      [router, workspaceSlug]
+    );
+    const associatedSchedules = useMemo(
+      () =>
+        selectSessionAssociatedSchedules({
+          sessionId: session.id,
+          rows: scheduleRegistry.rows,
+          runtimes: scheduleRegistry.runtimes,
+          machines: machineMetaMap,
+          now: getServerNow(),
+          onOpenSchedule: workspaceSlug ? handleOpenSchedule : undefined,
+        }),
+      [
+        handleOpenSchedule,
+        machineMetaMap,
+        scheduleRegistry.rows,
+        scheduleRegistry.runtimes,
+        session.id,
+        workspaceSlug,
+      ]
+    );
+    const sessionScheduleSource = useMemo(
+      () =>
+        resolveSessionScheduleSource({
+          sessionScheduleId: session.scheduleId,
+          rows: scheduleRegistry.rows,
+          associatedSchedules,
+          fallbackTitle: t('schedules.source', 'Scheduled task'),
+          onOpenSchedule: handleOpenSchedule,
+        }),
+      [associatedSchedules, handleOpenSchedule, scheduleRegistry.rows, session.scheduleId, t]
+    );
     const scheduledSessionRows = useMemo(
       () =>
         scheduleRegistry.rows.filter(
@@ -8093,7 +8130,9 @@ export const SessionChatInterface = memo(
     const prBadge =
       canShowGitHubActions && latestPr ? (
         <PullRequestBadge
-          pr={effectivePrDisplayStatus ? { ...latestPr, status: effectivePrDisplayStatus } : latestPr}
+          pr={
+            effectivePrDisplayStatus ? { ...latestPr, status: effectivePrDisplayStatus } : latestPr
+          }
           size="md"
           onOpenTab={prLinkHandler}
         />
@@ -8614,14 +8653,14 @@ export const SessionChatInterface = memo(
       session.agentType === 'codex' ||
       Boolean(
         session.agentConfigId &&
-          committedSessionAgentConfig &&
-          sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits?.query === true &&
-          canShowSubscriptionRateLimits({
-            cliType: session.cliType,
-            agentType: session.agentType,
-            config: committedSessionAgentConfig,
-            capability: sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
-          })
+        committedSessionAgentConfig &&
+        sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits?.query === true &&
+        canShowSubscriptionRateLimits({
+          cliType: session.cliType,
+          agentType: session.agentType,
+          config: committedSessionAgentConfig,
+          capability: sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
+        })
       );
     const sessionStatusHandlers = useMemo(() => {
       const canMutateStatus = statusViewWritable && headerSharing?.access !== 'read';
@@ -8815,7 +8854,10 @@ export const SessionChatInterface = memo(
           : undefined;
 
       const teamShareState =
-        !readOnlySession && headerSharing && !slashSharingReason && headerSharing.visibility !== 'team'
+        !readOnlySession &&
+        headerSharing &&
+        !slashSharingReason &&
+        headerSharing.visibility !== 'team'
           ? resolveTeamShareState(headerSharing, headerShareWithTeam, t)
           : null;
       const share = !readOnlySession
@@ -8935,7 +8977,8 @@ export const SessionChatInterface = memo(
                 }),
             }
           : undefined,
-        onOpenInfo: !shouldHideHeader && hasSessionInfo ? () => setSessionInfoOpen(true) : undefined,
+        onOpenInfo:
+          !shouldHideHeader && hasSessionInfo ? () => setSessionInfoOpen(true) : undefined,
         fullWidth: {
           enabled: conversationWide,
           onToggle: () => setConversationWide(!conversationWide),
@@ -9632,27 +9675,9 @@ export const SessionChatInterface = memo(
                         }
                         onGoalCommand={handleGoalCardCommand}
                         onGoalDismiss={handleDismissGoalBanner}
-                        scheduleSource={
-                          session.scheduleId
-                            ? {
-                                title:
-                                  scheduleRegistry.rows.find(
-                                    (row) => row.scheduleId === session.scheduleId
-                                  )?.title ?? t('schedules.source', 'Scheduled task'),
-                                onOpen: () => {
-                                  if (workspaceSlug && session.scheduleId)
-                                    void router.navigate({
-                                      to: '/$workspaceName/schedules/$scheduleId',
-                                      params: {
-                                        workspaceName: workspaceSlug,
-                                        scheduleId: session.scheduleId,
-                                      },
-                                    });
-                                },
-                              }
-                            : null
-                        }
+                        scheduleSource={sessionScheduleSource}
                         scheduledTasks={pendingScheduledTasks}
+                        associatedSchedules={associatedSchedules}
                         prCiRuns={infoBarPrCiRuns}
                         onOpenPrCiRun={handleOpenPrCiRun}
                         prCiState={latestPrState?.s}

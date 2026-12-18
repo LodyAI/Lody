@@ -8,6 +8,8 @@ import { formatAutoDeliveryDisabledReason } from '@/components/sessions/session-
 import { toast } from '@/lib/toast';
 import {
   AlarmClock,
+  ArrowUpRight,
+  CalendarClock,
   Check,
   ChevronDown,
   CircleAlert,
@@ -69,6 +71,12 @@ import { Popover } from '@lody/ui/popover';
 import { Menu } from '@/ui/menu';
 import { GoalActionButton, formatTokensCompact } from './session-goal-banner';
 import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-panel';
+import {
+  describeScheduleState,
+  describeTrigger,
+  formatUpcoming,
+} from '../schedules/schedule-format';
+import type { SessionAssociatedSchedule } from './session-associated-schedules';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
@@ -179,6 +187,72 @@ const styles = stylex.create({
     color: themeColors.foreground,
   },
   scheduleSummary: { color: themeColors.mutedForeground },
+  associatedScheduleList: {
+    display: 'flex',
+    maxHeight: '14rem',
+    flexDirection: 'column',
+    gap: themeSpace[1],
+    overflowY: 'auto',
+  },
+  associatedScheduleRow: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'flex-start',
+    gap: themeSpace[2],
+    borderRadius: themeRadius.md,
+    paddingInline: themeSpace[1.5],
+    paddingBlock: themeSpace[1.5],
+    textAlign: 'left',
+  },
+  associatedScheduleButton: {
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': 'hsl(var(--muted-foreground) / 0.1)' },
+    },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+  },
+  associatedScheduleBody: {
+    display: 'flex',
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '0%',
+    flexDirection: 'column',
+    gap: themeSpace[0.5],
+  },
+  associatedScheduleTitle: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+  },
+  associatedScheduleMeta: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: themeSpace[1],
+    rowGap: themeSpace[0.5],
+    color: themeColors.mutedForeground,
+  },
+  associatedScheduleStatus: {
+    color: themeColors.mutedForeground,
+  },
+  associatedScheduleOpenGlyph: {
+    marginTop: '2px',
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    flexShrink: 0,
+    color: 'hsl(var(--muted-foreground) / 0.7)',
+  },
+  scheduleSeparator: {
+    height: '1px',
+    width: '100%',
+    backgroundColor: 'hsl(var(--border) / 0.6)',
+  },
 
   /* ── Context chip actions ─────────────────────────────────────────── */
   actionsShell: {
@@ -893,6 +967,8 @@ function formatCompactCountdown(
   return `${days}${t('time.unitShort.day', 'd')}`;
 }
 
+const EMPTY_ASSOCIATED_SCHEDULES: readonly SessionAssociatedSchedule[] = [];
+
 /**
  * Scheduled-tasks item. Both modes keep the countdown to the soonest fire as
  * the icon's short value (its glanceable core); the stage adds the heading +
@@ -900,49 +976,226 @@ function formatCompactCountdown(
  */
 export function ScheduleChip({
   tasks,
+  associatedSchedules,
   ...itemMode
-}: { tasks: readonly PendingScheduledTask[] } & InfoBarItemMode) {
-  const { t } = useTranslation();
-  const { rows, nowMs } = useResolvedScheduledTasks(tasks);
-  if (rows.length === 0) return null;
+}: {
+  tasks?: readonly PendingScheduledTask[];
+  associatedSchedules?: readonly SessionAssociatedSchedule[];
+} & InfoBarItemMode) {
+  const { t, i18n } = useTranslation();
+  const associated = associatedSchedules ?? EMPTY_ASSOCIATED_SCHEDULES;
+  const associatedFireTimes = useMemo(
+    () => associated.map((item) => (item.queueState === 'blocked' ? undefined : item.nextRunAt)),
+    [associated]
+  );
+  const { rows, nowMs } = useResolvedScheduledTasks(tasks, associatedFireTimes);
+  if (rows.length === 0 && associated.length === 0) return null;
 
-  const soonest = rows[0];
-  const countdown =
-    soonest?.fireMs !== undefined ? formatCompactCountdown(soonest.fireMs - nowMs, t) : undefined;
-  const heading = t('sessions.scheduledTasks.heading');
-  const summary = t('sessions.scheduledTasks.summary', { count: rows.length });
-  const label = `${heading} · ${summary}`;
+  const Icon = associated.length > 0 && rows.length === 0 ? CalendarClock : AlarmClock;
+  const totalCount = rows.length + associated.length;
+  const soonestRow = rows[0];
+  const soonestAssociated = associated.find(
+    (item) =>
+      item.queueState !== 'blocked' &&
+      item.nextRunAt !== undefined &&
+      Number.isFinite(item.nextRunAt)
+  );
+  let soonestMs: number | undefined;
+  if (soonestRow?.fireMs !== undefined) soonestMs = soonestRow.fireMs;
+  if (
+    soonestAssociated?.nextRunAt !== undefined &&
+    (soonestMs === undefined || soonestAssociated.nextRunAt < soonestMs)
+  ) {
+    soonestMs = soonestAssociated.nextRunAt;
+  }
+  const value =
+    soonestMs !== undefined ? formatCompactCountdown(soonestMs - nowMs, t) : String(totalCount);
+
+  const describeAttentionState = (item: SessionAssociatedSchedule) =>
+    item.queueState
+      ? describeScheduleState(
+          t,
+          { enabled: true, trigger: item.trigger },
+          {
+            queueState: item.queueState,
+            blockedCode: item.blockedCode,
+            nextScheduledAt: item.nextRunAt,
+          },
+          { timeZone: item.timeZone, now: nowMs, locale: i18n.language }
+        )
+      : undefined;
+
+  const taskHeading = t('sessions.scheduledTasks.heading');
+  const taskSummary = t('sessions.scheduledTasks.summary', { count: rows.length });
+  const associatedHeading = t('sessions.associatedSchedules.heading', 'Scheduled tasks');
+  const countLabel = t('sessions.associatedSchedules.count', {
+    count: totalCount,
+    defaultValue: '{{count}} scheduled tasks',
+  });
+
+  const heading = associated.length > 0 ? associatedHeading : taskHeading;
+  const popoverSummary = associated.length > 0 ? countLabel : taskSummary;
+
+  let label: string;
+  let stageSummary: string;
+  if (associated.length === 0) {
+    label = `${taskHeading} · ${taskSummary}`;
+    stageSummary = `${taskHeading} · ${soonestRow?.task.summary ?? taskSummary}`;
+  } else if (rows.length === 0) {
+    const first = associated[0]!;
+    const firstTitle = first.title.trim() || t('schedules.source', 'Scheduled task');
+    const firstAttention = describeAttentionState(first);
+    if (associated.length === 1) {
+      const statusOrUpcoming =
+        firstAttention?.label ??
+        (first.nextRunAt !== undefined && Number.isFinite(first.nextRunAt)
+          ? formatUpcoming(first.nextRunAt, first.timeZone, nowMs, i18n.language)
+          : undefined);
+      stageSummary = `${firstTitle}${statusOrUpcoming ? ` · ${statusOrUpcoming}` : ''}`;
+      label = `${associatedHeading} · ${firstTitle}`;
+    } else {
+      const soonestLabel =
+        soonestAssociated?.nextRunAt !== undefined
+          ? formatUpcoming(
+              soonestAssociated.nextRunAt,
+              soonestAssociated.timeZone,
+              nowMs,
+              i18n.language
+            )
+          : firstAttention?.label;
+      stageSummary = `${countLabel}${soonestLabel ? ` · ${soonestLabel}` : ''}`;
+      label = `${associatedHeading} · ${countLabel}`;
+    }
+  } else {
+    const rowIsSoonest =
+      soonestRow?.fireMs !== undefined &&
+      (soonestAssociated?.nextRunAt === undefined ||
+        soonestRow.fireMs <= soonestAssociated.nextRunAt);
+    let soonestDetail: string | undefined;
+    if (rowIsSoonest) {
+      soonestDetail =
+        soonestRow.task.summary ?? formatCompactCountdown(soonestRow.fireMs! - nowMs, t);
+    } else if (soonestAssociated?.nextRunAt !== undefined) {
+      const title = soonestAssociated.title.trim() || t('schedules.source', 'Scheduled task');
+      soonestDetail = `${title} · ${formatUpcoming(soonestAssociated.nextRunAt, soonestAssociated.timeZone, nowMs, i18n.language)}`;
+    } else {
+      soonestDetail = describeAttentionState(associated[0]!)?.label ?? soonestRow?.task.summary;
+    }
+    stageSummary = `${countLabel}${soonestDetail ? ` · ${soonestDetail}` : ''}`;
+    label = `${associatedHeading} · ${countLabel}`;
+  }
 
   if (itemMode.mode === 'cluster') {
-    return (
-      <ClusterChip
-        icon={AlarmClock}
-        label={label}
-        value={countdown}
-        onPromote={itemMode.onPromote}
-      />
-    );
+    return <ClusterChip icon={Icon} label={label} value={value} onPromote={itemMode.onPromote} />;
   }
+
+  const schedulePanelProps = stylex.props(styles.schedulePanel);
+  const associatedListProps = stylex.props(styles.associatedScheduleList);
 
   return (
     <StageChip
-      icon={AlarmClock}
+      icon={Icon}
       label={label}
-      value={countdown}
-      summary={`${heading} · ${soonest?.task.summary ?? summary}`}
+      value={value}
+      summary={stageSummary}
       detail={{
         kind: 'popover',
         ariaLabel: heading,
-        content: (
-          <div {...stylex.props(styles.schedulePanel)}>
-            <div
-              className={cn(stylex.props(styles.scheduleHeaderRow).className, INFO_BAR_TEXT_CLASS)}
-            >
-              <AlarmClock {...stylex.props(styles.scheduleGlyph)} aria-hidden="true" />
+        content: (close) => (
+          <div
+            {...schedulePanelProps}
+            className={cn(schedulePanelProps.className, INFO_BAR_TEXT_CLASS)}
+          >
+            <div {...stylex.props(styles.scheduleHeaderRow)}>
+              <Icon {...stylex.props(styles.scheduleGlyph)} aria-hidden="true" />
               <span {...stylex.props(styles.scheduleTitle)}>{heading}</span>
-              <span {...stylex.props(styles.scheduleSummary)}>· {summary}</span>
+              <span {...stylex.props(styles.scheduleSummary)}>· {popoverSummary}</span>
             </div>
-            <ScheduledTaskList rows={rows} nowMs={nowMs} />
+            {associated.length > 0 ? (
+              <div
+                {...associatedListProps}
+                className={cn(associatedListProps.className, 'scrollbar-pro')}
+              >
+                {associated.map((item) => {
+                  const itemTitle = item.title.trim() || t('schedules.source', 'Scheduled task');
+                  const triggerText = describeTrigger(
+                    item.trigger,
+                    t,
+                    i18n.language,
+                    item.timeZone
+                  );
+                  const attentionState = describeAttentionState(item);
+                  const showUpcoming =
+                    item.trigger.kind !== 'once' &&
+                    (!item.queueState || item.queueState === 'retrying') &&
+                    item.nextRunAt !== undefined &&
+                    Number.isFinite(item.nextRunAt);
+                  const upcomingText = showUpcoming
+                    ? t('schedules.status.runsAt', 'Runs {{time}}', {
+                        time: formatUpcoming(item.nextRunAt!, item.timeZone, nowMs, i18n.language),
+                      })
+                    : undefined;
+                  const rowInner = (
+                    <>
+                      <div {...stylex.props(styles.associatedScheduleBody)}>
+                        <span {...stylex.props(styles.associatedScheduleTitle)}>{itemTitle}</span>
+                        <div {...stylex.props(styles.associatedScheduleMeta)}>
+                          <span>{triggerText}</span>
+                          {upcomingText ? <span>· {upcomingText}</span> : null}
+                        </div>
+                        {attentionState ? (
+                          <div
+                            {...stylex.props(
+                              styles.associatedScheduleStatus,
+                              attentionState.tone === 'attention' && styles.textWarning
+                            )}
+                          >
+                            {attentionState.label}
+                            {attentionState.detail ? ` · ${attentionState.detail}` : ''}
+                          </div>
+                        ) : null}
+                      </div>
+                      {item.onOpen ? (
+                        <ArrowUpRight
+                          {...stylex.props(styles.associatedScheduleOpenGlyph)}
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                    </>
+                  );
+
+                  if (item.onOpen) {
+                    const open = item.onOpen;
+                    return (
+                      <button
+                        key={item.scheduleId}
+                        type="button"
+                        aria-label={itemTitle}
+                        onClick={() => {
+                          close();
+                          open();
+                        }}
+                        {...stylex.props(
+                          styles.associatedScheduleRow,
+                          styles.associatedScheduleButton
+                        )}
+                      >
+                        {rowInner}
+                      </button>
+                    );
+                  }
+                  return (
+                    <div key={item.scheduleId} {...stylex.props(styles.associatedScheduleRow)}>
+                      {rowInner}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+            {associated.length > 0 && rows.length > 0 ? (
+              <div role="separator" {...stylex.props(styles.scheduleSeparator)} />
+            ) : null}
+            {rows.length > 0 ? <ScheduledTaskList rows={rows} nowMs={nowMs} /> : null}
           </div>
         ),
       }}
@@ -2050,15 +2303,21 @@ export function PrCiPill({
 
 /** Stable identity signature for the schedule set (drives recency focus). */
 export function useScheduledTaskSignature(
-  tasks: readonly PendingScheduledTask[] | undefined
+  tasks: readonly PendingScheduledTask[] | undefined,
+  associatedSchedules?: readonly SessionAssociatedSchedule[]
 ): string | null {
   return useMemo(() => {
-    if (!tasks || tasks.length === 0) return null;
-    return tasks
-      .map((task) => task.id)
-      .sort()
-      .join(',');
-  }, [tasks]);
+    const parts: string[] = [];
+    if (tasks && tasks.length > 0) {
+      parts.push(...tasks.map((task) => `task:${task.id}`).sort());
+    }
+    if (associatedSchedules && associatedSchedules.length > 0) {
+      parts.push(
+        ...associatedSchedules.map((schedule) => `schedule:${schedule.scheduleId}`).sort()
+      );
+    }
+    return parts.length > 0 ? parts.join(',') : null;
+  }, [associatedSchedules, tasks]);
 }
 
 const themeStyles = stylex.create({
