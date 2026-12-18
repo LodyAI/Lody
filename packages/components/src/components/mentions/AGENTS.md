@@ -148,9 +148,9 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
 
 ## [Slash Command Hub](../../../../../.agents/docs/ui-mentions.md#desktop-slash-command-hub)
 
-- Unread `What's New` (`WHATS_NEW_CURRENT_BATCH`) pins at index `0` but must never be
-  the default highlighted item; viewing or dismissing records the batch ID in
-  `localStorage` and unpins it.
+- `What's New` is gated by `SLASH_HUB_WHATS_NEW_ENABLED` (currently hidden). When
+  enabled, unread `WHATS_NEW_CURRENT_BATCH` pins at index `0` without taking default
+  highlight, and viewing or dismissing records its batch ID and unpins it.
 - On `surface: 'session'`, `cat:role` stays below core config controls and frequent
   session actions; active session status is evaluated fresh via `getStatusGroup()` on open.
 - Option labels keep `fontWeight: 400` and semantic `@lody/ui` tokens; readable

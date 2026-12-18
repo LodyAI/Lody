@@ -2,6 +2,7 @@ import { hasBlockingOverlay, MODAL_ANCESTOR_SELECTOR } from './blocking-overlay'
 import { isPreviewFocusCaptured } from './commands/preview-focus-capture';
 import { isImeComposingNativeKeyboardEvent } from './ime';
 import { COMPOSER_FOCUS_SELECTOR } from './menu-focus';
+import { SLASH_HUB_WHATS_NEW_ENABLED } from './slash-hub-whats-new';
 
 export type SlashTriggerChar = '/' | '、';
 
@@ -36,9 +37,13 @@ export type SlashTriggerMatch = {
 };
 
 const INLINE_SCOPE_ALIAS_MAP: Readonly<Record<string, SlashHubScope>> = {
-  new: 'whats-new',
-  whatsnew: 'whats-new',
-  'whats-new': 'whats-new',
+  ...(SLASH_HUB_WHATS_NEW_ENABLED
+    ? {
+        new: 'whats-new',
+        whatsnew: 'whats-new',
+        'whats-new': 'whats-new',
+      }
+    : {}),
   role: 'role',
   roles: 'role',
   agent: 'agent',

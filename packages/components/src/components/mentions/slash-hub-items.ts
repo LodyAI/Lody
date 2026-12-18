@@ -34,6 +34,7 @@ import {
 } from '@/lib/sidebar-status-group';
 import type { SlashHubScope } from '@/lib/slash-hub-trigger';
 import {
+  SLASH_HUB_WHATS_NEW_ENABLED,
   WHATS_NEW_CURRENT_BATCH,
   type SlashHubWhatsNewEntry,
 } from '@/lib/slash-hub-whats-new';
@@ -719,20 +720,25 @@ export function buildSlashHubRootItems({
 }): SlashHubMenuItem[] {
   const items: SlashHubMenuItem[] = [];
 
-  const whatsNewItem: SlashHubMenuItem = {
-    id: 'cat:whats-new',
-    kind: 'scope',
-    label: t('slashHub.root.whatsNew', "What's New"),
-    searchToken: 'whats-new',
-    keywords: 'new changelog updates features',
-    description: t('slashHub.root.whatsNewDesc', 'Slash config hub, live quota & machine metrics'),
-    icon: 'sparkle',
-    targetScope: 'whats-new',
-    unreadDot: whatsNewUnread,
-    dismissibleWhatsNew: whatsNewUnread,
-  };
+  const whatsNewItem: SlashHubMenuItem | null = SLASH_HUB_WHATS_NEW_ENABLED
+    ? {
+        id: 'cat:whats-new',
+        kind: 'scope',
+        label: t('slashHub.root.whatsNew', "What's New"),
+        searchToken: 'whats-new',
+        keywords: 'new changelog updates features',
+        description: t(
+          'slashHub.root.whatsNewDesc',
+          'Slash config hub, live quota & machine metrics'
+        ),
+        icon: 'sparkle',
+        targetScope: 'whats-new',
+        unreadDot: whatsNewUnread,
+        dismissibleWhatsNew: whatsNewUnread,
+      }
+    : null;
 
-  if (whatsNewUnread) {
+  if (whatsNewItem && whatsNewUnread) {
     items.push(whatsNewItem);
   }
 
@@ -1066,7 +1072,7 @@ export function buildSlashHubRootItems({
     });
   }
 
-  if (!whatsNewUnread) {
+  if (whatsNewItem && !whatsNewUnread) {
     items.push(whatsNewItem);
   }
 
@@ -1094,7 +1100,7 @@ export function resolveSlashHubView({
 }): SlashHubViewResult {
   const term = normalizeSlashSearchTerm(query);
 
-  if (scope === 'whats-new') {
+  if (SLASH_HUB_WHATS_NEW_ENABLED && scope === 'whats-new') {
     const rawItems: SlashHubMenuItem[] = WHATS_NEW_CURRENT_BATCH.entries.map((entry) => ({
       id: `whats-new:${entry.id}`,
       kind: 'whats-new-entry',

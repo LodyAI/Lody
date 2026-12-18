@@ -65,7 +65,11 @@ import {
   type SlashHubScope,
   type SlashTriggerMatch,
 } from '@/lib/slash-hub-trigger';
-import { isWhatsNewUnread, markWhatsNewSeen } from '@/lib/slash-hub-whats-new';
+import {
+  isWhatsNewUnread,
+  markWhatsNewSeen,
+  SLASH_HUB_WHATS_NEW_ENABLED,
+} from '@/lib/slash-hub-whats-new';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
 import {
@@ -709,7 +713,9 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const [activeScope, setActiveScope] = React.useState<SlashHubScope | null>(null);
   const [dismissedTriggerKey, setDismissedTriggerKey] = React.useState<string | null>(null);
   const [openedViaShortcut, setOpenedViaShortcut] = React.useState(false);
-  const [whatsNewUnread, setWhatsNewUnread] = React.useState(() => isWhatsNewUnread());
+  const [whatsNewUnread, setWhatsNewUnread] = React.useState(
+    () => SLASH_HUB_WHATS_NEW_ENABLED && isWhatsNewUnread()
+  );
 
   const lastConfigUndoRef = React.useRef<{
     restore: () => void;

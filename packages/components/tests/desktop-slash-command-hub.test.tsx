@@ -709,7 +709,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
     });
   };
 
-  it('pins unread What’s New at top without default-highlighting it, and unpins after viewing or dismissing', async () => {
+  it('hides What’s New from root items, search, and inline scopes while highlighting the first normal item', async () => {
     const controller = createNewChatController();
     await act(async () => {
       root.render(withTestI18n(createElement(Harness, { initialValue: '/', controller }), testI18n));
@@ -718,52 +718,24 @@ describe('DesktopSlashCommandHub component behavior', () => {
     const hub = getHub();
     expect(hub).not.toBeNull();
     const firstRow = hub?.querySelector('[data-slash-index="0"]');
-    const secondRow = hub?.querySelector('[data-slash-index="1"]');
-    expect(firstRow?.getAttribute('data-slash-item-id')).toBe('cat:whats-new');
-    expect(firstRow?.hasAttribute('data-highlighted')).toBe(false);
-    expect(secondRow?.getAttribute('data-slash-item-id')).toBe('cat:role');
-    expect(secondRow?.hasAttribute('data-highlighted')).toBe(true);
-    expect(hub?.querySelector('[data-testid="whats-new-unread-dot"]')).not.toBeNull();
+    expect(firstRow?.getAttribute('data-slash-item-id')).toBe('cat:role');
+    expect(firstRow?.hasAttribute('data-highlighted')).toBe(true);
+    expect(hub?.querySelector('[data-slash-item-id="cat:whats-new"]')).toBeNull();
+    expect(hub?.querySelector('[data-testid="whats-new-unread-dot"]')).toBeNull();
 
-    await dispatchKey('ArrowUp');
-    expect(getHub()?.querySelector('[data-slash-index="0"]')?.hasAttribute('data-highlighted')).toBe(
-      true
-    );
-
-    await dispatchKey('Enter');
-    expect(getHub()?.getAttribute('data-slash-scope')).toBe('whats-new');
-    expect(getHub()?.querySelector('[data-testid="slash-hub-sub-header"]')?.textContent).toContain(
-      WHATS_NEW_CURRENT_BATCH.publishedDate
-    );
-    expect(isWhatsNewUnread()).toBe(false);
-    expect(readSeenWhatsNewBatchIds()).toContain(WHATS_NEW_CURRENT_BATCH.id);
-
-    await dispatchKey('ArrowLeft');
-    expect(getHub()?.getAttribute('data-slash-scope')).toBe('root');
+    expect(detectSlashHubTrigger('/whats-new ', 11)).toBeNull();
+    expect(detectSlashHubTrigger('/new ', 5)).toBeNull();
     expect(
-      getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')
-    ).toBe('cat:role');
-    expect(getHub()?.querySelector('[data-testid="whats-new-unread-dot"]')).toBeNull();
-
-    window.localStorage.clear();
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, { key: 'dismiss-check', initialValue: '/', controller }),
-          testI18n
-        )
-      );
-    });
-    expect(
-      getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')
-    ).toBe('cat:whats-new');
-    await act(async () => {
-      getHub()?.querySelector<HTMLButtonElement>('[data-testid="whats-new-dismiss"]')?.click();
-    });
-    expect(isWhatsNewUnread()).toBe(false);
-    expect(
-      getHub()?.querySelector('[data-slash-index="0"]')?.getAttribute('data-slash-item-id')
-    ).toBe('cat:role');
+      resolveSlashHubView({
+        scope: null,
+        query: 'whats',
+        controller,
+        availableCommands: [],
+        hasBodyText: false,
+        whatsNewUnread: true,
+        t: testI18n.t,
+      }).items.some((i) => i.id === 'cat:whats-new')
+    ).toBe(false);
   });
 
   it('activates composer and opens Slash Hub on global /, while strictly yielding to inputs, editors, modals, and disabled hubs', async () => {

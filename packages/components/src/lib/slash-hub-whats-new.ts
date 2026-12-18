@@ -1,5 +1,7 @@
 import type { SlashHubScope } from './slash-hub-trigger';
 
+export const SLASH_HUB_WHATS_NEW_ENABLED: boolean = false;
+
 export const WHATS_NEW_STORAGE_KEY = 'lody:slash-hub:whats-new-seen-version';
 
 export type SlashHubWhatsNewEntry = {
