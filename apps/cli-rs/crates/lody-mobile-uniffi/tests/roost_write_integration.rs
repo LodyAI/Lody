@@ -1951,7 +1951,7 @@ async fn roost_write_gates_fail_closed_with_exact_reasons_and_zero_writes() {
         .expect_err("non-roost controlTurn under UpgradeRequired");
     assert_eq!(loro_ctl_err.message, "e2ee_upgrade_required");
 
-    let missing_send_err = runtime
+    let missing_send = runtime
         .runtime_call(
             Some(&ws),
             "sendTurn",
@@ -1962,9 +1962,10 @@ async fn roost_write_gates_fail_closed_with_exact_reasons_and_zero_writes() {
             }),
         )
         .await
-        .expect_err("missing upgrade sendTurn must fail with e2ee_upgrade_required");
-    assert_eq!(missing_send_err.kind, PortErrorKind::Forbidden);
-    assert_eq!(missing_send_err.message, "e2ee_upgrade_required");
+        .expect("missing upgrade sendTurn must return structured NotSent via pre-gate");
+    assert_eq!(missing_send["state"], "not_sent");
+    assert_eq!(missing_send["reason"], "e2ee_upgrade_required");
+    assert_eq!(missing_send["id"], "u-missing");
 
     // Zero writes landed in Roost stream and `mq` remained untouched.
     assert!(read_all_roost_turns_json(&ns, &ws, &sid).await.is_empty());

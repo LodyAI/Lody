@@ -754,6 +754,33 @@ async fn delete_workspace_flock_item(
     }))
 }
 
+async fn reject_legacy_session_write_if_roost(
+    ns: &Namespace,
+    sid: &SessionId,
+    read_mode: ReadMode,
+) -> PortResult<()> {
+    let doc_id = session_doc_id(sid);
+    if let Ok(meta_snap) = ns.meta().read(read_mode).await
+        && let Some(rec) = meta_snap.docs.get(&doc_id)
+        && !rec.deleted
+        && rec
+            .meta
+            .get("historyBackend")
+            .and_then(|v| {
+                serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(v.clone())).ok()
+            })
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .as_deref()
+            == Some("roost")
+    {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "use unified runtime_call",
+        ));
+    }
+    Ok(())
+}
+
 async fn execute_session(
     runtime: &LodyClientRuntime,
     action: &str,
@@ -763,6 +790,7 @@ async fn execute_session(
     payload: Value,
 ) -> PortResult<ClientReply> {
     let ns = runtime.open_namespace(&workspace_id).await?;
+    let meta_read_mode = crate::rpc::read_mode(runtime);
     match action {
         "list" => {
             let (_ws, _ns, coord) = runtime.ensure_s1_workspace(&workspace_id).await?;
@@ -775,6 +803,16 @@ async fn execute_session(
         }
         "create" => {
             let sid = require_session_id(session_id, &payload)?;
+            if payload
+                .get("historyBackend")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim() == "roost")
+            {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "use unified runtime_call",
+                ));
+            }
             session_queue::create_session(runtime, &workspace_id, &ns, &sid, &payload).await
         }
         "get" | "read_meta" => {
@@ -827,6 +865,7 @@ async fn execute_session(
         }
         "send_message" | "enqueue_message" | "queue" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             session_queue::send_session_message(
                 runtime,
                 &workspace_id,
@@ -839,6 +878,7 @@ async fn execute_session(
         }
         "promote_queued_message" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let doc = session_doc(&ns, &sid);
             let Some((head, doc_tx_id)) = promote_session_mq_head(&doc).await? else {
                 return json_reply(json!({
@@ -856,6 +896,7 @@ async fn execute_session(
         }
         "set_queue_paused" | "pause_queue" | "resume_queue" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let paused = match action {
                 "pause_queue" => true,
                 "resume_queue" => false,
@@ -889,6 +930,7 @@ async fn execute_session(
         }
         "steer" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let text =
                 require_str(&payload, "prompt").or_else(|_| require_str(&payload, "text"))?;
             let steer_turn_id = optional_str(&payload, "userTurnId")
@@ -934,6 +976,7 @@ async fn execute_session(
         }
         "cancel" | "stop" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let request_id = optional_str(&payload, "requestId").unwrap_or("cancel-req");
             let pause_inbox = payload
                 .get("pauseInbox")
@@ -1007,6 +1050,7 @@ async fn execute_session(
         }
         "resolve_permission" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let request_id = require_str(&payload, "requestId")?;
             let cancelled = payload
                 .get("cancelled")
@@ -1030,78 +1074,14 @@ async fn execute_session(
             let target_assistant_id = optional_str(&payload, "assistantId")
                 .or_else(|| turn_id.as_ref().map(|t| t.0.as_str()));
             let doc = session_doc(&ns, &sid);
-            let tx_id = match resolve_permission_in_session_doc_cas(
+            let tx_id = resolve_permission_in_session_doc_cas(
                 &doc,
                 &sid,
                 request_id,
                 target_assistant_id,
                 &outcome_val,
             )
-            .await
-            {
-                Ok(tx) => tx,
-                Err(err)
-                    if err.kind == PortErrorKind::NotFound
-                        && optional_str(&payload, "writerSeedB64").is_some()
-                        && optional_str(&payload, "ownerHex").is_some()
-                        && target_assistant_id.is_some() =>
-                {
-                    let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
-                    let owner_hex = require_str(&payload, "ownerHex")?;
-                    let assistant_id = target_assistant_id.unwrap_or_default();
-                    let envelope = json!({
-                        "lodyHistory": {
-                            "version": "1",
-                            "kind": "permission_response",
-                            "businessId": request_id,
-                            "segmentId": format!("response:{owner_hex}"),
-                        },
-                        "content": {
-                            "assistantBusinessId": assistant_id,
-                            "outcome": outcome_val,
-                        },
-                    });
-                    let roost = ns.roost(session_roost_id(&workspace_id, &sid));
-                    let create_res = roost
-                        .write_batch(
-                            vec![RoostBatchWrite::Create {
-                                parents: Vec::new(),
-                                content_json: serde_json::to_string(&envelope).map_err(|e| {
-                                    PortError::new(PortErrorKind::InvalidInput, e.to_string())
-                                })?,
-                            }],
-                            RoostWriteBatchOpts {
-                                writer_seed_b64: writer_seed_b64.clone(),
-                                ..RoostWriteBatchOpts::default()
-                            },
-                        )
-                        .await
-                        .map_err(crate::error::map_client_err)?;
-                    // The machine reads only sealed responses, and `seq` names the
-                    // create's own update, so the seal is the next one.
-                    let created = create_res.updates.first().ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            "roost permission write returned no turn",
-                        )
-                    })?;
-                    roost
-                        .write_batch(
-                            vec![RoostBatchWrite::Seal {
-                                turn_id_hex: created.turn_id_hex.clone(),
-                                expected_next_seq: created.seq.saturating_add(1),
-                            }],
-                            RoostWriteBatchOpts {
-                                writer_seed_b64,
-                                ..RoostWriteBatchOpts::default()
-                            },
-                        )
-                        .await
-                        .map_err(crate::error::map_client_err)?;
-                    create_res.tx_id
-                }
-                Err(err) => return Err(err),
-            };
+            .await?;
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
@@ -1113,6 +1093,7 @@ async fn execute_session(
         }
         "rename" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let title = require_str(&payload, "title")?;
             let doc_id = session_doc_id(&sid);
             let ack = ns
@@ -1141,6 +1122,7 @@ async fn execute_session(
         }
         "archive" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let archived = payload
                 .get("archived")
                 .and_then(Value::as_bool)
@@ -1177,6 +1159,7 @@ async fn execute_session(
         }
         "delete" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let doc_id = session_doc_id(&sid);
             let ack = ns
                 .meta()
@@ -1210,6 +1193,7 @@ async fn execute_session(
         }
         "set_presence" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let key = require_str(&payload, "key")?;
             let value = match payload.get("value") {
                 Some(Value::Null) | None => None,
@@ -1237,6 +1221,7 @@ async fn execute_session(
         }
         "publish_share" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let port = runtime
                 .control_backend()
                 .session_sharing()
@@ -1265,6 +1250,7 @@ async fn execute_session(
         }
         "associate_pr" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(&ns, &sid, meta_read_mode).await?;
             let port = runtime
                 .control_backend()
                 .scm()

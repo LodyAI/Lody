@@ -17,6 +17,7 @@ use loro_repo_client::loro_repo_types::{RoomKey, WireValue};
 use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
+use super::roost_access::pregate_workspace_write;
 use super::{best_effort_feature_rpc, now_epoch_ms, read_mode, resolve_s1_ctx};
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{CatalogMutationOps, map_to_flock_rows, scan_flock_room_all};
@@ -302,11 +303,11 @@ pub(super) async fn handle_schedule_command(
 ) -> PortResult<Value> {
     let p: ScheduleCommandParams = decode_params("scheduleCommand", params)?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    pregate_workspace_write(runtime, &ws).await?;
     let invalid = || PortError::new(PortErrorKind::InvalidInput, "schedule_invalid");
     if !is_schedule_identifier(&p.schedule_id) || !is_schedule_identifier(&p.request_id) {
         return Err(invalid());
     }
-    super::require_writable(runtime, &ws)?;
     let actor = super::require_user_id(runtime, None).await?;
     let run = match p.action {
         ScheduleCommandAction::Delete => false,
@@ -576,11 +577,9 @@ pub(super) async fn handle_machine_settings(
                     "invalid_params: machine name must not be empty",
                 ));
             }
-            let (ws, ns, coord) = resolve_s1_ctx(
-                runtime,
-                Some(effective_workspace.unwrap_or(WorkspaceId(workspace_id))),
-            )
-            .await?;
+            let ws_for_gate = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            pregate_workspace_write(runtime, &ws_for_gate).await?;
+            let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_for_gate)).await?;
             let room = format!("machine-{machine_id}");
             ns.meta()
                 .batch(
@@ -601,11 +600,9 @@ pub(super) async fn handle_machine_settings(
             machine_id,
             ..
         } => {
-            let (ws, ns, coord) = resolve_s1_ctx(
-                runtime,
-                Some(effective_workspace.unwrap_or(WorkspaceId(workspace_id))),
-            )
-            .await?;
+            let ws_for_gate = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            pregate_workspace_write(runtime, &ws_for_gate).await?;
+            let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_for_gate)).await?;
             let room = format!("machine-{machine_id}");
             ns.meta()
                 .batch(vec![flock_put(&["e", &room], &Value::Bool(false))?], None)
@@ -713,7 +710,7 @@ pub(super) async fn handle_project_settings(
             config,
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            super::require_writable(runtime, &ws)?;
+            pregate_workspace_write(runtime, &ws).await?;
             let phase = if phase == "cleanup" {
                 "cleanup"
             } else {
@@ -800,7 +797,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws_target = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            super::require_writable(runtime, &ws_target)?;
+            pregate_workspace_write(runtime, &ws_target).await?;
             let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_target)).await?;
             let wf_id = workspace_flock_id(&ws);
             let key_id = project_mcp_key_json(
@@ -837,6 +834,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            pregate_workspace_write(runtime, &ws).await?;
             let ns = runtime.open_namespace(&ws).await?;
             ns.flock(machine_flock_id(&ws, &MachineId(machine_id)))
                 .batch(
@@ -859,6 +857,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            pregate_workspace_write(runtime, &ws).await?;
             let raw = project_history_request(
                 runtime,
                 &ws,
@@ -886,6 +885,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            pregate_workspace_write(runtime, &ws).await?;
             let raw = project_history_request(
                 runtime,
                 &ws,
@@ -921,6 +921,7 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
+            pregate_workspace_write(runtime, &ws).await?;
             let raw = project_history_request(
                 runtime,
                 &ws,
@@ -954,11 +955,11 @@ pub(super) async fn handle_remote_settings(
     params: Value,
 ) -> PortResult<Value> {
     let p: RemoteSettingsParams = decode_params("remoteSettings", params)?;
-    let (ws, ns, coord) = resolve_s1_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    if p.edit.is_some() {
+        pregate_workspace_write(runtime, &ws_for_gate).await?;
+    }
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_for_gate)).await?;
 
     if let Some(edit) = p.edit {
         let trimmed_name = edit.name.trim();
@@ -1090,11 +1091,9 @@ pub(super) async fn handle_status_view_command(
     params: Value,
 ) -> PortResult<Value> {
     let p: StatusViewCommandParams = decode_params("statusViewCommand", params)?;
-    let (ws, _ns, coord) = resolve_s1_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    pregate_workspace_write(runtime, &ws_for_gate).await?;
+    let (ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws_for_gate)).await?;
     drop(runtime.enforce_workspace_gate(&ws).await?);
 
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;

@@ -2493,31 +2493,42 @@ fn round2_strict_pull_concurrent_sibling_and_production_e2ee_gates() {
         ),
     ] {
         e2ee_gate.set_encrypted(&ws_g, state);
-        let edit_send: EditSessionResult = serde_json::from_value(
-            rt_gate
-                .runtime_call(
-                    Some(&ws_g),
-                    "editSession",
-                    json!({
-                        "action": "send",
-                        "sessionId": sid_g.0,
-                        "expectedUserTurnId": "u1",
-                        "userId": "user-1",
-                        "text": "edited",
-                    }),
-                )
-                .await
-                .expect(
-                    "editSession(send) must return structured NotSent under production E2EE gate",
-                ),
-        )
-        .expect("decode edit_send");
-        assert_eq!(
-            edit_send,
-            EditSessionResult::NotSent {
-                reason: expected_reason.to_string()
-            }
-        );
+        for (action_label, edit_params) in [
+            (
+                "send",
+                json!({
+                    "action": "send",
+                    "sessionId": sid_g.0,
+                    "expectedUserTurnId": "u1",
+                    "userId": "user-1",
+                    "text": "edited",
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "action": "read",
+                    "sessionId": sid_g.0,
+                    "expectedUserTurnId": "u1",
+                    "userId": "user-1",
+                }),
+            ),
+        ] {
+            let edit_res: EditSessionResult = serde_json::from_value(
+                rt_gate
+                    .runtime_call(Some(&ws_g), "editSession", edit_params)
+                    .await
+                    .expect("editSession must return structured NotSent under production E2EE gate"),
+            )
+            .expect("decode editSession");
+            assert_eq!(
+                edit_res,
+                EditSessionResult::NotSent {
+                    reason: expected_reason.to_string()
+                },
+                "editSession({action_label})"
+            );
+        }
 
         let inspect_err = rt_gate
             .runtime_call(
@@ -2538,15 +2549,6 @@ fn round2_strict_pull_concurrent_sibling_and_production_e2ee_gates() {
         assert_eq!(inspect_err.message, expected_reason);
 
         for (method, params) in [
-            (
-                "editSession",
-                json!({
-                    "action": "read",
-                    "sessionId": sid_g.0,
-                    "expectedUserTurnId": "u1",
-                    "userId": "user-1",
-                }),
-            ),
             (
                 "respondPermission",
                 json!({ "sessionId": sid_g.0, "requestId": "r1", "optionId": "allow" }),

@@ -30,10 +30,15 @@ use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, Wor
 use loro_repo_client::ReadMode;
 use serde_json::{Value, json};
 
+use super::roost_access::{
+    check_workspace_e2ee_read_pregate, is_roost_session, pregate_workspace_write,
+    read_full_roost_history,
+};
+use super::roost_ops::map_roost_read_error;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, load_session_meta_fields_cas,
-    read_machine_acp_capability, read_mode, read_session_doc_root, require_writable,
-    resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history, validate_non_empty_session_id,
+    read_machine_acp_capability, read_mode, read_session_doc_root, resolve_s1_ctx, resolve_s2_ctx,
+    validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -622,6 +627,9 @@ pub(super) async fn handle_prompt_shortcuts(
             effective_workspace.unwrap_or_else(|| WorkspaceId(workspace_id.clone()))
         }
     };
+    if matches!(p, PromptShortcutsParams::Save { .. }) {
+        pregate_workspace_write(runtime, &ws).await?;
+    }
     let ns = runtime.open_namespace(&ws).await?;
 
     match p {
@@ -663,7 +671,6 @@ pub(super) async fn handle_prompt_shortcuts(
             body_doc_id,
             ..
         } => {
-            require_writable(runtime, &ws)?;
             let user_id = super::require_user_id(runtime, Some(&user_id)).await?;
             save_prompt_shortcut(runtime, &ns, &ws, &user_id, base, *value, &body_doc_id).await
         }
@@ -815,27 +822,48 @@ pub(super) async fn handle_conversation_markdown(
     params: Value,
 ) -> PortResult<Value> {
     let p: ConversationMarkdownParams = decode_params("conversationMarkdown", params)?;
-    let (ws, ns, coord) = resolve_s2_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
+    let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
     let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let doc = session_doc(&ns, &sid);
-    let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-    let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
-
-    let mut sliced = Vec::new();
-    for entry in history {
-        let eid = entry.get("id").and_then(Value::as_str);
-        sliced.push(entry.clone());
-        if let Some(ref target) = p.through_message_id
-            && eid == Some(target.as_str())
-        {
-            break;
+    let mode = read_mode(runtime);
+    let mut history = if is_roost_session(&meta_fields) {
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(&ws),
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if encrypted {
+            coord.ensure_local_owner_hex().await;
         }
+        let local_owner_hex = coord.roost_projection_options().local_owner_hex;
+        match read_full_roost_history(&ns, &ws, &sid, mode, encrypted, local_owner_hex).await {
+            Ok(entries) => entries,
+            Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+        }
+    } else {
+        let doc = session_doc(&ns, &sid);
+        let (_doc_tx, root_val) = read_session_doc_root(&doc, mode).await?;
+        root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    if let Some(ref target) = p.through_message_id {
+        let Some(end_idx) = history
+            .iter()
+            .position(|entry| entry.get("id").and_then(Value::as_str) == Some(target.as_str()))
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "copy_boundary_missing",
+            ));
+        };
+        history.truncate(end_idx.saturating_add(1));
     }
+    let sliced = history;
     if sliced.is_empty() {
         return encode_result("conversationMarkdown", ConversationMarkdownResult::Empty {});
     }
@@ -865,12 +893,20 @@ pub(super) async fn handle_conversation_markdown(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .or_else(|| {
-                content_items.map(|arr| {
-                    arr.iter()
-                        .filter_map(|it| it.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
+                content_items
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| it.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                entry
+                    .pointer("/inputConfig/prompt")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
             })
             .unwrap_or_default();
         let (cleaned, _refs, _err) = present_message_text(&text, None);
@@ -926,16 +962,39 @@ pub(super) async fn handle_conversation_share_messages(
     params: Value,
 ) -> PortResult<Value> {
     let p: ConversationShareMessagesParams = decode_params("conversationShareMessages", params)?;
-    let (ws, ns, coord) = resolve_s2_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
+    let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
     let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let mode = read_mode(runtime);
+    let is_roost = is_roost_session(&meta_fields);
     let doc = session_doc(&ns, &sid);
-    let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-    let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
+    let root_val = match read_session_doc_root(&doc, mode).await {
+        Ok((_, root)) => root,
+        Err(err) if is_roost && err.kind == PortErrorKind::NotFound => Value::Null,
+        Err(err) => return Err(err),
+    };
+    let history = if is_roost {
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(&ws),
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if encrypted {
+            coord.ensure_local_owner_hex().await;
+        }
+        let local_owner_hex = coord.roost_projection_options().local_owner_hex;
+        match read_full_roost_history(&ns, &ws, &sid, mode, encrypted, local_owner_hex).await {
+            Ok(entries) => entries,
+            Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+        }
+    } else {
+        root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
 
     // Inputs still waiting in the queue have not happened in the conversation yet.
     let queued: std::collections::HashSet<&str> = root_val
@@ -1021,7 +1080,16 @@ pub(super) async fn handle_session_sharing(
 ) -> PortResult<Value> {
     let p: SessionSharingParams = decode_params("sessionSharing", params)?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
-    if runtime.is_workspace_e2ee(&ws) {
+    if matches!(
+        p.action,
+        SessionSharingAction::Publish | SessionSharingAction::Revoke
+    ) {
+        pregate_workspace_write(runtime, &ws).await?;
+    }
+    if !matches!(
+        runtime.e2ee_engine().workspace_security_mode(&ws),
+        lody_ports::WorkspaceSecurityMode::Plaintext
+    ) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "e2ee_sharing_disabled",
@@ -1159,11 +1227,19 @@ pub(super) async fn handle_session_sharing(
 }
 
 pub(super) async fn handle_session_automation(
-    _runtime: &LodyClientRuntime,
-    _effective_workspace: Option<WorkspaceId>,
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let _: SessionAutomationParams = decode_params("sessionAutomation", params)?;
+    let p: SessionAutomationParams = decode_params("sessionAutomation", params)?;
+    if matches!(
+        p.command,
+        lody_mobile_projection::SessionAutomationCommand::Configure { .. }
+            | lody_mobile_projection::SessionAutomationCommand::Cancel { .. }
+    ) {
+        let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+        pregate_workspace_write(runtime, &ws).await?;
+    }
     // session/automation-control requires a target-verified operation proof and response key.
     Err(PortError::new(
         PortErrorKind::CapabilityUnavailable,
@@ -1270,11 +1346,9 @@ pub(super) async fn handle_unlink_pull_request(
     params: Value,
 ) -> PortResult<Value> {
     let p: UnlinkPullRequestParams = decode_params("unlinkPullRequest", params)?;
-    let (ws, ns, coord) = resolve_s1_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    pregate_workspace_write(runtime, &ws_for_gate).await?;
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_for_gate)).await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
     let target_url = p.url.trim();
     if target_url.is_empty() {
@@ -2506,45 +2580,49 @@ fn skill_prompt(item: &SkillMention) -> String {
 
 /// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
 /// session's previous selection, the project's default, then servers enabled by
-/// default. A session that already ran without a selection keeps none.
+/// default. A session that already ran a user turn without a selection keeps none (`REQ-CONS-01`).
 pub(super) async fn session_mcp_selection(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     session_meta: &std::collections::BTreeMap<String, Value>,
-    session_root: &Value,
+    mq: &[Value],
+    latest_user_turn: Option<&Value>,
     explicit: Option<Vec<String>>,
 ) -> PortResult<Option<Vec<String>>> {
-    if explicit.is_some() {
-        return Ok(explicit);
-    }
-    let history = session_root["history"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let mq = session_root["mq"].as_array().map_or(&[][..], Vec::as_slice);
-    let persisted = mq
-        .iter()
-        .rev()
-        .map(|item| &item["acpSessionConfig"]["mcpServerIds"])
-        .chain(
-            history
+    let persisted: Option<Vec<String>> = match explicit {
+        Some(ids) => {
+            if ids.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            Some(ids)
+        }
+        None => {
+            let from_session = mq
                 .iter()
                 .rev()
-                .filter(|e| e["role"] == "user")
-                .map(|e| &e["inputConfig"]["mcpServerIds"]),
-        )
-        .find(|ids| ids.is_array())
-        .cloned();
-    let persisted = match persisted {
-        Some(ids) => Some(ids),
-        None if !history.is_empty() || !mq.is_empty() => Some(json!([])),
-        None => None,
+                .map(|item| &item["acpSessionConfig"]["mcpServerIds"])
+                .chain(
+                    latest_user_turn
+                        .into_iter()
+                        .map(|entry| &entry["inputConfig"]["mcpServerIds"]),
+                )
+                .find_map(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                });
+            match from_session {
+                Some(ids) if ids.is_empty() => return Ok(Some(Vec::new())),
+                Some(ids) => Some(ids),
+                None if latest_user_turn.is_some() || !mq.is_empty() => {
+                    return Ok(Some(Vec::new()));
+                }
+                None => None,
+            }
+        }
     };
-    if persisted
-        .as_ref()
-        .is_some_and(|ids| ids.as_array().is_some_and(Vec::is_empty))
-    {
-        return Ok(Some(Vec::new()));
-    }
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let catalog =
@@ -2567,14 +2645,8 @@ pub(super) async fn session_mcp_selection(
         }
         _ => None,
     };
-    let selected: Vec<String> = match (&persisted, &project_key) {
-        (Some(ids), _) => ids
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect(),
+    let selected: Vec<String> = match (persisted, &project_key) {
+        (Some(ids), _) => ids,
         (None, Some(key)) if catalog.project_defaults.contains_key(key) => {
             catalog.project_defaults[key].clone()
         }

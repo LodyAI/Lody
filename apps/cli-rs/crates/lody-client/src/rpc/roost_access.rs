@@ -579,7 +579,6 @@ pub(crate) async fn check_workspace_e2ee_write_pregate(
 
 /// Unified workspace write pre-gate (`REQ-WRITE-24`): checks E2EE custody write readiness first,
 /// then per-workspace `require_writable(runtime, ws)` (`read_only_offline` / `ReadOnlyRole`).
-#[allow(dead_code)]
 pub(crate) async fn pregate_workspace_write(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -799,9 +798,8 @@ pub(crate) async fn read_roost_ui_window(
 }
 
 /// Helper for `editSession` (`REQ-CONS-06`): reads a tail slice covering at least the latest
-/// visible `role == "user"` turn and its immediately preceding turn (if one exists), expanding
-/// backward on demand without pulling the entire stream.
-#[allow(clippy::too_many_arguments, dead_code)]
+/// visible `role == "user"` turn and its immediately preceding user/assistant turn (if one
+/// exists), expanding backward on demand without pulling the entire stream.
 pub(crate) async fn read_roost_tail_for_edit(
     ns: &Namespace,
     ws: &WorkspaceId,
@@ -842,7 +840,17 @@ pub(crate) async fn read_roost_tail_for_edit(
         let latest_user_pos = entries
             .iter()
             .rposition(|e| e.get("role").and_then(Value::as_str) == Some("user"));
-        if latest_user_pos.is_some_and(|pos| pos > 0) {
+        let has_preceding_turn = latest_user_pos.is_some_and(|pos| {
+            entries.get(..pos).is_some_and(|prefix| {
+                prefix.iter().any(|e| {
+                    matches!(
+                        e.get("role").and_then(Value::as_str),
+                        Some("user" | "assistant")
+                    )
+                })
+            })
+        });
+        if has_preceding_turn {
             return Ok(page);
         }
         target = target.saturating_mul(2).min(128);
@@ -956,7 +964,6 @@ pub(crate) async fn find_latest_roost_user_turn(
 /// API 3: Finds one specific logical `business_id` across the ENTIRE Roost stream (no depth
 /// truncation) and applies all `lody_mc_st_v1` state patches + `lody_mc_perm_v1` permission
 /// overlays so patch-written fields like `finished`/`acpTurnId` are always visible (`REQ-CONS-04`).
-#[allow(dead_code)]
 pub(crate) async fn find_roost_turn_by_id(
     ns: &Namespace,
     ws: &WorkspaceId,
@@ -1029,7 +1036,6 @@ pub(crate) async fn find_roost_turn_by_id(
     }))
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct BillableCountCacheKey {
     workspace_id: String,
@@ -1040,16 +1046,13 @@ struct BillableCountCacheKey {
     suppressed_digest: [u8; 32],
 }
 
-#[allow(dead_code)]
 const MAX_BILLABLE_COUNT_CACHE_ENTRIES: usize = 256;
 
-#[allow(dead_code)]
 fn billable_count_cache() -> &'static Mutex<BTreeMap<BillableCountCacheKey, usize>> {
     static CACHE: OnceLock<Mutex<BTreeMap<BillableCountCacheKey, usize>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-#[allow(dead_code)]
 fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
     let mut sorted: Vec<&str> = suppressed.iter().map(String::as_str).collect();
     sorted.sort_unstable();
@@ -1064,7 +1067,6 @@ fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
 /// API 4: Counts ALL visible authoritative `role == "user"` primaries across the full Roost stream
 /// excluding `supersession`, `suppressed`, `__proto__`, `abandoned`, and unverified sealed turns,
 /// cached by `(ws, sid, encrypted, local_owner_hex, event_cursor, suppressed_digest)` (`REQ-CONS-02`).
-#[allow(dead_code)]
 pub(crate) async fn count_roost_billable_user_turns(
     ns: &Namespace,
     ws: &WorkspaceId,
@@ -1145,7 +1147,6 @@ pub(crate) async fn count_roost_billable_user_turns(
 
 /// API 5: Reads and reconstructs the ENTIRE Roost history in chronological order without mutating
 /// or inflating the session's 40-turn UI window (`REQ-CONS-03`).
-#[allow(dead_code)]
 pub(crate) async fn read_full_roost_history(
     ns: &Namespace,
     ws: &WorkspaceId,

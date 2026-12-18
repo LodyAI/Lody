@@ -7,6 +7,7 @@ use lody_mobile_projection::{SessionPreviewAction, SessionPreviewParams};
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde_json::{Map, Value, json};
 
+use super::roost_access::{check_workspace_e2ee_read_pregate, pregate_workspace_write};
 use super::{
     best_effort_feature_rpc, decode_params, load_session_meta_fields_cas, now_epoch_ms, read_mode,
     read_session_doc_root, resolve_s1_ctx, validate_non_empty_session_id,
@@ -24,6 +25,21 @@ pub(super) async fn handle_session_preview(
     params: Value,
 ) -> PortResult<Value> {
     let p: SessionPreviewParams = decode_params("sessionPreview", params)?;
+    let action = p.action.unwrap_or(SessionPreviewAction::Status);
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    if matches!(
+        action,
+        SessionPreviewAction::Create | SessionPreviewAction::Revoke
+    ) {
+        pregate_workspace_write(runtime, ws_for_gate).await?;
+    } else {
+        check_workspace_e2ee_read_pregate(runtime, ws_for_gate).await?;
+    }
     let (ws, ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
     let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
@@ -31,7 +47,6 @@ pub(super) async fn handle_session_preview(
         .get("machineId")
         .and_then(Value::as_str)
         .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "session_not_ready"))?;
-    let action = p.action.unwrap_or(SessionPreviewAction::Status);
     let target = match p.target.as_ref().and_then(loopback_target) {
         Some(target) => Some(target),
         None => read_session_doc_root(&session_doc(&ns, &sid), read_mode(runtime))

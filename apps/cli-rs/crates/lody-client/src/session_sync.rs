@@ -449,7 +449,7 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    async fn ensure_local_owner_hex(&self) {
+    pub(crate) async fn ensure_local_owner_hex(&self) {
         if !self.is_encrypted_workspace() || self.local_owner_hex.read().is_some() {
             return;
         }

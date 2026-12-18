@@ -300,7 +300,6 @@ impl RuntimeRpcMethod {
             | Self::ControlTurn
             | Self::RespondPermission
             | Self::SetCollaborationStopped
-            | Self::GenerateSessionTitle
             | Self::SetParentConversation
             | Self::SetSessionOwner
             | Self::SetTabClosed
@@ -312,6 +311,13 @@ impl RuntimeRpcMethod {
             | Self::ScheduleCommand
             | Self::StatusViewCommand => RuntimeRpcAccessClass::WorkspaceWrite,
 
+            Self::GenerateSessionTitle => {
+                if params.get("action").and_then(serde_json::Value::as_str) == Some("cancel") {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
             Self::AgentRoles => {
                 if matches!(
                     params.get("action").and_then(serde_json::Value::as_str),
@@ -1290,6 +1296,7 @@ impl LodyClientRuntime {
                                     | "ensureSession"
                                     | "loadOlderSession"
                                     | "editSession"
+                                    | "generateSessionTitle"
                             );
                             if !exempt && let Some(ref ws) = effective_workspace {
                                 crate::rpc::roost_access::check_workspace_e2ee_read_pregate(

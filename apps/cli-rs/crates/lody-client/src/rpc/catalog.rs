@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::roost_access::pregate_workspace_write;
 use super::{
     best_effort_feature_rpc, decode_params, encode_result, require_writable, resolve_s1_ctx,
 };
@@ -63,6 +64,13 @@ pub(super) async fn handle_rename_session(
             "invalid_session: title must be between 1 and 200 characters",
         ));
     }
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
@@ -96,6 +104,13 @@ pub(super) async fn handle_pin_session(
 ) -> PortResult<Value> {
     let parsed: PinSessionParams = decode_params("pinSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
@@ -126,6 +141,13 @@ pub(super) async fn handle_archive_session(
 ) -> PortResult<Value> {
     let parsed: ArchiveSessionParams = decode_params("archiveSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
@@ -173,6 +195,13 @@ pub(super) async fn handle_delete_session(
 ) -> PortResult<Value> {
     let parsed: DeleteSessionParams = decode_params("deleteSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
 
     let expected_ids: Option<BTreeSet<String>> = if parsed.session_ids.is_empty() {
@@ -239,6 +268,13 @@ pub(super) async fn handle_mark_session_read(
 ) -> PortResult<Value> {
     let parsed: MarkSessionReadParams = decode_params("markSessionRead", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
     let now_ms = runtime.clock().now_epoch_ms().as_u64();
@@ -308,6 +344,13 @@ pub(super) async fn handle_mark_session_unread(
 ) -> PortResult<Value> {
     let parsed: MarkSessionUnreadParams = decode_params("markSessionUnread", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
@@ -420,6 +463,18 @@ pub(super) async fn handle_local_projects(
             }))
         }
         action => {
+            if matches!(
+                action,
+                LocalProjectsParams::CreateDirectory { .. } | LocalProjectsParams::Add { .. }
+            ) {
+                let Some(ref ws_for_gate) = effective_workspace else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: workspaceId is required",
+                    ));
+                };
+                pregate_workspace_write(runtime, ws_for_gate).await?;
+            }
             let (ws, _, _) = resolve_s1_ctx(runtime, effective_workspace).await?;
             let (mid, outcome, mut request) = match action {
                 LocalProjectsParams::Roots { machine_id, .. } => (
@@ -447,24 +502,18 @@ pub(super) async fn handle_local_projects(
                     path,
                     name,
                     ..
-                } => {
-                    require_writable(runtime, &ws)?;
-                    (
-                        machine_id,
-                        "directoryCreated",
-                        json!({"type":"local-project/create-directory","workspaceId":ws.0,"parentPath":path,"name":name}),
-                    )
-                }
+                } => (
+                    machine_id,
+                    "directoryCreated",
+                    json!({"type":"local-project/create-directory","workspaceId":ws.0,"parentPath":path,"name":name}),
+                ),
                 LocalProjectsParams::Add {
                     machine_id, path, ..
-                } => {
-                    require_writable(runtime, &ws)?;
-                    (
-                        machine_id,
-                        "project",
-                        json!({"type":"local-project/add","rootPath":path,"workspace":ws.0}),
-                    )
-                }
+                } => (
+                    machine_id,
+                    "project",
+                    json!({"type":"local-project/add","rootPath":path,"workspace":ws.0}),
+                ),
                 _ => unreachable!(),
             };
             request["machineId"] = json!(mid);
@@ -524,13 +573,20 @@ pub(super) async fn handle_agent_providers(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let action = params.get("action").and_then(Value::as_str);
+    if !matches!(action, None | Some("list" | "reviewRead")) {
+        let Some(ref ws_for_gate) = effective_workspace else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required",
+            ));
+        };
+        pregate_workspace_write(runtime, ws_for_gate).await?;
+    }
+
     let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-    if params
-        .get("action")
-        .and_then(Value::as_str)
-        .is_some_and(|a| a != "list")
-    {
+    if action.is_some_and(|a| a != "list") {
         let result =
             agent_providers_change(runtime, &ws, &coord, &snap, user_id.as_deref(), &params)
                 .await?;
@@ -557,6 +613,15 @@ pub(super) async fn handle_agent_roles(
         .and_then(Value::as_str)
         .unwrap_or("list")
         .to_string();
+    if matches!(action.as_str(), "save" | "delete") {
+        let Some(ref ws_for_gate) = effective_workspace else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required",
+            ));
+        };
+        pregate_workspace_write(runtime, ws_for_gate).await?;
+    }
     let user_id = match params
         .get("userId")
         .and_then(Value::as_str)
@@ -1012,6 +1077,13 @@ pub(super) async fn handle_agent_provider_operation(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (ws, _ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let config = match config_id {
         Some(id) => super::read_machine_rows(runtime, &ws, &machine_id)
@@ -1709,8 +1781,10 @@ async fn agent_providers_change(
     user_id: Option<&str>,
     params: &Value,
 ) -> PortResult<lody_mobile_projection::AgentProvidersResult> {
-    require_writable(runtime, ws)?;
     let action = text_of(&params["action"]);
+    if action != "reviewRead" {
+        require_writable(runtime, ws)?;
+    }
     let selected = match action {
         "delete" | "refresh" => text_of(&params["base"]["machineId"]),
         "retrySetup" | "deleteSetup" => text_of(&params["setup"]["machineId"]),
@@ -2089,6 +2163,13 @@ pub(super) async fn handle_agent_provider_probe(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let target = read_provider_target(runtime, effective_workspace, &params).await?;
     if target.pending {
         return Err(provider_error("provider_setup_busy"));
@@ -2181,6 +2262,13 @@ pub(super) async fn handle_agent_provider_auth(
     let flow_id = super::trimmed_str(params.get("flowId"))
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: flowId"))?;
     let action = text_of(&params["action"]).to_string();
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let target = read_provider_target(runtime, effective_workspace, &params).await?;
     if target.config["cliType"] != "builtin"
         && protocol_number(&target.protocol, "acpProtocolAuthentication") < 2.0
