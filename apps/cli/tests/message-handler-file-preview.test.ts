@@ -26,6 +26,8 @@ import {
 import { Flock } from '@loro-dev/flock-wasm';
 import { LocalControlHandler } from '../src/lib/local-control-handler';
 import { LOCAL_MACHINE_RPC_PATH } from '@lody/shared/local-machine-rpc';
+import { gitCommitAll, initGitRepoWithCommit } from './code-collab-v2-service-helpers';
+import type { CodeCollabV2Service } from '../src/lib/code-collab/code-collab-v2-service';
 import { MessageHandler } from '../src/lib/message-handler';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { ISession, SessionManager } from '../src/session/session-manager';
@@ -886,6 +888,50 @@ describe('MessageHandler file preview workspace lifecycle', () => {
     fs.writeFileSync(file, text);
     return { root, file };
   }
+
+  it('serves snapshots and saves, and persists turn totals without opening FI or FIS', async () => {
+    restoreCodeCollab();
+    const { root, file } = writeArtifact();
+    await initGitRepoWithCommit(root);
+    await gitCommitAll(root, 'baseline');
+    const rooms: string[] = [];
+    const recordRoom = async (id: string) => {
+      rooms.push(id);
+      throw new Error('Unexpected room: ' + id);
+    };
+    Object.assign(document.repo, {
+      openFlockDoc: recordRoom,
+      openDetachedFlockDoc: recordRoom,
+      upsertDocMeta: async (id: string, patch: Partial<SessionMeta>) => {
+        const row = records.get(id);
+        if (row) Object.assign(row.meta, patch);
+      },
+    });
+    const { codeCollabV2Service: service } = handler as unknown as {
+      codeCollabV2Service: CodeCollabV2Service;
+    };
+    const snapshot = await service.getFileIndex({ sessionId });
+    expect(snapshot.fileIndex['artifact.txt']).toBeTruthy();
+    const opened = await service.openText({ sessionId, path: 'artifact.txt' });
+    const text = 'updated\n';
+    const saved = await service.saveText({
+      sessionId,
+      requestedByUserId: 'user-1',
+      path: 'artifact.txt',
+      baseDigest: opened.digest,
+      text: { encoding: 'plain', text, rawBytes: Buffer.byteLength(text) },
+    });
+    expect(saved.status).toBe('ok');
+    expect(fs.readFileSync(file, 'utf8')).toBe(text);
+    await service.refreshSharedStateAfterTurn({ sessionId });
+    expect(records.get(getSessionRoomId(sessionId))?.meta.diffStats?.allChange).toMatchObject({
+      files: 1,
+      add: 1,
+      del: 1,
+    });
+    expect(service.getPublishedDiffGeneration(sessionId, 'artifact.txt')).toBeTruthy();
+    expect(rooms.filter((id) => /:fis?:/.test(id))).toEqual([]);
+  });
 
   function request(
     method: 'file/preview' | 'file/resolve-local',

@@ -110,7 +110,8 @@ const isReadyFileDiffData = (
 export const isCacheableResolvedFileDiffData = (
   data: FileDiffData
 ): data is Extract<FileDiffData, { status: 'ready' | 'ready-parsed' }> =>
-  data.status === 'ready' || (data.status === 'ready-parsed' && !data.loadDiffFiles);
+  data.status === 'ready' ||
+  (data.status === 'ready-parsed' && !data.loadDiffFiles && !data.patchContinuation?.hasMore);
 
 const waitForDiffLoadSlot = async (): Promise<void> => {
   if (typeof window === 'undefined') {
@@ -731,6 +732,28 @@ export const useSessionConversationDiffData = ({
 
     for (const filePath of pathsToLoad) {
       inFlightPathsRef.current.add(filePath);
+    }
+
+    // Coalesce pending visible paths into a single viewport batch before workers
+    // call getDiff so v3 providers share one batch RPC instead of double-firing.
+    const batchablePaths = pathsToLoad.filter((filePath) => !isFilteredDiffFile(filePath));
+    const batchController =
+      fileProvider?.prefetchViewportDiffs &&
+      batchablePaths.length > 0 &&
+      fileProvider.supportsCancellableDiffReads
+        ? new AbortController()
+        : undefined;
+    if (batchController) readControllers.current.set(batchController, loadContext);
+    if (fileProvider?.prefetchViewportDiffs && batchablePaths.length > 0) {
+      void fileProvider
+        .prefetchViewportDiffs(batchablePaths, {
+          ...(mode === 'base' ? { allChangesScope } : { turnId }),
+          ...(batchController ? { signal: batchController.signal } : {}),
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (batchController) readControllers.current.delete(batchController);
+        });
     }
 
     // Load with limited concurrency to avoid request spikes.

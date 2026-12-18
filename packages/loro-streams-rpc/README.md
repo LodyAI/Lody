@@ -14,6 +14,33 @@ The package owns:
 - The web RPC client.
 - The CLI RPC server.
 
+## Code Collab v3 reads
+
+The [v3 protocol](../../specs/code-collab-v3.md) limits each request and reply
+to 256 KiB including the final encoded envelope. Files and Diff add body reads
+to the Browse and DiffList capabilities. E2EE uses one signed frame. Ordinary
+Streams requires a verified target, a session grant and a device signature that
+also binds the reply stream. The owner-session content key alone cannot
+authenticate a caller. The public daemon leaves the ordinary adapter off
+without a trusted grant verifier. Both adapters reject remote v3 Save.
+
+The ordinary renderer borrows the authenticated Session access subscription.
+Only the registered machine owner (`canManage: true`) with a matching, valid
+`codeCollabV3StreamsContext` selects v3. Shared machines retain the existing path.
+Changes to the row, login or identity generation invalidate old UI state and replies.
+The Host independently checks access to the requested Session and resolved owner.
+
+One admitted workspace and login own a non-exportable Ed25519 device key.
+`POST /api/rpc/identity` uses the configured HTTPS Streams token origin.
+Its device-bound identity is shared across machines and Sessions until five seconds
+before expiry (at most 15 minutes). Issuance is lazy, single-flight and bounded to
+ten seconds. Every request signs its own target, owner, intent, deadline and reply
+stream. The login token, private key and HTTPS-only 32-byte `replyRootKey` stay
+off Streams. Replies use a machine-specific AES-256-GCM key derived by HMAC-SHA256
+and authenticate the exact request signature as additional data. Only authenticated
+`result` frames complete a read, including business errors. Bare errors and old
+owner-derived encryption cannot supply content or refresh capabilities.
+
 ## Encrypted dispatch
 
 The encrypted workspace channel implements `session/dispatch-turn` using the

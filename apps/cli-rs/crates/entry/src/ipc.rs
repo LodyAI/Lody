@@ -2381,6 +2381,12 @@ async fn serve_local_daemon_inner(
                         None
                     },
                     data_dir: data_dir.to_path_buf(),
+                    code_collab_rpc: service.code_collab_rpc(),
+                    code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
+                        bridge.code_collab_streams_auth()
+                    } else {
+                        None
+                    },
                     provider_check: Some(provider_check),
                     machine_id: machine_id.clone(),
                     default_machine_name: effective_machine_name.clone(),

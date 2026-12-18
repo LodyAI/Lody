@@ -1660,6 +1660,18 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(LoroSessionControlSnapshot::default())
     }
 
+    /// Atomically publish a diff summary only while the owner metadata still matches.
+    /// Unsupported writers must skip the refresh instead of replacing a stale projectRun.
+    fn compare_and_update_diff_stats(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _expected: &serde_json::Map<String, Value>,
+        _fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     fn update_loro_session_meta_fields(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2119,6 +2131,8 @@ pub struct RemoteSyncContext {
     pub session_control: Option<SessionControl>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
+    pub code_collab_rpc: Option<Arc<dyn crate::CodeCollabRpcPort>>,
+    pub code_collab_streams_auth: Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>>,
     pub data_dir: std::path::PathBuf,
     pub machine_id: String,
     pub default_machine_name: String,
@@ -2244,6 +2258,11 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
+    /// Connected bridges may provide an authenticated Session read verifier.
+    fn code_collab_streams_auth(&self) -> Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>> {
+        None
+    }
+
     fn bootstrap_catalog(
         &self,
         data_dir: &Path,
