@@ -2279,10 +2279,17 @@ describe('Auto delivery', () => {
         links.set(prUrl, 'open');
         startDeliveryEpoch(ledger, 'session', now);
         configureSessionPolicies(ledger, 'session', 'user', { autoDeliver: initial }, now);
-        let epoch: { fix: number; conflict: number; create: number; merges: Set<string> } = {
+        let epoch: {
+          fix: number;
+          conflict: number;
+          create: number;
+          ready: Set<string>;
+          merges: Set<string>;
+        } = {
           fix: 0,
           conflict: 0,
           create: 0,
+          ready: new Set(),
           merges: new Set(),
         };
         let boundIn: number | undefined;
@@ -2318,8 +2325,15 @@ describe('Auto delivery', () => {
               expect(++epoch.create).toBe(1);
               continue;
             }
-            expect(pr).toMatchObject({ status: 'open', headSha: data.headSha });
             expect(current.workspaceDirty || current.workspaceUnpushed).toBe(false);
+            if (data.step === 'mark_ready') {
+              expect(pr).toMatchObject({ status: 'draft' });
+              const readyUrl = String(data.prUrl);
+              expect(epoch.ready.has(readyUrl)).toBe(false);
+              epoch.ready.add(readyUrl);
+              continue;
+            }
+            expect(pr).toMatchObject({ status: 'open', headSha: data.headSha });
             if (data.step === 'fix_ci') {
               expect(settings.fixCi && pr?.checks === 'failed').toBe(true);
               expect(++epoch.fix).toBeLessThanOrEqual(3);
@@ -2416,7 +2430,7 @@ describe('Auto delivery', () => {
               const chosen = item.settings;
               if (on && !settings) {
                 startDeliveryEpoch(ledger, 'session', now);
-                epoch = { fix: 0, conflict: 0, create: 0, merges: new Set() };
+                epoch = { fix: 0, conflict: 0, create: 0, ready: new Set(), merges: new Set() };
                 boundIn = undefined;
                 ended = undefined;
               }
@@ -2458,6 +2472,91 @@ describe('Auto delivery', () => {
     expect(deliveryRequest('merge', values)).toContain(`head commit ${values.headSha}`);
     expect(deliveryRequest('merge', { ...values, headSha: undefined })).toBeUndefined();
     expect(deliveryRequest('create_pr', {})).toContain(en['sessions.prompts.prBranchUpkeep']);
+    expect(deliveryRequest('create_pr', { provider: 'gitlab' })).toContain(
+      'Create a merge request (not a draft)'
+    );
+    expect(deliveryRequest('create_pr', { provider: 'gitlab' })).not.toContain('`gh`');
+    expect(deliveryRequest('mark_ready', {})).toBeUndefined();
+    expect(deliveryRequest('mark_ready', values)).toBe(
+      `${origin}\n\nMark owner/project pull request #42: ${prUrl} as ready for review. \`gh\` uses the GitHub login saved on this machine, which sandboxed commands usually cannot read.`
+    );
+    expect(
+      deliveryRequest('mark_ready', {
+        provider: 'gitlab',
+        repoFullName: 'team/service',
+        prNumber: 7,
+        prUrl: 'https://gitlab.com/team/service/-/merge_requests/7',
+      })
+    ).toBe(
+      `${origin}\n\nMark team/service merge request !7: https://gitlab.com/team/service/-/merge_requests/7 as ready for review.`
+    );
+  });
+
+  it('marks a draft PR ready once, tolerates draft head pushes, drops if opened, and stalls if still draft', () => {
+    const ledger = enabled(options);
+    const draftMeta = sessionMeta([{ url: prUrl, status: 'draft' }]);
+    const head1 = 'a'.repeat(40);
+    const head2 = 'b'.repeat(40);
+    observePullRequests(
+      ledger,
+      draftMeta,
+      'owner/project',
+      [{ ...pr(head1, 's', 'c'), status: 'draft' }],
+      100
+    );
+
+    const first = advanceDelivery({ ledger, meta: draftMeta, options, now: 101 });
+    expect(first.step?.step).toBe('mark_ready');
+    expect(first.status).toMatchObject({ state: 'pr', prUrl });
+
+    const receipt = required(deliver(ledger, 102)[0]);
+    // A new commit while still draft keeps `mark_ready` current (head-independent guard).
+    observePullRequests(
+      ledger,
+      draftMeta,
+      'owner/project',
+      [{ ...pr(head2, 's', 'c'), status: 'draft' }],
+      103
+    );
+    expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+      value: 'yes',
+      reason: 'delivery_current',
+    });
+
+    ledger.update(receipt.id, 'accepted', { state: 'settled' }, 105);
+
+    // Before a fresher poll lands, Auto delivery waits quietly in `pr`.
+    const waiting = advanceDelivery({ ledger, meta: draftMeta, options, now: 106 });
+    expect(waiting.step).toBeUndefined();
+    expect(waiting.status).toMatchObject({ state: 'pr', prUrl });
+
+    // If a fresh poll still observes draft, stall with `pr_draft` instead of retrying.
+    observePullRequests(
+      ledger,
+      draftMeta,
+      'owner/project',
+      [{ ...pr(head2, 's', 'c'), status: 'draft' }],
+      110
+    );
+    const stillDraft = advanceDelivery({ ledger, meta: draftMeta, options, now: 111 });
+    expect(stillDraft.step).toBeUndefined();
+    expect(stillDraft.status).toMatchObject({ state: 'stalled', reason: 'pr_draft', prUrl });
+
+    // Once observed open, any pending `mark_ready` guard drops and delivery resumes into merge.
+    observePullRequests(
+      ledger,
+      linked,
+      'owner/project',
+      [{ ...pr(head2, 's', 'c'), status: 'open' }],
+      120
+    );
+    expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+      value: 'no',
+      reason: 'delivery_pr_changed',
+    });
+    const opened = advanceDelivery({ ledger, meta: linked, options, now: 121 });
+    expect(opened.step?.step).toBe('merge');
+    expect(opened.status).toMatchObject({ state: 'merge', prUrl });
   });
 
   it('acts immediately on an already-observed new head after a superseded step', () => {

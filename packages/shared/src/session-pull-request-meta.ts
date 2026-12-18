@@ -58,10 +58,14 @@ export function normalizeSessionPullRequestMeta(value: unknown): SessionPullRequ
 }
 
 /**
- * Auto delivery progress. `pr`: waiting for the requested pull request; `ci`:
- * waiting for checks; `fix`/`conflict`/`merge`: the matching request was sent;
- * `ready`: checks passed and merge is left to the user; `stalled`: Lody stopped
- * and needs the user, with `reason`.
+ * Auto delivery progress. `pr`: waiting for a requested pull request to be
+ * created (no `prUrl`) or marking a linked draft pull request ready for review
+ * (`prUrl` present); `ci`: waiting for checks; `fix`/`conflict`/`merge`: the
+ * matching request was sent; `ready`: checks passed and merge is left to the
+ * user; `stalled`: Lody stopped and needs the user, with `reason`.
+ *
+ * Keep this 8-state wire vocabulary aligned with `lody-mobile-projection`
+ * (`apps/cli-rs/crates/lody-mobile-projection/src/catalog.rs`).
  */
 export type SessionAutoDeliveryState =
   | 'pr'
@@ -101,9 +105,9 @@ export type SessionAutoDeliveryStall =
 
 type SessionAutoDeliveryPrRef = {
   prUrl?: string;
-  /** 1-based position of `prUrl` when delivering multiple PRs sequentially. */
+  /** 1-based position of `prUrl` when delivering multiple PRs sequentially (only set with `prUrl`). */
   prIndex?: number;
-  /** Total PRs tracked by the current Auto delivery enablement when > 1. */
+  /** Total PRs tracked by the current Auto delivery enablement when > 1 (only set with `prUrl`). */
   prTotal?: number;
 };
 
@@ -121,6 +125,10 @@ export type SessionAutoDeliveryStatus = SessionAutoDeliveryPrRef &
 export type SessionAutoDelivery = SessionAutoDeliveryStatus & {
   updatedAt: number;
 };
+
+/** Whether a `pr` status represents marking a linked draft PR ready rather than creating one. */
+export const isAutoDeliveryMarkingPrReady = (status: SessionAutoDeliveryStatus): boolean =>
+  status.state === 'pr' && Boolean(status.prUrl);
 
 /** Rollup CI state of a PR's head commit: success/failure/pending/error/expected. */
 export type SessionPullRequestCiState = 's' | 'f' | 'p' | 'e' | 'x';

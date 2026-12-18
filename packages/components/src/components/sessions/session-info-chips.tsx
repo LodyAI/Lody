@@ -1,12 +1,13 @@
 import { colors, colors as linkColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
 import { popup as linkPopup } from '@lody/ui/popup/popup.tokens.stylex';
 import { control, radius as uiRadius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useMemo, useState, type ReactElement, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
 import {
   AlarmClock,
+  Check,
   ChevronDown,
   CircleAlert,
   CircleCheck,
@@ -18,10 +19,17 @@ import {
   Clock,
   Folder,
   GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  GitPullRequestArrow,
+  GitPullRequestDraft,
   Github,
+  MoreHorizontal,
   Pause,
   Play,
+  Rocket,
   Target,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -34,6 +42,7 @@ import {
   parsePullRequestUrl,
   pullRequestShortLabel,
   sanitizeGoalObjective,
+  type GitHostKind,
   type GitHubCheckRun,
   type GitHubMergeMethod,
   type LineChange,
@@ -47,7 +56,7 @@ import {
 } from '@lody/shared';
 import { cn } from '@lody/views/lib/cn';
 import { Badge } from '@lody/ui/badge';
-import { Button } from '@lody/ui/button';
+import { Button, ButtonGroup } from '@lody/ui/button';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
@@ -63,7 +72,13 @@ import { SessionPrIcon } from '@/components/sidebar-row-shared';
 import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
-import { PrMergeButton, PrMergeMethodLabel, type PrMergeButtonMode } from './pr-merge-button';
+import {
+  PrMergeMainButton,
+  PrMergeMethodLabel,
+  PrMergeMethodRadioGroup,
+  type PrMergeButtonMode,
+} from './pr-merge-button';
+import type { SessionInfoBarAutoDeliveryDisabledReason } from './session-info-action-state';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -274,6 +289,84 @@ const styles = stylex.create({
   overflowGlyph: {
     width: themeSpace[3.5],
     height: themeSpace[3.5],
+  },
+  mergeTrigger: {
+    position: 'relative',
+    paddingInline: 0,
+  },
+  standaloneMoreButton: {
+    position: 'relative',
+    display: 'inline-flex',
+    height: themeSpace[5],
+    width: themeSpace[6],
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: themeRadius.md,
+    color: 'hsl(var(--muted-foreground) / 0.85)',
+    backgroundColor: {
+      default: 'transparent',
+      ':focus-visible': 'hsl(var(--foreground) / 0.06)',
+      '@media (hover: hover)': {
+        ':hover': 'hsl(var(--foreground) / 0.06)',
+        ':hover:where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+          'color-mix(in oklab, hsl(var(--muted-foreground) / 1) 12%, transparent)',
+      },
+    },
+    boxShadow: { default: null, ':focus-visible': 'none' },
+    transitionProperty: 'color, background-color',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    '@media (hover: hover)': {
+      ':hover': {
+        color: themeColors.foreground,
+      },
+    },
+    ':focus-visible': { color: themeColors.foreground },
+  },
+  activeDot: {
+    position: 'absolute',
+    top: '3px',
+    right: '3px',
+    width: '5px',
+    height: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.statusSuccess,
+    pointerEvents: 'none',
+  },
+  autoDeliveryMenuIcon: {
+    width: themeSpace[3.5],
+    height: themeSpace[3.5],
+    color: themeColors.mutedForeground,
+  },
+  autoDeliveryMenuIconActive: {
+    color: themeColors.statusSuccess,
+  },
+  autoDeliveryActivePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: themeSpace[1],
+    paddingInline: themeSpace[1.5],
+    paddingBlock: '1px',
+    borderRadius: themeRadius.full,
+    fontSize: '10.5px',
+    fontWeight: themeFontWeight.medium,
+    backgroundColor: 'color-mix(in oklab, var(--color-emerald-500, #10b981) 12%, transparent)',
+    color: {
+      default: 'var(--color-emerald-600, oklch(59.6% 0.145 163.225))',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'var(--color-emerald-400, oklch(76.5% 0.177 163.223))',
+    },
+  },
+  autoDeliveryActiveDot: {
+    width: '5px',
+    height: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.statusSuccess,
+  },
+  autoDeliveryHint: {
+    fontSize: '11px',
+    color: themeColors.mutedForeground,
   },
 
   /* ── Workspace-location control ───────────────────────────────────── */
@@ -889,29 +982,260 @@ export type ContextChipMergeAction = {
   isMerging?: boolean;
   disabled?: boolean;
   onMerge: (method: GitHubMergeMethod) => void | Promise<void>;
-  onSelectMethod: (method: GitHubMergeMethod) => void;
+  onSelectMethod?: (method: GitHubMergeMethod) => void;
 };
 
 export type ContextChipAction = ContextChipStandardAction | ContextChipMergeAction;
 
-function ContextChipActions({ actions }: { actions: readonly ContextChipAction[] }) {
+export type ContextChipAutoDeliveryAction =
+  | {
+      disabledReason: SessionInfoBarAutoDeliveryDisabledReason;
+      active: boolean;
+    }
+  | {
+      disabledReason?: null;
+      active: true;
+      busy?: boolean;
+      onOpen: () => void;
+    }
+  | {
+      disabledReason?: null;
+      active: false;
+      hasOpenPr: boolean;
+      provider?: GitHostKind;
+      busy?: boolean;
+      onOpen: () => void;
+    };
+
+function standardActionIcon(id: string) {
+  switch (id) {
+    case 'create-draft-pr':
+      return GitPullRequestDraft;
+    case 'commit-and-push':
+      return GitCommitHorizontal;
+    case 'fix-ci-errors':
+      return Wrench;
+    case 'resolve-conflicts':
+    case 'create-pr':
+      return GitPullRequestArrow;
+    case 'ready-for-review':
+      return Check;
+    default:
+      return undefined;
+  }
+}
+
+function ContextOverflowMenu({
+  trigger,
+  primaryContent,
+  autoDeliveryItem,
+}: {
+  trigger: ReactElement;
+  primaryContent?: ReactNode;
+  autoDeliveryItem: ReactNode;
+}) {
+  return (
+    <Menu.Root>
+      <Menu.Trigger render={trigger} />
+      <Menu.Content side="top" align="end" sideOffset={6}>
+        {primaryContent}
+        {primaryContent && autoDeliveryItem ? <Menu.Separator /> : null}
+        {autoDeliveryItem}
+      </Menu.Content>
+    </Menu.Root>
+  );
+}
+
+function ContextChipActions({
+  actions,
+  autoDelivery,
+}: {
+  actions: readonly ContextChipAction[];
+  autoDelivery?: ContextChipAutoDeliveryAction | null;
+}) {
   const { t } = useTranslation();
   const [primaryAction, ...overflowActions] = actions;
-  if (!primaryAction) return null;
+  const moreActionsLabel = t('sessions.moreActions', 'More actions');
+
+  const autoDeliveryReason =
+    autoDelivery?.disabledReason === 'encrypted-workspace'
+      ? t(
+          'sessions.autoDelivery.encryptedUnavailable',
+          'Encrypted workspaces do not observe pull requests yet.'
+        )
+      : autoDelivery?.disabledReason === 'machine-unreachable'
+        ? t(
+            'sessions.autoDelivery.machineUnreachable',
+            'Connect to the machine running this conversation to change Auto delivery.'
+          )
+        : null;
+  const autoDeliveryUnavailable = Boolean(autoDelivery?.disabledReason);
+  const autoDeliveryEndContent = autoDelivery ? (
+    autoDelivery.active ? (
+      <span {...stylex.props(styles.autoDeliveryActivePill)}>
+        <span aria-hidden="true" {...stylex.props(styles.autoDeliveryActiveDot)} />
+        {t('sessions.autoDelivery.menuActive', 'Active')}
+      </span>
+    ) : !autoDelivery.disabledReason && !autoDelivery.hasOpenPr ? (
+      <span {...stylex.props(styles.autoDeliveryHint)}>
+        {autoDelivery.provider === 'gitlab'
+          ? t('sessions.autoDelivery.menuNoMr', 'No MR')
+          : t('sessions.autoDelivery.menuNoPr', 'No PR')}
+      </span>
+    ) : undefined
+  ) : undefined;
+  const autoDeliveryMenuItem = autoDelivery ? (
+    <Menu.Item
+      icon={
+        <Rocket
+          {...stylex.props(
+            styles.autoDeliveryMenuIcon,
+            autoDelivery.active && styles.autoDeliveryMenuIconActive
+          )}
+          aria-hidden="true"
+        />
+      }
+      endContent={autoDeliveryEndContent}
+      disabled={autoDeliveryUnavailable || (!autoDelivery.disabledReason && autoDelivery.busy)}
+      title={autoDeliveryReason ?? undefined}
+      aria-description={autoDeliveryReason ?? undefined}
+      data-auto-delivery-menu-item={autoDelivery.active ? 'on' : 'off'}
+      data-auto-delivery-disabled-reason={autoDelivery.disabledReason ?? undefined}
+      onClick={() => {
+        if (!autoDelivery.disabledReason) autoDelivery.onOpen();
+      }}
+    >
+      {autoDelivery.active
+        ? t('sessions.autoDelivery.title', 'Auto delivery')
+        : t('sessions.autoDelivery.menuOpen', 'Auto delivery…')}
+    </Menu.Item>
+  ) : null;
+
+  const activeDot = autoDelivery?.active ? (
+    <span aria-hidden="true" {...stylex.props(styles.activeDot)} />
+  ) : null;
+
+  const overflowItems =
+    overflowActions.length > 0 ? (
+      <>
+        {overflowActions.map((action) =>
+          // Merge can be demoted out of the primary slot (unpublished work
+          // outranks it) and must stay reachable rather than silently vanish.
+          // Here it collapses to one item performing the already-selected
+          // method; picking a different method remains the split button's
+          // job, which is back as soon as merge leads again.
+          action.kind === 'merge' ? (
+            <Menu.Item
+              key={action.id}
+              icon={GitMerge}
+              disabled={action.disabled || action.isMerging}
+              onClick={() => void action.onMerge(action.method)}
+            >
+              {action.isMerging ? (
+                t('sessions.prTab.merging', 'Merging…')
+              ) : (
+                <PrMergeMethodLabel method={action.method} mode={action.mode} />
+              )}
+            </Menu.Item>
+          ) : (
+            <Menu.Item
+              key={action.id}
+              icon={standardActionIcon(action.id)}
+              disabled={action.disabled}
+              onClick={action.onClick}
+            >
+              {action.label}
+            </Menu.Item>
+          )
+        )}
+      </>
+    ) : null;
+
+  if (!primaryAction) {
+    if (!autoDeliveryMenuItem) return null;
+    return (
+      <ContextOverflowMenu
+        trigger={
+          <button
+            type="button"
+            aria-label={moreActionsLabel}
+            title={moreActionsLabel}
+            data-context-more-trigger=""
+            {...stylex.props(styles.standaloneMoreButton)}
+          >
+            {activeDot}
+            <MoreHorizontal {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
+          </button>
+        }
+        autoDeliveryItem={autoDeliveryMenuItem}
+      />
+    );
+  }
 
   if (primaryAction.kind === 'merge') {
-    return (
-      <PrMergeButton
+    const showMethodPicker = primaryAction.mode !== 'merge-queue';
+    const hasPrimaryMenuContent = showMethodPicker || Boolean(overflowItems);
+    const hasMenu = hasPrimaryMenuContent || Boolean(autoDeliveryMenuItem);
+    const mainButton = (
+      <PrMergeMainButton
         compact
         method={primaryAction.method}
         mode={primaryAction.mode}
         isMerging={primaryAction.isMerging}
         disabled={primaryAction.disabled}
+        standalone={!hasMenu}
         onMerge={primaryAction.onMerge}
-        onSelectMethod={primaryAction.onSelectMethod}
       />
     );
+    if (!hasMenu) return mainButton;
+    const triggerLabel = showMethodPicker
+      ? t('sessions.prTab.chooseMergeMethod', 'Choose merge method')
+      : moreActionsLabel;
+    const primaryMenuContent = hasPrimaryMenuContent ? (
+      <>
+        {showMethodPicker ? (
+          <PrMergeMethodRadioGroup
+            method={primaryAction.method}
+            onSelectMethod={primaryAction.onSelectMethod}
+            labeled={Boolean(autoDeliveryMenuItem || overflowItems)}
+          />
+        ) : null}
+        {showMethodPicker && overflowItems ? <Menu.Separator /> : null}
+        {overflowItems}
+      </>
+    ) : null;
+    return (
+      <ButtonGroup data-pr-merge-control="">
+        {mainButton}
+        <ContextOverflowMenu
+          trigger={
+            <Button
+              type="button"
+              size="mini"
+              height={themeSpace[5]}
+              width={themeSpace[5]}
+              variant="secondary"
+              disabled={
+                !autoDeliveryMenuItem &&
+                !overflowItems &&
+                (primaryAction.isMerging || !primaryAction.onSelectMethod)
+              }
+              aria-label={triggerLabel}
+              title={triggerLabel}
+              xstyle={styles.mergeTrigger}
+            >
+              {activeDot}
+              <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
+            </Button>
+          }
+          primaryContent={primaryMenuContent}
+          autoDeliveryItem={autoDeliveryMenuItem}
+        />
+      </ButtonGroup>
+    );
   }
+
+  const hasOverflowMenu = Boolean(overflowItems || autoDeliveryMenuItem);
 
   return (
     <div {...stylex.props(styles.actionsShell)}>
@@ -924,56 +1248,22 @@ function ContextChipActions({ actions }: { actions: readonly ContextChipAction[]
       >
         <span {...stylex.props(styles.actionLabel)}>{primaryAction.label}</span>
       </button>
-      {overflowActions.length > 0 ? (
-        <Menu.Root>
-          <Menu.Trigger
-            render={
-              <button
-                type="button"
-                aria-label={t('sessions.moreActions', 'More actions')}
-                title={t('sessions.moreActions', 'More actions')}
-                {...stylex.props(styles.overflowButton)}
-              >
-                <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
-              </button>
-            }
-          >
+      {hasOverflowMenu ? (
+        <ContextOverflowMenu
+          trigger={
             <button
               type="button"
-              aria-label={t('sessions.moreActions', 'More actions')}
-              title={t('sessions.moreActions', 'More actions')}
+              aria-label={moreActionsLabel}
+              title={moreActionsLabel}
               {...stylex.props(styles.overflowButton)}
             >
+              {activeDot}
               <ChevronDown {...stylex.props(styles.overflowGlyph)} aria-hidden="true" />
             </button>
-          </Menu.Trigger>
-          <Menu.Content side="top" align="end" sideOffset={6}>
-            {overflowActions.map((action) =>
-              // Merge can be demoted out of the primary slot (unpublished work
-              // outranks it) and must stay reachable rather than silently vanish.
-              // Here it collapses to one item performing the already-selected
-              // method; picking a different method remains the split button's
-              // job, which is back as soon as merge leads again.
-              action.kind === 'merge' ? (
-                <Menu.Item
-                  key={action.id}
-                  disabled={action.disabled || action.isMerging}
-                  onClick={() => void action.onMerge(action.method)}
-                >
-                  {action.isMerging ? (
-                    t('sessions.prTab.merging', 'Merging…')
-                  ) : (
-                    <PrMergeMethodLabel method={action.method} mode={action.mode} />
-                  )}
-                </Menu.Item>
-              ) : (
-                <Menu.Item key={action.id} disabled={action.disabled} onClick={action.onClick}>
-                  {action.label}
-                </Menu.Item>
-              )
-            )}
-          </Menu.Content>
-        </Menu.Root>
+          }
+          primaryContent={overflowItems}
+          autoDeliveryItem={autoDeliveryMenuItem}
+        />
       ) : null}
     </div>
   );
@@ -1068,6 +1358,7 @@ export function ContextChip({
   onOpenHistoryPr,
   prLinks,
   actions,
+  autoDelivery,
   onOpenAllChanges,
   diffStat,
   prCiRuns,
@@ -1094,6 +1385,8 @@ export function ContextChip({
   prLinks?: SessionPullRequestLinksProps;
   /** Agent-driven PR/worktree actions pinned after the context summary. */
   actions?: readonly ContextChipAction[];
+  /** Auto delivery entry inside the right-side More menu (GitHub/GitLab only). */
+  autoDelivery?: ContextChipAutoDeliveryAction | null;
   /** Open the complete working-tree diff. */
   onOpenAllChanges?: () => void;
   diffStat?: LineChange | null;
@@ -1108,7 +1401,15 @@ export function ContextChip({
   const hasDiff = hasWorkspaceChanges(diffStat);
   const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
   const trimmedBranch = branch?.trim() || '';
-  if (!pr && !hasPrLinks && !projectName && !trimmedBranch && !hasDiff && !actions?.length)
+  if (
+    !pr &&
+    !hasPrLinks &&
+    !projectName &&
+    !trimmedBranch &&
+    !hasDiff &&
+    !actions?.length &&
+    !autoDelivery
+  )
     return null;
 
   const status: PrDisplayStatus | null = pr ? (pr.status ?? 'open') : null;
@@ -1280,10 +1581,12 @@ export function ContextChip({
       </button>
     ) : null;
   const trailing =
-    diffChip || actions?.length ? (
+    diffChip || actions?.length || autoDelivery ? (
       <>
         {diffChip}
-        {actions?.length ? <ContextChipActions actions={actions} /> : null}
+        {actions?.length || autoDelivery ? (
+          <ContextChipActions actions={actions ?? []} autoDelivery={autoDelivery} />
+        ) : null}
       </>
     ) : undefined;
 

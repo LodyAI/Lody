@@ -340,4 +340,186 @@ describe('ContextChip actions', () => {
     await act(async () => rows()[0]?.click());
     expect(onOpenPr).toHaveBeenCalledTimes(1);
   });
+
+  const openMenu = async (trigger: HTMLButtonElement | null, expectedSelector: string) => {
+    expect(trigger).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => {
+      trigger?.dispatchEvent(
+        new TestPointerEvent('mousedown', { bubbles: true, button: 0, pointerType: 'mouse' })
+      );
+    });
+    return vi.waitFor(() => {
+      const node = document.querySelector<HTMLElement>(expectedSelector);
+      expect(node).not.toBeNull();
+      return node!;
+    });
+  };
+
+  it('exposes Auto delivery inside the More menu alongside a single primary action', async () => {
+    const onOpen = vi.fn();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          branch: 'feat/more-menu',
+          actions: [{ id: 'create-pr', label: 'Create PR', onClick: vi.fn() }],
+          autoDelivery: {
+            active: false,
+            hasOpenPr: false,
+            onOpen,
+          },
+        })
+      );
+    });
+
+    const deliveryItem = await openMenu(
+      container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]'),
+      '[data-auto-delivery-menu-item="off"]'
+    );
+    expect(deliveryItem.textContent).toContain('Auto delivery…');
+    expect(deliveryItem.textContent).toContain('No PR');
+    await act(async () => deliveryItem.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders a standalone More button for Auto delivery when no primary action is present', async () => {
+    const onOpen = vi.fn();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          branch: 'feat/clean-branch',
+          actions: [],
+          autoDelivery: {
+            active: false,
+            hasOpenPr: false,
+            onOpen,
+          },
+        })
+      );
+    });
+
+    const deliveryItem = await openMenu(
+      container.querySelector<HTMLButtonElement>('[data-context-more-trigger]'),
+      '[data-auto-delivery-menu-item="off"]'
+    );
+    await act(async () => deliveryItem.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Auto delivery reachable inside both Merge and Merge Queue split menus', async () => {
+    const onOpen = vi.fn();
+    const onSelectMethod = vi.fn();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          pr: {
+            url: 'https://github.com/loro-dev/lody/pull/2894',
+            status: 'open',
+          } as SessionPullRequestMeta,
+          actions: [
+            {
+              kind: 'merge',
+              id: 'merge',
+              method: 'squash',
+              mode: 'merge',
+              onMerge: vi.fn(),
+              onSelectMethod,
+            },
+          ],
+          autoDelivery: {
+            active: true,
+            onOpen,
+          },
+        })
+      );
+    });
+
+    const mergeDeliveryItem = await openMenu(
+      container.querySelector<HTMLButtonElement>('button[aria-label="Choose merge method"]'),
+      '[data-auto-delivery-menu-item="on"]'
+    );
+    expect(document.querySelectorAll('[role="menuitemradio"]').length).toBe(3);
+    expect(mergeDeliveryItem.textContent).toContain('Active');
+    await act(async () => mergeDeliveryItem.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          pr: {
+            url: 'https://github.com/loro-dev/lody/pull/2894',
+            status: 'open',
+          } as SessionPullRequestMeta,
+          actions: [
+            {
+              kind: 'merge',
+              id: 'merge',
+              method: 'squash',
+              mode: 'merge-queue',
+              onMerge: vi.fn(),
+            },
+          ],
+          autoDelivery: {
+            active: true,
+            onOpen,
+          },
+        })
+      );
+    });
+
+    const queueDeliveryItem = await openMenu(
+      container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]'),
+      '[data-auto-delivery-menu-item="on"]'
+    );
+    await act(async () => queueDeliveryItem.click());
+    expect(onOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an unavailable Auto delivery menu item disabled and explained', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          projectName: 'loro-dev/lody',
+          branch: 'feat/e2ee',
+          actions: [],
+          autoDelivery: {
+            active: false,
+            disabledReason: 'encrypted-workspace',
+          },
+        })
+      );
+    });
+
+    const deliveryItem = await openMenu(
+      container.querySelector<HTMLButtonElement>('[data-context-more-trigger]'),
+      '[data-auto-delivery-disabled-reason="encrypted-workspace"]'
+    );
+    expect(deliveryItem.getAttribute('aria-disabled')).toBe('true');
+    expect(deliveryItem.getAttribute('aria-description')).toBe(
+      'Encrypted workspaces do not observe pull requests yet.'
+    );
+  });
 });

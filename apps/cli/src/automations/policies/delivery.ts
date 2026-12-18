@@ -1,19 +1,22 @@
 import { Clock, Effect, Semaphore } from 'effect';
 import {
   AUTO_DELIVERY_ORIGIN_PROMPT,
-  CREATE_PR_BASE_PROMPT,
   PR_BRANCH_UPKEEP_PROMPT,
+  buildCreatePrBasePrompt,
   buildFixCiRequest,
+  buildMarkReadyPrRequest,
   buildMergePrRequest,
   buildResolveConflictsRequest,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  resolveProjectRemoteRepo,
   resolveSessionPullRequests,
   withPrBranchUpkeep,
   withProjectGroupPrScope,
   withQuickActionOrigin,
   type MachineId,
   type PrPromptProvider,
+  type PrStatus,
   type SessionAutoDelivery,
   type SessionAutoDeliveryStallReason,
   type SessionAutoDeliveryStatus,
@@ -23,6 +26,7 @@ import {
   type SessionPullRequestMergeState,
 } from '@lody/shared';
 import {
+  autoDeliverMergeMethodSchema,
   autoDeliverOptionsSchema,
   type AutoDeliverOptions,
   type AutomationEvent,
@@ -60,14 +64,49 @@ export const DELIVERY_CI_REPORT_GRACE_MS = 5 * 60_000;
 /** How long a transient or unconfirmed receipt block stays quiet before surfacing as stalled. */
 export const DELIVERY_TRANSIENT_BLOCK_GRACE_MS = 60_000;
 
-export type DeliveryStep = 'create_pr' | 'fix_ci' | 'resolve_conflicts' | 'merge';
-
 export type DeliveryPrAttempts = {
   fixHeads: string[];
   conflictHeads: string[];
   mergeHeads: string[];
+  /** Stored only inside `prAttempts[url]`; never mirrored onto legacy top-level fields. */
+  readyRequested?: boolean;
   unreportedCi?: { head: string; since: number };
 };
+
+export type PullRequestSnapshot = {
+  provider: PrPromptProvider;
+  url: string;
+  repoFullName?: string;
+  number?: number;
+  status: PrStatus;
+  headSha?: string;
+  checks: PullRequestCheckStatus;
+  mergeability: PullRequestMergeability;
+  observedAt: number;
+};
+
+export type PullRequestWithHead = PullRequestSnapshot & { headSha: string };
+
+export type DeliveryStepDecision =
+  | { step: 'create_pr' }
+  | { step: 'mark_ready'; pr: PullRequestSnapshot }
+  | { step: 'fix_ci' | 'resolve_conflicts'; attempt: number; pr: PullRequestWithHead }
+  | { step: 'merge'; pr: PullRequestWithHead };
+
+export type DeliveryStep = DeliveryStepDecision['step'];
+
+type DeliveryLastStepBase = {
+  eventId: string;
+  blockedSince?: number;
+};
+
+export type DeliveryLastStep = DeliveryLastStepBase &
+  (
+    | { step: 'create_pr' }
+    | { step: 'mark_ready'; prUrl: string }
+    | { step: 'fix_ci' | 'resolve_conflicts'; prUrl: string; headSha: string; attempt: number }
+    | { step: 'merge'; prUrl: string; headSha: string }
+  );
 
 /** Durable progress of one enablement. A new enablement starts a new epoch. */
 export type DeliveryProgress = {
@@ -80,26 +119,7 @@ export type DeliveryProgress = {
   conflictHeads: string[];
   mergeHeads: string[];
   unreportedCi?: { head: string; since: number };
-  lastStep?: {
-    eventId: string;
-    step: DeliveryStep;
-    attempt?: number;
-    prUrl?: string;
-    headSha?: string;
-    blockedSince?: number;
-  };
-};
-
-export type PullRequestSnapshot = {
-  provider: PrPromptProvider;
-  url: string;
-  repoFullName?: string;
-  number?: number;
-  status: string;
-  headSha?: string;
-  checks: PullRequestCheckStatus;
-  mergeability: PullRequestMergeability;
-  observedAt: number;
+  lastStep?: DeliveryLastStep;
 };
 
 /** What happened to the last request, from its receipt. */
@@ -124,11 +144,6 @@ const TRANSIENT_BLOCK_REASONS: ReadonlySet<string> = new Set([
 
 export type DeliveryStatus = SessionAutoDeliveryStatus;
 
-export type DeliveryStepDecision =
-  | { step: 'create_pr' }
-  | { step: 'fix_ci' | 'resolve_conflicts'; attempt: number; pr: PullRequestSnapshot }
-  | { step: 'merge'; pr: PullRequestSnapshot };
-
 export type DeliveryDecision = {
   status: DeliveryStatus;
   progress: DeliveryProgress;
@@ -144,28 +159,26 @@ const emptyAttempts = (): DeliveryPrAttempts => ({
   mergeHeads: [],
 });
 
+const cloneAttempts = (
+  source: Pick<DeliveryPrAttempts, 'fixHeads' | 'conflictHeads' | 'mergeHeads' | 'unreportedCi'> & {
+    readyRequested?: boolean;
+  }
+): DeliveryPrAttempts => ({
+  fixHeads: [...source.fixHeads],
+  conflictHeads: [...source.conflictHeads],
+  mergeHeads: [...source.mergeHeads],
+  ...(source.readyRequested ? { readyRequested: true } : {}),
+  ...(source.unreportedCi ? { unreportedCi: { ...source.unreportedCi } } : {}),
+});
+
 function readPrAttempts(progress: DeliveryProgress, url: string): DeliveryPrAttempts {
   const existing = progress.prAttempts?.[url];
-  if (existing) {
-    return {
-      fixHeads: [...existing.fixHeads],
-      conflictHeads: [...existing.conflictHeads],
-      mergeHeads: [...existing.mergeHeads],
-      ...(existing.unreportedCi ? { unreportedCi: { ...existing.unreportedCi } } : {}),
-    };
-  }
-  if (progress.prUrl === url) {
-    return {
-      fixHeads: [...progress.fixHeads],
-      conflictHeads: [...progress.conflictHeads],
-      mergeHeads: [...progress.mergeHeads],
-      ...(progress.unreportedCi ? { unreportedCi: { ...progress.unreportedCi } } : {}),
-    };
-  }
+  if (existing) return cloneAttempts(existing);
+  if (progress.prUrl === url) return cloneAttempts(progress);
   return emptyAttempts();
 }
 
-/** Mirrors active PR attempts onto legacy top-level fields for checkpoint backward compatibility. */
+/** Mirrors legacy pre-multi-PR attempt fields onto top-level progress; new per-PR fields stay in `prAttempts[url]`. */
 function writePrAttempts(
   progress: DeliveryProgress,
   url: string,
@@ -179,13 +192,23 @@ function writePrAttempts(
 }
 
 function stepStatusPayload(
-  step: DeliveryStep,
-  attempt?: number
+  step: DeliveryLastStep | DeliveryStepDecision
 ): { state: 'pr' | 'merge' } | { state: 'fix' | 'conflict'; attempt?: number } {
-  if (step === 'create_pr') return { state: 'pr' };
-  if (step === 'merge') return { state: 'merge' };
-  return { state: step === 'fix_ci' ? 'fix' : 'conflict', ...(attempt ? { attempt } : {}) };
+  switch (step.step) {
+    case 'create_pr':
+    case 'mark_ready':
+      return { state: 'pr' };
+    case 'merge':
+      return { state: 'merge' };
+    case 'fix_ci':
+      return { state: 'fix', ...(step.attempt ? { attempt: step.attempt } : {}) };
+    case 'resolve_conflicts':
+      return { state: 'conflict', ...(step.attempt ? { attempt: step.attempt } : {}) };
+  }
 }
+
+const lastStepPrUrl = (step: DeliveryLastStep | undefined): string | undefined =>
+  step && step.step !== 'create_pr' ? step.prUrl : undefined;
 
 /** Pure decision from durable progress and the latest provider-neutral observations. */
 export function decideDelivery(input: {
@@ -219,36 +242,48 @@ export function decideDelivery(input: {
       ? { prUrl: url, prIndex: index + 1, prTotal: total }
       : { prUrl: url, prTotal: total };
   };
-  const emit = (url: string | undefined, status: DeliveryStatus): DeliveryDecision => ({
+  const emit = (
+    url: string | undefined,
+    status:
+      | { state: 'pr' | 'ci' | 'merge' | 'ready' | 'merged' }
+      | { state: 'fix' | 'conflict'; attempt?: number }
+      | { state: 'stalled'; reason: Exclude<SessionAutoDeliveryStallReason, 'request_blocked'> }
+      | { state: 'stalled'; reason: 'request_blocked'; blockReason?: string }
+  ): DeliveryDecision => ({
     status: { ...prRef(url), ...status },
     progress,
   });
+  const emitStep = (url: string | undefined, step: DeliveryStepDecision): DeliveryDecision => ({
+    ...emit(url, stepStatusPayload(step)),
+    step,
+  });
 
   const last = progress.lastStep;
+  const lastUrl = lastStepPrUrl(last) ?? progress.prUrl;
   if (last && input.lastStep?.state === 'outstanding') {
     if (last.blockedSince !== undefined) {
       const { blockedSince: _, ...cleared } = last;
       progress.lastStep = cleared;
     }
-    return emit(last.prUrl ?? progress.prUrl, stepStatusPayload(last.step, last.attempt));
+    return emit(lastUrl, stepStatusPayload(last));
   }
   if (input.lastStep?.state === 'stopped')
-    return emit(last?.prUrl ?? progress.prUrl, { state: 'stalled', reason: 'stopped' });
+    return emit(lastUrl, { state: 'stalled', reason: 'stopped' });
   if (input.lastStep?.state === 'blocked') {
     if (input.lastStep.transient && last) {
       const since = last.blockedSince ?? now;
       if (last.blockedSince === undefined) progress.lastStep = { ...last, blockedSince: since };
       if (now - since < DELIVERY_TRANSIENT_BLOCK_GRACE_MS)
-        return emit(last.prUrl ?? progress.prUrl, stepStatusPayload(last.step, last.attempt));
+        return emit(lastUrl, stepStatusPayload(last));
     }
-    return emit(last?.prUrl ?? progress.prUrl, {
+    return emit(lastUrl, {
       state: 'stalled',
       reason: 'request_blocked',
       ...(input.lastStep.reason ? { blockReason: input.lastStep.reason } : {}),
     });
   }
   if (input.lastStep?.state === 'failed')
-    return emit(last?.prUrl ?? progress.prUrl, { state: 'stalled', reason: 'request_failed' });
+    return emit(lastUrl, { state: 'stalled', reason: 'request_failed' });
   const settledAt = input.lastStep?.state === 'settled' ? input.lastStep.at : undefined;
 
   if (!progress.prUrls?.length) {
@@ -259,10 +294,7 @@ export function decideDelivery(input: {
       progress.prUrl = input.candidates[0];
     } else if (!progress.createRequested) {
       progress.createRequested = true;
-      return {
-        ...emit(undefined, { state: 'pr' }),
-        step: { step: 'create_pr' },
-      };
+      return emitStep(undefined, { step: 'create_pr' });
     } else if (settledAt !== undefined && now - settledAt > DELIVERY_PR_CREATION_GRACE_MS) {
       return emit(undefined, { state: 'stalled', reason: 'pr_not_created' });
     } else {
@@ -292,38 +324,59 @@ export function decideDelivery(input: {
   if (!activeUrl || !pr || pr.url !== activeUrl) return emit(activeUrl, { state: 'ci' });
   if (pr.status === 'merged') return { ...emit(activeUrl, { state: 'merged' }), finished: true };
   if (pr.status === 'closed') return stalled('pr_closed');
-  if (pr.status === 'draft') return stalled('pr_draft');
   if (pr.mergeability === 'queued') return emit(activeUrl, { state: 'merge' });
-  const lastStepForActive = !last?.prUrl || last.prUrl === activeUrl;
-  if (!pr.headSha || (lastStepForActive && settledAt !== undefined && pr.observedAt <= settledAt))
-    return emit(activeUrl, { state: 'ci' });
+  const lastStepForActive = !lastStepPrUrl(last) || lastStepPrUrl(last) === activeUrl;
+  if (lastStepForActive && settledAt !== undefined && pr.observedAt <= settledAt)
+    return emit(activeUrl, { state: pr.status === 'draft' ? 'pr' : 'ci' });
   if (input.workspacePending) return stalled('workspace_unpushed');
-  const head = pr.headSha;
   const attempts = readPrAttempts(progress, activeUrl);
+  if (pr.status === 'draft') {
+    if (attempts.readyRequested) return stalled('pr_draft');
+    attempts.readyRequested = true;
+    writePrAttempts(progress, activeUrl, attempts);
+    return emitStep(activeUrl, { step: 'mark_ready', pr });
+  }
+  if (!pr.headSha) return emit(activeUrl, { state: 'ci' });
+  const prWithHead: PullRequestWithHead = { ...pr, headSha: pr.headSha };
+  const head = prWithHead.headSha;
+
+  const requestRepair = (repair: {
+    step: 'fix_ci' | 'resolve_conflicts';
+    headsKey: 'fixHeads' | 'conflictHeads';
+    enabled: boolean;
+    disabledReason: 'ci_failed' | 'conflicts';
+    limitReason: 'ci_limit' | 'conflict_limit';
+  }): DeliveryDecision => {
+    if (!repair.enabled) return stalled(repair.disabledReason);
+    if (attempts[repair.headsKey].includes(head)) return stalled('no_new_commit');
+    if (attempts[repair.headsKey].length >= DELIVERY_ATTEMPT_LIMIT)
+      return stalled(repair.limitReason);
+    attempts[repair.headsKey] = [...attempts[repair.headsKey], head];
+    writePrAttempts(progress, activeUrl, attempts);
+    return emitStep(activeUrl, {
+      step: repair.step,
+      attempt: attempts[repair.headsKey].length,
+      pr: prWithHead,
+    });
+  };
 
   if (pr.mergeability === 'conflicts') {
-    if (!options.resolveConflicts) return stalled('conflicts');
-    if (attempts.conflictHeads.includes(head)) return stalled('no_new_commit');
-    if (attempts.conflictHeads.length >= DELIVERY_ATTEMPT_LIMIT) return stalled('conflict_limit');
-    attempts.conflictHeads = [...attempts.conflictHeads, head];
-    writePrAttempts(progress, activeUrl, attempts);
-    const attempt = attempts.conflictHeads.length;
-    return {
-      ...emit(activeUrl, { state: 'conflict', attempt }),
-      step: { step: 'resolve_conflicts', attempt, pr },
-    };
+    return requestRepair({
+      step: 'resolve_conflicts',
+      headsKey: 'conflictHeads',
+      enabled: options.resolveConflicts,
+      disabledReason: 'conflicts',
+      limitReason: 'conflict_limit',
+    });
   }
   if (pr.checks === 'failed') {
-    if (!options.fixCi) return stalled('ci_failed');
-    if (attempts.fixHeads.includes(head)) return stalled('no_new_commit');
-    if (attempts.fixHeads.length >= DELIVERY_ATTEMPT_LIMIT) return stalled('ci_limit');
-    attempts.fixHeads = [...attempts.fixHeads, head];
-    writePrAttempts(progress, activeUrl, attempts);
-    const attempt = attempts.fixHeads.length;
-    return {
-      ...emit(activeUrl, { state: 'fix', attempt }),
-      step: { step: 'fix_ci', attempt, pr },
-    };
+    return requestRepair({
+      step: 'fix_ci',
+      headsKey: 'fixHeads',
+      enabled: options.fixCi,
+      disabledReason: 'ci_failed',
+      limitReason: 'ci_limit',
+    });
   }
   if (pr.checks === 'none') {
     if (attempts.unreportedCi?.head !== head)
@@ -340,10 +393,7 @@ export function decideDelivery(input: {
   if (attempts.mergeHeads.includes(head)) return stalled('merge_failed');
   attempts.mergeHeads = [...attempts.mergeHeads, head];
   writePrAttempts(progress, activeUrl, attempts);
-  return {
-    ...emit(activeUrl, { state: 'merge' }),
-    step: { step: 'merge', pr },
-  };
+  return emitStep(activeUrl, { step: 'merge', pr: prWithHead });
 }
 
 export const deliveryCheckpointId = (sessionId: string) =>
@@ -392,6 +442,9 @@ const isMergeability = (value: unknown): value is PullRequestMergeability =>
   value === 'queued' ||
   value === 'unknown';
 
+const isPrStatus = (value: unknown): value is PrStatus =>
+  value === 'open' || value === 'draft' || value === 'merged' || value === 'closed';
+
 const isProvider = (value: unknown): value is PrPromptProvider =>
   value === 'github' || value === 'gitlab' || value === 'other';
 
@@ -403,7 +456,7 @@ export function readPullRequestSnapshot(
   const checkpoint = ledger.checkpoint(pullRequestCheckpointId(sessionId, url));
   if (!checkpoint) return undefined;
   const data = checkpoint.data;
-  if (typeof data.status !== 'string') return undefined;
+  if (!isPrStatus(data.status)) return undefined;
   const provider = isProvider(data.provider) ? data.provider : inferPullRequestProvider(url);
   const checks = isCheckStatus(data.checks)
     ? data.checks
@@ -529,32 +582,16 @@ export function advanceDelivery(input: {
   const activeUrl = decision.progress.prUrl;
   const observed = activeUrl ? prs[activeUrl] : undefined;
   if (decision.step) {
-    const stepDecision = decision.step;
-    const pr = stepDecision.step === 'create_pr' ? undefined : stepDecision.pr;
-    const attempt =
-      stepDecision.step === 'fix_ci' || stepDecision.step === 'resolve_conflicts'
-        ? stepDecision.attempt
-        : undefined;
-    const prKey = pr ? automationIdentity(pr.url).slice(0, 8) : 'none';
-    const eventId = [
-      meta.id,
-      decision.progress.epoch,
-      prKey,
-      stepDecision.step,
-      pr?.headSha ?? 'none',
-      attempt ?? 0,
-    ].join(':');
-    const lastStep = {
-      eventId,
-      step: stepDecision.step,
-      ...(attempt ? { attempt } : {}),
-      ...(pr ? { prUrl: pr.url } : {}),
-      ...(pr?.headSha ? { headSha: pr.headSha } : {}),
-    };
+    const { lastStep, event } = buildDeliveryStepEvent({
+      workspaceId: ledger.workspaceId,
+      meta,
+      epoch: decision.progress.epoch,
+      stepDecision: decision.step,
+      options,
+      now,
+    });
     decision.progress.lastStep = lastStep;
-    ledger.publish(
-      deliveryEvent(ledger.workspaceId, meta, decision.progress.epoch, lastStep, pr, options, now)
-    );
+    ledger.publish(event);
   }
   if (
     JSON.stringify(decision.progress) !== JSON.stringify(progress) ||
@@ -564,18 +601,68 @@ export function advanceDelivery(input: {
   return observed ? { ...decision, observed } : decision;
 }
 
-function deliveryEvent(
-  workspaceId: string,
-  meta: SessionMeta,
-  epoch: number,
-  step: NonNullable<DeliveryProgress['lastStep']>,
-  pr: PullRequestSnapshot | undefined,
-  options: AutoDeliverOptions,
-  now: number
-): AutomationEvent {
+function buildDeliveryStepEvent({
+  workspaceId,
+  meta,
+  epoch,
+  stepDecision,
+  options,
+  now,
+}: {
+  workspaceId: string;
+  meta: SessionMeta;
+  epoch: number;
+  stepDecision: DeliveryStepDecision;
+  options: AutoDeliverOptions;
+  now: number;
+}): { lastStep: DeliveryLastStep; event: AutomationEvent } {
   const sessionId = meta.id;
-  return {
-    id: step.eventId,
+  const pr = stepDecision.step === 'create_pr' ? undefined : stepDecision.pr;
+  const attempt =
+    stepDecision.step === 'fix_ci' || stepDecision.step === 'resolve_conflicts'
+      ? stepDecision.attempt
+      : undefined;
+  const prKey = pr ? automationIdentity(pr.url).slice(0, 8) : 'none';
+  const eventId = [
+    sessionId,
+    epoch,
+    prKey,
+    stepDecision.step,
+    pr?.headSha ?? 'none',
+    attempt ?? 0,
+  ].join(':');
+
+  let lastStep: DeliveryLastStep;
+  switch (stepDecision.step) {
+    case 'create_pr':
+      lastStep = { eventId, step: 'create_pr' };
+      break;
+    case 'mark_ready':
+      lastStep = { eventId, step: 'mark_ready', prUrl: stepDecision.pr.url };
+      break;
+    case 'fix_ci':
+    case 'resolve_conflicts':
+      lastStep = {
+        eventId,
+        step: stepDecision.step,
+        prUrl: stepDecision.pr.url,
+        headSha: stepDecision.pr.headSha,
+        attempt: stepDecision.attempt,
+      };
+      break;
+    case 'merge':
+      lastStep = {
+        eventId,
+        step: 'merge',
+        prUrl: stepDecision.pr.url,
+        headSha: stepDecision.pr.headSha,
+      };
+      break;
+  }
+
+  const provider = pr?.provider ?? resolveProjectRemoteRepo(meta.project)?.provider;
+  const event: AutomationEvent = {
+    id: eventId,
     source: DELIVERY_EVENT_SOURCE,
     type: DELIVERY_EVENT_TYPE,
     version: 1,
@@ -583,18 +670,20 @@ function deliveryEvent(
     observedAt: now,
     scope: { workspaceId, sessionId },
     data: {
-      step: step.step,
-      ...(step.attempt ? { attempt: step.attempt } : {}),
+      step: stepDecision.step,
+      ...(attempt ? { attempt } : {}),
+      ...(provider ? { provider } : {}),
       ...(pr
         ? {
-            provider: pr.provider,
             prUrl: pr.url,
             ...(pr.repoFullName ? { repoFullName: pr.repoFullName } : {}),
             ...(pr.number !== undefined ? { prNumber: pr.number } : {}),
+            ...(pr.headSha ? { headSha: pr.headSha } : {}),
           }
         : {}),
-      ...(step.headSha ? { headSha: step.headSha } : {}),
-      ...(step.step === 'merge' && options.mergeMethod ? { mergeMethod: options.mergeMethod } : {}),
+      ...(stepDecision.step === 'merge' && options.mergeMethod
+        ? { mergeMethod: options.mergeMethod }
+        : {}),
       ...(meta.projectRun ? { projectGroup: true } : {}),
     },
     provenance: 'command',
@@ -602,6 +691,8 @@ function deliveryEvent(
     correlationId: `auto-delivery/${sessionId}/${epoch}`,
     depth: 0,
   };
+
+  return { lastStep, event };
 }
 
 /**
@@ -615,60 +706,112 @@ export function deliveryStepCurrent(
 ): ConditionObservation {
   const step = readDeliveryProgress(ledger, sessionId)?.lastStep;
   if (step?.eventId !== eventId) return { value: 'no', reason: 'delivery_step_replaced' };
-  if (step.step === 'create_pr' || !step.prUrl) return { value: 'yes', reason: 'delivery_current' };
+  if (step.step === 'create_pr') return { value: 'yes', reason: 'delivery_current' };
+  if (!step.prUrl) return { value: 'no', reason: 'delivery_pr_changed' };
   const pr = readPullRequestSnapshot(ledger, sessionId, step.prUrl);
   if (!pr) return { value: 'unknown', reason: 'delivery_pr_unobserved' };
-  if (
-    pr.status !== 'open' ||
-    pr.headSha !== step.headSha ||
-    (step.step === 'merge' && pr.mergeability === 'queued')
-  )
-    return { value: 'no', reason: 'delivery_pr_changed' };
-  return { value: 'yes', reason: 'delivery_current' };
+  switch (step.step) {
+    case 'mark_ready':
+      return pr.status === 'draft'
+        ? { value: 'yes', reason: 'delivery_current' }
+        : { value: 'no', reason: 'delivery_pr_changed' };
+    case 'fix_ci':
+    case 'resolve_conflicts':
+      return pr.status === 'open' && pr.headSha === step.headSha
+        ? { value: 'yes', reason: 'delivery_current' }
+        : { value: 'no', reason: 'delivery_pr_changed' };
+    case 'merge':
+      return pr.status === 'open' && pr.headSha === step.headSha && pr.mergeability !== 'queued'
+        ? { value: 'yes', reason: 'delivery_current' }
+        : { value: 'no', reason: 'delivery_pr_changed' };
+  }
 }
 
-const deliveryValues = z
-  .object({
+const prTargetFields = {
+  provider: z.enum(['github', 'gitlab', 'other']).optional(),
+  repoFullName: z.string().min(1).optional(),
+  prNumber: z.number().int().positive().optional(),
+  prUrl: z.string().url(),
+  projectGroup: z.boolean().optional(),
+};
+
+const deliveryStepPayloadSchema = z.discriminatedUnion('step', [
+  z.object({
+    step: z.literal('create_pr'),
     provider: z.enum(['github', 'gitlab', 'other']).optional(),
-    repoFullName: z.string().min(1).optional(),
-    prNumber: z.number().int().positive().optional(),
-    prUrl: z.string().url().optional(),
-    headSha: z.string().min(1).optional(),
-    mergeMethod: z.enum(['auto', 'squash', 'merge', 'rebase']).optional(),
     projectGroup: z.boolean().optional(),
-  })
-  .passthrough();
+  }),
+  z.object({ step: z.literal('mark_ready'), ...prTargetFields }),
+  z.object({ step: z.literal('fix_ci'), ...prTargetFields }),
+  z.object({ step: z.literal('resolve_conflicts'), ...prTargetFields }),
+  z.object({
+    step: z.literal('merge'),
+    ...prTargetFields,
+    headSha: z.string().min(1),
+    mergeMethod: autoDeliverMergeMethodSchema.optional(),
+  }),
+]);
 
 /**
  * Auto delivery sends the same request the matching Info Bar button sends, after
  * an origin line; it adds only facts the agent cannot discover (the merged head).
  */
 export function deliveryRequest(step: string, values: unknown): string | undefined {
-  const parsed = deliveryValues.safeParse(values);
+  const input =
+    values && typeof values === 'object' && !Array.isArray(values)
+      ? { ...(values as Record<string, unknown>), step }
+      : { step };
+  const parsed = deliveryStepPayloadSchema.safeParse(input);
   if (!parsed.success) return undefined;
-  const { provider, repoFullName, prNumber, prUrl, headSha, mergeMethod } = parsed.data;
-  const target = prUrl
-    ? {
-        ...(provider ? { provider } : {}),
-        repoFullName: repoFullName ?? null,
-        prNumber: prNumber ?? null,
-        prUrl,
-      }
-    : undefined;
-  const request =
-    step === 'create_pr'
-      ? withPrBranchUpkeep(CREATE_PR_BASE_PROMPT, PR_BRANCH_UPKEEP_PROMPT)
-      : step === 'fix_ci' && target
-        ? buildFixCiRequest(target)
-        : step === 'resolve_conflicts' && target
-          ? buildResolveConflictsRequest(target)
-          : step === 'merge' && target && headSha
-            ? buildMergePrRequest({ ...target, headSha, ...(mergeMethod ? { mergeMethod } : {}) })
-            : undefined;
-  if (!request) return undefined;
+  const payload = parsed.data;
+
+  let request: string;
+  switch (payload.step) {
+    case 'create_pr':
+      request = withPrBranchUpkeep(
+        buildCreatePrBasePrompt(payload.provider),
+        PR_BRANCH_UPKEEP_PROMPT
+      );
+      break;
+    case 'mark_ready':
+      request = buildMarkReadyPrRequest({
+        ...(payload.provider ? { provider: payload.provider } : {}),
+        repoFullName: payload.repoFullName ?? null,
+        prNumber: payload.prNumber ?? null,
+        prUrl: payload.prUrl,
+      });
+      break;
+    case 'fix_ci':
+      request = buildFixCiRequest({
+        ...(payload.provider ? { provider: payload.provider } : {}),
+        repoFullName: payload.repoFullName ?? null,
+        prNumber: payload.prNumber ?? null,
+        prUrl: payload.prUrl,
+      });
+      break;
+    case 'resolve_conflicts':
+      request = buildResolveConflictsRequest({
+        ...(payload.provider ? { provider: payload.provider } : {}),
+        repoFullName: payload.repoFullName ?? null,
+        prNumber: payload.prNumber ?? null,
+        prUrl: payload.prUrl,
+      });
+      break;
+    case 'merge':
+      request = buildMergePrRequest({
+        ...(payload.provider ? { provider: payload.provider } : {}),
+        repoFullName: payload.repoFullName ?? null,
+        prNumber: payload.prNumber ?? null,
+        prUrl: payload.prUrl,
+        headSha: payload.headSha,
+        ...(payload.mergeMethod ? { mergeMethod: payload.mergeMethod } : {}),
+      });
+      break;
+  }
+
   return withQuickActionOrigin(
     AUTO_DELIVERY_ORIGIN_PROMPT,
-    parsed.data.projectGroup ? withProjectGroupPrScope(request) : request
+    payload.projectGroup ? withProjectGroupPrScope(request) : request
   );
 }
 
@@ -773,9 +916,10 @@ export class DeliveryCoordinator {
           const record = await manager.repo.getDocMeta(roomId);
           const meta = record?.meta as SessionMeta | undefined;
           if (!record || !meta || isLoroRepoDocDeleted(record) || meta.isArchived) continue;
+          const effectiveMeta = await this.deliveryMeta(manager, meta);
           const decision = advanceDelivery({
             ledger,
-            meta: await this.deliveryMeta(manager, meta),
+            meta: effectiveMeta,
             options,
             now,
           });
@@ -802,8 +946,8 @@ export class DeliveryCoordinator {
                     observedAt: pr.observedAt,
                   }
                 : {}),
-              workspaceDirty: meta.workspaceDirty,
-              workspaceUnpushed: meta.workspaceUnpushed,
+              workspaceDirty: effectiveMeta.workspaceDirty,
+              workspaceUnpushed: effectiveMeta.workspaceUnpushed,
             });
             await manager.repo.upsertDocMeta(roomId, {
               autoDelivery: { ...decision.status, updatedAt: now },
