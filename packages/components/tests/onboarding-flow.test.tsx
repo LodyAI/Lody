@@ -14,7 +14,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore, type Store } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MachineId, ProviderSetupTask, WorkspaceId } from '@lody/shared';
+import {
+  getMachineRoomId,
+  type MachineId,
+  type ProviderSetupTask,
+  type WorkspaceId,
+} from '@lody/shared';
 
 const mocks = vi.hoisted(() => ({
   personalAuthorization: 'authorized',
@@ -57,6 +62,10 @@ vi.mock('../src/lib/native-browser', () => ({
   openExternalUrl: mocks.openExternalUrl,
 }));
 
+vi.mock('../src/components/onboarding/tour/tour-still', () => ({
+  TourStill: () => null,
+}));
+
 import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import { runtimeAtom } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
@@ -81,11 +90,20 @@ import {
 } from '@lody/platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
+  desktopOnboardingPhaseAtom,
+  developerModeEnabledAtom,
   electronLoginErrorAtom,
   electronLoginErrorDetailAtom,
   electronLoginPhaseAtom,
+  lodyAgentBetaEnabledAtom,
+  lodyAgentSpotlightSeenAtom,
+  machineMetaCacheAtom,
+  settingsActiveTabAtom,
+  settingsDialogOpenAtom,
+  settingsSelectedMachineIdAtom,
   userAtom,
 } from '../src/atoms';
+import { Route as OnboardingRoute } from '../src/routes/onboarding';
 import { ErrorBoundary } from '../src/components/error-boundary';
 
 const workspaceId = 'workspace-1' as WorkspaceId;
@@ -147,7 +165,11 @@ describe('desktop onboarding flow', () => {
     mocks.workspaceRepos = [];
     mocks.createGitHubInstallState.mockResolvedValue({ state: 'github-state-1' });
     mocks.openExternalUrl.mockResolvedValue(true);
-    mocks.useVisibleLocalProjects.mockReturnValue({ projects: new Map() });
+    mocks.useVisibleLocalProjects.mockReturnValue({
+      projects: new Map(),
+      accessByProjectKey: new Map(),
+      isLoading: false,
+    });
     installElectronWindowIpc();
 
     store = createStore();
@@ -310,6 +332,8 @@ describe('desktop onboarding flow', () => {
           },
         ],
       ]),
+      accessByProjectKey: new Map(),
+      isLoading: false,
     });
     const back = vi.fn();
     const platform = {
@@ -782,6 +806,184 @@ describe('desktop onboarding flow', () => {
       repoFullName: 'org/gamma',
       name: 'org/gamma',
     });
+  });
+
+  it('routes onboarding Set up Lody Agent CTA and showcase chip into the Harness wizard instead of AgentConfigDialog', async () => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        os: 'darwin',
+        hostType: 'local',
+        ownerUserId: 'account',
+      } as never,
+    });
+    const onCompleted = vi.fn().mockResolvedValue(true);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={onCompleted} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Set up Lody Agent').click();
+    });
+
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+    expect(onCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryPoint: 'lody_agent_setup',
+        sourceStep: 'providers',
+        openSettings: { tab: 'lody-agent', machineId },
+      })
+    );
+
+    // Showcase chip routes through the same Harness setup handoff rather than AgentConfigDialog.
+    onCompleted.mockClear();
+    const showcaseChip = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (button) => button.getAttribute('title') === 'Lody Agent'
+    );
+    expect(showcaseChip).toBeDefined();
+
+    await act(async () => {
+      showcaseChip!.click();
+    });
+
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    expect(onCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryPoint: 'lody_agent_setup',
+        sourceStep: 'providers',
+        openSettings: { tab: 'lody-agent', machineId },
+      })
+    );
+  });
+
+  it('completes the onboarding route and opens Settings -> Lody Agent for the local machine', async () => {
+    const completeOnboarding = vi.fn().mockResolvedValue({ ok: true });
+    Object.defineProperty(window, 'ipc', {
+      configurable: true,
+      value: {
+        invoke: async (channel: string, ...args: unknown[]) => {
+          if (channel === 'cli.getState') return mocks.getCliState();
+          if (channel === 'app.completeOnboarding') return completeOnboarding(...args);
+          throw new Error(`unexpected invoke ${channel}`);
+        },
+        on: (channel: string, listener: (payload: unknown) => void) => {
+          if (channel === 'cli.state') return mocks.onCliState(listener);
+          return () => {};
+        },
+        send: () => {},
+      },
+    });
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        os: 'darwin',
+        hostType: 'local',
+        ownerUserId: 'account',
+      } as never,
+    });
+    store.set(settingsDialogOpenAtom, false);
+    store.set(settingsActiveTabAtom, 'preferences');
+
+    const OnboardingComponent = OnboardingRoute.options.component!;
+    const base = createRootRoute({ component: Outlet });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ['/onboarding'] }),
+      routeTree: base.addChildren([
+        createRoute({
+          getParentRoute: () => base,
+          path: '/onboarding',
+          component: OnboardingComponent,
+        }),
+        createRoute({
+          getParentRoute: () => base,
+          path: '/$workspaceName/chat',
+          component: () => <p>Workspace chat</p>,
+        }),
+      ]),
+    });
+
+    await act(async () => {
+      await router.load();
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <RouterProvider router={router} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Set up Lody Agent').click();
+      await Promise.resolve();
+    });
+
+    expect(router.state.location.pathname).toBe('/workspace-1/chat');
+    expect(container.textContent).toContain('Workspace chat');
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
+    expect(store.get(settingsSelectedMachineIdAtom)).toBe(machineId);
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+    expect(completeOnboarding).toHaveBeenCalledOnce();
+  });
+
+  it('marks Lody Agent spotlight seen on onboarding completion only when Beta spotlight is enabled', async () => {
+    store.set(developerModeEnabledAtom, false);
+    store.set(lodyAgentBetaEnabledAtom, false);
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'summary');
+    const onCompleted = vi.fn().mockResolvedValue(true);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={onCompleted} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Enter Lody').click();
+    });
+
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(false);
+
+    // When both Developer mode and Lody Agent Beta are opted in, onboarding marks spotlight seen.
+    onCompleted.mockClear();
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(lodyAgentBetaEnabledAtom, true);
+    });
+
+    await act(async () => {
+      findButton(container, 'Enter Lody').click();
+    });
+
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
   });
 });
 

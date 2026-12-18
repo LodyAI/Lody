@@ -432,6 +432,16 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+/**
+ * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
+ * Requiring both the feature gate and the explicit Beta opt-in guarantees that
+ * promoting Lody Agent to default-on never fires an unsolicited modal on
+ * workspace load for users who did not opt into Beta.
+ */
+export const lodyAgentSpotlightEnabledAtom = atom(
+  (get) => get(lodyAgentFeatureEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+);
+
 export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
 
 export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
