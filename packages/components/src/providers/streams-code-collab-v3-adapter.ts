@@ -34,8 +34,8 @@ export function createStreamsCodeCollabV3ReadAdapter(
 ) {
   const listeners = new Set<() => void>();
   const targets = new Map<string, { view: SessionAccessView; epoch: number }>();
-  // Missing access after a verified advertisement is not an old Host. Keep
-  // that case distinct until the authenticated directory explicitly returns a row.
+  // Once a machine advertises v3, only an authenticated owner advertisement
+  // can restore it. A shared row or an absent field cannot restore legacy RPC.
   const withdrawn = new Set<string>();
   let sequence = 0;
   let loginEpoch = 0;
@@ -50,13 +50,16 @@ export function createStreamsCodeCollabV3ReadAdapter(
     targets.clear();
     notify();
   }
-  function setToken(next: string | null) {
-    if (token === next || (deps.signal.aborted && next)) return;
-    token = next;
+  function retireLogin() {
     const retired = active;
     active = undefined;
     retired?.close();
     invalidate();
+  }
+  function setToken(next: string | null) {
+    if (token === next || (deps.signal.aborted && next)) return;
+    token = next;
+    retireLogin();
   }
   function authenticated() {
     const session = deps.session.get();
@@ -65,23 +68,41 @@ export function createStreamsCodeCollabV3ReadAdapter(
   function open(loginToken: string) {
     const life = new AbortController();
     const lease = acquireSessionAccessStore(deps.port, deps.accountId, deps.workspaceId);
+    let status = lease.store.getSnapshot().listStatus;
     const changed = () => {
-      const { views } = lease.store.getSnapshot();
+      if (life.signal.aborted) return;
+      const { views, listStatus } = lease.store.getSnapshot();
+      // An empty completed list must also wake legacy targets waiting for admission.
+      if (listStatus === 'ready' && listStatus !== status) loginEpoch = ++sequence;
+      status = listStatus;
+      // A single-machine read in another panel cannot complete this list.
+      if (status === 'pending') return;
+      if (status === 'failed') {
+        invalidate();
+        return;
+      }
       for (const [machineId, target] of targets) {
-        if (!views.has(machineId)) withdrawn.add(machineId);
-        if (!jsonValueEqual(views.get(machineId), target.view)) targets.delete(machineId);
+        if (!jsonValueEqual(views.get(machineId), target.view)) {
+          withdrawn.add(machineId);
+          targets.delete(machineId);
+        }
       }
       for (const [machineId, view] of views) {
-        withdrawn.delete(machineId);
         // On ordinary listSessionAccess rows canManage is the authenticated
         // registration owner check. Neither SessionMeta nor MachineMeta proves it.
-        if (view.canManage === true && view.codeCollabV3StreamsContext && !targets.has(machineId)) {
+        if (
+          view.canManage === true &&
+          view.codeCollabV3StreamsContext !== undefined &&
+          !targets.has(machineId)
+        ) {
+          withdrawn.delete(machineId);
           targets.set(machineId, { view, epoch: ++sequence });
         }
       }
       notify();
     };
     const unsubscribe = lease.store.subscribe(changed);
+    if (status === 'failed') void lease.store.refresh();
     let generation: string | undefined;
     const signProof = createEd25519CodeCollabV3ReadProofSigner({
       workspaceId: deps.workspaceId,
@@ -121,6 +142,7 @@ export function createStreamsCodeCollabV3ReadAdapter(
     });
     return {
       signProof,
+      listStatus: () => status,
       generation: () => generation,
       changed,
       close() {
@@ -132,8 +154,20 @@ export function createStreamsCodeCollabV3ReadAdapter(
   }
 
   const unsubscribe = deps.session.subscribe(() => {
-    if (!authenticated()) setToken(null);
-    else if (!active && token) invalidate();
+    const session = deps.session.get();
+    if (authenticated()) {
+      if (!active && token) invalidate();
+      return;
+    }
+    // A temporary auth check can end with the exact same token. Retire its
+    // signing material immediately, but keep the token dormant until verified.
+    if (
+      (session.status === 'loading' &&
+        (!session.localAccountId || session.localAccountId === deps.accountId)) ||
+      (session.status === 'unauthenticated' && session.uncertain)
+    ) {
+      if (active) retireLogin();
+    } else setToken(null);
   });
   deps.signal.addEventListener(
     'abort',
@@ -151,6 +185,9 @@ export function createStreamsCodeCollabV3ReadAdapter(
       return () => {
         listeners.delete(listener);
       };
+    },
+    isPending() {
+      return !token || !authenticated() || active?.listStatus() === 'pending';
     },
     getEpoch(machineId: MachineId) {
       return targets.get(machineId)?.epoch ?? (withdrawn.has(machineId) ? -loginEpoch : loginEpoch);
@@ -175,12 +212,12 @@ export function createStreamsCodeCollabV3ReadAdapter(
         active = open(token);
         active.changed();
       }
+      if (access.isPending()) return null;
+      if (active?.listStatus() === 'failed') return { status: 'error', code: 'unavailable' };
       const context = resolve(machineId);
-      return context
-        ? { status: 'ok', ...context }
-        : withdrawn.has(machineId)
-          ? { status: 'error', code: 'permission_denied' }
-          : null;
+      if (context) return { status: 'ok', ...context };
+      if (targets.has(machineId)) return { status: 'error', code: 'unavailable' };
+      return withdrawn.has(machineId) ? { status: 'error', code: 'permission_denied' } : null;
     },
     async sendRequest({ plane, machineId, method, params, options }) {
       const login = active;

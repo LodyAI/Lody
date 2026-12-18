@@ -1,6 +1,7 @@
 import { createStore, type PlatformSessionState, type SessionAccessPort } from '@lody/platform';
 import { createStreamsCodeCollabV3ReadAdapter } from '../src/providers/streams-code-collab-v3-adapter';
 import { acquireSessionAccessStore } from '../src/lib/session-access-store';
+import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
   LoroStreamsMachineRpcClient,
   decryptCodeCollabV2RpcPayload,
@@ -3507,6 +3508,14 @@ describe('Agent configuration control', () => {
       await shared.store.refresh();
       expect(await readContext()).toBeNull();
       expect(sent).toHaveLength(0);
+      const decoded = cloudOperations.machines.listSessionAccess.decode!([
+        { ...view, codeCollabV3StreamsContext: { ...context, hostInstance: '' } },
+      ]);
+      if (!decoded.ok) throw Error('Lost access row');
+      rows = decoded.data;
+      await shared.store.refresh();
+      expect(await readContext()).toEqual({ status: 'error', code: 'unavailable' });
+      expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
       rows = [view];
       await shared.store.refresh();
       expect(await readContext()).toEqual({
@@ -3557,7 +3566,7 @@ describe('Agent configuration control', () => {
       expect(issued[2]!.callerDeviceId).not.toBe(issued[0]!.callerDeviceId);
       rows = [{ ...view, canManage: false }];
       await shared.store.refresh();
-      expect(await readContext()).toBeNull();
+      expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
       expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
       lifetime.abort();
       expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });

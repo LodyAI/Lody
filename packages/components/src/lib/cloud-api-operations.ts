@@ -305,7 +305,10 @@ const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
     readSharedSessionIds: z.array(z.string()),
-    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.optional().catch(undefined),
+    // Keep malformed advertisements distinct from an older Host that omitted the field.
+    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.nullable()
+      .optional()
+      .catch(null),
     canManage: z.boolean(),
   })
   .passthrough();

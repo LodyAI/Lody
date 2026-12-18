@@ -446,10 +446,22 @@ export function codeCollabV3Base64DecodedByteLength(value: string): number | nul
   return (value.length / 4) * 3 - padding;
 }
 
+type Base64Globals = {
+  Buffer?: {
+    from(
+      bytes: ArrayBufferLike,
+      offset: number,
+      length: number
+    ): { toString(encoding: 'base64'): string };
+    from(encoded: string, encoding: 'base64'): Uint8Array;
+  };
+};
+
 export function encodeCodeCollabV3Base64(bytes: Uint8Array): string {
   if (bytes.byteLength === 0) return '';
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  const buffer = (globalThis as Base64Globals).Buffer;
+  if (buffer) {
+    return buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
   }
   let binary = '';
   const chunk = 0x8000;
@@ -464,8 +476,9 @@ export function decodeCodeCollabV3Base64(value: string): Uint8Array {
     throw new Error('Invalid standard padded base64');
   }
   if (value.length === 0) return new Uint8Array(0);
-  if (typeof Buffer !== 'undefined') {
-    const buf = Buffer.from(value, 'base64');
+  const buffer = (globalThis as Base64Globals).Buffer;
+  if (buffer) {
+    const buf = buffer.from(value, 'base64');
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
   const binary = atob(value);

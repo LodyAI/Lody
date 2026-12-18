@@ -26,7 +26,9 @@ without a trusted grant verifier. Both adapters reject remote v3 Save.
 
 The ordinary renderer borrows the authenticated Session access subscription.
 Only the registered machine owner (`canManage: true`) with a matching, valid
-`codeCollabV3StreamsContext` selects v3. Shared machines retain the existing path.
+`codeCollabV3StreamsContext` selects v3. Machines first seen as shared or on an
+older Host retain the existing path. A malformed owner advertisement or subsequent
+loss of ownership or v3 blocks fallback for that machine in this workspace runtime.
 Changes to the row, login or identity generation invalidate old UI state and replies.
 The Host independently checks access to the requested Session and resolved owner.
 

@@ -2,7 +2,9 @@
 export interface SessionAccessView {
   readonly machineId: string;
   readonly readSharedSessionIds: readonly string[];
-  readonly codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
+  readonly codeCollabV3StreamsContext?:
+    | import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext
+    | null;
   readonly canManage: boolean;
   readonly memberReadSharedSessions?: readonly {
     readonly sessionId: string;

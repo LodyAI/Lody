@@ -200,6 +200,7 @@ export function materializeCodeCollabV2FileIndexForFileProvider(args: {
 }
 
 type ProviderTextStateRef = {
+  readonly runtime: object | null;
   readonly key: string;
   readonly state: CodeCollabSessionFileProviderTextState;
 };
@@ -512,8 +513,9 @@ export function useCodeCollabSessionFileProvider(
     ownerSessionId,
     sessionId,
   ].join('\u0000');
-  if (textStateRef.current?.key !== textStateKey) {
+  if (textStateRef.current?.key !== textStateKey || textStateRef.current.runtime !== runtime) {
     textStateRef.current = {
+      runtime,
       key: textStateKey,
       state: createCodeCollabSessionFileProviderTextState(),
     };
@@ -612,10 +614,6 @@ export function useCodeCollabSessionFileProvider(
   const v3HandshakeRef = useRef<{
     readonly key: object;
     readonly planePromise?: Promise<FileIndexTargetPlane>;
-    readonly contextPromise?: Promise<{
-      readonly v3Plane: CodeCollabV3Plane;
-      readonly context: CodeCollabV3ContextOk | null;
-    }>;
     v3Plane: CodeCollabV3Plane;
     context: CodeCollabV3ContextOk | null;
   } | null>(null);
@@ -640,7 +638,7 @@ export function useCodeCollabSessionFileProvider(
     const contextPromise = (async (): Promise<{
       readonly v3Plane: CodeCollabV3Plane;
       readonly context: CodeCollabV3ContextOk | null;
-    }> => {
+    } | null> => {
       const targetPlane = await planePromise;
       if (cancelled) return { v3Plane: 'local', context: null };
       if (targetPlane === 'local') {
@@ -668,6 +666,9 @@ export function useCodeCollabSessionFileProvider(
         );
         if (res?.status === 'error') throw new Error(res.code);
         if (res) return { v3Plane: 'streams', context: res };
+        // Only a completed authenticated snapshot can select the old Host.
+        // The shared subscription re-arms this handshake when the list arrives.
+        if (streamsAccess?.isPending?.()) return null;
       }
       if (supportsE2eeV3ReadProbe && typeof runtime.requestCodeCollabV3Context === 'function') {
         const res = await runtime.requestCodeCollabV3Context(
@@ -685,14 +686,13 @@ export function useCodeCollabSessionFileProvider(
     v3HandshakeRef.current = {
       key: handshakeKey,
       planePromise,
-      contextPromise,
       v3Plane: 'local',
       context: null,
     };
 
     void (async () => {
       const [targetPlane, resolved] = await Promise.all([planePromise, contextPromise]);
-      if (cancelled) return;
+      if (cancelled || !resolved) return;
       if (v3HandshakeRef.current?.key === handshakeKey) {
         v3HandshakeRef.current.v3Plane = resolved.v3Plane;
         v3HandshakeRef.current.context = resolved.context;
@@ -726,6 +726,7 @@ export function useCodeCollabSessionFileProvider(
     sessionId,
     supportsE2eeV3ReadProbe,
     supportsStreamsV3ReadProbe,
+    streamsAccess,
     supportsV3ContextProbe,
   ]);
 
