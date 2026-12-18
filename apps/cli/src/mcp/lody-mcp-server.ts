@@ -6870,7 +6870,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       summary: 'Report the current web dev server so Lody can prepare its Browser preview.',
       title: 'Report frontend dev server preview',
       description:
-        "Use this immediately after starting or discovering a frontend/web dev server for the current Lody session. Report the loopback host and port before telling the user the server is ready. On remote-preview-enabled machines, a validated report from the session owner's active agent starts preparing the authenticated remote tunnel in the background. Reporting does not wait for tunnel readiness. Tell the user to click the Browser button in the bar directly above the message input to open the preview. For native iOS or Android apps running in a simulator, use lody_simulator_preview.",
+        'Use this immediately after starting or discovering a frontend/web dev server for the current Lody session. Report the loopback host and port before telling the user the server is ready. Reporting only registers a candidate. A tunnel opens on remote access or explicit sharing. Tell the user to click the Browser button in the bar directly above the message input to open the preview. For native iOS or Android apps running in a simulator, use lody_simulator_preview.',
       // Pass the full ZodObject (not `.shape`) so `.strict()` carries through to SDK
       // validation; the MCP SDK runs `safeParseAsync` against this before invoking the
       // handler, so no second `.parse(args)` is needed below.
@@ -6922,7 +6922,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         }
 
         return textResult(
-          `Preview candidate reported for ${args.protocol}://${args.host}:${args.port}${args.path ?? '/'}. Eligible remote previews prepare in the background; this response does not mean the tunnel is ready. Tell the user to click the Browser button in the bar directly above the message input to open the preview.`
+          `Preview candidate reported for ${args.protocol}://${args.host}:${args.port}${args.path ?? '/'}. Tell the user to click the Browser button in the bar directly above the message input to open the preview.`
         );
       } catch (error) {
         return textResult(`Failed to report preview candidate: ${String(error)}`, true);

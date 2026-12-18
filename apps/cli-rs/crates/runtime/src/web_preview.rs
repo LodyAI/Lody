@@ -1200,7 +1200,6 @@ fn sync_worker_holds_on_response(
 struct PreparedPreviewContext {
     sid: SessionId,
     owner: String,
-    active_user: Option<String>,
     runtime_base_url: Option<String>,
     local_project_id: Option<String>,
     is_archived: bool,
@@ -1217,7 +1216,6 @@ impl PreparedPreviewContext {
     fn into_frame(self, method: &str) -> Value {
         json!({
             "owner": self.owner,
-            "activeUser": self.active_user,
             "runtimeBaseUrl": self.runtime_base_url,
             "localProjectId": self.local_project_id,
             "isArchived": self.is_archived,
@@ -1816,12 +1814,6 @@ impl DaemonRuntime {
             }
         }
 
-        let active = if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
-            crate::invocation_context::resolve_active_invocation_context(self, caller, ws, &sid)?
-                .map(|c| c.requester_user_id)
-        } else {
-            None
-        };
         let base = if method == "session/preview-candidate-report" && !ordinary {
             None
         } else {
@@ -1840,7 +1832,6 @@ impl DaemonRuntime {
             PreparedPreviewContext {
                 sid,
                 owner,
-                active_user: active,
                 runtime_base_url: base,
                 local_project_id: meta.local_project_id,
                 is_archived: meta.is_archived,

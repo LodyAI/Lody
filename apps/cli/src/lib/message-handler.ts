@@ -11605,14 +11605,7 @@ export class MessageHandler {
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
     this.touchSession(message.sessionId);
-    // An encrypted shared member's display account is not an identity to attribute.
-    const invokingUserId =
-      dispatchContext.source === 'local' &&
-      (!this.encryptedExecution ||
-        this.executionService.getEncryptedControlPrincipal(message.sessionId)?.kind === 'owner')
-        ? this.executionService.getActiveInvocationContext(message.sessionId)?.requesterUserId
-        : undefined;
-    const response = await this.previewService.reportCandidate(message, invokingUserId);
+    const response = await this.previewService.reportCandidate(message);
     dispatchContext.send(response);
   }
 
