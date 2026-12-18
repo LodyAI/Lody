@@ -9,63 +9,122 @@ function buildWeeklyTodayEntries(): DemoTodayEntry[] {
   return [
     {
       dateOffsetDays: 0,
-      markdown: `## Today — Product Demo & v2.4 Launch Prep
-- [x] Pre-seed Standard Demo Workspace (103 multi-turn sessions, 4 machines, 5 harnesses, 6 team members)
-- [ ] Record v2.4 feature walkthrough with deterministic agent replies
-  - Highlight single-flight auth token refresh diff in \`acme-web\` (Maya Lin)
-  - Demo interactive permission approval dialog on \`Claude Code (Demo)\`
-  - Show multi-machine selector (\`MacBook Pro (Demo)\`, \`linux-gpu-01\`, \`prod-runner-us\`, \`mac-studio-lab\`)
-- [ ] Final sign-off on Stripe webhook idempotency PR with Daniel Park before 5pm freeze
-## Team Standup Notes
-- **Elena Rostova**: iOS offline queue pill and Android IME inset fixes verified on TestFlight & internal track
-- **Marcus Vance**: EU PgBouncer pool tuning and macOS Sparkle delta verification green in staging
-- **Priya Nair**: Release notes and customer migration checklist ready for v2.4.0 announcement`,
+      markdown: `## Priorities
+- [x] Finalize single-flight \`inflightRefresh\` guard and 30s expiry leeway in \`acme-web/src/api/auth.ts\`
+- [ ] Pair with Daniel Park on Stripe webhook idempotency PR before the 5pm PT branch cut
+  - Confirm \`event.id\` deduplication table TTL (7 days vs 14 days) and index coverage
+  - Double-check out-of-order guard when \`invoice.paid\` lands ahead of \`customer.subscription.updated\`
+- [ ] Run end-to-end v2.4.0 smoke pass across \`MacBook Pro (Demo)\`, \`linux-gpu-01\`, \`prod-runner-us\`, and \`mac-studio-lab\`
+- [ ] Review Elena Rostova's iOS TestFlight build 2.4.0 (412) and Android internal track release notes
+## Release Cut Checklist (v2.4.0)
+- **Web (\`acme-web\`)**: auth refresh coalescing, virtualized sidebar scroll fix, dark-mode diff gutter contrast (6.1:1)
+- **API (\`acme-api\`)**: billing webhook idempotency, weak ETag \`304 Not Modified\` on workspace catalog, EU PgBouncer pool tuning
+- **Mobile (\`acme-mobile\`)**: 3-state offline sync pill, Unicode workspace slug deep links, Android IME bottom inset fix
+- **Rollback guardrails** (agreed with Marcus Vance):
+  - Halt staged desktop rollout if renderer crash rate exceeds \`0.3%\` over any 15-minute window
+  - Halt API deploy if \`/api/auth/refresh\` 5xx rate exceeds \`0.5%\` or p99 latency crosses \`450ms\`
+## Standup Notes
+- **Maya Lin**: Auth client unit tests (14/14) pass with injected fake clock; watching diff viewer scroll anchor edge cases on narrow panes
+- **Daniel Park**: PgBouncer \`default_pool_size = 24\` held steady under 2x synthetic billing load with 35% Postgres connection headroom
+- **Elena Rostova**: Verified VoiceOver & TalkBack focus order after submitting follow-up turns in chat composer
+- **Samir Patel**: Local demo preset cache cuts cold-to-ready launch down to ~3s; CI shard imbalance down to <15s delta
+## Scratchpad
+\`\`\`ts
+// Quick sanity check for single-flight cleanup on transient 503
+const pending = refreshAccessToken(token).finally(() => {
+  inflightRefresh = null;
+});
+\`\`\`
+- Remember to ping Priya Nair once the signed macOS Sparkle delta verification job finishes on \`mac-studio-lab\``,
     },
     {
       dateOffsetDays: -1,
-      markdown: `## Yesterday — Auth & Billing Hardening
-- [x] Audited \`src/api/auth.ts\` with Maya Lin for concurrent 401 refresh races
-- [x] Implemented single-flight \`inflightRefresh\` promise + 30s expiry leeway
-- [x] Reviewed \`handleBillingWebhook\` retry deduplication with Daniel Park in \`acme-api\`
-- [ ] Follow up with Marcus Vance on EU PgBouncer pool sizing (\`default_pool_size = 24\`)
-## Highlights
-- Zero P0/P1 regressions in nightly smoke suite across all 4 build machines`,
+      markdown: `## Auth Refresh Race Investigation
+- [x] Reproduced 401 logout storm locally by firing 3 dashboard widget requests 200ms before token expiry
+  - Gateway logs confirmed all 3 requests hit \`POST /api/auth/refresh\` within 12ms using the same rotating refresh token family
+  - First request succeeded and rotated the family; requests 2 and 3 received \`401 invalid_grant\` and triggered client sign-out
+- [x] Prototyped module-scoped \`inflightRefresh\` coalescing in \`src/api/auth.ts\`
+- [x] Added \`REFRESH_LEEWAY_MS = 30_000\` in \`getCachedToken(nowMs = Date.now())\` so expiring tokens refresh proactively
+- [ ] Add negative regression test for concurrent refresh rejection recovery (503 followed by 200)
+## Billing Webhook Review
+- [x] Walkthrough of \`acme-api/src/routes/billing.ts\` with Daniel Park
+  - Current handler only checks \`event.attempt > 5\`, so Stripe retries during EU latency spikes double-process \`invoice.paid\`
+  - Agreed on composite idempotency key \`(provider, event_id)\` + monotonic \`last_event_created_sec\` per subscription
+- [ ] Check dead-letter alert routing in PagerDuty staging channel
+## Open Questions
+- Should \`getCachedToken()\` emit a telemetry breadcrumb when a token is evicted inside the 30s leeway window, or keep it silent to avoid noise?
+- Marcus Vance flagged that EU PgBouncer \`server_idle_timeout\` should stay at \`15s\` until after next week's Postgres minor upgrade`,
     },
     {
       dateOffsetDays: -2,
-      markdown: `## Performance & Sidebar Virtualization
-- [x] Profiled virtualized sidebar list with 120 sessions loaded (Maya Lin & Samir Patel)
-  - Reduced frame time from 18.4ms -> 3.1ms
-- [x] Benchmarked 500-row GFM Markdown table chunking in transcript view
-- [x] Tuned dark-mode diff gutter contrast to 6.1:1 WCAG AA`,
+      markdown: `## Sidebar Virtualization & Transcript Performance
+- [x] Profiled sidebar session list with 120 mounted sessions in Chrome DevTools Performance panel
+  - Culprit: per-row presence selector rebuilt a fresh \`Set\` on every heartbeat tick, invalidating all 120 rows
+  - Hoisted date-bucket headers out of the virtualizer loop and memoized row-level presence equality checks
+  - Result: worst-case scroll frame time dropped from **18.4ms -> 3.1ms** (solid 120fps on ProMotion display)
+- [x] Benchmarked 500-row GFM Markdown tables inside session transcripts
+  - Switched tables over 80 rows to incremental chunked rendering with locked column widths
+  - First paint improved **4.2x** with zero Cumulative Layout Shift
+- [x] Audited dark-mode diff gutter tokens and bumped line-number contrast to **6.1:1** (passes WCAG AA)
+## Code Review Queue
+- [x] Reviewed Samir Patel's PR on \`Cmd+K\` command palette Escape focus restoration in Safari
+- [ ] Review Maya Lin's inline diff hunk folding PR (\`+20\` / \`Expand all\` with scroll-anchor preservation)`,
     },
     {
       dateOffsetDays: -3,
-      markdown: `## Mobile Sync & Deep Links
-- [x] Elena Rostova finalized 3-state offline queue pill (\`Synced\`, \`Queued (N)\`, \`Retrying\`)
-- [x] Added 18 table-driven unit tests for Unicode workspace slug deep links
-- [x] Fixed Android IME bottom inset overlap on Pixel 9 and Galaxy S25`,
+      markdown: `## Mobile Offline Queue & Deep Links
+- [x] Finalized 3-state offline sync pill spec with Elena Rostova: \`Synced\`, \`Queued (N)\`, \`Retrying\`
+  - Fixed race in \`OfflineQueue.swift\` where \`reachabilityChanged\` overwrote \`retrying -> synced\` when firing before the final ACK
+  - Switched state reconciliation to monotonic \`syncEpoch\` counters
+- [x] Added 18 table-driven URL parser unit tests covering percent-encoded Unicode workspace slugs, trailing slashes, and \`focus=\` tree IDs
+- [x] Fixed Android soft keyboard inset overlap on Pixel 9 and Galaxy S25 using \`WindowInsetsAnimationCompat\`
+  - Pinned composer bottom padding to \`max(ime, navigationBars)\` across gesture and 3-button navigation modes
+- [x] Verified \`NavigationSplitView\` \`@SceneStorage\` restoration on iPadOS cold restarts
+## Follow-ups
+- Check HEIC -> JPEG (0.85 quality) transcoding latency in iOS Share Extension for 12MP camera photos`,
     },
     {
       dateOffsetDays: -4,
-      markdown: `## Storage & Reliability
-- [x] Daniel Park audited SQLite WAL growth during bulk imports (\`wal_autocheckpoint=1000\`)
-- [x] Marcus Vance added structured \`shutdown_phase_ms\` timings for SIGTERM drain barrier
-- [x] Enabled weak ETag \`304 Not Modified\` on workspace catalog endpoint (-74% bandwidth)`,
+      markdown: `## Storage, Caching & Daemon Shutdown Reliability
+- [x] Investigated \`roost-history.sqlite3-wal\` growing past 40 MB during large workspace bundle imports
+  - Configured \`PRAGMA wal_autocheckpoint = 1000\` and triggered \`PRAGMA wal_checkpoint(PASSIVE)\` after batch commits
+  - Peak WAL footprint now stays under **4 MB** even during 100-session imports
+- [x] Added weak ETag (\`W/"<workspaceId>-<metaRevision>"\`) + \`304 Not Modified\` support on workspace catalog endpoint
+  - Background 30s catalog polling bandwidth dropped by **74%** in staging
+- [x] Added structured \`shutdown_phase_ms\` JSON telemetry (\`drain_ms\`, \`flush_ms\`, \`unlink_ms\`) to SIGTERM handler
+  - Backed by a 5-second hard shutdown barrier so orphaned Unix sockets are never left behind on macOS/Linux
+## SQLite Notes
+\`\`\`sql
+PRAGMA journal_mode = WAL;
+PRAGMA wal_autocheckpoint = 1000;
+PRAGMA synchronous = NORMAL;
+\`\`\`
+- Keep \`busy_timeout = 5000\` aligned across both Node CLI and Rust daemon connections`,
     },
     {
       dateOffsetDays: -5,
-      markdown: `## Weekly Architecture Review
-- [x] Elena Rostova & Daniel Park drafted multi-machine ephemeral presence RFC (30s heartbeat / 90s TTL)
-- [x] Samir Patel ran 200-concurrent-turn synthetic load benchmark (p99 dispatch 41ms)
-- [x] Priya Nair triaged Q4 onboarding funnel drop-off metrics`,
+      markdown: `## Architecture Review — Ephemeral Presence & Load Benchmarks
+- [x] Co-authored ephemeral presence RFC with Elena Rostova and Daniel Park
+  - Retired durable \`MachineMeta.lastSeen\` writes to eliminate write amplification across multi-peer workspaces
+  - Adopted 3-state liveness (\`online\` / \`offline\` / \`unknown\`) backed by 30s heartbeats and 90s TTL
+  - Separating transport sync health from peer absence eliminates false "offline" flashes during brief Wi-Fi handoffs
+- [x] Ran Samir Patel's deterministic 200-concurrent-turn synthetic load harness
+  - p50 turn dispatch: **11ms** | p95: **28ms** | p99: **41ms**
+  - Zero SQLite \`SQLITE_BUSY\` errors under full concurrency
+- [x] Reviewed Q4 self-serve onboarding funnel telemetry with Priya Nair
+  - Top 3 drop-off points: local repo folder picker permissions (28%), provider API key validation latency (19%), initial capability probe timeout (11%)
+  - Scheduled folder-picker permission copy polish for next sprint`,
     },
     {
       dateOffsetDays: -6,
-      markdown: `## Sprint Kickoff — v2.4 Milestone
-- [x] Locked scope for v2.4: Auth refresh, Billing idempotency, Mobile offline queue, SearchBar Cmd+K hint
-- [x] Marcus Vance provisioned \`linux-gpu-01\` and \`mac-studio-lab\` build nodes
-- [x] Verified nightly changelog generator grouping (\`feat:\`, \`fix:\`, \`perf:\`)`,
+      markdown: `## v2.4 Sprint Kickoff & Build Infrastructure
+- [x] Locked v2.4.0 milestone scope across Web, API, Mobile, and Desktop teams
+  - Must-haves: auth single-flight refresh, Stripe webhook idempotency, sidebar virtualization, mobile offline queue pill
+  - Stretch: inline diff hunk folding, custom cron timezone next-5-runs preview
+- [x] Provisioned \`linux-gpu-01\` (Ubuntu 24.04) and \`mac-studio-lab\` (macOS arm64) build nodes with Marcus Vance
+  - Verified Sparkle EdDSA signing keys and delta archive verification job on \`mac-studio-lab\`
+- [x] Audited nightly changelog generator grouping (\`feat:\`, \`fix:\`, \`perf:\` included; \`chore:\` excluded)
+- [ ] Schedule mid-sprint triage on Windows named-pipe connection pooling for multi-window desktop setups`,
     },
   ];
 }
