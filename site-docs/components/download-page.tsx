@@ -1,9 +1,18 @@
 'use client';
 
 import { SiteAnchor } from '@site/components/site-anchor';
-import { SITE_LOCALE_META, type SiteLocale } from '@site/src/site-pages/shared';
+import { localizeSitePath, SITE_LOCALE_META, type SiteLocale } from '@site/src/site-pages/shared';
 
-import { Download, ExternalLink, Globe2, Laptop, MonitorDown, Smartphone } from 'lucide-react';
+import {
+  ArrowRight,
+  Download,
+  ExternalLink,
+  FlaskConical,
+  Globe2,
+  Laptop,
+  MonitorDown,
+  Smartphone,
+} from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 
 import { SiteFooter } from './site-footer';
@@ -65,6 +74,12 @@ type DownloadCopy = {
   openApp: string;
   appStoreHref: string;
   iosNativeLabel: string;
+  nightly: {
+    eyebrow: string;
+    title: string;
+    description: string;
+    cta: string;
+  };
   platforms: {
     mac: string;
     win: string;
@@ -90,6 +105,13 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: 'Open app',
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · Native',
+    nightly: {
+      eyebrow: 'Early access',
+      title: 'Lody Nightly',
+      description:
+        'Try upcoming desktop and Android features early with your existing account and live cloud data.',
+      cta: 'Download Nightly',
+    },
     platforms: {
       mac: 'Universal desktop app for macOS with Apple Silicon and Intel builds.',
       win: 'Signed Windows installer for x64 machines.',
@@ -113,6 +135,12 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: '打开应用',
     appStoreHref: APP_STORE_HREF_ZH,
     iosNativeLabel: 'TestFlight · 原生版',
+    nightly: {
+      eyebrow: '早期预览版',
+      title: 'Lody Nightly',
+      description: '沿用现有账号和真实云端数据，提前体验最新桌面端与 Android 功能。',
+      cta: '前往 Nightly 下载',
+    },
     platforms: {
       mac: '适用于 macOS 的桌面应用，提供 Apple Silicon 和 Intel 构建。',
       win: '适用于 x64 Windows 机器的签名安装包。',
@@ -136,6 +164,12 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: '開啟應用程式',
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · 原生版',
+    nightly: {
+      eyebrow: '搶先體驗版',
+      title: 'Lody Nightly',
+      description: '沿用現有帳號與真實雲端資料，搶先試用最新桌面端與 Android 功能。',
+      cta: '前往 Nightly 下載',
+    },
     platforms: {
       mac: '適用於 macOS 的桌面應用程式，提供 Apple Silicon 與 Intel 版本。',
       win: '適用於 x64 Windows 電腦的已簽署安裝程式。',
@@ -159,6 +193,13 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: 'アプリを開く',
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · ネイティブ版',
+    nightly: {
+      eyebrow: 'アーリーアクセス',
+      title: 'Lody Nightly',
+      description:
+        '既存のアカウントと本番クラウドデータで、最新のデスクトップ・Android 機能をいち早く試せます。',
+      cta: 'Nightly ダウンロードへ',
+    },
     platforms: {
       mac: 'Apple Silicon と Intel 向けビルドを備えた macOS 用デスクトップアプリ。',
       win: 'x64 環境向けの署名済み Windows インストーラー。',
@@ -182,6 +223,13 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: '앱 열기',
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · 네이티브 버전',
+    nightly: {
+      eyebrow: '얼리 액세스',
+      title: 'Lody Nightly',
+      description:
+        '기존 계정과 실제 클라우드 데이터로 최신 데스크톱 및 Android 기능을 먼저 체험해 보세요.',
+      cta: 'Nightly 다운로드로 이동',
+    },
     platforms: {
       mac: 'Apple Silicon 및 Intel 빌드를 지원하는 macOS용 데스크톱 앱.',
       win: 'x64 Windows PC용 서명된 설치 파일.',
@@ -205,6 +253,13 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: 'Abrir aplicación',
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · Versión nativa',
+    nightly: {
+      eyebrow: 'Acceso anticipado',
+      title: 'Lody Nightly',
+      description:
+        'Prueba antes las nuevas funciones de escritorio y Android con tu cuenta actual y tus datos reales en la nube.',
+      cta: 'Descargar Nightly',
+    },
     platforms: {
       mac: 'Aplicación de escritorio universal para macOS con compilaciones para Apple Silicon e Intel.',
       win: 'Instalador firmado de Windows para equipos x64.',
@@ -228,6 +283,13 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: "Ouvrir l'application",
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · Version native',
+    nightly: {
+      eyebrow: 'Accès anticipé',
+      title: 'Lody Nightly',
+      description:
+        'Testez en avant-première les nouveautés ordinateur et Android avec votre compte existant et vos données cloud réelles.',
+      cta: 'Télécharger Nightly',
+    },
     platforms: {
       mac: 'Application de bureau universelle pour macOS avec versions Apple Silicon et Intel.',
       win: 'Installateur Windows signé pour machines x64.',
@@ -251,6 +313,13 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     openApp: 'Открыть приложение',
     appStoreHref: APP_STORE_HREF_EN,
     iosNativeLabel: 'TestFlight · Нативная версия',
+    nightly: {
+      eyebrow: 'Ранний доступ',
+      title: 'Lody Nightly',
+      description:
+        'Опробуйте новые функции для компьютера и Android заранее со своей учётной записью и облачными данными.',
+      cta: 'Перейти к загрузке Nightly',
+    },
     platforms: {
       mac: 'Настольное приложение для macOS со сборками для Apple Silicon и Intel.',
       win: 'Подписанный установщик Windows для систем x64.',
@@ -561,6 +630,26 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
             </div>
           </div>
         ))}
+
+        <aside className="download-nightly-callout">
+          <div className="download-nightly-callout__body">
+            <FlaskConical aria-hidden="true" />
+            <div>
+              <div className="download-nightly-callout__heading">
+                <h2>{t.nightly.title}</h2>
+                <span className="download-nightly-callout__eyebrow">{t.nightly.eyebrow}</span>
+              </div>
+              <p className="download-nightly-callout__description">{t.nightly.description}</p>
+            </div>
+          </div>
+          <SiteAnchor
+            className="download-card__action download-nightly-callout__action"
+            href={localizeSitePath('/download/nightly', locale)}
+          >
+            <span>{t.nightly.cta}</span>
+            <ArrowRight aria-hidden="true" />
+          </SiteAnchor>
+        </aside>
       </section>
       <SiteFooter locale={locale} />
     </main>
