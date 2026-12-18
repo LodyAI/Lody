@@ -63,7 +63,6 @@ import {
   InFlightDedupe,
   normalizeSessionInputBlocks,
   type AgentConfigMeta,
-  type AgentRole,
   type AgentRoleId,
   type LocalProjectId,
   type LocalProjectMeta,
