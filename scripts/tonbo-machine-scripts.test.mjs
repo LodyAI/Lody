@@ -24,6 +24,13 @@ const entrypointScript = path.join(
   'scripts',
   'lody-cloud-entrypoint'
 );
+const pruneCliScript = path.join(
+  repoRoot,
+  'docker',
+  'tonbo-machine',
+  'scripts',
+  'lody-cloud-prune-cli'
+);
 
 function hasRequiredShellTools() {
   if (process.platform === 'win32') return false;
@@ -1382,5 +1389,198 @@ esac
     assert.equal(result.json.daemon, 'stopped');
     assert.equal(result.json.error, 'lody daemon failed to become ready');
     assert.equal(await readFile(path.join(stateDir, 'post-start-calls'), 'utf8'), '2');
+  }
+);
+
+test('lody-cloud-prune-cli removes wrong-platform packages, unused prebuilds/bundles, effect/src, and sourcemaps while preserving runtime assets', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-prune-cli-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const writeTreeFile = async (rel, content = 'x') => {
+    const full = path.join(root, rel);
+    await mkdir(path.dirname(full), { recursive: true });
+    await writeFile(full, content, 'utf8');
+  };
+
+  await writeTreeFile(
+    'node_modules/@esbuild/win32-x64/package.json',
+    JSON.stringify({ name: '@esbuild/win32-x64', os: ['win32'], cpu: ['x64'] })
+  );
+  await writeTreeFile('node_modules/@esbuild/win32-x64/esbuild.exe', 'binary');
+  await writeTreeFile(
+    'node_modules/@esbuild/linux-arm64/package.json',
+    JSON.stringify({ name: '@esbuild/linux-arm64', os: ['linux'], cpu: ['arm64'] })
+  );
+  await writeTreeFile('node_modules/@esbuild/linux-arm64/bin/esbuild', 'binary');
+  await writeTreeFile(
+    'node_modules/@napi-rs/keyring-linux-arm64-musl/package.json',
+    JSON.stringify({
+      name: '@napi-rs/keyring-linux-arm64-musl',
+      os: ['linux'],
+      cpu: ['arm64'],
+      libc: ['musl'],
+    })
+  );
+  await writeTreeFile(
+    'node_modules/@napi-rs/keyring-linux-arm64-gnu/package.json',
+    JSON.stringify({
+      name: '@napi-rs/keyring-linux-arm64-gnu',
+      os: ['linux'],
+      cpu: ['arm64'],
+      libc: ['glibc'],
+    })
+  );
+  await writeTreeFile(
+    'node_modules/better-sqlite3/package.json',
+    JSON.stringify({ name: 'better-sqlite3' })
+  );
+  await writeTreeFile('node_modules/better-sqlite3/prebuilds/linux-arm64.node', 'keep');
+  await writeTreeFile('node_modules/better-sqlite3/prebuilds/darwin-arm64.node', 'drop');
+  await writeTreeFile('node_modules/better-sqlite3/prebuilds/win32-x64.node', 'drop');
+  await writeTreeFile('node_modules/loro-crdt/package.json', JSON.stringify({ name: 'loro-crdt' }));
+  await writeTreeFile('node_modules/loro-crdt/nodejs/index.js', 'keep');
+  await writeTreeFile('node_modules/loro-crdt/web/index.js', 'drop');
+  await writeTreeFile('node_modules/loro-crdt/bundler/index.js', 'drop');
+  await writeTreeFile('node_modules/effect/package.json', JSON.stringify({ name: 'effect' }));
+  await writeTreeFile('node_modules/effect/dist/index.js', 'keep');
+  await writeTreeFile('node_modules/effect/dist/index.js.map', 'drop-map');
+  await writeTreeFile('node_modules/effect/src/index.ts', 'drop-src');
+  await writeTreeFile(
+    'node_modules/@sorbetai/acp/node_modules/effect/package.json',
+    JSON.stringify({ name: 'effect' })
+  );
+  await writeTreeFile('node_modules/@sorbetai/acp/node_modules/effect/dist/index.js', 'keep');
+  await writeTreeFile('node_modules/@sorbetai/acp/node_modules/effect/src/index.ts', 'drop-src');
+  await writeTreeFile(
+    'node_modules/typescript/package.json',
+    JSON.stringify({ name: 'typescript' })
+  );
+  await writeTreeFile('node_modules/typescript/lib/lib.esnext.d.ts', 'keep-dts');
+
+  const { stdout, stderr } = await execFileAsync(pruneCliScript, [root], {
+    env: {
+      ...process.env,
+      LODY_PRUNE_OS: 'linux',
+      LODY_PRUNE_CPU: 'arm64',
+      LODY_PRUNE_LIBC: 'glibc',
+    },
+  });
+  assert.equal(stderr, '');
+  assert.match(stdout, /2 wrong-platform pkgs/);
+
+  const exists = async (rel) => {
+    try {
+      await stat(path.join(root, rel));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  assert.equal(await exists('node_modules/@esbuild/win32-x64'), false);
+  assert.equal(await exists('node_modules/@napi-rs/keyring-linux-arm64-musl'), false);
+  assert.equal(await exists('node_modules/@esbuild/linux-arm64/bin/esbuild'), true);
+  assert.equal(await exists('node_modules/@napi-rs/keyring-linux-arm64-gnu/package.json'), true);
+  assert.equal(await exists('node_modules/better-sqlite3/prebuilds/linux-arm64.node'), true);
+  assert.equal(await exists('node_modules/better-sqlite3/prebuilds/darwin-arm64.node'), false);
+  assert.equal(await exists('node_modules/better-sqlite3/prebuilds/win32-x64.node'), false);
+  assert.equal(await exists('node_modules/loro-crdt/nodejs/index.js'), true);
+  assert.equal(await exists('node_modules/loro-crdt/web'), false);
+  assert.equal(await exists('node_modules/loro-crdt/bundler'), false);
+  assert.equal(await exists('node_modules/effect/dist/index.js'), true);
+  assert.equal(await exists('node_modules/effect/dist/index.js.map'), false);
+  assert.equal(await exists('node_modules/effect/src'), false);
+  assert.equal(await exists('node_modules/@sorbetai/acp/node_modules/effect/dist/index.js'), true);
+  assert.equal(await exists('node_modules/@sorbetai/acp/node_modules/effect/src'), false);
+  assert.equal(await exists('node_modules/typescript/lib/lib.esnext.d.ts'), true);
+});
+
+test(
+  'target CLI version upgrade uses --prefix install and runs prune script when LODY_CLI_DIR is present',
+  { skip: skipReason },
+  async (t) => {
+    const lodyScript = `#!/usr/bin/env bash
+set -euo pipefail
+version_file="\${TEST_STATE_DIR}/version"
+[ -f "\${version_file}" ] || printf '1.2.3' > "\${version_file}"
+case "$*" in
+  "--version")
+    echo "lody $(cat "\${version_file}")"
+    ;;
+  "daemon status")
+    if [ -f "\${TEST_STATE_DIR}/stopped" ]; then
+      echo "● Daemon is not running"
+      exit 1
+    fi
+    pid_file="\${TEST_STATE_DIR}/pid"
+    [ -f "\${pid_file}" ] || printf '4001' > "\${pid_file}"
+    printf '● Daemon is running\\n  PID:          %s\\n  Phase:        running\\n  Stage:        ready\\n  Connectivity: online\\n  Backend Auth: authorized\\n  Backend Link: connected\\n' "$(cat "\${pid_file}")"
+    ;;
+  "daemon stop")
+    printf '1' > "\${TEST_STATE_DIR}/stopped"
+    ;;
+  "daemon start"*)
+    rm -f "\${TEST_STATE_DIR}/stopped"
+    printf '4002' > "\${TEST_STATE_DIR}/pid"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`;
+
+    const { binDir, stateDir, baseEnv } = await createFixture(t, { lodyScript });
+    const cliDir = path.join(stateDir, 'opt-lody-cli');
+    await mkdir(path.join(cliDir, 'node_modules', 'lody'), { recursive: true });
+
+    const npmMock = path.join(binDir, 'npm');
+    await writeFile(
+      npmMock,
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" > "\${TEST_STATE_DIR}/npm-args.log"
+printf '1.9.0' > "\${TEST_STATE_DIR}/version"
+`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+    await chmod(npmMock, 0o755);
+
+    const pruneMock = path.join(binDir, 'prune-mock');
+    await writeFile(
+      pruneMock,
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" > "\${TEST_STATE_DIR}/prune-args.log"
+`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+    await chmod(pruneMock, 0o755);
+
+    const result = await runEnsureRunning(
+      {
+        ...baseEnv,
+        LODY_CLI_DIR: cliDir,
+        LODY_PRUNE_CLI_BIN: pruneMock,
+      },
+      ['--target-cli-version', '1.9.0']
+    );
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.json, {
+      ok: true,
+      daemon: 'started',
+      machineId: 'tonbo-test-machine',
+      cliVersion: '1.9.0',
+      upgraded: true,
+    });
+
+    const npmArgs = (await readFile(path.join(stateDir, 'npm-args.log'), 'utf8')).trim();
+    assert.match(
+      npmArgs,
+      new RegExp(
+        `^install --prefix ${cliDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} .*--omit=dev .*lody@1\\.9\\.0$`
+      )
+    );
+    const pruneArgs = (await readFile(path.join(stateDir, 'prune-args.log'), 'utf8')).trim();
+    assert.equal(pruneArgs, cliDir);
   }
 );

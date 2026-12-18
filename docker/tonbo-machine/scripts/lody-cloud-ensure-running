@@ -893,10 +893,29 @@ if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_
   pre_status_out="$(lody daemon status 9>&- 2>&1)" || pre_status_rc=$?
   stop_existing_daemon_under_lock "${pre_status_out}" "${pre_status_rc}" "running" "failed to confirm existing daemon stopped before upgrade"
 
-  NPM_PREFIX="$(npm prefix -g 9>&- 2>/dev/null || true)"
-  INSTALL_CMD=(npm install -g "lody@${TARGET_CLI_VERSION}")
-  if [ "$(id -u)" -ne 0 ] && { [ -z "${NPM_PREFIX}" ] || [ ! -w "${NPM_PREFIX}" ] || { [ -e "${NPM_PREFIX}/lib/node_modules" ] && [ ! -w "${NPM_PREFIX}/lib/node_modules" ]; }; }; then
-    INSTALL_CMD=(sudo -n npm install -g "lody@${TARGET_CLI_VERSION}")
+  CLI_INSTALL_DIR="${LODY_CLI_DIR:-/opt/lody-cli}"
+  PRUNE_CLI_BIN="${LODY_PRUNE_CLI_BIN:-/usr/local/bin/lody-cloud-prune-cli}"
+  USE_PREFIX_INSTALL=0
+  if [ -d "${CLI_INSTALL_DIR}/node_modules/lody" ]; then
+    USE_PREFIX_INSTALL=1
+  fi
+
+  NEED_SUDO=0
+  if [ "${USE_PREFIX_INSTALL}" -eq 1 ]; then
+    TARGET_OS="$(node -p 'process.platform' 9>&- 2>/dev/null || printf 'linux')"
+    TARGET_CPU="$(node -p 'process.arch' 9>&- 2>/dev/null || printf 'arm64')"
+    INSTALL_CMD=(npm install --prefix "${CLI_INSTALL_DIR}" --no-audit --no-fund --omit=dev --os="${TARGET_OS}" --cpu="${TARGET_CPU}" --libc=glibc "lody@${TARGET_CLI_VERSION}")
+    if [ "$(id -u)" -ne 0 ] && { [ ! -w "${CLI_INSTALL_DIR}" ] || { [ -e "${CLI_INSTALL_DIR}/node_modules" ] && [ ! -w "${CLI_INSTALL_DIR}/node_modules" ]; }; }; then
+      NEED_SUDO=1
+      INSTALL_CMD=(sudo -n "${INSTALL_CMD[@]}")
+    fi
+  else
+    NPM_PREFIX="$(npm prefix -g 9>&- 2>/dev/null || true)"
+    INSTALL_CMD=(npm install -g --no-audit --no-fund "lody@${TARGET_CLI_VERSION}")
+    if [ "$(id -u)" -ne 0 ] && { [ -z "${NPM_PREFIX}" ] || [ ! -w "${NPM_PREFIX}" ] || { [ -e "${NPM_PREFIX}/lib/node_modules" ] && [ ! -w "${NPM_PREFIX}/lib/node_modules" ]; }; }; then
+      NEED_SUDO=1
+      INSTALL_CMD=(sudo -n "${INSTALL_CMD[@]}")
+    fi
   fi
 
   if ! "${INSTALL_CMD[@]}" 9>&- >&2; then
@@ -904,6 +923,14 @@ if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_
     CLI_VERSION="$(read_installed_cli_version)"
     emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to upgrade lody CLI to ${TARGET_CLI_VERSION}"
     exit 1
+  fi
+
+  if [ "${USE_PREFIX_INSTALL}" -eq 1 ] && [ -x "${PRUNE_CLI_BIN}" ]; then
+    if [ "${NEED_SUDO}" -eq 1 ]; then
+      sudo -n "${PRUNE_CLI_BIN}" "${CLI_INSTALL_DIR}" 9>&- >&2 || true
+    else
+      "${PRUNE_CLI_BIN}" "${CLI_INSTALL_DIR}" 9>&- >&2 || true
+    fi
   fi
 
   CLI_VERSION="$(read_installed_cli_version)"
