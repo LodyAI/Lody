@@ -32,12 +32,19 @@ import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { Setup } from '../src/components/harness/setup';
 import { Settings } from '../src/components/harness/settings';
-import { ModelsPanel, PermissionsPanel, ProvidersPanel } from '../src/components/harness/panels';
+import {
+  ModelsPanel,
+  PermissionsPanel,
+  PluginsPanel,
+  ProvidersPanel,
+} from '../src/components/harness/panels';
 import {
   SorbetBridge,
   sorbetStoreAccess,
   supportsSorbetEndpointEdit,
   supportsSorbetHostSettings,
+  supportsSorbetHostSettingsLocale,
+  supportsSorbetPlugins,
   useSorbetActions,
   useSorbetHostSettings,
   useSorbetState,
@@ -2267,5 +2274,342 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     });
     expect(observed.host?.settings?.sandboxMode).toBe('workspace-read');
     cachedClient.clear();
+  });
+
+  it('evaluates supportsSorbetHostSettingsLocale and supportsSorbetPlugins across local, sealed remote, E2EE, and legacy daemons', () => {
+    const localId = 'local-m' as MachineId;
+    const remoteId = 'remote-m' as MachineId;
+    const oldLocal = machine({ id: localId, protocolCapabilities: { sorbetHostSettings: 3 } });
+    const newLocal = machine({
+      id: localId,
+      protocolCapabilities: { sorbetHostSettings: 4, sorbetPlugins: 1 },
+    });
+    const sealedRemote = machine({
+      id: remoteId,
+      protocolCapabilities: { sorbetRemoteRpc: 1, sorbetHostSettings: 4, sorbetPlugins: 1 },
+    });
+    const e2eeRemote = machine({
+      id: remoteId,
+      protocolCapabilities: { sorbetHostSettingsRemote: 4, sorbetPluginsRemote: 1 },
+    });
+    const e2eeLegacy = machine({
+      id: remoteId,
+      protocolCapabilities: { sorbetHostSettingsRemote: 3 },
+    });
+
+    expect(supportsSorbetHostSettingsLocale(oldLocal, localId)).toBe(false);
+    expect(supportsSorbetPlugins(oldLocal, localId)).toBe(false);
+    expect(supportsSorbetHostSettingsLocale(newLocal, localId)).toBe(true);
+    expect(supportsSorbetPlugins(newLocal, localId)).toBe(true);
+    expect(supportsSorbetHostSettingsLocale(sealedRemote, localId)).toBe(true);
+    expect(supportsSorbetPlugins(sealedRemote, localId)).toBe(true);
+    expect(supportsSorbetHostSettingsLocale(e2eeRemote, localId)).toBe(true);
+    expect(supportsSorbetPlugins(e2eeRemote, localId)).toBe(true);
+    expect(supportsSorbetHostSettingsLocale(e2eeLegacy, localId)).toBe(false);
+    expect(supportsSorbetPlugins(e2eeLegacy, localId)).toBe(false);
+  });
+
+  it('controls Agent language in SupportPanel on v4 daemons and disables it cleanly on older daemons', async () => {
+    const writes: Array<unknown> = [];
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 4,
+      },
+    });
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-locale',
+      requestLocalSorbetHostSettings: (
+        _id: string,
+        request: { method: string; params: { patch?: Record<string, unknown> } }
+      ) => {
+        if (request.method === 'sorbet/host-settings-update') {
+          writes.push(request.params.patch);
+          const nextLocale = request.params.patch?.locale;
+          return Promise.resolve({
+            type: 'sorbet/host-settings-update',
+            settings: {
+              harnessFeedback: { enabled: false },
+              ...(typeof nextLocale === 'string' ? { locale: nextLocale } : {}),
+            },
+          });
+        }
+        return Promise.resolve({
+          type: 'sorbet/host-settings-get',
+          settings: { harnessFeedback: { enabled: false }, locale: 'zh-CN' },
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && observed.host?.status !== 'ready'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    const langGroup = container.querySelector('[role="radiogroup"][aria-label="Agent language"]');
+    expect(langGroup?.querySelector('[aria-checked="true"]')?.textContent).toBe('中文');
+
+    const systemBtn = Array.from(langGroup?.querySelectorAll('[role="radio"]') ?? []).find(
+      (btn) => btn.textContent?.trim() === 'System'
+    );
+    await act(async () => systemBtn?.click());
+    expect(writes).toEqual([{ locale: null }]);
+    expect(langGroup?.querySelector('[aria-checked="true"]')?.textContent).toBe('System');
+
+    const englishBtn = Array.from(langGroup?.querySelectorAll('[role="radio"]') ?? []).find(
+      (btn) => btn.textContent?.trim() === 'English'
+    );
+    await act(async () => englishBtn?.click());
+    expect(writes).toEqual([{ locale: null }, { locale: 'en' }]);
+    expect(langGroup?.querySelector('[aria-checked="true"]')?.textContent).toBe('English');
+
+    // Older v3 daemon disables language control cleanly.
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetHostSettings: 3,
+      },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <SorbetProbe out={observed} />
+              <Settings stage="settings" page="support" onPage={() => {}} onPair={() => {}} />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    const disabledGroup = container.querySelector(
+      '[role="radiogroup"][aria-label="Agent language"]'
+    );
+    expect(disabledGroup?.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('renders External & Pi plugins in PluginsPanel with diagnostics, toggles, discovery settings, and legacy fallback', async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+    let piUserDiscovery = true;
+    let helperEnabled = false;
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: {
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        sorbetProviders: 3,
+        sorbetHostSettings: 4,
+        sorbetPlugins: 1,
+      },
+    });
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-plugins',
+      requestLocalSorbetPlugins: (
+        _id: string,
+        request: { method: string; params: Record<string, unknown> }
+      ) => {
+        calls.push(request);
+        if (request.method === 'sorbet/plugins-config-update') {
+          const patch = request.params.patch as { discovery?: { piUser?: boolean } };
+          if (patch.discovery?.piUser !== undefined) piUserDiscovery = patch.discovery.piUser;
+          return Promise.resolve({
+            type: 'sorbet/plugins-config-update',
+            config: { discovery: { piUser: piUserDiscovery, piWorkspace: true } },
+          });
+        }
+        if (request.method === 'sorbet/plugins-entry-configure') {
+          if (request.params.entryId === 'pi:user:helper') {
+            helperEnabled = request.params.enabled === true;
+          }
+          return Promise.resolve({
+            type: 'sorbet/plugins-entry-configure',
+            config: {
+              discovery: { piUser: piUserDiscovery, piWorkspace: true },
+              entries: { 'pi:user:helper': { enabled: helperEnabled } },
+            },
+          });
+        }
+        return Promise.resolve({
+          type: 'sorbet/plugins-scan',
+          scan: {
+            dataDirectory: '/home/user/.lody/sorbet',
+            config: {
+              discovery: { piUser: piUserDiscovery, piWorkspace: true },
+              entries: { 'pi:user:helper': { enabled: helperEnabled } },
+            },
+            sources: [
+              {
+                id: 'primary',
+                kind: 'primary',
+                ecosystem: 'sorbet',
+                entryPrefix: 'directory:',
+                path: '/home/user/.lody/sorbet/plugins',
+                canonicalPath: '/home/user/.lody/sorbet/plugins',
+                enabled: true,
+                exists: true,
+              },
+              {
+                id: 'pi-user',
+                kind: 'pi-user',
+                ecosystem: 'pi',
+                entryPrefix: 'pi:user:',
+                path: '/home/user/.pi/agent/extensions',
+                canonicalPath: '/home/user/.pi/agent/extensions',
+                enabled: piUserDiscovery,
+                exists: true,
+              },
+            ],
+            entries: [
+              {
+                entryId: 'pi:user:helper',
+                sourceId: 'pi-user',
+                ecosystem: 'pi',
+                format: 'pi-package',
+                name: 'helper-ext',
+                version: '1.2.0',
+                description: 'Helpful Pi extension',
+                path: '/home/user/.pi/agent/extensions/helper-ext',
+                entrypoints: ['index.ts'],
+                skillDirectories: [],
+                hasLocalNodeModules: false,
+                configuredEnabled: helperEnabled,
+                effectiveEnabled: piUserDiscovery && helperEnabled,
+                status: 'ready',
+                diagnostics: [
+                  {
+                    severity: 'warning',
+                    code: 'dynamic_import',
+                    message: 'Uses dynamic import',
+                    sourceId: 'pi-user',
+                    entryId: 'pi:user:helper',
+                  },
+                ],
+              },
+              {
+                entryId: 'pi:user:broken',
+                sourceId: 'pi-user',
+                ecosystem: 'pi',
+                format: 'pi-single-file',
+                name: 'broken.ts',
+                version: '0.0.0',
+                path: '/home/user/.pi/agent/extensions/broken.ts',
+                entrypoints: ['broken.ts'],
+                skillDirectories: [],
+                hasLocalNodeModules: false,
+                effectiveEnabled: false,
+                status: 'invalid',
+                diagnostics: [
+                  {
+                    severity: 'error',
+                    code: 'unsupported_import',
+                    message: 'Imports unsupported module node:cluster',
+                    sourceId: 'pi-user',
+                    entryId: 'pi:user:broken',
+                  },
+                ],
+              },
+            ],
+            diagnostics: [],
+          },
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    for (let turn = 0; turn < 10 && !container.textContent?.includes('helper-ext'); turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    // Keeps MCP + Built-in sections intact alongside External & Pi plugins.
+    expect(container.textContent).toContain('MCP servers');
+    expect(container.textContent).toContain('Built into Lody Agent');
+    expect(container.textContent).toContain('External & Pi plugins');
+    expect(container.textContent).toContain('helper-ext');
+    expect(container.textContent).toContain('Uses dynamic import');
+    expect(container.textContent).toContain('broken.ts');
+    expect(container.textContent).toContain('Imports unsupported module node:cluster');
+    expect(container.textContent).toContain('Blocked');
+    expect(container.textContent).toContain(
+      'Plugin changes take effect when starting or reloading a conversation.'
+    );
+
+    const brokenSwitch = container.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="Enable broken.ts"]'
+    );
+    expect(brokenSwitch?.disabled).toBe(true);
+
+    const helperSwitch = container.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="Enable helper-ext"]'
+    );
+    expect(helperSwitch?.disabled).toBe(false);
+    await act(async () => helperSwitch?.click());
+    expect(calls).toContainEqual({
+      method: 'sorbet/plugins-entry-configure',
+      params: { entryId: 'pi:user:helper', enabled: true },
+    });
+
+    const piUserSwitch = container.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="Discover Pi user extensions"]'
+    );
+    await act(async () => piUserSwitch?.click());
+    expect(calls).toContainEqual({
+      method: 'sorbet/plugins-config-update',
+      params: { patch: { discovery: { piUser: false, piWorkspace: true } } },
+    });
+
+    // Older daemon lacking sorbetPlugins shows update guidance cleanly.
+    mounted.machine = machine({
+      id: machineId,
+      name: 'MyMac',
+      protocolCapabilities: { sorbetRemoteRpc: 1, sorbetHostSettings: 3 },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <SorbetBridge>
+              <PluginsPanel />
+            </SorbetBridge>
+          </Provider>
+        </QueryClientProvider>
+      );
+    });
+    expect(container.textContent).toContain(
+      'Update Lody on MyMac to scan and configure external Sorbet and Pi plugins.'
+    );
   });
 });

@@ -236,6 +236,16 @@ export const parts = stylex.create({
     backgroundColor: hx.okSoft,
     boxShadow: 'none',
   },
+  tagWarn: {
+    color: hx.warn,
+    backgroundColor: `color-mix(in oklab, ${hx.warn} 12%, transparent)`,
+    boxShadow: 'none',
+  },
+  tagErr: {
+    color: hx.err,
+    backgroundColor: `color-mix(in oklab, ${hx.err} 12%, transparent)`,
+    boxShadow: 'none',
+  },
 
   /** Reachability as one dot. */
   dot: {

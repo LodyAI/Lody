@@ -46,6 +46,7 @@ import {
   LocalMachineRpcRequestSchema,
   SorbetCredentialsResultSchema,
   SorbetHostSettingsResultSchema,
+  SorbetPluginsResultSchema,
   SorbetProvidersResultSchema,
   SorbetRemoteControlOperationSchema,
   SorbetRemoteControlResultSchema,
@@ -108,6 +109,8 @@ import {
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -3607,12 +3610,20 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const supportsFeedback = supportsVersion(
       SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
     );
+    const supportsLocale = supportsVersion(SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION);
     if (
       request.method === 'sorbet/host-settings-update' &&
       request.params.patch.harnessFeedback &&
       !supportsFeedback
     ) {
       throw new Error('Harness feedback is unsupported on this machine.');
+    }
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      request.params.patch.locale !== undefined &&
+      !supportsLocale
+    ) {
+      throw new Error('Language setting is unsupported on this machine.');
     }
     if (
       request.method === 'sorbet/host-settings-update' &&
@@ -3628,9 +3639,18 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       request.method === 'sorbet/host-settings-get'
         ? {
             method: request.method,
-            params: supportsFeedback ? { includeHarnessFeedback: true as const } : {},
+            params: {
+              ...(supportsFeedback ? { includeHarnessFeedback: true as const } : {}),
+              ...(supportsLocale ? { includeLocale: true as const } : {}),
+            },
           }
-        : request;
+        : {
+            method: request.method,
+            params: {
+              ...request.params,
+              ...(supportsLocale ? { includeLocale: true as const } : {}),
+            },
+          };
     const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };
     let rawResult: unknown;
     if (local) {
@@ -3647,6 +3667,66 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     const result = SorbetHostSettingsResultSchema.parse(rawResult);
     if (result.type !== request.method)
       throw new Error('Unexpected Sorbet Host settings response.');
+    return result;
+  };
+
+  /** Machine-wide Sorbet/Pi plugin discovery and `plugins.json` configuration. */
+  const requestLocalSorbetPlugins = async (
+    machineId: MachineId,
+    request:
+      | Pick<Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>, 'method' | 'params'>
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-config-get' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-config-update' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-entry-configure' }>,
+          'method' | 'params'
+        >
+  ) => {
+    const protocolCapabilities = await deps.getMachineProtocolCapabilities(machineId);
+    const local = await canUseLocalMachineRpc(machineId);
+    if (!local && targetRouter.getPlaneForMachine(machineId) !== 'cloud') {
+      throw new Error('Local Machine RPC is not available.');
+    }
+    const supportsSorbetRpc = machineSupportsProtocolCapability(
+      { protocolCapabilities },
+      MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+      SORBET_REMOTE_RPC_PROTOCOL_VERSION
+    );
+    const ordinaryRemote = !local && supportsSorbetRpc;
+    const capability =
+      local || ordinaryRemote
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetPlugins
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetPluginsRemote;
+    if (
+      !machineSupportsProtocolCapability(
+        { protocolCapabilities },
+        capability,
+        SORBET_PLUGINS_PROTOCOL_VERSION
+      )
+    ) {
+      throw new Error('Sorbet plugins are unsupported on this machine.');
+    }
+    const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
+    let rawResult: unknown;
+    if (local) {
+      rawResult = await sendLocalMachineRpcRequest(rpcRequest);
+    } else if (ordinaryRemote) {
+      rawResult = await requestSorbetRemoteRpc(machineId, request);
+    } else {
+      if (!deps.requestEncryptedFeature)
+        throw new Error('Protected Sorbet plugins transport unavailable.');
+      const response = await deps.requestEncryptedFeature(rpcRequest);
+      if (!response.ok) throw new Error(response.error);
+      rawResult = response.result;
+    }
+    const result = SorbetPluginsResultSchema.parse(rawResult);
+    if (result.type !== request.method) throw new Error('Unexpected Sorbet plugins response.');
     return result;
   };
 
@@ -3683,6 +3763,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
+    requestLocalSorbetPlugins,
     requestSessionAutomationControl,
     requestLocalMcpTools,
     requestLocalMcpAuthentication,
