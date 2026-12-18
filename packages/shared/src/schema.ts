@@ -441,6 +441,21 @@ export type SessionContextWindowUsage = {
   used: number;
 };
 
+/**
+ * Provider prompt-cache facts reported by the agent (Sorbet publishes them in
+ * usage metadata). Millisecond units use the machine-local epoch, so hosts can
+ * schedule directly against them. `expiresAtUnixMs` is absent for 'none'
+ * retention or when the agent cannot compute a deadline.
+ */
+export type SessionPromptCacheObservation = {
+  retention?: 'none' | 'short' | 'long';
+  ttlMs?: number;
+  warm: boolean;
+  lastSettledAtUnixMs?: number;
+  expiresAtUnixMs?: number;
+  compactedSince: boolean;
+};
+
 export type SessionTitleSource = 'user' | 'generated' | 'draft';
 
 const DRAFT_SESSION_TITLE_MAX_CHARS = 50;

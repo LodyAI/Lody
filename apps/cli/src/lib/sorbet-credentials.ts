@@ -22,7 +22,7 @@ function clearablePatch(
   patch: SorbetHostSettingsUpdate
 ): Parameters<Awaited<ReturnType<typeof openSorbetControl>>['hostSettings']['update']>[0] {
   const translated: Record<string, unknown> = { ...patch };
-  for (const key of ['approvalReviewer', 'defaultChildModel'] as const) {
+  for (const key of ['defaultModel', 'approvalReviewer', 'defaultChildModel'] as const) {
     if (translated[key] === null) translated[key] = undefined;
   }
   return translated as never;

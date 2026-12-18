@@ -34,6 +34,7 @@ import {
   type SessionTurnInputConfig,
   parseSessionNotification,
   SessionContextWindowUsage,
+  type SessionPromptCacheObservation,
   SessionId,
   type WorkspaceId,
   type ModelInfo,
@@ -691,8 +692,13 @@ export class AgentClient {
   public currentModel?: ModelInfo;
   private latestCapacityObservation: RateLimitsSnapshot | undefined;
   private latestContextObservation: SessionContextWindowUsage | undefined;
+  private latestPromptCacheObservation: SessionPromptCacheObservation | undefined;
   getAutomationObservations() {
-    return { capacity: this.latestCapacityObservation, context: this.latestContextObservation };
+    return {
+      capacity: this.latestCapacityObservation,
+      context: this.latestContextObservation,
+      promptCache: this.latestPromptCacheObservation,
+    };
   }
   /**
    * Tool-call IDs identified by the canonical Lody tool name. We need this so the
@@ -1910,6 +1916,7 @@ export class AgentClient {
         return;
       }
       case 'usage': {
+        if (event.promptCache) this.latestPromptCacheObservation = event.promptCache;
         this.options.onUsageUpdate?.(event.update, event.accountingId);
         return;
       }
