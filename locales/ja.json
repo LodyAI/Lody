@@ -8872,6 +8872,5 @@
   "slashHub.session.statusFocusDesc": "アクティブな Focus リストに表示",
   "slashHub.session.unarchive": "アーカイブを解除",
   "slashHub.session.unarchiveDesc": "この会話をアーカイブから復元",
-  "slashHub.session.unsettleDesc": "Settle 済みの会話を Focus に戻す",
-  "slashHub.whatsNew.dismiss": "新着情報を閉じる"
+  "slashHub.session.unsettleDesc": "Settle 済みの会話を Focus に戻す"
 }

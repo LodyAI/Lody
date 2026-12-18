@@ -18,6 +18,7 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import {
+  formatAiTitleCatchError,
   normalizeSessionTitle,
   resolveSessionAiTitleAction,
   type SessionAiTitleAction,
@@ -117,8 +118,6 @@ const styles = stylex.create({
 
 const MAX_VISIBLE_TITLE_LINES = 4;
 
-const normalizePlainTextTitle = normalizeSessionTitle;
-
 const resizeTitleTextarea = (textarea: HTMLTextAreaElement) => {
   const computed = window.getComputedStyle(textarea);
   const lineHeight = Number.parseFloat(computed.lineHeight) || 20;
@@ -145,8 +144,6 @@ export type RenameSessionDialogTarget = {
   initialTitle: string;
 };
 
-export type RenameSessionAiTitleAction = SessionAiTitleAction;
-
 export type RenameSessionDialogProps = {
   target: RenameSessionDialogTarget | null;
   onClose: () => void;
@@ -157,7 +154,7 @@ export type RenameSessionDialogViewProps = {
   target: RenameSessionDialogTarget | null;
   onClose: () => void;
   onRename: (sessionId: SessionId, nextTitle: string) => void | Promise<void>;
-  aiTitleAction?: RenameSessionAiTitleAction;
+  aiTitleAction?: SessionAiTitleAction;
 };
 
 type DialogPhase =
@@ -233,7 +230,7 @@ export function RenameSessionDialogView({
 
   const handleSubmit = async () => {
     if (!target || phase.kind !== 'idle') return;
-    const nextTitle = normalizePlainTextTitle(draft);
+    const nextTitle = normalizeSessionTitle(draft);
     if (!nextTitle || nextTitle === target.initialTitle.trim()) {
       onClose();
       return;
@@ -256,14 +253,7 @@ export function RenameSessionDialogView({
       setPhase({ kind: 'generating', requestId });
       const generated = await aiTitleAction.onGenerate(target.sessionId);
       if (generateRequestIdRef.current !== requestId) return;
-      const normalized = normalizePlainTextTitle(generated);
-      if (!normalized) {
-        toast.error(
-          t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.')
-        );
-        return;
-      }
-      setDraft(normalized);
+      setDraft(generated);
       queueMicrotask(() => {
         if (generateRequestIdRef.current !== requestId) return;
         titleField?.focus();
@@ -271,11 +261,7 @@ export function RenameSessionDialogView({
       });
     } catch (error: unknown) {
       if (generateRequestIdRef.current !== requestId) return;
-      toast.error(
-        error instanceof Error && error.message.trim()
-          ? error.message
-          : t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.')
-      );
+      toast.error(formatAiTitleCatchError(error, t));
     } finally {
       setPhase((current) =>
         current.kind === 'generating' && current.requestId === requestId
@@ -368,7 +354,7 @@ export function RenameSessionDialogView({
             onClick={() => {
               void handleSubmit();
             }}
-            disabled={phase.kind !== 'idle' || normalizePlainTextTitle(draft).length === 0}
+            disabled={phase.kind !== 'idle' || normalizeSessionTitle(draft).length === 0}
           >
             {t('common.save', 'Save')}
           </Button>

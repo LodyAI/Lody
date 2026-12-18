@@ -148,11 +148,10 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
 
 ## [Slash Command Hub](../../../../../.agents/docs/ui-mentions.md#desktop-slash-command-hub)
 
-- `What's New` is gated by `SLASH_HUB_WHATS_NEW_ENABLED` (currently hidden). When
-  enabled, unread `WHATS_NEW_CURRENT_BATCH` pins at index `0` without taking default
-  highlight, and viewing or dismissing records its batch ID and unpins it.
-- On `surface: 'session'`, all `⋯` conversation actions live inside the `session-actions`
-  submenu and stay directly searchable from root `/` in English, Chinese, and Pinyin;
+- On `surface: 'session'`, all `⋯` conversation actions live inside `session-actions`
+  and stay directly searchable from root `/` in English, Chinese, and Pinyin;
   `cat:role` stays below core config and `session-actions`, and status evaluates fresh via `getStatusGroup()`.
+- Keep mid-sentence triggers safe (`hasBodyText` hides ACP commands; colon-only mid-sentence scopes;
+  `⌘Z` config undo clears on any prompt edit) and gate Cloud Machine power via `lib/cloud-machines.ts`.
 - Option labels keep `fontWeight: 400` and semantic `@lody/ui` tokens; readable
   descriptions meet WCAG 2.1 AA (`colors.secondaryLabel` or higher, never `tertiaryLabel`).

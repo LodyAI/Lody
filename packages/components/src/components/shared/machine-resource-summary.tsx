@@ -138,20 +138,66 @@ function getDiskTone(freeTenthsGiB: number, totalTenthsGiB: number): MetricTone 
   return 'normal';
 }
 
+export type MachineResourceSummaryData = {
+  cpuPercent: number;
+  cpuCores: number;
+  cpuRatio: number;
+  cpuPct: number;
+  cpuTone: MetricTone;
+  memRatio: number;
+  memPct: number;
+  memTone: MetricTone;
+  memText: string;
+  disk: {
+    usedRatio: number;
+    usedPct: number;
+    tone: MetricTone;
+    freeText: string;
+    pairText: string;
+  } | null;
+};
+
+export function summarizeMachineResources(
+  resources: LodyMachinePresenceResources
+): MachineResourceSummaryData {
+  const cpuPercent = Math.max(0, Math.round(resources.cp));
+  const cpuCores = Math.max(1, Math.round(resources.cc));
+  const cpuRatio = clampRatio(cpuPercent / (cpuCores * 100));
+  const memRatio = resources.mt > 0 ? clampRatio(resources.mu / resources.mt) : 0;
+  const hasDisk =
+    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
+  const diskUsedRatio = hasDisk ? clampRatio(1 - resources.df! / resources.dt!) : 0;
+  return {
+    cpuPercent,
+    cpuCores,
+    cpuRatio,
+    cpuPct: Math.round(cpuRatio * 100),
+    cpuTone: getCpuTone(cpuPercent, cpuCores),
+    memRatio,
+    memPct: Math.round(memRatio * 100),
+    memTone: getMemoryTone(resources.mu, resources.mt),
+    memText: formatTenthsGiBPair(resources.mu, resources.mt),
+    disk: hasDisk
+      ? {
+          usedRatio: diskUsedRatio,
+          usedPct: Math.round(diskUsedRatio * 100),
+          tone: getDiskTone(resources.df!, resources.dt!),
+          freeText: formatTenthsGiB(resources.df!),
+          pairText: formatTenthsGiBPair(resources.df!, resources.dt!),
+        }
+      : null,
+  };
+}
+
 export function formatMachineResourceText(
   resources: LodyMachinePresenceResources,
   freeSuffix = 'free'
 ): string {
-  const cpuPercent = Math.max(0, Math.round(resources.cp));
-  const cpuCores = Math.max(1, Math.round(resources.cc));
-  const memText = formatTenthsGiBPair(resources.mu, resources.mt);
-  const hasDisk =
-    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
-  if (!hasDisk) {
-    return `${cpuPercent}%/${cpuCores}c · ${memText}`;
+  const summary = summarizeMachineResources(resources);
+  if (!summary.disk) {
+    return `${summary.cpuPercent}%/${summary.cpuCores}c · ${summary.memText}`;
   }
-  const diskText = formatTenthsGiBPair(resources.df!, resources.dt!);
-  return `${cpuPercent}%/${cpuCores}c · ${memText} · ${diskText} ${freeSuffix}`;
+  return `${summary.cpuPercent}%/${summary.cpuCores}c · ${summary.memText} · ${summary.disk.pairText} ${freeSuffix}`;
 }
 
 function clampRatio(value: number): number {
@@ -220,58 +266,47 @@ export function MachineResourceSummary({
   xstyle?: stylex.StyleXStyles;
 }) {
   const { t } = useTranslation();
-  const cpuPercent = Math.max(0, Math.round(resources.cp));
-  const cpuCores = Math.max(1, Math.round(resources.cc));
-  const cpuRatio = clampRatio(cpuPercent / (cpuCores * 100));
-  const cpuTone = getCpuTone(cpuPercent, cpuCores);
-  const memRatio = resources.mt > 0 ? clampRatio(resources.mu / resources.mt) : 0;
-  const memTone = getMemoryTone(resources.mu, resources.mt);
-  const hasDisk =
-    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
-  const diskTone = hasDisk ? getDiskTone(resources.df!, resources.dt!) : 'normal';
-  const diskUsedRatio = hasDisk ? clampRatio(1 - resources.df! / resources.dt!) : 0;
-
-  const memText = formatTenthsGiBPair(resources.mu, resources.mt);
-  const diskText = hasDisk ? formatTenthsGiBPair(resources.df!, resources.dt!) : null;
-  const diskFreeText = hasDisk ? formatTenthsGiB(resources.df!) : null;
+  const summary = summarizeMachineResources(resources);
 
   return (
     <Tooltip.Provider>
       <span {...stylex.props(styles.row, xstyle)}>
         <MetricMeter
           icon={Cpu}
-          ratio={cpuRatio}
-          tone={cpuTone}
+          ratio={summary.cpuRatio}
+          tone={summary.cpuTone}
           title={t(
             'chat.machineSelector.cpuTitle',
             'CPU usage {{percent}}% across {{cores}} cores',
             {
-              percent: cpuPercent,
-              cores: cpuCores,
+              percent: summary.cpuPercent,
+              cores: summary.cpuCores,
             }
           )}
         >
-          {Math.round(cpuRatio * 100)}%
+          {summary.cpuPct}%
         </MetricMeter>
         <MetricMeter
           icon={MemoryStick}
-          ratio={memRatio}
-          tone={memTone}
-          title={t('chat.machineSelector.memoryTitle', 'Memory used: {{pair}}', { pair: memText })}
+          ratio={summary.memRatio}
+          tone={summary.memTone}
+          title={t('chat.machineSelector.memoryTitle', 'Memory used: {{pair}}', {
+            pair: summary.memText,
+          })}
         >
-          {Math.round(memRatio * 100)}%
+          {summary.memPct}%
         </MetricMeter>
-        {diskText ? (
+        {summary.disk ? (
           <MetricMeter
             icon={HardDrive}
-            ratio={diskUsedRatio}
-            tone={diskTone}
+            ratio={summary.disk.usedRatio}
+            tone={summary.disk.tone}
             title={t('chat.machineSelector.diskTitle', 'Disk available: {{pair}}', {
-              pair: diskText,
+              pair: summary.disk.pairText,
             })}
           >
-            {diskFreeText}{' '}
-            <span {...stylex.props(diskTone === 'normal' && styles.suffix)}>
+            {summary.disk.freeText}{' '}
+            <span {...stylex.props(summary.disk.tone === 'normal' && styles.suffix)}>
               {t('chat.machineSelector.diskFreeSuffix', 'free')}
             </span>
           </MetricMeter>

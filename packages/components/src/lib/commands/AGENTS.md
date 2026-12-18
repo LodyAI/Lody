@@ -54,10 +54,12 @@ only tells global dispatch to yield for events originating in its subtree.
   leases sync `app.setPreviewShortcutPassthrough`; `native-web-contents` leases never
   re-drive main because `PublicBrowserService` already owns native view focus.
 - `session.openSlashHub` binds bare `/` (`allowInTextInput: false`) to focus the active
-  desktop composer and open Slash Command Hub. `shouldTriggerGlobalSlashComposer` must
-  yield to any editable target, code/Today editor subtree, open modal/menu layer, IME
-  composition, modifier keys, and preview focus leases; non-active or hidden composers
-  must pass `globalShortcutEnabled={false}` so they never shadow the active surface.
+  desktop composer and open Slash Command Hub; `shouldTriggerGlobalSlashComposer` stays
+  on the binding-level `when` (not command-level) so user-rebound keys still run. It checks
+  both `event.target` and `document.activeElement` and must yield to any editable target,
+  code/Today editor subtree, open modal/menu layer, IME composition, modifier keys, and
+  preview focus leases; non-active or hidden composers must pass `commandsEnabled={false}`
+  (forwarded to `globalShortcutEnabled={false}`) so they never shadow the active surface.
 
 ## File responsibilities
 

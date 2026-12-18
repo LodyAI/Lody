@@ -3621,11 +3621,12 @@ export const SessionChatInputArea = memo(
         sessionActions: slashHubSessionActions,
         cloudMachine: slashHubCloudMachine,
         onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
-        onSchedule:
+        schedule:
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
-            ? scheduled.openPicker
+            ? scheduled.disabledReason
+              ? { status: 'unavailable', reason: scheduled.disabledReason }
+              : { status: 'available', onRun: scheduled.openPicker }
             : undefined,
-        scheduleDisabledReason: scheduled.disabledReason,
         captureUndoSnapshot,
       };
     }, [

@@ -8868,6 +8868,5 @@
   "slashHub.session.statusFocusDesc": "保留在当前 Focus 列表中",
   "slashHub.session.unarchive": "取消归档",
   "slashHub.session.unarchiveDesc": "从归档中恢复当前对话",
-  "slashHub.session.unsettleDesc": "将已 Settle 的对话移回 Focus",
-  "slashHub.whatsNew.dismiss": "关闭更新提示"
+  "slashHub.session.unsettleDesc": "将已 Settle 的对话移回 Focus"
 }

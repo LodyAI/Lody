@@ -2,12 +2,10 @@ import { hasBlockingOverlay, MODAL_ANCESTOR_SELECTOR } from './blocking-overlay'
 import { isPreviewFocusCaptured } from './commands/preview-focus-capture';
 import { isImeComposingNativeKeyboardEvent } from './ime';
 import { COMPOSER_FOCUS_SELECTOR } from './menu-focus';
-import { SLASH_HUB_WHATS_NEW_ENABLED } from './slash-hub-whats-new';
 
 export type SlashTriggerChar = '/' | '、';
 
-export type SlashHubScope =
-  | 'whats-new'
+export type StaticSlashHubScope =
   | 'role'
   | 'agent'
   | 'model'
@@ -28,8 +26,9 @@ export type SlashHubScope =
   | 'copy'
   | 'open'
   | 'prompts'
-  | 'commands'
-  | `config:${string}`;
+  | 'commands';
+
+export type SlashHubScope = StaticSlashHubScope | `config:${string}`;
 
 export type SlashTriggerMatch = {
   trigger: SlashTriggerChar;
@@ -42,14 +41,7 @@ export type SlashTriggerMatch = {
   isMidSentence: boolean;
 };
 
-const INLINE_SCOPE_ALIAS_MAP: Readonly<Record<string, SlashHubScope>> = {
-  ...(SLASH_HUB_WHATS_NEW_ENABLED
-    ? {
-        new: 'whats-new',
-        whatsnew: 'whats-new',
-        'whats-new': 'whats-new',
-      }
-    : {}),
+const INLINE_SCOPE_ALIAS_MAP: Readonly<Record<string, StaticSlashHubScope>> = {
   role: 'role',
   roles: 'role',
   agent: 'agent',
@@ -133,38 +125,28 @@ export function detectSlashHubTrigger(
     const after = text.slice(clampedCaret);
     const hasBodyText = before.trim().length > 0 || after.trim().length > 0;
     const isMidSentence = before.trim().length > 0;
+    const makeMatch = (inlineScope: SlashHubScope | null, query: string): SlashTriggerMatch => ({
+      trigger: ch,
+      triggerIndex: index,
+      replaceEnd: clampedCaret,
+      rawQuery,
+      inlineScope,
+      query,
+      hasBodyText,
+      isMidSentence,
+    });
 
     const scopeSepIndex = rawQuery.search(/[\s:]/);
     if (activeScope !== null) {
-      if (rawQuery.includes('\n')) return null;
       const expectedToken = getScopeSlashToken(activeScope).toLowerCase();
       if (scopeSepIndex !== -1) {
         const prefixToken = rawQuery.slice(0, scopeSepIndex).toLowerCase();
         if (prefixToken === expectedToken || INLINE_SCOPE_ALIAS_MAP[prefixToken] === activeScope) {
-          const subQuery = rawQuery.slice(scopeSepIndex + 1);
-          return {
-            trigger: ch,
-            triggerIndex: index,
-            replaceEnd: clampedCaret,
-            rawQuery,
-            inlineScope: activeScope,
-            query: subQuery,
-            hasBodyText,
-            isMidSentence,
-          };
+          return makeMatch(activeScope, rawQuery.slice(scopeSepIndex + 1));
         }
       }
       if (rawQuery.toLowerCase() === expectedToken) {
-        return {
-          trigger: ch,
-          triggerIndex: index,
-          replaceEnd: clampedCaret,
-          rawQuery,
-          inlineScope: activeScope,
-          query: '',
-          hasBodyText,
-          isMidSentence,
-        };
+        return makeMatch(activeScope, '');
       }
     }
 
@@ -173,18 +155,7 @@ export function detectSlashHubTrigger(
       const prefixToken = rawQuery.slice(0, scopeSepIndex).toLowerCase();
       const mappedScope = INLINE_SCOPE_ALIAS_MAP[prefixToken] ?? null;
       if (mappedScope && (separator === ':' || !isMidSentence)) {
-        const subQuery = rawQuery.slice(scopeSepIndex + 1);
-        if (subQuery.includes('\n')) return null;
-        return {
-          trigger: ch,
-          triggerIndex: index,
-          replaceEnd: clampedCaret,
-          rawQuery,
-          inlineScope: mappedScope,
-          query: subQuery,
-          hasBodyText,
-          isMidSentence,
-        };
+        return makeMatch(mappedScope, rawQuery.slice(scopeSepIndex + 1));
       }
       return null;
     }
@@ -193,16 +164,7 @@ export function detectSlashHubTrigger(
       return null;
     }
 
-    return {
-      trigger: ch,
-      triggerIndex: index,
-      replaceEnd: clampedCaret,
-      rawQuery,
-      inlineScope: null,
-      query: rawQuery,
-      hasBodyText,
-      isMidSentence,
-    };
+    return makeMatch(null, rawQuery);
   }
 
   return null;

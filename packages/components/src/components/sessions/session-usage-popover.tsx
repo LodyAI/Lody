@@ -12,9 +12,7 @@ import {
   themeShadow,
 } from '../../style/theme-scale.stylex';
 import { useTranslation } from 'react-i18next';
-import { formatDistance, type Locale } from 'date-fns';
-import { getDateFnsLocale } from '@/lib/date-fns-locale';
-import { getServerNow, type AgentConfigId, type SessionContextWindowUsage } from '@lody/shared';
+import type { AgentConfigId, SessionContextWindowUsage } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
 
 import { Button } from '@lody/ui/button';
@@ -28,6 +26,8 @@ import {
   FIVE_HOUR_WINDOW_SECONDS,
   SEVEN_DAY_WINDOW_SECONDS,
   formatAgentRateLimitWindowLabel,
+  formatQuotaResetRelativeTime,
+  formatRateLimitWindowDurationLabel,
   formatRateLimitWindowShortLabel,
   getContextWindowUsageData,
   resolveAgentQuotaSummary,
@@ -112,22 +112,15 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
 
   const formatWindowLabel = useCallback(
     (windowDurationSeconds: number | null, hasExplicitLabel: boolean): string => {
-      if (windowDurationSeconds === SEVEN_DAY_WINDOW_SECONDS) {
-        if (!hasExplicitLabel && quotaSummary?.isGemini) {
+      if (!hasExplicitLabel && quotaSummary?.isGemini) {
+        if (windowDurationSeconds === SEVEN_DAY_WINDOW_SECONDS) {
           return t('sessions.usage.weeklyGemini', 'Weekly Gemini');
         }
-        return t('sessions.usage.weekly', 'Weekly');
-      }
-      if (windowDurationSeconds === FIVE_HOUR_WINDOW_SECONDS) {
-        if (!hasExplicitLabel && quotaSummary?.isGemini) {
+        if (windowDurationSeconds === FIVE_HOUR_WINDOW_SECONDS) {
           return t('sessions.usage.fiveHourGemini', '5-hour Gemini');
         }
-        return t('sessions.usage.fiveHour', '5 hours');
       }
-      if (windowDurationSeconds === null) {
-        return t('sessions.usage.limit', 'Usage');
-      }
-      return formatRateLimitWindowShortLabel(windowDurationSeconds);
+      return formatRateLimitWindowDurationLabel(windowDurationSeconds, t);
     },
     [quotaSummary?.isGemini, t]
   );
@@ -264,7 +257,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
               </span>
             ) : (
               <>
-                <UsageRing value={triggerValue ?? 0} />
+                <QuotaRing percent={triggerValue ?? 0} size={14} strokeWidth={2} />
                 <span {...stylex.props(styles.mono, styles.tiny)}>{roundedTriggerValue}%</span>
               </>
             )}
@@ -391,44 +384,6 @@ function formatMoney(cents: number, currency: string, locale?: string): string {
   } catch {
     return `${(cents / 100).toFixed(2)} ${currency || 'USD'}`;
   }
-}
-
-function UsageRing({ value }: { value: number }) {
-  const percentage = Math.min(100, Math.max(0, value));
-  const radius = 5;
-  const circumference = 2 * Math.PI * radius;
-
-  return (
-    <svg
-      aria-hidden="true"
-      width="14"
-      height="14"
-      viewBox="0 0 14 14"
-      {...stylex.props(styles.shrink)}
-    >
-      <circle
-        cx="7"
-        cy="7"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        {...stylex.props(styles.ringTrack)}
-      />
-      <circle
-        cx="7"
-        cy="7"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeDasharray={circumference}
-        strokeDashoffset={circumference * (1 - percentage / 100)}
-        transform="rotate(-90 7 7)"
-      />
-    </svg>
-  );
 }
 
 function UsageMeter({
@@ -595,7 +550,6 @@ const styles = stylex.create({
   },
   walletRow: { display: 'flex', justifyContent: 'space-between', gap: themeSpace[3] },
   shrink: { flexShrink: 0 },
-  ringTrack: { opacity: 0.2 },
   meter: { minWidth: 0 },
   meterRow: {
     display: 'flex',
@@ -633,16 +587,13 @@ const resetTimeStyles = stylex.create({
 function ResetTime({ epochSeconds }: { epochSeconds: number }) {
   const { t, i18n } = useTranslation();
   const [absolute, setAbsolute] = useState(false);
-  const locale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
-  const date = new Date(epochSeconds * 1_000);
-  const time = absolute
-    ? new Intl.DateTimeFormat(toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language), {
+  const language = i18n.resolvedLanguage ?? i18n.language;
+  const resetTime = absolute
+    ? new Intl.DateTimeFormat(toIntlLocaleOrEn(language), {
         dateStyle: 'medium',
         timeStyle: 'short',
-      }).format(date)
-    : formatDistance(date, new Date(getServerNow()), { addSuffix: true, locale });
-  const resetTime =
-    (locale.code === 'zh-CN' || locale.code === 'zh-TW') && /^\d/.test(time) ? ` ${time}` : time;
+      }).format(new Date(epochSeconds * 1_000))
+    : formatQuotaResetRelativeTime(epochSeconds, language);
   const toggleLabel = absolute
     ? t('sessions.usage.showRelativeTime', 'Show relative time')
     : t('sessions.usage.showAbsoluteTime', 'Show absolute time');

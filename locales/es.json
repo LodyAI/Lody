@@ -8872,6 +8872,5 @@
   "slashHub.session.statusFocusDesc": "Mantener en la lista activa de Focus",
   "slashHub.session.unarchive": "Desarchivar conversación",
   "slashHub.session.unarchiveDesc": "Restaurar esta conversación del archivo",
-  "slashHub.session.unsettleDesc": "Devolver la conversación resuelta a Focus",
-  "slashHub.whatsNew.dismiss": "Descartar Novedades"
+  "slashHub.session.unsettleDesc": "Devolver la conversación resuelta a Focus"
 }

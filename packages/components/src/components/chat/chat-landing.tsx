@@ -173,7 +173,10 @@ import {
 } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
-import { useSlashHubCloudMachinePower } from '@/hooks/use-cloud-machine-power';
+import {
+  buildSlashHubCloudMachinePower,
+  useCloudMachinePowerActions,
+} from '@/hooks/use-cloud-machine-power';
 import {
   buildDesktopMachineOptions,
   buildMobileProjectMachines,
@@ -5201,11 +5204,32 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
-  const slashHubCloudMachine = useSlashHubCloudMachinePower({
-    machineId: desktopSelectedMachineId,
-    machineName: desktopSelectedMachineLabel,
-    workspaceRole,
-  });
+  const cloudMachinePowerActions = useCloudMachinePowerActions();
+  const slashHubCloudMachine = useMemo(
+    () =>
+      buildSlashHubCloudMachinePower({
+        machineId: desktopSelectedMachineId,
+        machineName: desktopSelectedMachineLabel,
+        cloudMachine: desktopSelectedCloudMachine,
+        isRealOnline: desktopSelectedMachineId
+          ? realOnlineMachineIds.has(desktopSelectedMachineId)
+          : false,
+        isWaking: desktopSelectedMachineId
+          ? wakingCloudMachineIds.has(desktopSelectedMachineId)
+          : false,
+        workspaceRole,
+        powerActions: cloudMachinePowerActions,
+      }),
+    [
+      cloudMachinePowerActions,
+      desktopSelectedCloudMachine,
+      desktopSelectedMachineId,
+      desktopSelectedMachineLabel,
+      realOnlineMachineIds,
+      wakingCloudMachineIds,
+      workspaceRole,
+    ]
+  );
 
   const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
     if (isMobile) return undefined;

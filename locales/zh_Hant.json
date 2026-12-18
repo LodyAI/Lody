@@ -8872,6 +8872,5 @@
   "slashHub.session.statusFocusDesc": "保留在目前 Focus 清單中",
   "slashHub.session.unarchive": "取消封存",
   "slashHub.session.unarchiveDesc": "從封存中還原目前對話",
-  "slashHub.session.unsettleDesc": "將已 Settle 的對話移回 Focus",
-  "slashHub.whatsNew.dismiss": "關閉更新提示"
+  "slashHub.session.unsettleDesc": "將已 Settle 的對話移回 Focus"
 }

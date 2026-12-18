@@ -9012,6 +9012,5 @@
   "slashHub.session.statusFocusDesc": "Оставить в активном списке Focus",
   "slashHub.session.unarchive": "Разархивировать диалог",
   "slashHub.session.unarchiveDesc": "Восстановить этот диалог из архива",
-  "slashHub.session.unsettleDesc": "Вернуть завершённый диалог в Focus",
-  "slashHub.whatsNew.dismiss": "Скрыть «Что нового»"
+  "slashHub.session.unsettleDesc": "Вернуть завершённый диалог в Focus"
 }

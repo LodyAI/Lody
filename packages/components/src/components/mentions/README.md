@@ -82,7 +82,7 @@ rules live in [AGENTS.md](AGENTS.md); the pipeline and its reasoning live in
   Roles, Issues, and PRs. The vendored score is taken from the pinned VS Code
   source identified in its header; AGENTS.md states what must survive an update.
 - `mention-analytics.ts` centralizes mention analytics event helpers.
-- `desktop-slash-command-hub.tsx`, `slash-hub-items.ts`, `slash-hub-types.ts`, and
-  `slash-hub-controller-helpers.ts` implement the desktop `/` and `、` Slash Command Hub
-  (backed by `lib/slash-hub-trigger.ts` for trigger/global-`/` rules and
-  `lib/slash-hub-whats-new.ts` for batch read state).
+- `desktop-slash-command-hub.tsx`, `slash-hub-items.ts`, `slash-hub-session-actions.ts`,
+  `slash-hub-types.ts`, and `slash-hub-controller-helpers.ts` implement the desktop `/`
+  and `、` Slash Command Hub (backed by `lib/slash-hub-trigger.ts` for trigger and
+  global-`/` rules).

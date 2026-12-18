@@ -1,4 +1,3 @@
-import type { TFunction } from 'i18next';
 import {
   buildSnoozePresets,
   flattenStatusViewRows,
@@ -114,7 +113,7 @@ export function resolveSessionStatusGroup(
   );
 }
 
-export function formatStatusGroupLabel(group: StatusViewTier, t: TFunction): string {
+export function formatStatusGroupLabel(group: StatusViewTier, t: SimpleTranslator): string {
   switch (group) {
     case 'focus':
       return t('sidebar.status.focus', 'Focus');

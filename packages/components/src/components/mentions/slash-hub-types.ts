@@ -64,21 +64,27 @@ export type SlashHubBranchOption = {
   detail?: string;
 };
 
-export type SlashHubDynamicSelect = {
-  configId: string;
-  label: string;
+export type SlashHubSelectControl = {
   currentValue: string | null;
   currentLabel: string | null;
-  locked?: boolean;
   options: ReadonlyArray<AcpSessionSelectOption>;
   onSelect: (value: string) => void;
 };
 
-export type SlashHubDynamicToggle = {
+export type SlashHubToggleControl = {
+  enabled: boolean;
+  onToggle: () => void | Promise<void>;
+};
+
+export type SlashHubDynamicSelect = SlashHubSelectControl & {
   configId: string;
   label: string;
-  enabled: boolean;
-  onToggle: () => void;
+  locked?: boolean;
+};
+
+export type SlashHubDynamicToggle = SlashHubToggleControl & {
+  configId: string;
+  label: string;
 };
 
 export type SlashHubRoleSelectResult = {
@@ -86,9 +92,13 @@ export type SlashHubRoleSelectResult = {
   machineName?: string;
 };
 
-export type SlashHubAiRenameAction =
-  | { status: 'available'; onGenerate: () => void | Promise<void> }
+export type SlashHubAvailabilityAction =
+  | { status: 'available'; onRun: () => void | Promise<void> }
   | { status: 'unavailable'; reason: string };
+
+export type SlashHubTeamShareAction =
+  | { status: 'available'; label: string; onShare: () => void | Promise<void> }
+  | { status: 'disabled'; label: string };
 
 export type SlashHubAutoDeliveryAction =
   | { status: 'disabled'; enabled: boolean; reason?: string }
@@ -127,48 +137,38 @@ export type SlashHubSessionActions =
     }
   | {
       isArchived: false;
+      /** Must evaluate live status on each call so snooze expiry is never stale. */
       getStatusGroup: () => StatusViewTier;
       onSettle?: () => void | Promise<void>;
       onMoveToFocus?: () => void | Promise<void>;
-      onSnooze?: (snoozedUntil: number) => void | Promise<void>;
-      onOpenCustomSnooze?: () => void;
+      snooze?: {
+        onSnooze: (snoozedUntil: number) => void | Promise<void>;
+        onOpenCustom?: () => void;
+      };
       onOpenInfo?: () => void;
-      fullWidth?: {
-        enabled: boolean;
-        onToggle: () => void;
-      };
-      pin?: {
-        pinned: boolean;
-        onToggle: () => void | Promise<void>;
-      };
+      fullWidth?: SlashHubToggleControl;
+      pin?: SlashHubToggleControl;
       onMarkUnread?: () => void | Promise<void>;
       onOpenSearch?: () => void | Promise<void>;
       fork?: {
         isForking: boolean;
         options: ReadonlyArray<SlashHubSessionForkOption>;
+        /** Called when entering the fork scope to probe worktree availability. */
         onPrepare?: () => void;
         onFork: (destination: SessionForkDestination) => void | Promise<void>;
       };
       automation?: {
         disabled: boolean;
-        unavailable: boolean;
         items: ReadonlyArray<SlashHubSessionAutomationItem>;
       };
       share?: {
         onPublicLink?: () => void;
-        team?: {
-          label: string;
-          disabled: boolean;
-          onShare: () => void | Promise<void>;
-        };
-        onShareAsImage?: () => void;
-        exportDisabledReason?: string;
-        sharingDisabledReason?: string;
+        team?: SlashHubTeamShareAction;
+        image?: SlashHubAvailabilityAction;
       };
       copy?: {
         onCopyMarkdown?: () => void | Promise<void>;
-        onCopyPath?: () => void;
-        pathUnavailableReason?: string;
+        path?: SlashHubAvailabilityAction;
         onCopyBaseBranch?: () => void;
         onCopyUrl?: () => void | Promise<void>;
         onCopyDeepLink?: () => void | Promise<void>;
@@ -184,7 +184,7 @@ export type SlashHubSessionActions =
       parent?: SlashHubSessionParentAction;
       onArchive?: () => void | Promise<void>;
       onRename?: () => void;
-      aiRename?: SlashHubAiRenameAction;
+      aiRename?: SlashHubAvailabilityAction;
       autoDelivery?: SlashHubAutoDeliveryAction;
     };
 
@@ -193,10 +193,18 @@ export type SlashHubCloudMachinePower = {
   machineName: string;
   displayState: CloudMachineDisplayState;
   lifecycleState: CloudMachineLifecycleState;
-  canSleep: boolean;
   onWake: () => void | Promise<void>;
-  onSleep: () => void | Promise<void>;
-};
+} & (
+  | {
+      canSleep: true;
+      /** Shut down intentionally delegates to disk-preserving cloud machine sleep. */
+      onSleep: () => void | Promise<void>;
+    }
+  | {
+      canSleep: false;
+      onSleep?: undefined;
+    }
+);
 
 type SlashHubControllerBase = {
   currentMachineId: MachineId | null;
@@ -214,29 +222,15 @@ type SlashHubControllerBase = {
     options: ReadonlyArray<AcpSessionSelectOption>;
     onSelect: (modelId: string) => void;
   };
-  reasoning?: {
+  reasoning?: SlashHubSelectControl & {
     configId: string;
     label: string;
-    currentValue: string | null;
-    currentLabel: string | null;
-    options: ReadonlyArray<AcpSessionSelectOption>;
-    onSelect: (value: string) => void;
   };
-  permission?: {
-    currentValue: string | null;
-    currentLabel: string | null;
+  permission?: SlashHubSelectControl & {
     lockedByRole?: boolean;
-    options: ReadonlyArray<AcpSessionSelectOption>;
-    onSelect: (value: string) => void;
   };
-  plan?: {
-    enabled: boolean;
-    onToggle: () => void;
-  };
-  fast?: {
-    enabled: boolean;
-    onToggle: () => void;
-  };
+  plan?: SlashHubToggleControl;
+  fast?: SlashHubToggleControl;
   dynamicSelects?: ReadonlyArray<SlashHubDynamicSelect>;
   dynamicToggles?: ReadonlyArray<SlashHubDynamicToggle>;
   usage?: {
@@ -253,8 +247,7 @@ type SlashHubControllerBase = {
   mcp?: AttachmentAddMenuMcp;
   cloudMachine?: SlashHubCloudMachinePower;
   onAttach?: () => void;
-  onSchedule?: () => void;
-  scheduleDisabledReason?: string;
+  schedule?: SlashHubAvailabilityAction;
   captureUndoSnapshot?: () => () => void;
 };
 

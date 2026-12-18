@@ -8872,6 +8872,5 @@
   "slashHub.session.statusFocusDesc": "활성 Focus 목록에 유지",
   "slashHub.session.unarchive": "대화 보관 해제",
   "slashHub.session.unarchiveDesc": "보관함에서 이 대화 복원",
-  "slashHub.session.unsettleDesc": "Settle된 대화를 Focus로 되돌리기",
-  "slashHub.whatsNew.dismiss": "새 소식 닫기"
+  "slashHub.session.unsettleDesc": "Settle된 대화를 Focus로 되돌리기"
 }

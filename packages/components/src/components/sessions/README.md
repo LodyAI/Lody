@@ -205,7 +205,7 @@ conversation video attachments and the mobile project browser share this player.
 
 ## Usage display and reset time
 
-All quota surfaces (`SessionUsagePopover`, `AgentQuotaHoverCard`, Harness dropdowns, and Slash Command Hub `Usage`/`Agent`/`Role` views) report unified **Used %** semantics (`buildAgentQuotaDisplayWindows`) with matching warning (`>75%`) and critical (`>90%`) `QuotaTone` thresholds and bar/ring fill lengths—never remaining/left copy.
+Quota windows, summary lines, and `% used` tone helpers live in `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows`, `formatUsageSummaryLine`, `formatQuotaResetRelativeTime`); see `AGENTS.md` for the binding Used % and threshold contract.
 
 Each reported reset time in `SessionUsagePopover` has an `ArrowLeftRight` button
 that toggles that row between relative time (the default) and a local date/time

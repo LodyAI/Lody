@@ -347,6 +347,7 @@ export function isCloudMachineWakeable(
   return machine?.lifecycleState === 'ready';
 }
 
+/** Any workspace member may wake a ready cloud machine while it is `asleep` or `stopping`. */
 export function canWakeCloudMachineDisplayState(
   displayState: CloudMachineDisplayState,
   lifecycleState?: CloudMachineLifecycleState
@@ -355,6 +356,7 @@ export function canWakeCloudMachineDisplayState(
   return displayState === 'asleep' || displayState === 'stopping';
 }
 
+/** Sleep / shut down is allowed only while a ready cloud machine is `awake` or `waking`. */
 export function canSleepCloudMachineDisplayState(
   displayState: CloudMachineDisplayState,
   lifecycleState?: CloudMachineLifecycleState
@@ -363,6 +365,7 @@ export function canSleepCloudMachineDisplayState(
   return displayState === 'awake' || displayState === 'waking';
 }
 
+/** Sleep / shut down power controls require workspace `owner` or `admin` role (unlike Wake). */
 export function canManageCloudMachinePower(workspaceRole: string | null | undefined): boolean {
   return workspaceRole === 'owner' || workspaceRole === 'admin';
 }

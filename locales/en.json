@@ -8869,6 +8869,5 @@
   "slashHub.session.statusFocusDesc": "Keep in active Focus list",
   "slashHub.session.unarchive": "Unarchive conversation",
   "slashHub.session.unarchiveDesc": "Restore this conversation from Archive",
-  "slashHub.session.unsettleDesc": "Return settled conversation to Focus",
-  "slashHub.whatsNew.dismiss": "Dismiss What’s New"
+  "slashHub.session.unsettleDesc": "Return settled conversation to Focus"
 }

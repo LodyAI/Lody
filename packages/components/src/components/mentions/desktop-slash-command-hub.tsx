@@ -1,64 +1,7 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import * as stylex from '@stylexjs/stylex';
-import {
-  AlarmClock,
-  Archive,
-  ArchiveRestore,
-  ArrowUpCircle,
-  Bot,
-  Box,
-  Brain,
-  Check,
-  CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  CircleDot,
-  CircleSlash2,
-  Clock,
-  Cloud,
-  Copy,
-  CornerLeftUp,
-  Ellipsis,
-  Folder,
-  FolderOpen,
-  Folders,
-  Gauge,
-  GitBranch,
-  GitBranchPlus,
-  GitFork,
-  Github,
-  Image,
-  Info,
-  Lightbulb,
-  Link,
-  Mail,
-  Monitor,
-  Moon,
-  MoveHorizontal,
-  Paperclip,
-  Pencil,
-  Pin,
-  PinOff,
-  Play,
-  Plug,
-  Power,
-  RefreshCw,
-  Rocket,
-  ScrollText,
-  Search,
-  Share2,
-  Shield,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal,
-  Trash2,
-  Unlink,
-  User,
-  Wand2,
-  X,
-  Zap,
-} from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { AcpCommandSummary, LodyMachinePresenceResources } from '@lody/shared';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -66,11 +9,11 @@ import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { corner, space } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { AgentIcon } from '@/components/icons/agent-icon';
-import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   AgentQuotaHoverCard,
   AgentWeeklyQuotaChip,
 } from '@/components/sessions/agent-quota-indicator';
+import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import type { MentionCategorySources } from '@/components/mentions/mention-registry';
 import { matchedRuns } from '@/components/mentions/mention-two-level-menu';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
@@ -84,11 +27,6 @@ import {
   type SlashHubScope,
   type SlashTriggerMatch,
 } from '@/lib/slash-hub-trigger';
-import {
-  isWhatsNewUnread,
-  markWhatsNewSeen,
-  SLASH_HUB_WHATS_NEW_ENABLED,
-} from '@/lib/slash-hub-whats-new';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
 import {
@@ -98,8 +36,8 @@ import {
   type ComposerInputElement,
 } from '@/ui/mention/composer-input';
 import {
+  invokeSlashHubScopeEnter,
   resolveSlashHubView,
-  type SlashHubItemIcon,
   type SlashHubMenuItem,
 } from './slash-hub-items';
 import type { SlashHubController, SlashHubRoleItem } from './slash-hub-types';
@@ -347,33 +285,6 @@ const styles = stylex.create({
     flexShrink: 0,
     color: themeColors.foregroundStrong,
   },
-  dotAccent: {
-    width: '6px',
-    height: '6px',
-    borderRadius: '999px',
-    backgroundColor: colors.accent,
-    flexShrink: 0,
-  },
-  dismissBtn: {
-    width: '18px',
-    height: '18px',
-    padding: 0,
-    borderWidth: 0,
-    borderRadius: '4px',
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': popup.highlight,
-    },
-    color: {
-      default: colors.secondaryLabel,
-      ':hover': colors.label,
-    },
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    cursor: 'pointer',
-    flexShrink: 0,
-  },
 
   rowSub: {
     paddingInlineStart: '23px',
@@ -462,93 +373,41 @@ function renderItemIcon(item: SlashHubMenuItem): React.ReactNode {
       />
     );
   }
-  const iconProps = { size: 15, strokeWidth: 1.7, 'aria-hidden': true as const };
-  const map: Record<SlashHubItemIcon, React.ReactNode> = {
-    sparkle: <Sparkles {...iconProps} />,
-    role: <User {...iconProps} />,
-    agent: <Bot {...iconProps} />,
-    model: <Box {...iconProps} />,
-    reasoning: <Brain {...iconProps} />,
-    usage: <Gauge {...iconProps} />,
-    machine: <Monitor {...iconProps} />,
-    cloud: <Cloud {...iconProps} />,
-    project: <Folder {...iconProps} />,
-    github: <Github {...iconProps} />,
-    gitlab: <GitLabIcon {...iconProps} />,
-    'project-group': <Folders {...iconProps} />,
-    'project-none': <CircleSlash2 {...iconProps} />,
-    branch: <GitBranch {...iconProps} />,
-    permission: <Shield {...iconProps} />,
-    mcp: <Plug {...iconProps} />,
-    attach: <Paperclip {...iconProps} />,
-    plan: <Lightbulb {...iconProps} />,
-    fast: <Zap {...iconProps} />,
-    schedule: <Clock {...iconProps} />,
-    prompt: <ScrollText {...iconProps} />,
-    command: <Terminal {...iconProps} />,
-    refresh: <RefreshCw {...iconProps} />,
-    config: <SlidersHorizontal {...iconProps} />,
-    actions: <Ellipsis {...iconProps} />,
-    info: <Info {...iconProps} />,
-    'full-width': <MoveHorizontal {...iconProps} />,
-    pin: <Pin {...iconProps} />,
-    unpin: <PinOff {...iconProps} />,
-    unread: <Mail {...iconProps} />,
-    search: <Search {...iconProps} />,
-    fork: <GitFork {...iconProps} />,
-    share: <Share2 {...iconProps} />,
-    image: <Image {...iconProps} />,
-    link: <Link {...iconProps} />,
-    'external-open': <FolderOpen {...iconProps} />,
-    relation: <CornerLeftUp {...iconProps} />,
-    trash: <Trash2 {...iconProps} />,
-    settle: <CheckCircle2 {...iconProps} />,
-    focus: <ArrowUpCircle {...iconProps} />,
-    snooze: <AlarmClock {...iconProps} />,
-    status: <CircleDot {...iconProps} />,
-    parent: <GitBranchPlus {...iconProps} />,
-    unlink: <Unlink {...iconProps} />,
-    copy: <Copy {...iconProps} />,
-    archive: <Archive {...iconProps} />,
-    unarchive: <ArchiveRestore {...iconProps} />,
-    rename: <Pencil {...iconProps} />,
-    'ai-rename': <Wand2 {...iconProps} />,
-    'auto-delivery': <Rocket {...iconProps} />,
-    'power-wake': <Play {...iconProps} />,
-    'power-sleep': <Moon {...iconProps} />,
-    'power-stop': <Power {...iconProps} />,
-  };
-  return map[item.icon] ?? <SlidersHorizontal {...iconProps} />;
+  const Icon = item.icon;
+  return <Icon size={15} strokeWidth={1.7} aria-hidden="true" />;
 }
 
-function getCpuTone(cpuPercent: number, logicalCores: number): 'normal' | 'warning' | 'critical' {
-  const ratio = cpuPercent / (Math.max(1, logicalCores) * 100);
-  if (ratio >= 0.95) return 'critical';
-  if (ratio >= 0.85) return 'warning';
-  return 'normal';
-}
-
-function getMemTone(usedTenths: number, totalTenths: number): 'normal' | 'warning' | 'critical' {
-  if (totalTenths <= 0) return 'normal';
-  const ratio = usedTenths / totalTenths;
-  if (ratio >= 0.95) return 'critical';
-  if (ratio >= 0.85) return 'warning';
-  return 'normal';
-}
-
-function getDiskTone(freeTenths: number, totalTenths: number): 'normal' | 'warning' | 'critical' {
-  if (totalTenths <= 0) return 'normal';
-  const freeRatio = freeTenths / totalTenths;
-  if (freeRatio <= 0.05 || freeTenths < 50) return 'critical';
-  if (freeRatio <= 0.1 || freeTenths < 150) return 'warning';
-  return 'normal';
-}
-
-function formatTenthsG(tenthsGiB: number): string {
-  const val = Math.max(0, tenthsGiB) / 10;
-  if (val >= 100) return `${Math.round(val)}`;
-  const rounded = Math.round(val * 10) / 10;
-  return Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1);
+function MicroBarStat({
+  label,
+  percent,
+  tone,
+  valueText,
+}: {
+  label: string;
+  percent: number;
+  tone: 'normal' | 'warning' | 'critical';
+  valueText: string;
+}) {
+  return (
+    <span {...stylex.props(styles.mStat)}>
+      <span {...stylex.props(styles.mLbl)}>{label}</span>
+      <span {...stylex.props(styles.mBar)} aria-hidden="true">
+        <span
+          {...stylex.props(
+            styles.mBarFill,
+            tone === 'warning' && styles.mBarWarn,
+            tone === 'critical' && styles.mBarCrit,
+            styles.mBarFillWidth(`${percent}%`)
+          )}
+        />
+      </span>
+      <span
+        {...stylex.props(tone === 'warning' && styles.toneWarn, tone === 'critical' && styles.toneCrit)}
+      >
+        {valueText}
+      </span>
+    </span>
+  );
 }
 
 function MachineMicroBars({
@@ -561,99 +420,30 @@ function MachineMicroBars({
   extraSuffix?: string | null;
 }) {
   const { t } = useTranslation();
-  const cpuCores = Math.max(1, Math.round(resources.cc));
-  const cpuPct = Math.round(
-    Math.min(100, Math.max(0, (Math.max(0, resources.cp) / (cpuCores * 100)) * 100))
-  );
-  const cpuTone = getCpuTone(Math.max(0, resources.cp), cpuCores);
-
-  const memPct =
-    resources.mt > 0
-      ? Math.round(Math.min(100, Math.max(0, (resources.mu / resources.mt) * 100)))
-      : 0;
-  const memTone = getMemTone(resources.mu, resources.mt);
-  const memText = `${formatTenthsG(resources.mu)}/${formatTenthsG(resources.mt)}G`;
-
-  const hasDisk =
-    typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0;
-  const diskUsedPct = hasDisk
-    ? Math.round(Math.min(100, Math.max(0, (1 - resources.df! / resources.dt!) * 100)))
-    : 0;
-  const diskTone = hasDisk ? getDiskTone(resources.df!, resources.dt!) : 'normal';
-  const diskFreeText = hasDisk
-    ? `${formatTenthsG(resources.df!)}G ${t('chat.machineSelector.diskFreeSuffix', 'free')}`
-    : null;
+  const summary = summarizeMachineResources(resources);
 
   return (
     <div {...stylex.props(styles.rowSub, highlighted && styles.rowSubHi)}>
-      <span {...stylex.props(styles.mStat)}>
-        <span {...stylex.props(styles.mLbl)}>CPU</span>
-        <span {...stylex.props(styles.mBar)} aria-hidden="true">
-          <span
-            {...stylex.props(
-              styles.mBarFill,
-              cpuTone === 'warning' && styles.mBarWarn,
-              cpuTone === 'critical' && styles.mBarCrit,
-              styles.mBarFillWidth(`${cpuPct}%`)
-            )}
-          />
-        </span>
-        <span
-          {...stylex.props(
-            cpuTone === 'warning' && styles.toneWarn,
-            cpuTone === 'critical' && styles.toneCrit
-          )}
-        >
-          {cpuPct}%
-        </span>
-      </span>
-
-      <span {...stylex.props(styles.mStat)}>
-        <span {...stylex.props(styles.mLbl)}>RAM</span>
-        <span {...stylex.props(styles.mBar)} aria-hidden="true">
-          <span
-            {...stylex.props(
-              styles.mBarFill,
-              memTone === 'warning' && styles.mBarWarn,
-              memTone === 'critical' && styles.mBarCrit,
-              styles.mBarFillWidth(`${memPct}%`)
-            )}
-          />
-        </span>
-        <span
-          {...stylex.props(
-            memTone === 'warning' && styles.toneWarn,
-            memTone === 'critical' && styles.toneCrit
-          )}
-        >
-          {memText}
-        </span>
-      </span>
-
-      {diskFreeText ? (
-        <span {...stylex.props(styles.mStat)}>
-          <span {...stylex.props(styles.mLbl)}>Disk</span>
-          <span {...stylex.props(styles.mBar)} aria-hidden="true">
-            <span
-              {...stylex.props(
-                styles.mBarFill,
-                diskTone === 'warning' && styles.mBarWarn,
-                diskTone === 'critical' && styles.mBarCrit,
-                styles.mBarFillWidth(`${diskUsedPct}%`)
-              )}
-            />
-          </span>
-          <span
-            {...stylex.props(
-              diskTone === 'warning' && styles.toneWarn,
-              diskTone === 'critical' && styles.toneCrit
-            )}
-          >
-            {diskFreeText}
-          </span>
-        </span>
+      <MicroBarStat
+        label="CPU"
+        percent={summary.cpuPct}
+        tone={summary.cpuTone}
+        valueText={`${summary.cpuPct}%`}
+      />
+      <MicroBarStat
+        label="RAM"
+        percent={summary.memPct}
+        tone={summary.memTone}
+        valueText={summary.memText}
+      />
+      {summary.disk ? (
+        <MicroBarStat
+          label="Disk"
+          percent={summary.disk.usedPct}
+          tone={summary.disk.tone}
+          valueText={`${summary.disk.freeText} ${t('chat.machineSelector.diskFreeSuffix', 'free')}`}
+        />
       ) : null}
-
       {extraSuffix ? <span>{extraSuffix}</span> : null}
     </div>
   );
@@ -750,19 +540,19 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const [activeScope, setActiveScope] = React.useState<SlashHubScope | null>(null);
   const [dismissedTriggerKey, setDismissedTriggerKey] = React.useState<string | null>(null);
   const [openedViaShortcut, setOpenedViaShortcut] = React.useState(false);
-  const [whatsNewUnread, setWhatsNewUnread] = React.useState(
-    () => SLASH_HUB_WHATS_NEW_ENABLED && isWhatsNewUnread()
-  );
 
   const lastConfigUndoRef = React.useRef<{
     restore: () => void;
     expectedText: string;
   } | null>(null);
+  const prepareAbortRef = React.useRef<AbortController | null>(null);
 
   const prevPromptValueRef = React.useRef(promptValue);
   React.useEffect(() => {
     if (prevPromptValueRef.current !== promptValue) {
       prevPromptValueRef.current = promptValue;
+      prepareAbortRef.current?.abort();
+      prepareAbortRef.current = null;
       if (
         lastConfigUndoRef.current &&
         lastConfigUndoRef.current.expectedText !== promptValue
@@ -771,6 +561,14 @@ export const DesktopSlashCommandHub = React.forwardRef<
       }
     }
   }, [promptValue]);
+
+  React.useEffect(
+    () => () => {
+      prepareAbortRef.current?.abort();
+      prepareAbortRef.current = null;
+    },
+    []
+  );
 
   const pendingCaretRef = React.useRef<{ value: string; position: number } | null>(null);
   React.useLayoutEffect(() => {
@@ -810,12 +608,15 @@ export const DesktopSlashCommandHub = React.forwardRef<
     return detectSlashHubTrigger(promptValue, caret, activeScope);
   }, [activeScope, caret, disabled, promptValue]);
 
+  const scopeStackRef = React.useRef<SlashHubScope[]>([]);
+
   const triggerKey = triggerMatch ? `${triggerMatch.triggerIndex}:${triggerMatch.trigger}` : null;
   React.useEffect(() => {
     if (!triggerKey) {
       setDismissedTriggerKey(null);
       setActiveScope(null);
       setOpenedViaShortcut(false);
+      scopeStackRef.current = [];
     } else if (dismissedTriggerKey && dismissedTriggerKey !== triggerKey) {
       setDismissedTriggerKey(null);
     }
@@ -833,26 +634,11 @@ export const DesktopSlashCommandHub = React.forwardRef<
     [onPromptChange]
   );
 
-  const parentScopeRef = React.useRef<SlashHubScope | null>(null);
-
   const enterScope = React.useCallback(
     (scope: SlashHubScope) => {
       if (!triggerMatch) return;
-      parentScopeRef.current = effectiveScope;
-      if (scope === 'whats-new' && whatsNewUnread) {
-        markWhatsNewSeen();
-        setWhatsNewUnread(false);
-      }
-      if (scope === 'usage') {
-        void controller.usage?.onRefresh?.();
-      }
-      if (
-        scope === 'fork' &&
-        controller.surface === 'session' &&
-        controller.sessionActions &&
-        !controller.sessionActions.isArchived
-      ) {
-        controller.sessionActions.fork?.onPrepare?.();
+      if (effectiveScope && effectiveScope !== scope) {
+        scopeStackRef.current.push(effectiveScope);
       }
       setActiveScope(scope);
       const token = getScopeSlashToken(scope);
@@ -864,7 +650,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       );
       applyRewrite(nextValue, nextCaret);
     },
-    [applyRewrite, controller, effectiveScope, promptValue, triggerMatch, whatsNewUnread]
+    [applyRewrite, effectiveScope, promptValue, triggerMatch]
   );
 
   const view = React.useMemo(
@@ -876,7 +662,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
         availableCommands,
         promptShortcutSource,
         hasBodyText: triggerMatch?.hasBodyText ?? false,
-        whatsNewUnread,
         t,
       }),
     [
@@ -887,7 +672,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
       promptShortcutSource,
       t,
       triggerMatch?.hasBodyText,
-      whatsNewUnread,
     ]
   );
 
@@ -920,15 +704,24 @@ export const DesktopSlashCommandHub = React.forwardRef<
     dismissedTriggerKey !== triggerKey &&
     !autoDismissedByZeroMatch;
 
-  const defaultCandidateIndex = React.useMemo(() => {
-    if (effectiveScope === null && effectiveQuery.length === 0) {
-      const firstNormal = view.items.findIndex(
-        (item) => !item.disabled && item.id !== 'cat:whats-new'
-      );
-      if (firstNormal !== -1) return firstNormal;
+  const lastEnteredScopeKeyRef = React.useRef<string | null>(null);
+  const controllerRef = React.useRef(controller);
+  controllerRef.current = controller;
+  React.useEffect(() => {
+    if (!open || !effectiveScope) {
+      lastEnteredScopeKeyRef.current = null;
+      return;
     }
-    return view.items.findIndex((item) => !item.disabled);
-  }, [effectiveQuery.length, effectiveScope, view.items]);
+    const scopeKey = `${triggerKey ?? ''}:${effectiveScope}`;
+    if (lastEnteredScopeKeyRef.current === scopeKey) return;
+    lastEnteredScopeKeyRef.current = scopeKey;
+    invokeSlashHubScopeEnter(effectiveScope, controllerRef.current);
+  }, [effectiveScope, open, triggerKey]);
+
+  const defaultCandidateIndex = React.useMemo(
+    () => view.items.findIndex((item) => !item.disabled),
+    [view.items]
+  );
 
   const defaultHighlightIndex = React.useMemo(() => {
     if (defaultCandidateIndex === -1) return -1;
@@ -958,17 +751,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
       ? (view.items[highlightedIndex] ?? null)
       : null;
 
-  const dismissWhatsNew = React.useCallback(() => {
-    markWhatsNewSeen();
-    setWhatsNewUnread(false);
-  }, []);
-
-  React.useEffect(() => {
-    if (open && effectiveScope === 'whats-new' && whatsNewUnread) {
-      dismissWhatsNew();
-    }
-  }, [dismissWhatsNew, effectiveScope, open, whatsNewUnread]);
-
   const executeItem = React.useCallback(
     (
       item: SlashHubMenuItem,
@@ -985,14 +767,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       }
 
       if (item.kind === 'scope') {
-        if (item.targetScope) enterScope(item.targetScope);
-        return;
-      }
-
-      if (item.kind === 'whats-new-entry') {
-        if (item.entry.ctaScope) {
-          enterScope(item.entry.ctaScope);
-        }
+        enterScope(item.targetScope);
         return;
       }
 
@@ -1016,21 +791,29 @@ export const DesktopSlashCommandHub = React.forwardRef<
       if (item.kind === 'prompt') {
         const candidate = item.promptCandidate;
         if (candidate.onPrepare) {
+          prepareAbortRef.current?.abort();
           const controllerAbort = new AbortController();
+          prepareAbortRef.current = controllerAbort;
+          const capturedPrompt = promptValue;
+          const capturedStart = triggerMatch.triggerIndex;
+          const capturedEnd = triggerMatch.replaceEnd;
           void candidate
             .onPrepare({
               signal: controllerAbort.signal,
               generation: 1,
-              text: promptValue,
-              start: triggerMatch.triggerIndex,
-              end: triggerMatch.replaceEnd,
+              text: capturedPrompt,
+              start: capturedStart,
+              end: capturedEnd,
             })
             .then((prepared) => {
-              if (!prepared) return;
+              if (controllerAbort.signal.aborted || !prepared) return;
+              if (prepareAbortRef.current === controllerAbort) {
+                prepareAbortRef.current = null;
+              }
               const { nextValue, nextCaret } = replaceSlashTriggerSpan(
-                promptValue,
-                triggerMatch.triggerIndex,
-                triggerMatch.replaceEnd,
+                capturedPrompt,
+                capturedStart,
+                capturedEnd,
                 prepared.text
               );
               setActiveScope(null);
@@ -1053,14 +836,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       }
 
       const isConfigMutation = Boolean(item.isConfigMutation);
-      const keepOpenOnEnter =
-        item.kind === 'toggle' ||
-        item.kind === 'action' ||
-        item.kind === 'option' ||
-        item.kind === 'mcp-server' ||
-        item.kind === 'mcp-preset'
-          ? Boolean(item.keepOpenOnEnter)
-          : false;
+      const keepOpenOnEnter = item.kind === 'action' ? Boolean(item.keepOpenOnEnter) : false;
       const undoFn = isConfigMutation ? controller.captureUndoSnapshot?.() : undefined;
 
       if (item.kind === 'role') {
@@ -1078,7 +854,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
           );
         }
       } else {
-        item.onExecute?.();
+        item.onExecute();
       }
 
       if (keepOpenOnEnter && !options?.finishMcp && !options?.keepInRoot) {
@@ -1141,11 +917,14 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const navigateBackToRoot = React.useCallback(() => {
     if (!triggerMatch || effectiveScope === null) return false;
-    const parentScope =
-      parentScopeRef.current && parentScopeRef.current !== effectiveScope
-        ? parentScopeRef.current
-        : null;
-    parentScopeRef.current = null;
+    let parentScope: SlashHubScope | null = null;
+    while (scopeStackRef.current.length > 0) {
+      const candidate = scopeStackRef.current.pop() ?? null;
+      if (candidate && candidate !== effectiveScope) {
+        parentScope = candidate;
+        break;
+      }
+    }
     setActiveScope(parentScope);
     const replacement = parentScope
       ? `${triggerMatch.trigger}${getScopeSlashToken(parentScope)} `
@@ -1316,7 +1095,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         !event.altKey &&
         !event.shiftKey &&
         highlightedItem?.kind === 'scope' &&
-        highlightedItem.targetScope
+        !highlightedItem.disabled
       ) {
         event.preventDefault();
         enterScope(highlightedItem.targetScope);
@@ -1326,7 +1105,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       if (event.key === 'Tab' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         if (!highlightedItem || highlightedItem.disabled) return true;
-        if (highlightedItem.kind === 'scope' && highlightedItem.targetScope) {
+        if (highlightedItem.kind === 'scope') {
           enterScope(highlightedItem.targetScope);
           return true;
         }
@@ -1591,9 +1370,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
                   item.roleItem.selectable &&
                   item.roleItem.machineResources != null;
                 const isTwoLine = isMachineWithResources || isRoleExpanded;
-                const hasChevron =
-                  (item.kind === 'scope' && !item.disabled && Boolean(item.targetScope)) ||
-                  (item.kind === 'whats-new-entry' && Boolean(item.entry.ctaScope));
+                const hasChevron = item.kind === 'scope' && !item.disabled;
 
                 const roleFiveHourSuffix =
                   isRoleExpanded && item.roleItem.quotaSummary?.fiveHour
@@ -1627,33 +1404,6 @@ export const DesktopSlashCommandHub = React.forwardRef<
                       ) : null}
                     </span>
                     <span {...stylex.props(styles.end, isHighlighted && styles.endHi)}>
-                      {item.kind === 'scope' && item.unreadDot ? (
-                        <span
-                          {...stylex.props(styles.dotAccent)}
-                          data-testid="whats-new-unread-dot"
-                          aria-hidden="true"
-                        />
-                      ) : null}
-                      {item.kind === 'scope' && item.dismissibleWhatsNew ? (
-                        <button
-                          type="button"
-                          data-testid="whats-new-dismiss"
-                          aria-label={t('slashHub.whatsNew.dismiss', "Dismiss What's New")}
-                          title={t('slashHub.whatsNew.dismiss', "Dismiss What's New")}
-                          {...stylex.props(styles.dismissBtn)}
-                          onMouseDown={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                          }}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            dismissWhatsNew();
-                          }}
-                        >
-                          <X size={12} strokeWidth={1.8} aria-hidden="true" />
-                        </button>
-                      ) : null}
                       {item.weeklyQuota ? (
                         <AgentWeeklyQuotaChip
                           usedPercent={item.weeklyQuota.usedPercent}

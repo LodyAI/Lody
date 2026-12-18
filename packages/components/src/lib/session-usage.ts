@@ -1,6 +1,7 @@
 import type { AcpCapabilityCacheEntry } from '@lody/shared';
 import {
   CODEX_SPARK_LIMIT_ID,
+  getServerNow,
   isSubscriptionQuotaEligible,
   normalizePersistedRateLimit,
   parseRateLimitEntryKey,
@@ -10,8 +11,10 @@ import {
   type MachineViewMeta,
   type SessionContextWindowUsage,
 } from '@lody/shared';
-import { clamp } from './clamp';
+import { formatDistance } from 'date-fns';
 import type { TFunction } from 'i18next';
+import { clamp } from './clamp';
+import { getDateFnsLocale } from './date-fns-locale';
 
 export const FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
 export const SEVEN_DAY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
@@ -38,6 +41,7 @@ export type ContextWindowUsageData = {
 export type AgentRateLimitWindow = {
   label?: string;
   usedPercent: number;
+  /** Retained for arithmetic only; all UI surfaces must display `usedPercent`. */
   remainingPercent: number;
   windowDurationSeconds: number | null;
   resetsAtEpochSeconds: number | null;
@@ -62,6 +66,7 @@ export type AgentQuotaSummary = {
 export const QUOTA_WARNING_USED_PERCENT = 75;
 export const QUOTA_CRITICAL_USED_PERCENT = 90;
 
+/** Strict `>` thresholds (`> 75` warning, `> 90` critical) shared across all quota surfaces. */
 export function getQuotaUsedTone(usedPercent: number): QuotaTone {
   if (!Number.isFinite(usedPercent)) return 'normal';
   if (usedPercent > QUOTA_CRITICAL_USED_PERCENT) return 'critical';
@@ -376,6 +381,10 @@ export type AgentQuotaDisplayWindow = {
   window: QuotaWindowSummary;
 };
 
+/**
+ * Builds ordered Used % display windows without fabricating missing 5h/weekly buckets;
+ * falls back to provider-reported durations only when neither 5h nor weekly exists.
+ */
 export function buildAgentQuotaDisplayWindows(
   summary: AgentQuotaSummary,
   t: TFunction
@@ -413,4 +422,47 @@ export function buildAgentQuotaDisplayWindows(
     });
   }
   return rows;
+}
+
+export function formatUsageSummaryLine(
+  summary: AgentQuotaSummary | null,
+  t: TFunction
+): string | null {
+  if (!summary) return null;
+  const parts: string[] = [];
+  if (summary.fiveHour) {
+    parts.push(
+      t('slashHub.usage.fiveHourShort', '5-hour {{percent}}% used', {
+        percent: Math.round(summary.fiveHour.usedPercent),
+      })
+    );
+  }
+  if (summary.weekly) {
+    parts.push(
+      t('slashHub.usage.weeklyShort', 'Weekly {{percent}}% used', {
+        percent: Math.round(summary.weekly.usedPercent),
+      })
+    );
+  }
+  if (parts.length === 0 && summary.windows[0]) {
+    const first = summary.windows[0];
+    const duration = formatRateLimitWindowDurationLabel(first.windowDurationSeconds, t);
+    parts.push(
+      `${duration} ${t('sessions.usage.usedPercent', '{{percent}}% used', {
+        percent: Math.round(first.usedPercent),
+      })}`
+    );
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+export function formatQuotaResetRelativeTime(epochSeconds: number, language: string): string {
+  const locale = getDateFnsLocale(language);
+  const time = formatDistance(new Date(epochSeconds * 1_000), new Date(getServerNow()), {
+    addSuffix: true,
+    locale,
+  });
+  return (locale.code === 'zh-CN' || locale.code === 'zh-TW') && /^\d/.test(time)
+    ? ` ${time}`
+    : time;
 }

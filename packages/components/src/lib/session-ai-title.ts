@@ -42,6 +42,14 @@ export function formatGenerateTitleError(
   }
 }
 
+export function formatAiTitleCatchError(error: unknown, t: TFunction): string {
+  const message = error instanceof Error ? error.message.trim() : '';
+  return (
+    message ||
+    t('sidebar.renameChat.aiGenerateFailed', 'Could not generate a title for this chat.')
+  );
+}
+
 export type SessionAiTitleAction =
   | {
       status: 'available';

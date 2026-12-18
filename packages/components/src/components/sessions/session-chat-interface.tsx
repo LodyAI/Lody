@@ -25,7 +25,10 @@ import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator
 import { useLocalSessionContinuation } from './use-local-session-continuation';
 import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
-import { SessionContinuationTweaks } from './session-continuation-tweaks';
+import {
+  SESSION_CONTINUATION_TWEAK_ROWS,
+  SessionContinuationTweaks,
+} from './session-continuation-tweaks';
 import {
   AutoDeliveryDialog,
   formatAutoDeliveryDisabledReason,
@@ -287,11 +290,12 @@ import {
   buildCloudMachineDisplayInfo,
   canMachineRunScheduledMessages,
   canUserRunScheduleOnMachine,
+  canWakeCloudMachineDisplayState,
   isHostedCloudMachineTarget,
 } from '@/lib/cloud-machines';
 import {
+  buildSlashHubCloudMachinePower,
   useCloudMachinePowerActions,
-  useSlashHubCloudMachinePower,
 } from '@/hooks/use-cloud-machine-power';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
@@ -385,7 +389,10 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { RenameSessionDialog, type RenameSessionDialogTarget } from './rename-session-dialog';
-import { resolveSessionAiTitleAction } from '@/lib/session-ai-title';
+import {
+  formatAiTitleCatchError,
+  resolveSessionAiTitleAction,
+} from '@/lib/session-ai-title';
 import type { SlashHubSessionActions } from '@/components/mentions/slash-hub-types';
 import { useOpenParentConversationPicker } from './parent-conversation-picker-dialog';
 import { resolveSidebarLogicalParentRowId } from '@/lib/session-opened-by-tree';
@@ -1572,6 +1579,107 @@ export type SessionOpenedByMenuState = {
 };
 
 /** Session header "···" menu — context, visibility, sharing, and session actions. */
+export function resolveSessionInfoFields({
+  session,
+  localProjectRootPath,
+  workspacePath,
+  machineName,
+  hasPullRequest,
+  hasSharing,
+  hasOwner,
+}: {
+  session: SessionMeta;
+  localProjectRootPath?: string | null;
+  workspacePath?: string | null;
+  machineName?: string | null;
+  hasPullRequest: boolean;
+  hasSharing: boolean;
+  hasOwner: boolean;
+}) {
+  const project = session.project;
+  const repoFullName = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
+  const isRemoteRepo =
+    project?.kind === 'github' || project?.kind === 'gitlab' || Boolean(repoFullName);
+  const baseBranch = session.baseBranch?.trim() || getProjectRefBranch(project) || '';
+  const currentBranch = session.branchName?.trim() || '';
+  const localPath = localProjectRootPath ?? '';
+  const trimmedWorkspacePath = workspacePath?.trim() || '';
+  const showBaseBranchContext = Boolean(
+    currentBranch && baseBranch && currentBranch !== baseBranch
+  );
+  const hasSessionInfo = Boolean(
+    (isRemoteRepo && repoFullName) ||
+      currentBranch ||
+      baseBranch ||
+      hasPullRequest ||
+      machineName ||
+      trimmedWorkspacePath ||
+      localPath ||
+      hasSharing ||
+      hasOwner
+  );
+  return {
+    project,
+    repoFullName,
+    isRemoteRepo,
+    baseBranch,
+    currentBranch,
+    localPath,
+    trimmedWorkspacePath,
+    showBaseBranchContext,
+    hasSessionInfo,
+  };
+}
+
+function resolveTeamShareState(
+  sharing: SessionSharingState,
+  onShareWithTeam: (() => void | Promise<void>) | undefined,
+  t: SessionSharingTranslator
+) {
+  const disabled =
+    !onShareWithTeam ||
+    sharing.visibility === 'unknown' ||
+    (sharing.visibility === 'private' &&
+      (sharing.privateReason === 'machine-not-registered' || !sharing.canManage));
+  if (sharing.visibility === 'unknown') {
+    return {
+      disabled,
+      iconKind: 'loading' as const,
+      label: t('sessions.sharing.loadingAction', 'Checking sharing…'),
+    };
+  }
+  if (sharing.privateReason === 'machine-not-registered') {
+    return {
+      disabled,
+      iconKind: 'register' as const,
+      label: t('sessions.sharing.registerDeviceToShare', 'Register this device before sharing'),
+    };
+  }
+  if (sharing.canManage) {
+    return {
+      disabled,
+      iconKind: 'manage' as const,
+      label: t('sessions.sharing.shareWithTeam', 'Share with team…'),
+    };
+  }
+  return {
+    disabled,
+    iconKind: 'locked' as const,
+    label: t('sessions.sharing.onlyOwnerCanShare', 'Only the device owner can share'),
+  };
+}
+
+function copySessionValueWithToast(
+  copyTextToClipboard: (text: string) => Promise<void>,
+  text: string,
+  successMessage: string,
+  t: SessionSharingTranslator
+) {
+  void copyTextToClipboard(text)
+    .then(() => toast.success(successMessage))
+    .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
+}
+
 export function SessionHeaderMenu({
   session,
   localProjectMeta,
@@ -1611,6 +1719,7 @@ export function SessionHeaderMenu({
   continuationTweaks,
   infoOpen: controlledInfoOpen,
   onInfoOpenChange: controlledOnInfoOpenChange,
+  onRequestCustomSnooze,
   t,
 }: {
   session: SessionMeta;
@@ -1674,6 +1783,7 @@ export function SessionHeaderMenu({
   pullRequest?: SessionInfoPullRequest;
   infoOpen?: boolean;
   onInfoOpenChange?: (open: boolean) => void;
+  onRequestCustomSnooze?: (target: CustomSnoozeDialogTarget) => void;
   t: SessionSharingTranslator;
 }) {
   const { copyTextToClipboard } = useWindowClipboard();
@@ -1683,9 +1793,9 @@ export function SessionHeaderMenu({
   const sharingReason = useWorkspaceFeatureReason('sharing');
   const previewReason = useWorkspaceFeatureReason('remote-preview');
   const isArchived = !!session.isArchived;
-  const [customSnoozeTarget, setCustomSnoozeTarget] = useState<CustomSnoozeDialogTarget | null>(
-    null
-  );
+  const [internalCustomSnoozeTarget, setInternalCustomSnoozeTarget] =
+    useState<CustomSnoozeDialogTarget | null>(null);
+  const requestCustomSnooze = onRequestCustomSnooze ?? setInternalCustomSnoozeTarget;
   const openParentPicker = useOpenParentConversationPicker();
   const currentParentId = resolveSidebarLogicalParentRowId(session) as SessionId | null;
   const canEditParentConversation = Boolean(
@@ -1693,45 +1803,42 @@ export function SessionHeaderMenu({
   );
   const statusNow = new Date(getServerNow());
   const statusGroup = resolveSessionStatusGroup(session, statusNow.getTime());
-  const project = session.project;
-  const repoFullName = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
-  const isRemoteRepo = project?.kind === 'github' || project?.kind === 'gitlab' || !!repoFullName;
-  const baseBranch = session.baseBranch?.trim() || getProjectRefBranch(project) || '';
-  const currentBranch = session.branchName?.trim() || '';
-  const localPath = localProjectMeta?.rootPath ?? '';
-  const trimmedWorkspacePath = workspacePath?.trim() || '';
-  const showBaseBranchContext = Boolean(
-    currentBranch && baseBranch && currentBranch !== baseBranch
-  );
-  const shareActionDisabled =
-    !onShareWithTeam ||
-    sharing?.visibility === 'unknown' ||
-    (sharing?.visibility === 'private' &&
-      (sharing.privateReason === 'machine-not-registered' || !sharing.canManage));
+  const infoOwner = isArchived ? undefined : owner;
+  const {
+    project,
+    repoFullName,
+    isRemoteRepo,
+    baseBranch,
+    currentBranch,
+    localPath,
+    trimmedWorkspacePath,
+    showBaseBranchContext,
+    hasSessionInfo,
+  } = resolveSessionInfoFields({
+    session,
+    localProjectRootPath: localProjectMeta?.rootPath,
+    workspacePath,
+    machineName,
+    hasPullRequest: Boolean(pullRequest),
+    hasSharing: Boolean(sharing),
+    hasOwner: Boolean(infoOwner),
+  });
+  const teamShareState =
+    sharing && !sharingReason && sharing.visibility !== 'team'
+      ? resolveTeamShareState(sharing, onShareWithTeam, t)
+      : null;
   const conversationWide = useAtomValue(conversationWideModeAtom);
   const setConversationWide = useSetAtom(conversationWideModeAtom);
   const [internalInfoOpen, setInternalInfoOpen] = useState(false);
   const infoOpen = controlledInfoOpen ?? internalInfoOpen;
   const setInfoOpen = controlledOnInfoOpenChange ?? setInternalInfoOpen;
   const [launcherPillVisible, setLauncherPillVisible] = useState(false);
-  const infoOwner = isArchived ? undefined : owner;
   const sessionPlacement =
     machineName && project?.kind === 'local'
       ? session.isWorktree
         ? ('worktree' as const)
         : ('local' as const)
       : undefined;
-  const hasSessionInfo = Boolean(
-    (isRemoteRepo && repoFullName) ||
-    currentBranch ||
-    baseBranch ||
-    pullRequest ||
-    machineName ||
-    trimmedWorkspacePath ||
-    localPath ||
-    sharing ||
-    infoOwner
-  );
   const showStatusMenu =
     !isArchived &&
     Boolean(
@@ -1833,14 +1940,8 @@ export function SessionHeaderMenu({
   })();
 
   const copyToClipboard = useCallback(
-    // successMessage names what was copied in a full sentence (e.g. "Base
-    // branch name copied to clipboard") — no raw value echo, which reads
-    // noisy for long paths/URLs.
-    (text: string, successMessage: string) => {
-      void copyTextToClipboard(text)
-        .then(() => toast.success(successMessage))
-        .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
-    },
+    (text: string, successMessage: string) =>
+      copySessionValueWithToast(copyTextToClipboard, text, successMessage, t),
     [copyTextToClipboard, t]
   );
 
@@ -2127,7 +2228,7 @@ export function SessionHeaderMenu({
                       <Menu.Item
                         icon={Timer}
                         onClick={() =>
-                          setCustomSnoozeTarget({
+                          requestCustomSnooze({
                             sessionId: session.id,
                             title: session.title ?? '',
                           })
@@ -2166,37 +2267,25 @@ export function SessionHeaderMenu({
                 {/* Copy URL stays in the Copy submenu even for private sessions (the
                 link still works for the owner); sharing is a separate action that
                 only appears while the conversation isn't team-visible. */}
-                {sharing && !sharingReason && sharing.visibility !== 'team' ? (
+                {teamShareState ? (
                   <Menu.Item
-                    disabled={shareActionDisabled}
+                    disabled={teamShareState.disabled}
                     onClick={() => {
                       void onShareWithTeam?.();
                     }}
                     icon={
-                      sharing.visibility === 'unknown' ? (
+                      teamShareState.iconKind === 'loading' ? (
                         <Spinner size="small" label={null} />
-                      ) : sharing.privateReason === 'machine-not-registered' ? (
+                      ) : teamShareState.iconKind === 'register' ? (
                         <Monitor size="100%" />
-                      ) : sharing.canManage ? (
+                      ) : teamShareState.iconKind === 'manage' ? (
                         Users
                       ) : (
                         LockKeyhole
                       )
                     }
                   >
-                    {sharing.visibility === 'unknown'
-                      ? t('sessions.sharing.loadingAction', 'Checking sharing…')
-                      : sharing.privateReason === 'machine-not-registered'
-                        ? t(
-                            'sessions.sharing.registerDeviceToShare',
-                            'Register this device before sharing'
-                          )
-                        : sharing.canManage
-                          ? t('sessions.sharing.shareWithTeam', 'Share with team…')
-                          : t(
-                              'sessions.sharing.onlyOwnerCanShare',
-                              'Only the device owner can share'
-                            )}
+                    {teamShareState.label}
                   </Menu.Item>
                 ) : null}
                 {sharingReason ? (
@@ -2376,11 +2465,11 @@ export function SessionHeaderMenu({
               )}
         </Menu.Content>
       </Menu.Root>
-      {onSnooze ? (
+      {onSnooze && !onRequestCustomSnooze ? (
         <CustomSnoozeDialog
-          target={customSnoozeTarget}
+          target={internalCustomSnoozeTarget}
           now={statusNow}
-          onClose={() => setCustomSnoozeTarget(null)}
+          onClose={() => setInternalCustomSnoozeTarget(null)}
           onConfirm={(_sessionId, snoozedUntil) => void onSnooze(snoozedUntil)}
         />
       ) : null}
@@ -3280,7 +3369,8 @@ export const SessionChatInterface = memo(
     const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
       useWorkspaceCloudMachines();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
-    const { wake: handleWakeSessionCloudMachine } = useCloudMachinePowerActions();
+    const cloudMachinePowerActions = useCloudMachinePowerActions();
+    const handleWakeSessionCloudMachine = cloudMachinePowerActions.wake;
     const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
     const sessionCloudMachine = cloudMachinesById.get(session.machineId);
     const sessionCloudDisplay = sessionCloudMachine
@@ -3293,9 +3383,9 @@ export const SessionChatInterface = memo(
     const isSessionCloudMachineWaking =
       sessionCloudDisplay?.displayState === 'waking' ||
       sessionCloudDisplay?.displayState === 'updating_spec';
-    const isSessionCloudMachineSleeping =
-      sessionCloudDisplay?.displayState === 'asleep' ||
-      sessionCloudDisplay?.displayState === 'stopping';
+    const isSessionCloudMachineSleeping = sessionCloudDisplay
+      ? canWakeCloudMachineDisplayState(sessionCloudDisplay.displayState)
+      : false;
 
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
@@ -3717,7 +3807,9 @@ export const SessionChatInterface = memo(
     const conversationWide = useAtomValue(conversationWideModeAtom);
     const setConversationWide = useSetAtom(conversationWideModeAtom);
     const [sessionInfoOpen, setSessionInfoOpen] = useState(false);
-    const aiRenamingSessionIdRef = useRef<SessionId | null>(null);
+    const aiRenamingSessionIdsRef = useRef<Set<SessionId>>(new Set());
+    const latestSessionRef = useRef(session);
+    latestSessionRef.current = session;
     // Linked pull requests: the user unlinks through their own records (the reconciler
     // alone publishes `pullRequests`). Rows open the primary PR's tab, others on GitHub.
     const prOwnerMeta = workspaceSession ?? session;
@@ -8510,6 +8602,28 @@ export const SessionChatInterface = memo(
             capability: sessionMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
           })
       );
+    const sessionStatusHandlers = useMemo(() => {
+      const canMutateStatus = statusViewWritable && headerSharing?.access !== 'read';
+      if (!canMutateStatus) return null;
+      return {
+        onSettle: () =>
+          settleSessionWithConfirmation(session.id).then(() => undefined, reportStatusActionError),
+        onMoveToFocus: () =>
+          moveToFocusWithConfirmation(session.id).then(() => undefined, reportStatusActionError),
+        onSnooze: (snoozedUntil: number) =>
+          snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
+            () => undefined,
+            reportStatusActionError
+          ),
+      };
+    }, [
+      headerSharing?.access,
+      moveToFocusWithConfirmation,
+      session.id,
+      settleSessionWithConfirmation,
+      snoozeSessionWithConfirmation,
+      statusViewWritable,
+    ]);
     const slashHubSessionActions = useMemo<SlashHubSessionActions>(() => {
       const readOnlySession = headerSharing?.access === 'read';
       const onCopyMarkdown =
@@ -8524,7 +8638,6 @@ export const SessionChatInterface = memo(
       }
 
       const currentParentId = resolveSidebarLogicalParentRowId(session);
-      const canMutateStatus = statusViewWritable && !readOnlySession;
       const aiTitleAction = !readOnlySession
         ? resolveSessionAiTitleAction({
             runtime,
@@ -8542,15 +8655,25 @@ export const SessionChatInterface = memo(
           : aiTitleAction?.status === 'available'
             ? {
                 status: 'available' as const,
-                onGenerate: async () => {
-                  if (aiRenamingSessionIdRef.current === session.id) return;
-                  aiRenamingSessionIdRef.current = session.id;
+                onRun: async () => {
+                  const targetSessionId = session.id;
+                  const initialTitle = session.title ?? '';
+                  if (aiRenamingSessionIdsRef.current.has(targetSessionId)) return;
+                  aiRenamingSessionIdsRef.current.add(targetSessionId);
                   const toastId = toast.info(
                     t('slashHub.session.aiRenaming', 'Generating conversation title…')
                   );
                   try {
-                    const nextTitle = await aiTitleAction.onGenerate(session.id);
-                    await updateSessionTitle(session.id, nextTitle);
+                    const nextTitle = await aiTitleAction.onGenerate(targetSessionId);
+                    const latest = latestSessionRef.current;
+                    if (
+                      latest.id === targetSessionId &&
+                      (latest.isArchived || (latest.title ?? '') !== initialTitle)
+                    ) {
+                      toast.dismiss(toastId);
+                      return;
+                    }
+                    await updateSessionTitle(targetSessionId, nextTitle);
                     toast.success(
                       t('slashHub.session.aiRenameSuccess', 'Renamed to "{{title}}"', {
                         title: nextTitle,
@@ -8558,19 +8681,9 @@ export const SessionChatInterface = memo(
                       { id: toastId }
                     );
                   } catch (error) {
-                    const message = error instanceof Error ? error.message.trim() : '';
-                    toast.error(
-                      message ||
-                        t(
-                          'sidebar.renameChat.aiGenerateFailed',
-                          'Could not generate a title for this chat.'
-                        ),
-                      { id: toastId }
-                    );
+                    toast.error(formatAiTitleCatchError(error, t), { id: toastId });
                   } finally {
-                    if (aiRenamingSessionIdRef.current === session.id) {
-                      aiRenamingSessionIdRef.current = null;
-                    }
+                    aiRenamingSessionIdsRef.current.delete(targetSessionId);
                   }
                 },
               }
@@ -8623,34 +8736,16 @@ export const SessionChatInterface = memo(
                 }
           : undefined;
 
-      const copyWithToast = (text: string, successMessage: string) => {
-        void copyTextToClipboard(text)
-          .then(() => toast.success(successMessage))
-          .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
-      };
-
-      const project = session.project;
-      const repoFullName = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
-      const isRemoteRepo =
-        project?.kind === 'github' || project?.kind === 'gitlab' || Boolean(repoFullName);
-      const baseBranch = session.baseBranch?.trim() || getProjectRefBranch(project) || '';
-      const currentBranch = session.branchName?.trim() || '';
-      const trimmedWorkspacePath = sessionWorkspacePath?.trim() || '';
-      const localPath = resolvedLocalProjectMeta?.rootPath ?? '';
-      const showBaseBranchContext = Boolean(
-        currentBranch && baseBranch && currentBranch !== baseBranch
-      );
-      const hasSessionInfo = Boolean(
-        (isRemoteRepo && repoFullName) ||
-          currentBranch ||
-          baseBranch ||
-          latestPr ||
-          sessionMachine?.name ||
-          trimmedWorkspacePath ||
-          localPath ||
-          headerSharing ||
-          ownerMenuState
-      );
+      const { baseBranch, trimmedWorkspacePath, showBaseBranchContext, hasSessionInfo } =
+        resolveSessionInfoFields({
+          session,
+          localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
+          workspacePath: sessionWorkspacePath,
+          machineName: sessionMachine?.name,
+          hasPullRequest: Boolean(latestPr),
+          hasSharing: Boolean(headerSharing),
+          hasOwner: Boolean(ownerMenuState),
+        });
 
       const fork =
         !readOnlySession && !slashRpcReason && headerForkAction
@@ -8660,13 +8755,12 @@ export const SessionChatInterface = memo(
                 t,
                 headerForkWorktreeAvailability ?? 'hidden'
               ).map((opt) => ({
-                  id: opt.id,
-                  label: opt.label,
-                  description: opt.description,
-                  disabled: opt.disabled,
-                  status: opt.status,
-                })
-              ),
+                id: opt.id,
+                label: opt.label,
+                description: opt.description,
+                disabled: opt.disabled,
+                status: opt.status,
+              })),
               onPrepare: headerForkMenuOpen,
               onFork: headerForkAction,
             }
@@ -8675,103 +8769,83 @@ export const SessionChatInterface = memo(
       const automation =
         !readOnlySession && continuation.value
           ? {
-              disabled: continuation.busy,
-              unavailable: continuation.settingsUnavailable,
-              items: [
-                {
-                  key: 'recoverCapacity' as const,
-                  label: t('sessions.continuation.tweaks.recover', '容量恢复后继续'),
-                  description: t(
-                    'sessions.continuation.tweaks.recoverDescription',
-                    '额度耗尽或模型满载时自动重试，遵循会话停止状态'
-                  ),
-                  enabled: continuation.value.recoverCapacity,
-                  disabledReason: recoverCapacitySupported
-                    ? undefined
-                    : t(
-                        'sessions.continuation.quotaUnavailable',
-                        'Quota recovery support could not be confirmed for this provider.'
-                      ),
-                  onToggle: (next: boolean) => continuation.setTweak('recoverCapacity', next),
-                },
-                {
-                  key: 'archiveAfterMerge' as const,
-                  label: t('sessions.continuation.tweaks.archive', '合并后自动归档'),
-                  description: t(
-                    'sessions.continuation.tweaks.archiveDescription',
-                    '包括子会话和排队消息'
-                  ),
-                  enabled: continuation.value.archiveAfterMerge,
-                  onToggle: (next: boolean) => continuation.setTweak('archiveAfterMerge', next),
-                },
-                {
-                  key: 'compactWhenIdle' as const,
-                  label: t('sessions.continuation.tweaks.compact', '空闲时自动压缩'),
-                  description: t(
-                    'sessions.continuation.tweaks.compactDescription',
-                    '达到配置的上下文阈值后压缩'
-                  ),
-                  enabled: continuation.value.compactWhenIdle,
-                  onToggle: (next: boolean) => continuation.setTweak('compactWhenIdle', next),
-                },
-              ],
+              disabled: continuation.busy || continuation.settingsUnavailable,
+              items: SESSION_CONTINUATION_TWEAK_ROWS.flatMap((row) => {
+                if (row.key === 'autoDeliver') return [];
+                const tweakKey = row.key;
+                return [
+                  {
+                    key: tweakKey,
+                    label: t(row.titleKey, row.title),
+                    description: t(row.descriptionKey, row.description),
+                    enabled: continuation.value![tweakKey],
+                    disabledReason:
+                      tweakKey === 'recoverCapacity' && !recoverCapacitySupported
+                        ? t(
+                            'sessions.continuation.quotaUnavailable',
+                            'Quota recovery support could not be confirmed for this provider.'
+                          )
+                        : undefined,
+                    onToggle: (next: boolean) => continuation.setTweak(tweakKey, next),
+                  },
+                ];
+              }),
             }
           : undefined;
 
-      const shareTeamActionDisabled =
-        !headerShareWithTeam ||
-        headerSharing?.visibility === 'unknown' ||
-        (headerSharing?.visibility === 'private' &&
-          (headerSharing.privateReason === 'machine-not-registered' || !headerSharing.canManage));
-      const shareTeam =
+      const teamShareState =
         !readOnlySession && headerSharing && !slashSharingReason && headerSharing.visibility !== 'team'
-          ? {
-              label:
-                headerSharing.visibility === 'unknown'
-                  ? t('sessions.sharing.loadingAction', 'Checking sharing…')
-                  : headerSharing.privateReason === 'machine-not-registered'
-                    ? t(
-                        'sessions.sharing.registerDeviceToShare',
-                        'Register this device before sharing'
-                      )
-                    : headerSharing.canManage
-                      ? t('sessions.sharing.shareWithTeam', 'Share with team…')
-                      : t('sessions.sharing.onlyOwnerCanShare', 'Only the device owner can share'),
-              disabled: shareTeamActionDisabled,
-              onShare: () => headerShareWithTeam?.(),
-            }
-          : undefined;
+          ? resolveTeamShareState(headerSharing, headerShareWithTeam, t)
+          : null;
       const share = !readOnlySession
         ? {
             onPublicLink:
               publicShareWorkspaceId && !slashSharingReason
                 ? () => setPublicShareSessionId(session.id)
                 : undefined,
-            team: shareTeam,
-            onShareAsImage: !slashExportReason ? headerShareAsImage : undefined,
-            exportDisabledReason: slashExportReason,
-            sharingDisabledReason: slashSharingReason,
+            team: teamShareState
+              ? teamShareState.disabled || !headerShareWithTeam
+                ? { status: 'disabled' as const, label: teamShareState.label }
+                : {
+                    status: 'available' as const,
+                    label: teamShareState.label,
+                    onShare: headerShareWithTeam,
+                  }
+              : undefined,
+            image: slashExportReason
+              ? { status: 'unavailable' as const, reason: slashExportReason }
+              : headerShareAsImage
+                ? { status: 'available' as const, onRun: headerShareAsImage }
+                : undefined,
           }
         : undefined;
 
       const copy = {
         onCopyMarkdown,
-        onCopyPath: trimmedWorkspacePath
-          ? () =>
-              copyWithToast(
-                trimmedWorkspacePath,
-                t('sessions.workspacePathCopied', 'Session workspace path copied to clipboard')
-              )
-          : undefined,
-        pathUnavailableReason:
-          !readOnlySession && !trimmedWorkspacePath
-            ? t('sessions.copyPathUnavailable', 'Workspace path unavailable')
+        path: trimmedWorkspacePath
+          ? {
+              status: 'available' as const,
+              onRun: () =>
+                copySessionValueWithToast(
+                  copyTextToClipboard,
+                  trimmedWorkspacePath,
+                  t('sessions.workspacePathCopied', 'Session workspace path copied to clipboard'),
+                  t
+                ),
+            }
+          : !readOnlySession
+            ? {
+                status: 'unavailable' as const,
+                reason: t('sessions.copyPathUnavailable', 'Workspace path unavailable'),
+              }
             : undefined,
         onCopyBaseBranch: showBaseBranchContext
           ? () =>
-              copyWithToast(
+              copySessionValueWithToast(
+                copyTextToClipboard,
                 baseBranch,
-                t('sessions.baseBranchCopied', 'Base branch name copied to clipboard')
+                t('sessions.baseBranchCopied', 'Base branch name copied to clipboard'),
+                t
               )
           : undefined,
         onCopyUrl: headerCopyUrlAction,
@@ -8818,7 +8892,9 @@ export const SessionChatInterface = memo(
               opened: openedChildren.map((child) => ({
                 id: child.sessionId,
                 title: child.title,
-                onOpen: child.target ? () => openedByRelations.onOpenSession(child.target!) : undefined,
+                onOpen: child.target
+                  ? () => openedByRelations.onOpenSession(child.target!)
+                  : undefined,
               })),
             }
           : undefined;
@@ -8826,42 +8902,26 @@ export const SessionChatInterface = memo(
       return {
         isArchived: false,
         getStatusGroup: () => resolveSessionStatusGroup(session),
-        onSettle: canMutateStatus
-          ? () =>
-              settleSessionWithConfirmation(session.id).then(
-                () => undefined,
-                reportStatusActionError
-              )
+        onSettle: sessionStatusHandlers?.onSettle,
+        onMoveToFocus: sessionStatusHandlers?.onMoveToFocus,
+        snooze: sessionStatusHandlers
+          ? {
+              onSnooze: sessionStatusHandlers.onSnooze,
+              onOpenCustom: () =>
+                setSlashCustomSnoozeTarget({
+                  sessionId: session.id,
+                  title: session.title ?? '',
+                }),
+            }
           : undefined,
-        onMoveToFocus: canMutateStatus
-          ? () =>
-              moveToFocusWithConfirmation(session.id).then(
-                () => undefined,
-                reportStatusActionError
-              )
-          : undefined,
-        onSnooze: canMutateStatus
-          ? (snoozedUntil) =>
-              snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
-                () => undefined,
-                reportStatusActionError
-              )
-          : undefined,
-        onOpenCustomSnooze: canMutateStatus
-          ? () =>
-              setSlashCustomSnoozeTarget({
-                sessionId: session.id,
-                title: session.title ?? '',
-              })
-          : undefined,
-        onOpenInfo: hasSessionInfo ? () => setSessionInfoOpen(true) : undefined,
+        onOpenInfo: !shouldHideHeader && hasSessionInfo ? () => setSessionInfoOpen(true) : undefined,
         fullWidth: {
           enabled: conversationWide,
           onToggle: () => setConversationWide(!conversationWide),
         },
-        pin: canMutateStatus
+        pin: sessionStatusHandlers
           ? {
-              pinned: session.isPinned === true,
+              enabled: session.isPinned === true,
               onToggle: () =>
                 setSessionPinned(session.id, !(session.isPinned === true)).catch(
                   reportStatusActionError
@@ -8880,7 +8940,8 @@ export const SessionChatInterface = memo(
         relations,
         parent,
         onArchive: !readOnlySession ? headerArchiveAction : undefined,
-        onRename: !readOnlySession && headerRenameAction ? () => void headerRenameAction() : undefined,
+        onRename:
+          !readOnlySession && headerRenameAction ? () => void headerRenameAction() : undefined,
         aiRename,
         autoDelivery,
       };
@@ -8910,7 +8971,6 @@ export const SessionChatInterface = memo(
       isElectronRendererForPathLaunch,
       latestPr,
       markSessionUnread,
-      moveToFocusWithConfirmation,
       openInFileManagerLabel,
       openParentPickerForSlash,
       openedByRelations,
@@ -8923,31 +8983,46 @@ export const SessionChatInterface = memo(
       session,
       sessionMachine,
       sessionMachineOnlineStatus,
+      sessionStatusHandlers,
       sessionWorkspacePath,
       setConversationWide,
       setSessionParentConversation,
       setSessionPinned,
-      settleSessionWithConfirmation,
+      shouldHideHeader,
       shouldShowOpenInIdeButton,
       slashExportReason,
       slashRpcReason,
       slashSharingReason,
-      snoozeSessionWithConfirmation,
-      statusViewWritable,
       t,
       updateSessionTitle,
     ]);
-    const slashHubCloudMachine = useSlashHubCloudMachinePower({
-      machineId: session.machineId,
-      machineName: sessionMachine?.name,
-      workspaceRole,
-      disabled: headerSharing?.access === 'read',
-    });
+    const slashHubCloudMachine = useMemo(
+      () =>
+        buildSlashHubCloudMachinePower({
+          machineId: session.machineId,
+          machineName: sessionMachine?.name,
+          cloudMachine: sessionCloudMachine,
+          displayState: sessionCloudDisplay?.displayState,
+          workspaceRole,
+          powerActions: cloudMachinePowerActions,
+          disabled: headerSharing?.access === 'read',
+        }),
+      [
+        cloudMachinePowerActions,
+        headerSharing?.access,
+        session.machineId,
+        sessionCloudDisplay?.displayState,
+        sessionCloudMachine,
+        sessionMachine?.name,
+        workspaceRole,
+      ]
+    );
     const headerMenuNode = (
       <SessionHeaderMenu
         key={`${workspaceId}:${session.id}`}
         infoOpen={sessionInfoOpen}
         onInfoOpenChange={setSessionInfoOpen}
+        onRequestCustomSnooze={setSlashCustomSnoozeTarget}
         onOpenPublicShare={
           publicShareWorkspaceId ? () => setPublicShareSessionId(session.id) : undefined
         }
@@ -8990,56 +9065,21 @@ export const SessionChatInterface = memo(
         isForking={headerIsForking}
         forkWorktreeAvailability={headerForkWorktreeAvailability}
         onForkMenuOpen={headerForkMenuOpen}
-        onRename={
-          toolbarActions
-            ? toolbarActions.onRequestRename
-            : headerVariant === 'toolbar'
-              ? onRequestRename
-              : () => {
-                  setRenameDialogTarget({
-                    sessionId: session.id,
-                    initialTitle: session.title ?? '',
-                  });
-                }
-        }
+        onRename={headerRenameAction}
         onSetParentConversation={
           headerSharing?.access !== 'read' && !session.parentSessionId && !session.isArchived
             ? (parentConversationId) =>
                 setSessionParentConversation(session.id, parentConversationId)
             : undefined
         }
-        onSnooze={
-          statusViewWritable && headerSharing?.access !== 'read'
-            ? (snoozedUntil) =>
-                snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
-                  () => undefined,
-                  reportStatusActionError
-                )
-            : undefined
-        }
-        onSettle={
-          statusViewWritable && headerSharing?.access !== 'read'
-            ? () =>
-                settleSessionWithConfirmation(session.id).then(
-                  () => undefined,
-                  reportStatusActionError
-                )
-            : undefined
-        }
-        onMoveToFocus={
-          statusViewWritable && headerSharing?.access !== 'read'
-            ? () =>
-                moveToFocusWithConfirmation(session.id).then(
-                  () => undefined,
-                  reportStatusActionError
-                )
-            : undefined
-        }
+        onSnooze={sessionStatusHandlers?.onSnooze}
+        onSettle={sessionStatusHandlers?.onSettle}
+        onMoveToFocus={sessionStatusHandlers?.onMoveToFocus}
         owner={ownerMenuState}
         openedByRelations={openedByRelations}
-        onArchive={toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession}
-        onRestore={toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession}
-        onDelete={toolbarActions ? toolbarActions.onDeleteSession : onDeleteSession}
+        onArchive={headerArchiveAction}
+        onRestore={headerRestoreAction}
+        onDelete={headerDeleteAction}
         isLauncherPillVisible={isLauncherPillVisible}
         pullRequest={
           latestPr
@@ -9911,16 +9951,13 @@ export const SessionChatInterface = memo(
               target={renameDialogTarget?.sessionId === session.id ? renameDialogTarget : null}
               onClose={() => setRenameDialogTarget(null)}
             />
-            {slashCustomSnoozeTarget?.sessionId === session.id ? (
+            {sessionStatusHandlers && slashCustomSnoozeTarget?.sessionId === session.id ? (
               <CustomSnoozeDialog
                 target={slashCustomSnoozeTarget}
                 now={new Date(getServerNow())}
                 onClose={() => setSlashCustomSnoozeTarget(null)}
                 onConfirm={(_sessionId, snoozedUntil) =>
-                  void snoozeSessionWithConfirmation(session.id, snoozedUntil).then(
-                    () => undefined,
-                    reportStatusActionError
-                  )
+                  void sessionStatusHandlers.onSnooze(snoozedUntil)
                 }
               />
             ) : null}
