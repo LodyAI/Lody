@@ -16,8 +16,12 @@ keeps additional coverage rather than rerunning the required checks. Linux iroh
 native coverage runs on relevant main pushes (including uncertain diffs) and
 manual dispatch. Main pushes have independent concurrency groups so a later push
 cannot replace a pending run responsible for a different native diff. The advisory E2EE browser job runs on affected non-draft
-PRs, main pushes and manual dispatch, not merge groups. It reuses matching Chromium
+PRs, relevant main pushes (including uncertain diffs) and manual dispatch, not merge groups. It reuses matching Chromium
 and WebKit downloads by Playwright version on the same image and architecture.
+`Tests (rest)` restores main-built `e2ee_xcheck` binaries read-only (populated by
+[`rust-lody-rs.yml`](rust-lody-rs.yml) on `main`) when the `lody-core` Rust closure is
+unchanged, and otherwise falls back to reading `main`'s cargo cache without writing
+per-branch Rust caches.
 
 [`conversation-acceptance.yml`](conversation-acceptance.yml) runs the Storybook
 hydration, history-header and scrolling browser regressions on manual dispatch.

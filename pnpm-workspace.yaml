@@ -72,6 +72,7 @@ ignoredBuiltDependencies:
   - node-pty
   - better-sqlite3
   - cpu-features
+  - ssh2
 
 managePackageManagerVersions: true
 
@@ -249,7 +250,6 @@ onlyBuiltDependencies:
   - prisma
   - protobufjs
   - sharp
-  - ssh2
   - workerd
 
 overrides:

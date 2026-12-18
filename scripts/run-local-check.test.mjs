@@ -10,7 +10,7 @@ import {
   runElectronTests,
 } from '../apps/electron/scripts/run-tests.mjs';
 import path from 'node:path';
-import { REST_PACKAGES } from './vitest-rest.config.mjs';
+import { REST_PACKAGES, default as loadVitestRestConfig } from './vitest-rest.config.mjs';
 import { runLocalCheck, planLocalCheck } from './run-local-check.mjs';
 import { collectLocalScope } from './local-check-scope.mjs';
 import {
@@ -710,6 +710,27 @@ test('resolvePnpmInvocation prefers npm_execpath, then pnpm on PATH, then corepa
     }),
     { command: 'corepack', args: ['pnpm'], shell: false }
   );
+});
+
+test('vitest-rest config keeps shared and isolated package projects disjoint instead of concatenating base include globs', async () => {
+  const config = await loadVitestRestConfig();
+  const sharedGroup = config.test.projects.find((project) => project.test?.name === 'shared:shared');
+  const isolatedGroup = config.test.projects.find(
+    (project) => project.test?.name === 'shared:isolated'
+  );
+  assert.ok(sharedGroup, 'expected shared:shared project');
+  assert.ok(isolatedGroup, 'expected shared:isolated project');
+  assert.ok(
+    !isolatedGroup.test.include.includes('tests/**/*.test.ts'),
+    'shared:isolated must not re-include the base wildcard glob and duplicate non-mocked suites'
+  );
+  assert.ok(isolatedGroup.test.include.length > 0, 'expected at least one mocked shared test file');
+  for (const mockedFile of isolatedGroup.test.include) {
+    assert.ok(
+      sharedGroup.test.exclude.includes(mockedFile),
+      `expected shared:shared to exclude mocked file ${mockedFile}`
+    );
+  }
 });
 
 test('prepareAdapters fails fast with submodule init instructions when an adapter directory is empty', async () => {
