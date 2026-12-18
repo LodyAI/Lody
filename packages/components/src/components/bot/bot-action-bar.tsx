@@ -28,7 +28,8 @@ import {
   Play,
   Sparkles,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Tooltip } from '@/ui/armed-overlays';
+import { useEffect, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ResolvedBotAction, ResolvedBotProactiveCard } from './bot-action-engine';
 
@@ -37,7 +38,6 @@ const COLLAPSE_EASE = 'cubic-bezier(0.2, 0, 0, 1)';
 const SUCCESS_FILM = `color-mix(in oklab, transparent, ${colors.success} 14%)`;
 const ACCENT_FILM = `color-mix(in oklab, transparent, ${colors.accent} 12%)`;
 const INSET_FOCUS_RING = `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`;
-const CUSTOM_REPLY_HINT_ID = '__custom_reply__';
 
 const styles = stylex.create({
   outerPresenceGrid: {
@@ -384,10 +384,21 @@ function ActionIcon({ icon, defaultKind }: { icon?: string; defaultKind?: string
 
 type DecisionOptionsLayout = 'chips' | 'list';
 
+function wrapChipTooltip(key: string, tooltipText: string | null, button: ReactElement) {
+  if (!tooltipText) return button;
+  return (
+    <Tooltip.Root key={key}>
+      <Tooltip.Trigger delay={300} render={button} />
+      <Tooltip.Content side="top">{tooltipText}</Tooltip.Content>
+    </Tooltip.Root>
+  );
+}
+
 /**
  * The choices under a coordinator decision. Inline in the stream they are
- * quick-reply chips: the recommended choice is the ink button, the others stand
- * raised beside it, and the hovered choice's description reads underneath. The
+ * quick-reply chips: the recommended choice is the ink button with its static
+ * description underneath, and hovering or focusing other choices shows their
+ * description in a portalled tooltip so the row height never shifts. The
  * Needs-You island lists them as full rows with their descriptions.
  */
 export function BotDecisionOptionsList({
@@ -407,7 +418,6 @@ export function BotDecisionOptionsList({
 }) {
   const { t } = useTranslation();
   const busyAny = Boolean(inFlightId);
-  const [hintId, setHintId] = useState<string | null>(null);
   const skipLabel = t('bot.card.skipForNow', 'Not now');
   const customReplyLabel = t('bot.card.customReply', 'Custom reply');
   const customReplyHint = t(
@@ -426,99 +436,104 @@ export function BotDecisionOptionsList({
   };
 
   if (layout === 'chips') {
-    const hinted =
-      hintId === CUSTOM_REPLY_HINT_ID
-        ? null
-        : (actions.find((item) => item.spec.id === hintId) ??
-          actions.find((item) => item.spec.tone === 'primary' && item.liveState === 'ready') ??
-          null);
-    const hintText =
-      hintId === CUSTOM_REPLY_HINT_ID
-        ? customReplyHint
-        : (hinted?.spec.description ?? hinted?.statusBadgeLabel ?? null);
+    const defaultHinted =
+      actions.find((item) => item.spec.tone === 'primary' && item.liveState === 'ready') ?? null;
+    const defaultHintText =
+      defaultHinted?.spec.description ?? defaultHinted?.statusBadgeLabel ?? null;
+    const customTooltipText =
+      !busyAny && customReplyHint !== defaultHintText ? customReplyHint : null;
     return (
       <div {...stylex.props(styles.chipsStack)} data-bot-action-bar="">
-        <div {...stylex.props(styles.chipsRow)} onPointerLeave={() => setHintId(null)}>
-          {actions.map((resolved) => {
-            const { spec, liveState } = resolved;
-            const { isBusy, isCompleted, interactive, isPrimary } = resolveState(resolved);
-            return (
+        <Tooltip.Provider>
+          <div {...stylex.props(styles.chipsRow)}>
+            {actions.map((resolved) => {
+              const { spec, liveState, statusBadgeLabel } = resolved;
+              const { isBusy, isCompleted, interactive, isPrimary } = resolveState(resolved);
+              const isButtonDisabled = !interactive && !isBusy && !isCompleted;
+              const rawHint = spec.description ?? statusBadgeLabel ?? null;
+              const tooltipText =
+                !isButtonDisabled && rawHint && rawHint !== defaultHintText ? rawHint : null;
+              return wrapChipTooltip(
+                spec.id,
+                tooltipText,
+                <Button
+                  key={spec.id}
+                  size="small"
+                  shape="pill"
+                  variant={isPrimary ? 'primary' : 'secondary'}
+                  tone={spec.tone === 'danger' ? 'destructive' : 'neutral'}
+                  disabled={isButtonDisabled}
+                  aria-disabled={!interactive || undefined}
+                  title={isButtonDisabled && rawHint ? rawHint : undefined}
+                  data-coordinator-action-id={spec.id}
+                  data-coordinator-action-state={isBusy ? 'running' : liveState}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (!interactive) return;
+                    onSelectAction?.(spec);
+                  }}
+                >
+                  <span {...stylex.props(styles.chipInner)}>
+                    {isBusy ? (
+                      <Spinner label={null} {...stylex.props(styles.spinner)} />
+                    ) : isCompleted ? (
+                      <Check
+                        size={13}
+                        aria-hidden="true"
+                        {...stylex.props(styles.iconSlot, styles.chipCompletedMark)}
+                      />
+                    ) : isPrimary ? (
+                      <Sparkles size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                    ) : null}
+                    <span {...stylex.props(styles.chipLabel)}>{spec.label}</span>
+                  </span>
+                </Button>
+              );
+            })}
+            {onCustomReply
+              ? wrapChipTooltip(
+                  'custom-reply',
+                  customTooltipText,
+                  <Button
+                    key="custom-reply"
+                    size="small"
+                    shape="pill"
+                    variant="secondary"
+                    disabled={busyAny}
+                    title={busyAny ? customReplyHint : undefined}
+                    data-coordinator-card-custom-reply=""
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (busyAny) return;
+                      onCustomReply();
+                    }}
+                  >
+                    <span {...stylex.props(styles.chipInner)}>
+                      <Pencil size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
+                      <span {...stylex.props(styles.chipLabel)}>{customReplyLabel}</span>
+                    </span>
+                  </Button>
+                )
+              : null}
+            {onSkipForNow ? (
               <Button
-                key={spec.id}
                 size="small"
                 shape="pill"
-                variant={isPrimary ? 'primary' : 'secondary'}
-                tone={spec.tone === 'danger' ? 'destructive' : 'neutral'}
-                disabled={!interactive && !isBusy && !isCompleted}
-                aria-disabled={!interactive || undefined}
-                title={spec.description}
-                data-coordinator-action-id={spec.id}
-                data-coordinator-action-state={isBusy ? 'running' : liveState}
-                onPointerEnter={() => setHintId(spec.id)}
-                onFocus={() => setHintId(spec.id)}
+                variant="ghost"
+                disabled={busyAny}
+                data-coordinator-card-dismiss=""
                 onClick={(event) => {
                   event.stopPropagation();
-                  if (!interactive) return;
-                  onSelectAction?.(spec);
+                  if (busyAny) return;
+                  onSkipForNow();
                 }}
               >
-                <span {...stylex.props(styles.chipInner)}>
-                  {isBusy ? (
-                    <Spinner label={null} {...stylex.props(styles.spinner)} />
-                  ) : isCompleted ? (
-                    <Check
-                      size={13}
-                      aria-hidden="true"
-                      {...stylex.props(styles.iconSlot, styles.chipCompletedMark)}
-                    />
-                  ) : isPrimary ? (
-                    <Sparkles size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
-                  ) : null}
-                  <span {...stylex.props(styles.chipLabel)}>{spec.label}</span>
-                </span>
+                {skipLabel}
               </Button>
-            );
-          })}
-          {onCustomReply ? (
-            <Button
-              size="small"
-              shape="pill"
-              variant="secondary"
-              disabled={busyAny}
-              title={customReplyHint}
-              data-coordinator-card-custom-reply=""
-              onPointerEnter={() => setHintId(CUSTOM_REPLY_HINT_ID)}
-              onFocus={() => setHintId(CUSTOM_REPLY_HINT_ID)}
-              onClick={(event) => {
-                event.stopPropagation();
-                if (busyAny) return;
-                onCustomReply();
-              }}
-            >
-              <span {...stylex.props(styles.chipInner)}>
-                <Pencil size={12} aria-hidden="true" {...stylex.props(styles.iconSlot)} />
-                <span {...stylex.props(styles.chipLabel)}>{customReplyLabel}</span>
-              </span>
-            </Button>
-          ) : null}
-          {onSkipForNow ? (
-            <Button
-              size="small"
-              shape="pill"
-              variant="ghost"
-              disabled={busyAny}
-              data-coordinator-card-dismiss=""
-              onClick={(event) => {
-                event.stopPropagation();
-                if (busyAny) return;
-                onSkipForNow();
-              }}
-            >
-              {skipLabel}
-            </Button>
-          ) : null}
-        </div>
-        {hintText ? <div {...stylex.props(styles.chipHint)}>{hintText}</div> : null}
+            ) : null}
+          </div>
+        </Tooltip.Provider>
+        {defaultHintText ? <div {...stylex.props(styles.chipHint)}>{defaultHintText}</div> : null}
       </div>
     );
   }

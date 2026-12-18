@@ -233,9 +233,19 @@ test(
       .filter({ hasText: 'Start canary' })
       .first();
     await expect(firstCard).toBeVisible({ timeout: 15_000 });
-    await expect(
-      firstCard.getByRole('button', { name: 'Hold release', exact: true })
-    ).toBeVisible();
+    const holdButton = firstCard.getByRole('button', { name: 'Hold release', exact: true });
+    await expect(holdButton).toBeVisible();
+    await expect(firstCard).toContainText('Roll out to 5% first.');
+    const cardBoxBeforeHover = await firstCard.boundingBox();
+    expect(cardBoxBeforeHover).not.toBeNull();
+    await holdButton.hover();
+    await expect(desktop.page.getByText('Wait for manual sign-off.', { exact: true })).toBeVisible({
+      timeout: 5_000,
+    });
+    await expect(firstCard).toContainText('Roll out to 5% first.');
+    const cardBoxOnHover = await firstCard.boundingBox();
+    expect(cardBoxOnHover?.height).toBe(cardBoxBeforeHover?.height);
+    expect(cardBoxOnHover?.y).toBe(cardBoxBeforeHover?.y);
     await expect(desktop.page.getByText(THOUGHT_SECRET)).toHaveCount(0);
     await expect(desktop.page.getByText('lody_bot_send_message')).toHaveCount(0);
     await expect(
