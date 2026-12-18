@@ -13321,7 +13321,8 @@ export class MessageHandler {
         requestId,
         request,
         model,
-        backend
+        backend,
+        permissionTurnId
       );
       await doc.setLastMessageAt();
       const meta = await backend.getMetaState();

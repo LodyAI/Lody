@@ -203,13 +203,37 @@ export function selectHistoryActionRows(
         (row) =>
           row.finished !== true &&
           typeof row.endedAt !== 'number' &&
+          (!action.targetTurnId || row.id === action.targetTurnId) &&
           has(
             row,
             (item) =>
               item.type === 'tool_call' && item.toolCallId === action.request.toolCall.toolCallId
           )
       );
-      if (!result.size && rows.length) result.add(rows.length - 1);
+      if (!result.size) {
+        if (action.targetTurnId) {
+          addWhere(
+            (row) =>
+              row.id === action.targetTurnId &&
+              row.role === 'assistant' &&
+              row.finished !== true &&
+              typeof row.endedAt !== 'number'
+          );
+        } else {
+          for (let index = rows.length - 1; index >= 0; index--) {
+            const row = rows[index]!;
+            if (row.role === 'system') continue;
+            if (
+              row.role === 'assistant' &&
+              row.finished !== true &&
+              typeof row.endedAt !== 'number'
+            ) {
+              result.add(index);
+            }
+            break;
+          }
+        }
+      }
       break;
     }
     case 'upsert-goal':
