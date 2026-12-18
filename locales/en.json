@@ -5936,6 +5936,7 @@
   "schedules.destination.newSession": "New chat each run",
   "schedules.destination.ownSession": "One chat for this task",
   "schedules.destination.existingSession": "An existing chat",
+  "schedules.destination.currentChat": "Current chat",
   "schedules.destination.chooseChat": "Choose a chat",
   "schedules.destination.searchChats": "Search chats",
   "schedules.destination.noChats": "No chats found",

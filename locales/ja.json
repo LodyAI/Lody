@@ -5695,6 +5695,7 @@
   "schedules.destination.newSession": "実行ごとに新しいチャット",
   "schedules.destination.ownSession": "このタスク専用のチャット",
   "schedules.destination.existingSession": "既存のチャット",
+  "schedules.destination.currentChat": "現在のチャット",
   "schedules.destination.chooseChat": "チャットを選択",
   "schedules.destination.searchChats": "チャットを検索",
   "schedules.destination.noChats": "チャットが見つかりません",

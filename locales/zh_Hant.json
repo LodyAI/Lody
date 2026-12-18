@@ -5933,6 +5933,7 @@
   "schedules.destination.newSession": "每次執行建立新對話",
   "schedules.destination.ownSession": "此任務專用單一對話",
   "schedules.destination.existingSession": "現有對話",
+  "schedules.destination.currentChat": "目前對話",
   "schedules.destination.chooseChat": "選擇對話",
   "schedules.destination.searchChats": "搜尋對話",
   "schedules.destination.noChats": "找不到對話",
