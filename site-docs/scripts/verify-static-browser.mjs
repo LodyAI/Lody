@@ -642,6 +642,17 @@ async function navigation() {
               page.locator(`#nd-page a[href="${prefix}/docs/session-handoff/"]`).first(),
               `${prefix}/docs/session-handoff`
             );
+            await page.goto(origin + prefix + '/download');
+            const nightlyLink = page.locator(
+              `.download-nightly-callout a[href="${prefix}/download/nightly/"]`
+            );
+            assert.equal(await nightlyLink.count(), 1);
+            await nightlyLink.click();
+            await page.waitForURL(
+              (url) => normalize(url.pathname) === `${prefix}/download/nightly`
+            );
+            assert.ok(await page.locator('h1').first().isVisible());
+            assert.equal(new URL(page.url()).pathname, `${prefix}/download/nightly/`);
             await page.goto(origin + prefix + '/blog');
             const article = page
               .locator(`main a[href^="${prefix}/blog/"]:not([href="${prefix}/blog/"])`)

@@ -316,6 +316,81 @@
   color: var(--dl-primary);
 }
 
+.download-nightly-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+  margin-top: 2.5rem;
+  border: 1px solid var(--mkt-panel-border);
+  border-radius: 10px;
+  padding: 1.25rem;
+  background: var(--mkt-panel-bg);
+  backdrop-filter: var(--mkt-panel-blur);
+  -webkit-backdrop-filter: var(--mkt-panel-blur);
+  transition: border-color 0.18s ease;
+}
+
+.download-nightly-callout:hover {
+  border-color: hsl(var(--landing-border) / 0.62);
+}
+
+.download-nightly-callout__body {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.85rem;
+  min-width: 0;
+}
+
+.download-nightly-callout__body > svg {
+  flex: 0 0 auto;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0.45rem;
+  border: 1px solid var(--mkt-panel-border);
+  border-radius: 8px;
+  background: hsl(var(--landing-surface-2) / 0.55);
+  color: var(--dl-ink-muted);
+}
+
+.download-nightly-callout__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+
+.download-nightly-callout h2 {
+  margin: 0;
+  font-family: var(--font-heading, var(--lody-docs-font-heading));
+  font-size: 1.1rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--dl-ink);
+}
+
+.download-nightly-callout__eyebrow {
+  color: var(--dl-primary);
+  font-family: var(--dl-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.download-nightly-callout__description {
+  margin: 0.35rem 0 0;
+  color: var(--dl-ink-muted);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+.download-nightly-callout__action {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 @media (max-width: 860px) {
   .download-grid {
     grid-template-columns: 1fr;
@@ -334,12 +409,22 @@
     margin-top: 0;
   }
 
-  .download-group:last-child {
+  .download-group:last-of-type {
     order: -1;
   }
 
   .download-card[data-active='true'] {
     order: -1;
+  }
+
+  .download-nightly-callout {
+    margin-top: 0;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .download-nightly-callout__action {
+    white-space: normal;
   }
 }
 
@@ -353,7 +438,8 @@
   .download-back,
   .download-card,
   .download-card__action,
-  .download-card__action svg {
+  .download-card__action svg,
+  .download-nightly-callout {
     transition: none;
   }
 
