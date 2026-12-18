@@ -15,7 +15,6 @@ import { afterAll } from 'vitest';
 import {
   CodeCollabV2Service,
   type CodeCollabV2FileIndexPublication,
-  type CodeCollabV2FileIndexSignalPublication,
   type CodeCollabV2WorkspaceResolver,
 } from '../src/lib/code-collab/code-collab-v2-service';
 import type {
@@ -44,15 +43,11 @@ type PublishedSharedState = {
 
 function collectPublishedSharedStates(): {
   readonly published: PublishedSharedState[];
-  readonly signals: CodeCollabV2FileIndexSignalPublication[];
   readonly publishFileIndex: (state: CodeCollabV2FileIndexPublication) => Promise<void>;
-  readonly publishFileIndexSignal: (state: CodeCollabV2FileIndexSignalPublication) => Promise<void>;
 } {
   const published: PublishedSharedState[] = [];
-  const signals: CodeCollabV2FileIndexSignalPublication[] = [];
   return {
     published,
-    signals,
     publishFileIndex: async (state) => {
       const { fileTree, allChanges } = codeCollabFileIndexToSharedState(state.fileIndex);
       published.push({
@@ -63,9 +58,6 @@ function collectPublishedSharedStates(): {
         persistAllChangesDiffStats: state.persistAllChangesDiffStats,
         updatedAtMs: state.updatedAtMs,
       });
-    },
-    publishFileIndexSignal: async (state) => {
-      signals.push(state);
     },
   };
 }

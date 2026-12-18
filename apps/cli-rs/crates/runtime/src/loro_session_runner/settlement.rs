@@ -228,6 +228,7 @@ impl LoroSessionRunner {
                 );
             }
             slot.lock().resolve_cancel_waiters();
+            self.diff_stats.schedule_for_session_turn(ws, session_id);
             self.emit_turn_settlement(LoroTurnSettlement::canceled(
                 ws,
                 session_id,

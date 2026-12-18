@@ -14,6 +14,11 @@ use lody_backend::{
     E2eeWipeFencePort, E2eeWorkspaceAccessProvider, LocalFsE2eeWipeFence, ServerProfile,
     WorkspaceAccessRpcTokenSource, load_server_bearer_token, load_server_profile,
 };
+use lody_core::e2ee::rpc_secret::{
+    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
+    E2eeRpcLane, e2ee_code_collab_v3_response_envelope_bytes,
+    e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_rpc_policy, is_code_collab_v3_e2ee_method,
+};
 use lody_core::{MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4};
 use lody_engine::LoroEngineHub;
 use lody_engine::e2ee_keyring::{HubKeyringAdapter, HubKeyringSigner, HubKeyringState};
@@ -25,9 +30,10 @@ use lody_ports::{
 use lody_runtime::e2ee_gateway::{
     ContinuationSourceTurn, DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor,
     HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust, MachineKeyProvider,
-    MachineSharingReadPort, MemberDerivationReservation, RealtimeClaimPermit, RealtimeClaimResult,
-    RealtimeJournalRecord, RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey,
-    VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
+    MachineSharingReadPort, MemberDerivationReservation, REALTIME_CLOCK_SKEW_LIMIT_MS,
+    RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord, RealtimeJournalRequest,
+    RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource,
+    VerifiedWorkspaceLifecycle,
 };
 use lody_runtime::{
     ContinuationProvenancePort, DaemonRuntime, E2eeWorkspaceTrustPort, MemberDerivationQuota,
@@ -214,6 +220,7 @@ impl WiredE2eeBundle {
             Arc::clone(&self.clock),
             token_source,
         )?);
+        let e2ee_v3_snapshot = runtime.e2ee_code_collab_v3_context_snapshot();
         let handler: Arc<dyn E2eeRpcRequestHandler> = Arc::new(RealtimeRpcStreamHandler {
             controller: Arc::clone(&self.controller),
             runtime,
@@ -221,6 +228,7 @@ impl WiredE2eeBundle {
             clock: Arc::clone(&self.clock),
         });
         let controller = Arc::clone(&self.controller);
+        let keyring_bridge = Arc::clone(&self.keyring_bridge);
         let sync_controller = Arc::clone(&self.controller);
         let sync_shutdown = shutdown.clone();
         let machine_id = self.machine_id.clone();
@@ -250,7 +258,16 @@ impl WiredE2eeBundle {
                 }
             });
             run_streams_supervisor(
-                controller, transport, handler, machine_id, live_mode, shutdown,
+                controller,
+                CodeCollabV3Publisher {
+                    bridge: keyring_bridge,
+                    snapshot: e2ee_v3_snapshot,
+                },
+                transport,
+                handler,
+                machine_id,
+                live_mode,
+                shutdown,
             )
             .await;
             if let Err(join_err) = sync_handle.await {
@@ -349,6 +366,10 @@ impl HubKeyringBridgeAdapter {
         if self.adapter.set((hub, keyring)).is_err() {
             lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter hub already attached");
         }
+    }
+
+    pub fn engine_hub(&self) -> Option<Arc<LoroEngineHub>> {
+        self.adapter.get().map(|(hub, _)| Arc::clone(hub))
     }
 
     fn require_adapter(&self) -> PortResult<&HubKeyringAdapter> {
@@ -1027,6 +1048,22 @@ where
 // 6. Background Streams RPC Supervisor & Content-v1 RPC Codec + Gateway Dispatch
 // ---------------------------------------------------------------------------
 
+/// Builds the production [`E2eeRpcRequestHandler`] used by [`E2eeStreamsRpcTransport`]
+/// (`lody-ec` request intake -> ledger verify -> gateway authorize/dispatch -> sealed response).
+pub fn new_realtime_rpc_stream_handler(
+    controller: Arc<E2eeMachineLifecycleController>,
+    runtime: Arc<DaemonRuntime>,
+    journal: Arc<RealtimeJournal>,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<dyn E2eeRpcRequestHandler> {
+    Arc::new(RealtimeRpcStreamHandler {
+        controller,
+        runtime,
+        journal,
+        clock,
+    })
+}
+
 struct RealtimeRpcStreamHandler {
     controller: Arc<E2eeMachineLifecycleController>,
     runtime: Arc<DaemonRuntime>,
@@ -1149,10 +1186,14 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             }
         };
 
-        let Ok(req_body) =
-            decode_rpc_request_body(&plaintext, &inbound.workspace_id, &inbound.machine_id)
-        else {
-            // Invalid or partial requests cannot become valid by reconnecting.
+        let Ok(req_body) = decode_rpc_request_body(
+            &plaintext,
+            &inbound.workspace_id,
+            &inbound.machine_id,
+            inbound.raw_envelope_bytes,
+            raw_frame.len(),
+        ) else {
+            // Invalid, multi-part v3, or oversized requests cannot become valid by reconnecting.
             lody_telemetry::tracing::warn!("discarding malformed encrypted RPC body");
             return Ok(None);
         };
@@ -1170,7 +1211,6 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
 
         // The gateway's device projection has no role. Check write authority against
         // the same verified snapshot used to authenticate this frame.
-        use lody_core::e2ee::rpc_secret::{E2eeRpcLane, e2ee_rpc_policy};
         if e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Write)
             && !snap
                 .ledger
@@ -1183,6 +1223,23 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
         {
             return Ok(None);
         }
+        let is_code_collab_v3 = is_code_collab_v3_e2ee_method(&req_body.method);
+        let is_v3_read = is_code_collab_v3
+            && e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Read);
+        if is_code_collab_v3 && meta.epoch != active_epoch {
+            return Ok(None);
+        }
+        let local_signing_pk = snap
+            .ledger
+            .devices
+            .get(&local_device_id)
+            .map(|dev| dev.key_bundle.signing_public_key().to_vec())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "local signing device is not registered in verified ledger",
+                )
+            })?;
         let envelope = RemoteE2eeRpcEnvelope {
             workspace_id: WorkspaceId(inbound.workspace_id.clone()),
             machine_id: MachineId(inbound.machine_id.clone()),
@@ -1223,121 +1280,159 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             self.controller
                 .observe_authenticated_server_time_ms(auth_ms);
         }
-        let sealed_response = match self
-            .runtime
-            .e2ee_gateway()
-            .authorize_and_execute_idempotent_async(
-                if feature {
-                    JournaledRpc::Feature(envelope)
-                } else {
-                    JournaledRpc::Direct(envelope)
-                },
-                &self.journal,
-                journal_request,
-                local_now_ms,
-                inbound.authenticated_now_ms,
-                move |authorized, req_env| async move {
-                    let exec_res = if req_env.method == "machine/prepare-rpc-secret" {
-                        controller_exec
-                            .prepare_rpc_secret(&req_env.workspace_id.0)
-                            .map(|pk| json!({ "publicKey": pk }))
-                    } else {
-                        runtime_exec
-                            .e2ee_gateway()
-                            .execute_authorized_async(&authorized, req_env)
-                            .await
-                    };
-
-                    let body = if feature {
-                        encode_feature_response(&req_id_arr, &request_digest, exec_res)?
-                    } else {
-                        let (kind, payload_val) = match exec_res {
-                            Ok(val) => (1_u8, val),
-                            Err(err) => (
-                                2_u8,
-                                json!({
-                                    "type": "rpc_error",
-                                    "message": err.message,
-                                }),
-                            ),
-                        };
-                        let payload_bytes = serde_json::to_vec(&payload_val).map_err(|err| {
-                            PortError::new(
-                                PortErrorKind::Internal,
-                                format!("encode response: {err}"),
-                            )
-                        })?;
-                        encode_rpc_response_body(
-                            &req_id_arr,
-                            &request_digest,
-                            kind,
-                            0,
-                            &payload_bytes,
-                        )?
-                    };
-                    let epoch_key = controller_exec
-                        .workspace_epoch_key(&ws_seal, active_epoch)?
-                        .ok_or_else(|| {
-                            PortError::with_code(
-                                lody_ports::ErrorCode::MachineSigningUnavailable,
-                                "missing workspace seal epoch key",
-                            )
-                        })?;
-                    let seal_key = derive_content_key_v1(
-                        &epoch_key,
-                        &genesis,
-                        active_epoch,
-                        &resource_seal,
-                        ContentPurpose::RpcResponse,
+        let seal_response = move |exec_res: PortResult<Value>| -> PortResult<Vec<u8>> {
+            let body = if feature {
+                encode_feature_response(&req_id_arr, &request_digest, exec_res, is_code_collab_v3)?
+            } else {
+                let (kind, payload_val) = match exec_res {
+                    Ok(val) => (1_u8, val),
+                    Err(err) => (
+                        2_u8,
+                        json!({
+                            "type": "rpc_error",
+                            "message": err.message,
+                        }),
+                    ),
+                };
+                let payload_bytes = serde_json::to_vec(&payload_val).map_err(|err| {
+                    PortError::new(PortErrorKind::Internal, format!("encode response: {err}"))
+                })?;
+                encode_rpc_response_body(&req_id_arr, &request_digest, kind, 0, &payload_bytes)?
+            };
+            let epoch_key = controller_exec
+                .workspace_epoch_key(&ws_seal, active_epoch)?
+                .ok_or_else(|| {
+                    PortError::with_code(
+                        lody_ports::ErrorCode::MachineSigningUnavailable,
+                        "missing workspace seal epoch key",
                     )
-                    .map_err(|err| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            format!("derive rpc response key failed: {err}"),
-                        )
-                    })?;
-                    let scalar =
-                        controller_exec
-                            .p384_private_scalar(&ws_seal)?
-                            .ok_or_else(|| {
-                                PortError::with_code(
-                                    lody_ports::ErrorCode::MachineSigningUnavailable,
-                                    "missing local p384 signing key",
-                                )
-                            })?;
-                    let (signing_key, _) = parse_p384_signing_key(&*scalar).map_err(|err| {
-                        PortError::new(PortErrorKind::Internal, format!("parse signing key: {err}"))
-                    })?;
-                    let mut nonce = [0u8; CONTENT_NONCE_BYTES];
-                    getrandom::fill(&mut nonce).map_err(|err| {
-                        PortError::new(
-                            PortErrorKind::Unavailable,
-                            format!("rng failed for rpc response nonce: {err}"),
-                        )
-                    })?;
-                    seal_content_v1_with_nonce(
-                        &seal_key,
-                        &genesis,
-                        active_epoch,
-                        &resource_seal,
-                        ContentPurpose::RpcResponse,
-                        None,
-                        &local_device_id,
-                        &signing_key,
-                        &[],
-                        &body,
-                        &nonce,
-                    )
-                    .map_err(|err| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            format!("seal rpc response failed: {err}"),
-                        )
-                    })
-                },
+                })?;
+            let seal_key = derive_content_key_v1(
+                &epoch_key,
+                &genesis,
+                active_epoch,
+                &resource_seal,
+                ContentPurpose::RpcResponse,
             )
-            .await
-        {
+            .map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("derive rpc response key failed: {err}"),
+                )
+            })?;
+            let scalar = controller_exec
+                .p384_private_scalar(&ws_seal)?
+                .ok_or_else(|| {
+                    PortError::with_code(
+                        lody_ports::ErrorCode::MachineSigningUnavailable,
+                        "missing local p384 signing key",
+                    )
+                })?;
+            let (signing_key, derived_pk) = parse_p384_signing_key(&*scalar).map_err(|err| {
+                PortError::new(PortErrorKind::Internal, format!("parse signing key: {err}"))
+            })?;
+            if derived_pk.as_slice() != local_signing_pk.as_slice() {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "local p384 signing key does not match ledger device key",
+                ));
+            }
+            let mut nonce = [0u8; CONTENT_NONCE_BYTES];
+            getrandom::fill(&mut nonce).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("rng failed for rpc response nonce: {err}"),
+                )
+            })?;
+            let sealed = seal_content_v1_with_nonce(
+                &seal_key,
+                &genesis,
+                active_epoch,
+                &resource_seal,
+                ContentPurpose::RpcResponse,
+                None,
+                &local_device_id,
+                &signing_key,
+                &[],
+                &body,
+                &nonce,
+            )
+            .map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("seal rpc response failed: {err}"),
+                )
+            })?;
+            if is_code_collab_v3
+                && e2ee_code_collab_v3_sealed_envelope_bytes(sealed.len())
+                    .is_none_or(|total| total > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "e2ee_feature_size: sealed Code Collab v3 response exceeded 262,144 bytes",
+                ));
+            }
+            Ok(sealed)
+        };
+
+        // Spec §3: Code Collab v3 reads never claim the execution journal; writes and legacy
+        // methods continue through `authorize_and_execute_idempotent_async`.
+        let sealed_result = if is_v3_read {
+            let latest = local_now_ms.saturating_add(60_000 + 2 * REALTIME_CLOCK_SKEW_LIMIT_MS);
+            if req_body.expires_at_ms <= local_now_ms || req_body.expires_at_ms > latest {
+                Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_feature_expiry",
+                ))
+            } else {
+                match self
+                    .runtime
+                    .e2ee_gateway()
+                    .authorize_feature_request_async(&envelope)
+                    .await
+                {
+                    Ok(authorized) => {
+                        let exec_res = runtime_exec
+                            .e2ee_gateway()
+                            .execute_authorized_async(&authorized, envelope)
+                            .await;
+                        seal_response(exec_res)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        } else {
+            let controller_rpc_secret = Arc::clone(&self.controller);
+            self.runtime
+                .e2ee_gateway()
+                .authorize_and_execute_idempotent_async(
+                    if feature {
+                        JournaledRpc::Feature(envelope)
+                    } else {
+                        JournaledRpc::Direct(envelope)
+                    },
+                    &self.journal,
+                    journal_request,
+                    local_now_ms,
+                    inbound.authenticated_now_ms,
+                    move |authorized, req_env| async move {
+                        let exec_res = if req_env.method == "machine/prepare-rpc-secret" {
+                            controller_rpc_secret
+                                .prepare_rpc_secret(&req_env.workspace_id.0)
+                                .map(|pk| json!({ "publicKey": pk }))
+                        } else {
+                            runtime_exec
+                                .e2ee_gateway()
+                                .execute_authorized_async(&authorized, req_env)
+                                .await
+                        };
+                        seal_response(exec_res)
+                    },
+                )
+                .await
+        };
+
+        let sealed_response = match sealed_result {
             Ok(bytes) => bytes,
             Err(err)
                 if is_rejected_rpc_request_error(&err)
@@ -1357,12 +1452,23 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             Err(err) => return Err(err),
         };
 
+        let out_envelope = E2eeRpcEnvelope {
+            id: inbound.envelope.id,
+            frame: hex::encode(sealed_response),
+        };
+        if is_code_collab_v3
+            && serde_json::to_vec(&out_envelope)
+                .map_or(true, |b| b.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "e2ee_feature_size: final {id,frame} envelope exceeded 262,144 bytes",
+            ));
+        }
+
         Ok(Some(lody_backend::E2eeOutboundRpcResponse {
             requester_device_id: requester_device_id_hex,
-            envelope: E2eeRpcEnvelope {
-                id: inbound.envelope.id,
-                frame: hex::encode(sealed_response),
-            },
+            envelope: out_envelope,
         }))
     }
 }
@@ -1396,6 +1502,8 @@ fn decode_rpc_request_body(
     plaintext: &[u8],
     workspace: &str,
     machine: &str,
+    raw_envelope_bytes: usize,
+    raw_frame_bytes: usize,
 ) -> PortResult<DecodedRpcRequest> {
     if plaintext.len() < 1 + 16 + 8 + 2 + 4 || plaintext[0] != 0 {
         return Err(PortError::new(
@@ -1445,6 +1553,26 @@ fn decode_rpc_request_body(
     // Direct RPCs carry raw JSON. Feature requests carry an indexed page
     // containing the scoped request. Never dispatch a partial page as JSON.
     let feature = params_raw.starts_with(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    // Spec §2 pre-reassembly interception for Code Collab v3:
+    // require single-chunk feature frame (0/1) and exact raw wire envelope <= 262,144 bytes
+    // BEFORE JSON decoding or business dispatch.
+    if is_code_collab_v3_e2ee_method(&method) {
+        if !feature {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_feature_part: Code Collab v3 requires a single feature chunk (0/1)",
+            ));
+        }
+        if raw_envelope_bytes > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES
+            || e2ee_code_collab_v3_sealed_envelope_bytes(raw_frame_bytes)
+                .is_none_or(|total| total > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_feature_size: Code Collab v3 inbound envelope exceeds 262,144 bytes",
+            ));
+        }
+    }
     let invalid = || {
         PortError::new(
             PortErrorKind::InvalidInput,
@@ -1497,6 +1625,7 @@ fn encode_feature_response(
     id: &[u8; 16],
     digest: &[u8; 32],
     result: PortResult<Value>,
+    is_code_collab_v3: bool,
 ) -> PortResult<Vec<u8>> {
     let outcome = match result {
         Ok(value) => json!({"ok":true,"result":value}),
@@ -1504,7 +1633,15 @@ fn encode_feature_response(
     };
     let mut bytes = serde_json::to_vec(&outcome)
         .map_err(|_| PortError::new(PortErrorKind::Internal, "encode feature response"))?;
-    if bytes.len() > 256 * 1024 {
+    if is_code_collab_v3 {
+        if bytes.len() > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES
+            || e2ee_code_collab_v3_response_envelope_bytes(bytes.len())
+                .is_none_or(|total| total > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        {
+            bytes =
+                br#"{"ok":true,"result":{"status":"error","code":"budget_too_small"}}"#.to_vec();
+        }
+    } else if bytes.len() > 256 * 1024 {
         bytes = br#"{"ok":false,"code":"e2ee_query_too_large","error":"Request a smaller page or range."}"#.to_vec();
     }
     let mut page = Vec::with_capacity(8 + bytes.len());
@@ -1538,8 +1675,14 @@ fn encode_rpc_response_body(
     Ok(out)
 }
 
+struct CodeCollabV3Publisher {
+    bridge: Arc<HubKeyringBridgeAdapter>,
+    snapshot: lody_ports::E2eeCodeCollabV3ContextSnapshot,
+}
+
 async fn run_streams_supervisor(
     controller: Arc<E2eeMachineLifecycleController>,
+    publisher: CodeCollabV3Publisher,
     transport: Arc<E2eeStreamsRpcTransport>,
     handler: Arc<dyn E2eeRpcRequestHandler>,
     machine_id: String,
@@ -1552,6 +1695,7 @@ async fn run_streams_supervisor(
     loop {
         reconcile_rpc_workers(
             &controller,
+            &publisher,
             &transport,
             &handler,
             &machine_id,
@@ -1584,8 +1728,10 @@ async fn run_streams_supervisor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_rpc_workers(
     controller: &Arc<E2eeMachineLifecycleController>,
+    publisher: &CodeCollabV3Publisher,
     transport: &Arc<E2eeStreamsRpcTransport>,
     handler: &Arc<dyn E2eeRpcRequestHandler>,
     machine_id: &str,
@@ -1628,6 +1774,13 @@ async fn reconcile_rpc_workers(
         if workers.contains_key(&ws_id) {
             continue;
         }
+        let context = publisher.bridge.engine_hub().and_then(|hub| {
+            hub.publish_e2ee_code_collab_v3_context(
+                &WorkspaceId(ws_id.clone()), machine_id, &publisher.snapshot
+            ).inspect_err(|err| {
+                lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %err.message, "failed to publish e2ee code collab v3 context snapshot");
+            }).ok()
+        });
         let worker_cancel = shutdown.child_token();
         let worker_token = worker_cancel.clone();
         let tx = Arc::clone(transport);
@@ -1635,6 +1788,7 @@ async fn reconcile_rpc_workers(
         let mid = machine_id.to_string();
         let ws = ws_id.clone();
         let handle = tokio::spawn(async move {
+            let _active_context = context;
             if let Err(err) = tx.run_loop(&ws, &mid, live_mode, h, worker_token).await {
                 lody_telemetry::tracing::debug!(
                     workspace_id = %ws,

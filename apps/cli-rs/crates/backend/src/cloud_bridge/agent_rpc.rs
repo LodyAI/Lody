@@ -1,5 +1,9 @@
 //! Ordinary workspaces use the existing workspace-scoped JSON RPC streams.
 //! Configuration content travels in sealed prepare/execute exchanges.
+use super::code_collab_v3_streams::{
+    CodeCollabV3StreamsAuthCache, is_code_collab_v3_remote_method,
+    parse_rpc_request_batch_with_raw_sizes,
+};
 use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId};
 use crate::loro_streams::durable_stream_url;
 use lody_core::e2ee::rpc_secret::{
@@ -17,6 +21,9 @@ struct Receiver {
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
     preview_slots: Arc<tokio::sync::Semaphore>,
+    code_collab_v3_read_slots: Arc<tokio::sync::Semaphore>,
+    code_collab_v3_write_slots: Arc<tokio::sync::Semaphore>,
+    code_collab_v3_auth_cache: Arc<CodeCollabV3StreamsAuthCache>,
 }
 
 impl Default for Receiver {
@@ -27,11 +34,15 @@ impl Default for Receiver {
             seen: BTreeMap::new(),
             wake: Arc::new(tokio::sync::Notify::new()),
             preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
+            code_collab_v3_read_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            code_collab_v3_write_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            code_collab_v3_auth_cache: Arc::new(CodeCollabV3StreamsAuthCache::default()),
         }
     }
 }
 type Exchanges = BTreeMap<String, (u64, RpcSecretRecipientV2)>;
 
+#[cfg(test)]
 fn parse_rpc_request_batch(body: &[u8]) -> Option<Vec<Value>> {
     let mut requests = Vec::new();
     for item in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
@@ -46,8 +57,9 @@ fn parse_rpc_request_batch(body: &[u8]) -> Option<Vec<Value>> {
 
 fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
     let expires = req["expiresAt"].as_u64()?;
-    if !matches!(
-        req["method"].as_str()?,
+    let method = req["method"].as_str()?;
+    if !(matches!(
+        method,
         METHOD
             | "machine/preview-control"
             | "session/preview-create"
@@ -62,7 +74,8 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "machine/acp-binary-install"
             | "machine/acp-authenticate"
             | "machine/acp-capabilities-refresh"
-    ) || req["jsonrpc"] != "2.0"
+    ) || is_code_collab_v3_remote_method(method))
+        || req["jsonrpc"] != "2.0"
         || req["rpcVersion"] != "1"
         || req["machineId"] != mid
         || req["workspaceId"] != ws
@@ -88,6 +101,11 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     let reply = req["replyTo"].as_str()?;
     let prefix = format!("{ws}:rpc:res");
     let suffix = reply.strip_prefix(&prefix)?;
+    // Code Collab v3 on plain Streams forbids bare `{ws}:rpc:res` broadcast replyTo;
+    // it requires a strict per-client nonce suffix (`:{nonce}` or `:{mid}:{nonce}`).
+    if suffix.is_empty() && is_code_collab_v3_remote_method(method) {
+        return None;
+    }
     if !suffix.is_empty()
         && !suffix.strip_prefix(':').is_some_and(|s| {
             // Direct CLI clients append a client nonce to the machine response
@@ -106,6 +124,16 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
         return None;
     }
     Some(reply)
+}
+
+#[cfg(test)]
+pub(super) fn response_target_for_test<'a>(
+    req: &'a Value,
+    ws: &str,
+    mid: &str,
+    now: u64,
+) -> Option<&'a str> {
+    response_target(req, ws, mid, now)
 }
 
 #[cfg(test)]
@@ -408,6 +436,9 @@ impl CloudCoordinator {
             seen,
             wake,
             preview_slots,
+            code_collab_v3_read_slots,
+            code_collab_v3_write_slots,
+            code_collab_v3_auth_cache,
         } = receiver;
         if offset.is_none() {
             let Ok(made) = client
@@ -555,7 +586,7 @@ impl CloudCoordinator {
             }
             return AgentPollOutcome::Ok;
         }
-        let Some(requests) = parse_rpc_request_batch(&body) else {
+        let Some(requests) = parse_rpc_request_batch_with_raw_sizes(&body) else {
             return AgentPollOutcome::RetryBackoff;
         };
         if let Some(next) = next {
@@ -563,8 +594,9 @@ impl CloudCoordinator {
         }
         seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
-        for req in requests {
+        for (req, raw_request_bytes) in requests {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                code_collab_v3_auth_cache.purge_workspace(ws);
                 return AgentPollOutcome::RetryBackoff;
             }
             let Some(reply) =
@@ -575,16 +607,23 @@ impl CloudCoordinator {
             let Some(id) = req["id"].as_str() else {
                 return AgentPollOutcome::RetryBackoff;
             };
-            if id.is_empty() || seen.contains_key(id) {
-                continue;
-            }
-            let Some(exp_at) = req["expiresAt"].as_u64() else {
-                return AgentPollOutcome::RetryBackoff;
-            };
-            seen.insert(id.to_owned(), exp_at);
             let Some(method) = req["method"].as_str() else {
                 return AgentPollOutcome::RetryBackoff;
             };
+            if id.is_empty() {
+                continue;
+            }
+            // V3 claims IDs only after verifying the signed request. Untrusted IDs
+            // must never reserve space in another method's replay cache.
+            if !is_code_collab_v3_remote_method(method) {
+                if seen.contains_key(id) {
+                    continue;
+                }
+                let Some(exp_at) = req["expiresAt"].as_u64() else {
+                    return AgentPollOutcome::RetryBackoff;
+                };
+                seen.insert(id.to_owned(), exp_at);
+            }
             if matches!(
                 method,
                 "machine/acp-authenticate"
@@ -684,6 +723,37 @@ impl CloudCoordinator {
                     response["error"] = json!({
                         "code": "method_unavailable",
                         "message": "Use the session host for this action. This connection cannot verify the requester."
+                    });
+                    None
+                }
+                method if is_code_collab_v3_remote_method(method) => {
+                    let slots = if method == "code-collab/v3-save" {
+                        Arc::clone(code_collab_v3_write_slots)
+                    } else {
+                        Arc::clone(code_collab_v3_read_slots)
+                    };
+                    if let Ok(permit) = slots.try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let auth_cache = Arc::clone(code_collab_v3_auth_cache);
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            owner
+                                .handle_code_collab_v3_streams_request(
+                                    &scope,
+                                    &auth_cache,
+                                    req,
+                                    raw_request_bytes,
+                                    target,
+                                )
+                                .await;
+                        });
+                        continue;
+                    }
+                    response["error"] = json!({
+                        "code": "busy",
+                        "message": "Code Collab v3 worker busy; retry."
                     });
                     None
                 }
@@ -1104,6 +1174,8 @@ mod tests {
                     }))
                 })),
                 provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
                 data_dir: PathBuf::from("/nonexistent-agent-rpc-test"),
                 machine_id: "m_test".to_string(),
                 default_machine_name: "TestHost".to_string(),

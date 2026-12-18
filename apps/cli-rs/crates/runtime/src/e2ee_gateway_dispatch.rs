@@ -1,9 +1,11 @@
-use super::E2eeBusinessRpcExecutor;
+use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, ApplicationService, CodeCollabCallContext, CodeCollabCheckPathsRequest,
     CodeCollabInitDirectoryRequest, CodeCollabOpenDiffManifestRequest, CodeCollabReadBlobRequest,
-    CodeCollabRefreshTextRequest, CodeCollabRpcPort, CodeCollabSaveTextRequest, PortError,
+    CodeCollabRefreshTextRequest, CodeCollabRpcPort, CodeCollabSaveTextRequest,
+    CodeCollabV3DiffResponse, CodeCollabV3DiffSource, CodeCollabV3ErrorCode,
+    CodeCollabV3MessageBudget, CodeCollabV3QueryRequest, CodeCollabV3QueryResponse, PortError,
     PortErrorKind, PortResult, SessionForkErrorCode, SessionForkResponse, SessionForkSpec,
     SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome, SessionGenerateTitleRequest,
     SessionId, TurnId, VerifiedPrincipal, WorkspaceId,
@@ -66,6 +68,37 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
+        self.execute_inner(principal, false, workspace_id, method, params)
+            .await
+    }
+
+    async fn execute_authorized(
+        &self,
+        authorized: &AuthorizedRemoteE2eeRequest,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        self.execute_inner(
+            &authorized.principal,
+            authorized.caller_is_owner,
+            workspace_id,
+            method,
+            params,
+        )
+        .await
+    }
+}
+
+impl DaemonE2eeBusinessRpcExecutor {
+    async fn execute_inner(
+        &self,
+        principal: &VerifiedPrincipal,
+        caller_is_owner: bool,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
         let service = Arc::clone(&self.service);
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
         let machine_id = self.machine_id.clone();
@@ -83,6 +116,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
                     data_dir,
                 },
                 &principal,
+                caller_is_owner,
                 &workspace_id,
                 &method,
                 &params,
@@ -102,6 +136,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
 fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
+    caller_is_owner: bool,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -188,6 +223,7 @@ fn dispatch(
             dispatch_code_collab(
                 port,
                 principal,
+                caller_is_owner,
                 workspace_id,
                 &context.machine_id,
                 method,
@@ -719,12 +755,111 @@ struct OpenTextParams {
 fn dispatch_code_collab(
     rpc: Arc<dyn CodeCollabRpcPort>,
     caller: &VerifiedPrincipal,
+    caller_is_owner: bool,
     workspace_id: &WorkspaceId,
     machine_id: &MachineId,
     method: &str,
     params: &Value,
 ) -> PortResult<Value> {
     match method {
+        "code-collab/v3-query" => {
+            let Ok(request) = CodeCollabV3QueryRequest::deserialize(params) else {
+                return json_value(CodeCollabV3QueryResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            };
+            if !lody_ports::validate_v3_query_request_with_file(&request) {
+                return json_value(CodeCollabV3QueryResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            }
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            let response =
+                rpc.v3_query(ctx, &request, CodeCollabV3MessageBudget::E2EE_FEATURE_RPC)?;
+            json_value(response)
+        }
+        "code-collab/v3-read" => {
+            let Ok(request) = lody_ports::CodeCollabV3ReadRequest::deserialize(params) else {
+                return json_value(lody_ports::CodeCollabV3ReadResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            };
+            if !lody_ports::validate_v3_read_request(&request) {
+                return json_value(lody_ports::CodeCollabV3ReadResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            }
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            let response =
+                rpc.v3_read(ctx, &request, CodeCollabV3MessageBudget::E2EE_FEATURE_RPC)?;
+            json_value(response)
+        }
+        "code-collab/v3-diff" => {
+            let request = match lody_app::parse_v3_diff_request(params) {
+                Ok(req) => req,
+                Err(err_resp) => return json_value(*err_resp),
+            };
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            let needs_exclusive_root =
+                matches!(request.source, CodeCollabV3DiffSource::Current { .. })
+                    && !caller_is_owner;
+            if needs_exclusive_root
+                && !rpc.v3_root_is_session_exclusive(ctx, &request.session_id, &request.root_id)?
+            {
+                return json_value(CodeCollabV3DiffResponse::error(
+                    CodeCollabV3ErrorCode::PermissionDenied,
+                ));
+            }
+            let response = rpc.v3_e2ee_diff(
+                ctx,
+                caller_is_owner,
+                &request,
+                CodeCollabV3MessageBudget::E2EE_FEATURE_RPC,
+            )?;
+            // Re-verify current root exclusivity after execution (including cached cursor replays
+            // and mid-flight root rebinding) before delivering the diff response.
+            if needs_exclusive_root
+                && !rpc.v3_root_is_session_exclusive(ctx, &request.session_id, &request.root_id)?
+            {
+                return json_value(CodeCollabV3DiffResponse::error(
+                    CodeCollabV3ErrorCode::PermissionDenied,
+                ));
+            }
+            json_value(response)
+        }
+        "code-collab/v3-diff-read" => {
+            let request = match lody_ports::parse_v3_diff_read_request(params) {
+                Ok(req) => req,
+                Err(err_resp) => return json_value(*err_resp),
+            };
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            // Handle/comparison principal binding and current-root exclusivity for non-owner
+            // SessionRead callers are enforced by `CodeCollabRpcPort::v3_e2ee_diff_read` using `ctx`;
+            // gateway post-execution re-verifies ledger device and MachineSharingV4 revocation.
+            let response = rpc.v3_e2ee_diff_read(
+                ctx,
+                caller_is_owner,
+                &request,
+                CodeCollabV3MessageBudget::E2EE_FEATURE_RPC,
+            )?;
+            json_value(response)
+        }
         "code-collab/get-file-index" => {
             let params: FileIndexParams = parse_params(params, method)?;
             validate_root_id(params.root_id.as_deref())?;

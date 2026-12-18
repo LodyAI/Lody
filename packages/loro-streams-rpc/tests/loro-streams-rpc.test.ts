@@ -4664,4 +4664,839 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
       dispatcher.stop();
     }
   });
+
+  it('excludes Code Collab v3 local handshake from Streams RPC while enabling remote v3 methods on plain Streams only', async () => {
+    const { LoroStreamsRpcMethodSchema, isOwnerScopedEncryptedRpcMethod } =
+      await import('../src/rpc');
+    const { isEncryptedMachineClientMethod } = await import('../src/e2ee-read-adapter');
+
+    expect(LoroStreamsRpcMethodSchema.safeParse('code-collab/v3-context').success).toBe(false);
+    expect(isOwnerScopedEncryptedRpcMethod('code-collab/v3-context')).toBe(false);
+    expect(isEncryptedMachineClientMethod('code-collab/v3-context', {})).toBe(false);
+
+    for (const method of [
+      'code-collab/v3-query',
+      'code-collab/v3-read',
+      'code-collab/v3-diff',
+      'code-collab/v3-diff-read',
+      'code-collab/v3-save',
+    ]) {
+      expect(LoroStreamsRpcMethodSchema.safeParse(method).success).toBe(true);
+      expect(isOwnerScopedEncryptedRpcMethod(method)).toBe(true);
+      expect(isEncryptedMachineClientMethod(method, {})).toBe(false);
+    }
+    expect(isOwnerScopedEncryptedRpcMethod('code-collab/open-text')).toBe(true);
+  });
+
+  it('enforces exact plain Streams byte budgets, Ed25519 PoP proofs, strict replyTo, list allowlist, raw response limits, and facade transport contracts for Code Collab v3', async () => {
+    const {
+      LoroStreamsMachineRpcClient,
+      LoroStreamsRpcResponseDispatcher,
+      decryptCodeCollabV2RpcPayload,
+      encryptCodeCollabV2RpcPayload,
+    } = await import('../src/rpc');
+    const {
+      CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+      createEd25519CodeCollabV3ProofSigner,
+      createPlainStreamsCodeCollabV3RequestMeasurer,
+      createPlainStreamsCodeCollabV3Transport,
+      isValidPlainStreamsCodeCollabV3ReplyTo,
+      splitTopLevelJsonItemByteLengths,
+    } = await import('../src/code-collab-v3-streams');
+    const { buildCodeCollabV3PopSigningInput } = await import('@lody/shared/code-collab-v3');
+
+    const encoder = new TextEncoder();
+    const itemA = JSON.stringify({ id: 'a', text: 'hello "world" 中' });
+    const itemB = JSON.stringify({ id: 'b', nested: [1, 2, { k: 'v' }] });
+    const batchBytes = encoder.encode(`  [ ${itemA} , \n ${itemB} ] `);
+    expect(splitTopLevelJsonItemByteLengths(batchBytes)).toEqual([
+      encoder.encode(itemA).byteLength,
+      encoder.encode(itemB).byteLength,
+    ]);
+    expect(isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res', 'ws-plain', 'm-1')).toBe(
+      false
+    );
+    expect(
+      isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res:client-v3', 'ws-plain', 'm-1')
+    ).toBe(true);
+    expect(
+      isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res:m-1:nonce-1', 'ws-plain', 'm-1')
+    ).toBe(true);
+    expect(
+      isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res:m-other:nonce-1', 'ws-plain', 'm-1')
+    ).toBe(false);
+
+    const keyPair = (await crypto.subtle.generateKey('Ed25519', true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const guestSignProof = createEd25519CodeCollabV3ProofSigner({
+      callerDeviceId: 'dev-guest-1',
+      privateKey: keyPair.privateKey,
+      getGrant: async () => ({
+        kind: 'session-read-pop-v1',
+        authGeneration: 'gen-1',
+        grantToken: 'grant-guest-1',
+        expiresAt: Date.now() + 60_000,
+      }),
+    });
+
+    const HOST_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const HOST_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const appendedRaw: string[] = [];
+    const hooks: {
+      pushBatch?: (batch: LoroJsonStreamBatch) => Promise<void> | void;
+      closeStream?: () => void;
+    } = {};
+    const streamClosed = new Promise<void>((resolve) => {
+      hooks.closeStream = resolve;
+    });
+
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_streamId, value) => {
+        appendedRaw.push(JSON.stringify(value));
+        return '1';
+      },
+      appendRawJson: async (_streamId, body) => {
+        appendedRaw.push(body);
+        return '1';
+      },
+      readJsonLive: async (_streamId, _state, onBatch, opts) => {
+        hooks.pushBatch = onBatch;
+        await new Promise<void>((resolve) => {
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          void streamClosed.then(resolve);
+        });
+      },
+    };
+
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'ws-plain',
+      responseStreamId: 'ws-plain:rpc:res:client-v3',
+      streamClient,
+      precreateResponseStream: false,
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'ws-plain',
+      machineId: 'm-1',
+      streamClient,
+      responseDispatcher: dispatcher,
+    });
+
+    try {
+      const ctxRejected = await client.requestCodeCollabV3Remote({
+        method: 'code-collab/v3-context' as unknown as 'code-collab/v3-query',
+        params: { sessionId: 'sess-1' },
+        signProof: guestSignProof,
+      });
+      expect(ctxRejected).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(appendedRaw).toHaveLength(0);
+
+      const saveReadRejected = await client.requestCodeCollabV3Remote({
+        method: 'code-collab/v3-save',
+        params: {
+          sessionId: 'sess-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          op: 'status',
+          saveId: '0123456789abcdef0123456789abcdef',
+        },
+        signProof: guestSignProof,
+      });
+      expect(saveReadRejected).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(appendedRaw).toHaveLength(0);
+
+      const queryPromise = client.requestCodeCollabV3Query({
+        ownerSessionId: 'owner-1',
+        signProof: guestSignProof,
+        params: {
+          sessionId: 'sess-child-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+        timeoutMs: 5_000,
+      });
+
+      while (appendedRaw.length < 1 || !hooks.pushBatch) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const wireReqText = appendedRaw[0]!;
+      const wireReq = JSON.parse(wireReqText);
+      expect(wireReq.method).toBe('code-collab/v3-query');
+      expect(wireReq.params.type).toBe('code-collab-v2-content-envelope');
+      const decryptedReq = (await decryptCodeCollabV2RpcPayload(wireReq.params, 'owner-1')) as {
+        v3Proof: {
+          version: 1;
+          kind: 'session-read-pop-v1' | 'machine-write-pop-v1';
+          callerDeviceId: string;
+          authGeneration: string;
+          requestId: string;
+          replyTo: string;
+          expiresAt: number;
+          intentDigest: string;
+          grantToken: string;
+          popSignature: string;
+        };
+        params: { sessionId: string; kind: string; path: string };
+      };
+      expect(decryptedReq.v3Proof.callerDeviceId).toBe('dev-guest-1');
+      expect(decryptedReq.v3Proof.requestId).toBe(wireReq.id);
+      expect(decryptedReq.v3Proof.replyTo).toBe(wireReq.replyTo);
+      expect(decryptedReq.v3Proof.expiresAt).toBe(wireReq.expiresAt);
+      expect(decryptedReq.v3Proof.intentDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+      const expectedSigningInput = buildCodeCollabV3PopSigningInput({
+        kind: decryptedReq.v3Proof.kind,
+        callerDeviceId: decryptedReq.v3Proof.callerDeviceId,
+        workspaceId: wireReq.workspaceId,
+        machineId: wireReq.machineId,
+        sessionId: decryptedReq.params.sessionId,
+        ownerSessionId: 'owner-1',
+        authGeneration: decryptedReq.v3Proof.authGeneration,
+        requestId: wireReq.id,
+        method: 'code-collab/v3-query',
+        replyTo: wireReq.replyTo,
+        expiresAt: wireReq.expiresAt,
+        intentDigest: decryptedReq.v3Proof.intentDigest,
+      });
+      const sigBytes = Buffer.from(decryptedReq.v3Proof.popSignature, 'base64url');
+      const sigOk = await crypto.subtle.verify(
+        'Ed25519',
+        keyPair.publicKey,
+        sigBytes,
+        new Uint8Array(expectedSigningInput)
+      );
+      expect(sigOk).toBe(true);
+
+      const exactMeasurer = createPlainStreamsCodeCollabV3RequestMeasurer({
+        id: wireReq.id,
+        method: 'code-collab/v3-query',
+        rpcVersion: wireReq.rpcVersion,
+        workspaceId: wireReq.workspaceId,
+        machineId: wireReq.machineId,
+        sentAt: wireReq.sentAt,
+        expiresAt: wireReq.expiresAt,
+        replyTo: wireReq.replyTo,
+        ownerSessionId: 'owner-1',
+      });
+      expect(exactMeasurer(decryptedReq)).toBe(encoder.encode(wireReqText).byteLength);
+
+      const okPage = {
+        status: 'ok' as const,
+        revision: 'rev-1',
+        entries: [{ name: 'README.md', kind: 'file' as const }],
+        nextCursor: null,
+        coverage: 'complete' as const,
+        consistency: 'live' as const,
+      };
+      const encryptedReply = {
+        jsonrpc: '2.0',
+        id: wireReq.id,
+        method: 'code-collab/v3-query',
+        rpcVersion: '1',
+        machineId: 'm-1',
+        result: await encryptCodeCollabV2RpcPayload('owner-1', okPage),
+      };
+      const replyBytes = encoder.encode(JSON.stringify(encryptedReply)).byteLength;
+      await hooks.pushBatch({
+        messages: [encryptedReply],
+        messageByteLengths: [replyBytes],
+        upToDate: true,
+      });
+      expect(await queryPromise).toEqual(okPage);
+
+      const oversizedPromise = client.requestCodeCollabV3Query({
+        ownerSessionId: 'owner-1',
+        signProof: guestSignProof,
+        params: {
+          sessionId: 'sess-child-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+        timeoutMs: 5_000,
+      });
+      while (appendedRaw.length < 2) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const req2 = JSON.parse(appendedRaw[1]!);
+      await hooks.pushBatch({
+        messages: [
+          {
+            jsonrpc: '2.0',
+            id: req2.id,
+            method: 'code-collab/v3-query',
+            rpcVersion: '1',
+            machineId: 'm-1',
+            result: await encryptCodeCollabV2RpcPayload('owner-1', okPage),
+          },
+        ],
+        messageByteLengths: [CODE_COLLAB_V3_MAX_MESSAGE_BYTES + 1],
+        upToDate: true,
+      });
+      expect(await oversizedPromise).toEqual({ status: 'error', code: 'unavailable' });
+
+      const beforeCount = appendedRaw.length;
+      const hugePaths = Array.from({ length: 128 }, (_, i) => `${'a'.repeat(2000)}/${i}.txt`);
+      const oversizedReqResult = await client.requestCodeCollabV3Query({
+        ownerSessionId: 'owner-1',
+        signProof: guestSignProof,
+        params: {
+          sessionId: 'sess-child-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          kind: 'check',
+          paths: hugePaths,
+        },
+        timeoutMs: 5_000,
+      });
+      expect(oversizedReqResult).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(appendedRaw.length).toBe(beforeCount);
+
+      let trustedCtx = {
+        hostInstance: HOST_A,
+        capabilityGeneration: 1,
+        capabilities: {
+          codeCollabV3StreamsBrowse: 1,
+          codeCollabV3StreamsDiffList: 1,
+        },
+      };
+      let revoked = false;
+      const attempts: string[] = [];
+      const transport = createPlainStreamsCodeCollabV3Transport({
+        ownerSessionId: 'owner-1',
+        getTrustedRemoteContext: () => trustedCtx,
+        signProof: guestSignProof,
+        isRevoked: () => revoked,
+        onContextMismatch: () => {
+          trustedCtx = { ...trustedCtx, hostInstance: HOST_B, capabilityGeneration: 2 };
+        },
+        client: {
+          requestCodeCollabV3Query: async ({ params }) => {
+            attempts.push(params.hostInstance);
+            if (params.hostInstance === HOST_A) {
+              return {
+                status: 'error',
+                code: 'context_mismatch',
+                hostInstance: 'f'.repeat(32),
+                capabilityGeneration: 99,
+                capabilities: {
+                  codeCollabV3StreamsBrowse: 1,
+                  codeCollabV3StreamsDiffList: 1,
+                },
+              };
+            }
+            return okPage;
+          },
+          requestCodeCollabV3Read: async () => ({
+            status: 'error',
+            code: 'unsupported_before_dispatch',
+          }),
+          requestCodeCollabV3Diff: async () => ({
+            status: 'ok',
+            revision: 'drev-1',
+            comparisonId: 'cmp-1',
+            entries: [],
+            nextCursor: null,
+            coverage: 'complete',
+            consistency: 'snapshot',
+          }),
+          requestCodeCollabV3DiffRead: async () => ({
+            status: 'error',
+            code: 'unsupported_before_dispatch',
+          }),
+          requestCodeCollabV3Remote: async () => ({
+            status: 'error',
+            code: 'unsupported_before_dispatch',
+          }),
+        },
+      });
+
+      const retriedOk = await transport.query({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        kind: 'dir',
+        path: '',
+      });
+      expect(retriedOk).toEqual(okPage);
+      expect(attempts).toEqual([HOST_A, HOST_B]);
+      trustedCtx = { ...trustedCtx, hostInstance: HOST_A, capabilityGeneration: 1 };
+      expect(
+        await transport.query({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          kind: 'dir',
+          path: '',
+          ifRevision: 'old-rev',
+        })
+      ).toEqual({ status: 'error', code: 'context_mismatch' });
+      expect(attempts).toEqual([HOST_A, HOST_B, HOST_A]);
+
+      expect(
+        await transport.diff({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          source: { kind: 'current' },
+          focusPath: 'README.md',
+        } as unknown as Parameters<typeof transport.diff>[0])
+      ).toBeNull();
+      expect(
+        await transport.diff({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          source: { kind: 'current' },
+          deltaFrom: 'old',
+        } as unknown as Parameters<typeof transport.diff>[0])
+      ).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(
+        await transport.read({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          handle: 'fh-1',
+          offset: 0,
+          length: 16,
+        })
+      ).toBeNull();
+
+      revoked = true;
+      expect(
+        await transport.diff({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          source: { kind: 'current' },
+        })
+      ).toEqual({ status: 'error', code: 'permission_denied' });
+    } finally {
+      hooks.closeStream?.();
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
+  it('supports capability-gated plain Streams query(file), read, diff detail, diff-read with Ed25519 PoP, default raw+gzip encodings, and keeps save disabled', async () => {
+    const { createEd25519CodeCollabV3ProofSigner, createPlainStreamsCodeCollabV3Transport } =
+      await import('../src/code-collab-v3-streams');
+    const { buildCodeCollabV3PopSigningInput } = await import('@lody/shared/code-collab-v3');
+
+    const HOST_A = 'a'.repeat(32);
+    const keyPair = (await crypto.subtle.generateKey('Ed25519', false, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const signProof = createEd25519CodeCollabV3ProofSigner({
+      callerDeviceId: 'dev_guest_read',
+      privateKey: keyPair.privateKey,
+      getGrant: async () => ({
+        kind: 'session-read-pop-v1',
+        authGeneration: 'gen-read-1',
+        grantToken: 'grant-read-1',
+        expiresAt: Date.now() + 60_000,
+      }),
+    });
+
+    const sampleBytes = new TextEncoder().encode('hello remote body');
+    const sampleDigest = `sha256:${Buffer.from(
+      await crypto.subtle.digest('SHA-256', sampleBytes)
+    ).toString('hex')}`;
+    const sampleB64 = Buffer.from(sampleBytes).toString('base64');
+
+    const appendedRaw: string[] = [];
+    const hooks: {
+      pushBatch?: (batch: {
+        messages: unknown[];
+        offset: string;
+        cursor?: string;
+        upToDate: boolean;
+      }) => void;
+      closeStream?: () => void;
+    } = {};
+    const streamClosed = new Promise<void>((resolve) => {
+      hooks.closeStream = resolve;
+    });
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_streamId, payload) => {
+        appendedRaw.push(JSON.stringify(payload));
+        return '1';
+      },
+      appendRawJson: async (_streamId, body) => {
+        appendedRaw.push(body);
+        return '1';
+      },
+      readJsonLive: async (_streamId, _state, onBatch, opts) => {
+        hooks.pushBatch = onBatch;
+        await new Promise<void>((resolve) => {
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          void streamClosed.then(resolve);
+        });
+      },
+    };
+
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      streamClient,
+      workspaceId: 'ws-1',
+      responseStreamId: 'ws-1:rpc:res:guest-body',
+      precreateResponseStream: false,
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      streamClient,
+      workspaceId: 'ws-1',
+      machineId: 'machine-1',
+      responseDispatcher: dispatcher,
+    });
+
+    const observedMethods: Array<{
+      method: string;
+      params: Record<string, unknown>;
+    }> = [];
+
+    const respondToLastRequest = async (replyPayload: unknown): Promise<void> => {
+      await vi.waitFor(() => {
+        expect(appendedRaw.length).toBeGreaterThan(observedMethods.length);
+        expect(hooks.pushBatch).toBeDefined();
+      });
+      const callIdx = observedMethods.length;
+      const wireReq = JSON.parse(appendedRaw[callIdx]!) as {
+        id: string;
+        method:
+          | 'code-collab/v3-query'
+          | 'code-collab/v3-read'
+          | 'code-collab/v3-diff'
+          | 'code-collab/v3-diff-read'
+          | 'code-collab/v3-save';
+        workspaceId: string;
+        machineId: string;
+        replyTo: string;
+        expiresAt: number;
+        params: Parameters<typeof decryptCodeCollabV2RpcPayload>[0];
+      };
+      const decryptedReq = (await decryptCodeCollabV2RpcPayload(wireReq.params, 'owner-1')) as {
+        v3Proof: {
+          kind: 'session-read-pop-v1' | 'machine-write-pop-v1';
+          callerDeviceId: string;
+          authGeneration: string;
+          requestId: string;
+          replyTo: string;
+          expiresAt: number;
+          intentDigest: string;
+          popSignature: string;
+        };
+        params: Record<string, unknown>;
+      };
+      const signingInput = buildCodeCollabV3PopSigningInput({
+        kind: decryptedReq.v3Proof.kind,
+        callerDeviceId: decryptedReq.v3Proof.callerDeviceId,
+        workspaceId: wireReq.workspaceId,
+        machineId: wireReq.machineId,
+        sessionId: String(decryptedReq.params.sessionId),
+        ownerSessionId: 'owner-1',
+        authGeneration: decryptedReq.v3Proof.authGeneration,
+        requestId: wireReq.id,
+        method: wireReq.method,
+        replyTo: wireReq.replyTo,
+        expiresAt: wireReq.expiresAt,
+        intentDigest: decryptedReq.v3Proof.intentDigest,
+      });
+      const sigOk = await crypto.subtle.verify(
+        'Ed25519',
+        keyPair.publicKey,
+        Buffer.from(decryptedReq.v3Proof.popSignature, 'base64url'),
+        new Uint8Array(signingInput)
+      );
+      expect(sigOk).toBe(true);
+      observedMethods.push({ method: wireReq.method, params: decryptedReq.params });
+
+      const replyEnvelope = await encryptCodeCollabV2RpcPayload('owner-1', replyPayload);
+      hooks.pushBatch?.({
+        messages: [
+          {
+            jsonrpc: '2.0',
+            id: wireReq.id,
+            method: wireReq.method,
+            rpcVersion: '1',
+            machineId: 'machine-1',
+            result: replyEnvelope,
+          },
+        ],
+        offset: String(callIdx + 1),
+        upToDate: true,
+      });
+    };
+
+    try {
+      let revoked = false;
+      const transport = createPlainStreamsCodeCollabV3Transport({
+        client,
+        ownerSessionId: 'owner-1',
+        signProof,
+        isRevoked: () => revoked,
+        getTrustedRemoteContext: () => ({
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          capabilities: {
+            codeCollabV3StreamsFiles: 1,
+            codeCollabV3StreamsDiff: 1,
+            codeCollabV3StreamsSave: 1,
+          },
+        }),
+      });
+
+      expect(await transport.getSupportedCapabilities()).toEqual({
+        codeCollabV3StreamsBrowse: 1,
+        codeCollabV3StreamsDiffList: 1,
+        codeCollabV3StreamsFiles: 1,
+        codeCollabV3StreamsDiff: 1,
+      });
+      expect(
+        await transport.save({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          op: 'status',
+          saveId: HOST_A,
+        })
+      ).toBeNull();
+
+      const queryFilePromise = transport.query({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        kind: 'file',
+        path: 'src/app.rs',
+        inlineBudgetBytes: 4096,
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        file: {
+          handle: 'fh:src/app.rs',
+          version: 'ver-1',
+          rawBytes: sampleBytes.byteLength,
+          kind: 'text',
+          digest: sampleDigest,
+          blockBytes: 65536,
+        },
+        inlineBlocks: [
+          {
+            version: 'ver-1',
+            offset: 0,
+            rawLength: sampleBytes.byteLength,
+            totalBytes: sampleBytes.byteLength,
+            encoding: 'raw',
+            encodedLength: sampleBytes.byteLength,
+            blockDigest: sampleDigest,
+            data: sampleB64,
+          },
+        ],
+        nextOffset: null,
+      });
+      const qFileRes = await queryFilePromise;
+      expect(qFileRes).toMatchObject({
+        status: 'ok',
+        file: { handle: 'fh:src/app.rs' },
+        nextOffset: null,
+      });
+      expect(observedMethods[0]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const readPromise = transport.read({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        handle: 'fh:src/app.rs',
+        offset: 0,
+        length: 65536,
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        blocks: [
+          {
+            version: 'ver-1',
+            offset: 0,
+            rawLength: sampleBytes.byteLength,
+            totalBytes: sampleBytes.byteLength,
+            encoding: 'raw',
+            encodedLength: sampleBytes.byteLength,
+            blockDigest: sampleDigest,
+            data: sampleB64,
+          },
+        ],
+        nextOffset: null,
+      });
+      const readRes = await readPromise;
+      expect(readRes).toMatchObject({ status: 'ok', nextOffset: null });
+      expect(observedMethods[1]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const diffDetailPromise = transport.diff({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        source: { kind: 'current' },
+        path: 'src/app.rs',
+        inlineBudgetBytes: 4096,
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        comparisonId: 'cmp_1',
+        details: [
+          {
+            path: 'src/app.rs',
+            base: null,
+            head: {
+              handle: 'dh:src/app.rs',
+              version: 'hver-1',
+              rawBytes: sampleBytes.byteLength,
+              digest: sampleDigest,
+              blockBytes: 65536,
+            },
+            inlinePatch: {
+              segment: {
+                comparisonId: 'cmp_1',
+                path: 'src/app.rs',
+                segmentIndex: 0,
+                handle: 'ph:src/app.rs',
+                version: 'pver-1',
+                rawBytes: sampleBytes.byteLength,
+                digest: sampleDigest,
+                blockBytes: 65536,
+                oldStartLine: 1,
+                oldLineCount: 1,
+                newStartLine: 1,
+                newLineCount: 1,
+                skippedLines: 0,
+                continued: false,
+              },
+              blocks: [
+                {
+                  version: 'pver-1',
+                  offset: 0,
+                  rawLength: sampleBytes.byteLength,
+                  totalBytes: sampleBytes.byteLength,
+                  encoding: 'raw',
+                  encodedLength: sampleBytes.byteLength,
+                  blockDigest: sampleDigest,
+                  data: sampleB64,
+                },
+              ],
+            },
+          },
+        ],
+        nextCursor: null,
+      });
+      const diffDetailRes = await diffDetailPromise;
+      expect(diffDetailRes).toMatchObject({
+        status: 'ok',
+        comparisonId: 'cmp_1',
+        nextCursor: null,
+      });
+      expect(observedMethods[2]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const diffReadPromise = transport.diffRead({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        comparisonId: 'cmp_1',
+        reads: [
+          { handle: 'dh:src/app.rs', offset: 0, length: sampleBytes.byteLength },
+          { handle: 'dh:missing', offset: 0, length: 16 },
+        ],
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        results: [
+          {
+            index: 0,
+            blocks: [
+              {
+                version: 'hver-1',
+                offset: 0,
+                rawLength: sampleBytes.byteLength,
+                totalBytes: sampleBytes.byteLength,
+                encoding: 'raw',
+                encodedLength: sampleBytes.byteLength,
+                blockDigest: sampleDigest,
+                data: sampleB64,
+              },
+            ],
+            nextOffset: null,
+          },
+          {
+            index: 1,
+            error: { code: 'handle_expired' },
+          },
+        ],
+        nextIndex: null,
+      });
+      const diffReadRes = await diffReadPromise;
+      expect(diffReadRes).toMatchObject({ status: 'ok', nextIndex: null });
+      expect(observedMethods[3]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const shortReadPromise = transport.diffRead({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        comparisonId: 'cmp_1',
+        reads: [{ handle: 'dh:src/app.rs', offset: 0, length: 64 }],
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        results: [
+          {
+            index: 0,
+            blocks: [
+              {
+                version: 'hver-1',
+                offset: 0,
+                rawLength: sampleBytes.byteLength,
+                totalBytes: 64,
+                encoding: 'raw',
+                encodedLength: sampleBytes.byteLength,
+                blockDigest: sampleDigest,
+                data: sampleB64,
+              },
+            ],
+            nextOffset: sampleBytes.byteLength,
+          },
+        ],
+        nextIndex: 0,
+      });
+      expect(await shortReadPromise).toMatchObject({ status: 'ok', nextIndex: 0 });
+
+      expect(
+        await transport.read({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          handle: 'fh:src/app.rs',
+          offset: 0,
+          length: 16,
+          responseFormat: 'binary',
+        } as unknown as Parameters<typeof transport.read>[0])
+      ).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(
+        await transport.diffRead({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          comparisonId: 'cmp_1',
+          reads: [
+            { handle: 'dh:a', offset: 0, length: 131_072 },
+            { handle: 'dh:b', offset: 0, length: 131_073 },
+          ],
+        })
+      ).toEqual({ status: 'error', code: 'invalid_request' });
+
+      revoked = true;
+      expect(
+        await transport.diffRead({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          comparisonId: 'cmp_1',
+          reads: [{ handle: 'dh:src/app.rs', offset: 0, length: 16 }],
+        })
+      ).toEqual({ status: 'error', code: 'permission_denied' });
+    } finally {
+      hooks.closeStream?.();
+      client.stop();
+      dispatcher.stop();
+    }
+  });
 });

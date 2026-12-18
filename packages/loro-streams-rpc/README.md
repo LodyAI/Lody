@@ -14,6 +14,16 @@ The package owns:
 - The web RPC client.
 - The CLI RPC server.
 
+## Code Collab v3 reads
+
+The [v3 protocol](../../specs/code-collab-v3.md) limits each request and reply
+to 256 KiB including the final encoded envelope. Files and Diff add body reads
+to the Browse and DiffList capabilities. E2EE uses one signed frame. Ordinary
+Streams requires a verified target, a session grant and a device signature that
+also binds the reply stream. The owner-session content key alone cannot
+authenticate a caller. The public daemon leaves the ordinary adapter off
+without a trusted grant verifier. Both adapters reject remote v3 Save.
+
 ## Encrypted dispatch
 
 The encrypted workspace channel implements `session/dispatch-turn` using the

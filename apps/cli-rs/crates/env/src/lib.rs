@@ -238,6 +238,29 @@ pub fn electron_session_token() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Explicit data directory and credential locations excluded from remote file listings.
+pub fn remote_sensitive_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
+    const VARS: &[&str] = &[
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "DOCKER_CONFIG",
+        "GNUPGHOME",
+        "SOPS_AGE_KEY_FILE",
+        "GH_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+    ];
+    let data_dir = std::env::var_os(keys::LODY_DATA_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut paths = Vec::new();
+    for value in VARS.iter().filter_map(std::env::var_os) {
+        paths.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+    }
+    (data_dir, paths)
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var(keys::HOME)
         .or_else(|_| std::env::var(keys::USERPROFILE))

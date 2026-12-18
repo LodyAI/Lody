@@ -66,13 +66,7 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
 
   const createService = (options: {
     readonly taskTimeoutMs?: number;
-    readonly publishFileIndex: (
-      publication: CodeCollabV2FileIndexPublication
-    ) => Promise<{ changed: boolean }>;
-    readonly publishFileIndexSignal?: (publication: {
-      readonly ownerSessionId: SessionId;
-      readonly updatedAtMs: number;
-    }) => Promise<void>;
+    readonly publishFileIndex: (publication: CodeCollabV2FileIndexPublication) => Promise<void>;
   }): CodeCollabV2Service => {
     const service = new CodeCollabV2Service({
       resolveWorkspace: async () => ({
@@ -82,7 +76,6 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
       }),
       publishFileIndex: options.publishFileIndex,
       taskTimeoutMs: options.taskTimeoutMs,
-      publishFileIndexSignal: options.publishFileIndexSignal,
       fileIndexRepairBaseDelayMs: 1_000,
       fileIndexRepairMaxDelayMs: 30_000,
       fileIndexRepairRandom: () => 0.5,
@@ -128,7 +121,6 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
         }
         publication.signal?.throwIfAborted();
         published.push(Object.keys(publication.fileIndex));
-        return { changed: true };
       },
     });
     const state = seedOwner(service, OWNER_A, 'old.ts');
@@ -159,7 +151,6 @@ describe('CodeCollabV2Service targeted file-index repair', () => {
         await gate.promise;
         publication.signal?.throwIfAborted();
         published.push(Object.keys(publication.fileIndex));
-        return { changed: true };
       },
     });
     const state = seedOwner(service, OWNER_A, 'old.ts');

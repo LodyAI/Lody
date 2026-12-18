@@ -45,6 +45,7 @@ import {
   LocalProjectControlRequestSchema,
   LocalProjectControlResponseSchema,
   LocalSessionControlResponseSchema,
+  isCodeCollabV3Method,
   safeParseLocalMachineRpcProxyRequest,
   safeParseLocalMachineRpcRequest,
   safeParseLocalProjectControlRequest,
@@ -323,6 +324,13 @@ async function handleMachineRpcRequest(
     );
     return handlerResponse(403, { ok: false, error: 'machine_mismatch' });
   }
+  if (isCodeCollabV3Method(message.method)) {
+    return handlerResponse(501, {
+      ok: false,
+      code: 'method_unavailable',
+      error: 'method_unavailable',
+    });
+  }
   if (!config.dispatchMachineRpc) {
     return handlerResponse(501, { ok: false, error: 'method_unavailable' });
   }
@@ -366,6 +374,13 @@ async function handleMachineRpcProxyRequest(
       ok: false,
       code: 'daemon_identity_mismatch',
       error: 'Daemon identity mismatch',
+    });
+  }
+  if (isCodeCollabV3Method(message.request.method)) {
+    return handlerResponse(501, {
+      ok: false,
+      code: 'method_unavailable',
+      error: 'method_unavailable',
     });
   }
   if (!config.dispatchMachineRpcProxy) {

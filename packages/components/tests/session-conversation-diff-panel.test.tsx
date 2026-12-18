@@ -291,4 +291,91 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
     });
     expect(container.textContent).toContain('v3.txt');
   });
+
+  it('paginates All Changes via v3 DiffList on click without draining cursor or calling initDirectory', async () => {
+    const initDirectory = vi.fn(async () => ({ status: 'ok' as const, files: [] }));
+    const transportActivateFlags: boolean[] = [];
+    const { CodeCollabV3ContextClient } = await import('../src/lib/code-collab-v3');
+    const { CodeCollabSessionFileProvider } =
+      await import('../src/lib/code-collab-session-file-provider');
+    const { createCodeCollabRuntime } = await import('./code-collab-test-helpers');
+
+    const { EMPTY_SESSION_FILE_ROOT_MOUNTS } = await import('../src/lib/session-file-root-mounts');
+    const v3Client = new CodeCollabV3ContextClient({
+      sessionId: 'session-1' as SessionId,
+      initialContext: {
+        status: 'ok',
+        hostInstance: 'a'.repeat(32),
+        capabilityGeneration: 1,
+        capabilities: { codeCollabV3LocalDiffList: 1 },
+      },
+      transport: {
+        requestContext: async () => ({
+          status: 'ok',
+          hostInstance: 'a'.repeat(32),
+          capabilityGeneration: 1,
+          capabilities: { codeCollabV3LocalDiffList: 1 },
+        }),
+        query: async () => null,
+        diff: async (params: import('@lody/shared/code-collab-v3').CodeCollabV3DiffRequest) => {
+          if (params.cursor === 'page-2') {
+            return {
+              status: 'ok',
+              revision: 'r1',
+              comparisonId: 'c1',
+              base: branchBase,
+              entries: [{ path: 'second-diff.ts', status: 'ok', add: 1, del: 0 }],
+              nextCursor: null,
+              coverage: 'complete',
+              consistency: 'snapshot',
+            };
+          }
+          return {
+            status: 'ok',
+            revision: 'r1',
+            comparisonId: 'c1',
+            base: branchBase,
+            entries: [{ path: 'first-diff.ts', status: 'ok', add: 2, del: 1 }],
+            nextCursor: 'page-2',
+            coverage: 'partial',
+            consistency: 'snapshot',
+          };
+        },
+      },
+    });
+
+    const provider = new CodeCollabSessionFileProvider({
+      runtime: {
+        ...createCodeCollabRuntime({ initDirectory }),
+        diffBlobTransportOptions: async (opts: { activateDiffIndex?: boolean }) => {
+          transportActivateFlags.push(Boolean(opts.activateDiffIndex));
+          return { supported: true, scope: 'branch', persist: false };
+        },
+        readDiffFile: async () => ({ status: 'unavailable' as const, reason: 'missing' }),
+        v3: { client: v3Client, mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS },
+      } as never,
+    });
+
+    await render({
+      scope: 'branch',
+      filePaths: [],
+      fileProvider: provider,
+    });
+
+    expect(container.textContent).toContain('first-diff.ts');
+    expect(container.textContent).not.toContain('second-diff.ts');
+    const loadMoreButton = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Load more')
+    );
+    expect(loadMoreButton).toBeDefined();
+
+    await act(async () => {
+      loadMoreButton?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('second-diff.ts');
+    expect(initDirectory).not.toHaveBeenCalled();
+    expect(transportActivateFlags.every((flag) => flag === false)).toBe(true);
+  });
 });

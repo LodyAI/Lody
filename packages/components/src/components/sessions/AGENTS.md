@@ -141,11 +141,13 @@ preview admission, repository-action priority and workspace diff presentation.
 
 ## [File surfaces](../../../../../.agents/docs/sessions-file-surfaces.md)
 
-- Visible Changes lists fetch the complete Branch manifest on opening; hidden lists cancel paging, and file bodies load on demand.
+- Changes pages local v3 Branch lists and collects legacy manifests. Hidden
+  views cancel paging. Live totals require every root. Load bodies on demand.
+  Historical Turns skip watches and use on-demand reads when available.
 - File actions use `hooks/use-session-file-actions.ts` + `lib/session-file-actions.ts`;
   never duplicate capability checks or expose unavailable local-host actions.
-- A failed conversation file-link index must release its optional cache lease and
-  pause until the conversation is shown again, leaving Files/Changes free to recover.
+- After file-link indexing fails, release its cache lease until the conversation
+  reappears. Files and Changes retry independently.
 - Mobile Changes starts at the shared file list; exact file/comment links open diffs.
   Retain diffs on Back; preserve drafts/expansion/focus. Viewport-gate bodies,
   pause hidden reads and use shared parse Workers for multi-file cache misses.

@@ -572,6 +572,8 @@ function MobileDirectoryList({
     );
   }
 
+  const paging = provider.getDirectoryPagingState?.(path) ?? null;
+
   return (
     <div
       className={cn(stylex.props(styles.directoryScroller).className, bottomClearanceClassName)}
@@ -583,6 +585,26 @@ function MobileDirectoryList({
           <FileRow item={item} onOpenDir={onOpenDir} onOpenFile={onOpenFile} />
         </Fragment>
       ))}
+      {paging?.hasMore ? (
+        <div {...stylex.props(styles.pagingFooter)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            disabled={paging.loadingMore}
+            onClick={() => void provider.loadMoreDirectory?.(path)}
+          >
+            {paging.loadingMore
+              ? t('common.loading', 'Loading…')
+              : t('localProjects.add.loadMore', 'Load more')}
+          </Button>
+        </div>
+      ) : null}
+      {paging?.coverage === 'limited' ? (
+        <div {...stylex.props(styles.pagingNote)}>
+          {t('sessions.worktree.files.truncated', 'Session file list was truncated.')}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1099,4 +1121,16 @@ const styles = stylex.create({
   statusIcon: { width: themeSpace[6], height: themeSpace[6] },
   statusTitle: { fontSize: '0.95rem' },
   statusDescription: { fontSize: '0.8125rem', color: themeColors.mutedForeground },
+  pagingFooter: {
+    display: 'flex',
+    justifyContent: 'center',
+    padding: themeSpace[3],
+  },
+  pagingNote: {
+    paddingInline: themeSpace[4],
+    paddingBottom: themeSpace[3],
+    textAlign: 'center',
+    fontSize: '0.75rem',
+    color: themeColors.mutedForeground,
+  },
 });

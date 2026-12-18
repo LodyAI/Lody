@@ -78,6 +78,22 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   codeCollabAllChangesScope: 'codeCollabAllChangesScope',
   codeCollabDiffBlobs: 'codeCollabDiffBlobs',
   codeCollabOnDemandQueries: 'codeCollabOnDemandQueries',
+  codeCollabV3LocalBrowse: 'codeCollabV3LocalBrowse',
+  codeCollabV3LocalDiffList: 'codeCollabV3LocalDiffList',
+  codeCollabV3LocalFiles: 'codeCollabV3LocalFiles',
+  codeCollabV3LocalDiff: 'codeCollabV3LocalDiff',
+  codeCollabV3LocalSave: 'codeCollabV3LocalSave',
+  codeCollabV3LocalBinary: 'codeCollabV3LocalBinary',
+  codeCollabV3StreamsBrowse: 'codeCollabV3StreamsBrowse',
+  codeCollabV3StreamsDiffList: 'codeCollabV3StreamsDiffList',
+  codeCollabV3StreamsFiles: 'codeCollabV3StreamsFiles',
+  codeCollabV3StreamsDiff: 'codeCollabV3StreamsDiff',
+  codeCollabV3StreamsSave: 'codeCollabV3StreamsSave',
+  codeCollabV3E2eeBrowse: 'codeCollabV3E2eeBrowse',
+  codeCollabV3E2eeDiffList: 'codeCollabV3E2eeDiffList',
+  codeCollabV3E2eeFiles: 'codeCollabV3E2eeFiles',
+  codeCollabV3E2eeDiff: 'codeCollabV3E2eeDiff',
+  codeCollabV3E2eeSave: 'codeCollabV3E2eeSave',
   sessionHistory: 'sessionHistory',
   sessionHistoryIncremental: 'sessionHistoryIncremental',
   sessionHistorySubscription: 'sessionHistorySubscription',
@@ -201,6 +217,22 @@ export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
 /** Daemon serves pure-read on-demand session queries (`code-collab/search-files`, `code-collab/list-dir`, `code-collab/check-paths`). */
 export const CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_BROWSE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_DIFF_LIST_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_FILES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_DIFF_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_SAVE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_BINARY_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_BROWSE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_DIFF_LIST_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_FILES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_DIFF_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_SAVE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_BROWSE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_DIFF_LIST_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_FILES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_DIFF_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_SAVE_PROTOCOL_VERSION = 1;
 /** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
 export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
 export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
@@ -1067,5 +1099,157 @@ export function machineSupportsCodeCollabOnDemandQueries(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries,
     CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION
+  );
+}
+
+export type CodeCollabV3Plane = 'local' | 'streams' | 'e2ee';
+export type CodeCollabV3Feature = 'browse' | 'diffList' | 'files' | 'diff' | 'save';
+
+const CODE_COLLAB_V3_CAPABILITY_KEYS = {
+  local: {
+    browse: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBrowse,
+    diffList: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiffList,
+    files: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalFiles,
+    diff: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiff,
+    save: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalSave,
+  },
+  streams: {
+    browse: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsBrowse,
+    diffList: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiffList,
+    files: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsFiles,
+    diff: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiff,
+    save: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave,
+  },
+  e2ee: {
+    browse: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeBrowse,
+    diffList: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeDiffList,
+    files: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeFiles,
+    diff: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeDiff,
+    save: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeSave,
+  },
+} as const;
+
+export type CodeCollabV3PlaneCapabilityKey =
+  (typeof CODE_COLLAB_V3_CAPABILITY_KEYS)[CodeCollabV3Plane][CodeCollabV3Feature];
+
+export function getCodeCollabV3CapabilityKey(
+  plane: CodeCollabV3Plane,
+  feature: CodeCollabV3Feature
+): CodeCollabV3PlaneCapabilityKey {
+  return CODE_COLLAB_V3_CAPABILITY_KEYS[plane][feature];
+}
+
+export function machineSupportsCodeCollabV3Feature(
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  plane: CodeCollabV3Plane,
+  feature: CodeCollabV3Feature
+): boolean {
+  const exact = (candidate: CodeCollabV3Feature) =>
+    getMachineProtocolCapabilityVersion(
+      machine,
+      CODE_COLLAB_V3_CAPABILITY_KEYS[plane][candidate]
+    ) === 1;
+  if (feature === 'browse') return exact('browse') || exact('files');
+  if (feature === 'diffList') return exact('diffList') || exact('diff');
+  if (feature === 'save') return exact('save') && exact('files');
+  return exact(feature);
+}
+
+export function machineSupportsCodeCollabV3LocalBrowse(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'browse');
+}
+
+export function machineSupportsCodeCollabV3LocalDiffList(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'diffList');
+}
+
+export function machineSupportsCodeCollabV3LocalFiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'files');
+}
+
+export function machineSupportsCodeCollabV3LocalDiff(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'diff');
+}
+
+export function machineSupportsCodeCollabV3LocalSave(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'save');
+}
+
+export function machineSupportsCodeCollabV3LocalBinary(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBinary
+    ) === CODE_COLLAB_V3_LOCAL_BINARY_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsBrowse(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsBrowse
+    ) === CODE_COLLAB_V3_STREAMS_BROWSE_PROTOCOL_VERSION ||
+    machineSupportsCodeCollabV3StreamsFiles(machine)
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsDiffList(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiffList
+    ) === CODE_COLLAB_V3_STREAMS_DIFF_LIST_PROTOCOL_VERSION ||
+    machineSupportsCodeCollabV3StreamsDiff(machine)
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsFiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsFiles
+    ) === CODE_COLLAB_V3_STREAMS_FILES_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsDiff(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiff
+    ) === CODE_COLLAB_V3_STREAMS_DIFF_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsSave(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    machineSupportsCodeCollabV3StreamsFiles(machine) &&
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave
+    ) === CODE_COLLAB_V3_STREAMS_SAVE_PROTOCOL_VERSION
   );
 }

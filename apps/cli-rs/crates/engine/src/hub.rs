@@ -155,7 +155,11 @@ type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
 type RemoteRoomGenerationKey = (String, RoomKind, String);
 type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
+type ActiveV3Contexts = Mutex<
+    BTreeMap<(WorkspaceId, String), std::sync::Weak<lody_ports::E2eeCodeCollabV3ContextSnapshot>>,
+>;
 pub struct LoroEngineHub {
+    pub(crate) active_v3_contexts: ActiveV3Contexts,
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
@@ -288,6 +292,7 @@ impl LoroEngineHub {
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
@@ -315,6 +320,7 @@ impl LoroEngineHub {
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
