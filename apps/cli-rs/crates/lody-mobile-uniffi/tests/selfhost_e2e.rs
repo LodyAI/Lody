@@ -72,6 +72,7 @@ impl SelfhostServer {
         let node = std::env::var_os("LODY_SELFHOST_NODE").unwrap_or_else(|| "node".into());
         let dir = tempfile::tempdir().expect("selfhost tempdir");
         let mut child = Command::new(&node)
+            .env("LODY_SELFHOST_NATIVE_READS", "1")
             .current_dir(&root)
             .args(["--no-use-env-proxy", "--import"])
             .arg(&loader)
@@ -602,6 +603,7 @@ fn selfhost_journey() {
         json!({
             "workspaceId": ws, "sessionId": sid, "machineId": machine,
             "agentConfigId": env.url("agentConfigId"), "title": "Selfhost E2E",
+            "projectId":format!("{machine}:local:{}",env.url("localProjectId")), "useWorktree":false,
             "prompt": format!("Mobile selfhost turn [{nonce}]"), "billingEntitlement": null,
         }),
     );
@@ -611,6 +613,108 @@ fn selfhost_journey() {
     events.wait_event("scripted-acp reply echoing the nonce", from, |e| {
         e.contains(&format!("Echo: Mobile selfhost turn [{nonce}]")) && e.contains("assistant")
     });
+
+    let stats = || {
+        env.send(env.http.get(format!("{site}/__audit/native-reads")))
+            .1
+    };
+    let before = stats();
+    assert_eq!(before["registered"], true, "{before}");
+    let mut page = json!({"workspaceId":ws,"userId":env.ready["testAccount"]["userId"],"sessionId":sid,"relativePath":"","limit":1});
+    let first = call(&client, "listDir", page.clone());
+    assert_eq!(
+        first["entries"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    page["cursor"] = json!(first["nextCursor"].as_str().expect("first continuation"));
+    let second = call(&client, "listDir", page);
+    assert_ne!(first["entries"], second["entries"]);
+    assert_eq!(second["entries"].as_array().map(Vec::len), Some(1));
+    let file = call(
+        &client,
+        "readFile",
+        json!({"workspaceId":ws,"sessionId":sid,"path":"src/hello.ts"}),
+    );
+    assert_eq!(
+        file["text"], "export const greeting = \"hello-parity\";\n",
+        "{file}"
+    );
+    let chunk = call(
+        &client,
+        "readFileChunk",
+        json!({"workspaceId":ws,"sessionId":sid,"path":"src/hello.ts","offset":0}),
+    );
+    assert_eq!(chunk["sizeBytes"], file["bytes"], "{chunk}");
+    assert!(
+        chunk["revision"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("cc3.")),
+        "{chunk}"
+    );
+    let changes = call(
+        &client,
+        "workspaceChanges",
+        json!({"workspaceId":ws,"sessionId":sid,"scope":"uncommitted","limit":16}),
+    );
+    assert!(
+        changes["files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|entry| entry["path"] == "README.md")),
+        "{changes}"
+    );
+    let diff = call(
+        &client,
+        "fileDiff",
+        json!({"workspaceId":ws,"sessionId":sid,"scope":"uncommitted","path":"README.md"}),
+    );
+    assert_eq!(diff["old"]["text"], "# Parity Fixture Repo\n", "{diff}");
+    assert_eq!(diff["new"]["text"], "# Mobile reading fixture\n", "{diff}");
+    let after = stats();
+    assert_eq!(
+        after,
+        json!({"directory":before["directory"].as_u64().unwrap()+1,"issued":1,"verified":1,"registered":true})
+    );
+
+    // Synthetic output from Android's encodeRustRuntimeCommand. Exercise the
+    // same payload via Swift's runtimeCall too, against the live session.
+    let commands: std::collections::BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("android-code-collab.json")).unwrap();
+    assert_eq!(commands.len(), 6);
+    for (action, mut command) in commands {
+        assert_eq!(command["command"]["action"], action);
+        let payload = &mut command["command"]["payload"];
+        assert_eq!(payload["workspaceId"], "ws-1");
+        assert_eq!(payload["sessionId"], "s1");
+        payload["workspaceId"] = json!(ws);
+        payload["sessionId"] = json!(sid);
+        if action == "listDir" {
+            assert_eq!(payload["userId"], "user-1");
+            payload["userId"] = env.ready["testAccount"]["userId"].clone();
+        }
+        let expected = if action == "readFile" {
+            // No selected session means the read must stop before reaching the host.
+            payload["sessionId"] = json!("missing-session");
+            MobileClientError::not_found("session_not_found")
+        } else {
+            // An old cursor or v3 revision cannot be forwarded to a legacy method.
+            if action == "readFileChunk" {
+                payload["revision"] = json!("cc3.invalid");
+            }
+            MobileClientError::new("stale", "stale")
+        };
+        let swift_params = payload.to_string();
+        assert_eq!(
+            client.execute_json(command.to_string()),
+            Err(expected.clone()),
+            "{action}"
+        );
+        assert_eq!(
+            client.runtime_call(action.clone(), swift_params),
+            Err(expected),
+            "{action}"
+        );
+    }
 
     // Feature RPC over Streams gets a validated daemon reply (this daemon runs without preview
     // control, so the reply is its typed refusal rather than a timeout); unpinned fails closed.
@@ -658,6 +762,19 @@ fn selfhost_journey() {
         "{}",
         ping.result
     );
+    let denied = env
+        .rt
+        .block_on(rpc.send_feature_rpc(
+            &WorkspaceId(ws.clone()),
+            &MachineId(machine.clone()),
+            "selfhost-protected-directory",
+            "code-collab/v3-query",
+            json!({"sessionId":sid,"rootId":"main","kind":"dir","path":"",
+            "hostInstance":"0123456789abcdef0123456789abcdef","capabilityGeneration":1,"limit":1}),
+            None,
+        ))
+        .expect_err("encrypted mobile v3 cannot use a plaintext workspace");
+    assert_eq!(denied.kind, PortErrorKind::Forbidden);
     let refused = preview_status(&ws, "selfhost-preview").expect_err("no preview control");
     assert_eq!(
         (refused.kind, refused.message.as_str()),

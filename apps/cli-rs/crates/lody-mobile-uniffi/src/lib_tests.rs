@@ -5,6 +5,33 @@ mod tests {
     use lody_ports::VirtualClock;
     use std::sync::Mutex as StdMutex;
 
+    #[test]
+    fn native_file_continuation_distinguishes_refresh_from_conflict_and_denial() {
+        use lody_ports::{PortError, PortErrorKind};
+        let stale = || PortError::new(PortErrorKind::Conflict, "stale");
+        for method in [
+            "workspaceChanges",
+            "listDir",
+            "fileDiff",
+            "turnDiff",
+            "readFileChunk",
+        ] {
+            assert_eq!(
+                map_runtime_call_error(method, stale()),
+                MobileClientError::new("stale", "stale")
+            );
+            let denied = PortError::new(PortErrorKind::Forbidden, "permission_denied");
+            assert_eq!(
+                map_runtime_call_error(method, denied),
+                MobileClientError::new("forbidden", "permission_denied")
+            );
+        }
+        assert_eq!(
+            map_runtime_call_error("sendTurn", stale()),
+            MobileClientError::conflict("stale")
+        );
+    }
+
     struct MockAuthBridge {
         token: Option<String>,
     }
