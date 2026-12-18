@@ -99,6 +99,8 @@ export type DeliveryStep = DeliveryStepDecision['step'];
 type DeliveryLastStepBase = {
   eventId: string;
   blockedSince?: number;
+  /** Latest timestamp when unpublished local work was observed while this step was pending. */
+  workspacePendingAt?: number;
 };
 
 export type DeliveryLastStep = DeliveryLastStepBase &
@@ -327,20 +329,35 @@ export function decideDelivery(input: {
 
   const last = progress.lastStep;
   const lastUrl = lastStepPrUrl(last) ?? progress.prUrl;
+  const lastPr = lookupPr(lastUrl);
   if (last && input.lastStep?.state === 'outstanding') {
-    if (last.blockedSince !== undefined) {
-      const { blockedSince: _, ...cleared } = last;
-      progress.lastStep = cleared;
+    const nextLast: DeliveryLastStep = { ...last };
+    if (nextLast.blockedSince !== undefined) delete nextLast.blockedSince;
+    if (last.step !== 'create_pr' && input.workspacePending) {
+      nextLast.workspacePendingAt = now;
     }
-    return emit(lastUrl, stepStatusPayload(last));
+    progress.lastStep = nextLast;
+    return emit(lastUrl, stepStatusPayload(nextLast));
   }
   if (input.lastStep?.state === 'stopped')
     return emit(lastUrl, { state: 'stalled', reason: 'stopped' });
   if (input.lastStep?.state === 'blocked') {
     if (last && input.lastStep.reason === 'guard:delivery_workspace_unpushed') {
-      return input.workspacePending
-        ? emit(lastUrl, { state: 'stalled', reason: 'workspace_unpushed' })
-        : emit(lastUrl, stepStatusPayload(last));
+      if (input.workspacePending) {
+        progress.lastStep = { ...last, workspacePendingAt: now };
+        return emit(lastUrl, { state: 'stalled', reason: 'workspace_unpushed' });
+      }
+      if (
+        last.step === 'merge' &&
+        last.workspacePendingAt !== undefined &&
+        (!lastPr || lastPr.observedAt <= last.workspacePendingAt)
+      ) {
+        return emit(lastUrl, { state: 'ci' });
+      }
+      return emit(lastUrl, stepStatusPayload(last));
+    }
+    if (last && input.lastStep.reason === 'guard:delivery_ci_pending') {
+      return emit(lastUrl, { state: 'ci' });
     }
     if (input.lastStep.transient && last) {
       const since = last.blockedSince ?? now;
@@ -669,7 +686,9 @@ function isUnsentStep(ledger: AutomationLedger, eventId: string): boolean {
   const outcome = stepOutcome(ledger, eventId);
   const resumableBlock =
     outcome.state === 'blocked' &&
-    (outcome.transient === true || outcome.reason === 'guard:delivery_workspace_unpushed');
+    (outcome.transient === true ||
+      outcome.reason === 'guard:delivery_workspace_unpushed' ||
+      outcome.reason === 'guard:delivery_ci_pending');
   if (outcome.state !== 'outstanding' && !resumableBlock) {
     return false;
   }
@@ -758,17 +777,6 @@ export function advanceDelivery(input: {
     if (snapshot) prs[url] = snapshot;
   }
   const workspacePending = meta.workspaceDirty === true || meta.workspaceUnpushed === true;
-  if (!workspacePending && progress.lastStep) {
-    for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, progress.lastStep.eventId)) {
-      if (
-        receipt.state === 'blocked' &&
-        receipt.reason === 'guard:delivery_workspace_unpushed' &&
-        (receipt.retryAt ?? 0) > now
-      ) {
-        ledger.update(receipt.id, 'blocked', { retryAt: now }, now);
-      }
-    }
-  }
   const decision = decideDelivery({
     options,
     progress,
@@ -798,6 +806,20 @@ export function advanceDelivery(input: {
     !readDeliveryProgress(ledger, meta.id)
   )
     writeDeliveryProgress(ledger, meta.id, decision.progress, now);
+  if (decision.progress.lastStep) {
+    const stepEventId = decision.progress.lastStep.eventId;
+    for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, stepEventId)) {
+      if (
+        receipt.state === 'blocked' &&
+        (receipt.reason === 'guard:delivery_workspace_unpushed' ||
+          receipt.reason === 'guard:delivery_ci_pending') &&
+        (receipt.retryAt ?? 0) > now &&
+        deliveryStepCurrent(ledger, meta.id, stepEventId, { workspacePending }).value !== 'unknown'
+      ) {
+        ledger.update(receipt.id, 'blocked', { retryAt: now }, now);
+      }
+    }
+  }
   return observed ? { ...decision, observed } : decision;
 }
 
@@ -910,8 +932,10 @@ export function deliveryStepCurrent(
   eventId: string,
   context?: { workspacePending?: boolean }
 ): ConditionObservation {
-  const step = readDeliveryProgress(ledger, sessionId)?.lastStep;
-  if (step?.eventId !== eventId) return { value: 'no', reason: 'delivery_step_replaced' };
+  const progress = readDeliveryProgress(ledger, sessionId);
+  const step = progress?.lastStep;
+  if (!progress || step?.eventId !== eventId)
+    return { value: 'no', reason: 'delivery_step_replaced' };
   const autoDeliver = sessionPolicySettings(ledger, sessionId).autoDeliver;
   if (typeof autoDeliver !== 'object') return { value: 'no', reason: 'delivery_option_disabled' };
   const allowed = isDeliveryStepAllowedByOptions(step, autoDeliver);
@@ -920,22 +944,61 @@ export function deliveryStepCurrent(
   if (!step.prUrl) return { value: 'no', reason: 'delivery_pr_changed' };
   const pr = readPullRequestSnapshot(ledger, sessionId, step.prUrl);
   if (!pr) return { value: 'unknown', reason: 'delivery_pr_unobserved' };
-  const stillApplicable = (() => {
-    switch (step.step) {
-      case 'mark_ready':
-        return pr.status === 'draft';
-      case 'fix_ci':
-      case 'resolve_conflicts':
-        return pr.status === 'open' && pr.headSha === step.headSha;
-      case 'merge':
-        return pr.status === 'open' && pr.headSha === step.headSha && pr.mergeability !== 'queued';
+  switch (step.step) {
+    case 'mark_ready':
+      if (pr.status !== 'draft') return { value: 'no', reason: 'delivery_pr_changed' };
+      if (context?.workspacePending) {
+        return { value: 'unknown', reason: 'delivery_workspace_unpushed' };
+      }
+      return { value: 'yes', reason: 'delivery_current' };
+    case 'fix_ci':
+    case 'resolve_conflicts':
+      if (pr.status !== 'open' || pr.headSha !== step.headSha) {
+        return { value: 'no', reason: 'delivery_pr_changed' };
+      }
+      if (context?.workspacePending) {
+        return { value: 'unknown', reason: 'delivery_workspace_unpushed' };
+      }
+      return { value: 'yes', reason: 'delivery_current' };
+    case 'merge': {
+      if (
+        pr.status !== 'open' ||
+        pr.headSha !== step.headSha ||
+        pr.mergeability === 'queued' ||
+        pr.mergeability === 'conflicts' ||
+        pr.mergeability === 'blocked' ||
+        pr.mergeability === 'behind' ||
+        pr.checks === 'failed'
+      ) {
+        return { value: 'no', reason: 'delivery_pr_changed' };
+      }
+      if (context?.workspacePending) {
+        return { value: 'unknown', reason: 'delivery_workspace_unpushed' };
+      }
+      const workspaceBlockedAt =
+        step.workspacePendingAt ??
+        ledger
+          .eventReceipts(DELIVERY_EVENT_SOURCE, eventId)
+          .find(
+            (receipt) =>
+              receipt.state === 'blocked' && receipt.reason === 'guard:delivery_workspace_unpushed'
+          )?.updatedAt;
+      if (workspaceBlockedAt !== undefined && pr.observedAt <= workspaceBlockedAt) {
+        return { value: 'unknown', reason: 'delivery_ci_pending' };
+      }
+      if (pr.mergeability !== 'clean' || pr.checks === 'pending') {
+        return { value: 'unknown', reason: 'delivery_ci_pending' };
+      }
+      if (pr.checks === 'none') {
+        const attempts = readPrAttempts(progress, step.prUrl);
+        const graced =
+          attempts.unreportedCi?.head === step.headSha &&
+          pr.observedAt - attempts.unreportedCi.since >= DELIVERY_CI_REPORT_GRACE_MS;
+        if (!graced) return { value: 'unknown', reason: 'delivery_ci_pending' };
+      }
+      return { value: 'yes', reason: 'delivery_current' };
     }
-  })();
-  if (!stillApplicable) return { value: 'no', reason: 'delivery_pr_changed' };
-  if (context?.workspacePending) {
-    return { value: 'unknown', reason: 'delivery_workspace_unpushed' };
   }
-  return { value: 'yes', reason: 'delivery_current' };
 }
 
 const prTargetFields = {
