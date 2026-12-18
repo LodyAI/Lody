@@ -42,17 +42,34 @@ export function envelopeFixture(
   );
   const records = [genesisRecord, initialDeclaration(genesisRecord, owner)];
   const genesis = ok(Public.Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
-  const view = () =>
-    ok(
+  let cachedView: Ledger.LedgerView | undefined;
+  const view = () => {
+    const head = Ledger.hashRecordBytes(records[records.length - 1]!);
+    if (
+      cachedView &&
+      records.length >= cachedView.length &&
+      Ledger.hashRecordBytes(records[cachedView.length - 1]!).equals(cachedView.head)
+    ) {
+      cachedView =
+        records.length === cachedView.length
+          ? cachedView
+          : ok(
+              Ledger.extendLedger(cachedView, records.slice(cachedView.length), {
+                head,
+                length: records.length,
+              })
+            );
+      return cachedView;
+    }
+    cachedView = ok(
       Ledger.verifyLedger({
         anchor: genesis,
         records,
-        checkpoint: {
-          head: Ledger.hashRecordBytes(records[records.length - 1]!),
-          length: records.length,
-        },
+        checkpoint: { head, length: records.length },
       })
     );
+    return cachedView;
+  };
   const signedAppend = (operation: CborValue, signer: TestDevice) =>
     records.push(
       signRecord(
@@ -64,20 +81,7 @@ export function envelopeFixture(
         )
       )
     );
-  let digestView: { view: Ledger.LedgerView; length: number } | undefined;
-  const currentDigest = () => {
-    const head = Ledger.hashRecordBytes(records[records.length - 1]!);
-    const next = digestView
-      ? ok(
-          Ledger.extendLedger(digestView.view, records.slice(digestView.length), {
-            head,
-            length: records.length,
-          })
-        )
-      : view();
-    digestView = { view: next, length: records.length };
-    return ok(Ledger.checkpointDigestOfView(next)).toBytes();
-  };
+  const currentDigest = () => ok(Ledger.checkpointDigestOfView(view())).toBytes();
   const append = (operation: CborValue, signer: TestDevice = owner) => {
     if (Ledger.isCheckpointPosition(records.length))
       signedAppend([13, records.length - 1, currentDigest()], owner);
