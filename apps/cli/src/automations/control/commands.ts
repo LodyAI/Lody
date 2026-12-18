@@ -88,8 +88,9 @@ export function createAutomationController(deps: AutomationControlDeps) {
 
   const liveWaits = (userId: string | undefined, sessionId: string | undefined) =>
     ledger.waits(userId, sessionId).filter((wait) => {
-      if (['waiting', 'checking', 'failed'].includes(wait.state)) return true;
-      if (wait.state !== 'matched') return false;
+      if (['waiting', 'checking'].includes(wait.state)) return true;
+      if (!['matched', 'failed'].includes(wait.state)) return false;
+      // An ended wait stays visible only while its outcome continuation is undecided.
       const receipt = wait.invocationId && ledger.receipt(wait.invocationId);
       return !receipt || !TERMINAL_RECEIPT_STATES.has(receipt.state);
     });

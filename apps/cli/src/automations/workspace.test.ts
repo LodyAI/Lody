@@ -384,6 +384,32 @@ describe('Automation control authority', () => {
     }>;
     expect(listed.map((wait) => wait.id)).toEqual([registered.id]);
     expect(host.ledger.wait(completed.id)?.state).toBe('matched');
+
+    // A terminal check failure ends the same way: its outcome card leaves the
+    // inventory once the failure continuation settles or is dismissed.
+    const { wait: broken } = host.ledger.registerWait(
+      { program, key: 'broken', intervalMs: 30000 },
+      'session-a',
+      'user',
+      Date.now()
+    );
+    host.ledger.updateWait(broken.id, 'waiting', { state: 'checking' }, Date.now());
+    const failed = host.ledger.failWait(broken, 'check error', 1, Date.now());
+    const failedReceipt = failed?.invocationId && host.ledger.receipt(failed.invocationId);
+    if (!failedReceipt) throw new Error('missing failure continuation receipt');
+    const liveListed = (await host.command(
+      { type: 'list', sessionId: 'session-a' },
+      'session-a'
+    )) as Array<{ id: string }>;
+    expect(liveListed.map((wait) => wait.id).sort()).toEqual([registered.id, broken.id].sort());
+    await host.command({ type: 'cancel', id: broken.id }, 'session-a');
+    const afterCancel = (await host.command(
+      { type: 'list', sessionId: 'session-a' },
+      'session-a'
+    )) as Array<{ id: string }>;
+    expect(afterCancel.map((wait) => wait.id)).toEqual([registered.id]);
+    expect(host.ledger.wait(broken.id)?.state).toBe('cancelled');
+    expect(host.ledger.receipt(failedReceipt.id)?.state).toBe('cancelled');
   });
   it.skipIf(process.platform === 'win32')(
     'passes the enclosing Session as the causal requester from the CLI',
