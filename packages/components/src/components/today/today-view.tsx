@@ -92,6 +92,7 @@ import {
   registerSessionMentionPointerTarget,
 } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
+import { TodayUploadGuard } from './today-upload-guard';
 import { TodayEditorContext } from './editor/today-editor-context';
 import { TodayEditorController, todayImageFiles } from './editor/today-editor-controller';
 import { pickTodayImageFiles, type TodayImageEnvironment } from './today-image-assets';
@@ -796,6 +797,7 @@ export function TodayView(props: {
             </div>
             <TodayLiveSessionPicker />
             <TodayNodeActions pinned={pinnedColumn} />
+            <TodayUploadGuard />
             <TodayMentionStatusMenuHost />
             {isMobile ? (
               <>
@@ -1538,6 +1540,19 @@ export function TodayNodeActions(props: {
     const [fragment] = store.outline.extract([nodeId]);
     const text = store.outline.getText(nodeId);
     if (!fragment || !text || !controller) return;
+    // A task built now would miss an image still on its way in: wait for it.
+    const subtree = new Set<TodayNodeId | null>();
+    const walk = (id: TodayNodeId) => {
+      subtree.add(id);
+      for (const child of store.outline.childIds(id)) walk(child);
+    };
+    walk(nodeId);
+    if (controller.uploads.hasPendingAt(store, subtree)) {
+      toast.info(
+        t('today.convertUploading', 'Images are still uploading. Convert once they are added.')
+      );
+      return;
+    }
     const ancestors: TodayRichText[] = [];
     for (
       let parent = store.outline.getNode(nodeId)?.parentId ?? null;

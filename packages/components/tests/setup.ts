@@ -76,6 +76,26 @@ function installStorage(name: 'localStorage' | 'sessionStorage'): void {
 installStorage('localStorage');
 installStorage('sessionStorage');
 
+if (
+  typeof Blob !== 'undefined' &&
+  typeof FileReader !== 'undefined' &&
+  typeof Blob.prototype.arrayBuffer !== 'function'
+) {
+  // jsdom's Blob has no promise readers; browsers and Node have them.
+  Object.defineProperty(Blob.prototype, 'arrayBuffer', {
+    configurable: true,
+    writable: true,
+    value(this: Blob): Promise<ArrayBuffer> {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsArrayBuffer(this);
+      });
+    },
+  });
+}
+
 if (typeof document !== 'undefined' && typeof document.elementFromPoint !== 'function') {
   // jsdom has no layout or hit testing. Tests with drop targets provide their
   // own hit results; ordinary pointer movement hits no target.

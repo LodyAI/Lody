@@ -8,7 +8,7 @@ import {
 } from 'lexical';
 import { registerPlainText } from '@lexical/plain-text';
 import { LoroDoc } from 'loro-crdt';
-import { parseTodayTable } from '@lody/shared';
+import { parseTodayTable, TodayAssetError } from '@lody/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
@@ -3570,7 +3570,7 @@ describe('Today images in the editor', () => {
     const { createTodayPageStoreCache } = await import('../src/providers/today-page-store-cache');
     const { TodayEditorController } =
       await import('../src/components/today/editor/today-editor-controller');
-    const { createTodayAssetId, getTodayDocId, parseTodayPasteText } = await import('@lody/shared');
+    const { getTodayDocId, parseTodayPasteText } = await import('@lody/shared');
     const cache = createTodayPageStoreCache({
       releaseDelayMs: 1000,
       idleCap: 2,
@@ -3598,15 +3598,19 @@ describe('Today images in the editor', () => {
     };
     const failures: unknown[] = [];
     controller.onImageError = (error) => failures.push(error);
-    let seq = 0;
-    controller.uploadImage = async (_env, file) => {
+    controller.uploadStoredHoldMs = 0;
+    controller.prepareImage = async (file) => {
       if (file.size === 0) throw new Error('rejected');
-      seq += 1;
+      return { blob: file, mime: 'image/png', width: 800, height: 600 };
+    };
+    const stored: string[] = [];
+    controller.storeImage = async (_env, prepared, { assetId }) => {
+      stored.push(assetId);
       return {
-        assetId: createTodayAssetId(seq),
+        assetId,
         transport: 'cloud',
         mime: 'image/png',
-        bytes: file.size,
+        bytes: prepared.blob.size,
         width: 800,
         height: 600,
       };
@@ -3616,9 +3620,126 @@ describe('Today images in the editor', () => {
       unregister();
       controller.dispose();
     };
-    return { store, controller, rows, failures, done };
+    return { store, controller, rows, failures, stored, done };
   }
-  const png = (size = 4) => new Blob([new Uint8Array(size)], { type: 'image/png' });
+  let pngSeed = 0;
+  /** A distinct picture per call unless `fill` repeats one. */
+  const png = (size = 4, fill = ++pngSeed) =>
+    new Blob([new Uint8Array(size).fill(fill % 256)], { type: 'image/png' });
+  /** A store call the test settles, reporting progress on the way. */
+  const gatedStore = (ctx: Awaited<ReturnType<typeof mount>>) => {
+    const calls: {
+      assetId: string;
+      progress: (fraction: number) => void;
+      succeed: () => void;
+      fail: () => void;
+    }[] = [];
+    ctx.controller.storeImage = (_env, prepared, { assetId, onProgress }) =>
+      new Promise((resolve, reject) => {
+        calls.push({
+          assetId,
+          progress: (fraction) => onProgress?.(fraction),
+          succeed: () =>
+            resolve({
+              assetId,
+              transport: 'cloud',
+              mime: 'image/png',
+              bytes: prepared.blob.size,
+              width: 800,
+              height: 600,
+            }),
+          fail: () => reject(new TodayAssetError('unavailable', 'today_asset_http_503')),
+        });
+      });
+    return calls;
+  };
+  const until = async (check: () => boolean) => {
+    for (let turn = 0; turn < 50 && !check(); turn += 1) await Promise.resolve();
+    for (let turn = 0; turn < 20 && !check(); turn += 1)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(check()).toBe(true);
+  };
+
+  it('shows an upload with its progress at its node and writes nothing until it is stored', async () => {
+    const ctx = await mount('Notes');
+    const calls = gatedStore(ctx);
+    const [notes] = ctx.rows();
+    const pending = ctx.controller.insertImages(ctx.store, notes!.id, [png(), png()]);
+    const list = () => ctx.controller.uploads.list(ctx.store, notes!.id);
+    await until(() => calls.length === 2);
+    expect(list().map((upload) => upload.phase)).toEqual(['uploading', 'uploading']);
+    expect(ctx.controller.uploads.count).toBe(2);
+    calls[0]!.progress(0.426);
+    expect(list()[0]!.progress).toBe(0.42);
+    calls[0]!.succeed();
+    await until(() => list()[0]!.phase === 'stored');
+    // The batch waits for its other image: still nothing in the page.
+    expect(ctx.rows()).toHaveLength(1);
+    expect(ctx.store.outline.getAllNodes().some((node) => node.image)).toBe(false);
+    calls[1]!.succeed();
+    await pending;
+    expect(ctx.rows().map((row) => row.image?.assetId)).toEqual([
+      undefined,
+      calls[0]!.assetId,
+      calls[1]!.assetId,
+    ]);
+    expect(list()).toEqual([]);
+    expect(ctx.controller.uploads.count).toBe(0);
+    ctx.store.undo.undo();
+    expect(ctx.rows()).toHaveLength(1);
+    ctx.done();
+  });
+
+  it('keeps a failed upload pending, retries it under the same asset id, then writes it alone', async () => {
+    const ctx = await mount('Notes');
+    const calls = gatedStore(ctx);
+    const [notes] = ctx.rows();
+    const first = ctx.controller.insertImages(ctx.store, notes!.id, [png()]);
+    await until(() => calls.length === 1);
+    calls[0]!.fail();
+    await first;
+    const [failed] = ctx.controller.uploads.list(ctx.store, notes!.id);
+    expect(failed).toMatchObject({ phase: 'failed', failure: 'unavailable' });
+    expect(ctx.rows()).toHaveLength(1);
+    expect(ctx.failures).toHaveLength(1);
+    const retried = ctx.controller.uploads.retry(failed!.id);
+    await until(() => calls.length === 2);
+    expect(calls[1]!.assetId).toBe(calls[0]!.assetId);
+    calls[1]!.succeed();
+    await retried;
+    expect(ctx.rows()[1]!.image?.assetId).toBe(calls[0]!.assetId);
+    expect(ctx.controller.uploads.count).toBe(0);
+    ctx.done();
+  });
+
+  it('never writes an upload that was removed while it was running', async () => {
+    const ctx = await mount('Notes');
+    const calls = gatedStore(ctx);
+    const [notes] = ctx.rows();
+    const pending = ctx.controller.insertImages(ctx.store, notes!.id, [png()]);
+    await until(() => calls.length === 1);
+    const [upload] = ctx.controller.uploads.list(ctx.store, notes!.id);
+    ctx.controller.uploads.remove(upload!.id);
+    calls[0]!.succeed();
+    await pending;
+    expect(ctx.rows()).toHaveLength(1);
+    expect(ctx.controller.uploads.count).toBe(0);
+    ctx.done();
+  });
+
+  it('reuses the stored asset when the same picture is pasted again', async () => {
+    const ctx = await mount('Notes');
+    const [notes] = ctx.rows();
+    await ctx.controller.insertImages(ctx.store, notes!.id, [png(4, 9)]);
+    await ctx.controller.insertImages(ctx.store, notes!.id, [png(4, 9)]);
+    expect(ctx.stored).toHaveLength(1);
+    expect(ctx.rows().map((row) => row.image?.assetId)).toEqual([
+      undefined,
+      ctx.stored[0],
+      ctx.stored[0],
+    ]);
+    ctx.done();
+  });
 
   it('fills an empty node with the first image and adds the rest as siblings, as one undo step', async () => {
     const ctx = await mount('Notes');
@@ -3672,6 +3793,93 @@ describe('Today images in the editor', () => {
     ctx.done();
     await pending;
     expect(ctx.rows()).toHaveLength(1);
+  });
+});
+
+describe('Today asset upload progress over HTTP', () => {
+  /** An XHR that answers like the upload route, reporting body progress first. */
+  const fakeXhr = (status: number, steps: number[], body: unknown) => {
+    const sent: { url: string; headers: Record<string, string> }[] = [];
+    class FakeXhr {
+      upload: { onprogress: ((event: { loaded: number }) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      status = 0;
+      responseText = '';
+      private url = '';
+      private headers: Record<string, string> = {};
+      open(_method: string, url: string) {
+        this.url = url;
+      }
+      setRequestHeader(name: string, value: string) {
+        this.headers[name] = value;
+      }
+      getResponseHeader() {
+        return 'application/json';
+      }
+      abort() {
+        this.onabort?.();
+      }
+      send() {
+        sent.push({ url: this.url, headers: this.headers });
+        queueMicrotask(() => {
+          for (const loaded of steps) this.upload.onprogress?.({ loaded });
+          this.status = status;
+          this.responseText = JSON.stringify(body);
+          this.onload?.();
+        });
+      }
+    }
+    return { XHR: FakeXhr as unknown as typeof XMLHttpRequest, sent };
+  };
+
+  it('reports the bytes sent while a plaintext image uploads, then checks the receipt', async () => {
+    const { createTodayAssetHttpTransport } = await import('@lody/cloud-api/today-assets');
+    const { createTodayAssetId, uploadTodayAsset } = await import('@lody/shared');
+    const assetId = createTodayAssetId(7);
+    const bytes = new Uint8Array(1000);
+    const { XHR, sent } = fakeXhr(200, [250, 900, 1200], {
+      asset: { assetId, mime: 'image/png', bytes: 1000 },
+    });
+    const transport = createTodayAssetHttpTransport({
+      apiBaseUrl: 'https://api.example',
+      token: async () => 'tok',
+      xhr: XHR,
+    });
+    const progress: number[] = [];
+    await uploadTodayAsset({
+      transport,
+      workspaceId: 'ws1',
+      assetId,
+      mime: 'image/png',
+      bytes,
+      encrypted: false,
+      onProgress: (sentBytes, total) => progress.push(sentBytes / total),
+    });
+    expect(progress).toEqual([0.25, 0.9, 1, 1]);
+    expect(sent).toEqual([
+      {
+        url: 'https://api.example/api/workspaces/ws1/today-assets/upload',
+        headers: { Authorization: 'Bearer tok' },
+      },
+    ]);
+    const refused = fakeXhr(413, [100], {});
+    await expect(
+      uploadTodayAsset({
+        transport: createTodayAssetHttpTransport({
+          apiBaseUrl: 'https://api.example',
+          token: async () => 'tok',
+          xhr: refused.XHR,
+        }),
+        workspaceId: 'ws1',
+        assetId,
+        mime: 'image/png',
+        bytes,
+        encrypted: false,
+        onProgress: () => {},
+      })
+    ).rejects.toMatchObject({ reason: 'too-large' });
   });
 });
 

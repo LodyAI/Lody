@@ -15,6 +15,7 @@ import {
   TODAY_IMAGE_MIN_SAVING,
   uploadTodayAsset,
   type TodayImageMime,
+  type TodayAssetId,
   type TodayImageRef,
 } from '@lody/shared';
 import { createTodayAssetHttpTransport } from '@lody/cloud-api/today-assets';
@@ -300,7 +301,24 @@ export async function uploadTodayImage(
   options: { signal?: AbortSignal; codec?: TodayImageCodec } = {}
 ): Promise<TodayImageRef> {
   const prepared = await prepareTodayImage(file, options.codec);
-  const assetId = createTodayAssetId();
+  return storeTodayImage(env, prepared, { assetId: createTodayAssetId(), signal: options.signal });
+}
+
+export type TodayImageStoreOptions = {
+  /** Chosen by the caller, so a retry stores under the same id (the routes are idempotent per id). */
+  assetId: TodayAssetId;
+  signal?: AbortSignal;
+  /** The fraction of the bytes stored, 0–1: request bytes, encrypted chunks, or at once locally. */
+  onProgress?: (fraction: number) => void;
+};
+
+/** Store a prepared image's bytes and return the ref to write on a node. */
+export async function storeTodayImage(
+  env: TodayImageEnvironment,
+  prepared: PreparedTodayImage,
+  options: TodayImageStoreOptions
+): Promise<TodayImageRef> {
+  const { assetId, onProgress } = options;
   const bytes = new Uint8Array(await prepared.blob.arrayBuffer());
   let ref: TodayImageRef;
   if (env.storage === 'local') {
@@ -314,6 +332,7 @@ export async function uploadTodayImage(
       bytes: bytes.buffer,
     });
     if (!stored.ok) throw new TodayAssetError('unavailable', stored.error);
+    onProgress?.(1);
     ref = {
       assetId,
       transport: 'local',
@@ -333,6 +352,7 @@ export async function uploadTodayImage(
       bytes,
       encrypted: env.encrypted,
       signal: options.signal,
+      ...(onProgress ? { onProgress: (sent: number, total: number) => onProgress(sent / total) } : {}),
     });
     ref = {
       assetId,

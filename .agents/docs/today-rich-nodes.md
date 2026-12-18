@@ -143,6 +143,9 @@ workspace member may read and write (Today is workspace-shared):
   opaque encrypted chunks for encrypted workspaces (4 MB, at most 3 chunks). The
   service never sees keys and makes no thumbnails.
 - Deleting a workspace or account deletes its Today assets.
+- Progress (Web/desktop): a plaintext upload reports request bytes sent through XHR upload
+  events (`fetch` cannot); an encrypted upload reports each stored chunk's plaintext share;
+  a local-only store completes at once.
 
 Size limit and client compression (Web/desktop and Rust daemon; the Node CLI refuses
 instead, §6). TS `planTodayImageUpload` is the reference; Rust mirrors its numbers.
@@ -249,7 +252,15 @@ UniFFI.
   included images as thumbnails with a count, and warns when the chosen machine cannot read a
   local-only image held by another machine, offering to choose that machine; it never uploads.
 - Editing (desktop/Web): paste or drop of image files inserts into an empty current node or
-  new sibling nodes.
+  new sibling nodes. Until stored, each image is a pending upload held by the controller
+  (`editor/today-image-uploads.ts`), never in the page: its row shows the picked file as a
+  preview in the final box with the phase (compressing, uploading NN %, uploaded ✓ briefly),
+  or a failure with Retry (same asset id; the routes are idempotent) and Remove. A paste,
+  drop or pick is written in one undo step once all of its images are stored or failed; a
+  retried image is written alone. The same bytes pasted again in a session reuse the stored
+  asset. While uploads are pending, unload and in-app navigation ask first, and Convert to
+  task on a node with a pending image is refused with a notice. A stored image's toolbar
+  carries a quiet mark of where it is kept (cloud, readable by agents; or one machine).
   Typing ` ``` ` + Enter in an empty node, or a fenced paste, makes a code node; in a
   code node Enter inserts a line and Tab indents. Leaving it (the common pattern of block
   editors: Tiptap `exitOnTripleEnter` / `exitOnArrowDown`, ProseMirror `exitCode` on
