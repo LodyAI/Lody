@@ -489,10 +489,7 @@ fn validate_v3_common(common: &lody_app::CodeCollabV3CommonParams) -> bool {
     {
         return false;
     }
-    if common.cursor.is_some() && common.if_revision.is_some() {
-        return false;
-    }
-    true
+    common.cursor.is_none() || common.if_revision.is_none()
 }
 
 fn validate_v3_query_request(req: &CodeCollabV3QueryRequest) -> bool {

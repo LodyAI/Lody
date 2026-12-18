@@ -73,7 +73,7 @@ fn file_identity_from_meta(meta: &fs::Metadata) -> CodeCollabV3FileIdentity {
     let (mtime_sec, mtime_nsec) = meta
         .modified()
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or((0, 0), |d| {
             (i64::try_from(d.as_secs()).unwrap_or(0), d.subsec_nanos())
         });
