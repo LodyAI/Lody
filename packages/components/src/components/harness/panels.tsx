@@ -4,8 +4,7 @@ import { Button as AuthButton } from '@lody/ui/button';
  * settings shows them as pages. Same components, so what you chose during
  * setup is exactly what you find later.
  *
- * Every panel takes a `scope`: the shared profile, or one device. In device
- * scope a value that differs from the profile is marked and can be reset.
+ * Every panel targets the device selected in the header's device switcher.
  */
 import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
 import { useLayoutEffect, useRef, useMemo, useState, type ReactNode } from 'react';
@@ -71,12 +70,12 @@ import {
 } from './primitives';
 import { useDeviceCapabilities, type HarnessModel } from './device-capabilities';
 import { useHostSettings } from './host-settings';
+import { useActiveDevice } from './machines';
 import {
   useSessionDefaults,
-  type SessionDefaultKey,
   type SessionDefaults,
+  type SessionDefaultsWriteFailure,
   type SessionDefaultsWriteFailureCode,
-  type SessionDefaultsWriteFailureReport,
 } from './session-defaults';
 import { parts } from './parts';
 import { panelStyles as ps } from './panels.styles';
@@ -95,7 +94,6 @@ import {
   storeLocked,
   storeMirrored,
   storeUnreadable,
-  type Scope,
   type CustomProvider,
   type EndpointProtocol,
 } from './store';
@@ -1418,42 +1416,7 @@ function Unsupported() {
   );
 }
 
-/** Marks a real setting this device runs differently from the profile. */
-function DefaultsOverride({
-  defaults,
-  keys,
-}: {
-  defaults: SessionDefaults;
-  keys: SessionDefaultKey[];
-}) {
-  const { t } = useTranslation();
-  const hit = keys.filter((key) => defaults.overridden.has(key));
-  return (
-    <AnimatePresence initial={false}>
-      {hit.length > 0 ? (
-        <motion.span
-          {...stylex.props(parts.override)}
-          initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0, scale: 0.9 }}
-          transition={spring}
-        >
-          {t('harness.defaults.thisDevice', 'This device')}
-          <button
-            type="button"
-            {...stylex.props(parts.overrideReset)}
-            onClick={() => void defaults.reset(hit)}
-            aria-label={t('harness.defaults.resetToProfile', 'Reset to profile')}
-          >
-            {t('harness.defaults.reset', 'Reset')}
-          </button>
-        </motion.span>
-      ) : null}
-    </AnimatePresence>
-  );
-}
-
-/** Why one device did not take a write, in the words the Agent editor already uses. */
+/** Why the selected device did not take a write, in the words the Agent editor already uses. */
 function writeFailureReason(code: SessionDefaultsWriteFailureCode | undefined, t: TFunction) {
   switch (code) {
     case 'conflict':
@@ -1478,61 +1441,28 @@ function writeFailureReason(code: SessionDefaultsWriteFailureCode | undefined, t
   }
 }
 
-/**
- * A write that some machines took and others did not. Which devices missed it and
- * why is the whole message: a device count alone leaves the reader with no machine
- * to look at and nothing to fix.
- */
 function WriteFailureNotice({
   failure,
   onRetry,
 }: {
-  failure: SessionDefaultsWriteFailureReport;
+  failure: SessionDefaultsWriteFailure;
   onRetry: () => void;
 }) {
   const { t } = useTranslation();
-  const count = failure.devices.length;
-  const names = failure.devices.map((entry) => entry.device).join(', ');
-  const title = failure.savedAnywhere
-    ? count === 1
-      ? t('harness.defaults.savePartialOne', 'Saved everywhere except {{device}}.', {
-          device: names,
-        })
-      : t(
-          'harness.defaults.savePartialMany',
-          'Saved everywhere except {{count}} devices: {{devices}}.',
-          { count, devices: names }
-        )
-    : count === 1
-      ? t('harness.defaults.saveFailedOne', 'Could not save this setting on {{device}}.', {
-          device: names,
-        })
-      : t(
-          'harness.defaults.saveFailedMany',
-          'Could not save this setting on {{count}} devices: {{devices}}.',
-          { count, devices: names }
-        );
   return (
     <NoticeBanner
-      tone={failure.savedAnywhere ? 'warning' : 'danger'}
+      tone="danger"
       role="alert"
-      title={title}
+      title={t('harness.defaults.saveFailedOne', 'Could not save this setting on {{device}}.', {
+        device: failure.device,
+      })}
       action={
         <Button size="sm" variant="secondary" onClick={onRetry}>
           {t('common.retry', 'Retry')}
         </Button>
       }
     >
-      {failure.devices.map((entry) => (
-        <div key={entry.machineId}>
-          {count === 1
-            ? writeFailureReason(entry.code, t)
-            : t('harness.defaults.writeFailureOn', '{{device}}: {{reason}}', {
-                device: entry.device,
-                reason: writeFailureReason(entry.code, t),
-              })}
-        </div>
-      ))}
+      {writeFailureReason(failure.code, t)}
     </NoticeBanner>
   );
 }
@@ -1564,12 +1494,12 @@ function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; load
   return null;
 }
 
-export function ModelsPanel({ scope }: { scope: Scope }) {
+export function ModelsPanel() {
   const { t } = useTranslation();
   const { status } = useSorbetState();
   const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
-  const defaults = useSessionDefaults(scope);
+  const defaults = useSessionDefaults();
   const host = useHostSettings();
   const machineName =
     machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
@@ -1665,7 +1595,6 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             'harness.models.mainHint',
             'New conversations start on this model. You can still switch in the composer.'
           )}
-          badge={<DefaultsOverride defaults={defaults} keys={['mainModel']} />}
         >
           <ModelSelect
             label={mainLabel}
@@ -1707,7 +1636,6 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
                   )
                 : t('harness.models.effortNotAdvertised', 'Not advertised by this agent.')
             }
-            badge={<DefaultsOverride defaults={defaults} keys={['effort']} />}
           >
             <Segmented
               label={effortLabel}
@@ -1952,14 +1880,14 @@ function builtinPlugins(t: TFunction) {
 
 /**
  * What a new conversation starts with besides the model: the workspace's MCP
- * servers it attaches by default, and the plugins Lody Agent brings itself.
- * In device scope, switches update that machine's own default list; in profile
- * scope, they update the workspace-wide fallback.
+ * servers attached by default on the selected device, and the plugins Lody
+ * Agent brings itself.
  */
-export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
+export function PluginsPanel() {
   const { t } = useTranslation();
   const { servers, synced } = useWorkspaceMcpCatalog();
-  const deviceMachineId = scope !== 'profile' && scope.device ? (scope.device as MachineId) : null;
+  const { device } = useActiveDevice();
+  const deviceMachineId = device ? (device.id as MachineId) : null;
   const defaults = useScopedMcpDefaults(servers, deviceMachineId);
   const [error, setError] = useState('');
 
@@ -1986,7 +1914,7 @@ export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
           <span {...stylex.props(ps.plugroupHint)}>
             {deviceMachineId
               ? t('harness.plugins.mcpHintDevice', 'Attached to new conversations · {{device}}', {
-                  device: defaults.machine?.name || deviceMachineId,
+                  device: defaults.machine?.name || device?.name || deviceMachineId,
                 })
               : t(
                   'harness.plugins.mcpHintWorkspace',
@@ -2160,12 +2088,12 @@ function AutonomyGlyph({ level, active }: { level: Autonomy; active: boolean }) 
   );
 }
 
-export function PermissionsPanel({ scope }: { scope: Scope }) {
+export function PermissionsPanel() {
   const { t } = useTranslation();
   const { status } = useSorbetState();
   const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
-  const defaults = useSessionDefaults(scope);
+  const defaults = useSessionDefaults();
   const host = useHostSettings();
   const [hostError, setHostError] = useState<string | null>(null);
   const [addingDomain, setAddingDomain] = useState(false);
@@ -2273,7 +2201,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
       ) : null}
       <div {...stylex.props(ps.sub)}>
         <span>{autonomyLabel}</span>
-        <DefaultsOverride defaults={defaults} keys={['autonomy']} />
       </div>
       <div {...stylex.props(ps.auto)} role="radiogroup" aria-label={autonomyLabel}>
         {AUTONOMY.map((level) => {
