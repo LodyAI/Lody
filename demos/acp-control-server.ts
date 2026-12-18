@@ -51,6 +51,20 @@ function matchesPattern(text: string, pattern: string): boolean {
   return text.toLowerCase().includes(trimmed.toLowerCase());
 }
 
+function generateRealisticTitle(payload: TitlePayload, fallbackTitle: string): string {
+  const source = `${payload.currentRequest}\n${payload.promptText}`;
+  // Lody's title prompt typically quotes or embeds the user's first message after a header/colon.
+  const quotedMatch =
+    /(?:User message|First message|Request|Prompt)\s*:\s*([^\n]{8,160})/iu.exec(source) ??
+    /"([^"\n]{10,140})"/u.exec(payload.currentRequest);
+  const candidate = quotedMatch?.[1]?.replace(/\s+/gu, ' ').trim();
+  if (candidate && candidate.length >= 24) {
+    const cleaned = candidate.replace(/[.。!！?？]+$/u, '');
+    return cleaned.length > 88 ? `${cleaned.slice(0, 85).trimEnd()}...` : cleaned;
+  }
+  return fallbackTitle;
+}
+
 export class DemoAcpControlServer {
   private readonly server: Server;
   private readonly agentsById: Map<string, DemoAgentSpec>;
@@ -173,8 +187,11 @@ export class DemoAcpControlServer {
     if (req.method === 'POST' && parsedUrl.pathname === '/title') {
       const payload = await readJsonBody<TitlePayload>(req);
       const agent = this.agentsById.get(payload.agentId);
+      const fallback =
+        agent?.defaultGeneratedTitle ??
+        'Investigate workspace implementation details and verify end-to-end changes across affected modules';
       sendJson(res, 200, {
-        title: agent?.defaultGeneratedTitle ?? 'Demo Session',
+        title: generateRealisticTitle(payload, fallback),
       });
       return;
     }
