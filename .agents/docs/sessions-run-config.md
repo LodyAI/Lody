@@ -135,7 +135,9 @@ this page is the full text of the rules summarised there.
   consumers (skills, queued-item config summaries, share images, and capacity
   auto-retry, which pins its `agentConfigOverride` and durable run config to
   the committed agent without consuming staged switch drafts),
-  resets run-config preferences and permissions to target defaults so higher
+  resets run-config preferences and permissions to target saved defaults
+  (`readAgentStartDefaults` via `resolveSessionAgentSwitchPreferences`, avoiding
+  premature fallback before document hydration) so higher
   source permissions never carry over, omits `agentConfigId` from turn inputs
   when targeting daemons without `sessionAgentSwitch`, surfaces an explicit
   warning banner about prompt cache reset and bounded text replay with quick

@@ -11,7 +11,6 @@ import {
   type SessionConversationConfig,
   type SessionId,
   type SessionMeta,
-  type SessionTurnInputConfig,
 } from '@lody/shared';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
@@ -20,12 +19,13 @@ import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import type { QueuedMessageEditState } from '@/components/sessions/message-queue/queued-message-edit';
 import type { AcpSessionConfigPreferences } from '@/lib/acp-session-config-selection';
-import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import {
+  resolveSessionAgentSwitchPreferences,
   resolveSessionSwitchBaseAgentConfigId,
   resolveTurnInputAgentSwitchFields,
   type ComposerAgentState,
   type SessionAgentTarget,
+  type SessionSwitchConversationConfig,
   type SessionTurnAgentOverride,
   type TurnSendAgentPlan,
 } from '@/lib/session-agent-switch';
@@ -34,12 +34,6 @@ type PendingAgentSwitchState = {
   readonly sessionId: SessionId;
   readonly targetAgentConfigId: AgentConfigId;
   readonly revision: number;
-};
-
-const EMPTY_CONFIG_PREFERENCES: AcpSessionConfigPreferences = {
-  modeId: undefined,
-  modelId: undefined,
-  configOptionValues: undefined,
 };
 
 function toSessionAgentIdentity(config: AgentConfigMeta): SessionAgentIdentity {
@@ -62,10 +56,7 @@ export function useSessionAgentSwitch(args: {
     | undefined;
   inFlightHistoryAgentConfigId?: AgentConfigId;
   hasPendingConfig: boolean;
-  conversationConfig: Pick<
-    SessionTurnInputConfig,
-    'agentConfigId' | 'cliType' | 'agentType' | 'modeId' | 'modelId' | 'configOptionValues'
-  >;
+  conversationConfig: SessionSwitchConversationConfig;
   sessionRuntimeConfig: SessionConversationConfig | null;
   sessionRuntimeAvailableCommands?: AcpCommandSummary[];
   isEmptyConversation: boolean;
@@ -182,49 +173,19 @@ export function useSessionAgentSwitch(args: {
     isSwitchingAgent ||
     isAgentIdentityDifferent({
       base: session,
-      candidate: {
-        agentConfigId: activeAgentConfigId,
-        cliType: activeCliType,
-        agentType: activeAgentType,
-      },
+      candidate: activeTarget,
     });
 
-  const preferences = useMemo<AcpSessionConfigPreferences>(() => {
-    const hasConversationConfig =
-      conversationConfig.agentConfigId !== undefined ||
-      conversationConfig.cliType !== undefined ||
-      conversationConfig.agentType !== undefined ||
-      conversationConfig.modeId !== undefined ||
-      conversationConfig.modelId !== undefined ||
-      conversationConfig.configOptionValues !== undefined;
-    const matchesActive =
-      !isSwitchingAgent &&
-      (!isEmptyConversation || hasConversationConfig) &&
-      !isAgentIdentityDifferent({
-        base: {
-          agentConfigId: activeAgentConfigId,
-          cliType: activeCliType,
-          agentType: activeAgentType,
-        },
-        candidate: conversationConfig,
-      });
-    if (matchesActive) {
-      return {
-        modeId: conversationConfig.modeId,
-        modelId: conversationConfig.modelId,
-        configOptionValues: conversationConfig.configOptionValues,
-      };
-    }
-    return readAgentStartDefaults(activeAgentConfig) ?? EMPTY_CONFIG_PREFERENCES;
-  }, [
-    activeAgentConfig,
-    activeAgentConfigId,
-    activeAgentType,
-    activeCliType,
-    conversationConfig,
-    isEmptyConversation,
-    isSwitchingAgent,
-  ]);
+  const preferences = useMemo<AcpSessionConfigPreferences>(
+    () =>
+      resolveSessionAgentSwitchPreferences({
+        isSwitchingAgent,
+        isEmptyConversation,
+        activeTarget,
+        conversationConfig,
+      }),
+    [activeTarget, conversationConfig, isEmptyConversation, isSwitchingAgent]
+  );
 
   const clearPendingSwitch = useCallback(() => {
     setPendingState((current) => (current?.sessionId === session.id ? null : current));
