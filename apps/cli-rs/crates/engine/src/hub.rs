@@ -177,6 +177,7 @@ pub struct LoroEngineHub {
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
+    pub(crate) flock_sync_cache: crate::flock_sync_cache::FlockSyncCache,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -275,6 +276,10 @@ impl LoroEngineHub {
             Arc::clone(&at_rest_keys) as Arc<dyn loro_repo_engine::AtRestKeyProvider>,
         )
         .map_err(map_v2_err)?;
+        // Keep per-namespace resident room budgets bounded so multi-workspace
+        // daemons stay well within the <100 MB process RSS budget.
+        engine.set_max_idle_loaded_bytes(8 << 20);
+        engine.set_max_loaded_bytes(16 << 20);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
@@ -296,6 +301,7 @@ impl LoroEngineHub {
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
+            flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
         }))
     }
 
@@ -324,6 +330,7 @@ impl LoroEngineHub {
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
+            flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
         })
     }
 

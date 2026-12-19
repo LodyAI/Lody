@@ -568,31 +568,33 @@ impl CloudCoordinator {
         }
     }
 
-    fn decode_deltas(
-        is_flock: bool,
-        snapshot: Option<&[u8]>,
-        items: &[Vec<u8>],
-    ) -> Vec<DataPlaneDelta> {
-        snapshot
-            .into_iter()
-            .chain(items.iter().map(Vec::as_slice))
-            .filter_map(|raw| Self::decode_raw_delta(is_flock, raw))
-            .collect()
-    }
-
-    async fn import_deltas_into_local(
+    async fn import_raw_deltas_and_merge_versions(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
-        deltas: &[DataPlaneDelta],
-    ) -> PortResult<()> {
-        for delta in deltas {
+        entry: &RoomSyncEntry,
+        snapshot: Option<Vec<u8>>,
+        items: Vec<Vec<u8>>,
+    ) -> PortResult<bool> {
+        let mut imported_any = false;
+        let mut have_ver = entry.last_pushed_version.lock().clone();
+        for raw in snapshot.into_iter().chain(items.into_iter()) {
+            let Some(delta) = Self::decode_raw_delta(entry.is_flock, &raw) else {
+                continue;
+            };
+            // Free raw bytes before importing so snapshot buffers do not stack in RAM.
+            drop(raw);
             let sync_port = Arc::clone(&self.ctx.sync_port);
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
-            let delta_owned = delta.clone();
+            let have_req = have_ver.clone();
             let join_res = tokio::task::spawn_blocking(move || {
-                sync_port.import_room_delta(&ws, &room_owned, delta_owned)
+                sync_port.import_room_delta_and_merge_version(
+                    &ws,
+                    &room_owned,
+                    have_req.as_deref(),
+                    delta,
+                )
             })
             .await
             .map_err(|e| {
@@ -601,32 +603,14 @@ impl CloudCoordinator {
                     format!("cloud_bridge.import_delta join failed: {e}"),
                 )
             })?;
-            drop(join_res?);
+            let merged = join_res?;
+            imported_any = true;
+            if let Some(next_ver) = merged {
+                have_ver = Some(next_ver);
+                *entry.last_pushed_version.lock() = have_ver.clone();
+            }
         }
-        Ok(())
-    }
-
-    async fn merge_imported_versions(
-        &self,
-        room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        deltas: &[DataPlaneDelta],
-    ) -> Option<String> {
-        let sync_port = Arc::clone(&self.ctx.sync_port);
-        let room_owned = room.clone();
-        let have_owned = have_version.map(str::to_string);
-        let deltas_owned = deltas.to_vec();
-        tokio::task::spawn_blocking(move || {
-            sync_port.merge_imported_delta_versions(
-                &room_owned,
-                have_owned.as_deref(),
-                &deltas_owned,
-            )
-        })
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .flatten()
+        Ok(imported_any)
     }
 
     fn merge_version_strings(
@@ -1100,18 +1084,15 @@ impl CloudCoordinator {
             boot.snapshot_offset.as_deref(),
             boot.items,
         )?;
-        let deltas = Self::decode_deltas(entry.is_flock, opened_snapshot.as_deref(), &opened_items);
-        if !deltas.is_empty() {
-            self.import_deltas_into_local(workspace_id, room, &deltas)
-                .await?;
-            let have_ver = entry.last_pushed_version.lock().clone();
-            if let Some(merged) = self
-                .merge_imported_versions(room, have_ver.as_deref(), &deltas)
-                .await
-            {
-                *entry.last_pushed_version.lock() = Some(merged);
-            }
-        }
+        let _imported = self
+            .import_raw_deltas_and_merge_versions(
+                workspace_id,
+                room,
+                entry,
+                opened_snapshot,
+                opened_items,
+            )
+            .await?;
         Ok(boot.next_offset)
     }
 
@@ -1129,30 +1110,28 @@ impl CloudCoordinator {
         let mut pending_push_err = None;
         {
             let _guard = entry.lock.lock().await;
-            if let Err(err) = self
-                .push_room_delta_locked(workspace_id, room, entry, link)
-                .await
+            let needs_pre_push =
+                entry.dirty.load(Ordering::SeqCst) || entry.last_pushed_version.lock().is_none();
+            if needs_pre_push
+                && let Err(err) = self
+                    .push_room_delta_locked(workspace_id, room, entry, link)
+                    .await
             {
                 pending_push_err = Some(err);
             }
             let opened_items = self.open_inbound_room_items(workspace_id, room, items)?;
-            let deltas = Self::decode_deltas(entry.is_flock, None, &opened_items);
-            if !deltas.is_empty() {
-                self.import_deltas_into_local(workspace_id, room, &deltas)
-                    .await?;
-                let have_ver = entry.last_pushed_version.lock().clone();
-                if let Some(new_ver) = self
-                    .merge_imported_versions(room, have_ver.as_deref(), &deltas)
-                    .await
-                {
-                    *entry.last_pushed_version.lock() = Some(new_ver);
-                }
-                if let Err(err) = self
+            let imported_any = self
+                .import_raw_deltas_and_merge_versions(workspace_id, room, entry, None, opened_items)
+                .await?;
+            let needs_post_push = imported_any
+                && (entry.dirty.load(Ordering::SeqCst)
+                    || entry.last_pushed_version.lock().is_none());
+            if needs_post_push
+                && let Err(err) = self
                     .push_room_delta_locked(workspace_id, room, entry, link)
                     .await
-                {
-                    pending_push_err = Some(err);
-                }
+            {
+                pending_push_err = Some(err);
             }
         }
         if let Some(err) = pending_push_err {

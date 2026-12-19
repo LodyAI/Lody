@@ -2514,3 +2514,201 @@ fn write_acp_auth_methods_succeeds_for_pending_provider_setup_config() {
     assert_eq!(row["agentType"], json!("claude"));
     assert_eq!(row["authMethods"], methods);
 }
+
+#[test]
+fn flock_incremental_sync_cache_converges_across_local_writes_remote_deltas_and_snapshot_rebootstrap()
+ {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use flock::{ChangeReport, ExportBundle, ExportRecord, Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut seed = Flock::create(FormatConfig::v1(), "peer-seed").unwrap();
+    for i in 0..200 {
+        let sid = format!("session-s{i:03}");
+        let ts = 1_700_000_000_000i64 + i as i64 * 10;
+        seed.put(vec![json!("e"), json!(&sid)], json!(true), Some(ts))
+            .unwrap();
+        seed.put(
+            vec![json!("m"), json!(&sid), json!("title")],
+            json!(format!("Seed {i:03}")),
+            Some(ts),
+        )
+        .unwrap();
+    }
+    let flk2_bytes = seed.export_file_v2_bytes().unwrap();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-inc-cache".to_string());
+    let mid = MachineId("m-inc-cache".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid).unwrap();
+    let meta = DataPlaneRoom::Meta;
+
+    // 1) Bootstrap from FLK2 snapshot: must not echo on subsequent export.
+    let mut have_ver = hub
+        .import_room_delta_and_merge_version(
+            &ws,
+            &meta,
+            None,
+            DataPlaneDelta::FlockBinary {
+                data_base64: STANDARD.encode(&flk2_bytes),
+            },
+        )
+        .unwrap();
+    let post_boot = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .unwrap();
+    assert!(
+        post_boot.payload.is_none(),
+        "post-bootstrap export must not echo imported FLK2 snapshot"
+    );
+    have_ver = post_boot.server_version.or(have_ver);
+
+    // 2) Local put + delete must export ONLY the changed keys (incremental watcher path).
+    let title_val = json!("Local Updated 007");
+    let status_val = json!({ "type": "running" });
+    hub.flock_put_batch(
+        &ws,
+        &meta,
+        &[
+            (&["m", "session-s007", "title"][..], &title_val),
+            (&["m", "session-s007", "status"][..], &status_val),
+        ],
+    )
+    .unwrap();
+    hub.flock_delete_key(&ws, &meta, &["m", "session-s008", "title"])
+        .unwrap();
+
+    let local_delta = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .unwrap();
+    let Some(DataPlaneDelta::FlockJson { bundle }) = local_delta.payload else {
+        panic!("expected incremental FlockJson delta after local writes");
+    };
+    let parsed: ExportBundle = serde_json::from_value(bundle).unwrap();
+    assert_eq!(
+        parsed.entries.len(),
+        3,
+        "incremental export must emit only the 3 modified/deleted keys"
+    );
+    assert_eq!(
+        parsed
+            .entries
+            .get("[\"m\",\"session-s007\",\"title\"]")
+            .and_then(|r| r.d.as_ref()),
+        Some(&json!("Local Updated 007"))
+    );
+    assert_eq!(
+        parsed
+            .entries
+            .get("[\"m\",\"session-s008\",\"title\"]")
+            .map(|r| r.d.is_none()),
+        Some(true)
+    );
+    seed.import_json(parsed).unwrap();
+    have_ver = local_delta.server_version;
+
+    // 3) No-op export right after push must return payload: None.
+    assert!(
+        hub.export_room_delta(&ws, &meta, have_ver.as_deref())
+            .unwrap()
+            .payload
+            .is_none()
+    );
+
+    // 4) Remote FLKD import must not echo on subsequent export.
+    let mut remote_entries = BTreeMap::new();
+    remote_entries.insert(
+        "[\"m\",\"session-s010\",\"title\"]".to_string(),
+        ExportRecord {
+            d: Some(json!("Remote FLKD 010")),
+            c: "1700500000000,0,peer-remote".to_string(),
+            m: None,
+        },
+    );
+    let flkd = ChangeReport::from_export_bundle(ExportBundle {
+        version: 0,
+        entries: remote_entries,
+    })
+    .unwrap()
+    .to_compact_delta()
+    .unwrap();
+    have_ver = hub
+        .import_room_delta_and_merge_version(
+            &ws,
+            &meta,
+            have_ver.as_deref(),
+            DataPlaneDelta::FlockBinary {
+                data_base64: STANDARD.encode(&flkd),
+            },
+        )
+        .unwrap();
+    assert!(
+        hub.export_room_delta(&ws, &meta, have_ver.as_deref())
+            .unwrap()
+            .payload
+            .is_none(),
+        "remote FLKD import must not echo"
+    );
+
+    // 5) 410-style full FLK2 snapshot re-import while watcher is active must detach cleanly,
+    // not echo, and keep subsequent local writes incremental.
+    seed.put(
+        vec![json!("m"), json!("session-s011"), json!("title")],
+        json!("Rebootstrap 011"),
+        Some(1_700_600_000_000),
+    )
+    .unwrap();
+    let reboot_flk2 = seed.export_file_v2_bytes().unwrap();
+    have_ver = hub
+        .import_room_delta_and_merge_version(
+            &ws,
+            &meta,
+            have_ver.as_deref(),
+            DataPlaneDelta::FlockBinary {
+                data_base64: STANDARD.encode(&reboot_flk2),
+            },
+        )
+        .unwrap();
+    assert!(
+        hub.export_room_delta(&ws, &meta, have_ver.as_deref())
+            .unwrap()
+            .payload
+            .is_none(),
+        "re-bootstrapped FLK2 snapshot must not echo"
+    );
+
+    let after_reboot_val = json!("Post-Reboot Local 012");
+    hub.flock_put_batch(
+        &ws,
+        &meta,
+        &[(&["m", "session-s012", "title"][..], &after_reboot_val)],
+    )
+    .unwrap();
+    let post_reboot_delta = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .unwrap();
+    let Some(DataPlaneDelta::FlockJson { bundle }) = post_reboot_delta.payload else {
+        panic!("expected incremental delta after post-reboot local write");
+    };
+    let entries_len = bundle
+        .get("entries")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::len)
+        .unwrap_or(0);
+    assert_eq!(entries_len, 1);
+    assert_eq!(
+        hub.flock_get_value(&ws, &meta, &["m", "session-s011", "title"])
+            .unwrap(),
+        Some(json!("Rebootstrap 011"))
+    );
+}

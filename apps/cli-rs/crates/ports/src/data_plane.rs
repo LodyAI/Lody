@@ -1398,6 +1398,23 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(have_version.map(str::to_string))
     }
 
+    /// Imports one remote delta and merges its version vector into `have_version`
+    /// in a single pass so large snapshots are neither cloned nor decoded twice.
+    fn import_room_delta_and_merge_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        let delta_for_merge = payload.clone();
+        drop(self.import_room_delta(workspace_id, room, payload)?);
+        Ok(self
+            .merge_imported_delta_versions(room, have_version, &[delta_for_merge])
+            .ok()
+            .flatten())
+    }
+
     fn flock_get_value(
         &self,
         _workspace_id: &WorkspaceId,
