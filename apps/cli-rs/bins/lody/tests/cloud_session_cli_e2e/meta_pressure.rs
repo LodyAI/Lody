@@ -169,6 +169,84 @@ fn sample(pid: u32) -> Sample {
     }
 }
 
+fn chat_pressure(data: &Path, pid: u32, scripted: &Path, peak: &mut u64) {
+    let meta = DaemonRunMetadata::read(data).expect("daemon metadata");
+    let request = |payload: Value| {
+        let (code, body) = send_unix_http(
+            Path::new(&meta.control_socket_path),
+            "POST",
+            "/session-control",
+            meta.token.as_deref(),
+            Some(&payload),
+        )
+        .expect("session IPC");
+        assert_eq!(code, 200, "session IPC failed");
+        serde_json::from_str::<Value>(&body).expect("session response")
+    };
+    let sid = "01900000-0000-7000-9000-000000000001";
+    let mut last_cpu = sample(pid).cpu_ms;
+    for turn in 1..=24 {
+        let text = format!(
+            "BENCH-REPLY-{turn:03}-{}",
+            "Hello from synthetic ACP. ".repeat(76)
+        );
+        let response = request(json!({
+            "type": if turn == 1 { "session/create" } else { "session/chat" },
+            "sessionId": sid, "workspaceId": CLOUD_WS_ALPHA,
+            "userTurnId": format!("bench-id-{turn:03}"),
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {"command": scripted, "args": []},
+                "prompt": format!("[SCRIPTED:REPLY:{text}]")
+            }
+        }));
+        assert_ne!(response["success"], false, "turn {turn} rejected");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let history = request(
+                json!({"type":"session/history","workspaceId":CLOUD_WS_ALPHA,"sessionId":sid}),
+            );
+            let frame = history["responses"]
+                .as_array()
+                .and_then(|frames| frames.iter().find(|f| f["items"].is_array()))
+                .unwrap_or(&history);
+            let items = frame["items"].as_array().expect("history items");
+            assert!(
+                !items.iter().any(|m| m["status"] == "failed"),
+                "turn {turn} failed"
+            );
+            let handled = items
+                .iter()
+                .filter(|m| m["role"] == "user" && m["status"] == "handled")
+                .count();
+            let replies = items
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .filter(|m| {
+                    m["items"]
+                        .as_array()
+                        .is_some_and(|blocks| blocks.iter().any(|b| b["text"] == text))
+                })
+                .count();
+            let s = sample(pid);
+            *peak = (*peak).max(s.peak);
+            if handled == turn && replies == 1 {
+                println!(
+                    "CHAT_POINT {}",
+                    json!({"turn":turn,"peak_bytes":*peak,"rss_bytes":s.rss,"cpu_ms":s.cpu_ms,"step_ms":s.cpu_ms-last_cpu})
+                );
+                last_cpu = s.cpu_ms;
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "turn {turn} incomplete: handled={handled}, replies={replies}"
+            );
+            std::thread::park_timeout(Duration::from_millis(80));
+        }
+    }
+}
+
 #[test]
 #[ignore = "opt-in connected daemon CPU/RSS benchmark (see apps/cli-rs/README.md)"]
 fn meta_sync_pressure() {
@@ -176,6 +254,7 @@ fn meta_sync_pressure() {
         sessions,
         updates: changes,
         daemon_bin,
+        scripted_acp_bin,
         enforce,
         max_cpu_ms,
     } = lody_env::MetaPressureEnv::from_process();
@@ -225,7 +304,7 @@ fn meta_sync_pressure() {
     let mut after = None;
     let mut last_cpu = 0;
     let mut quiet_start = Instant::now();
-    let end = loop {
+    let mut end = loop {
         assert!(
             started.elapsed() < Duration::from_secs(180),
             "sync did not settle; peak={peak}, cpu_ms={last_cpu}, first={before:?}, ack={after:?}"
@@ -259,6 +338,35 @@ fn meta_sync_pressure() {
     };
     let start_cpu = before.expect("missing initial stream").cpu_ms;
     let ack = after.unwrap();
+    let synced = end;
+    if let Some(scripted) = scripted_acp_bin {
+        let path = scripted
+            .canonicalize()
+            .expect("invalid BENCH_SCRIPTED_ACP_BIN");
+        chat_pressure(&data, pid, &path, &mut peak);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        quiet_start = Instant::now();
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not settle after chat"
+            );
+            std::thread::park_timeout(Duration::from_millis(50));
+            let s = sample(pid);
+            peak = peak.max(s.peak);
+            if s.cpu_ms != end.cpu_ms {
+                quiet_start = Instant::now();
+            }
+            end = s;
+            if quiet_start.elapsed() >= Duration::from_millis(500) {
+                break;
+            }
+        }
+        println!(
+            "CHAT_RESULT {}",
+            json!({"turns":24,"rss_before":synced.rss,"peak_before":synced.peak,"rss_after":end.rss,"peak_after":peak,"chat_cpu_ms":end.cpu_ms-synced.cpu_ms})
+        );
+    }
     let elapsed = started.elapsed();
     drop(daemon);
     server.abort();
@@ -313,7 +421,7 @@ fn meta_sync_pressure() {
         "startup_cpu_ms": start_cpu,
         "ack_cpu_ms": ack.cpu_ms,
         "total_cpu_ms": end.cpu_ms,
-        "sync_cpu_ms": end.cpu_ms - start_cpu,
+        "sync_cpu_ms": synced.cpu_ms - start_cpu,
         "peak_bytes": peak,
         "settled_bytes": end.rss,
         "elapsed_ms": elapsed.as_millis(),

@@ -815,6 +815,7 @@ pub struct MetaPressureEnv {
     pub sessions: usize,
     pub updates: usize,
     pub daemon_bin: Option<PathBuf>,
+    pub scripted_acp_bin: Option<PathBuf>,
     pub enforce: bool,
     pub max_cpu_ms: Option<u64>,
 }
@@ -844,6 +845,7 @@ impl MetaPressureEnv {
             sessions: sessions as usize,
             updates: updates as usize,
             daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
+            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
             enforce: enforce == 1,
             max_cpu_ms: number("BENCH_MAX_CPU_MS"),
         }

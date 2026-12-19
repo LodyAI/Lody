@@ -177,8 +177,23 @@ macOS samples RSS with `ps` and can miss short peaks. CPU milliseconds are user 
 system time for that PID. Fixture generation and fake-cloud memory are excluded.
 The first stream request separates startup from replay. Settled RSS is a snapshot
 after the acknowledgement and 500 ms without a CPU counter increase. This
-benchmark isolates metadata synchronization. Provider memory, model execution,
-interactive conversations and long-term leaks require separate measurements.
+benchmark isolates metadata synchronization by default.
+
+To follow sync with 24 sequential chat turns, build the scripted ACP adapter and
+set its absolute path before running the command above:
+
+```sh
+cargo build --manifest-path apps/cli-rs/Cargo.toml --locked --release -p lody-scripted-acp
+export BENCH_SCRIPTED_ACP_BIN="$PWD/apps/cli-rs/target/release/lody-scripted-acp"
+```
+
+The test uses one session through daemon IPC, checking each handled user turn
+and its unique assistant reply in history before sending the next prompt.
+`CHAT_POINT` samples the daemon after each reply. `CHAT_RESULT` compares the
+pre-chat and post-chat samples. The total CPU and peak RSS limits include
+chat and history reads, while `sync_cpu_ms` stops before chat. The adapter is
+a separate process. Real providers, streaming output and long-running leaks
+require separate measurements.
 
 ## Running conformance checks
 
