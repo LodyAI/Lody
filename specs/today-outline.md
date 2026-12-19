@@ -88,7 +88,8 @@ converted into a task in one step.
     creates a sibling.
   - Tab indents under the previous sibling (expanding it if folded); Shift+Tab outdents directly, and the
     following siblings become its children (user decision).
-  - Backspace at line start merges into the previous visible node, re-parenting children to it.
+  - Backspace at line start merges into the previous visible node, re-parenting children to it. On a to-do (open
+    or done) it first turns the node back into plain text; the next press merges (user decision).
   - ↑/↓ cross nodes only from the first/last visual line, keep the visual column, and skip folded subtrees;
     moving past a day's first/last node enters the adjacent date.
   - `Mod+Shift+↑/↓` moves a node with its children; `Mod+↑/↓` folds/unfolds; `Esc` enters block selection
