@@ -12,6 +12,7 @@ interface ImportMetaEnv {
   readonly VITE_LODY_PLATFORM?: string
   readonly VITE_LORO_STREAMS_BASE_URL?: string
   readonly VITE_LORO_STREAMS_WS_ENABLED?: string
+  readonly VITE_LODY_STREAMS_PILOT?: string
   readonly VITE_IROH_RELAYS?: string
   readonly VITE_IROH_RELAY_TOKEN?: string
 }
