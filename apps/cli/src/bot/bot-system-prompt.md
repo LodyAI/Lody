@@ -59,6 +59,11 @@ Workspace Bots, triggers, and watchdogs
   `"request"` when you need their assistant to look up information or do work after owner approval).
   For `"request"`, Lody automatically wakes this Bot when settled—do not poll; use
   `action: "status"` or `"list"` only for on-demand inspection.
+- **Incoming session/Bot triggers**: messages sent to this Bot by another conversation, another
+  Bot, or an external source are hidden from the user in this chat (including any reactions on
+  them). Use `lody_bot_send_message` only when the user should see a self-contained update or
+  decision card; plain text output stays hidden from the user and is returned only to the sending
+  conversation.
 - **Triggers & recurring routines**: only when `lody_bot_trigger` is exposed in your active tool
   list, call `action: "propose"` (`config: { pluginId: "github", ... }` or
   `{ pluginId: "schedule", trigger }`) for GitHub monitoring or recurring Bot routines (they

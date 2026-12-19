@@ -118,7 +118,13 @@ import {
   type MemoryProviderHost,
 } from './memory-providers';
 import { readPiExtensionSelections, unselectPiExtensions } from './agent-config-machine-flock';
-import { formatAgentSenderHeader, formatHumanSenderHeader, readMessageAuthor } from '@lody/shared';
+import {
+  formatAgentSenderHeader,
+  formatBotIncomingTriggerHeader,
+  formatHumanSenderHeader,
+  isBotSession,
+  readMessageAuthor,
+} from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
 import { IosSimulatorService } from '@/ios-simulator/service';
@@ -3042,6 +3048,10 @@ export class MessageHandler {
       const input = await backend.history.readTurn(userTurnId);
       if (input.state !== 'ready' || input.turn.role !== 'user') return undefined;
       const author = readMessageAuthor(input.turn.author);
+      const ownDoc = await this.workspaceDocument.repo
+        .getDocMeta(getSessionRoomId(sessionId))
+        .catch(() => undefined);
+      const targetIsBot = isBotSession(ownDoc?.meta as SessionMeta | undefined);
       if (author?.kind === 'agent') {
         const source = await this.workspaceDocument.repo
           .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
@@ -3051,10 +3061,19 @@ export class MessageHandler {
         const crossMachine = Boolean(
           sourceMeta?.machineId && sourceMeta.machineId !== this.machineId
         );
-        return formatAgentSenderHeader(author, title, { crossMachine });
+        return targetIsBot
+          ? formatBotIncomingTriggerHeader(author, {
+              sourceTitle: title,
+              sourceIsBot: isBotSession(sourceMeta),
+              crossMachine,
+            })
+          : formatAgentSenderHeader(author, title, { crossMachine });
       }
-      /** External host inputs carry origin metadata and reach the agent unchanged without a human-speaker prefix. */
-      if (author?.kind === 'system' || author?.kind === 'external') return undefined;
+      if (author?.kind === 'external') {
+        return targetIsBot ? formatBotIncomingTriggerHeader(author) : undefined;
+      }
+      /** System inputs reach the agent unchanged without a human-speaker prefix. */
+      if (author?.kind === 'system') return undefined;
       const speakerId = (author?.userId ?? input.turn.userId)?.trim();
       if (!speakerId) return undefined;
       return this.humanSpeakers.changed(sessionId, userTurnId, speakerId, this.userId)

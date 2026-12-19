@@ -6,14 +6,14 @@
 
 - Read `currentUserId` exclusively from `useWorkspaceLocalAccountId()` (`@/lib/e2ee-account`) across `bot/` views and hooks; never mix parallel user-identity sources.
 - Map `draft_ready` to `running` via `toRequesterVisibleCollabStatus` on every requester-visible surface (`bot-collab-request-card.tsx`, `bot-task-board.tsx`) so requesters never see unpublished review drafts.
-- Gate own-primary-Bot collaboration features (including outgoing request listings and colleague `@`-mention interception) through `isOwnPrimaryBotSession` (`bot-collab-shared.tsx`), requiring the caller's own active `primary` Bot rather than a shared Specialist Bot or another member's Bot.
+- Gate cross-member colleague Primary Bot features (outgoing/incoming request listings, `botMentionScope="all"`, and leading `@Colleague` interception) through `isOwnPrimaryBotSession` (`bot-collab-shared.tsx`), requiring the caller's own active `primary` Bot; ordinary Sessions and non-primary Bot chats use `botMentionScope="direct"` (own Bots + workspace-shared Team Bots only).
 - Keep `BotDetail` (`bot-detail.tsx`) fail-closed when `bot === null` or archived: derive `isOwner`, `canDiscoverBot`, and `canDirectChatBot` as `false`, leave `activeSession` undefined, and render `BotAccessGate` (after catalog and metadata caches finish loading) for missing, revoked, archived, or non-owner colleague Primary Bots.
 - Restrict `BotExternalRef` URIs to `http:` or `https:` (via `new URL(uri)` protocol inspection, as in `isSafeExternalUrl` in `bot-task-board-model.ts`) before rendering clickable links or opening external URLs.
 
 ## Stream routing, presence, and shared primitives
 
 - Route cross-member `bot_collab_request` cards as `assistant`-role turns (`bot_collab_request:<requestId>`) containing `{ type: 'system_notice', name: 'bot_collab_request', meta }` (`bot-collab-request-send.ts`). Keep `bot-stream-model.ts` projecting them as `kind: 'bot_notice'` and `bot-message-stream.tsx` rendering `BotCollabRequestCard`.
-- Hide synthetic daemon wake prompts (watchdog and collaboration-result wakes) using `isHiddenBotWakePrompt` (`bot-stream-model.ts`) rather than ad-hoc string matching.
+- Hide non-human incoming trigger turns (`author.kind` of `'agent'`, `'external'`, or `'system'`) and synthetic daemon wake prompts (watchdog and collaboration-result wakes) from Bot conversation streams, reactions, card superseding, and Bot search using `isHiddenBotUserTurn` (`bot-stream-model.ts`) / `isHumanOrLegacyMessageAuthor` rather than ad-hoc string matching.
 - Read live session execution state from `sessionLiveStatusesAtom` (`@/atoms/presence`) or fresh presence entries (`findFreshSessionPresenceState`); never fall back to persisted `session.status`.
 - Reuse `Tooltip` from `@/ui/armed-overlays` and `writeTextToClipboard` from `@/lib/clipboard` instead of raw browser clipboard calls or un-armed tooltip wrappers.
 

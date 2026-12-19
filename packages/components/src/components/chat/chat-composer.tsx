@@ -741,8 +741,8 @@ export interface ChatComposerProps {
   skillAgent?: SkillMentionAgent;
   /** Dropped from the `@session:` category — a session never references itself. */
   currentSessionId?: string | null;
-  /** Only the user's Primary Bot composer enables `@` mentions for other Bots. */
-  allowBotMentions?: boolean;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
   excludeBotId?: import('@lody/shared').BotId | null;
   promptId?: string;
   promptValue: string;
@@ -895,7 +895,7 @@ export function ChatComposer({
   commandsEnabled = true,
   skillAgent,
   currentSessionId,
-  allowBotMentions = false,
+  botMentionScope = 'none',
   excludeBotId = null,
   promptId,
   promptValue,
@@ -1168,7 +1168,7 @@ export function ChatComposer({
     skillAgent,
     promptValue,
     currentSessionId,
-    allowBotMentions,
+    botMentionScope,
     excludeBotId,
   });
   // Drop stale ranges when the draft identity changes (session swap / remount).
@@ -2050,7 +2050,7 @@ export function ChatComposer({
                   commandsEnabled={commandsEnabled}
                   skillAgent={skillAgent}
                   currentSessionId={currentSessionId}
-                  allowBotMentions={allowBotMentions}
+                  botMentionScope={botMentionScope}
                   excludeBotId={excludeBotId}
                   value={promptValue}
                   {...promptInputProps}
@@ -2249,7 +2249,7 @@ export function ChatComposer({
               commandsEnabled={commandsEnabled}
               skillAgent={skillAgent}
               currentSessionId={currentSessionId}
-              allowBotMentions={allowBotMentions}
+              botMentionScope={botMentionScope}
               excludeBotId={excludeBotId}
               value={promptValue}
               {...promptInputProps}

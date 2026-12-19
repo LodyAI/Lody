@@ -1,4 +1,9 @@
-import type { SessionHistory } from '@lody/shared';
+import {
+  isHumanOrLegacyMessageAuthor,
+  parseBotCollabResultWakePrompt,
+  parseBotWatchdogWakePrompt,
+  type SessionHistory,
+} from '@lody/shared';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
@@ -138,6 +143,19 @@ export const extractSearchBlocksForMessage = (
 ): SessionSearchBlock[] => {
   const blocks: SessionSearchBlock[] = [];
   const rawItems = Array.isArray(message.items) ? message.items : [];
+  if (options?.bot === true && message.role === 'user') {
+    if (!isHumanOrLegacyMessageAuthor(message.author)) {
+      return blocks;
+    }
+    const rawUserText = rawItems
+      .flatMap((entry) =>
+        isRecord(entry) && entry.type === 'text' ? [getString(entry.text) ?? ''] : []
+      )
+      .join('\n');
+    if (parseBotWatchdogWakePrompt(rawUserText) || parseBotCollabResultWakePrompt(rawUserText)) {
+      return blocks;
+    }
+  }
   const hideInternalAssistantText = options?.bot === true && message.role === 'assistant';
   rawItems.forEach((item, itemIndex) => {
     if (!isRecord(item) || typeof item.type !== 'string') {

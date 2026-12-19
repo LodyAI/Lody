@@ -280,23 +280,50 @@ export const listColleaguePrimaryWorkspaceBots = (
 };
 
 /**
- * Lists every active Bot that `currentUserId` can `@` mention from a composer:
- * colleagues' Primary Bots, colleagues' Shared Team Bots, and own Specialist Bots.
+ * Composer scope for `@` Bot mentions:
+ * - `'none'`: Bot mentions disabled.
+ * - `'direct'`: own Bots (Primary + Specialist) and workspace-shared Team Bots
+ *   (no colleagues' private Primary Bots). Used in ordinary Sessions and
+ *   non-primary Bot chats.
+ * - `'all'`: adds colleagues' Primary Bots (for owner Primary Bot chats where
+ *   `lody_bot_request` and direct `@Colleague` routing are available).
+ */
+export type BotMentionScope = 'none' | 'direct' | 'all';
+
+/**
+ * Lists active Bots that `currentUserId` can `@` mention from a composer.
  * Private Specialist Bots belonging to other members are never returned.
  */
 export const listMentionableWorkspaceBots = (
   bots: readonly WorkspaceBot[],
   currentUserId: string | null | undefined,
-  options?: { excludeBotId?: BotId | null }
+  options?: {
+    excludeBotId?: BotId | null;
+    includeOwnPrimary?: boolean;
+    includeColleaguePrimary?: boolean;
+  }
 ): WorkspaceBot[] => {
   if (!currentUserId) return [];
   const excluded = options?.excludeBotId ?? null;
-  const colleaguesPrimary = listColleaguePrimaryWorkspaceBots(bots, currentUserId);
+  const includeOwnPrimary = options?.includeOwnPrimary ?? false;
+  const includeColleaguePrimary = options?.includeColleaguePrimary ?? true;
+  const ownPrimary = includeOwnPrimary ? findPrimaryWorkspaceBot(bots, currentUserId) : null;
+  const colleaguesPrimary = includeColleaguePrimary
+    ? listColleaguePrimaryWorkspaceBots(bots, currentUserId)
+    : [];
   const sharedSpecialists = listSharedSpecialistWorkspaceBots(bots, currentUserId);
   const ownSpecialists = listSpecialistWorkspaceBots(bots, currentUserId);
+  const ordered = includeColleaguePrimary
+    ? [
+        ...colleaguesPrimary,
+        ...(ownPrimary ? [ownPrimary] : []),
+        ...sharedSpecialists,
+        ...ownSpecialists,
+      ]
+    : [...(ownPrimary ? [ownPrimary] : []), ...ownSpecialists, ...sharedSpecialists];
   const seen = new Set<BotId>();
   const out: WorkspaceBot[] = [];
-  for (const bot of [...colleaguesPrimary, ...sharedSpecialists, ...ownSpecialists]) {
+  for (const bot of ordered) {
     if (excluded && bot.id === excluded) continue;
     if (seen.has(bot.id)) continue;
     seen.add(bot.id);

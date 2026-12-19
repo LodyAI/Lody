@@ -138,7 +138,7 @@ import {
   buildBotUserReactionsByTurnId,
   buildBotVirtualRows,
   getTextContentFromMessageItems,
-  isHiddenBotWakePrompt,
+  isHiddenBotUserTurn,
   resolveActiveBotStatus,
   type BotUserReaction,
   type BotVirtualRow,
@@ -1148,7 +1148,7 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
   const rawText = useMemo(() => getTextContentFromMessageItems(message.items), [message.items]);
   const triggerWakeHeader = useMemo(() => parseBotTriggerWakePrompt(rawText), [rawText]);
 
-  if (isHiddenBotWakePrompt(rawText)) return null;
+  if (isHiddenBotUserTurn(message)) return null;
   if (triggerWakeHeader) {
     return <BotTriggerWakeBanner header={triggerWakeHeader} timestampLabel={timestampLabel} />;
   }

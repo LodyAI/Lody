@@ -5,11 +5,14 @@ import {
   buildBotPrSignature,
   extractLinkedSessionIdsFromText,
   findFreshSessionPresenceState,
+  formatExternalMessageAuthorName,
   isBotCardStaleFromChildActivity,
+  isHumanOrLegacyMessageAuthor,
   normalizeBotActionResolutions,
   normalizeBotProactiveCard,
   normalizeBotWorkItemsMap,
   normalizeSessionTurnInputConfig,
+  readMessageAuthor,
   type BotCardKind,
   type BotCollaborationMode,
   type BotDiagnosticsCursorEntry,
@@ -439,17 +442,30 @@ export function buildBotObservabilitySnapshot(args: {
       const cfg = normalizeSessionTurnInputConfig(turn.inputConfig);
       const replyTo = cfg?.replyTo;
       const linked = extractLinkedSessionIdsFromText(text);
+      const author = readMessageAuthor(turn.author);
+      const isTriggerInput = !isHumanOrLegacyMessageAuthor(turn.author);
+      const triggerTitle =
+        author?.kind === 'agent'
+          ? `Incoming trigger from ${author.name}`
+          : author?.kind === 'external'
+            ? `Incoming trigger from ${formatExternalMessageAuthorName(author)}`
+            : 'Incoming system trigger';
       events.push({
         id: `evt:user:${turn.id}`,
         timestampMs: baseTs,
         kind: 'user_turn',
         layer: 'coordinator',
         severity: 'normal',
-        badge: replyTo ? 'REPLY' : 'USER',
-        title: replyTo ? `User replied in thread` : `User sent instruction`,
+        badge: isTriggerInput ? 'TRIGGER' : replyTo ? 'REPLY' : 'USER',
+        title: isTriggerInput
+          ? triggerTitle
+          : replyTo
+            ? `User replied in thread`
+            : `User sent instruction`,
         summary: truncateText(text || '(attachment / structured input)', 140),
         detailPayload: safePrettyJson({
           turnId: turn.id,
+          author: author ?? null,
           replyTo: replyTo ?? null,
           prompt: text,
         }),

@@ -916,8 +916,8 @@ export interface SessionChatInputAreaProps {
   replyTo?: BotReplyRef | null;
   /** Called after an immediate send carrying `replyTo` is accepted. */
   onReplySubmitted?: (submittedReplyTo: BotReplyRef) => void;
-  /** Only the user's own Primary Bot composer exposes `@` mentions for other Bots. */
-  allowBotMentions?: boolean;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
   excludeBotId?: import('@lody/shared').BotId | null;
 }
 
@@ -1042,7 +1042,7 @@ export const SessionChatInputArea = memo(
       replyBanner = null,
       replyTo = null,
       onReplySubmitted,
-      allowBotMentions = false,
+      botMentionScope = 'none',
       excludeBotId = null,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
@@ -3071,7 +3071,7 @@ export const SessionChatInputArea = memo(
       skillAgent,
       promptValue: userInput,
       currentSessionId: session.id,
-      allowBotMentions,
+      botMentionScope,
       excludeBotId,
     });
     expandPromptMentionsRef.current = expandPromptMentions;
@@ -3718,7 +3718,7 @@ export const SessionChatInputArea = memo(
         commandsEnabled={commandsEnabled}
         skillAgent={skillAgent}
         currentSessionId={session.id}
-        allowBotMentions={allowBotMentions}
+        botMentionScope={botMentionScope}
         excludeBotId={excludeBotId}
         promptRef={textareaRef}
         promptValue={submissionPending ? '' : userInput}

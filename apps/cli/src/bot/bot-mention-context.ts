@@ -178,7 +178,17 @@ export async function resolveBotMentionsPromptHeader(args: {
       continue;
     }
 
-    if (!isOwnPrimaryBot) {
+    if (bot.kind === 'primary') {
+      if (!isOwnPrimaryBot) {
+        continue;
+      }
+      const ownerName = resolveUserDisplayName
+        ? await resolveUserDisplayName(bot.ownerUserId).catch(() => undefined)
+        : undefined;
+      const ownerPart = ownerName ? `, owner: "${sanitizeInline(ownerName)}"` : '';
+      lines.push(
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Colleague's Primary Bot (bot name: "${botName}"${ownerPart}). Private conversation is not directly accessible. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` delivers a notice without starting their assistant; \`"request"\` runs only after the owner allows it).`
+      );
       continue;
     }
 
@@ -186,25 +196,27 @@ export async function resolveBotMentionsPromptHeader(args: {
       ? await resolveUserDisplayName(bot.ownerUserId).catch(() => undefined)
       : undefined;
     const ownerPart = ownerName ? `, owner: "${sanitizeInline(ownerName)}"` : '';
-
-    if (bot.kind === 'primary') {
-      lines.push(
-        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Colleague's Primary Bot (bot name: "${botName}"${ownerPart}). Private conversation is not directly accessible. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` delivers a notice without starting their assistant; \`"request"\` runs only after the owner allows it).`
-      );
-      continue;
-    }
-
     const memberSession = findBotMemberChatSession(
       await getSessionMetas(),
       bot,
       normalizedRequester
     );
-    const memberSessionPart = memberSession
-      ? `; or \`lody_session_chat\` with \`sessionId: "${memberSession.id}"\``
-      : '';
-    lines.push(
-      `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` or \`"request"\`)${memberSessionPart}.`
-    );
+    if (isOwnPrimaryBot) {
+      const memberSessionPart = memberSession
+        ? `; or \`lody_session_chat\` with \`sessionId: "${memberSession.id}"\``
+        : '';
+      lines.push(
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` or \`"request"\`)${memberSessionPart}.`
+      );
+    } else if (memberSession) {
+      lines.push(
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart} (sessionId: "${memberSession.id}"). Reach via \`lody_session_chat\` with \`sessionId: "${memberSession.id}"\`.`
+      );
+    } else {
+      lines.push(
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. No direct conversation exists yet; the user can open this Team Bot once to start one, or message it from their Primary Bot.`
+      );
+    }
   }
 
   if (lines.length === 0) return undefined;

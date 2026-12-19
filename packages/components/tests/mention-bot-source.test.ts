@@ -146,4 +146,38 @@ describe('Bot mention source and direct colleague request routing', () => {
     expect(findLeadingColleagueBotMention('ping @Alice later', itemsForBob)).toBeNull();
     expect(findLeadingColleagueBotMention('@Release-Bot check build', itemsForBob)).toBeNull();
   });
+
+  it('offers own Primary Bot, own Specialist Bots, and shared Team Bots under direct scope without colleague Primary Bots', () => {
+    const directForBob = buildBotMentionItems(allBots, 'user-bob-1', memberNames, {
+      scope: 'direct',
+    });
+    expect(directForBob.map((item) => item.value)).toEqual([bobPrimary.id, aliceShared.id]);
+    expect(directForBob[0]).toMatchObject({
+      slug: 'Beacon',
+      label: 'Beacon',
+      isColleaguePrimary: false,
+      isSharedSpecialist: false,
+    });
+    expect(directForBob[1]).toMatchObject({
+      slug: 'Release-Bot',
+      label: 'Release Bot',
+      isColleaguePrimary: false,
+      isSharedSpecialist: true,
+    });
+
+    const directForAlice = buildBotMentionItems(allBots, 'user-alice-1', memberNames, {
+      scope: 'direct',
+    });
+    expect(directForAlice.map((item) => item.value)).toEqual([
+      alicePrimary.id,
+      alicePrivate.id,
+      aliceShared.id,
+    ]);
+
+    const expanded = expand('@Beacon remember this decision', directForBob);
+    expect(expanded.text).toBe(`[Bot: Beacon (botId: ${bobPrimary.id})] remember this decision`);
+    expect(expanded.spans).toEqual([
+      expect.objectContaining({ kind: 'bot', label: 'Beacon', target: bobPrimary.id }),
+    ]);
+  });
 });

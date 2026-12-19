@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import {
+  buildAgentMessageAuthor,
+  buildExternalMessageAuthor,
+  formatBotIncomingTriggerHeader,
+} from '../src/message-author';
 
 import { AGENT_ROLE_VERSION, type AgentRole } from '../src/agent-role';
 import type {
@@ -902,6 +907,41 @@ describe('WorkspaceBot first-class catalog rows', () => {
         (b) => b.id
       )
     ).toEqual([bobPrimary.id, alicePrivate.id]);
+    expect(
+      listMentionableWorkspaceBots(allBots, 'alice', {
+        includeOwnPrimary: true,
+        includeColleaguePrimary: false,
+      }).map((b) => b.id)
+    ).toEqual([alicePrimary.id, alicePrivate.id, aliceShared.id]);
+    expect(
+      listMentionableWorkspaceBots(allBots, 'bob', {
+        includeOwnPrimary: true,
+        includeColleaguePrimary: false,
+      }).map((b) => b.id)
+    ).toEqual([bobPrimary.id, aliceShared.id]);
+
+    const agentHeader = formatBotIncomingTriggerHeader(
+      buildAgentMessageAuthor({ sessionId: 'sess-neo', turnId: 'turn-1', name: 'Neo' }),
+      { sourceTitle: 'Swarm check', sourceIsBot: false }
+    );
+    expect(agentHeader).toContain(
+      'Incoming trigger from another conversation (hidden from the user'
+    );
+    expect(agentHeader).toContain('Source Session: "Swarm check" (sess-neo), Neo');
+    expect(agentHeader).toContain('lody_bot_send_message');
+
+    const botTriggerHeader = formatBotIncomingTriggerHeader(
+      buildAgentMessageAuthor({ sessionId: 'sess-bot', turnId: 'turn-2', name: 'Release Bot' }),
+      { sourceTitle: 'Release Bot', sourceIsBot: true }
+    );
+    expect(botTriggerHeader).toContain('Incoming trigger from another Bot (hidden from the user');
+    expect(botTriggerHeader).toContain('Source Bot: "Release Bot" (sess-bot), Release Bot');
+
+    const externalTriggerHeader = formatBotIncomingTriggerHeader(
+      buildExternalMessageAuthor({ source: 'webhook', label: 'Alert Hook' })
+    );
+    expect(externalTriggerHeader).toContain('Incoming trigger from an external source');
+    expect(externalTriggerHeader).toContain('Source: Alert Hook');
 
     const reqPending = {
       v: 1,

@@ -1,4 +1,5 @@
 import {
+  isHumanOrLegacyMessageAuthor,
   parseBotCollabResultWakePrompt,
   parseBotTriggerWakePrompt,
   parseBotWatchdogWakePrompt,
@@ -31,6 +32,20 @@ export const getTextContentFromMessageItems = (items: readonly MessageContent[])
 
 export const isHiddenBotWakePrompt = (text: string): boolean =>
   Boolean(parseBotWatchdogWakePrompt(text)) || Boolean(parseBotCollabResultWakePrompt(text));
+
+/**
+ * True when a `role: 'user'` turn in a Bot conversation was NOT written by a
+ * human in this chat (another Session, another Bot, an external/system host, or
+ * a synthetic watchdog/collab wake). These turns act as internal triggers and
+ * stay hidden from the user's Bot chat stream.
+ */
+export const isHiddenBotUserTurn = (
+  message: Pick<SessionHistoryParsed, 'role' | 'author' | 'items'>
+): boolean => {
+  if (message.role !== 'user') return false;
+  if (!isHumanOrLegacyMessageAuthor(message.author)) return true;
+  return isHiddenBotWakePrompt(getTextContentFromMessageItems(message.items));
+};
 
 /** Pure `operation_progress` rows for Bot conversations (excludes completion receipts). */
 export function getBotOperationProgressGroup(
@@ -82,9 +97,9 @@ export function buildBotUserReactionsByTurnId(
     const msg = item.message;
     if (msg.role === 'user') {
       const userText = getTextContentFromMessageItems(msg.items);
-      const isSyntheticWake =
-        Boolean(parseBotTriggerWakePrompt(userText)) || isHiddenBotWakePrompt(userText);
-      activeUserTurnId = isSyntheticWake ? null : msg.id;
+      const isNonHumanOrSynthetic =
+        isHiddenBotUserTurn(msg) || Boolean(parseBotTriggerWakePrompt(userText));
+      activeUserTurnId = isNonHumanOrSynthetic ? null : msg.id;
       continue;
     }
     if (msg.role === 'assistant') {
@@ -372,8 +387,7 @@ export function buildBotVirtualRows({
     const messageIndex = item.turnIndex;
     const msg = item.message;
     if (msg.role === 'user') {
-      const userText = getTextContentFromMessageItems(msg.items);
-      if (isHiddenBotWakePrompt(userText)) {
+      if (isHiddenBotUserTurn(msg)) {
         continue;
       }
       rows.push({

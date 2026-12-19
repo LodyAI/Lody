@@ -954,8 +954,8 @@ export interface CombinedMentionTextareaProps
   /** Draft attachments offered as inline `@` mentions when inline-attachments is active. */
   attachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   pinAttachmentsOnRoot?: boolean;
-  /** Only the user's own Primary Bot composer exposes `@` Bot mentions. */
-  allowBotMentions?: boolean;
+  /** Controls which Bots appear in `@` mentions: `'direct'` (own + shared Team Bots) or `'all'` (also colleague Primary Bots). */
+  botMentionScope?: import('@lody/shared').BotMentionScope;
   excludeBotId?: import('@lody/shared').BotId | null;
   /** Desktop Composer Slash Command Hub controller. When present, owns `/` and `、` triggers on desktop. */
   slashHub?: SlashHubController;
@@ -999,7 +999,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       mentionActionsRef,
       attachmentMentionItems,
       pinAttachmentsOnRoot = true,
-      allowBotMentions = false,
+      botMentionScope = 'none',
       excludeBotId = null,
       slashHub,
       className,
@@ -1100,7 +1100,7 @@ export const CombinedMentionTextarea = React.forwardRef<
     const agentRoleItems = useAgentRoleMentionItems(
       (skillAgent?.machineId as MachineId | undefined) ?? null
     );
-    const botItems = useBotMentionItems({ enabled: allowBotMentions, excludeBotId });
+    const botItems = useBotMentionItems({ scope: botMentionScope, excludeBotId });
     // A committed range carries only the Role id, so the caller's chip resolver
     // cannot reach the Role's emoji on its own. The composer already owns the
     // mentionable list, so it upgrades the glyph on the way through.

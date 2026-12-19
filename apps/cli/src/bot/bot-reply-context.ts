@@ -7,6 +7,7 @@ import {
   formatBotAnchorId,
   formatBotReplyContextBlock,
   isBotCardStaleFromChildActivity,
+  isHumanOrLegacyMessageAuthor,
   matchUserMessageToOpenBotCards,
   normalizeBotActionResolutions,
   normalizeBotProactiveCard,
@@ -221,7 +222,7 @@ async function resolveImplicitRelatedCardHeader(args: {
       lastAssistantTurnId = prior.id;
       break;
     }
-    if (prior?.role === 'user') {
+    if (prior?.role === 'user' && isHumanOrLegacyMessageAuthor(prior.author)) {
       break;
     }
   }
@@ -298,7 +299,11 @@ async function resolveImplicitRelatedCardHeader(args: {
           taskTitles,
         });
       }
-    } else if (turn.role === 'user' && openCards.length > 0) {
+    } else if (
+      turn.role === 'user' &&
+      openCards.length > 0 &&
+      isHumanOrLegacyMessageAuthor(turn.author)
+    ) {
       const earlierConfig = normalizeSessionTurnInputConfig(turn.inputConfig);
       const earlierReply = earlierConfig?.replyTo;
       const earlierMatched = new Set(
@@ -371,6 +376,7 @@ export async function resolveBotPromptReplyHeader(args: {
 }): Promise<string | undefined> {
   const inputRead = await args.history.readTurn(args.userTurnId);
   if (inputRead.state !== 'ready' || inputRead.turn.role !== 'user') return undefined;
+  if (!isHumanOrLegacyMessageAuthor(inputRead.turn.author)) return undefined;
   const config = normalizeSessionTurnInputConfig(inputRead.turn.inputConfig);
   const replyTo = config?.replyTo;
   if (!replyTo) {

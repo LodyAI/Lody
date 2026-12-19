@@ -8848,6 +8848,7 @@ export const SessionChatInterface = memo(
                             }
                             ref={inputAreaRef}
                             session={session}
+                            botMentionScope="direct"
                             queueEdit={queuedEditComposer}
                             onQueueEditCancel={handleQueuedEditCancel}
                             agentRoleSelectionScope={

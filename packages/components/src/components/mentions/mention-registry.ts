@@ -725,7 +725,13 @@ export function buildBotCandidates(
       hint,
       detail: {
         title: item.label,
-        meta: [item.isColleaguePrimary ? labels.requiresApproval : labels.directChatAvailable],
+        meta: [
+          item.isColleaguePrimary
+            ? labels.requiresApproval
+            : item.isSharedSpecialist
+              ? labels.directChatAvailable
+              : labels.myBotHint,
+        ],
         ...(item.bot.description ? { description: item.bot.description } : {}),
         ...(rows.length > 0 ? { rows } : {}),
       },

@@ -6,10 +6,14 @@ import {
   extractLinkedSessionIdsFromText,
   formatBotAnchorId,
   isBotCardStaleFromChildActivity,
+  isHumanOrLegacyMessageAuthor,
   matchUserMessageToOpenBotCards,
   normalizeBotActionResolutions,
   normalizeBotProactiveCard,
   normalizeSessionTurnInputConfig,
+  parseBotCollabResultWakePrompt,
+  parseBotTriggerWakePrompt,
+  parseBotWatchdogWakePrompt,
   type ChildSessionActivityCursorSnapshot,
   type BotActionResolution,
   type BotActionSpec,
@@ -537,6 +541,9 @@ export function buildSupersededBotCardKeys(args: {
     }
 
     if (msg.role === 'user' && openCards.length > 0) {
+      if (!isHumanOrLegacyMessageAuthor(msg.author)) {
+        continue;
+      }
       const textParts: string[] = [];
       for (const part of msg.items) {
         if (part.type === 'text' && part.text.trim()) {
@@ -545,6 +552,13 @@ export function buildSupersededBotCardKeys(args: {
       }
       const config = normalizeSessionTurnInputConfig(msg.inputConfig);
       const userText = textParts.join('\n\n') || config?.prompt?.trim() || '';
+      if (
+        parseBotWatchdogWakePrompt(userText) ||
+        parseBotCollabResultWakePrompt(userText) ||
+        parseBotTriggerWakePrompt(userText)
+      ) {
+        continue;
+      }
       const replyTo = config?.replyTo;
       const markedOpenCards = openCards.map((c) => ({
         ...c,

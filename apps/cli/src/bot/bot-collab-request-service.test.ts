@@ -635,15 +635,19 @@ describe('BotCollabRequestService', () => {
       bot: { version: 1, botId: aliceSharedSpecialist.id, memberUserId: 'bob' },
     };
 
-    const expandedText = `Ask [Bot: Alice (botId: ${alicePrimaryBotId})], then [Bot: Release Bot (botId: ${bobSpecialistBot.id})] and [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})], ignoring [Bot: Secret (botId: ${alicePrivateSpecialist.id})]`;
-    const resolveMentions = (sessionId: SessionId, text = expandedText) =>
+    const expandedText = `Ask [Bot: Alice (botId: ${alicePrimaryBotId})], then [Bot: Bob Bot (botId: ${bobPrimaryBotId})], [Bot: Release Bot (botId: ${bobSpecialistBot.id})] and [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})], ignoring [Bot: Secret (botId: ${alicePrivateSpecialist.id})]`;
+    const resolveMentions = (
+      sessionId: SessionId,
+      text = expandedText,
+      metas: readonly SessionMeta[] = [bobMemberTriageSession]
+    ) =>
       resolveBotMentionsPromptHeader({
         repo: fixture.manager.repo,
         workspaceId,
         sessionId,
         requesterUserId: 'bob',
         inputBlocks: [{ type: 'text', text }],
-        listSessionMetas: async () => [bobMemberTriageSession],
+        listSessionMetas: async () => metas,
         resolveUserDisplayName: async (uid) => (uid === 'alice' ? 'Alice A' : undefined),
       });
 
@@ -659,10 +663,21 @@ describe('BotCollabRequestService', () => {
     expect(header).not.toContain('Secret Bot');
 
     const ordinaryHeader = await resolveMentions(bobChatSessionId);
+    expect(ordinaryHeader).toContain(`sessionId: "${bobPrimarySessionId}"`);
     expect(ordinaryHeader).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
+    expect(ordinaryHeader).toContain(`sessionId: "${bobMemberTriageSession.id}"`);
     expect(ordinaryHeader).not.toContain(alicePrimaryBotId);
-    expect(ordinaryHeader).not.toContain(aliceSharedSpecialist.id);
+    expect(ordinaryHeader).not.toContain(alicePrivateSpecialist.id);
     expect(ordinaryHeader).not.toContain('lody_bot_request');
+
+    const ordinaryWithoutMemberSession = await resolveMentions(
+      bobChatSessionId,
+      `Check [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})]`,
+      []
+    );
+    expect(ordinaryWithoutMemberSession).toContain(aliceSharedSpecialist.id);
+    expect(ordinaryWithoutMemberSession).toContain('No direct conversation exists yet');
+    expect(ordinaryWithoutMemberSession).not.toContain(aliceSharedSpecialist.activeSessionId);
 
     expect(
       await resolveMentions(triggerSessionId, `[Bot: Alice (botId: ${alicePrimaryBotId})] hi`)

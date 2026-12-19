@@ -1085,7 +1085,7 @@ export const BotChatSurface = memo(
                 <SessionChatInputArea
                   ref={inputAreaRef}
                   session={session}
-                  allowBotMentions={isOwnPrimaryBot}
+                  botMentionScope={isOwnPrimaryBot ? 'all' : 'direct'}
                   excludeBotId={bot?.id ?? null}
                   isVisible={isVisible}
                   sessionLocalProjectRootPath={null}

@@ -6653,7 +6653,7 @@ export function buildSessionToolServer(
         'To read or address a conversation, pass its URI, @mention token, bare session ID, or unique ID prefix; explicit workspaces must match this tool context, and child conversations require the child reference directly.',
         'Paginate with nextCursor when you need older turns.',
         'Agent Role mentions use [Agent Role: <name> (agentRoleId: <id>)], plus agentRoleMachineId when a target was chosen; pass the Role id, @mention, unique name, or ID prefix directly to lody_session_create without probing lody_catalog first—single-machine Roles resolve automatically, and multi-machine Roles return candidate machines if agentRoleMachineId is required.',
-        'Bot mentions use [Bot: <name> (botId: <id>)]; for a colleague Bot, use lody_bot_request with that botId instead of opening their private chat.',
+        'Bot mentions use [Bot: <name> (botId: <id>)] with resolved targets in <bot_mentions>; use lody_session_chat with the listed sessionId for your own or shared Team Bots, and lody_bot_request (when available) for a colleague Bot instead of opening their private chat.',
         'Today outline links use lody://today/<encodedUserId>/<YYYY-MM-DD>?workspace=<workspaceId>[&focus=<encodedTreeId>]; read Today notes with lody_today and edit them with lody_today_edit.',
         LODY_HELP_INSTRUCTIONS,
         SESSION_COLLABORATION_GUIDANCE,

@@ -1,7 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import type { MessageContent, SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
+import {
+  buildAgentMessageAuthor,
+  buildExternalMessageAuthor,
+  buildHumanMessageAuthor,
+  type MessageContent,
+  type SessionHistory,
+  type SessionHistoryParsed,
+  type SessionId,
+} from '@lody/shared';
 import type { ChatStreamItem } from '../src/components/ai-gui/view';
-import { formatBotBubbleKey } from '../src/components/bot/bot-action-engine';
+import {
+  buildSupersededBotCardKeys,
+  formatBotBubbleKey,
+} from '../src/components/bot/bot-action-engine';
 import { toggleBotReadGroupExpanded } from '../src/components/bot/bot-read-bubbles';
 import {
   buildBotUserReactionsByTurnId,
@@ -608,5 +619,107 @@ describe('bot-stream-model', () => {
       'user-reply-root-user',
     ]);
     expect(projectedUserRoot[1]?.items).toHaveLength(2);
+  });
+
+  it('hides incoming agent and external trigger turns from Bot stream, reactions, card superseding, and Bot search while keeping human turns and Bot bubbles', () => {
+    const humanTurn = makeMessage('u-human-1', 'user', [text('帮我看下发布状态')], true, {
+      author: buildHumanMessageAuthor('user-1', 'Leon'),
+    });
+    const botCardTurn = makeMessage(
+      'a-card-1',
+      'assistant',
+      [
+        makeBubble('card-1', '要现在发布吗？', {
+          card: {
+            kind: 'decision',
+            title: '确认发布',
+            actions: [
+              {
+                id: 'go',
+                label: '现在发布',
+                tone: 'primary',
+                intent: { kind: 'bot_prompt', prompt: '现在发布' },
+              },
+            ],
+          },
+        }),
+      ],
+      true,
+      { userTurnId: 'u-human-1' }
+    );
+    const agentTriggerTurn = makeMessage(
+      'u-agent-1',
+      'user',
+      [text('【反馈核查结论】现在发布前需要关注行内公式开关')],
+      true,
+      {
+        author: buildAgentMessageAuthor({
+          sessionId: 'sess-neo',
+          turnId: 'neo-t1',
+          name: 'Neo',
+        }),
+      }
+    );
+    const externalTriggerTurn = makeMessage(
+      'u-external-1',
+      'user',
+      [text('External webhook payload')],
+      true,
+      {
+        author: buildExternalMessageAuthor({ source: 'webhook', label: 'Hook' }),
+      }
+    );
+    const botSummaryTurn = makeMessage(
+      'a-summary-1',
+      'assistant',
+      [
+        text('Plain text returned only to Neo'),
+        makeBubble('summary-1', '刚收到 Neo 转来的核查结论。'),
+      ],
+      true,
+      { userTurnId: 'u-agent-1' }
+    );
+
+    const stream: ChatStreamItem[] = [
+      wrap(humanTurn),
+      wrap(botCardTurn),
+      wrap(agentTriggerTurn),
+      makeProgress('sys-prog-agent', 'op-agent', 'child-from-agent'),
+      wrap(botSummaryTurn),
+      wrap(externalTriggerTurn),
+    ];
+
+    const rows = buildBotVirtualRows({ items: stream });
+    expect(rows.map((r) => r.key)).toEqual([
+      'u-human-1',
+      'assistant:a-card-1:bubble:card-1',
+      'assistant:a-card-1:card:card-1',
+      'sys-prog-agent',
+      'assistant:a-summary-1:bubble:summary-1',
+    ]);
+
+    // Dispatch triggered by a hidden agent turn must not attach a salute onto the prior human message.
+    const reactions = buildBotUserReactionsByTurnId(stream);
+    expect(reactions.has('u-human-1')).toBe(false);
+    expect(reactions.has('u-agent-1')).toBe(false);
+
+    // Hidden agent/external trigger turns must not supersede an open human decision card.
+    const superseded = buildSupersededBotCardKeys({ items: stream });
+    expect(superseded.has(formatBotBubbleKey('a-card-1', 'card-1'))).toBe(false);
+
+    // Bot chat search must index human text and Bot bubbles, not hidden agent/external trigger text.
+    const searchBlocks = extractSessionSearchBlocks(
+      [
+        humanTurn,
+        botCardTurn,
+        agentTriggerTurn,
+        externalTriggerTurn,
+        botSummaryTurn,
+      ] as unknown as SessionHistory[],
+      { bot: true }
+    );
+    expect(searchBlocks.map((b) => b.messageId)).toEqual(['u-human-1', 'a-card-1', 'a-summary-1']);
+    expect(searchBlocks.some((b) => b.text.includes('反馈核查结论'))).toBe(false);
+    expect(searchBlocks.some((b) => b.text.includes('External webhook payload'))).toBe(false);
   });
 });

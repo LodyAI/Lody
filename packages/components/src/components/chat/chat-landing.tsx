@@ -5351,7 +5351,9 @@ function WorkspaceChatLanding({
     const handleSlashRoleSelect = (roleItem: SlashHubRoleItem) => {
       if (!roleItem.selectable) return undefined;
       const { role, machineId } = roleItem;
-      const isCrossMachine = Boolean(desktopSelectedMachineId && machineId !== desktopSelectedMachineId);
+      const isCrossMachine = Boolean(
+        desktopSelectedMachineId && machineId !== desktopSelectedMachineId
+      );
       if (isCrossMachine) {
         const hadLocalProject =
           (contextType === 'local' && selectedLocalProject != null) ||
@@ -5920,6 +5922,7 @@ function WorkspaceChatLanding({
     source: mentionSource,
     skillAgent,
     promptValue: prompt,
+    botMentionScope: 'direct',
   });
   const promptPlaceholder = t(
     getChatComposerPromptPlaceholderKey({ mentionSource, availableCommands, skillAgent })
@@ -8234,6 +8237,7 @@ function WorkspaceChatLanding({
                   autoResize
                   xstyle={landingStyles.minHeightZero}
                   mentionSource={mentionSource}
+                  botMentionScope="direct"
                   availableCommands={availableCommands}
                   skillAgent={skillAgent}
                   promptId={embeddedSurface?.promptId ?? MOBILE_NEW_CHAT_PROMPT_ID}
@@ -8842,6 +8846,7 @@ function WorkspaceChatLanding({
             layout={isEmbedded ? 'dialog' : 'page'}
             promptId={embeddedSurface?.promptId}
             navRootRef={keyboardNavRef}
+            botMentionScope="direct"
             mentionSource={mentionSource}
             availableCommands={availableCommands}
             skillAgent={skillAgent}

@@ -2,6 +2,7 @@ import * as React from 'react';
 import {
   listMentionableWorkspaceBots,
   type BotId,
+  type BotMentionScope,
   type TextRewrite,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -63,9 +64,15 @@ export const buildBotMentionItems = (
   bots: readonly WorkspaceBot[],
   currentUserId: string | null | undefined,
   memberNameByUserId?: ReadonlyMap<string, string>,
-  options?: { excludeBotId?: BotId | null }
+  options?: { excludeBotId?: BotId | null; scope?: BotMentionScope }
 ): BotMentionItem[] => {
-  const mentionable = listMentionableWorkspaceBots(bots, currentUserId, options);
+  const scope = options?.scope ?? 'all';
+  if (scope === 'none') return [];
+  const mentionable = listMentionableWorkspaceBots(bots, currentUserId, {
+    excludeBotId: options?.excludeBotId,
+    includeOwnPrimary: scope === 'direct',
+    includeColleaguePrimary: scope === 'all',
+  });
   const usedSlugs = new Set<string>();
   const items: BotMentionItem[] = [];
 
@@ -118,21 +125,24 @@ export function useBotMentionItems(
     | null
     | {
         readonly enabled?: boolean;
+        readonly scope?: BotMentionScope;
         readonly excludeBotId?: BotId | null;
       }
 ): BotMentionItem[] {
   const { allBots } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
-  const enabled =
-    typeof options === 'object' && options !== null ? (options.enabled ?? true) : true;
+  const scope: BotMentionScope =
+    typeof options === 'object' && options !== null
+      ? (options.scope ?? (options.enabled === false ? 'none' : 'all'))
+      : 'all';
   const excludeBotId =
     typeof options === 'object' && options !== null
       ? (options.excludeBotId ?? null)
       : (options ?? null);
 
   return React.useMemo(() => {
-    if (!enabled) return EMPTY_BOT_MENTION_ITEMS;
+    if (scope === 'none') return EMPTY_BOT_MENTION_ITEMS;
     const memberNameByUserId = new Map<string, string>();
     for (const member of members) {
       const display = resolveWorkspaceMemberDisplayName([member], member.userId);
@@ -140,8 +150,11 @@ export function useBotMentionItems(
         memberNameByUserId.set(member.userId, display);
       }
     }
-    return buildBotMentionItems(allBots, currentUserId, memberNameByUserId, { excludeBotId });
-  }, [allBots, currentUserId, enabled, excludeBotId, members]);
+    return buildBotMentionItems(allBots, currentUserId, memberNameByUserId, {
+      excludeBotId,
+      scope,
+    });
+  }, [allBots, currentUserId, excludeBotId, members, scope]);
 }
 
 export const buildBotMentionPrompt = (bot: { id: BotId; name: string }, label: string): string => {
