@@ -6361,6 +6361,7 @@
   "settings.memory.scope.global": "Глобально",
   "settings.memory.emptyState.title": "Память ещё не добавлена",
   "settings.memory.emptyState.description": "Добавьте провайдера памяти, чтобы агенты на этой машине сохраняли контекст между диалогами.",
+  "settings.memory.remoteLocalOnlyHint": "{{providers}} можно просматривать и настраивать только локально на этой машине. Уже подключённые на ней агенты продолжают работать в обычном режиме.",
   "settings.memory.supportedProviders": "Поддерживаемые провайдеры памяти",
   "settings.memory.connectedAgents": "Подключённые агенты",
   "settings.memory.connectedAgentsCount": "Подключено агентов: {{count}}",

@@ -6357,6 +6357,7 @@
   "settings.memory.scope.global": "Global",
   "settings.memory.emptyState.title": "Aún no hay memorias agregadas",
   "settings.memory.emptyState.description": "Agrega un proveedor de memoria para compartir contexto persistente entre conversaciones en esta máquina.",
+  "settings.memory.remoteLocalOnlyHint": "{{providers}} solo puede consultarse y gestionarse de forma local en esa máquina. Los agentes ya conectados en esa máquina siguen funcionando con normalidad.",
   "settings.memory.supportedProviders": "Proveedores de memoria compatibles",
   "settings.memory.connectedAgents": "Agentes conectados",
   "settings.memory.connectedAgentsCount": "Agentes conectados: {{count}}",

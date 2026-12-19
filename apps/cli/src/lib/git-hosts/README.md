@@ -6,14 +6,16 @@ lives in [git-hosts architecture](../../../../../.agents/docs/git-hosts.md).
 ## Module Index
 
 - `gitlab-protocol.ts` — Pure, zero-I/O GitLab protocol mappers: MR status,
-  pipeline CI rollup, mergeability, GraphQL/REST observation parsing, rate-limit
-  header parsing, HTTP error classification, and structured TLS error detection.
+  pipeline CI rollup, mergeability, `/api/v4/version` probe fingerprinting,
+  GraphQL/REST observation parsing, `x-next-page` and rate-limit header
+  parsing, HTTP error classification, and structured TLS error detection.
 - `gitlab-transport.ts` — Effect `Semaphore`-bounded GitLab HTTP client with
   per-instance undici TLS dispatcher caching (`caFile` / `insecureSkipVerify`),
   GraphQL batched MR/pipeline queries, automatic REST v4 fallback, and shared
   `apiRequest` transport for REST endpoints.
 - `gitlab-mr-api.ts` — Bounded GitLab REST v4 operations for in-app MR details,
-  commits/diffs (with 256 KiB per-file and 1.5 MiB total caps + `/changes`
+  paginated commits/diffs (with single `per_page=100` → `20` downgrade on HTTP
+  500, 256 KiB per-file and 1.5 MiB total caps, and `404`/`405`-only `/changes`
   fallback), lazy raw file pairs, MR review/merge actions, and project/branch
   browsing.
 - `host-store.ts` — Machine-local persistence for `~/.lody/git-hosts.json` and

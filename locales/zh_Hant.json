@@ -6594,6 +6594,7 @@
   "settings.memory.scope.global": "全域",
   "settings.memory.emptyState.title": "尚未新增記憶",
   "settings.memory.emptyState.description": "新增記憶服務，讓這台機器上的 Agent 在跨對話中持續記住並召回上下文。",
+  "settings.memory.remoteLocalOnlyHint": "{{providers}} 僅支援在對應機器本機檢視與管理，不影響該機器上已連線 Agent 的正常使用。",
   "settings.memory.supportedProviders": "支援的記憶服務",
   "settings.memory.connectedAgents": "已連線的 Agent",
   "settings.memory.connectedAgentsCount": "已連線 {{count}} 個 Agent",
