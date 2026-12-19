@@ -132,6 +132,12 @@ type SessionBrowserToolbarProps = {
   onStopPreviewAndProcess?: () => void;
 };
 
+const TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE = {
+  side: 'shift',
+  align: 'shift',
+  fallbackAxisSide: 'none',
+} as const;
+
 function ToolbarButton({
   label,
   children,
@@ -156,7 +162,9 @@ function ToolbarButton({
           </Button>
         }
       />
-      <Tooltip.Content>{label}</Tooltip.Content>
+      <Tooltip.Content side="top" collisionAvoidance={TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE}>
+        {label}
+      </Tooltip.Content>
     </Tooltip.Root>
   );
 }
@@ -299,7 +307,7 @@ export function SessionBrowserToolbar({
                 </button>
               }
             />
-            <Tooltip.Content side="bottom">
+            <Tooltip.Content side="top" collisionAvoidance={TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE}>
               {t(
                 'sessions.browser.previewFocusedHint',
                 'Shortcuts are active in preview. Press Esc or click outside to return to Lody.'
@@ -341,7 +349,9 @@ export function SessionBrowserToolbar({
               </Toggle>
             }
           />
-          <Tooltip.Content>{annotationLabel}</Tooltip.Content>
+          <Tooltip.Content side="top" collisionAvoidance={TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE}>
+            {annotationLabel}
+          </Tooltip.Content>
         </Tooltip.Root>
         <ToolbarButton
           label={
