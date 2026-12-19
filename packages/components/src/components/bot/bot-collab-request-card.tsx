@@ -234,6 +234,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           status={visibleStatus}
           kind={requestKind}
           hasReply={Boolean(replyText)}
+          isIncoming={isIncoming}
         />
       </div>
 

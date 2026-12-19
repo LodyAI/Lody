@@ -169,6 +169,7 @@ let localStorageCacheKeyPrefixes: readonly string[] | undefined;
 const getLocalStorageCacheKeyPrefixes = (): readonly string[] => {
   localStorageCacheKeyPrefixes ??= [
     'lody:scheduledMessageDraft:',
+    'lody:botCollabDismissed:v1:',
     'lody:coordinatorReadBubbles:v1:',
     'lody:coordinatorReplyDraft:v1:',
     'lody:coordinatorThreadDraft:v1:',

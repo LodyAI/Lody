@@ -128,6 +128,12 @@ test(
     await expect(outgoingCard).toBeVisible({ timeout: 15_000 });
     await expect(outgoingCard).toHaveAttribute('data-bot-task-board-collab-direction', 'outgoing');
     await expect(outgoingCard).toHaveAttribute('data-bot-task-board-collab-status', 'running');
+    await expect(
+      collabSection.locator(`[data-bot-task-board-collab-id="${INCOMING_NOTIFY_ID}"]`)
+    ).toContainText('New');
+    await expect(
+      collabSection.locator(`[data-bot-task-board-collab-dismiss="${INCOMING_REQUEST_ID}"]`)
+    ).toBeVisible();
 
     const approvalCard = desktop.page.locator(
       `[data-testid="bot-collab-approval-banner"] [data-testid="bot-collab-approval-card"][data-request-id="${INCOMING_REQUEST_ID}"]`
@@ -176,6 +182,28 @@ test(
     await expect(notifyBoardCard).toHaveAttribute('data-bot-task-board-collab-status', 'completed');
     await expect(notifyBoardCard).toContainText('Seen');
     await expect(globalInboxAlertTrigger(desktop.page)).toHaveCount(0, { timeout: 15_000 });
+
+    // Confirm an active outgoing card, confirm one history card, then clear the rest.
+    await outgoingCard
+      .locator(`[data-bot-task-board-collab-confirm="${OUTGOING_REQUEST_ID}"]`)
+      .click();
+    await expect(outgoingCard).toHaveCount(0, { timeout: 15_000 });
+    await notifyBoardCard
+      .locator(`[data-bot-task-board-collab-confirm="${INCOMING_NOTIFY_ID}"]`)
+      .click();
+    await expect(notifyBoardCard).toHaveCount(0, { timeout: 15_000 });
+    await expect(incomingBoardCard).toBeVisible();
+    await collabSection.locator('[data-bot-task-board-collab-clear-history]').click();
+    await expect(collabSection).toHaveCount(0, { timeout: 15_000 });
+
+    // Navigate away and back to confirm cleared colleague messages stay hidden.
+    await openBotRoute(desktop, colleagueSpecialist.id);
+    await expect(desktop.page.getByTestId('shared-bot-intro')).toBeVisible({ timeout: 15_000 });
+    await openBotRoute(desktop, ownPrimary.id);
+    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
+      timeout: 15_000,
+    });
+    await expect(collabSection).toHaveCount(0);
 
     await desktop.deleteAgentConfig(seededAgent.id);
   }

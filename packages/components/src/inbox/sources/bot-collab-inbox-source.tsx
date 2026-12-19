@@ -19,6 +19,7 @@ import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-r
 import {
   cancelBotCollabRequest,
   sendBotCollabRequestAction,
+  useBotCollabDismissed,
 } from '@/components/bot/bot-collab-shared';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
@@ -59,6 +60,7 @@ export function BotCollabInboxSource() {
   const { allActiveSessions } = useVisibleSessionMetas();
   const { botRequestsByBotId } = useWorkspaceCatalog();
   const { allBots, bots, primaryBot } = useWorkspaceBotsCatalog();
+  const { dismissedIds: dismissedCollabIds } = useBotCollabDismissed(primaryBot?.id);
   const { members } = useWorkspaceMembers();
   const { currentUserId } = useMySessionScope();
   const { focusItem } = useInboxActions();
@@ -285,6 +287,7 @@ export function BotCollabInboxSource() {
         };
 
         if (req.status === 'pending' || req.status === 'running' || req.status === 'draft_ready') {
+          if (dismissedCollabIds.has(req.id)) continue;
           const isNotify = resolveBotCollabRequestKind(req) === 'notify';
           const statusLabel =
             req.status === 'pending'
@@ -416,6 +419,7 @@ export function BotCollabInboxSource() {
     cancelOutgoingRequest,
     currentRouteTarget,
     currentUserId,
+    dismissedCollabIds,
     focusItem,
     markSessionRead,
     members,

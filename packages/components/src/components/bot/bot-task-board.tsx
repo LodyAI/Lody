@@ -15,6 +15,7 @@ import {
   type BotCollabRequestDoc,
   type SessionId,
   type SessionPullRequestView,
+  type WorkspaceId,
 } from '@lody/shared';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import {
@@ -31,6 +32,8 @@ import {
   BotCollabStatusBadge,
   formatCollabOutcomeCopy,
   isOwnPrimaryBotSession,
+  sendBotCollabRequestAction,
+  useBotCollabDismissed,
   useCancelBotCollabRequest,
   type RequesterVisibleCollabStatus,
 } from './bot-collab-shared';
@@ -64,7 +67,7 @@ import { buildChildSessionsByParent } from '@/components/sessions/session-list-r
 import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
-import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useSessionActions } from '@/hooks/use-session-actions';
@@ -145,6 +148,12 @@ const styles = stylex.create({
     minHeight: 24,
     paddingInline: 2,
   },
+  headingActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
   heading: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -171,9 +180,15 @@ const styles = stylex.create({
   },
   headingChevron: { flexShrink: 0, color: colors.tertiaryLabel },
   cardStack: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
-  collabHistoryLabel: {
+  collabHistoryHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
     marginTop: space[1],
     paddingInline: 2,
+  },
+  collabHistoryLabel: {
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
     fontWeight: 600,
@@ -252,6 +267,7 @@ const styles = stylex.create({
   },
   collabFooter: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
@@ -800,47 +816,92 @@ const MAX_BOARD_COLLAB_REQUESTS = 20;
 const isActiveCollabStatus = (status: RequesterVisibleCollabStatus): boolean =>
   status === 'pending' || status === 'running';
 
+const isIncomingPendingApprovalRequest = (item: BotTaskBoardCollabItem): boolean =>
+  item.direction === 'incoming' &&
+  item.visibleStatus === 'pending' &&
+  resolveBotCollabRequestKind(item.request) !== 'notify';
+
 function BotTaskBoardCollabSection({
   items,
   onCancelCollabRequest,
+  onConfirmCollabItems,
   onJumpToCollabRequest,
 }: {
   items: readonly BotTaskBoardCollabItem[];
   onCancelCollabRequest?: (request: BotCollabRequestDoc) => Promise<unknown> | void;
+  onConfirmCollabItems?: (items: readonly BotTaskBoardCollabItem[]) => Promise<unknown> | void;
   onJumpToCollabRequest?: (requestId: string, item: BotTaskBoardCollabItem) => void;
 }) {
   const { t } = useTranslation();
   const nowMs = useStableNow();
   const [cancellingCollabId, setCancellingCollabId] = useState<string | null>(null);
+  const [confirmingIds, setConfirmingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [historyExpanded, setHistoryExpanded] = useState(false);
 
-  const { activeItems, historyItems } = useMemo(() => {
+  const { activeItems, confirmableActiveItems, historyItems } = useMemo(() => {
     const active: BotTaskBoardCollabItem[] = [];
+    const confirmableActive: BotTaskBoardCollabItem[] = [];
     const history: BotTaskBoardCollabItem[] = [];
     for (const item of items) {
       if (isActiveCollabStatus(item.visibleStatus)) {
         active.push(item);
+        if (!isIncomingPendingApprovalRequest(item)) {
+          confirmableActive.push(item);
+        }
       } else {
         history.push(item);
       }
     }
-    return { activeItems: active, historyItems: history };
+    return {
+      activeItems: active,
+      confirmableActiveItems: confirmableActive,
+      historyItems: history,
+    };
   }, [items]);
+
+  const runConfirm = useCallback(
+    (batch: readonly BotTaskBoardCollabItem[]) => {
+      if (!onConfirmCollabItems || batch.length === 0) return;
+      const pendingBatch = batch.filter((item) => !confirmingIds.has(item.request.id));
+      if (pendingBatch.length === 0) return;
+      const ids = pendingBatch.map((item) => item.request.id);
+      setConfirmingIds((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.add(id);
+        return next;
+      });
+      Promise.resolve(onConfirmCollabItems(pendingBatch)).finally(() => {
+        setConfirmingIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+      });
+    },
+    [confirmingIds, onConfirmCollabItems]
+  );
 
   if (items.length === 0) return null;
 
+  const isBatchConfirmingActive = confirmableActiveItems.some((item) =>
+    confirmingIds.has(item.request.id)
+  );
+  const isBatchConfirmingHistory = historyItems.some((item) => confirmingIds.has(item.request.id));
   const HistoryChevron = historyExpanded ? ChevronDown : ChevronRight;
   const renderCollabCard = (item: BotTaskBoardCollabItem) => {
     const { request, targetOwnerName, targetAvatarUrl, visibleStatus } = item;
     const requestKind = resolveBotCollabRequestKind(request);
     const isNotify = requestKind === 'notify';
     const isIncoming = item.direction === 'incoming';
+    const isActive = isActiveCollabStatus(visibleStatus);
+    const isPendingApproval = isIncomingPendingApprovalRequest(item);
     const isSettledReceipt =
       visibleStatus === 'completed' || visibleStatus === 'rejected' || visibleStatus === 'failed';
     const canCancel = !isIncoming && visibleStatus === 'pending' && Boolean(onCancelCollabRequest);
     const canJump = Boolean(onJumpToCollabRequest && (!isIncoming || isSettledReceipt));
     const relTime = formatCompactRelativeTime(request.updatedAt || request.createdAt, nowMs);
     const isCancelling = cancellingCollabId === request.id;
+    const isConfirming = confirmingIds.has(request.id);
     const replyText = request.status === 'completed' ? request.replyText : undefined;
     const outcomePreview = formatCollabOutcomeCopy({
       status: visibleStatus,
@@ -897,6 +958,7 @@ function BotTaskBoardCollabSection({
             status={visibleStatus}
             kind={requestKind}
             hasReply={Boolean(replyText)}
+            isIncoming={isIncoming}
           />
         </div>
 
@@ -913,7 +975,7 @@ function BotTaskBoardCollabSection({
               <Button
                 size="mini"
                 variant="ghost"
-                disabled={isCancelling}
+                disabled={isCancelling || isConfirming}
                 onClick={() => {
                   setCancellingCollabId(request.id);
                   Promise.resolve(onCancelCollabRequest(request)).finally(() => {
@@ -934,6 +996,30 @@ function BotTaskBoardCollabSection({
                 {t('bot.needsYouIsland.jumpToMessage', 'Jump to message')}
               </Button>
             ) : null}
+            {onConfirmCollabItems ? (
+              isPendingApproval ? (
+                <Button
+                  size="mini"
+                  variant="ghost"
+                  disabled={isConfirming}
+                  data-bot-task-board-collab-dismiss={request.id}
+                  onClick={() => runConfirm([item])}
+                >
+                  {t('bot.collab.hideAction', 'Hide')}
+                </Button>
+              ) : (
+                <Button
+                  size="mini"
+                  variant={isActive ? 'secondary' : 'ghost'}
+                  disabled={isConfirming || isCancelling}
+                  data-bot-task-board-collab-confirm={request.id}
+                  onClick={() => runConfirm([item])}
+                >
+                  <Check size={11} aria-hidden="true" />
+                  {t('bot.collab.confirmAction', 'Confirm')}
+                </Button>
+              )
+            ) : null}
           </div>
         </div>
       </div>
@@ -949,20 +1035,47 @@ function BotTaskBoardCollabSection({
             <span {...stylex.props(styles.headingCount)}>{activeItems.length}</span>
           ) : null}
         </h3>
-        {historyItems.length > 0 ? (
-          <Button
-            size="mini"
-            variant="ghost"
-            aria-expanded={historyExpanded}
-            data-bot-task-board-collab-history-toggle=""
-            onClick={() => setHistoryExpanded((prev) => !prev)}
-          >
-            <History size={12} aria-hidden="true" />
-            <span>{t('bot.collab.boardHistoryTitle', 'History')}</span>
-            <span {...stylex.props(styles.headingCount)}>{historyItems.length}</span>
-            <HistoryChevron size={12} aria-hidden="true" />
-          </Button>
-        ) : null}
+        <div {...stylex.props(styles.headingActions)}>
+          {onConfirmCollabItems && confirmableActiveItems.length > 1 ? (
+            <Button
+              size="mini"
+              variant="ghost"
+              disabled={isBatchConfirmingActive}
+              data-bot-task-board-collab-confirm-all=""
+              onClick={() => runConfirm(confirmableActiveItems)}
+            >
+              {t('bot.collab.confirmAllAction', 'Confirm all')}
+            </Button>
+          ) : null}
+          {onConfirmCollabItems && activeItems.length === 0 && historyItems.length > 0 ? (
+            <Button
+              size="mini"
+              variant="ghost"
+              disabled={isBatchConfirmingHistory}
+              data-bot-task-board-collab-clear-history=""
+              onClick={() => {
+                setHistoryExpanded(false);
+                runConfirm(historyItems);
+              }}
+            >
+              {t('bot.collab.clearHistoryAction', 'Clear')}
+            </Button>
+          ) : null}
+          {historyItems.length > 0 ? (
+            <Button
+              size="mini"
+              variant="ghost"
+              aria-expanded={historyExpanded}
+              data-bot-task-board-collab-history-toggle=""
+              onClick={() => setHistoryExpanded((prev) => !prev)}
+            >
+              <History size={12} aria-hidden="true" />
+              <span>{t('bot.collab.boardHistoryTitle', 'History')}</span>
+              <span {...stylex.props(styles.headingCount)}>{historyItems.length}</span>
+              <HistoryChevron size={12} aria-hidden="true" />
+            </Button>
+          ) : null}
+        </div>
       </div>
       {activeItems.length > 0 ? (
         <div {...stylex.props(styles.cardStack)}>{activeItems.map(renderCollabCard)}</div>
@@ -970,9 +1083,25 @@ function BotTaskBoardCollabSection({
       {historyExpanded && historyItems.length > 0 ? (
         <div {...stylex.props(styles.cardStack)} data-bot-task-board-collab-history="">
           {activeItems.length > 0 ? (
-            <span {...stylex.props(styles.collabHistoryLabel)}>
-              {t('bot.collab.boardHistoryTitle', 'History')}
-            </span>
+            <div {...stylex.props(styles.collabHistoryHeader)}>
+              <span {...stylex.props(styles.collabHistoryLabel)}>
+                {t('bot.collab.boardHistoryTitle', 'History')}
+              </span>
+              {onConfirmCollabItems ? (
+                <Button
+                  size="mini"
+                  variant="ghost"
+                  disabled={isBatchConfirmingHistory}
+                  data-bot-task-board-collab-clear-history=""
+                  onClick={() => {
+                    setHistoryExpanded(false);
+                    runConfirm(historyItems);
+                  }}
+                >
+                  {t('bot.collab.clearHistoryAction', 'Clear')}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
           {historyItems.map(renderCollabCard)}
         </div>
@@ -1000,13 +1129,21 @@ export function BotTaskBoard({
   hideTitle?: boolean;
 }) {
   const router = useRouter();
+  const { t } = useTranslation();
   const { cancelRequest, canCancel: canCancelCollab } = useCancelBotCollabRequest();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { currentUserId } = useMySessionScope();
   const { allActiveSessions } = useVisibleSessionMetas();
   const { allBots, primaryBot } = useWorkspaceBotsCatalog();
   const { botRequestsByBotId } = useWorkspaceCatalog();
   const { members } = useWorkspaceMembers();
+  const { dismissedIds: dismissedCollabIds, dismissRequests: dismissCollabRequests } =
+    useBotCollabDismissed(primaryBot?.id);
+  const botsById = useMemo(
+    () => new Map(allBots.map((item) => [item.id, item] as const)),
+    [allBots]
+  );
   const botSession = useMemo(
     () =>
       (coordinatorSessionId
@@ -1027,10 +1164,10 @@ export function BotTaskBoard({
 
   const outgoingCollabRequests = useMemo<BotTaskBoardCollabItem[]>(() => {
     if (!isOwnPrimaryBot || !currentUserId || !botRequestsByBotId) return [];
-    const botsById = new Map(allBots.map((item) => [item.id, item] as const));
     const collected: BotTaskBoardCollabItem[] = [];
     for (const reqMap of Object.values(botRequestsByBotId)) {
       for (const req of Object.values(reqMap)) {
+        if (dismissedCollabIds.has(req.id)) continue;
         const visibleStatus = toRequesterVisibleCollabStatus(req.status);
         if (req.fromUserId === currentUserId) {
           const targetBot = botsById.get(req.toBotId);
@@ -1069,7 +1206,50 @@ export function BotTaskBoard({
         (b.request.updatedAt || b.request.createdAt) - (a.request.updatedAt || a.request.createdAt)
     );
     return collected.slice(0, MAX_BOARD_COLLAB_REQUESTS);
-  }, [allBots, botRequestsByBotId, currentUserId, isOwnPrimaryBot, members]);
+  }, [
+    allBots,
+    botRequestsByBotId,
+    botsById,
+    currentUserId,
+    dismissedCollabIds,
+    isOwnPrimaryBot,
+    members,
+  ]);
+
+  const handleConfirmCollabItems = useCallback(
+    async (items: readonly BotTaskBoardCollabItem[]) => {
+      if (items.length === 0) return;
+      const idsToDismiss: string[] = [];
+      for (const item of items) {
+        const { request } = item;
+        const isIncomingPendingNotify =
+          item.direction === 'incoming' &&
+          request.status === 'pending' &&
+          resolveBotCollabRequestKind(request) === 'notify';
+        if (isIncomingPendingNotify) {
+          const targetBot = botsById.get(request.toBotId);
+          if (targetBot && workspaceId) {
+            const response = await sendBotCollabRequestAction({
+              bot: targetBot,
+              workspaceId,
+              action: {
+                kind: 'acknowledge',
+                toBotId: targetBot.id,
+                requestId: request.id,
+              },
+              t,
+            });
+            if (!response) continue;
+          }
+        }
+        idsToDismiss.push(request.id);
+      }
+      if (idsToDismiss.length > 0) {
+        dismissCollabRequests(idsToDismiss);
+      }
+    },
+    [botsById, dismissCollabRequests, t, workspaceId]
+  );
 
   const handleOpen = useCallback(
     (sessionId: string) => {
@@ -1101,6 +1281,7 @@ export function BotTaskBoard({
       botName={botDisplayName}
       outgoingCollabRequests={outgoingCollabRequests}
       onCancelCollabRequest={canCancelCollab ? cancelRequest : undefined}
+      onConfirmCollabItems={primaryBot ? handleConfirmCollabItems : undefined}
       onJumpToCollabRequest={
         onJumpToMessage
           ? (requestId, item) =>
@@ -1129,6 +1310,7 @@ export function BotTaskBoardView({
   botName = DEFAULT_BOT_NAME,
   outgoingCollabRequests = [],
   onCancelCollabRequest,
+  onConfirmCollabItems,
   onJumpToCollabRequest,
   getSessionHref,
   onOpenSession,
@@ -1143,6 +1325,7 @@ export function BotTaskBoardView({
   botName?: string;
   outgoingCollabRequests?: readonly BotTaskBoardCollabItem[];
   onCancelCollabRequest?: (request: BotCollabRequestDoc) => Promise<unknown> | void;
+  onConfirmCollabItems?: (items: readonly BotTaskBoardCollabItem[]) => Promise<unknown> | void;
   onJumpToCollabRequest?: (requestId: string, item: BotTaskBoardCollabItem) => void;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
@@ -1214,6 +1397,7 @@ export function BotTaskBoardView({
       <BotTaskBoardCollabSection
         items={outgoingCollabRequests}
         onCancelCollabRequest={onCancelCollabRequest}
+        onConfirmCollabItems={onConfirmCollabItems}
         onJumpToCollabRequest={onJumpToCollabRequest}
       />
 

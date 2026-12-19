@@ -262,6 +262,7 @@ describe('maybeClearLodyCacheOnBoot', () => {
     localStorage.setItem('lody:githubBranchesCache', '{}');
     localStorage.setItem('lody:usageDayDetails', '{}');
     localStorage.setItem('lody:auth-bootstrap', '{}');
+    localStorage.setItem('lody:botCollabDismissed:v1:b1', '["req-1"]');
     localStorage.setItem('lody:coordinatorReadBubbles:v1:s1', '["a:b"]');
     localStorage.setItem('lody:coordinatorReplyDraft:v1:ws1:s1', '{}');
     localStorage.setItem('lody:coordinatorThreadDraft:v1:ws1:s1:r1', '{}');
@@ -276,6 +277,7 @@ describe('maybeClearLodyCacheOnBoot', () => {
     expect(localStorage.getItem('lody:githubBranchesCache')).toBeNull();
     expect(localStorage.getItem('lody:usageDayDetails')).toBeNull();
     expect(localStorage.getItem('lody:auth-bootstrap')).toBeNull();
+    expect(localStorage.getItem('lody:botCollabDismissed:v1:b1')).toBeNull();
     expect(localStorage.getItem('lody:coordinatorReadBubbles:v1:s1')).toBeNull();
     expect(localStorage.getItem('lody:coordinatorReplyDraft:v1:ws1:s1')).toBeNull();
     expect(localStorage.getItem('lody:coordinatorThreadDraft:v1:ws1:s1:r1')).toBeNull();
