@@ -2161,6 +2161,17 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Non-deleted, active direct children owned by the specified machine, including archives.
+    /// None means this adapter requires the full metadata fallback for diff aggregation.
+    fn list_diff_children(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _owner: &str,
+    ) -> PortResult<Option<Vec<SessionId>>> {
+        Ok(None)
+    }
+
     /// Lists slim PR-polling metadata for active, non-archived sessions owned by `machine_id`.
     fn list_machine_pr_poll_sessions(
         &self,

@@ -8,8 +8,11 @@ use lody_ports::{
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde};
 use loro_repo_engine::RoomKey;
+use loro_repo_types::{FlockScanQuery, TxId};
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const MAX_E_M_CONSISTENCY_ATTEMPTS: usize = 12;
 
@@ -178,7 +181,7 @@ fn stream_session_meta_rooms_paged<Out: Default>(
         hub,
         workspace_id,
         include_tombstoned,
-        owner_machine_filter,
+        (owner_machine_filter, None),
         field_filter,
         finalize_session,
         |_| {},
@@ -189,7 +192,7 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     include_tombstoned: bool,
-    owner_machine_filter: Option<&str>,
+    scope: (Option<&str>, Option<&str>),
     mut field_filter: impl FnMut(&str) -> bool,
     mut finalize_session: impl FnMut(&str, bool, &serde_json::Map<String, Value>, &mut Out),
     mut after_e_scan: impl FnMut(usize),
@@ -198,8 +201,18 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
         return Ok(Out::default());
     }
     let meta_room = RoomKey::meta();
-    let e_query = session_meta_range_query("e");
-    let m_query = session_meta_range_query("m");
+    let (owner_machine_filter, only_room) = scope;
+    let query = |section: &str| match only_room {
+        Some(id) => FlockScanQuery {
+            prefix: Some(crate::hub::flock_key(&[section, id])),
+            start: None,
+            end: None,
+            limit: None,
+        },
+        None => session_meta_range_query(section),
+    };
+    let e_query = query("e");
+    let m_query = query("m");
 
     for attempt in 0..MAX_E_M_CONSISTENCY_ATTEMPTS {
         let mut active_rooms: BTreeMap<String, bool> = BTreeMap::new();
@@ -333,22 +346,46 @@ pub(crate) fn list_machine_sessions_needing_dispatch(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> PortResult<Vec<LoroMetaSessionInfo>> {
-    stream_session_meta_rooms_paged(
-        hub,
-        workspace_id,
-        false,
-        Some(machine_id),
-        is_lifecycle_meta_field,
-        |sid, _is_active, fields, out: &mut Vec<LoroMetaSessionInfo>| {
-            let owner_mid = fields
-                .get("machineId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if owner_mid == machine_id {
-                out.push(parse_meta_session_info(sid, fields));
+    Ok(scan_machine_session_lifecycle(hub, workspace_id, machine_id)?.active)
+}
+
+#[derive(Default, Clone)]
+struct MachineProjection {
+    active: Vec<LoroMetaSessionInfo>,
+    tombstoned: Vec<LoroMetaSessionInfo>,
+    prs: Vec<MachinePrPollSessionMeta>,
+    children: BTreeMap<String, String>,
+}
+
+impl MachineProjection {
+    fn lifecycle(self) -> MachineSessionLifecycleScan {
+        MachineSessionLifecycleScan {
+            active: self.active,
+            tombstoned: self.tombstoned,
+        }
+    }
+}
+
+struct CachedScan {
+    machine: String,
+    tx: TxId,
+    scan: MachineProjection,
+}
+type ScanSlot = Arc<Mutex<Option<CachedScan>>>;
+#[derive(Default)]
+pub(crate) struct LifecycleScans(Mutex<BTreeMap<String, ScanSlot>>);
+
+impl LifecycleScans {
+    fn slot(&self, namespace: &str) -> ScanSlot {
+        let mut slots = self.0.lock();
+        if slots.len() >= 16 && !slots.contains_key(namespace) {
+            slots.retain(|_, s| Arc::strong_count(s) > 1);
+            if slots.len() >= 16 {
+                return ScanSlot::default();
             }
-        },
-    )
+        }
+        slots.entry(namespace.to_string()).or_default().clone()
+    }
 }
 
 /// Streams both active and tombstoned sessions owned by `machine_id` in one pass over Meta.
@@ -357,22 +394,114 @@ pub(crate) fn scan_machine_session_lifecycle(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> PortResult<MachineSessionLifecycleScan> {
-    scan_machine_session_lifecycle_with_after_e_hook(hub, workspace_id, machine_id, |_| {})
+    machine_projection(hub, workspace_id, machine_id).map(MachineProjection::lifecycle)
 }
 
+fn machine_projection(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> PortResult<MachineProjection> {
+    if !hub.has_namespace_loaded_or_on_disk(workspace_id) {
+        return Ok(Default::default());
+    }
+    let slot = hub.lifecycle_scans.slot(&workspace_id.0);
+    let mut guard = slot.lock();
+    let room = RoomKey::meta();
+    let probe = || {
+        hub.probe_flock_room_tx(workspace_id, &room)
+            .map(|(_, tx)| tx)
+    };
+    let Ok(before) = probe() else {
+        return scan_lifecycle(hub, workspace_id, machine_id, None, |_| {});
+    };
+    if let Some(old) = guard
+        .as_mut()
+        .filter(|old| old.machine == machine_id && before != TxId::ZERO)
+    {
+        if before == old.tx {
+            return Ok(old.scan.clone());
+        }
+        if let Some(ids) =
+            hub.flock_sync_cache
+                .changed_meta_sessions(&workspace_id.0, old.tx, before)
+        {
+            let mut next = old.scan.clone();
+            next.active.retain(|s| !ids.contains(&s.session_id));
+            next.tombstoned.retain(|s| !ids.contains(&s.session_id));
+            next.prs.retain(|s| !ids.contains(&s.session_id.0));
+            next.children.retain(|id, _| !ids.contains(id));
+            for sid in ids {
+                let changed = scan_lifecycle(
+                    hub,
+                    workspace_id,
+                    machine_id,
+                    Some(&format!("session-{sid}")),
+                    |_| {},
+                )?;
+                next.prs.extend(changed.prs);
+                next.children.extend(changed.children);
+                next.active.extend(changed.active);
+                next.tombstoned.extend(changed.tombstoned);
+            }
+            if probe()? == before {
+                next.prs.sort_by(|a, b| a.session_id.0.cmp(&b.session_id.0));
+                next.active.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                next.tombstoned
+                    .sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                if next.active.len() + next.tombstoned.len() <= 512 {
+                    old.tx = before;
+                    old.scan = next.clone();
+                } else {
+                    *guard = None;
+                }
+                return Ok(next);
+            }
+        }
+    }
+    let scan = scan_lifecycle(hub, workspace_id, machine_id, None, |_| {})?;
+    if before != TxId::ZERO
+        && scan.active.len() + scan.tombstoned.len() <= 512
+        && probe()? == before
+    {
+        *guard = Some(CachedScan {
+            machine: machine_id.to_owned(),
+            tx: before,
+            scan: scan.clone(),
+        });
+        hub.flock_sync_cache
+            .ensure_watcher(hub.engine(), &workspace_id.0, &room);
+    }
+    Ok(scan)
+}
+
+#[cfg(test)]
 pub(super) fn scan_machine_session_lifecycle_with_after_e_hook(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     machine_id: &str,
     after_e_scan: impl FnMut(usize),
 ) -> PortResult<MachineSessionLifecycleScan> {
+    scan_lifecycle(hub, workspace_id, machine_id, None, after_e_scan)
+        .map(MachineProjection::lifecycle)
+}
+
+fn scan_lifecycle(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    only_room: Option<&str>,
+    after_e_scan: impl FnMut(usize),
+) -> PortResult<MachineProjection> {
     stream_session_meta_rooms_paged_with_hook(
         hub,
         workspace_id,
         true,
-        Some(machine_id),
-        is_lifecycle_meta_field,
-        |sid, is_active, fields, out: &mut MachineSessionLifecycleScan| {
+        (Some(machine_id), only_room),
+        |field| {
+            is_lifecycle_meta_field(field) || is_pr_poll_meta_field(field) || field == "deletedAt"
+        },
+        |sid, is_active, fields, out: &mut MachineProjection| {
             let owner_mid = fields
                 .get("machineId")
                 .and_then(Value::as_str)
@@ -381,7 +510,18 @@ pub(super) fn scan_machine_session_lifecycle_with_after_e_hook(
                 return;
             }
             if is_active {
-                out.active.push(parse_meta_session_info(sid, fields));
+                let info = parse_meta_session_info(sid, fields);
+                if !machine_id.is_empty()
+                    && !info.is_deleted
+                    && fields.get("deletedAt").is_none_or(Value::is_null)
+                    && let Some(parent) = non_empty_trimmed_str(fields.get("parentSessionId"))
+                {
+                    out.children.insert(sid.to_owned(), parent);
+                }
+                if !info.is_deleted {
+                    append_pr_session(sid, fields, &mut out.prs);
+                }
+                out.active.push(info);
             } else {
                 out.tombstoned.push(parse_deleted_meta_info(sid, fields));
             }
@@ -413,73 +553,69 @@ pub(crate) fn list_machine_pr_poll_sessions(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> PortResult<Vec<MachinePrPollSessionMeta>> {
-    stream_session_meta_rooms_paged(
-        hub,
-        workspace_id,
-        false,
-        Some(machine_id),
-        is_pr_poll_meta_field,
-        |sid, _is_active, fields, out: &mut Vec<MachinePrPollSessionMeta>| {
-            let owner_mid = fields
-                .get("machineId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if owner_mid != machine_id {
-                return;
-            }
-            let is_deleted = fields
-                .get("deleted")
-                .or_else(|| fields.get("isDeleted"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if is_deleted {
-                return;
-            }
-            let is_archived_field = fields.get("isArchived").and_then(Value::as_bool);
-            let is_archived = is_archived_field.unwrap_or(false)
-                || (is_archived_field != Some(false)
-                    && fields
-                        .get("status")
-                        .and_then(|v| v.get("type").or(Some(v)))
-                        .and_then(Value::as_str)
-                        == Some("archived"));
-            if is_archived {
-                return;
-            }
+    Ok(machine_projection(hub, workspace_id, machine_id)?.prs)
+}
 
-            let linked_pull_requests = resolve_session_pull_request_links(fields);
-            let mut unlinked_pr_keys = BTreeSet::new();
-            let mut pr_link_raw_keys = Vec::new();
-            for (field, val) in fields {
-                let Some(raw_key) = field.strip_prefix("prLink:") else {
-                    continue;
-                };
-                match val.get("k").and_then(Value::as_str) {
-                    Some("u") => {
-                        unlinked_pr_keys.insert(raw_key.to_string());
-                    }
-                    Some("l") => {
-                        pr_link_raw_keys.push(raw_key.to_string());
-                    }
-                    _ => {}
-                }
+pub(crate) fn list_diff_children(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    owner: &str,
+) -> PortResult<Vec<SessionId>> {
+    Ok(machine_projection(hub, workspace_id, machine_id)?
+        .children
+        .into_iter()
+        .filter_map(|(sid, parent)| (parent == owner).then_some(SessionId(sid)))
+        .collect())
+}
+
+fn append_pr_session(
+    sid: &str,
+    fields: &serde_json::Map<String, Value>,
+    out: &mut Vec<MachinePrPollSessionMeta>,
+) {
+    let is_archived_field = fields.get("isArchived").and_then(Value::as_bool);
+    let is_archived = is_archived_field.unwrap_or(false)
+        || (is_archived_field != Some(false)
+            && fields
+                .get("status")
+                .and_then(|v| v.get("type").or(Some(v)))
+                .and_then(Value::as_str)
+                == Some("archived"));
+    if is_archived {
+        return;
+    }
+
+    let linked_pull_requests = resolve_session_pull_request_links(fields);
+    let mut unlinked_pr_keys = BTreeSet::new();
+    let mut pr_link_raw_keys = Vec::new();
+    for (field, val) in fields {
+        let Some(raw_key) = field.strip_prefix("prLink:") else {
+            continue;
+        };
+        match val.get("k").and_then(Value::as_str) {
+            Some("u") => {
+                unlinked_pr_keys.insert(raw_key.to_string());
             }
-            if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() {
-                return;
+            Some("l") => {
+                pr_link_raw_keys.push(raw_key.to_string());
             }
-            let owner_user_id = UserId(
-                non_empty_trimmed_str(fields.get("userId"))
-                    .unwrap_or_else(|| "local-host".to_string()),
-            );
-            out.push(MachinePrPollSessionMeta {
-                session_id: SessionId(sid.to_string()),
-                owner_user_id,
-                linked_pull_requests,
-                unlinked_pr_keys,
-                pr_link_raw_keys,
-            });
-        },
-    )
+            _ => {}
+        }
+    }
+    if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() {
+        return;
+    }
+    let owner_user_id = UserId(
+        non_empty_trimmed_str(fields.get("userId")).unwrap_or_else(|| "local-host".to_string()),
+    );
+    out.push(MachinePrPollSessionMeta {
+        session_id: SessionId(sid.to_string()),
+        owner_user_id,
+        linked_pull_requests,
+        unlinked_pr_keys,
+        pr_link_raw_keys,
+    });
 }
 
 pub(crate) fn parse_deleted_meta_info(

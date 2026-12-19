@@ -2167,6 +2167,101 @@ mod cases {
     }
 
     #[test]
+    fn lifecycle_cache_matches_full_scan_across_delete_restore_and_owner_changes() {
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let hub = LoroEngineHub::in_memory(MachineId("m1".into()));
+        let ws = WorkspaceId("lifecycle".into());
+        let room = RoomKey::meta();
+        let check = || {
+            let projected = meta_scan::scan_machine_session_lifecycle(&hub, &ws, "m1").unwrap();
+            let full = meta_scan::scan_machine_session_lifecycle_with_after_e_hook(
+                &hub,
+                &ws,
+                "m1",
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(projected, full);
+            assert_eq!(
+                meta_scan::list_machine_sessions_needing_dispatch(&hub, &ws, "m1").unwrap(),
+                full.active
+            );
+            projected
+        };
+        for id in ["session-a", "session-ab", "session-b"] {
+            hub.flock_put(&ws, &room, &["e", id], &json!(true)).unwrap();
+            hub.flock_put(&ws, &room, &["m", id, "machineId"], &json!("m1"))
+                .unwrap();
+        }
+        hub.export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+            .unwrap();
+        assert_eq!(check().active.len(), 3);
+        let children = || meta_scan::list_diff_children(&hub, &ws, "m1", "parent").unwrap();
+        for id in ["session-a", "session-ab", "session-b"] {
+            hub.flock_put(
+                &ws,
+                &room,
+                &["m", id, "parentSessionId"],
+                &json!(" parent "),
+            )
+            .unwrap();
+        }
+        hub.flock_put(
+            &ws,
+            &room,
+            &["m", "session-ab", "pullRequests"],
+            &json!([{"url":"https://github.com/sample/project/pull/12","status":"open"}]),
+        )
+        .unwrap();
+        assert_eq!(children().len(), 3);
+        assert_eq!(
+            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
+                .unwrap()
+                .len(),
+            1
+        );
+        hub.flock_delete(&ws, &room, &["e", "session-a"]).unwrap();
+        assert_eq!(children().len(), 2);
+        assert_eq!(check().tombstoned[0].session_id, "a");
+        hub.flock_put(&ws, &room, &["e", "session-a"], &json!(true))
+            .unwrap();
+        hub.flock_put(&ws, &room, &["m", "session-b", "machineId"], &json!("m2"))
+            .unwrap();
+        hub.flock_put(&ws, &room, &["m", "session-ab", "isArchived"], &json!(true))
+            .unwrap();
+        let changed = check();
+        assert_eq!(changed.active.len(), 2);
+        assert!(changed.tombstoned.is_empty());
+        assert_eq!(children().len(), 2);
+        assert!(
+            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
+                .unwrap()
+                .is_empty()
+        );
+        hub.flock_put(&ws, &room, &["m", "session-a", "deletedAt"], &json!(10000))
+            .unwrap();
+        assert_eq!(children().len(), 1);
+        assert_eq!(children()[0].0, "ab");
+        assert!(changed.active[1].is_archived);
+        assert_eq!(
+            meta_scan::list_machine_sessions_needing_dispatch(&hub, &ws, "m2").unwrap()[0]
+                .session_id,
+            "b"
+        );
+        check();
+        hub.flock_sync_cache.detach_watcher(&ws.0, &room);
+        hub.flock_put(&ws, &room, &["m", "session-b", "machineId"], &json!("m1"))
+            .unwrap();
+        assert_eq!(check().active.len(), 3);
+    }
+
+    #[test]
     fn meta_scan_handles_deletes_tombstones_and_worktree_fallbacks() {
         use std::collections::BTreeMap;
         let hub = LoroEngineHub::in_memory(MachineId("m1".into()));

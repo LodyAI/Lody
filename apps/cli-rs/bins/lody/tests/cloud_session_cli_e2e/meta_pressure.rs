@@ -63,21 +63,23 @@ fn seed(data: &Path, ws: &WorkspaceId, sessions: usize, owned: usize) {
     }
 }
 
-fn updates(ws: &WorkspaceId, changes: usize) -> String {
+fn updates(ws: &WorkspaceId, changes: usize, mixed: bool) -> String {
     let peer = tempfile::tempdir().unwrap();
     let writer = LoroEngineHub::open_dir(peer.path(), MachineId("synthetic-peer".into())).unwrap();
     let mut version = None;
     let mut body = String::new();
     for i in 0..changes {
+        let key = room(i);
+        let timestamp = json!(1_799_999_000_000_u64 + i as u64);
+        let status = json!({"type":"idle","sequence":i});
+        let timestamp_key = ["m", &key, "lastMessageAt"];
+        let mut fields: Vec<(&[&str], &serde_json::Value)> = vec![(&timestamp_key, &timestamp)];
+        let status_key = ["m", &key, "status"];
+        if mixed {
+            fields.push((&status_key, &status));
+        }
         writer
-            .flock_put_batch(
-                ws,
-                &DataPlaneRoom::Meta,
-                &[(
-                    &["m", &room(i), "lastMessageAt"],
-                    &json!(1_799_999_000_000_u64 + i as u64),
-                )],
-            )
+            .flock_put_batch(ws, &DataPlaneRoom::Meta, &fields)
             .unwrap();
         let delta = writer
             .export_room_delta(ws, &DataPlaneRoom::Meta, version.as_deref())
@@ -250,6 +252,16 @@ fn chat_pressure(data: &Path, pid: u32, scripted: &Path, peak: &mut u64) {
 #[test]
 #[ignore = "opt-in connected daemon CPU/RSS benchmark (see apps/cli-rs/README.md)"]
 fn meta_sync_pressure() {
+    run_meta_pressure(false);
+}
+
+#[test]
+#[ignore = "opt-in connected daemon mixed status and timestamp benchmark"]
+fn mixed_meta_pressure() {
+    run_meta_pressure(true);
+}
+
+fn run_meta_pressure(mixed: bool) {
     let lody_env::MetaPressureEnv {
         sessions,
         updates: changes,
@@ -272,7 +284,7 @@ fn meta_sync_pressure() {
     .unwrap();
     let owned = sessions.min(changes.max(12));
     seed(&data, &ws, sessions, owned);
-    let payload = updates(&ws, changes);
+    let payload = updates(&ws, changes, mixed);
     let (tx, rx) = mpsc::channel();
     let feed = Arc::new(move |offset: &str| {
         let done = offset == END_OFFSET;
@@ -372,6 +384,15 @@ fn meta_sync_pressure() {
     server.abort();
     let hub = LoroEngineHub::open_dir(&data, MachineId(MACHINE_ID.into())).unwrap();
     for i in 0..changes {
+        if mixed {
+            assert_eq!(
+                hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", &room(i), "status"])
+                    .unwrap(),
+                Some(json!({"type":"idle","sequence":i})),
+                "lost status {i}"
+            );
+        }
+
         assert_eq!(
             hub.flock_get_value(&ws, &DataPlaneRoom::Meta, &["m", &room(i), "lastMessageAt"])
                 .unwrap(),
@@ -416,6 +437,7 @@ fn meta_sync_pressure() {
         "peak_source": if cfg!(target_os = "linux") { "VmHWM" } else { "sampled" },
         "sessions": sessions,
         "updates": changes,
+        "mixed_status":mixed,
         "owned_sessions": owned,
         "uploaded_bytes": stream.len(),
         "startup_cpu_ms": start_cpu,

@@ -168,6 +168,9 @@ BENCH_SESSIONS=4000 BENCH_UPDATES=12 cargo test --manifest-path apps/cli-rs/Carg
   -- meta_sync_pressure --ignored --nocapture
 ```
 
+Use `mixed_meta_pressure` in place of `meta_sync_pressure` to update both status
+and timestamp on every event. Both fields are verified after reopening the store.
+
 Compare the `META_PRESSURE` JSON for identical workloads, build flags, and host
 limits. `BENCH_DAEMON_BIN` selects an existing connected binary. Set
 `BENCH_ENFORCE=1` to fail at **100,000,000 bytes** or more. This gate requires Linux.
