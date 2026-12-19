@@ -1507,8 +1507,8 @@ it('keeps E2EE GitHub tokens account-bound while removing hosted PR/session sink
   await tokens.shutdown();
 });
 
-it('encrypted runtime notifications deliver only to their own account and keep HTTP approvals closed', async () => {
-  const delivered: Array<{ method: string; userId: string; items?: unknown }> = [];
+it('encrypted runtime notifications are sealed, own-account only, and never carry plaintext', async () => {
+  const delivered: Array<Record<string, unknown>> = [];
   const notifications: CloudNotificationsPort = {
     notifySessionCompleted: async (input) => {
       delivered.push({ method: 'completed', ...input });
@@ -1527,11 +1527,25 @@ it('encrypted runtime notifications deliver only to their own account and keep H
       return { sent: true, ended: false };
     },
   };
-  const port = encryptedRuntimeCloudPort({
+  const base = {
     ...createLocalCloudPort({ identity: { userId: 'account' }, workspaces: [] }),
     notifications,
-  });
+  };
+  const sealer = vi.fn(async (plaintext: Uint8Array) => plaintext.slice().reverse());
+  const port = encryptedRuntimeCloudPort(base, undefined, sealer);
+  const secret = {
+    sessionTitle: 'SECRET-TITLE',
+    toolTitle: 'SECRET-TOOL',
+    toolKind: 'SECRET-KIND',
+    pullRequests: [{ number: 1, status: 'open' }],
+    presentation: {
+      kind: 'conversation' as const,
+      conversationTitle: 'Fix login',
+      replyPreview: 'SECRET-REPLY',
+    },
+  };
   const input = {
+    ...secret,
     userId: 'account',
     sessionId: 'session' as SessionId,
     occurrenceId: 'turn',
@@ -1546,52 +1560,57 @@ it('encrypted runtime notifications deliver only to their own account and keep H
     await port.notifications!.notifyPermissionRequested(target);
     await port.notifications!.recordPermissionRequested(target);
     await port.notifications!.resolvePermissionRequested(target);
-    const result = await port.notifications!.syncLiveActivitySummary({
+    const summary = await port.notifications!.syncLiveActivitySummary({
       ...target,
       activityId: 'activity',
       totalCount: 1,
       updatedAt: 1,
       statusCounts: { permission: 1, question: 0, running: 0, unread: 0 },
-      items: [
-        {
-          id: 'session',
-          title: 'Task',
-          status: 'permission',
-          statusLabel: 'Approval',
-          updatedAt: 1,
-          updatedAtLabel: 'now',
-          agentLogoKind: 'codex',
-          agentLogoText: 'Codex',
-          permissionRequestId: 'request',
-        },
-      ],
+      items: [],
     });
-    expect(result.sent).toBe(userId === 'account');
+    expect(summary).toEqual({ sent: false, reason: 'e2ee_unsupported' });
   }
   expect(delivered.map(({ method, userId }) => [method, userId])).toEqual([
     ['completed', 'account'],
     ['permission', 'account'],
     ['record', 'account'],
     ['resolve', 'account'],
-    ['summary', 'account'],
   ]);
-  expect(delivered.at(-1)?.items).toEqual([
-    {
-      id: 'session',
-      title: 'Task',
-      status: 'permission',
-      statusLabel: 'Approval',
-      updatedAt: 1,
-      updatedAtLabel: 'now',
-      agentLogoKind: 'codex',
-      agentLogoText: 'Codex',
-    },
-  ]);
+  const wire = JSON.stringify(delivered);
+  for (const text of ['SECRET-TITLE', 'SECRET-TOOL', 'SECRET-KIND', 'SECRET-REPLY', 'Fix login'])
+    expect(wire).not.toContain(text);
+  expect(delivered[0]!.sealed).toMatchObject({ eventId: 'turn:session:turn' });
+  expect(delivered[1]!.sealed).toMatchObject({ eventId: 'request:session:request:tool' });
+  expect(delivered[2]!.sealed).toBeUndefined();
+  expect(new TextDecoder().decode(sealer.mock.calls[0]![0])).toContain('SECRET-REPLY');
   expect(port.streamsTokens).toBeNull();
   expect(port.prAssociation).toBeNull();
   expect(port.sessionSharing).toBeNull();
   expect(port.bugReports).toBeNull();
   await expect(port.remotePreview!.verifyControl({} as never)).rejects.toThrow('unavailable');
+});
+
+it('encrypted runtime sends no push when it cannot seal', async () => {
+  const completed = vi.fn(async () => {});
+  const port = encryptedRuntimeCloudPort({
+    ...createLocalCloudPort({ identity: { userId: 'account' }, workspaces: [] }),
+    notifications: {
+      notifySessionCompleted: completed,
+      notifyPermissionRequested: completed,
+      recordPermissionRequested: completed,
+      resolvePermissionRequested: completed,
+      syncLiveActivitySummary: async () => ({ sent: true, ended: false }),
+    },
+  });
+  await port.notifications!.notifySessionCompleted({
+    userId: 'account',
+    sessionId: 's' as SessionId,
+    occurrenceId: 't',
+    workspaceId: 'w' as WorkspaceId,
+    workspaceSlug: 'w',
+    sessionTitle: 'SECRET',
+  });
+  expect(completed).not.toHaveBeenCalled();
 });
 
 it('encryptedRuntimeCloudPort closes legacy access mutations and bugReports while preserving paired machine access and partial ports', async () => {
